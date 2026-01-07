@@ -29,7 +29,7 @@ namespace Piskvork {
 
 
 	/** write a line to STDOUT */
-	int pipeOut(char* fmt, ...)
+	int pipeOut(const char* fmt, ...)
 	{
 		int i;
 		va_list va;
@@ -138,7 +138,7 @@ namespace Piskvork {
 	{
 		const char* param;
 		const char* info;
-		char* t;
+		const char* t;
 		int x, y, who, e;
 
 		if ((param = get_cmd_param("info", cmd)) != 0) {

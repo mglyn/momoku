@@ -40,7 +40,7 @@ namespace Piskvork {
 #endif
 
 	/* these functions are in pisqpipe.cpp */
-	int pipeOut(char* fmt, ...);
+	int pipeOut(const char* fmt, ...);
 	void do_mymove(int x, int y);
 	void suggest(int x, int y);
 	void pisqpipe();

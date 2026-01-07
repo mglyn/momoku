@@ -1,5 +1,7 @@
 #include "client.h"
 
+#include <graphics.h>
+#include <conio.h>
 #include <sstream>
 
 Client::Client() {
@@ -7,23 +9,21 @@ Client::Client() {
 	init_search_update_listeners();
 
 	initgraph(width, height, SHOWCONSOLE);
-	//背景
+
 	setbkcolor(RGB(220, 220, 210));
 
-	//字体
+	// font
 	LOGFONT f;
 	gettextstyle(&f);
-	_tcscpy_s(f.lfFaceName, _T("微软雅黑"));
 	f.lfQuality = ANTIALIASED_QUALITY;
 	settextstyle(&f);
 	setbkmode(TRANSPARENT);
 
-	//初始化GDI
+	// init GDI
 	graphics = std::make_shared<Gdiplus::Graphics>(GetImageHDC());
 	Gdiplus::GdiplusStartupInput Input;
 	ULONG_PTR Token;
 	Gdiplus::GdiplusStartup(&Token, &Input, NULL);
-	// 设置绘图质量为高质量
 	graphics->SetSmoothingMode(Gdiplus::SmoothingMode::
 		SmoothingModeHighQuality);
 
@@ -38,7 +38,7 @@ Client::Client() {
 		}
 	}
 
-	char strplay[12][32] = { "PV","计算","撤销","重置","调试信息","","openning","read" };
+	char strplay[12][32] = { "PV","search","cancel","reset","debuginfo","","openning","" };
 	for (int i = 0; i < 12; i++) {
 		int x = buttons.size() / 6, y = buttons.size() % 6;
 		buttons.emplace_back(int(width * 0.15 + y * btnw), int(height * 0.87 + x * btnh),
@@ -239,21 +239,20 @@ void Client::Draw() {
 	BeginBatchDraw();
 	cleardevice();
 
-	//1. 绘制棋盘
-	//绘制标号
+	// draw coordinates
 	setlinestyle(PS_SOLID, 1);
 	settextcolor(BLACK);
-	settextstyle(18, 0, "微软雅黑");
+	settextstyle(16, 0, "");
 	for (int i = 0; i < gameSize; i++) {
-		char c[4] = "";
-		sprintf_s(c, 3, "%c", i + 'A');
-		::outtextxy(board_stx + i * grid_size - textwidth(c) / 2, 
-			board_sty + (gameSize - 1 + 0.5) * grid_size - textheight(c) / 2, c);
-		sprintf_s(c, 3, "%d", i + 1);
-		::outtextxy(board_stx - grid_size * 0.5 - textwidth(c) / 2, 
-			board_sty + (gameSize - i - 1) * grid_size - textheight(c) / 2, c);
+		std::string c;
+		c = std::string(1, i + 'A');
+		::outtextxy(int(board_stx + i * grid_size - textwidth(c.c_str()) / 2), 
+			int(board_sty + (gameSize - 1 + 0.5) * grid_size - textheight(c.c_str()) / 2), c.c_str());
+		c = std::to_string(i + 1);
+		::outtextxy(int(board_stx - grid_size * 0.5 - textwidth(c.c_str()) / 2), 
+			int(board_sty + (gameSize - i - 1) * grid_size - textheight(c.c_str()) / 2), c.c_str());
 	}
-	//绘制线
+	// draw lines
 	Gdiplus::Pen Pen_1(Gdiplus::Color(0, 0, 0), 1.f);
 	for (int i = 0; i < gameSize; i++) {
 		Gdiplus::Point st(board_stx, board_sty + i * grid_size),
@@ -270,7 +269,7 @@ void Client::Draw() {
 	for (auto& i : searchedMoves) i.show();
 	for (auto& i : searchingMove) i.show();
 	if (settings["PV"])
-	for (auto& i : PV) i.show();
+		for (auto& i : PV) i.show();
 	for (auto& i : pieces) i.show();
 	for (auto& i : highLight) i.show();
 
@@ -315,10 +314,10 @@ void Client::Loop() {
 			if (square == 0) {
 				settings["PV"] = !settings["PV"];
 			}
-			else if (square == 1) {//AI落子
+			else if (square == 1) {// search
 				engine.go(gameSize, seq);
 			}
-			else if (square == 2) {//撤销
+			else if (square == 2) {// cancel
 				if (seq.size()) {
 					seq.pop_back();
 					PV.clear();
@@ -330,15 +329,15 @@ void Client::Loop() {
 					}
 				}
 			}
-			else if (square == 3) {//重置
+			else if (square == 3) {// reset
 				clearStats();
 			}
-			else if (square == 4) {//DBG
+			else if (square == 4) {// DBG
 				engine.consoleDBG(gameSize, seq);
 			}
 			else if (square == 5) {
 			}
-			else if (square == 6) {//beginning
+			else if (square == 6) {// beginning
 				seq.clear();
 				seq.push_back({ 7,7 });
 				seq.push_back({ 8,8 });
@@ -348,8 +347,8 @@ void Client::Loop() {
 				seq.push_back({ 0,0 });
 				seq.push_back({ 14,14 });
 			}
-			else if (square == 7) {//read
-				readAll();
+			else if (square == 7) {
+
 			}
 			else if (square == 8) {
 

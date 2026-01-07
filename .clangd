@@ -1,0 +1,12 @@
+CompileFlags:
+  Add:
+    - -IC:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/VS/include
+    - -std=c++20
+    - -DNOMINMAX
+    - -D_UNICODE
+    - -DUNICODE
+    - -fms-compatibility
+    - -fms-extensions
+  Remove:
+    - -W*
+    - -w

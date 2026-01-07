@@ -1,6 +1,8 @@
 ﻿#include "position.h"
 #include "misc.h"
 
+#include <cstring>
+
 uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
 bool init = []()->bool {
@@ -95,31 +97,50 @@ Position::Position(int gameSize) {
 }
 
 Position::Position(const Position& cpos) {
-	
-	auto oldCache = unitsCache;
-	auto oldSt = _st;
+	_gameSize = cpos._gameSize;
+	_cntMove = cpos._cntMove;
+	_side_to_move = cpos._side_to_move;
 
-	std::memcpy(this, &cpos, sizeof(Position));
+	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
+	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
+	std::memcpy(codeMain, cpos.codeMain, sizeof(codeMain));
+	std::memcpy(codeVice, cpos.codeVice, sizeof(codeVice));
 
-	unitsCache = oldCache;
+	std::memcpy(content, cpos.content, sizeof(content));
+	std::memcpy(_cand, cpos._cand, sizeof(_cand));
+	std::memcpy(units, cpos.units, sizeof(units));
+
+	unitsCache = new UnitsCache[_gameSize * _gameSize + 1]{};
+	_st = new StateInfo[_gameSize * _gameSize + 1]{};
 	std::memcpy(unitsCache, cpos.unitsCache, (_gameSize * _gameSize + 1) * sizeof(UnitsCache));
-	_st = oldSt;
 	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
 }
 
 Position& Position::operator=(const Position& cpos) {
-	
-	if (this != &cpos) {
-		auto oldCache = unitsCache;
-		auto oldSt = _st;
+	if (this == &cpos)
+		return *this;
 
-		std::memcpy(this, &cpos, sizeof(Position));
-
-		unitsCache = oldCache;
-		std::memcpy(unitsCache, cpos.unitsCache, (_gameSize * _gameSize + 1) * sizeof(UnitsCache));
-		_st = oldSt;
-		std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
+	if (_gameSize != cpos._gameSize) {
+		delete[] unitsCache;
+		delete[] _st;
+		_gameSize = cpos._gameSize;
+		unitsCache = new UnitsCache[_gameSize * _gameSize + 1]{};
+		_st = new StateInfo[_gameSize * _gameSize + 1]{};
 	}
+
+	_cntMove = cpos._cntMove;
+	_side_to_move = cpos._side_to_move;
+
+	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
+	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
+	std::memcpy(codeMain, cpos.codeMain, sizeof(codeMain));
+	std::memcpy(codeVice, cpos.codeVice, sizeof(codeVice));
+
+	std::memcpy(content, cpos.content, sizeof(content));
+	std::memcpy(_cand, cpos._cand, sizeof(_cand));
+	std::memcpy(units, cpos.units, sizeof(units));
+	std::memcpy(unitsCache, cpos.unitsCache, (_gameSize * _gameSize + 1) * sizeof(UnitsCache));
+	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
 
 	return *this;
 }
