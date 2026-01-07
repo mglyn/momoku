@@ -1,10 +1,9 @@
-﻿#ifndef CLIENT
+#ifndef CLIENT
 #define CLIENT
 
 #include "../../engine.h"
 #include "widget.h"
 #include "pipe.h"
-#include "selfplay.h"
 
 #include <ctime>
 #include <vector>
@@ -12,8 +11,6 @@
 #include <memory>
 #include <map>
 #include <windows.h>
-#include<graphics.h>
-#include <conio.h>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")
 

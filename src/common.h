@@ -137,7 +137,7 @@ struct Square {
 	bool operator ==(Square sq) const { return _sq == sq._sq; }
 	bool operator !=(Square sq) const { return _sq != sq._sq; }
 
-	constexpr std::string gomocupMove() const {
+	std::string gomocupMove() const {
 		return std::to_string(x()) + ',' + std::to_string(y());
 	}
 

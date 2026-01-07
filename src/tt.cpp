@@ -135,7 +135,8 @@ void TranspositionTable::resize(size_t bSize) {
 // in a multi-threaded way.
 void TranspositionTable::clear() {
 	generation8 = 0;
-	std::memset(table, 0, sizeof(table));
+	if (table && clusterCount)
+		std::memset(table, 0, clusterCount * sizeof(Cluster));
 }
 
 // Returns an approximation of the hashtable
@@ -144,7 +145,8 @@ void TranspositionTable::clear() {
 int TranspositionTable::hashfull(int maxAge) const {
 	int maxAgeInternal = maxAge << GENERATION_BITS;
 	int cnt = 0;
-	for (int i = 0; i < 1000; ++i)
+	const size_t sampleClusters = std::min<size_t>(1000, clusterCount);
+	for (size_t i = 0; i < sampleClusters; ++i)
 		for (int j = 0; j < ClusterSize; ++j)
 			cnt += table[i].entry[j].is_occupied()
 			&& table[i].entry[j].relative_age(generation8) <= maxAgeInternal;
