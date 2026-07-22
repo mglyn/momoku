@@ -18,6 +18,10 @@ $output = & {
     'setoption name Hash value 16'
     'setoption name BoardSize value 15'
     'setoption name BoardSize value 19'
+    'gopher nodes 1'
+    'position startpos moves 15,0'
+    'position startpos moves 0,0 0,0'
+    'go nodes 0'
     'position startpos moves 3,7 0,0 4,7 0,1 5,7 0,2 6,7'
     'go nodes 500'
     Start-Sleep -Milliseconds 200
@@ -40,6 +44,16 @@ if ($output -notcontains 'readyok') {
 }
 if ($output -notcontains 'info string invalid option: setoption name BoardSize value 19') {
     throw 'Fixed 15x15 BoardSize validation did not reject 19'
+}
+foreach ($expectedError in @(
+    'info string unknown command: gopher nodes 1',
+    "info string invalid move '15,0'",
+    "info string duplicate move '0,0'",
+    'info string nodes must be a positive integer'
+)) {
+    if ($output -notcontains $expectedError) {
+        throw "Missing protocol validation response: $expectedError"
+    }
 }
 
 $bestMoves = @($output | Where-Object { $_ -match '^bestmove\s+(\S+)$' } | ForEach-Object {
