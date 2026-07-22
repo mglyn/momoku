@@ -117,7 +117,7 @@ struct Square {
 	constexpr int abx() const { return _sq >> 5; }
 	constexpr int y() const { return (_sq & 31) - BOARD_BOUNDARY; }
 	constexpr int aby() const { return _sq & 31; }
-	constexpr int is_ok() const { return _sq >= NONE._sq && _sq < BOARD_SIZE; }
+	int is_ok() const { return _sq >= NONE._sq && _sq < BOARD_SIZE; }
 	constexpr int moveIndex() const { return y() * MAX_GAME_LENGTH + x(); }
 	static int distance(Square u, Square v) {
 		return (std::max)(std::abs(u.x() - v.x()), std::abs(u.y() - v.y()));

@@ -1,4 +1,4 @@
-﻿#include "time.h"
+#include "time_management.h"
 #include "search.h"
 
 #include <algorithm>
@@ -17,6 +17,6 @@ void TimeManagement::init(LimitsType& limits,
     // startTime is used by movetime and useNodesTime is used in elapsed calls.
     startTime = limits.startTime;
 
-    // Limit the maximum possible time for this move
+    // Limit the maximum possible time for this move.
     maximumTime = limits.time[us] - 1000;
 }

@@ -4,7 +4,7 @@
 #include "common.h"
 #include "position.h"
 #include "move.h"
-#include "time.h"
+#include "time_management.h"
 #include "history.h"
 
 #include <map>

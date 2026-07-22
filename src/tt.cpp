@@ -1,6 +1,8 @@
 ﻿#include "tt.h"
 #include "misc.h"
 
+#include <cstring>
+
 // TTEntry struct is the 10 bytes transposition table entry, defined as below:
 //
 // key        16 bit

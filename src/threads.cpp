@@ -1,7 +1,7 @@
 ﻿#include "threads.h"
 #include "move.h"
 #include "search.h"
-#include "time.h"
+#include "time_management.h"
 #include "common.h"
 #include "engine.h"
 

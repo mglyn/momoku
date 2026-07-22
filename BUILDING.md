@@ -1,40 +1,38 @@
-# 构建指南（CMake/MSVC）
+# 构建指南
 
-本项目在 Windows 下开发；构建会生成 `momoku_pisqpipe`（管道协议）与 `momoku_app`（GUI 应用）。
+Momoku 只构建一个无界面的协议引擎：`momoku.exe`。它不依赖 EasyX、GDI+ 或 pisqpipe。
 
-## 1) 先决条件
 
-- Windows
-- Visual Studio 2022（安装“使用 C++ 的桌面开发”）
-- CMake ≥ 3.21（VS 2022 通常自带）
+## CMake Preset 构建
 
-## 2) 构建（Debug/Release）
+在本仓库根目录执行：
 
-在仓库根目录执行：
+```powershell
+cmake --preset debug
+cmake --build --preset debug-build
+```
 
-如果你的终端里找不到 `cmake`，可以用仓库提供的包装脚本（会优先用 PATH，其次尝试 VS 2022 自带 CMake）：
+Release 构建：
 
-- `powershell -ExecutionPolicy Bypass -File scripts/cmake.ps1 --version`
+```powershell
+cmake --preset release
+cmake --build --preset release-build
+```
 
-- 配置：`powershell -ExecutionPolicy Bypass -File scripts/cmake.ps1 --preset msvc-debug`
-- 编译：`powershell -ExecutionPolicy Bypass -File scripts/cmake.ps1 --build --preset msvc-debug`
+产物路径：
 
-产物（Debug）：
-- `build/msvc-debug/Debug/momoku_pisqpipe.exe`
-- `build/msvc-debug/Debug/momoku_app.exe`
+- Debug：`out/build/debug/Debug/momoku.exe`
+- Release：`out/build/release/Release/momoku.exe`
 
-产物（Release）：
-- `build/msvc-release/Release/momoku_pisqpipe.exe`
-- `build/msvc-release/Release/momoku_app.exe`
+## 协议冒烟测试
 
-## 3) EasyX 依赖（用于 momoku_app）
+```text
+uci
+isready
+position startpos moves 7,7 7,8
+go nodes 10000
+stop
+quit
+```
 
-`momoku_app` 依赖 EasyX（`graphics.h` + 对应 `.lib`），并会额外链接 `gdiplus`。
-
-你需要让 CMake 找到 EasyX：
-
-- 设置环境变量：
-  - `EASYX_INCLUDE_DIR` 指向包含 `graphics.h` 的目录
-  - `EASYX_LIBRARY_DIR` 指向包含 EasyX `.lib` 的目录
-
-如果 EasyX 未配置正确，CMake 配置阶段会直接报错并提示当前检测到的路径。
+协议使用 0-based 的 `x,y` 坐标。标准输出只包含 UCI-like 协议行；诊断信息应写入标准错误。
