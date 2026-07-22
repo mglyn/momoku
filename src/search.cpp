@@ -1,6 +1,4 @@
-﻿#include <iostream>
-
-#include "threads.h"
+﻿#include "threads.h"
 #include "search.h"
 #include "tt.h"
 #include "engine.h"
@@ -337,8 +335,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	bool PvNode = NT != NonPV;
 	bool rootNode = NT == Root;
-	nodes;
-	//深度小于零qsearch
+	// qsearch if depth <= 0
 	if (depth <= 0) {
 		return qsearch(NT, pos, ss, alpha, beta);
 	}
@@ -381,7 +378,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if (!rootNode) {
 
 		//检查赢/输棋
-		if (value = checkMate(ss, pos))
+		if (value = checkMate(ss, pos); value != VALUE_ZERO)
 			return value;
 
 		//检查平局
@@ -758,7 +755,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		thisThread->selDepth = ss->ply + 1;
 
 	//检查赢/输棋
-	if (value = checkMate(ss, pos))
+	if (value = checkMate(ss, pos); value != VALUE_ZERO)
 		return value;
 
 	//检查平局
@@ -807,7 +804,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				bestValue = ttData.value;
 		}
 		else {
-			ss->staticEval = bestValue = staticEval(pos) + (nodes & 3);//randdddddddddddddddddddddddddddddddddddddddd;
+			ss->staticEval = bestValue = staticEval(pos) + (nodes & 3); // rand;
 		}
 
 		// Stand pat. Return immediately if static value is at least beta

@@ -87,3 +87,9 @@ if (WIN32)
     target_link_libraries(momoku_app PRIVATE momoku_engine gdiplus ${EASYX_LIBRARY})
     target_include_directories(momoku_app PRIVATE ${EASYX_INCLUDE_DIR})
 endif()
+
+# ---- UCI console app ----
+add_executable(momoku_uci
+    src/interface/uci/uci.cpp
+)
+target_link_libraries(momoku_uci PRIVATE momoku_engine)
