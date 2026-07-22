@@ -1,7 +1,9 @@
 #include "engine.h"
+#include "misc.h"
 #include "move.h"
 #include "tt.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -14,6 +16,34 @@
 #include <string_view>
 #include <tuple>
 #include <vector>
+
+class EngineTestAccess {
+public:
+    static Value qsearch(Engine& engine, const std::vector<Square>& moves,
+                         Value alpha, Value beta) {
+        engine.search_clear();
+
+        Value result = VALUE_NONE;
+        engine.threads.run_on_thread(0, [&] {
+            Position position(RULE_BOARD_SIZE);
+            for (Square move : moves)
+                position.make_move(move);
+
+            constexpr int STACK_PREFIX = 7;
+            constexpr int STACK_SUFFIX = 2;
+            std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+            Stack* ss = stack.data() + STACK_PREFIX;
+            for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
+                (ss + ply)->ply = ply;
+                (ss + ply)->pv = (ss + ply)->pvStorage.data();
+            }
+
+            result = engine.threads.main_thread()->worker->qsearch(PV, position, ss, alpha, beta);
+        });
+        engine.threads.wait_on_thread(0);
+        return result;
+    }
+};
 
 namespace {
 
@@ -130,6 +160,7 @@ struct SearchResult {
     bool noMoves = false;
     Square bestMove = Square::NONE;
     Value score = VALUE_NONE;
+    Value noMoveScore = VALUE_NONE;
     uint64_t nodes = 0;
     std::vector<Square> pv;
 };
@@ -149,6 +180,7 @@ public:
         engine.set_on_update_no_moves([this](const InfoShort& info) {
             std::lock_guard lock(mutex);
             result.noMoves = true;
+            result.noMoveScore = info.score;
             result.score = info.score;
         });
         engine.set_on_update_full([this](const InfoFull& info) {
@@ -173,6 +205,10 @@ public:
     }
 
     void clear() { engine.search_clear(); }
+
+    Value qsearch(const std::vector<Square>& moves, Value alpha, Value beta) {
+        return EngineTestAccess::qsearch(engine, moves, alpha, beta);
+    }
 
     SearchResult run(const std::vector<Square>& moves, std::size_t nodeLimit, bool clearBeforeSearch) {
         if (clearBeforeSearch)
@@ -208,6 +244,10 @@ void check_legal_bestmove(const std::vector<Square>& moves, const SearchResult& 
               std::string(context) + ": PV contains an illegal move at ply " + std::to_string(index));
         pvPosition.make_move(move);
     }
+}
+
+bool contains_move(const std::vector<Square>& moves, Square target) {
+    return std::find(moves.begin(), moves.end(), target) != moves.end();
 }
 
 void test_t5_priority_matrix(SearchHarness& harness) {
@@ -247,6 +287,144 @@ void test_t5_priority_matrix(SearchHarness& harness) {
           "own T5 did not take precedence over double opponent T5");
 }
 
+void test_forced_threat_classes(SearchHarness& harness) {
+    const std::vector<Square> ownTH4{
+        Square(3, 7), Square(14, 0), Square(4, 7), Square(14, 2),
+        Square(5, 7), Square(14, 4),
+    };
+    Position ownTH4Position(RULE_BOARD_SIZE);
+    play(ownTH4Position, ownTH4);
+    check(ownTH4Position.type(P1, Square(2, 7)) == TH4
+          && ownTH4Position.type(P1, Square(6, 7)) == TH4,
+          "own TH4 fixture does not contain its two open-four moves");
+    check(ownTH4Position.st().cntT[TH4][P1] == 2,
+          "own TH4 fixture has an unexpected open-four count");
+    const std::vector<Square> ownTH4Moves = genRootMove(ownTH4Position);
+    check(move_set(ownTH4Moves) == move_set({ Square(2, 7), Square(6, 7) }),
+          "own TH4 root move generation is not forced to open-four moves");
+    const SearchResult ownTH4Result = harness.run(ownTH4, 1'024, true);
+    check_legal_bestmove(ownTH4, ownTH4Result, "own TH4");
+    check(contains_move(ownTH4Moves, ownTH4Result.bestMove),
+          "own TH4 search did not play an open-four move");
+
+    const std::vector<Square> blockTH4{
+        Square(0, 0), Square(3, 7), Square(2, 4), Square(4, 7),
+        Square(4, 1), Square(5, 7),
+    };
+    Position blockTH4Position(RULE_BOARD_SIZE);
+    play(blockTH4Position, blockTH4);
+    check(blockTH4Position.type(P2, Square(2, 7)) == TH4
+          && blockTH4Position.type(P2, Square(6, 7)) == TH4,
+          "opponent TH4 fixture does not contain its two open-four moves");
+    const std::vector<Square> blockTH4Moves = genRootMove(blockTH4Position);
+    check(contains_move(blockTH4Moves, Square(2, 7)) && contains_move(blockTH4Moves, Square(6, 7)),
+          "opponent TH4 root move generation omitted an open-four block");
+    for (Square move : blockTH4Moves)
+        check(blockTH4Position.type(P1, move) >= T4 || blockTH4Position.type(P2, move) >= T4,
+              "opponent TH4 root move generation admitted a non-forcing move");
+    const SearchResult blockTH4Result = harness.run(blockTH4, 1'024, true);
+    check_legal_bestmove(blockTH4, blockTH4Result, "opponent TH4");
+    check(blockTH4Position.type(P1, blockTH4Result.bestMove) >= T4
+          || blockTH4Position.type(P2, blockTH4Result.bestMove) >= T4,
+          "opponent TH4 search did not choose a forcing response");
+
+    const std::vector<Square> doubleTH3{
+        Square(6, 7), Square(0, 0), Square(8, 7), Square(2, 4),
+        Square(7, 6), Square(4, 1), Square(7, 8), Square(6, 5),
+    };
+    Position doubleTH3Position(RULE_BOARD_SIZE);
+    play(doubleTH3Position, doubleTH3);
+    const Square centre(7, 7);
+    check(doubleTH3Position.type(P1, centre) == TDH3,
+          "double-three fixture centre is not TDH3");
+    check(doubleTH3Position.st().cntT[TDH3][P1] >= 1,
+          "double-three fixture has no TDH3 threat");
+    check(contains_move(genRootMove(doubleTH3Position), centre),
+          "double-three move is missing from root move generation");
+    const SearchResult doubleTH3Result = harness.run(doubleTH3, 2'048, true);
+    check_legal_bestmove(doubleTH3, doubleTH3Result, "double TH3");
+    check(doubleTH3Result.bestMove == centre,
+          "double-three search did not play the TDH3 move; got " + square_name(doubleTH3Result.bestMove));
+
+    const std::vector<Square> t4h3{
+        Square(4, 7), Square(3, 7), Square(5, 7), Square(0, 0),
+        Square(6, 7), Square(2, 4), Square(7, 6), Square(4, 1),
+        Square(7, 8), Square(6, 5),
+    };
+    Position t4h3Position(RULE_BOARD_SIZE);
+    play(t4h3Position, t4h3);
+    check(t4h3Position.type(P1, centre) == T4H3,
+          "four-three fixture centre is not T4H3");
+    check(t4h3Position.st().cntT[T4H3][P1] >= 1,
+          "four-three fixture has no T4H3 threat");
+    check(contains_move(genRootMove(t4h3Position), centre),
+          "four-three move is missing from root move generation");
+    const SearchResult t4h3Result = harness.run(t4h3, 2'048, true);
+    check_legal_bestmove(t4h3, t4h3Result, "T4H3");
+    check(t4h3Result.bestMove == centre,
+          "four-three search did not play the T4H3 move; got " + square_name(t4h3Result.bestMove));
+}
+
+void test_full_board_terminal_result(SearchHarness& harness) {
+    std::vector<Square> fullBoard;
+    fullBoard.reserve(RULE_BOARD_SIZE * RULE_BOARD_SIZE);
+    for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+        for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+            fullBoard.emplace_back(x, y);
+
+    Position position(RULE_BOARD_SIZE);
+    play(position, fullBoard);
+    check(position.full(), "full-board fixture is not full");
+    check(genRootMove(position).empty(), "full board generated a root move");
+
+    const SearchResult result = harness.run(fullBoard, 64, true);
+    check(result.gotBestmove && result.noMoves, "full board did not report the no-move terminal state");
+    check(result.bestMove == Square::NONE && result.pv == std::vector<Square>{ Square::NONE },
+          "full board reported a non-empty best move");
+    check(result.noMoveScore == VALUE_DRAW && result.score == VALUE_DRAW,
+          "full board was not scored as a draw");
+    check(result.nodes == 0, "full-board terminal state unexpectedly searched nodes");
+}
+
+void test_qsearch_terminal_and_forcing_paths(SearchHarness& harness) {
+    const std::vector<Square> quietMidgame{
+        Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7),
+        Square(7, 6), Square(9, 8), Square(6, 6), Square(9, 7),
+        Square(7, 8), Square(8, 6),
+    };
+    std::fill(std::begin(testData), std::end(testData), size_t(0));
+    const Value standPat = harness.qsearch(quietMidgame, -VALUE_INFINITE, -VALUE_MATE);
+    check(standPat >= -VALUE_MATE, "qsearch stand-pat failed to clear beta");
+    check(testData[qn] == 1, "qsearch stand-pat unexpectedly searched a forcing move");
+
+    const std::vector<Square> ownTH4{
+        Square(3, 7), Square(14, 0), Square(4, 7), Square(14, 2),
+        Square(5, 7), Square(14, 4),
+    };
+    std::fill(std::begin(testData), std::end(testData), size_t(0));
+    check(harness.qsearch(ownTH4, -VALUE_INFINITE, VALUE_INFINITE) == mate_in(2),
+          "qsearch did not recognise an own TH4 forced win");
+    check(testData[qn] == 1, "qsearch TH4 terminal node recursed unexpectedly");
+
+    const std::vector<Square> doubleTH3{
+        Square(6, 7), Square(0, 0), Square(8, 7), Square(2, 4),
+        Square(7, 6), Square(4, 1), Square(7, 8), Square(6, 5),
+    };
+    std::fill(std::begin(testData), std::end(testData), size_t(0));
+    check(harness.qsearch(doubleTH3, -VALUE_INFINITE, VALUE_INFINITE) == mate_in(4),
+          "qsearch did not recognise a TDH3 forced win");
+    check(testData[qn] == 1, "qsearch TDH3 terminal node recursed unexpectedly");
+
+    const std::vector<Square> singleDefense{
+        Square(0, 7), Square(14, 0), Square(1, 7), Square(14, 1),
+        Square(2, 7), Square(14, 2), Square(3, 7),
+    };
+    std::fill(std::begin(testData), std::end(testData), size_t(0));
+    const Value defenseValue = harness.qsearch(singleDefense, -VALUE_INFINITE, VALUE_INFINITE);
+    check(is_valid(defenseValue), "qsearch single-T5 defense returned an invalid score");
+    check(testData[qn] >= 2, "qsearch did not search the required single-T5 defense");
+}
+
 void test_warm_tt_search_repeat(SearchHarness& harness) {
     const std::vector<Square> quietMidgame{
         Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7),
@@ -278,7 +456,10 @@ int main() {
 
         SearchHarness harness;
         run_test("search_t5_priority_matrix", [&] { test_t5_priority_matrix(harness); });
+        run_test("search_forced_threat_classes", [&] { test_forced_threat_classes(harness); });
         run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
+        run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
+        run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
     }
     catch (const std::exception& error) {
         std::cerr << "[  FAILED  ] " << error.what() << '\n';

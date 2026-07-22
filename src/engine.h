@@ -25,6 +25,10 @@ public:
 };
 
 class Engine {
+	// Test-only friend. It lets the regression binary exercise a Worker on its
+	// owning thread without making search internals part of the engine API.
+	friend class EngineTestAccess;
+
 	TranspositionTable tt;
 	
 	Options options;
