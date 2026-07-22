@@ -26,7 +26,7 @@ volatile uint64_t benchmarkSink = 0;
 struct Config {
     int samples = 5;
     int scale = 1;
-    std::size_t searchNodes = 100'000;
+    int searchTimeMs = 1'000;
 };
 
 struct Sample {
@@ -108,6 +108,35 @@ uint64_t print_metric(std::string_view name, const std::vector<Sample>& samples)
               << " median " << std::fixed << std::setprecision(2) << (medianRate / 1'000'000.0)
               << " Mops/s"
               << "  range " << (minimum(rates) / 1'000'000.0) << '-' << (maximum(rates) / 1'000'000.0)
+              << "  signature 0x" << std::hex << signature << std::dec
+              << (signaturesMatch ? "" : " (sample mismatch)") << '\n';
+    return signature;
+}
+
+uint64_t print_timed_search_metric(std::string_view name, const std::vector<Sample>& samples, int targetMs) {
+    std::vector<double> nodes;
+    std::vector<double> rates;
+    std::vector<double> elapsedMs;
+    nodes.reserve(samples.size());
+    rates.reserve(samples.size());
+    elapsedMs.reserve(samples.size());
+
+    const uint64_t signature = samples.front().signature;
+    const bool signaturesMatch = std::all_of(samples.begin(), samples.end(), [signature](const Sample& sample) {
+        return sample.signature == signature;
+    });
+    for (const Sample& sample : samples) {
+        nodes.push_back(double(sample.operations));
+        rates.push_back(double(sample.operations) / sample.seconds);
+        elapsedMs.push_back(sample.seconds * 1'000.0);
+    }
+
+    std::cout << std::left << std::setw(22) << name
+              << " median " << std::fixed << std::setprecision(0) << median(nodes)
+              << " nodes / " << targetMs << "ms"
+              << "  elapsed " << std::setprecision(1) << median(elapsedMs) << "ms"
+              << "  throughput " << std::setprecision(2) << (median(rates) / 1'000'000.0) << " Mnps"
+              << "  nodes range " << std::setprecision(0) << minimum(nodes) << '-' << maximum(nodes)
               << "  signature 0x" << std::hex << signature << std::dec
               << (signaturesMatch ? "" : " (sample mismatch)") << '\n';
     return signature;
@@ -218,23 +247,41 @@ public:
         engine.set_options("timeout_turn", 0);
     }
 
-    Sample run(std::size_t nodeLimit) {
-        engine.search_clear();
-        engine.set_options("nodes_limit", nodeLimit);
-        {
+    Sample run(int minimumSearchTimeMs) {
+        engine.set_options("nodes_limit", 0);
+        engine.set_options("timeout_turn", 0);
+
+        std::chrono::duration<double> activeSearchTime{};
+        uint64_t nodes = 0;
+        Square sampleBestMove = Square::NONE;
+        bool bestMoveMatches = true;
+        do {
+            // Clearing happens outside the timed region: the metric is search
+            // work, while each iteration remains independent and cold.
+            engine.search_clear();
+            {
+                std::lock_guard lock(mutex);
+                bestMove = Square::NONE;
+            }
+
+            const auto start = std::chrono::steady_clock::now();
+            engine.go(RULE_BOARD_SIZE, quiet_midgame());
+            engine.wait_for_search_finished();
+            const auto finish = std::chrono::steady_clock::now();
+            activeSearchTime += finish - start;
+            nodes += engine.nodes_searched();
+
             std::lock_guard lock(mutex);
-            bestMove = Square::NONE;
-        }
+            if (sampleBestMove == Square::NONE)
+                sampleBestMove = bestMove;
+            else if (sampleBestMove != bestMove)
+                bestMoveMatches = false;
+        } while (activeSearchTime < std::chrono::milliseconds(minimumSearchTimeMs));
 
-        const auto start = std::chrono::steady_clock::now();
-        engine.go(RULE_BOARD_SIZE, quiet_midgame());
-        engine.wait_for_search_finished();
-        const auto finish = std::chrono::steady_clock::now();
-
-        std::lock_guard lock(mutex);
-        const uint64_t signature = mix(FNV_OFFSET, uint64_t(bestMove._sq));
+        const Square signatureMove = bestMoveMatches ? sampleBestMove : Square::NONE;
+        const uint64_t signature = mix(FNV_OFFSET, uint64_t(signatureMove._sq));
         benchmarkSink ^= signature;
-        return { std::chrono::duration<double>(finish - start).count(), engine.nodes_searched(), signature, bestMove };
+        return { activeSearchTime.count(), nodes, signature, signatureMove };
     }
 };
 
@@ -246,10 +293,10 @@ Config parse_config(int argc, char* argv[]) {
             config.samples = std::max(1, std::atoi(argv[++index]));
         else if (argument == "--scale" && index + 1 < argc)
             config.scale = std::max(1, std::atoi(argv[++index]));
-        else if (argument == "--search-nodes" && index + 1 < argc)
-            config.searchNodes = std::max<std::size_t>(1, std::strtoull(argv[++index], nullptr, 10));
+        else if (argument == "--search-time-ms" && index + 1 < argc)
+            config.searchTimeMs = std::max(1, std::atoi(argv[++index]));
         else {
-            std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-nodes N]\n";
+            std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-time-ms N]\n";
             std::exit(2);
         }
     }
@@ -270,7 +317,7 @@ int main(int argc, char* argv[]) {
     std::cout << "compiler: msvc " << _MSC_VER << '\n';
 #endif
     std::cout << "config: threads=1 hash=16MiB samples=" << config.samples
-              << " scale=" << config.scale << " search_nodes=" << config.searchNodes << '\n';
+              << " scale=" << config.scale << " search_time_ms=" << config.searchTimeMs << '\n';
 
     // One warm-up of each non-search microbenchmark stabilizes code pages and
     // allocator state. Search warm-up is intentionally omitted: every measured
@@ -292,8 +339,8 @@ int main(int argc, char* argv[]) {
     suiteSignature = mix(suiteSignature, print_metric("tt_probe_write", ttSamples));
 
     SearchBench searchBench;
-    const auto searchSamples = sample_work(config.samples, [&] { return searchBench.run(config.searchNodes); });
-    const uint64_t searchSignature = print_metric("fixed_node_search", searchSamples);
+    const auto searchSamples = sample_work(config.samples, [&] { return searchBench.run(config.searchTimeMs); });
+    const uint64_t searchSignature = print_timed_search_metric("timed_cold_search", searchSamples, config.searchTimeMs);
     suiteSignature = mix(suiteSignature, searchSignature);
     const Square searchBestMove = searchSamples.front().bestMove;
     const bool searchBestMoveMatches = std::all_of(searchSamples.begin(), searchSamples.end(), [searchBestMove](const Sample& sample) {

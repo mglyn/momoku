@@ -4,8 +4,8 @@ param(
     [int]$Samples = 5,
     [ValidateRange(1, 100)]
     [int]$Scale = 1,
-    [ValidateRange(1, 100000000)]
-    [int]$SearchNodes = 100000,
+    [ValidateRange(1, 60000)]
+    [int]$SearchTimeMs = 1000,
     [switch]$Native
 )
 
@@ -45,5 +45,5 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-& $benchExecutable --samples $Samples --scale $Scale --search-nodes $SearchNodes
+& $benchExecutable --samples $Samples --scale $Scale --search-time-ms $SearchTimeMs
 exit $LASTEXITCODE
