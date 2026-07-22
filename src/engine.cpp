@@ -24,7 +24,7 @@ Engine::Engine() {
 	options["multipv"] = 1;
 	options["nodes_limit"] = 0;
 
-	options["Threads"] = 1;
+	options["Threads"] = std::max(1u, std::thread::hardware_concurrency());
 
 	threads.set({ options, threads, tt }, updateContext);
 	tt.resize(options["max_memory"] - 16LL * 1048576LL);
@@ -152,4 +152,6 @@ void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
 	std::cout << "TH4:" << (int)st.cntT[TH4][P2] << " ";
 	std::cout << "T5:" << (int)st.cntT[T5][P2] << " ";
 	std::cout << "\n";
+
+	std::cout << "TT hashfull: " << tt.hashfull(10) << "\n";
 }

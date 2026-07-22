@@ -2,54 +2,46 @@
     "version": 8,
     "configurePresets": [
         {
-            "name": "base",
-            "displayName": "Visual Studio Community 2022 - Base",
-            "description": "Visual Studio 17 2022 base configuration",
+            "name": "debug",
+            "displayName": "Debug - Visual Studio Community 2022 (x64)",
+            "description": "Debug build configuration for Visual Studio 17 2022 (x64 architecture)",
             "generator": "Visual Studio 17 2022",
             "toolset": "host=x64",
             "architecture": "x64",
-            "binaryDir": "${sourceDir}/build/${presetName}",
-            "environment": {
-                "LANG": "en_US.UTF-8",
-                "LC_ALL": "en_US.UTF-8"
-            },
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
             "cacheVariables": {
-                "CMAKE_INSTALL_PREFIX": "${sourceDir}/install/${presetName}",
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
                 "CMAKE_C_COMPILER": "cl.exe",
-                "CMAKE_CXX_COMPILER": "cl.exe"
-            }
-        },
-        {
-            "name": "debug",
-            "displayName": "Visual Studio Community 2022 - Debug",
-            "description": "Visual Studio 17 2022 debug configuration",
-            "inherits": "base",
-            "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug",
-                "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDebug"
+                "CMAKE_CXX_COMPILER": "cl.exe",
+                "CMAKE_BUILD_TYPE": "Debug"
             }
         },
         {
             "name": "release",
-            "displayName": "Visual Studio Community 2022 - Release",
-            "description": "Visual Studio 17 2022 release configuration",
-            "inherits": "base",
+            "displayName": "Release - Visual Studio Community 2022 (x64)",
+            "description": "Release build configuration for Visual Studio 17 2022 (x64 architecture)",
+            "generator": "Visual Studio 17 2022",
+            "toolset": "host=x64",
+            "architecture": "x64",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
-                "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/out/install/${presetName}",
+                "CMAKE_C_COMPILER": "cl.exe",
+                "CMAKE_CXX_COMPILER": "cl.exe",
+                "CMAKE_BUILD_TYPE": "Release"
             }
         }
     ],
     "buildPresets": [
         {
-            "name": "debug",
-            "displayName": "Debug",
+            "name": "debug-build",
+            "displayName": "Build Debug",
             "configurePreset": "debug",
             "configuration": "Debug"
         },
         {
-            "name": "release",
-            "displayName": "Release",
+            "name": "release-build",
+            "displayName": "Build Release",
             "configurePreset": "release",
             "configuration": "Release"
         }
