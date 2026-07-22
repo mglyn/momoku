@@ -27,8 +27,6 @@ public:
 
     void operator<<(int bonus) {
         // Make sure that bonus is in range [-D, D]
-        int pr = entry;
-
         int clampedBonus = std::clamp(bonus, -D, D);
         entry += clampedBonus - entry * std::abs(clampedBonus) / D;
 

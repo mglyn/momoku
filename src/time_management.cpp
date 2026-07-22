@@ -12,7 +12,7 @@ TimePoint TimeManagement::maximum() const { return maximumTime; }
 
 void TimeManagement::init(LimitsType& limits,
     Piece               us,
-    int                 movestogo) {
+    [[maybe_unused]] int movestogo) {
 
     // startTime is used by movetime and useNodesTime is used in elapsed calls.
     startTime = limits.startTime;

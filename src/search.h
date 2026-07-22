@@ -25,7 +25,10 @@ constexpr int threadNum = 1;
 
 struct Stack {
 	int ply;
-	Square* pv;
+	// Each search ply owns its PV buffer; recursive callers may safely read a
+	// child's line after the child search returns.
+	std::array<Square, MAX_PLY + 1> pvStorage{};
+	Square* pv = nullptr;
 	Value staticEval;
 	bool ttPv;
 	FType moveFT[2];

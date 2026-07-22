@@ -145,32 +145,30 @@ void Worker::iterative_deepening() {
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
-	Square pv[MAX_PLY + 1];
-
-	int lastBestMoveDepth = 0;
 	int lastBestScore = -VALUE_INFINITE;
 	std::vector<Square> lastBestPV = std::vector{ Square::NONE };
 
 	int  alpha, beta;
 	int  bestValue = -VALUE_INFINITE;
-	Piece  us = rootPos.side_to_move(), op = ~us;
-	double timeReduction = 1, totBestMoveChanges = 0;
-	int    delta, iterIdx = 0;
+	double totBestMoveChanges = 0;
+	int    delta;
 
-	// Allocate stack with extra size to allow access from (ss - 7) to (ss + 2):
-	// (ss - 7) is needed for update_continuation_histories(ss - 1) which accesses (ss - 6),
-	// (ss + 2) is needed for initialization of cutOffCnt.
-	Stack  stack[MAX_PLY + 1] = {};
-	Stack* ss = stack + 1;
+	// Allocate sentinels around the real search stack. Root search reads
+	// ss-2 for the improving heuristic, while continuation logic may need a
+	// larger negative prefix; ss+2 leaves room for child initialization.
+	constexpr int STACK_PREFIX = 7;
+	constexpr int STACK_SUFFIX = 2;
+	Stack  stack[MAX_PLY + STACK_PREFIX + STACK_SUFFIX] = {};
+	Stack* ss = stack + STACK_PREFIX;
 
-	for (int i = 1; i < 2; i++) {
-		(ss - i)->staticEval = staticEval(rootPos);
-	}
+	const Value rootStaticEval = staticEval(rootPos);
+	for (int i = 1; i <= 2; ++i)
+		(ss - i)->staticEval = rootStaticEval;
 
-	for (int i = 0; i < MAX_PLY; i++)
+	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
-
-	ss->pv = pv;
+		(ss + i)->pv = (ss + i)->pvStorage.data();
+	}
 
 	size_t multiPV = size_t(options["MultiPV"]);
 	multiPV = std::min(multiPV, rootMoves.size());
@@ -293,7 +291,6 @@ void Worker::iterative_deepening() {
 		else if (rootMoves[0].pv[0] != lastBestPV[0]) {
 			lastBestPV = rootMoves[0].pv;
 			lastBestScore = rootMoves[0].score;
-			lastBestMoveDepth = rootDepth;
 		}
 
 		if (!mainThread)
@@ -348,12 +345,11 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	assert(0 < depth && depth < MAX_PLY);
 	assert(!(PvNode && cutNode));
 
-	Square pv[MAX_PLY + 1];
 	const StateInfo& st = pos.st();;
 
 	Key posKey;
 	Square move, bestMove;// excludedMove;
-	Depth extension, newDepth;
+	Depth newDepth;
 	Value bestValue, value, eval; //maxValue, probCutBeta;
 	int opT5, opT;
 
@@ -363,6 +359,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + st.cntT[TH4][op];
 	bestValue = -VALUE_INFINITE;
+	if (PvNode)
+		ss->pv[0] = Square::NONE;
 
 	ValueList<Square, 32> threatsSearched;
 	ValueList<Square, 32> quietsSearched;
@@ -523,15 +521,11 @@ moves_loop:
 			main_manager()->updates.onIter({ (int)depth, move, moveCount + thisThread->pvIdx });
 		}
 
-		if (PvNode)
-			(ss + 1)->pv = nullptr;
-
 		ss->moveFT[P1] = pos.type(P1, move);
 		ss->moveFT[P2] = pos.type(P2, move);
 
 		bool trivialMove = pos.type(P1, move) == TNone && pos.type(P2, move) == TNone;
 
-		extension = 0;
 		int disop = Square::distance(st.move, move);
 		int disus = Square::distance(pos.prevst().move, move);
 		bool dispersed = disus > 4 && disop > 4;
@@ -564,9 +558,8 @@ moves_loop:
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth, true);
 		}
 
-		if (PvNode && (moveCount == 1 || value > alpha && (value < beta || rootNode))) {
+		if (PvNode && (moveCount == 1 || (value > alpha && (value < beta || rootNode)))) {
 
-			(ss + 1)->pv = pv;
 			(ss + 1)->pv[0] = Square::NONE;
 
 			// Extend move from transposition table if we are about to dive into qsearch.
@@ -728,7 +721,6 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	assert(alpha >= -VALUE_INFINITE && alpha < beta && beta <= VALUE_INFINITE);
 	assert(PvNode || (alpha == beta - 1));
 
-	Square pv[MAX_PLY + 1];
 	const StateInfo& st = pos.st();
 
 	Key   posKey;
@@ -739,10 +731,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	int opT5;
 
 	// Step 1. Initialize node
-	if (PvNode) {
-		(ss + 1)->pv = pv;
+	if (PvNode)
 		ss->pv[0] = Square::NONE;
-	}
 
 	Worker* thisThread = this;
 	Piece us = pos.side_to_move(), op = ~us;
@@ -883,15 +873,7 @@ void SearchManager::check_time(Worker& worker) {
 
 	callsCnt = 512;
 
-	static TimePoint lastInfoTime = now();
-
 	TimePoint elapsed = tm.elapsed_time() + 5;
-	TimePoint tick = worker.limits.startTime + elapsed;
-
-	/*if (tick - lastInfoTime >= 500) {
-		lastInfoTime = tick;
-		PrintTest();
-	}*/
 
 	const bool nodeLimitReached = worker.limits.nodes
 		&& worker.threads.nodes_searched() >= worker.limits.nodes;
@@ -909,12 +891,11 @@ void SearchManager::check_time(Worker& worker) {
 
 void SearchManager::pv(const Worker& worker,
 	const ThreadPool& threads,
-	const TranspositionTable& tt,
+	const TranspositionTable&,
 	Depth                     depth) const {
 
 	const auto  nodes = threads.nodes_searched();
 	const auto& rootMoves = worker.rootMoves;
-	const auto& pos = worker.rootPos;
 	size_t      pvIdx = worker.pvIdx;
 	size_t      multiPV = std::min(size_t(worker.options["MultiPV"]), rootMoves.size());
 
