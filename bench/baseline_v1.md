@@ -1,4 +1,8 @@
-# Momoku Bench v1 Baseline
+# Momoku Bench v1 Baseline (Historical Fixed-Node Search)
+
+This is the historical fixed-100,000-node search baseline. It is retained for
+reference only; use `baseline_v2.md` for the current one-second timed-search
+metric.
 
 This is a local comparison baseline, not a cross-machine performance target.
 Repeat it with the same CPU power mode, compiler, flags, Hash size, and thread
