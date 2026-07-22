@@ -9,12 +9,10 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
-#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <vector>
 
 class EngineTestAccess {
@@ -118,37 +116,60 @@ void test_transposition_table_probe_and_cluster() {
     check(writtenData.bound == BOUND_EXACT && writtenData.is_pv,
           "TT bound/PV fields differ after write");
 
-    // Find three keys with different low 16 bits in one cluster. They must all
-    // coexist, because a cluster has exactly three entries.
-    const TTEntry* const bucket = table.first_entry(key);
-    std::vector<Key> keys{ key };
-    std::set<uint16_t> lowKeys{ uint16_t(key) };
-    PRNG rng(0xC0FFEE1234ULL);
-    for (int attempts = 0; keys.size() < 3 && attempts < 2'000'000; ++attempts) {
-        const Key candidate = rng.rand<Key>();
-        if (uint16_t(candidate) == 0 || lowKeys.contains(uint16_t(candidate)))
-            continue;
-        if (table.first_entry(candidate) == bucket) {
-            keys.push_back(candidate);
-            lowKeys.insert(uint16_t(candidate));
-        }
-    }
-    check(keys.size() == 3, "failed to construct a three-entry TT cluster fixture");
+    // A shallow non-exact replacement for the same key must keep the deeper
+    // entry's score data while still refreshing an available move.
+    unusedWriter.write(key, 71, false, BOUND_LOWER, 1, Square(6, 6), 99, table.generation());
+    auto [preservedHit, preservedData, preservedWriter] = table.probe(key);
+    check(preservedHit && preservedData.move == Square(6, 6),
+          "TT shallow same-key write did not refresh the move");
+    check(preservedData.value == 137 && preservedData.eval == -21 && preservedData.depth == 9
+          && preservedData.bound == BOUND_EXACT && preservedData.is_pv,
+          "TT shallow same-key write overwrote a deeper exact entry");
 
-    for (std::size_t index = 1; index < keys.size(); ++index) {
-        auto [hit, data, writer] = table.probe(keys[index]);
-        check(!hit, "fresh key in TT cluster unexpectedly hits");
-        writer.write(keys[index], Value(200 + index), false, BOUND_LOWER, 5 + int(index),
-                     Square(int(index), int(index + 1)), Value(-30 - int(index)), table.generation());
+    // Exact entries take precedence even when they are shallower.
+    preservedWriter.write(key, 42, false, BOUND_EXACT, 2, Square(5, 5), 7, table.generation());
+    auto [exactHit, exactData, exactWriter] = table.probe(key);
+    check(exactHit && exactData.move == Square(5, 5) && exactData.value == 42
+          && exactData.eval == 7 && exactData.depth == 2 && exactData.bound == BOUND_EXACT
+          && !exactData.is_pv,
+          "TT exact same-key write did not replace the entry");
+
+    // A one-cluster table makes the collision/replacement contract fully
+    // deterministic, without a probabilistic key search against a 16 MiB TT.
+    // Cluster is deliberately a 32-byte cache-line-sized unit in tt.cpp.
+    TranspositionTable collisionTable;
+    collisionTable.resize(32);
+    const std::array<Key, 4> keys{
+        0x1111111111110001ULL,
+        0x2222222222220002ULL,
+        0x3333333333330003ULL,
+        0x4444444444440004ULL,
+    };
+
+    // Refill the three slots with strictly increasing depths. The shallowest
+    // key must be the deterministic victim of the next collision.
+    const std::array<int, 3> depths{ 5, 10, 15 };
+    for (std::size_t index = 0; index < 3; ++index) {
+        auto [hit, data, writer] = collisionTable.probe(keys[index]);
+        check(!hit, "fresh key in TT collision fixture unexpectedly hits");
+        writer.write(keys[index], Value(200 + index), false, BOUND_LOWER, depths[index],
+                     Square(int(index), int(index + 1)), Value(-30 - int(index)), collisionTable.generation());
     }
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        auto [hit, data, writer] = table.probe(keys[index]);
+
+    auto [replacementHit, replacementData, replacementWriter] = collisionTable.probe(keys[3]);
+    check(!replacementHit, "fourth key in a full TT cluster unexpectedly hits");
+    replacementWriter.write(keys[3], 303, false, BOUND_LOWER, 20, Square(3, 4), -33, collisionTable.generation());
+
+    auto [evictedHit, evictedData, evictedWriter] = collisionTable.probe(keys[0]);
+    check(!evictedHit, "TT collision did not evict the shallowest same-age entry");
+    for (std::size_t index = 1; index < keys.size(); ++index) {
+        auto [hit, data, writer] = collisionTable.probe(keys[index]);
         check(hit, "TT cluster lost a freshly written entry");
     }
 
-    table.new_search();
-    auto [agedHit, agedData, agedWriter] = table.probe(key);
-    check(agedHit && agedData.move == Square(7, 7), "TT generation advance erased a live entry");
+    collisionTable.new_search();
+    auto [agedHit, agedData, agedWriter] = collisionTable.probe(keys[3]);
+    check(agedHit && agedData.move == Square(3, 4), "TT generation advance erased a live entry");
 
     table.clear();
     auto [clearedHit, clearedData, clearedWriter] = table.probe(key);
