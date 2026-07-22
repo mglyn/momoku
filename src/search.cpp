@@ -792,6 +792,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	// Step 4. Static evaluation of the position
 
 	if (opT5) {
+		ss->staticEval = staticEval(pos);
 		bestValue = -VALUE_INFINITE;
 	}
 	else {
@@ -805,7 +806,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				bestValue = ttData.value;
 		}
 		else {
-			ss->staticEval = bestValue = staticEval(pos) + (nodes & 3); // rand;
+			ss->staticEval = bestValue = staticEval(pos);
 		}
 
 		// Stand pat. Return immediately if static value is at least beta

@@ -105,7 +105,8 @@ namespace Eval {
 	};
 
 	Line decodeLine(uint64_t code) {	
-		return codeToLineID[(code >> 2) & 0b1111111100000000 | code & 0b11111111];
+		const uint64_t compactCode = ((code >> 2) & 0b1111111100000000) | (code & 0b11111111);
+		return codeToLineID[compactCode];
 	}
 	CombPattern decodeComb(int l1, int l2, int l3, int l4) {
 		return code4ToCombPat[l1][l2][l3][l4];

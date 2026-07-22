@@ -11,8 +11,8 @@
 
 namespace {
 
-constexpr int MIN_BOARD_SIZE = 5;
-constexpr int MAX_BOARD_SIZE = MAX_GAME_LENGTH;
+constexpr int MIN_BOARD_SIZE = RULE_BOARD_SIZE;
+constexpr int MAX_BOARD_SIZE = RULE_BOARD_SIZE;
 constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
 constexpr size_t MIN_HASH_MB = 16;
 constexpr size_t MAX_HASH_MB = 8192;

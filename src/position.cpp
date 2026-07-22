@@ -46,7 +46,8 @@ void Position::and2Bits(PieceCode k, Square sq) {
 
 //set empty board
 Position::Position(int gameSize) {
-	_gameSize = gameSize;
+	assert(gameSize == RULE_BOARD_SIZE);
+	_gameSize = RULE_BOARD_SIZE;
 
 	_cntMove = 0;
 	_side_to_move = P1;
@@ -170,11 +171,17 @@ constexpr static void updateRange(Range& rg, const Range& _rg, Square sq, int le
 }
 
 void Position::make_move(Square sq) {
+	assert(_cntMove < _gameSize * _gameSize);
+	assert(!notin(sq));
+	assert(content[sq] == Empty);
 
-	std::memcpy(_st + _cntMove + 1, _st + _cntMove, offsetof(StateInfo, move));
-
-	_st[_cntMove + 1].key = _st[_cntMove].key ^ Zobrist[_side_to_move][sq];
-	updateRange(_st[_cntMove + 1].range, _st[_cntMove].range, sq, _gameSize);
+	const StateInfo& previous = _st[_cntMove];
+	StateInfo& next = _st[_cntMove + 1];
+	std::memcpy(next.cntT, previous.cntT, sizeof(next.cntT));
+	next.valueP1 = previous.valueP1;
+	next.T5Square = previous.T5Square;
+	next.key = previous.key ^ Zobrist[_side_to_move][sq];
+	updateRange(next.range, previous.range, sq, _gameSize);
 
 	Unit* ic = &unitsCache[_cntMove][0];
 
@@ -232,6 +239,19 @@ void Position::make_move(Square sq) {
 		}
 	}
 	_side_to_move = ~_side_to_move;
+
+#ifndef NDEBUG
+	// T5Square is a witness cache for the normal single-T5 defense path.
+	// checkMate() consumes neither it when we have a T5 nor when the opponent
+	// has multiple T5s; keep the hot release path scan-free and verify only the
+	// cache contract that the picker can actually consume.
+	const Piece us = _side_to_move;
+	const Piece opponent = ~us;
+	if (st.cntT[T5][us] == 0 && st.cntT[T5][opponent] == 1) {
+		assert(!notin(st.T5Square) && content[st.T5Square] == Empty
+			&& units[st.T5Square].cp[opponent].type == T5);
+	}
+#endif
 }
 
 void Position::undo() {
