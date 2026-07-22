@@ -1,5 +1,6 @@
 #include "../../engine.h"
 
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <iostream>
@@ -21,6 +22,12 @@ constexpr size_t MAX_MULTIPV = 64;
 
 void info_string(const std::string& message) {
 	std::cout << "info string " << message << std::endl;
+}
+
+bool command_with_arguments(std::string_view line, std::string_view command) {
+	return line == command
+		|| (line.starts_with(command) && line.size() > command.size()
+			&& std::isspace(static_cast<unsigned char>(line[command.size()])));
 }
 
 template <typename T>
@@ -248,13 +255,13 @@ int main() {
 			moves.clear();
 			engine.search_clear();
 		}
-		else if (line.rfind("setoption", 0) == 0) {
+		else if (command_with_arguments(line, "setoption")) {
 			std::string name;
 			std::string value;
 			if (!parse_setoption(line, name, value) || !set_option(engine, boardSize, name, value))
 				info_string("invalid option: " + line);
 		}
-		else if (line.rfind("position", 0) == 0) {
+		else if (command_with_arguments(line, "position")) {
 			std::vector<Square> parsedMoves;
 			std::string error;
 			if (!parse_position(line, boardSize, parsedMoves, error))
@@ -262,7 +269,7 @@ int main() {
 			else
 				moves = std::move(parsedMoves);
 		}
-		else if (line.rfind("go", 0) == 0) {
+		else if (command_with_arguments(line, "go")) {
 			GoLimits limits;
 			std::string error;
 			if (!parse_go(line, limits, error)) {
