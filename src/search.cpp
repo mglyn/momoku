@@ -87,7 +87,16 @@ void Worker::start_searching() {
 
 	if (rootMoves.empty()) {
 		rootMoves.emplace_back(Square::NONE);
-		main_manager()->updates.onUpdateNoMoves({ 0, -VALUE_MATE });
+		// A full board is a draw, not a failed tactical search.  Keep the
+		// terminal result in RootMove too so the final bestmove callback and
+		// any protocol consumer see the same score as the short update.
+		const Value terminalScore = rootPos.full() ? VALUE_DRAW : -VALUE_MATE;
+		RootMove& terminalMove = rootMoves.front();
+		terminalMove.score = terminalScore;
+		terminalMove.previousScore = terminalScore;
+		terminalMove.averageScore = terminalScore;
+		terminalMove.uciScore = terminalScore;
+		main_manager()->updates.onUpdateNoMoves({ 0, terminalScore });
 	}
 	else {
 		threads.start_searching();  // start non-main threads

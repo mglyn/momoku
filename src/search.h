@@ -203,6 +203,7 @@ class Worker {
 
 	friend class ThreadPool;
 	friend class SearchManager;
+	friend class EngineTestAccess;
 public:
 	Worker(SharedState&, std::unique_ptr<ISearchManager>, size_t);
 
