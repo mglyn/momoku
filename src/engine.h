@@ -8,6 +8,7 @@
 
 #include <vector>
 #include <map>
+#include <cstddef>
 
 class Options {
 	struct CaseInsensitiveCompare;
@@ -34,6 +35,7 @@ class Engine {
 public:
 
 	Engine();
+	explicit Engine(std::size_t initialHashBytes);
 
 	// Cannot be movable due to components holding backreferences to fields
 	Engine(const Engine&) = delete;
@@ -63,6 +65,7 @@ public:
 
 	// utility functions
 	int get_hashfull(int maxAge = 0) const;
+	uint64_t nodes_searched() const;
 
 	bool set_options(std::string option, size_t value);
 

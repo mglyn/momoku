@@ -47,6 +47,7 @@ void Position::and2Bits(PieceCode k, Square sq) {
 //set empty board
 Position::Position(int gameSize) {
 	assert(gameSize == RULE_BOARD_SIZE);
+	(void)gameSize;
 	_gameSize = RULE_BOARD_SIZE;
 
 	_cntMove = 0;

@@ -24,11 +24,13 @@ int64_t& Options::operator[](const std::string& name) {
 	return optionsMap[name];
 }
 
-Engine::Engine() {
+Engine::Engine() : Engine(DEFAULT_HASH_BYTES) {}
+
+Engine::Engine(std::size_t initialHashBytes) {
 
 	options["timeout_turn"] = 1000;		//- time limit for each move(milliseconds, 0 = play as fast as possible)
 	options["timeout_match"] = 0;		//- time limit of a whole match(milliseconds, 0 = no limit)
-	options["max_memory"] = DEFAULT_HASH_BYTES;		//- transposition-table memory limit in bytes
+	options["max_memory"] = normalized_hash_bytes(initialHashBytes);		//- transposition-table memory limit in bytes
 	options["time_left"] = 0;			//- remaining time limit of a whole match(milliseconds)
 	options["game_type"] = 0;			//- 0 = opponent is human, 1 = opponent is brain, 2 = tournament, 3 = network tournament
 	options["rule"] = 0;				//- bitmask or sum of 1 = exactly five in a row win, 2 = continuous game, 4 = renju, 8 = caro
@@ -109,6 +111,8 @@ void Engine::set_on_bestmove(std::function<void(const std::vector<RootMove>&)>&&
 }
 
 int Engine::get_hashfull(int maxAge) const { return tt.hashfull(maxAge); }
+
+uint64_t Engine::nodes_searched() const { return threads.nodes_searched(); }
 
 
 void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {

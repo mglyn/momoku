@@ -32,6 +32,10 @@ target_sources(momoku_core PRIVATE
     src/tt.cpp
 )
 
+target_include_directories(momoku_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
 target_compile_definitions(momoku_core PRIVATE
     NOMINMAX
 )
@@ -60,6 +64,20 @@ if(BUILD_TESTING)
     target_link_libraries(momoku_position_tests PRIVATE momoku_core)
     target_compile_definitions(momoku_position_tests PRIVATE MOMOKU_TESTING)
     add_test(NAME momoku.position COMMAND momoku_position_tests)
+
+    add_executable(momoku_search_tests
+        tests/search_tests.cpp
+    )
+    target_link_libraries(momoku_search_tests PRIVATE momoku_core)
+    add_test(NAME momoku.search COMMAND momoku_search_tests)
+endif()
+
+option(MOMOKU_BUILD_BENCH "Build the local performance benchmark" OFF)
+if(MOMOKU_BUILD_BENCH)
+    add_executable(momoku_bench
+        bench/bench.cpp
+    )
+    target_link_libraries(momoku_bench PRIVATE momoku_core)
 endif()
 
 # Release is the artifact consumed by the independent desktop UI.  Keep it at
