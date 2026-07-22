@@ -1,10 +1,8 @@
-﻿#ifndef TIME
-#define TIME
+#ifndef TIME_MANAGEMENT
+#define TIME_MANAGEMENT
 
 #include "common.h"
 #include "misc.h"
-
-#include <chrono>
 
 struct LimitsType;
 
@@ -15,11 +13,12 @@ class TimeManagement {
 
 public:
 	void init(LimitsType& limits,
-		Piece               us,
-		int                 movestogo);
+		Piece us,
+		int movestogo);
 
 	TimePoint optimum() const;
 	TimePoint maximum() const;
 	TimePoint elapsed_time() const { return now() - startTime; };
 };
+
 #endif

@@ -42,6 +42,10 @@ MovePicker::MovePicker(
 }
 
 Square MovePicker::nextMove() {
+	auto cmp = [](const ExtMove& a, const ExtMove& b) {
+		return a.val < b.val;
+	};
+
 	switch (stage) {
 
 	case M_main_tt:
@@ -55,9 +59,6 @@ Square MovePicker::nextMove() {
 
 		genMove();
 		extraScore();
-		auto cmp = [](const ExtMove& a, const ExtMove& b) {
-			return a.val < b.val;
-			};
 		//insertionSort(cur, end, cmp);
 
 		stage++;

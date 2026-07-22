@@ -2,6 +2,7 @@
 #define MISC
 
 #include <xmmintrin.h>
+#include <chrono>
 #include <cstdint>
 #include <sstream>
 #include <string>

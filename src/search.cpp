@@ -191,7 +191,7 @@ void Worker::iterative_deepening() {
 
 		// MultiPV loop. We perform a full root search for each PV line
 		for (pvIdx = 0; pvIdx < multiPV; ++pvIdx) {
-			// Reset UCI info selDepth for each depth and each PV line
+			// Reset protocol selDepth for each depth and each PV line
 			selDepth = 0;
 
 			// Reset aspiration window starting size
@@ -229,7 +229,7 @@ void Worker::iterative_deepening() {
 					break;
 
 				// When failing high/low give some update before a re-search. To avoid
-				// excessive output that could hang GUIs, only start at nodes > 10M
+				// excessive output that could congest protocol clients, only start at nodes > 10M
 				// (rather than depth N, which can be reached quickly)
 				if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta))
 					main_manager()->pv(*this, threads, tt, rootDepth);
@@ -255,7 +255,7 @@ void Worker::iterative_deepening() {
 				assert(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
 			}
 
-			// Sort the PV lines searched so far and update the GUI
+			// Sort the PV lines searched so far and publish a protocol update
 			std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
 
 			if (mainThread
@@ -308,7 +308,8 @@ void Worker::iterative_deepening() {
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
 			// Stop the search if we have exceeded the totalTime
-			if (elapsed_time() > limits.movetime || (limits.nodes && nodes > limits.nodes))
+			if ((limits.movetime && elapsed_time() > limits.movetime)
+				|| (limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}
 	}
@@ -370,7 +371,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if (is_mainthread())
 		main_manager()->check_time(*thisThread);
 
-	// Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
+	// Used to send selDepth info to protocol clients (selDepth counts from 1, ply from 0)
 	if (PvNode && thisThread->selDepth < ss->ply + 1)
 		thisThread->selDepth = ss->ply + 1;
 
@@ -750,7 +751,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	bestMove = Square::NONE;
 	moveCount = 0;
 
-	// Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
+	// Used to send selDepth info to protocol clients (selDepth counts from 1, ply from 0)
 	if (PvNode && thisThread->selDepth < ss->ply + 1)
 		thisThread->selDepth = ss->ply + 1;
 
@@ -891,12 +892,16 @@ void SearchManager::check_time(Worker& worker) {
 		PrintTest();
 	}*/
 
+	const bool nodeLimitReached = worker.limits.nodes
+		&& worker.threads.nodes_searched() >= worker.limits.nodes;
+
 	if (
 		// Later we rely on the fact that we can at least use the mainthread previous
 		// root-search score and PV in a multithreaded environment to prove mated-in scores.
-		worker.completedDepth >= 1
-		&& ((worker.limits.use_time_management() && (elapsed > tm.maximum()))
-			|| (worker.limits.movetime && elapsed >= worker.limits.movetime))) {
+		(nodeLimitReached
+			|| (worker.completedDepth >= 1
+				&& ((worker.limits.use_time_management() && (elapsed > tm.maximum()))
+					|| (worker.limits.movetime && elapsed >= worker.limits.movetime))))) {
 		worker.threads.stop = worker.threads.abortedSearch = true;
 	}
 }
