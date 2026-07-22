@@ -9,6 +9,8 @@
 
 #include "eval.h"
 
+class PositionTestAccess;
+
 struct Range {
 	int x1 = 32, y1 = 32, x2 = -1, y2 = -1;
 	constexpr int area() const { return (x2 - x1 + 1) * (y2 - y1 + 1); }
@@ -28,7 +30,7 @@ struct StateInfo {
 
 	// Copied when making a move //////////////////
 	uint8_t cntT[FTYPE_NUM][SIDE_NUM] = {};
-	int16_t valueP1 = 0;
+	int32_t valueP1 = 0;
 	Square T5Square;
 
 	// Not copied when making a move (will be recomputed anyhow)
@@ -38,6 +40,8 @@ struct StateInfo {
 };
 
 class Position {
+	friend class PositionTestAccess;
+
 	int		_gameSize;
 	int		_cntMove;
 	Piece	_side_to_move;
@@ -60,7 +64,7 @@ class Position {
 	StateInfo* _st;
 
 public:
-	Position(int gameSize = 15);
+	Position(int gameSize = RULE_BOARD_SIZE);
 	Position(const Position&);
 	Position& operator=(const Position&);
 	~Position() { 

@@ -67,7 +67,8 @@ constexpr int MAX_PLY = 250;
 constexpr int BOARD_LENGTH = 32;
 constexpr int BOARD_SIZE = BOARD_LENGTH * BOARD_LENGTH;
 constexpr int BOARD_BOUNDARY = 5;
-constexpr int MAX_GAME_LENGTH = 20;
+constexpr int RULE_BOARD_SIZE = 15;
+constexpr int MAX_GAME_LENGTH = RULE_BOARD_SIZE;
 constexpr int MAX_MOVE = MAX_GAME_LENGTH * MAX_GAME_LENGTH + 1;
 
 constexpr int CAND_RANGE = 2;

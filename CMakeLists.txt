@@ -8,6 +8,8 @@ endif()
 
 project(momoku VERSION 0.0.1 LANGUAGES CXX)
 
+include(CTest)
+
 # Generate compile_commands.json for IDE IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -50,6 +52,15 @@ add_executable(momoku
     src/interface/uci/uci.cpp
 )
 target_link_libraries(momoku PRIVATE momoku_core)
+
+if(BUILD_TESTING)
+    add_executable(momoku_position_tests
+        tests/position_tests.cpp
+    )
+    target_link_libraries(momoku_position_tests PRIVATE momoku_core)
+    target_compile_definitions(momoku_position_tests PRIVATE MOMOKU_TESTING)
+    add_test(NAME momoku.position COMMAND momoku_position_tests)
+endif()
 
 # Release is the artifact consumed by the independent desktop UI.  Keep it at
 # the engine repository root so users do not need to know a generator-specific

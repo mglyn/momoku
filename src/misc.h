@@ -10,7 +10,7 @@
 #include <iostream>
 
 template<class T, int len>
-constexpr int arrLen(T(&x)[len]) { return len; }
+constexpr int arrLen(T(&)[len]) { return len; }
 
 template<typename T, std::size_t MaxSize>
 class ValueList {

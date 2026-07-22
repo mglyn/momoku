@@ -116,14 +116,24 @@ void MovePicker::genMove() {
 		}
 	}
 
-	else if (st.cntT[T5][op]) {
-		if (pos.type(op, st.T5Square) == T5 && pos[st.T5Square] == Empty && st.T5Square != ttMove)
-			*end++ = ExtMove(st.T5Square);
-		else {
+	else if (const int opponentT5Count = st.cntT[T5][op]; opponentT5Count) {
+		const bool cachedT5 = pos.type(op, st.T5Square) == T5 && pos[st.T5Square] == Empty;
+		bool scanForT5 = !cachedT5;
+
+		if (cachedT5) {
+			if (st.T5Square != ttMove)
+				*end++ = ExtMove(st.T5Square);
+			else
+				// ttMove was already returned in M_main_tt. For the normal one-T5
+				// contract there is nothing else to generate.
+				scanForT5 = opponentT5Count > 1;
+		}
+
+		if (scanForT5) {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && st.T5Square != ttMove) {
-						*end++ = ExtMove(st.T5Square);
+					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove) {
+						*end++ = ExtMove(sq);
 					}
 				}
 			}
@@ -165,10 +175,8 @@ void MovePicker::genMove() {
 void MovePicker::genVCFMove() {
 
 	Piece us = pos.side_to_move(), op = ~us;
-	const StateInfo& prevst = pos.prevst();
 	const StateInfo& st = pos.st();
 
-	Square vlastMove = prevst.move;
 	Square lastMove = st.move;
 
 	[[unlikely]] if (lastMove == Square::NONE)

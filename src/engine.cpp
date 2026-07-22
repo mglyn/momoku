@@ -1,7 +1,6 @@
 ﻿#include "engine.h"
 
 #include <algorithm>
-#include <thread>
 
 namespace {
 constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
@@ -38,7 +37,9 @@ Engine::Engine() {
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
 
-	options["Threads"] = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, MAX_THREADS);
+	// A single thread is the deterministic baseline for correctness tests and
+	// bench signatures. Users can still opt into parallel search through UCI.
+	options["Threads"] = 1;
 
 	threads.set({ options, threads, tt }, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
