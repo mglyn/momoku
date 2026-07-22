@@ -6,7 +6,7 @@ if(WIN32)
     set(ENV{LC_ALL} "en_US.UTF-8")
 endif()
 
-project(momoku LANGUAGES CXX)
+project(momoku VERSION 0.0.1 LANGUAGES CXX)
 
 # Generate compile_commands.json for IDE IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -50,3 +50,11 @@ add_executable(momoku
     src/interface/uci/uci.cpp
 )
 target_link_libraries(momoku PRIVATE momoku_core)
+
+# Release is the artifact consumed by the independent desktop UI.  Keep it at
+# the engine repository root so users do not need to know a generator-specific
+# build-directory layout.
+set_target_properties(momoku PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_alpha_release"
+)
