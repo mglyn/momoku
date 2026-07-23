@@ -53,7 +53,7 @@ endif()
 
 # ---- UCI-like Gomoku protocol engine ----
 add_executable(momoku
-    src/interface/uci/uci.cpp
+    src/uci.cpp
 )
 target_link_libraries(momoku PRIVATE momoku_core)
 

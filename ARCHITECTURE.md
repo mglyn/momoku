@@ -6,7 +6,7 @@ Momoku 是一个无界面的五子棋搜索引擎。它只通过标准输入和�
 协议客户端 / 独立 UI / 实验框架
               │ stdin / stdout
               ▼
-        src/interface/uci/uci.cpp
+        src/uci.cpp
               │
               ▼
           Engine facade
@@ -24,7 +24,7 @@ Momoku 是一个无界面的五子棋搜索引擎。它只通过标准输入和�
 - `src/threads.*`：根节点并行搜索及线程生命周期。
 - `src/tt.*`：共享置换表。
 - `src/engine.*`：供协议层调用的门面，持有 Options、线程池与 TT。
-- `src/interface/uci/uci.cpp`：唯一可执行入口，负责协议解析、输入验证和搜索回调输出。
+- `src/uci.cpp`：唯一可执行入口，负责协议解析、输入验证和搜索回调输出。
 
 ## 协议
 
