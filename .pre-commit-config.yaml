@@ -1,0 +1,30 @@
+# Development validation is deliberately manual. Run it over the whole working
+# tree with: python -m pre_commit run --all-files --hook-stage manual
+default_stages: [manual]
+fail_fast: true
+
+repos:
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: v22.1.8
+    hooks:
+      - id: clang-format
+        files: \.(c|cc|cpp|cxx|h|hh|hpp|hxx)$
+        exclude: ^build/
+
+  - repo: local
+    hooks:
+      - id: momoku-regression-tests
+        name: momoku regression tests
+        entry: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-precommit-tests.ps1
+        language: system
+        pass_filenames: false
+        files: ^(src/|tests/|CMakeLists\.txt|scripts/run-(position|search)-tests\.ps1|scripts/run-precommit-tests\.ps1)
+        require_serial: true
+
+      - id: momoku-versioned-build
+        name: momoku version bump and artifacts
+        entry: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bump-version-and-build.ps1
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true

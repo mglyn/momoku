@@ -1,12 +1,18 @@
 cmake_minimum_required(VERSION 3.21)
 
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MOMOKU_VERSION)
+string(STRIP "${MOMOKU_VERSION}" MOMOKU_VERSION)
+if(NOT MOMOKU_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must use MAJOR.MINOR.PATCH format, got '${MOMOKU_VERSION}'")
+endif()
+
 # Force English output to avoid encoding issues
 if(WIN32)
     set(ENV{LANG} "en_US.UTF-8")
     set(ENV{LC_ALL} "en_US.UTF-8")
 endif()
 
-project(momoku VERSION 0.0.1 LANGUAGES CXX)
+project(momoku VERSION "${MOMOKU_VERSION}" LANGUAGES CXX)
 
 include(CTest)
 
@@ -80,10 +86,11 @@ if(MOMOKU_BUILD_BENCH)
     target_link_libraries(momoku_bench PRIVATE momoku_core)
 endif()
 
-# Release is the artifact consumed by the independent desktop UI.  Keep it at
-# the engine repository root so users do not need to know a generator-specific
-# build-directory layout.
+# Keep distributable engine artifacts outside generator-specific CMake trees.
+set(MOMOKU_ARTIFACT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build")
 set_target_properties(momoku PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/release"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/debug"
     OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_alpha_release"
+    OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_alpha_debug"
 )
