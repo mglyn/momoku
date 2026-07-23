@@ -17,14 +17,13 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "move.h"
-#include "search.h"
 #include "misc.h"
+#include "search.h"
 
-template <typename Comparator>
-void insertionSort(ExtMove* cur, ExtMove* end, Comparator comp) {
+template <typename Comparator> void insertionSort(ExtMove* cur, ExtMove* end, Comparator comp) {
 
-	for (ExtMove* sortedEnd = cur, *p = cur + 1; p < end; ++p) {
-		ExtMove tmp = *p, * q;
+	for (ExtMove *sortedEnd = cur, *p = cur + 1; p < end; ++p) {
+		ExtMove tmp = *p, *q;
 		*p = *++sortedEnd;
 		for (q = sortedEnd; q != cur && comp(*(q - 1), tmp); --q)
 			*q = *(q - 1);
@@ -42,17 +41,9 @@ enum MoveStage {
 	M_VCF,
 };
 
-MovePicker::MovePicker(
-	PickerMod mod,
-	const Position& pos,
-	const MainHistory* mh,
-	const CounterMoveHistory* ch,
-	Square ttMove) :
-	pos(pos),
-	mainHistory(mh),
-	counterMoveHistory(ch),
-	ttMove(ttMove),
-	cur(moves), end(moves) {
+MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
+					   Square ttMove)
+	: pos(pos), mainHistory(mh), counterMoveHistory(ch), ttMove(ttMove), cur(moves), end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	bool ttValid = ttMove.is_ok() && pos[ttMove] == Empty;
@@ -60,9 +51,7 @@ MovePicker::MovePicker(
 }
 
 Square MovePicker::nextMove() {
-	auto cmp = [](const ExtMove& a, const ExtMove& b) {
-		return a.val < b.val;
-	};
+	auto cmp = [](const ExtMove& a, const ExtMove& b) { return a.val < b.val; };
 
 	switch (stage) {
 
@@ -77,7 +66,7 @@ Square MovePicker::nextMove() {
 
 		genMove();
 		extraScore();
-		//insertionSort(cur, end, cmp);
+		// insertionSort(cur, end, cmp);
 
 		stage++;
 		[[fallthrough]];
@@ -102,7 +91,7 @@ Square MovePicker::nextMove() {
 
 	case M_VCF:
 
-		//select best move and sort
+		// select best move and sort
 		if (cur < end) {
 			std::swap(*std::max_element(cur, end, cmp), *cur);
 			return (*cur++).sq;
@@ -120,7 +109,7 @@ void MovePicker::genMove() {
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
 
-	[[unlikely]] if (pos.cntMove() == 0) { //first move
+	[[unlikely]] if (pos.cntMove() == 0) { // first move
 		if (Square sq(pos.gameSize() / 2, pos.gameSize() / 2); sq != ttMove)
 			*end++ = ExtMove(sq);
 	}
@@ -170,9 +159,10 @@ void MovePicker::genMove() {
 	else if (st.cntT[TH4][op]) {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j); (pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
+				if (Square sq(i, j);
+					(pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
 					int score = pos.value(us, sq) + pos.value(op, sq);
-					*end++ = ExtMove(sq, score);/////////
+					*end++ = ExtMove(sq, score); /////////
 				}
 			}
 		}
@@ -183,7 +173,7 @@ void MovePicker::genMove() {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty && sq != ttMove) {
 					int score = pos.value(us, sq) + pos.value(op, sq);
-					*end++ = ExtMove(sq, score);///////////
+					*end++ = ExtMove(sq, score); ///////////
 				}
 			}
 		}
@@ -218,7 +208,7 @@ void MovePicker::genVCFMove() {
 	else {
 		constexpr int len = arrLen(EXPAND_L4);
 		for (int i = 0; i < len; i++) {
-			if (Square sq{ lastMove + EXPAND_L4[i] }; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove ) {
+			if (Square sq{lastMove + EXPAND_L4[i]}; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove) {
 				*end++ = ExtMove(sq, pos.value(us, sq) + pos.value(op, sq));
 			}
 		}
@@ -251,15 +241,13 @@ void MovePicker::extraScore() {
 	}
 }
 
-
-
 std::vector<Square> genRootMove(const Position& pos) { //?????
 
 	std::vector<Square> moves;
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
 
-	if (pos.cntMove() == 0) { //first move
+	if (pos.cntMove() == 0) { // first move
 		moves.push_back(Square(pos.gameSize() / 2, pos.gameSize() / 2));
 	}
 

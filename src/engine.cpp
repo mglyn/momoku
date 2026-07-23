@@ -29,9 +29,11 @@ constexpr size_t MAX_THREADS = 128;
 size_t normalized_hash_bytes(size_t bytes) {
 	return std::max(bytes, MIN_HASH_BYTES);
 }
-}
+} // namespace
 
-std::size_t Options::count(const std::string& name) const { return optionsMap.count(name); }
+std::size_t Options::count(const std::string& name) const {
+	return optionsMap.count(name);
+}
 
 int64_t Options::operator[](const std::string& name) const {
 	auto it = optionsMap.find(name);
@@ -46,14 +48,14 @@ Engine::Engine() : Engine(DEFAULT_HASH_BYTES) {}
 
 Engine::Engine(std::size_t initialHashBytes) {
 
-	options["timeout_turn"] = 1000;		//- time limit for each move(milliseconds, 0 = play as fast as possible)
-	options["timeout_match"] = 0;		//- time limit of a whole match(milliseconds, 0 = no limit)
-	options["max_memory"] = normalized_hash_bytes(initialHashBytes);		//- transposition-table memory limit in bytes
-	options["time_left"] = 0;			//- remaining time limit of a whole match(milliseconds)
-	options["game_type"] = 0;			//- 0 = opponent is human, 1 = opponent is brain, 2 = tournament, 3 = network tournament
-	options["rule"] = 0;				//- bitmask or sum of 1 = exactly five in a row win, 2 = continuous game, 4 = renju, 8 = caro
-	//options["evaluate"]				//- coordinates X, Y representing current position of the mouse cursor
-	//options["folder"]					//- folder for persistent files
+	options["timeout_turn"] = 1000; //- time limit for each move(milliseconds, 0 = play as fast as possible)
+	options["timeout_match"] = 0;	//- time limit of a whole match(milliseconds, 0 = no limit)
+	options["max_memory"] = normalized_hash_bytes(initialHashBytes); //- transposition-table memory limit in bytes
+	options["time_left"] = 0; //- remaining time limit of a whole match(milliseconds)
+	options["game_type"] = 0; //- 0 = opponent is human, 1 = opponent is brain, 2 = tournament, 3 = network tournament
+	options["rule"] = 0; //- bitmask or sum of 1 = exactly five in a row win, 2 = continuous game, 4 = renju, 8 = caro
+	// options["evaluate"]				//- coordinates X, Y representing current position of the mouse cursor
+	// options["folder"]					//- folder for persistent files
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
 
@@ -61,7 +63,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 	// bench signatures. Users can still opt into parallel search through UCI.
 	options["Threads"] = 1;
 
-	threads.set({ options, threads, tt }, updateContext);
+	threads.set({options, threads, tt}, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
 }
 
@@ -73,13 +75,13 @@ bool Engine::set_options(std::string option, size_t value) {
 		threads.wait_for_search_finished();
 
 		if (option == "Threads")
-			threads.set({ options, threads, tt }, updateContext);
+			threads.set({options, threads, tt}, updateContext);
 		if (option == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
 		}
 		return true;
-	}
-	else return false;
+	} else
+		return false;
 }
 
 const Options& Engine::get_options() const {
@@ -101,7 +103,9 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	threads.start_thinking(pos, limits);
 }
 
-void Engine::stop() { threads.stop = true; }
+void Engine::stop() {
+	threads.stop = true;
+}
 
 void Engine::search_clear() {
 	wait_for_search_finished();
@@ -110,7 +114,9 @@ void Engine::search_clear() {
 	threads.clear();
 }
 
-void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search_finished(); }
+void Engine::wait_for_search_finished() {
+	threads.main_thread()->wait_for_search_finished();
+}
 
 void Engine::set_on_update_no_moves(std::function<void(const InfoShort&)>&& f) {
 	updateContext.onUpdateNoMoves = std::move(f);
@@ -128,10 +134,13 @@ void Engine::set_on_bestmove(std::function<void(const std::vector<RootMove>&)>&&
 	updateContext.onBestmove = std::move(f);
 }
 
-int Engine::get_hashfull(int maxAge) const { return tt.hashfull(maxAge); }
+int Engine::get_hashfull(int maxAge) const {
+	return tt.hashfull(maxAge);
+}
 
-uint64_t Engine::nodes_searched() const { return threads.nodes_searched(); }
-
+uint64_t Engine::nodes_searched() const {
+	return threads.nodes_searched();
+}
 
 void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
 
@@ -147,8 +156,9 @@ void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
 	for (int i = 0; i < 15; i++) {
 		for (int j = 0; j < 15; j++) {
 			if (pos[{i, j}] == Empty)
-				std::cout << pos.value(P1, { i, j }) << "\t";
-			else std::cout << "-\t";
+				std::cout << pos.value(P1, {i, j}) << "\t";
+			else
+				std::cout << "-\t";
 		}
 		std::cout << "\n";
 	}
@@ -156,8 +166,9 @@ void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
 	for (int i = 0; i < 15; i++) {
 		for (int j = 0; j < 15; j++) {
 			if (pos[{i, j}] == Empty)
-				std::cout << pos.value(P2, { i, j }) << "\t";
-			else std::cout << "-\t";
+				std::cout << pos.value(P2, {i, j}) << "\t";
+			else
+				std::cout << "-\t";
 		}
 		std::cout << "\n";
 	}

@@ -36,7 +36,6 @@ struct Cluster;
 //   3) a writer object to this entry
 // The copied data and the writer are separated to maintain clear boundaries between local vs global objects.
 
-
 // A copy of the data already in the entry (possibly collided). `probe` may be racy, resulting in inconsistent data.
 
 struct TTData {
@@ -44,25 +43,19 @@ struct TTData {
 	Value value, eval;
 	int depth;
 	Bound bound;
-	bool  is_pv;
+	bool is_pv;
 
 	TTData() = delete;
-	TTData(Square m, Value v, Value ev, int d, Bound b, bool pv) :
-		move(m),
-		value(v),
-		eval(ev),
-		depth(d),
-		bound(b),
-		is_pv(pv) {
-	};
+	TTData(Square m, Value v, Value ev, int d, Bound b, bool pv)
+		: move(m), value(v), eval(ev), depth(d), bound(b), is_pv(pv) {};
 };
 
 // This is used to make racy writes to the global TT.
 struct TTWriter {
-public:
+  public:
 	void write(Key k, Value v, bool pv, Bound b, int d, Square m, Value ev, uint8_t generation8);
 
-private:
+  private:
 	friend class TranspositionTable;
 	TTEntry* entry;
 	TTWriter(TTEntry* tte);
@@ -71,24 +64,26 @@ private:
 class TranspositionTable {
 	friend struct TTEntry;
 
-	size_t   clusterCount;
+	size_t clusterCount;
 	Cluster* table = nullptr;
 
-	uint8_t generation8 = 0;  // Size must be not bigger than TTEntry::genBound8
+	uint8_t generation8 = 0; // Size must be not bigger than TTEntry::genBound8
 
-public:
-	~TranspositionTable() { aligned_large_pages_free(table); }
+  public:
+	~TranspositionTable() {
+		aligned_large_pages_free(table);
+	}
 
-	void resize(size_t mbSize);  // Set TT size
-	void clear();                  // Re-initialize memory, multithreaded
-	int  hashfull(int maxAge = 0)
-		const;  // Approximate what fraction of entries (permille) have been written to during this root search
+	void resize(size_t mbSize); // Set TT size
+	void clear();				// Re-initialize memory, multithreaded
+	int hashfull(int maxAge = 0)
+		const; // Approximate what fraction of entries (permille) have been written to during this root search
 
-	void
-	new_search();  // This must be called at the beginning of each root search to track entry aging
-	uint8_t generation() const;  // The current age, used when writing new data to the TT
+	void new_search();			// This must be called at the beginning of each root search to track entry aging
+	uint8_t generation() const; // The current age, used when writing new data to the TT
 	std::tuple<bool, TTData, TTWriter>
-	probe(const Key key) const;  // The main method, whose retvals separate local vs global objects
-	TTEntry* first_entry(const Key key) const;  // This is the hash function; its only external use is memory prefetching.
+	probe(const Key key) const; // The main method, whose retvals separate local vs global objects
+	TTEntry*
+	first_entry(const Key key) const; // This is the hash function; its only external use is memory prefetching.
 };
 #endif

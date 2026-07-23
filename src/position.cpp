@@ -23,7 +23,7 @@
 
 uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
-bool init = []()->bool {
+bool init = []() -> bool {
 	PRNG rng(1070372);
 	for (int i = 0; i < 2; i++) {
 		for (int j = 0; j < BOARD_LENGTH * BOARD_LENGTH; j++) {
@@ -62,7 +62,7 @@ void Position::and2Bits(PieceCode k, Square sq) {
 	codeVice[x + y] &= v;
 }
 
-//set empty board
+// set empty board
 Position::Position(int gameSize) {
 	assert(gameSize == RULE_BOARD_SIZE);
 	(void)gameSize;
@@ -76,30 +76,28 @@ Position::Position(int gameSize) {
 
 	StateInfo& st = _st[_cntMove];
 
-	for (Square sq{ 0 }; sq < BOARD_SIZE; ++sq) {
+	for (Square sq{0}; sq < BOARD_SIZE; ++sq) {
 
 		if (notin(sq)) {
 			content[sq] = Invalid;
 			or2Bits(C_Invalid, sq);
-		}
-		else {
+		} else {
 			content[sq] = Empty;
 			and2Bits(C_Empty, sq);
 		}
 	}
-	for (Square sq{ 0 }; sq < BOARD_SIZE; ++sq) {
+	for (Square sq{0}; sq < BOARD_SIZE; ++sq) {
 
 		if (!notin(sq)) {
 
 			constexpr int d = Eval::HALF_LINE_LEN;
 			int x = sq.abx(), y = sq.aby();
-			uint64_t code[4] = {
-				(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
-				(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
-				(y - 2 * d) < 0 ? codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y) :
-								  codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
-				(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y) : codeVice[x + y] >> 2 * (y - 2 * d)
-			};
+			uint64_t code[4] = {(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
+								(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
+								(y - 2 * d) < 0 ? codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y)
+												: codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
+								(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y)
+												: codeVice[x + y] >> 2 * (y - 2 * d)};
 
 			Unit& v = units[sq];
 
@@ -219,21 +217,21 @@ void Position::make_move(Square sq) {
 
 	constexpr int d = Eval::HALF_LINE_LEN;
 	int x = sq.abx(), y = sq.aby();
-	uint64_t code[4] = {
-		(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
-		(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
-		(y - 2 * d) < 0 ? codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y) :
-						  codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
-		(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y) : codeVice[x + y] >> 2 * (y - 2 * d)
-	};
+	uint64_t code[4] = {(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
+						(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
+						(y - 2 * d) < 0 ? codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y)
+										: codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
+						(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y) : codeVice[x + y] >> 2 * (y - 2 * d)};
 
 	for (int i = 0; i < 4; i++) {
 		for (int j = -d; j <= d; code[i] >>= 2, j++) {
 
-			if (j == 0)continue;
+			if (j == 0)
+				continue;
 
-			Square npos{ sq + j * Direction4[i] };
-			if (content[npos] != Empty)continue;
+			Square npos{sq + j * Direction4[i]};
+			if (content[npos] != Empty)
+				continue;
 
 			Unit& v = units[npos];
 			*ic++ = v;
@@ -267,8 +265,7 @@ void Position::make_move(Square sq) {
 	const Piece us = _side_to_move;
 	const Piece opponent = ~us;
 	if (st.cntT[T5][us] == 0 && st.cntT[T5][opponent] == 1) {
-		assert(!notin(st.T5Square) && content[st.T5Square] == Empty
-			&& units[st.T5Square].cp[opponent].type == T5);
+		assert(!notin(st.T5Square) && content[st.T5Square] == Empty && units[st.T5Square].cp[opponent].type == T5);
 	}
 #endif
 }
@@ -292,17 +289,15 @@ void Position::undo() {
 	for (int i = 0; i < 4; i++) {
 		for (int j = -d; j <= d; j++) {
 
-			if (j == 0)continue;
+			if (j == 0)
+				continue;
 
-			Square npos{ sq + j * Direction4[i] };
-			if (content[npos] != Empty)continue;
+			Square npos{sq + j * Direction4[i]};
+			if (content[npos] != Empty)
+				continue;
 
 			units[npos] = *ic++;
 			_cand[npos]--;
 		}
 	}
-
-	
 }
-
-
