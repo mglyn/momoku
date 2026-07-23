@@ -1,9 +1,20 @@
 [CmdletBinding()]
 param(
-    [string]$EnginePath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'momok_0.0.1_alpha_release.exe')
+    [string]$EnginePath
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($EnginePath)) {
+    $releaseDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\release'
+    $engine = Get-ChildItem -LiteralPath $releaseDirectory -Filter 'momok_*_alpha_release.exe' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($null -eq $engine) {
+        throw "No release engine found in: $releaseDirectory"
+    }
+    $EnginePath = $engine.FullName
+}
 
 if (-not (Test-Path $EnginePath)) {
     throw "Engine binary not found: $EnginePath"
