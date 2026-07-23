@@ -21,23 +21,24 @@
 
 #include "position.h"
 #include "search.h"
-#include "tt.h"
 #include "threads.h"
+#include "tt.h"
 
-#include <vector>
-#include <map>
 #include <cstddef>
+#include <map>
+#include <vector>
 
 class Options {
 	struct CaseInsensitiveCompare;
-	std::map <std::string, int64_t,
-		decltype([](const std::string& s1, const std::string& s2) {
-		return std::lexicographical_compare(
-			s1.begin(), s1.end(), s2.begin(), s2.end(),
-			[](char c1, char c2) { return std::tolower(c1) < std::tolower(c2); });
-		})> optionsMap;
-public:
-	int64_t  operator[](const std::string&) const;
+	std::map<std::string, int64_t, decltype([](const std::string& s1, const std::string& s2) {
+				 return std::lexicographical_compare(s1.begin(), s1.end(), s2.begin(), s2.end(), [](char c1, char c2) {
+					 return std::tolower(c1) < std::tolower(c2);
+				 });
+			 })>
+		optionsMap;
+
+  public:
+	int64_t operator[](const std::string&) const;
 	int64_t& operator[](const std::string&);
 	std::size_t count(const std::string& name) const;
 };
@@ -48,14 +49,13 @@ class Engine {
 	friend class EngineTestAccess;
 
 	TranspositionTable tt;
-	
+
 	Options options;
 	ThreadPool threads;
 
 	SearchManager::UpdateContext updateContext;
 
-public:
-
+  public:
 	Engine();
 	explicit Engine(std::size_t initialHashBytes);
 
@@ -65,9 +65,11 @@ public:
 	Engine& operator=(const Engine&) = delete;
 	Engine& operator=(Engine&&) = delete;
 
-	~Engine() { wait_for_search_finished(); }
+	~Engine() {
+		wait_for_search_finished();
+	}
 
-	//std::uint64_t perft(const std::string& fen, Depth depth);
+	// std::uint64_t perft(const std::string& fen, Depth depth);
 
 	// non blocking call to start searching
 	void go(int, std::vector<Square>);

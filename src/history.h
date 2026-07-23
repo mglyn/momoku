@@ -28,28 +28,29 @@
 // the entry. The first template parameter T is the base type of the array,
 // and the second template parameter D limits the range of updates in [-D, D]
 // when we update values with the << operator
-template<typename T, int D>
-class StatsEntry {
+template <typename T, int D> class StatsEntry {
 
-    static_assert(std::is_arithmetic<T>::value, "Not an arithmetic type");
-    static_assert(D <= (std::numeric_limits<T>::max)(), "D overflows T");
+	static_assert(std::is_arithmetic<T>::value, "Not an arithmetic type");
+	static_assert(D <= (std::numeric_limits<T>::max)(), "D overflows T");
 
-    T entry;
+	T entry;
 
-public:
-    StatsEntry& operator=(const T& v) {
-        entry = v;
-        return *this;
-    }
-    operator const T& () const { return entry; }
+  public:
+	StatsEntry& operator=(const T& v) {
+		entry = v;
+		return *this;
+	}
+	operator const T&() const {
+		return entry;
+	}
 
-    void operator<<(int bonus) {
-        // Make sure that bonus is in range [-D, D]
-        int clampedBonus = std::clamp(bonus, -D, D);
-        entry += clampedBonus - entry * std::abs(clampedBonus) / D;
+	void operator<<(int bonus) {
+		// Make sure that bonus is in range [-D, D]
+		int clampedBonus = std::clamp(bonus, -D, D);
+		entry += clampedBonus - entry * std::abs(clampedBonus) / D;
 
-        assert(std::abs(entry) <= D);
-    }
+		assert(std::abs(entry) <= D);
+	}
 };
 
 /// The type of a main history record.

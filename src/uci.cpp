@@ -43,13 +43,11 @@ void info_string(const std::string& message) {
 }
 
 bool command_with_arguments(std::string_view line, std::string_view command) {
-	return line == command
-		|| (line.starts_with(command) && line.size() > command.size()
-			&& std::isspace(static_cast<unsigned char>(line[command.size()])));
+	return line == command || (line.starts_with(command) && line.size() > command.size() &&
+							   std::isspace(static_cast<unsigned char>(line[command.size()])));
 }
 
-template <typename T>
-std::optional<T> parse_integer(std::string_view text) {
+template <typename T> std::optional<T> parse_integer(std::string_view text) {
 	T value{};
 	const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
 	if (error != std::errc{} || end != text.data() + text.size())
@@ -63,8 +61,8 @@ std::string format_move(Square square) {
 
 bool parse_move_token(const std::string& token, Square& out, int boardSize) {
 	const size_t comma = token.find(',');
-	if (comma == std::string::npos || comma == 0 || comma + 1 >= token.size()
-		|| token.find(',', comma + 1) != std::string::npos)
+	if (comma == std::string::npos || comma == 0 || comma + 1 >= token.size() ||
+		token.find(',', comma + 1) != std::string::npos)
 		return false;
 
 	auto x = parse_integer<int>(std::string_view(token).substr(0, comma));
@@ -76,10 +74,7 @@ bool parse_move_token(const std::string& token, Square& out, int boardSize) {
 	return true;
 }
 
-bool parse_position(const std::string& line,
-	int boardSize,
-	std::vector<Square>& moves,
-	std::string& error) {
+bool parse_position(const std::string& line, int boardSize, std::vector<Square>& moves, std::string& error) {
 	std::istringstream input(line);
 	std::string command;
 	std::string token;
@@ -142,18 +137,16 @@ bool parse_setoption(const std::string& line, std::string& name, std::string& va
 bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value) {
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
-		return threads && *threads >= 1 && *threads <= MAX_THREADS
-			&& engine.set_options("Threads", *threads);
+		return threads && *threads >= 1 && *threads <= MAX_THREADS && engine.set_options("Threads", *threads);
 	}
 	if (name == "Hash") {
 		auto hashMb = parse_integer<size_t>(value);
-		return hashMb && *hashMb >= MIN_HASH_MB && *hashMb <= MAX_HASH_MB
-			&& engine.set_options("max_memory", *hashMb * MEBIBYTE);
+		return hashMb && *hashMb >= MIN_HASH_MB && *hashMb <= MAX_HASH_MB &&
+			   engine.set_options("max_memory", *hashMb * MEBIBYTE);
 	}
 	if (name == "MultiPV") {
 		auto multiPv = parse_integer<size_t>(value);
-		return multiPv && *multiPv >= 1 && *multiPv <= MAX_MULTIPV
-			&& engine.set_options("MultiPV", *multiPv);
+		return multiPv && *multiPv >= 1 && *multiPv <= MAX_MULTIPV && engine.set_options("MultiPV", *multiPv);
 	}
 	if (name == "BoardSize") {
 		auto size = parse_integer<int>(value);
@@ -196,8 +189,7 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 				return false;
 			}
 			limits.moveTime = *moveTime;
-		}
-		else {
+		} else {
 			auto nodes = parse_integer<size_t>(value);
 			if (!nodes || *nodes == 0) {
 				error = "nodes must be a positive integer";
@@ -213,18 +205,18 @@ void print_uci_options(const Engine& engine) {
 	const Options& options = engine.get_options();
 	std::cout << "id name momoku" << std::endl;
 	std::cout << "id author momoku-team" << std::endl;
-	std::cout << "option name Threads type spin default " << options["Threads"]
-		<< " min 1 max " << MAX_THREADS << std::endl;
-	std::cout << "option name Hash type spin default " << options["max_memory"] / MEBIBYTE
-		<< " min " << MIN_HASH_MB << " max " << MAX_HASH_MB << std::endl;
-	std::cout << "option name MultiPV type spin default " << options["MultiPV"]
-		<< " min 1 max " << MAX_MULTIPV << std::endl;
-	std::cout << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE
-		<< " max " << MAX_BOARD_SIZE << std::endl;
+	std::cout << "option name Threads type spin default " << options["Threads"] << " min 1 max " << MAX_THREADS
+			  << std::endl;
+	std::cout << "option name Hash type spin default " << options["max_memory"] / MEBIBYTE << " min " << MIN_HASH_MB
+			  << " max " << MAX_HASH_MB << std::endl;
+	std::cout << "option name MultiPV type spin default " << options["MultiPV"] << " min 1 max " << MAX_MULTIPV
+			  << std::endl;
+	std::cout << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
+			  << std::endl;
 	std::cout << "uciok" << std::endl;
 }
 
-}  // namespace
+} // namespace
 
 int main() {
 	std::ios::sync_with_stdio(false);
@@ -243,11 +235,8 @@ int main() {
 		std::cout << "info depth " << info.depth;
 		if (info.selDepth)
 			std::cout << " seldepth " << info.selDepth;
-		std::cout << " score cp " << info.score
-			<< " nodes " << info.nodes
-			<< " nps " << info.nps
-			<< " time " << info.timeMs
-			<< " pv";
+		std::cout << " score cp " << info.score << " nodes " << info.nodes << " nps " << info.nps << " time "
+				  << info.timeMs << " pv";
 		for (Square move : info.pv)
 			std::cout << ' ' << format_move(move);
 		std::cout << std::endl;
@@ -265,29 +254,24 @@ int main() {
 	while (std::getline(std::cin, line)) {
 		if (line == "uci") {
 			print_uci_options(engine);
-		}
-		else if (line == "isready") {
+		} else if (line == "isready") {
 			std::cout << "readyok" << std::endl;
-		}
-		else if (line == "ucinewgame") {
+		} else if (line == "ucinewgame") {
 			moves.clear();
 			engine.search_clear();
-		}
-		else if (command_with_arguments(line, "setoption")) {
+		} else if (command_with_arguments(line, "setoption")) {
 			std::string name;
 			std::string value;
 			if (!parse_setoption(line, name, value) || !set_option(engine, boardSize, name, value))
 				info_string("invalid option: " + line);
-		}
-		else if (command_with_arguments(line, "position")) {
+		} else if (command_with_arguments(line, "position")) {
 			std::vector<Square> parsedMoves;
 			std::string error;
 			if (!parse_position(line, boardSize, parsedMoves, error))
 				info_string(error);
 			else
 				moves = std::move(parsedMoves);
-		}
-		else if (command_with_arguments(line, "go")) {
+		} else if (command_with_arguments(line, "go")) {
 			GoLimits limits;
 			std::string error;
 			if (!parse_go(line, limits, error)) {
@@ -298,17 +282,14 @@ int main() {
 			engine.set_options("timeout_turn", limits.moveTime.value_or(TimePoint(0)));
 			engine.set_options("nodes_limit", limits.nodes.value_or(0));
 			engine.go(boardSize, moves);
-		}
-		else if (line == "stop") {
+		} else if (line == "stop") {
 			engine.stop();
 			engine.wait_for_search_finished();
-		}
-		else if (line == "quit") {
+		} else if (line == "quit") {
 			engine.stop();
 			engine.wait_for_search_finished();
 			break;
-		}
-		else if (!line.empty()) {
+		} else if (!line.empty()) {
 			info_string("unknown command: " + line);
 		}
 	}
