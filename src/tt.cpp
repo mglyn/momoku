@@ -206,7 +206,6 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) cons
 	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, DEPTH_ENTRY_OFFSET, BOUND_NONE, false},
 			TTWriter(replace)};
 }
-
 TTEntry* TranspositionTable::first_entry(const Key key) const {
 	return &table[mulhi64(key, clusterCount)].entry[0];
 }

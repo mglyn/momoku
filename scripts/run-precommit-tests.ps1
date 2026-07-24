@@ -4,54 +4,24 @@ param()
 $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $PSScriptRoot 'momoku-build.psm1') -Force
 
-# Git hooks inherit GIT_DIR/GIT_INDEX_FILE. The engine tests do not need those
-# variables, and keeping the test children independent from the committing index
-# avoids hook-only process behavior.
+# Git hooks inherit GIT_DIR/GIT_INDEX_FILE. The build and tests do not need
+# them, and clearing them keeps this manual command identical inside and
+# outside a commit.
 Get-ChildItem Env: |
     Where-Object { $_.Name -like 'GIT_*' } |
     ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
 
-function Invoke-TestScript {
-    param(
-        [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][string]$SuccessMarker
-    )
+# Build every normal target once with the canonical toolchain. This covers the
+# protocol entry as well as both regression binaries; CTest then runs both
+# named suites from that exact build tree.
+Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset 'debug' -BuildPreset 'debug-build'
 
-    $testScript = Join-Path $PSScriptRoot $Name
-    $logDirectory = Join-Path $projectRoot 'build\tests'
-    $logStem = [System.IO.Path]::GetFileNameWithoutExtension($Name)
-    $stdoutLog = Join-Path $logDirectory "$logStem.pre-commit.stdout.log"
-    $stderrLog = Join-Path $logDirectory "$logStem.pre-commit.stderr.log"
-    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
-
-    $child = Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$testScript`"" `
-        -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
-    if (-not $child.WaitForExit(120000)) {
-        $child.Kill()
-        $child.WaitForExit()
-        throw "$Name exceeded the 120-second pre-commit timeout."
-    }
-    if (-not (Select-String -LiteralPath $stdoutLog -SimpleMatch -Quiet -Pattern $SuccessMarker)) {
-        Get-Content $stdoutLog, $stderrLog -ErrorAction SilentlyContinue
-        throw "$Name did not report a successful test run."
-    }
+$ctest = Find-MomokuCTest
+& $ctest --test-dir (Join-Path $projectRoot 'build\cmake\debug') -C Debug --output-on-failure
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
 }
 
-Push-Location $projectRoot
-try {
-    Invoke-TestScript -Name 'run-position-tests.ps1' -SuccessMarker '[  PASSED  ] position core verification'
-    Invoke-TestScript -Name 'run-search-tests.ps1' -SuccessMarker '[  PASSED  ] search and TT verification'
-
-    # The regression tests compile all core engine translation units. Compile the
-    # protocol entry separately so a hook also catches interface-only breakage.
-    & g++ -std=c++20 -Wall -Wextra -Wpedantic '-Isrc' -fsyntax-only 'src/uci.cpp'
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
-    }
-
-    Write-Host 'Pre-commit engine checks passed.'
-}
-finally {
-    Pop-Location
-}
+Write-Host 'Pre-commit engine checks passed.'

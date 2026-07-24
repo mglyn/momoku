@@ -15,6 +15,13 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 constexpr std::size_t BENCH_HASH_BYTES = 16ULL * 1024ULL * 1024ULL;
@@ -27,6 +34,7 @@ struct Config {
 	int samples = 5;
 	int scale = 1;
 	int searchTimeMs = 1'000;
+	int cpu = -1;
 };
 
 struct Sample {
@@ -285,18 +293,41 @@ Config parse_config(int argc, char* argv[]) {
 			config.scale = std::max(1, std::atoi(argv[++index]));
 		else if (argument == "--search-time-ms" && index + 1 < argc)
 			config.searchTimeMs = std::max(1, std::atoi(argv[++index]));
+		else if (argument == "--cpu" && index + 1 < argc)
+			config.cpu = std::max(0, std::atoi(argv[++index]));
 		else {
-			std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-time-ms N]\n";
+			std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-time-ms N] [--cpu N]\n";
 			std::exit(2);
 		}
 	}
 	return config;
 }
 
+void pin_to_cpu(int cpu) {
+	if (cpu < 0)
+		return;
+
+#if defined(_WIN32)
+	if (cpu >= int(sizeof(DWORD_PTR) * 8)) {
+		std::cerr << "CPU index " << cpu << " cannot be represented by this Windows processor group\n";
+		std::exit(2);
+	}
+	const DWORD_PTR mask = DWORD_PTR(1) << cpu;
+	if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) {
+		std::cerr << "Failed to pin benchmark to logical CPU " << cpu << " (Windows error " << GetLastError() << ")\n";
+		std::exit(2);
+	}
+#else
+	std::cerr << "--cpu is currently supported only on Windows\n";
+	std::exit(2);
+#endif
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
 	const Config config = parse_config(argc, argv);
+	pin_to_cpu(config.cpu);
 
 	std::cout << "momoku bench v1\n";
 #if defined(__clang__)
@@ -306,8 +337,9 @@ int main(int argc, char* argv[]) {
 #elif defined(_MSC_VER)
 	std::cout << "compiler: msvc " << _MSC_VER << '\n';
 #endif
-	std::cout << "config: threads=1 hash=16MiB samples=" << config.samples << " scale=" << config.scale
-			  << " search_time_ms=" << config.searchTimeMs << '\n';
+	std::cout << "build: " << MOMOKU_BUILD_LABEL << '\n';
+	std::cout << "config: cpu=" << config.cpu << " threads=1 hash=16MiB samples=" << config.samples
+			  << " scale=" << config.scale << " search_time_ms=" << config.searchTimeMs << '\n';
 
 	// One warm-up of each non-search microbenchmark stabilizes code pages and
 	// allocator state. Search warm-up is intentionally omitted: every measured

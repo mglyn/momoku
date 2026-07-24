@@ -15,6 +15,7 @@ endif()
 project(momoku VERSION "${MOMOKU_VERSION}" LANGUAGES CXX)
 
 include(CTest)
+include(CheckIPOSupported)
 
 # Generate compile_commands.json for IDE IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -22,6 +23,22 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# The normal release is portable x64. Local benchmarks may opt into the host
+# ISA and/or interprocedural optimization through dedicated CMake presets; do
+# not make an executable that happens to run on the developer's CPU the
+# default distributable artifact.
+option(MOMOKU_ENABLE_NATIVE "Optimize generated code for the build machine" OFF)
+option(MOMOKU_ENABLE_IPO "Enable interprocedural optimization for Release" OFF)
+set(MOMOKU_BUILD_LABEL "portable" CACHE STRING "Short label embedded in benchmark output")
+
+if(MOMOKU_ENABLE_IPO)
+    check_ipo_supported(RESULT MOMOKU_IPO_SUPPORTED OUTPUT MOMOKU_IPO_ERROR LANGUAGES CXX)
+    if(NOT MOMOKU_IPO_SUPPORTED)
+        message(FATAL_ERROR "MOMOKU_ENABLE_IPO was requested but is unsupported: ${MOMOKU_IPO_ERROR}")
+    endif()
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 
 # ---- Core engine library ----
 add_library(momoku_core STATIC)
@@ -45,9 +62,24 @@ target_include_directories(momoku_core PUBLIC
 target_compile_definitions(momoku_core PRIVATE
     NOMINMAX
 )
+target_compile_definitions(momoku_core PUBLIC
+    "MOMOKU_BUILD_LABEL=\"${MOMOKU_BUILD_LABEL}\""
+)
 
-if (MSVC)
+if(MSVC)
     target_compile_options(momoku_core PRIVATE /permissive- /Zc:__cplusplus)
+endif()
+
+if(MOMOKU_ENABLE_NATIVE)
+    if(MSVC)
+        # Zen 5 supports AVX2. Keep this opt-in: /arch:AVX2 is not safe for a
+        # portable release binary.
+        target_compile_options(momoku_core PRIVATE /arch:AVX2)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(momoku_core PRIVATE -march=native)
+    else()
+        message(WARNING "MOMOKU_ENABLE_NATIVE is not implemented for ${CMAKE_CXX_COMPILER_ID}")
+    endif()
 endif()
 
 # Core uses Windows APIs (VirtualAlloc, etc.)
