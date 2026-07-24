@@ -6,44 +6,32 @@ param(
     [int]$Scale = 1,
     [ValidateRange(1, 60000)]
     [int]$SearchTimeMs = 1000,
-    [switch]$Native
+    [switch]$Native,
+    [switch]$NoLto,
+    [ValidateRange(0, 63)]
+    [int]$Cpu = 2
 )
 
 $ErrorActionPreference = 'Stop'
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$buildDirectory = Join-Path $projectRoot 'build\bench'
-$benchExecutable = Join-Path $buildDirectory 'momoku_bench.exe'
+Import-Module (Join-Path $PSScriptRoot 'momoku-build.psm1') -Force
 
-New-Item -ItemType Directory -Force -Path $buildDirectory | Out-Null
-
-$sources = @(
-    (Join-Path $projectRoot 'bench\bench.cpp'),
-    (Join-Path $projectRoot 'src\engine.cpp'),
-    (Join-Path $projectRoot 'src\eval.cpp'),
-    (Join-Path $projectRoot 'src\misc.cpp'),
-    (Join-Path $projectRoot 'src\move.cpp'),
-    (Join-Path $projectRoot 'src\position.cpp'),
-    (Join-Path $projectRoot 'src\search.cpp'),
-    (Join-Path $projectRoot 'src\threads.cpp'),
-    (Join-Path $projectRoot 'src\time_management.cpp'),
-    (Join-Path $projectRoot 'src\tt.cpp')
-)
-
-$compilerArguments = @(
-    '-std=c++20', '-O3', '-DNDEBUG', '-Wall', '-Wextra', '-Wpedantic',
-    "-I$($projectRoot)\src"
-)
-if ($Native) {
-    $compilerArguments += '-march=native'
+if ($Native -and $NoLto) {
+    $preset = 'bench-native-no-lto'
 }
-$compilerArguments += $sources
-$compilerArguments += @('-o', $benchExecutable)
-
-& g++ @compilerArguments
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+elseif ($Native) {
+    $preset = 'bench-native'
+}
+elseif ($NoLto) {
+    $preset = 'bench-no-lto'
+}
+else {
+    $preset = 'bench'
 }
 
-& $benchExecutable --samples $Samples --scale $Scale --search-time-ms $SearchTimeMs
+Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset $preset -BuildPreset "$preset-build" -Target 'momoku_bench'
+
+$benchExecutable = Join-Path $projectRoot "build\cmake\$preset\Release\momoku_bench.exe"
+& $benchExecutable --samples $Samples --scale $Scale --search-time-ms $SearchTimeMs --cpu $Cpu
 exit $LASTEXITCODE

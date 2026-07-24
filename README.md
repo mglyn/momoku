@@ -34,6 +34,16 @@ build/debug/momok_<MAJOR>.<MINOR>.<PATCH>_alpha_debug.exe
 
 版本由 `VERSION` 文件提供。
 
+正式 Release、Debug、回归测试和基准统一使用 Visual Studio 2022 的 MSVC
+工具链；脚本会自动定位随 Visual Studio 安装的 CMake。性能基准运行：
+
+```powershell
+.\scripts\run-bench.ps1 -Samples 9 -SearchTimeMs 1000
+```
+
+默认 Release 是 portable x64 + LTO；`-Native` 仅用于本机 `/arch:AVX2` 对比，
+`-NoLto` 仅用于测量 LTO 的实际收益。
+
 ## 协议
 
 常用输入命令：

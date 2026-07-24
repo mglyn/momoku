@@ -2,7 +2,8 @@
 
 `momoku_bench` is a local, single-thread performance baseline. It is not a
 cross-machine CI gate: compare NPS only on the same machine, power plan,
-compiler, and flags.
+compiler, and flags. The canonical benchmark uses the same MSVC/CMake toolchain
+as the distributable Release engine.
 
 The suite is deterministic and uses a fixed 15×15 no-forbidden-move fixture.
 It reports medians across samples for:
@@ -25,13 +26,33 @@ cd momoku
 
 Useful options are `-Samples`, `-Scale`, `-SearchTimeMs` (default 1000), and
 `-Native`.
-`-Native` adds `-march=native` to the benchmark only; it must not be used to
-compare against a portable release build.
+The default build is the portable MSVC LTO release. `-Native` enables
+`/arch:AVX2` for this Ryzen host only; it must not be used to compare against a
+portable release build. `-NoLto` is a comparison-only build without MSVC's
+interprocedural optimization. `-Cpu` defaults to logical CPU 2, keeping local
+measurements on the same core. The variants are separate CMake build trees, so
+compare only equal labels printed by the benchmark.
+
+`-TTPrefetch` is a search-code candidate build. It prefetches the child TT
+cluster immediately before `make_move()` and must be judged against the default
+portable LTO build with identical benchmark settings.
+
+For a candidate change, do not compare two disconnected long runs. Use the
+alternating A/B runner, which executes one 1-second baseline search and one
+candidate search per round on the same logical CPU and reports the median of
+the per-pair deltas:
+
+```powershell
+.\scripts\compare-bench.ps1 -BaselinePreset bench -CandidatePreset <candidate-preset> -Rounds 9
+```
+
+Rejected and accepted local experiments are recorded in `experiments.md`.
 
 The deterministic per-workload signatures and final `bench_signature` catch
 accidental functional drift. Throughput is only a local performance signal;
 record the compiler version, flags, CPU, and power mode alongside any baseline
 result.
 
-`baseline_v1.md` preserves the previous fixed-node measurement. The current
-one-second node-count baseline is `baseline_v2.md`.
+`baseline_v1.md` preserves the previous fixed-node measurement; `baseline_v2.md`
+preserves the former GCC-only result. The current canonical baseline is
+`baseline_v3.md`.

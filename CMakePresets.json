@@ -2,33 +2,77 @@
     "version": 8,
     "configurePresets": [
         {
-            "name": "debug",
-            "displayName": "Debug - Visual Studio Community 2022 (x64)",
-            "description": "Debug build configuration for Visual Studio 17 2022 (x64 architecture)",
+            "name": "vs2022-x64",
+            "hidden": true,
             "generator": "Visual Studio 17 2022",
             "toolset": "host=x64",
             "architecture": "x64",
-            "binaryDir": "${sourceDir}/build/cmake/${presetName}",
             "cacheVariables": {
-                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}",
-                "CMAKE_C_COMPILER": "cl.exe",
-                "CMAKE_CXX_COMPILER": "cl.exe",
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}"
             }
         },
         {
+            "name": "debug",
+            "displayName": "Debug - MSVC 2022 (x64)",
+            "description": "Canonical debug build and regression-test toolchain.",
+            "inherits": "vs2022-x64",
+            "binaryDir": "${sourceDir}/build/cmake/debug"
+        },
+        {
             "name": "release",
-            "displayName": "Release - Visual Studio Community 2022 (x64)",
-            "description": "Release build configuration for Visual Studio 17 2022 (x64 architecture)",
-            "generator": "Visual Studio 17 2022",
-            "toolset": "host=x64",
-            "architecture": "x64",
-            "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+            "displayName": "Release - MSVC 2022 portable (x64)",
+            "description": "Canonical distributable release build.",
+            "inherits": "vs2022-x64",
+            "binaryDir": "${sourceDir}/build/cmake/release",
             "cacheVariables": {
-                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}",
-                "CMAKE_C_COMPILER": "cl.exe",
-                "CMAKE_CXX_COMPILER": "cl.exe",
-                "CMAKE_BUILD_TYPE": "Release"
+                "MOMOKU_ENABLE_IPO": "ON",
+                "MOMOKU_BUILD_LABEL": "portable-lto"
+            }
+        },
+        {
+            "name": "bench",
+            "displayName": "Benchmark - MSVC 2022 portable (x64)",
+            "description": "Canonical local benchmark build; matches the portable release toolchain.",
+            "inherits": "release",
+            "binaryDir": "${sourceDir}/build/cmake/bench",
+            "cacheVariables": {
+                "MOMOKU_BUILD_BENCH": "ON",
+                "BUILD_TESTING": "OFF"
+            }
+        },
+        {
+            "name": "bench-native",
+            "displayName": "Benchmark - MSVC 2022 native AVX2 (x64)",
+            "description": "Local-only benchmark build for the current CPU; never a distributable artifact.",
+            "inherits": "bench",
+            "binaryDir": "${sourceDir}/build/cmake/bench-native",
+            "cacheVariables": {
+                "MOMOKU_ENABLE_NATIVE": "ON",
+                "MOMOKU_BUILD_LABEL": "native-avx2-lto"
+            }
+        },
+        {
+            "name": "bench-no-lto",
+            "displayName": "Benchmark - MSVC 2022 portable without LTO (x64)",
+            "description": "Comparison-only benchmark with interprocedural optimization disabled.",
+            "inherits": "release",
+            "binaryDir": "${sourceDir}/build/cmake/bench-no-lto",
+            "cacheVariables": {
+                "MOMOKU_BUILD_BENCH": "ON",
+                "BUILD_TESTING": "OFF",
+                "MOMOKU_ENABLE_IPO": "OFF",
+                "MOMOKU_BUILD_LABEL": "portable-no-lto"
+            }
+        },
+        {
+            "name": "bench-native-no-lto",
+            "displayName": "Benchmark - MSVC 2022 native AVX2 without LTO (x64)",
+            "description": "Comparison-only native benchmark with interprocedural optimization disabled.",
+            "inherits": "bench-no-lto",
+            "binaryDir": "${sourceDir}/build/cmake/bench-native-no-lto",
+            "cacheVariables": {
+                "MOMOKU_ENABLE_NATIVE": "ON",
+                "MOMOKU_BUILD_LABEL": "native-avx2-no-lto"
             }
         }
     ],
@@ -43,6 +87,30 @@
             "name": "release-build",
             "displayName": "Build Release",
             "configurePreset": "release",
+            "configuration": "Release"
+        },
+        {
+            "name": "bench-build",
+            "displayName": "Build portable benchmark",
+            "configurePreset": "bench",
+            "configuration": "Release"
+        },
+        {
+            "name": "bench-native-build",
+            "displayName": "Build native benchmark",
+            "configurePreset": "bench-native",
+            "configuration": "Release"
+        },
+        {
+            "name": "bench-no-lto-build",
+            "displayName": "Build non-LTO benchmark",
+            "configurePreset": "bench-no-lto",
+            "configuration": "Release"
+        },
+        {
+            "name": "bench-native-no-lto-build",
+            "displayName": "Build native non-LTO benchmark",
+            "configurePreset": "bench-native-no-lto",
             "configuration": "Release"
         }
     ]
