@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -19,193 +19,219 @@
 #include "tt.h"
 #include "misc.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstdlib>
 #include <cstring>
 
-// TTEntry struct is the 10 bytes transposition table entry, defined as below:
-//
-// key        16 bit
-// depth       8 bit
-// generation  5 bit
-// pv node     1 bit
-// bound type  2 bit
-// move       16 bit
-// value      16 bit
-// evaluation 16 bit
-//
-// These fields are in the same order as accessed by TT::probe(), since memory is fastest sequentially.
-// Equally, the store order in save() matches this order.
+namespace {
 
+constexpr int TT_BUCKET_ENTRIES = 5;
+constexpr int TT_MOVE_BITS = 10;
+constexpr uint16_t TT_MOVE_MASK = (1U << TT_MOVE_BITS) - 1;
+constexpr int TT_BOUND_SHIFT = 13;
+constexpr int TT_PV_SHIFT = 15;
+
+union TTEntryPayload {
+	struct Fields {
+		int16_t value;
+		int16_t eval;
+		uint16_t flagsMove;
+		uint8_t depth;
+		uint8_t generation;
+	} fields;
+	uint32_t words[2];
+};
+
+static_assert(sizeof(TTEntryPayload) == 8, "TT payload must use eight bytes");
+
+} // namespace
+
+// A TT entry uses a 32-bit checksum of its complete payload rather than a
+// short partial key. A concurrent torn read normally fails the checksum and is
+// treated as a miss; a valid entry remains only twelve bytes.
 struct TTEntry {
   private:
 	friend class TranspositionTable;
+	friend struct TTWriter;
 
-	uint16_t key16;
-	uint8_t depth8;
-	uint8_t genBound8;
-	int16_t move16;
-	int16_t value16;
-	int16_t eval16;
+	uint32_t key32 = 0;
+	TTEntryPayload payload{};
+
+	uint32_t key() const {
+		return key32 ^ payload.words[0] ^ payload.words[1];
+	}
+	bool occupied() const {
+		return payload.fields.depth != 0;
+	}
+	int depth() const {
+		return int(payload.fields.depth) + DEPTH_ENTRY_OFFSET;
+	}
+	uint8_t age(uint8_t currentGeneration) const {
+		return uint8_t(currentGeneration - payload.fields.generation);
+	}
+	int replacement_score(uint8_t currentGeneration) const {
+		return int(payload.fields.depth) - int(age(currentGeneration));
+	}
+	Square move() const {
+		return Square(int(payload.fields.flagsMove & TT_MOVE_MASK));
+	}
+	Bound bound() const {
+		return Bound((payload.fields.flagsMove >> TT_BOUND_SHIFT) & 0x3);
+	}
+	bool is_pv() const {
+		return bool(payload.fields.flagsMove >> TT_PV_SHIFT);
+	}
+	void refresh_generation(uint8_t currentGeneration) {
+		const uint32_t oldWord = payload.words[1];
+		payload.fields.generation = currentGeneration;
+		key32 ^= oldWord ^ payload.words[1];
+	}
+	void refresh_move(Square move) {
+		const uint32_t oldWord = payload.words[1];
+		payload.fields.flagsMove = (payload.fields.flagsMove & ~TT_MOVE_MASK) | uint16_t(move._sq);
+		key32 ^= oldWord ^ payload.words[1];
+	}
 
   public:
-	// Convert internal bitfields to external types
 	TTData read() const {
-		return TTData{Square(move16),		  Value(value16),		Value(eval16), int(depth8 + DEPTH_ENTRY_OFFSET),
-					  Bound(genBound8 & 0x3), bool(genBound8 & 0x4)};
+		return TTData{move(), Value(payload.fields.value), Value(payload.fields.eval), depth(), bound(), is_pv()};
 	}
-
-	bool is_occupied() const;
-	void save(Key k, Value v, bool pv, Bound b, int d, Square m, Value ev, uint8_t generation8);
-	// The returned age is a multiple of TranspositionTable::GENERATION_DELTA
-	uint8_t relative_age(const uint8_t generation8) const;
+	void save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation);
 };
 
-// `genBound8` is where most of the details are. We use the following constants to manipulate 5 leading generation bits
-// and 3 trailing miscellaneous bits.
+static_assert(sizeof(TTEntry) == 12, "TT entry must use twelve bytes");
 
-// These bits are reserved for other things.
-static constexpr unsigned GENERATION_BITS = 3;
-// increment for generation field
-static constexpr int GENERATION_DELTA = (1 << GENERATION_BITS);
-// cycle length
-static constexpr int GENERATION_CYCLE = 255 + GENERATION_DELTA;
-// mask to pull out generation number
-static constexpr int GENERATION_MASK = (0xFF << GENERATION_BITS) & 0xFF;
-
-// DEPTH_ENTRY_OFFSET exists because 1) we use `bool(depth8)` as the occupancy check, but
-// 2) we need to store negative depths for QS. (`depth8` is the only field with "spare bits":
-// we sacrifice the ability to store depths greater than 1<<8 less the offset, as asserted in `save`.)
-bool TTEntry::is_occupied() const {
-	return bool(depth8);
-}
-
-// Populates the TTEntry with a new node's data, possibly
-// overwriting an old position. The update is not atomic and can be racy.
-void TTEntry::save(Key k, Value v, bool pv, Bound b, int d, Square m, Value ev, uint8_t generation8) {
-
-	// Preserve the old ttmove if we don't have a new one
-	if (m || uint16_t(k) != key16)
-		move16 = m;
-
-	// Overwrite less valuable entries (cheapest checks first)
-	if (b == BOUND_EXACT || uint16_t(k) != key16 || d - DEPTH_ENTRY_OFFSET + 2 >= depth8 || relative_age(generation8)) {
-
-		assert(d > DEPTH_ENTRY_OFFSET);
-		assert(d < 256 + DEPTH_ENTRY_OFFSET);
-
-		key16 = uint16_t(k);
-		depth8 = uint8_t(d - DEPTH_ENTRY_OFFSET);
-		genBound8 = uint8_t(generation8 | uint8_t(pv) << 2 | b);
-		value16 = int16_t(v);
-		eval16 = int16_t(ev);
-	}
-}
-
-uint8_t TTEntry::relative_age(const uint8_t generation8) const {
-	// Due to our packed storage format for generation and its cyclic
-	// nature we add GENERATION_CYCLE (256 is the modulus, plus what
-	// is needed to keep the unrelated lowest n bits from affecting
-	// the result) to calculate the entry age correctly even after
-	// generation8 overflows into the next cycle.
-	return (GENERATION_CYCLE + generation8 - genBound8) & GENERATION_MASK;
-}
-
-// TTWriter is but a very thin wrapper around the pointer
-TTWriter::TTWriter(TTEntry* tte) : entry(tte) {}
-
-void TTWriter::write(Key k, Value v, bool pv, Bound b, int d, Square m, Value ev, uint8_t generation8) {
-	entry->save(k, v, pv, b, d, m, ev, generation8);
-}
-
-// A TranspositionTable is an array of Cluster, of size clusterCount. Each cluster consists of ClusterSize number
-// of TTEntry. Each non-empty TTEntry contains information on exactly one position. The size of a Cluster should
-// divide the size of a cache line for best performance, as the cacheline is prefetched when possible.
-
-static constexpr int ClusterSize = 3;
-
-struct Cluster {
-	TTEntry entry[ClusterSize];
-	char padding[2]; // Pad to 32 bytes
+struct TTBucket {
+	TTEntry entry[TT_BUCKET_ENTRIES];
+	char padding[4];
 };
 
-static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
+static_assert(sizeof(TTBucket) == 64, "TT bucket must occupy one cache line");
 
-// Sets the size of the transposition table,
-// measured in megabytes. Transposition table consists
-// of clusters and each cluster consists of ClusterSize number of TTEntry.
-void TranspositionTable::resize(size_t bSize) {
+void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation) {
+
+	const TTEntry previous = *this;
+	const uint32_t newKey = uint32_t(key);
+	const bool sameKey = previous.occupied() && previous.key() == newKey;
+
+	if (sameKey && move != Square::NONE)
+		refresh_move(move);
+
+	// Keep a substantially deeper non-exact entry for the same position.
+	if (bound != BOUND_EXACT && sameKey && depth + 2 < previous.depth())
+		return;
+
+	if (move == Square::NONE && sameKey)
+		move = previous.move();
+
+	assert(depth > DEPTH_ENTRY_OFFSET && depth < DEPTH_ENTRY_OFFSET + 256);
+	assert(move._sq >= 0 && move._sq <= TT_MOVE_MASK);
+	assert(value >= -VALUE_INFINITE && value <= VALUE_NONE);
+	assert(eval >= -VALUE_INFINITE && eval <= VALUE_NONE);
+
+	TTEntry replacement{};
+	replacement.payload.fields.value = int16_t(value);
+	replacement.payload.fields.eval = int16_t(eval);
+	replacement.payload.fields.flagsMove =
+		uint16_t(move._sq) | uint16_t(bound) << TT_BOUND_SHIFT | uint16_t(pv) << TT_PV_SHIFT;
+	replacement.payload.fields.depth = uint8_t(depth - DEPTH_ENTRY_OFFSET);
+	replacement.payload.fields.generation = generation;
+	replacement.key32 = newKey ^ replacement.payload.words[0] ^ replacement.payload.words[1];
+
+	*this = replacement;
+}
+
+TTWriter::TTWriter(TTEntry* entry) : entry(entry) {}
+
+void TTWriter::write(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval,
+					 uint8_t generation) {
+	entry->save(key, value, pv, bound, depth, move, eval, generation);
+}
+
+void TranspositionTable::resize(size_t bytes) {
+
+	const size_t requestedBuckets = std::max<size_t>(bytes / sizeof(TTBucket), 1);
+	if (table && requestedBuckets == bucketCount)
+		return;
 
 	aligned_large_pages_free(table);
+	table = nullptr;
+	bucketCount = 0;
 
-	clusterCount = bSize / sizeof(Cluster);
-
-	table = static_cast<Cluster*>(aligned_large_pages_alloc(clusterCount * sizeof(Cluster)));
+	for (size_t candidateBuckets = requestedBuckets; candidateBuckets; candidateBuckets /= 2) {
+		const size_t allocationSize = candidateBuckets * sizeof(TTBucket);
+		table = static_cast<TTBucket*>(aligned_large_pages_alloc(allocationSize));
+		if (table) {
+			bucketCount = candidateBuckets;
+			break;
+		}
+	}
 
 	if (!table) {
-		std::cerr << "Failed to allocate " << bSize << "Byte for transposition table." << std::endl;
-		exit(EXIT_FAILURE);
+		std::cerr << "Failed to allocate a transposition table for " << bytes << " bytes." << std::endl;
+		std::exit(EXIT_FAILURE);
 	}
 
 	clear();
 }
 
-// Initializes the entire transposition table to zero,
-// in a multi-threaded way.
 void TranspositionTable::clear() {
 	generation8 = 0;
-	if (table && clusterCount)
-		std::memset(table, 0, clusterCount * sizeof(Cluster));
+	if (table && bucketCount)
+		std::memset(table, 0, bucketCount * sizeof(TTBucket));
 }
 
-// Returns an approximation of the hashtable
-// occupation during a search. The hash is x permill full, as per UCI protocol.
-// Only counts entries which match the current generation.
 int TranspositionTable::hashfull(int maxAge) const {
-	int maxAgeInternal = maxAge << GENERATION_BITS;
-	int cnt = 0;
-	const size_t sampleClusters = std::min<size_t>(1000, clusterCount);
-	for (size_t i = 0; i < sampleClusters; ++i)
-		for (int j = 0; j < ClusterSize; ++j)
-			cnt += table[i].entry[j].is_occupied() && table[i].entry[j].relative_age(generation8) <= maxAgeInternal;
 
-	return cnt / ClusterSize;
+	if (!table || !bucketCount)
+		return 0;
+
+	const size_t sampleBuckets = std::min<size_t>(1'000, bucketCount);
+	size_t occupied = 0;
+	for (size_t index = 0; index < sampleBuckets; ++index) {
+		for (int slot = 0; slot < TT_BUCKET_ENTRIES; ++slot) {
+			const TTEntry entry = table[index].entry[slot];
+			occupied += entry.occupied() && entry.age(generation8) <= maxAge;
+		}
+	}
+
+	return int(occupied * 1000 / (sampleBuckets * TT_BUCKET_ENTRIES));
 }
 
 void TranspositionTable::new_search() {
-	// increment by delta to keep lower bits as is
-	generation8 += GENERATION_DELTA;
+	++generation8;
 }
 
 uint8_t TranspositionTable::generation() const {
 	return generation8;
 }
 
-// Looks up the current position in the transposition
-// table. It returns true if the position is found.
-// Otherwise, it returns false and a pointer to an empty or least valuable TTEntry
-// to be replaced later. The replace value of an entry is calculated as its depth
-// minus 8 times its relative age. TTEntry t1 is considered more valuable than
-// TTEntry t2 if its replace value is greater than that of t2.
-std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) const {
+std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 
-	TTEntry* const tte = first_entry(key);
-	const uint16_t key16 = uint16_t(key); // Use the low 16 bits as key inside the cluster
+	TTEntry* const entries = first_entry(key);
+	const uint32_t key32 = uint32_t(key);
+	TTEntry* replacement = &entries[0];
+	int replacementScore = replacement->replacement_score(generation8);
 
-	for (int i = 0; i < ClusterSize; ++i)
-		if (tte[i].key16 == key16)
-			// This gap is the main place for read races.
-			// After `read()` completes that copy is final, but may be self-inconsistent.
-			return {tte[i].is_occupied(), tte[i].read(), TTWriter(&tte[i])};
+	for (int slot = 0; slot < TT_BUCKET_ENTRIES; ++slot) {
+		const TTEntry snapshot = entries[slot];
+		if (snapshot.occupied() && snapshot.key() == key32) {
+			entries[slot].refresh_generation(generation8);
+			return {true, snapshot.read(), TTWriter(&entries[slot])};
+		}
 
-	// Find an entry to be replaced according to the replacement strategy
-	TTEntry* replace = tte;
-	for (int i = 1; i < ClusterSize; ++i)
-		if (replace->depth8 - replace->relative_age(generation8) * 2 >
-			tte[i].depth8 - tte[i].relative_age(generation8) * 2)
-			replace = &tte[i];
+		const int score = snapshot.replacement_score(generation8);
+		if (score < replacementScore) {
+			replacement = &entries[slot];
+			replacementScore = score;
+		}
+	}
 
 	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, DEPTH_ENTRY_OFFSET, BOUND_NONE, false},
-			TTWriter(replace)};
+			TTWriter(replacement)};
 }
-TTEntry* TranspositionTable::first_entry(const Key key) const {
-	return &table[mulhi64(key, clusterCount)].entry[0];
+
+TTEntry* TranspositionTable::first_entry(Key key) const {
+	return table[mulhi64(key, bucketCount)].entry;
 }
