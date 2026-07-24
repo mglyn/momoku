@@ -23,3 +23,20 @@ treated as a chess-strength improvement.
   `-1.46%`.
 - Decision: all candidate code, CMake flags and presets were removed. The
   existing 32-byte/3-entry TT layout and large-page fallback remain unchanged.
+
+## Static-dispatch experiments
+
+- Search/qsearch node-type templates (`Root`/`PV`/`NonPV`, including the
+  current cut-node property) preserved the search signature and passed the
+  search regression suite, but nine alternating one-second pairs had a median
+  delta of `-0.66%`. The extra specializations can pressure the instruction
+  cache, so the experiment was removed.
+- Splitting `MovePicker` into `P_main` and `P_VCF` template specializations
+  passed the position and search suites, but nine pairs against the
+  `SearchManager final` candidate had a median delta of `-0.77%`. The public
+  API and template code were removed.
+- `SearchManager` is now `final`. This is a zero-behaviour-change type
+  restriction that enables compiler devirtualization at the concrete call
+  site. Its nine-pair result was noisy (paired median `+1.48%`), so it is kept
+  for the simpler, closed type hierarchy rather than claimed as a measured NPS
+  gain.

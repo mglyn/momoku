@@ -130,7 +130,7 @@ class ISearchManager {
 
 // SearchManager manages the search from the main thread. It is responsible for
 // keeping track of the time, and storing data strictly related to the main thread.
-class SearchManager : public ISearchManager {
+class SearchManager final : public ISearchManager {
   public:
 	using UpdateShort = std::function<void(const InfoShort&)>;
 	using UpdateFull = std::function<void(const InfoFull&)>;
