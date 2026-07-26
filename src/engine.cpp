@@ -84,6 +84,23 @@ bool Engine::set_options(std::string option, size_t value) {
 		return false;
 }
 
+bool Engine::load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error) {
+	wait_for_search_finished();
+
+	const std::string pathText = path.string();
+	if (pathText == "<internal>" || pathText == "default") {
+		Eval::resetWeightTable(kind);
+		error.clear();
+	} else if (!Eval::loadWeightTable(kind, path, error)) {
+		return false;
+	}
+
+	// Static values in TT and ordering histories were produced under the old
+	// model. Discard both before another search observes the new table.
+	search_clear();
+	return true;
+}
+
 const Options& Engine::get_options() const {
 	return options;
 }

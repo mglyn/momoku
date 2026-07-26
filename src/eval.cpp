@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -19,233 +19,293 @@
 #include "eval.h"
 
 #include <algorithm>
-#include <map>
-#include <queue>
-#include <tuple>
+#include <array>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <utility>
 
 namespace Eval {
-Line codeToLineID[NUMCODE];
-CombPattern code4ToCombPat[MATIRIAL_NB][MATIRIAL_NB][MATIRIAL_NB][MATIRIAL_NB];
 
-const std::vector<Pattern> patterns = {
-	{1, 1, {1, 0, 0, 0, 1}},
-	{1, 1, {0, 1, 0, 0, 1}},
-	{1, 1, {1, 0, 0, 1, 0}},
-	{1, 1, {1, 0, 1, 0, 0}},
-	{1, 1, {0, 1, 0, 1, 0}},
-	{1, 1, {0, 0, 1, 0, 1}},
+alignas(64) LinePatternPair LINE_TABLE[LINE_CODE_NB];
+alignas(64) CombEntry COMB_TABLE[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
+alignas(64) std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
+alignas(64) std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
 
-	{2, 2, {0, 0, 0, 1, 1}},
-	{2, 2, {0, 0, 1, 1, 0}},
-	{2, 2, {0, 1, 1, 0, 0}},
-	{2, 2, {1, 1, 0, 0, 0}},
+namespace {
 
-	{3, 3, {0, 1, 0, 0, 1, 0}},
+constexpr std::string_view WEIGHT_FILE_MAGIC = "momoku-weight-table-v1";
 
-	{4, 4, {0, 0, 1, 0, 1, 0}},
-	{4, 4, {0, 1, 0, 1, 0, 0}},
-
-	{5, 5, {0, 1, 1, 0, 0, 0}},
-	{5, 5, {0, 0, 1, 1, 0, 0}},
-	{5, 5, {0, 0, 0, 1, 1, 0}},
-
-	{6, 6, {1, 0, 1, 0, 1}},
-	{6, 6, {1, 0, 0, 1, 1}},
-	{6, 6, {1, 1, 0, 0, 1}},
-
-	{7, 7, {0, 1, 0, 1, 1}},
-	{7, 7, {1, 1, 0, 1, 0}},
-	{7, 7, {0, 1, 1, 0, 1}},
-	{7, 7, {1, 0, 1, 1, 0}},
-
-	{8, 8, {0, 0, 1, 1, 1}},
-	{8, 8, {0, 1, 1, 1, 0}},
-	{8, 8, {1, 1, 1, 0, 0}},
-
-	{9, 9, {0, 1, 0, 1, 1, 0}},
-	{9, 9, {0, 1, 1, 0, 1, 0}},
-
-	{10, 10, {0, 0, 1, 1, 1, 0}},
-	{10, 10, {0, 1, 1, 1, 0, 0}},
-
-	{11, 11, {1, 1, 1, 1, 0}},
-	{11, 11, {1, 1, 1, 0, 1}},
-	{11, 11, {1, 1, 0, 1, 1}},
-	{11, 11, {1, 0, 1, 1, 1}},
-	{11, 11, {0, 1, 1, 1, 1}},
-
-	{12, 12, {0, 1, 1, 1, 1, 0}},
-
-	{13, 13, {1, 1, 1, 1, 1}},
-
-	{14, 14, {1, 1, 1, 0, 1, 0, 1, 1, 1}},
-	{14, 14, {1, 1, 0, 1, 1, 1, 0, 1, 1}},
-
-	{15, 15, {1, 1, 1, 1, 1, 1}},
+struct PatternDefinition {
+	LinePattern pattern;
+	std::string_view shape;
 };
 
-const int value[MATIRIAL_NB] = {0, 3, 4, 5, 6, 7, 14, 16, 19, 32, 38, 60, 100, 100, 100, 100};
-const FType type[MATIRIAL_NB] = {
+// X is the player whose hypothetical stone occupies the centre; '_' is an
+// empty cell. Opponent stones and the board wall match neither symbol. A
+// direct scan is initialization-only and keeps the complete pattern language
+// visible here, instead of hiding priority in an automaton.
+constexpr PatternDefinition PATTERN_DEFINITIONS[] = {
+	{L_TWO_SPLIT, "X___X"},
+	{L_TWO_SPLIT, "_X__X"},
+	{L_TWO_SPLIT, "X__X_"},
+	{L_TWO_SPLIT, "X_X__"},
+	{L_TWO_SPLIT, "_X_X_"},
+	{L_TWO_SPLIT, "__X_X"},
+
+	{L_TWO_ADJACENT, "___XX"},
+	{L_TWO_ADJACENT, "__XX_"},
+	{L_TWO_ADJACENT, "_XX__"},
+	{L_TWO_ADJACENT, "XX___"},
+
+	{L_OPEN_TWO_WIDE, "_X__X_"},
+
+	{L_OPEN_TWO_SPLIT, "__X_X_"},
+	{L_OPEN_TWO_SPLIT, "_X_X__"},
+
+	{L_OPEN_TWO_ADJACENT, "_XX___"},
+	{L_OPEN_TWO_ADJACENT, "__XX__"},
+	{L_OPEN_TWO_ADJACENT, "___XX_"},
+
+	{L_THREE_GAPPED, "X_X_X"},
+	{L_THREE_GAPPED, "X__XX"},
+	{L_THREE_GAPPED, "XX__X"},
+
+	{L_THREE_SPLIT, "_X_XX"},
+	{L_THREE_SPLIT, "XX_X_"},
+	{L_THREE_SPLIT, "_XX_X"},
+	{L_THREE_SPLIT, "X_XX_"},
+
+	{L_THREE_STRAIGHT, "__XXX"},
+	{L_THREE_STRAIGHT, "_XXX_"},
+	{L_THREE_STRAIGHT, "XXX__"},
+
+	{L_OPEN_THREE_SPLIT, "_X_XX_"},
+	{L_OPEN_THREE_SPLIT, "_XX_X_"},
+
+	{L_OPEN_THREE_STRAIGHT, "__XXX_"},
+	{L_OPEN_THREE_STRAIGHT, "_XXX__"},
+
+	{L_BLOCK_FOUR, "XXXX_"},
+	{L_BLOCK_FOUR, "XXX_X"},
+	{L_BLOCK_FOUR, "XX_XX"},
+	{L_BLOCK_FOUR, "X_XXX"},
+	{L_BLOCK_FOUR, "_XXXX"},
+
+	{L_OPEN_FOUR, "_XXXX_"},
+	{L_FIVE, "XXXXX"},
+
+	{L_DOUBLE_FOUR, "XXX_X_XXX"},
+	{L_DOUBLE_FOUR, "XX_XXX_XX"},
+	{L_OVERLINE, "XXXXXX"},
+};
+
+constexpr std::array<int, LINE_PATTERN_NB> DEFAULT_LINE_WEIGHTS{
+	0, 3, 4, 5, 6, 7, 14, 16, 19, 32, 38, 60, 100, 100, 100, 100,
+};
+
+constexpr std::array<FType, LINE_PATTERN_NB> LINE_THREATS{
 	TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TH3, TH3, T4, TH4, T5, TH4, T5,
 };
-const FType typeRenjuP1[MATIRIAL_NB] = {
-	TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TH3, TH3, T4, TH4, T5, Forbid, Forbid,
-};
 
-Line decodeLine(uint64_t code) {
-	const uint64_t compactCode = ((code >> 2) & 0b1111111100000000) | (code & 0b11111111);
-	return codeToLineID[compactCode];
-}
-CombPattern decodeComb(int l1, int l2, int l3, int l4) {
-	return code4ToCombPat[l1][l2][l3][l4];
-}
+std::array<Weight, COMB_NB> DEFAULT_EMPTY_POINT_WEIGHTS{};
+std::array<PolicyWeightPair, COMB_NB> DEFAULT_POLICY_WEIGHTS{};
 
-void ACautomation::insert(Pattern pattern) {
-	// insert
-	int now = root;
-	for (int c : pattern.pattern) {
-		if (nodes[now].edge[c] != 0)
-			now = nodes[now].edge[c];
-		else {
-			nodes[now].edge[c] = ++cnt_node;
-			nodes[nodes[now].edge[c]].father = now;
-			now = nodes[now].edge[c];
-		}
+constexpr bool matches(const std::array<PieceCode, 9>& line, PieceCode self, std::string_view shape, int offset) {
+	for (size_t i = 0; i < shape.size(); ++i) {
+		const PieceCode expected = shape[i] == 'X' ? self : C_Empty;
+		if (line[offset + i] != expected)
+			return false;
 	}
-	if (pattern.priority > nodes[now].pattern.priority)
-		nodes[now].pattern = pattern;
+	return true;
 }
 
-ACautomation::ACautomation() {
-	// init
-	nodes = new trie_node[256];
-	for (int i = 0; i < 256; i++) {
-		nodes[i].fail = nodes[i].father = 0;
-		for (int c = 0; c < 4; c++) {
-			nodes[i].edge[c] = 0;
+LinePattern classifyLine(const std::array<PieceCode, 9>& line, PieceCode self) {
+	LinePattern result = L_NONE;
+	for (const PatternDefinition& definition : PATTERN_DEFINITIONS) {
+		for (int offset = 0; offset + static_cast<int>(definition.shape.size()) <= static_cast<int>(line.size());
+			 ++offset) {
+			if (matches(line, self, definition.shape, offset) && definition.pattern > result)
+				result = definition.pattern;
 		}
 	}
-	root = cnt_node = 1;
+	return result;
+}
 
-	// insert patterns
-	for (auto pattern : patterns) {
+FType classifyComb(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
+	int count[FTYPE_NUM]{};
+	++count[LINE_THREATS[a]];
+	++count[LINE_THREATS[b]];
+	++count[LINE_THREATS[c]];
+	++count[LINE_THREATS[d]];
 
-		insert(pattern);
-		// flip and insert agian
-		for (int& c : pattern.pattern)
-			if (c == C_P1)
-				c = C_P2;
-		insert(pattern);
-	}
+	if (count[T5])
+		return T5;
+	if (count[TH4] || count[T4] >= 2)
+		return TH4;
+	if (count[T4] && count[TH3])
+		return T4H3;
+	if (count[T4])
+		return T4;
+	if (count[TH3] >= 2)
+		return TDH3;
+	if (count[TH3])
+		return TH3;
+	return TNone;
+}
 
-	// calulate fail pointer
-	nodes[root].fail = 0;
-	std::queue<int> q;
-	for (int i = 0; i < 4; i++) {
-		if (nodes[root].edge[i] != 0) {
-			nodes[nodes[root].edge[i]].fail = root;
-			q.push(nodes[root].edge[i]);
-		}
-	}
-	while (!q.empty()) {
-		int fa = q.front();
-		int fafail = nodes[fa].fail;
-		q.pop();
-		for (int i = 0; i < 4; i++) {
-			int now = nodes[fa].edge[i];
-			if (now == 0)
-				continue;
-			if (nodes[fafail].edge[i] != 0) {
-				nodes[now].fail = nodes[fafail].edge[i];
-			} else
-				nodes[now].fail = root;
-			q.push(now);
-		}
+void sortFour(int& a, int& b, int& c, int& d) {
+	if (a > b)
+		std::swap(a, b);
+	if (c > d)
+		std::swap(c, d);
+	if (a > c)
+		std::swap(a, c);
+	if (b > d)
+		std::swap(b, d);
+	if (b > c)
+		std::swap(b, c);
+}
+
+void initializeLineTable() {
+	for (int code = 0; code < LINE_CODE_NB; ++code) {
+		std::array<PieceCode, 9> line{};
+		for (int i = 0; i < 4; ++i)
+			line[i] = static_cast<PieceCode>((code >> (2 * i)) & 0b11);
+		for (int i = 4; i < 8; ++i)
+			line[i + 1] = static_cast<PieceCode>((code >> (2 * i)) & 0b11);
+
+		line[4] = C_P1;
+		LINE_TABLE[code].p1 = classifyLine(line, C_P1);
+		line[4] = C_P2;
+		LINE_TABLE[code].p2 = classifyLine(line, C_P2);
 	}
 }
 
-Pattern ACautomation::query(std::vector<int>& arr) const {
-
-	Pattern pattern;
-	for (int i = 0, now = root; i < 9; i++) {
-		int ch = arr[i];
-		while (nodes[now].edge[ch] == 0 && nodes[now].fail != 0) // 不能匹配时能跳则跳fail
-			now = nodes[now].fail;
-		if (nodes[now].edge[ch] != 0) { // 按边匹配
-			now = nodes[now].edge[ch];
-
-			if (nodes[now].pattern.priority > pattern.priority)
-				pattern = nodes[now].pattern;
-		}
-	}
-	return pattern;
-}
-
-const bool init = []() {
-	ACautomation ac;
-
-	// 枚举code
-	for (int code = 0; code < NUMCODE; code++) {
-
-		auto simulate = [](int code) {
-			std::vector<int> arr(9, 0);
-			for (int i = 0; i <= 3; i++)
-				arr[i] = (code >> 2 * i) & 0b11;
-			for (int i = 4; i <= 7; i++)
-				arr[i + 1] = (code >> 2 * i) & 0b11;
-			return arr;
-		};
-		std::vector<int> arr = simulate(code);
-
-		arr[4] = C_P1;
-		codeToLineID[code].lineP1 = ac.query(arr).id;
-
-		arr[4] = C_P2;
-		codeToLineID[code].lineP2 = ac.query(arr).id;
-	}
-
-	// 枚举line
-	for (int a = 0; a < MATIRIAL_NB; a++) {
-		for (int b = a; b < MATIRIAL_NB; b++) {
-			for (int c = b; c < MATIRIAL_NB; c++) {
-				for (int d = c; d < MATIRIAL_NB; d++) {
-
-					CombPattern f;
-
-					FType typeD = type[d];
-					FType typeC = type[c];
-
-					if (typeD == Forbid)
-						f.type = Forbid;
-					else if (typeD == T5)
-						f.type = T5;
-					else if (typeD == TH4)
-						f.type = TH4;
-					else if (typeD == T4 && typeC == T4)
-						f.type = TH4;
-					else if (typeD == T4 && typeC == TH3)
-						f.type = T4H3;
-					else if (typeD == T4)
-						f.type = T4;
-					else if (typeD == TH3 && typeC == TH3)
-						f.type = TDH3;
-					else if (typeD == TH3)
-						f.type = TH3;
-					else
-						f.type = TNone;
-
-					int val = value[a] + value[b] + value[c] + value[d];
-					f.value = std::clamp(val, 0, 255);
-
-					int p[4] = {a, b, c, d};
-					do {
-						code4ToCombPat[p[0]][p[1]][p[2]][p[3]] = f;
-					} while (std::next_permutation(p, p + 4));
+void initializeCombTable() {
+	CombIndex index = 0;
+	for (int a = 0; a < LINE_PATTERN_NB; ++a) {
+		for (int b = a; b < LINE_PATTERN_NB; ++b) {
+			for (int c = b; c < LINE_PATTERN_NB; ++c) {
+				for (int d = c; d < LINE_PATTERN_NB; ++d) {
+					const FType type = classifyComb(static_cast<LinePattern>(a), static_cast<LinePattern>(b),
+													static_cast<LinePattern>(c), static_cast<LinePattern>(d));
+					const int value = std::clamp(DEFAULT_LINE_WEIGHTS[a] + DEFAULT_LINE_WEIGHTS[b] +
+													 DEFAULT_LINE_WEIGHTS[c] + DEFAULT_LINE_WEIGHTS[d],
+												 0, 255);
+					CombEntry& entry = COMB_TABLE[a][b][c][d];
+					entry.raw = static_cast<uint16_t>(index | (static_cast<uint16_t>(type) << COMB_INDEX_BITS));
+					DEFAULT_EMPTY_POINT_WEIGHTS[index] = static_cast<Weight>(value);
+					DEFAULT_POLICY_WEIGHTS[index] = {static_cast<Weight>(value), static_cast<Weight>(value)};
+					++index;
 				}
 			}
 		}
 	}
+	assert(index == COMB_NB);
 
+	for (int i = 0; i < LINE_PATTERN_NB; ++i) {
+		for (int j = 0; j < LINE_PATTERN_NB; ++j) {
+			for (int k = 0; k < LINE_PATTERN_NB; ++k) {
+				for (int l = 0; l < LINE_PATTERN_NB; ++l) {
+					int a = i, b = j, c = k, d = l;
+					sortFour(a, b, c, d);
+					COMB_TABLE[i][j][k][l] = COMB_TABLE[a][b][c][d];
+				}
+			}
+		}
+	}
+}
+
+[[maybe_unused]] const bool INITIALIZED = [] {
+	initializeLineTable();
+	initializeCombTable();
+	EMPTY_POINT_WEIGHTS = DEFAULT_EMPTY_POINT_WEIGHTS;
+	POLICY_WEIGHTS = DEFAULT_POLICY_WEIGHTS;
 	return true;
 }();
+
+} // namespace
+
+LinePatternPair decodeLine(uint64_t code) {
+	// Runtime callers provide a nine-cell 2-bit window. Remove the unused
+	// centre slot to address the dense eight-neighbour table.
+	const uint64_t compactCode = ((code >> 2) & 0b1111111100000000ULL) | (code & 0b11111111ULL);
+	return LINE_TABLE[compactCode];
+}
+
+std::string_view weightTableKindName(WeightTableKind kind) {
+	return kind == WeightTableKind::EmptyPoint ? "eval" : "policy";
+}
+
+bool loadWeightTable(WeightTableKind kind, const std::filesystem::path& path, std::string& error) {
+	std::ifstream input(path);
+	if (!input) {
+		error = "cannot open weight table '" + path.string() + "'";
+		return false;
+	}
+
+	std::string magic;
+	std::string fileKind;
+	size_t count = 0;
+	if (!(input >> magic >> fileKind >> count) || magic != WEIGHT_FILE_MAGIC) {
+		error = "invalid weight table header in '" + path.string() + "'";
+		return false;
+	}
+	if (fileKind != weightTableKindName(kind)) {
+		error = "weight table kind is '" + fileKind + "', expected '" + std::string(weightTableKindName(kind)) + "'";
+		return false;
+	}
+	if (count != COMB_NB) {
+		error = "weight table has " + std::to_string(count) + " entries, expected " + std::to_string(COMB_NB);
+		return false;
+	}
+
+	auto readWeight = [&](Weight& destination, size_t index, std::string_view channel) {
+		int64_t value = 0;
+		if (!(input >> value)) {
+			error = "weight table ended at entry " + std::to_string(index) + std::string(channel);
+			return false;
+		}
+		if (value < std::numeric_limits<Weight>::min() || value > std::numeric_limits<Weight>::max()) {
+			error = "weight table entry " + std::to_string(index) + std::string(channel) + " is outside int16 range";
+			return false;
+		}
+		destination = static_cast<Weight>(value);
+		return true;
+	};
+
+	std::array<Weight, COMB_NB> loadedEval{};
+	std::array<PolicyWeightPair, COMB_NB> loadedPolicy{};
+	for (size_t index = 0; index < COMB_NB; ++index) {
+		if (kind == WeightTableKind::EmptyPoint) {
+			if (!readWeight(loadedEval[index], index, ""))
+				return false;
+		} else if (!readWeight(loadedPolicy[index].self, index, " self") ||
+				   !readWeight(loadedPolicy[index].opponent, index, " opponent")) {
+			return false;
+		}
+	}
+
+	std::string trailing;
+	if (input >> trailing) {
+		error = "weight table contains trailing data after entry " + std::to_string(COMB_NB - 1);
+		return false;
+	}
+
+	if (kind == WeightTableKind::EmptyPoint)
+		EMPTY_POINT_WEIGHTS = loadedEval;
+	else
+		POLICY_WEIGHTS = loadedPolicy;
+	error.clear();
+	return true;
+}
+
+void resetWeightTable(WeightTableKind kind) {
+	if (kind == WeightTableKind::EmptyPoint)
+		EMPTY_POINT_WEIGHTS = DEFAULT_EMPTY_POINT_WEIGHTS;
+	else
+		POLICY_WEIGHTS = DEFAULT_POLICY_WEIGHTS;
+}
+
 } // namespace Eval

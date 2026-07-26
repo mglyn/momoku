@@ -128,13 +128,20 @@ bool parse_setoption(const std::string& line, std::string& name, std::string& va
 			name += ' ';
 		name += token;
 	}
-	if (token != "value" || !(input >> value))
+	if (token != "value")
 		return false;
+
+	std::getline(input, value);
+	const size_t first = value.find_first_not_of(" \t\r\n");
+	if (first == std::string::npos)
+		return false;
+	const size_t last = value.find_last_not_of(" \t\r\n");
+	value = value.substr(first, last - first + 1);
 
 	return !name.empty();
 }
 
-bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value) {
+bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value, std::string& error) {
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
 		return threads && *threads >= 1 && *threads <= MAX_THREADS && engine.set_options("Threads", *threads);
@@ -155,6 +162,12 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 		boardSize = *size;
 		return true;
 	}
+	if (name == "EvalFile" || name == "PolicyFile") {
+		const Eval::WeightTableKind kind =
+			name == "EvalFile" ? Eval::WeightTableKind::EmptyPoint : Eval::WeightTableKind::Policy;
+		return engine.load_weight_table(kind, value, error);
+	}
+	error = "unsupported option or invalid value: " + name + "=" + value;
 	return false;
 }
 
@@ -213,6 +226,8 @@ void print_uci_options(const Engine& engine) {
 			  << std::endl;
 	std::cout << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
 			  << std::endl;
+	std::cout << "option name EvalFile type string default <internal>" << std::endl;
+	std::cout << "option name PolicyFile type string default <internal>" << std::endl;
 	std::cout << "uciok" << std::endl;
 }
 
@@ -262,8 +277,11 @@ int main() {
 		} else if (command_with_arguments(line, "setoption")) {
 			std::string name;
 			std::string value;
-			if (!parse_setoption(line, name, value) || !set_option(engine, boardSize, name, value))
+			std::string error;
+			if (!parse_setoption(line, name, value))
 				info_string("invalid option: " + line);
+			else if (!set_option(engine, boardSize, name, value, error))
+				info_string(error.empty() ? "invalid option: " + line : error);
 		} else if (command_with_arguments(line, "position")) {
 			std::vector<Square> parsedMoves;
 			std::string error;

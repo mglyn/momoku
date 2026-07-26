@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <queue>
 
@@ -36,15 +37,35 @@ struct Range {
 	}
 };
 
-struct Unit {
-	Eval::Line line[4] = {};
-	Eval::CombPattern cp[SIDE_NUM] = {};
+// Four shared single-line bytes plus the deterministic two-side FType cache.
+// Eight-byte alignment makes the complete undo record one load/store; the
+// three padding bytes carry no feature and no four-line combination.
+struct alignas(uint64_t) Unit {
+	Eval::LinePatternPair line[4] = {};
+	uint8_t typePair = 0;
 
-	inline void updateCombPattern() {
-		cp[P1] = Eval::decodeComb(line[0].lineP1, line[1].lineP1, line[2].lineP1, line[3].lineP1);
-		cp[P2] = Eval::decodeComb(line[0].lineP2, line[1].lineP2, line[2].lineP2, line[3].lineP2);
+	inline Eval::CombEntry comb(Piece side) const {
+		return Eval::combine(line[0][side], line[1][side], line[2][side], line[3][side]);
+	}
+	inline std::array<Eval::CombEntry, SIDE_NUM> combPair() const {
+		// Load the four direction bytes once, then reuse them for both sides.
+		std::array<uint8_t, 4> raw;
+		std::memcpy(raw.data(), line, raw.size());
+		return {
+			Eval::combine(static_cast<Eval::LinePattern>(raw[0] & 0xF), static_cast<Eval::LinePattern>(raw[1] & 0xF),
+						  static_cast<Eval::LinePattern>(raw[2] & 0xF), static_cast<Eval::LinePattern>(raw[3] & 0xF)),
+			Eval::combine(static_cast<Eval::LinePattern>(raw[0] >> 4), static_cast<Eval::LinePattern>(raw[1] >> 4),
+						  static_cast<Eval::LinePattern>(raw[2] >> 4), static_cast<Eval::LinePattern>(raw[3] >> 4))};
 	}
 };
+static_assert(sizeof(Unit) == sizeof(uint64_t));
+
+// A move visits at most 2 * HALF_LINE_LEN empty cells in each direction. The
+// complete eight-byte unit is journaled for one-load/store restoration; no
+// four-line combination is cached.
+using MoveRestore = std::array<Unit, 4 * 2 * Eval::HALF_LINE_LEN>;
+static_assert(4 * 2 * Eval::HALF_LINE_LEN == 32);
+static_assert(sizeof(MoveRestore) == 256, "move journal must stay compact");
 
 struct StateInfo {
 
@@ -78,8 +99,7 @@ class Position {
 	uint8_t _cand[BOARD_SIZE] = {};
 
 	Unit units[BOARD_SIZE] = {};
-	using UnitsCache = std::array<Unit, 4 * 2 * Eval::HALF_LINE_LEN>; // used for eval
-	UnitsCache* unitsCache;
+	MoveRestore* moveRestore;
 
 	StateInfo* _st;
 
@@ -88,7 +108,7 @@ class Position {
 	Position(const Position&);
 	Position& operator=(const Position&);
 	~Position() {
-		delete[] unitsCache;
+		delete[] moveRestore;
 		delete[] _st;
 	};
 	constexpr const StateInfo& st() const {
@@ -115,11 +135,22 @@ class Position {
 	Piece operator[](Square sq) const {
 		return content[sq];
 	}
+	Eval::CombEntry comb(Piece p, Square sq) const {
+		return units[sq].comb(p);
+	}
 	FType type(Piece p, Square sq) const {
-		return units[sq].cp[p].type;
+		const uint8_t pair = units[sq].typePair;
+		return static_cast<FType>(p == P1 ? pair & 0xF : pair >> 4);
 	}
 	int value(Piece p, Square sq) const {
-		return units[sq].cp[p].value;
+		return Eval::emptyPointWeight(comb(p, sq).index());
+	}
+	Eval::PolicyWeightPair policy(Piece p, Square sq) const {
+		return Eval::policyWeight(comb(p, sq).index());
+	}
+	int policyScore(Piece self, Square sq) const {
+		const auto pair = units[sq].combPair();
+		return Eval::policyWeight(pair[self].index()).self + Eval::policyWeight(pair[~self].index()).opponent;
 	}
 	bool cand(Square sq) const {
 		return _cand[sq];

@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -34,6 +37,7 @@ struct PositionSnapshot {
 	std::array<Piece, BOARD_SIZE> content{};
 	std::array<uint8_t, BOARD_SIZE> candidates{};
 	std::array<Unit, BOARD_SIZE> units{};
+	std::array<uint8_t, BOARD_SIZE> typePairs{};
 	StateInfo state{};
 };
 
@@ -71,12 +75,7 @@ uint64_t piece_code(Piece piece) {
 
 bool same_unit(const Unit& lhs, const Unit& rhs) {
 	for (int direction = 0; direction < 4; ++direction) {
-		if (lhs.line[direction].lineP1 != rhs.line[direction].lineP1 ||
-			lhs.line[direction].lineP2 != rhs.line[direction].lineP2)
-			return false;
-	}
-	for (int side = P1; side < SIDE_NUM; ++side) {
-		if (lhs.cp[side].type != rhs.cp[side].type || lhs.cp[side].value != rhs.cp[side].value)
+		if (lhs.line[direction].p1 != rhs.line[direction].p1 || lhs.line[direction].p2 != rhs.line[direction].p2)
 			return false;
 	}
 	return true;
@@ -110,6 +109,8 @@ class PositionTestAccess {
 		std::copy(std::begin(position.content), std::end(position.content), result.content.begin());
 		std::copy(std::begin(position._cand), std::end(position._cand), result.candidates.begin());
 		std::copy(std::begin(position.units), std::end(position.units), result.units.begin());
+		for (int raw = 0; raw < BOARD_SIZE; ++raw)
+			result.typePairs[raw] = position.units[raw].typePair;
 		result.state = position._st[position._cntMove];
 		return result;
 	}
@@ -189,6 +190,7 @@ struct ReferenceDerived {
 	std::array<uint64_t, 2 * BOARD_LENGTH - 1> codeVice{};
 	std::array<Piece, BOARD_SIZE> content{};
 	std::array<uint16_t, BOARD_SIZE> candidates{};
+	std::array<uint8_t, BOARD_SIZE> typePairs{};
 	std::array<std::array<int, SIDE_NUM>, FTYPE_NUM> typeCount{};
 	int64_t valueP1 = 0;
 	Key key = 5211314;
@@ -203,7 +205,7 @@ int internal_index(int x, int y) {
 	return ((x + BOARD_BOUNDARY) << 5) | (y + BOARD_BOUNDARY);
 }
 
-Eval::Line reference_line(const ReferenceBoard& board, int x, int y, int dx, int dy) {
+Eval::LinePatternPair reference_line(const ReferenceBoard& board, int x, int y, int dx, int dy) {
 	uint64_t code = 0;
 	for (int offset = -4; offset <= 4; ++offset) {
 		if (offset == 0)
@@ -270,20 +272,20 @@ ReferenceDerived derive(const ReferenceBoard& board) {
 			if (board.at(x, y) != Empty)
 				continue;
 
-			const Eval::Line lines[4] = {
+			const Eval::LinePatternPair lines[4] = {
 				reference_line(board, x, y, 0, 1),
 				reference_line(board, x, y, 1, 0),
 				reference_line(board, x, y, 1, 1),
 				reference_line(board, x, y, -1, 1),
 			};
 
-			const Eval::CombPattern p1 =
-				Eval::decodeComb(lines[0].lineP1, lines[1].lineP1, lines[2].lineP1, lines[3].lineP1);
-			const Eval::CombPattern p2 =
-				Eval::decodeComb(lines[0].lineP2, lines[1].lineP2, lines[2].lineP2, lines[3].lineP2);
-			result.valueP1 += static_cast<int>(p1.value) - static_cast<int>(p2.value);
-			++result.typeCount[p1.type][P1];
-			++result.typeCount[p2.type][P2];
+			const Eval::CombEntry p1 = Eval::combine(lines[0][P1], lines[1][P1], lines[2][P1], lines[3][P1]);
+			const Eval::CombEntry p2 = Eval::combine(lines[0][P2], lines[1][P2], lines[2][P2], lines[3][P2]);
+			result.valueP1 += Eval::emptyPointWeight(p1.index()) - Eval::emptyPointWeight(p2.index());
+			++result.typeCount[p1.type()][P1];
+			++result.typeCount[p2.type()][P2];
+			const int raw = internal_index(x, y);
+			result.typePairs[raw] = static_cast<uint8_t>(p1.type() | (p2.type() << 4));
 		}
 	}
 
@@ -301,6 +303,7 @@ void check_snapshot_equal(const PositionSnapshot& actual, const PositionSnapshot
 	check(actual.codeVice == expected.codeVice, prefix + ": anti diagonal code changed after undo");
 	check(actual.content == expected.content, prefix + ": board content changed after undo");
 	check(actual.candidates == expected.candidates, prefix + ": candidate cache changed after undo");
+	check(actual.typePairs == expected.typePairs, prefix + ": tactical-type cache changed after undo");
 	check(same_state(actual.state, expected.state), prefix + ": StateInfo changed after undo");
 	for (int raw = 0; raw < BOARD_SIZE; ++raw)
 		check(same_unit(actual.units[raw], expected.units[raw]),
@@ -336,6 +339,15 @@ void validate_position(const Position& position, const ReferenceBoard& board, st
 					  std::to_string(side));
 		}
 	}
+	// checkMate() reaches the TH4/T4 shortcut only after ruling out T5 for
+	// both sides. A T5 can otherwise absorb the companion point because the
+	// combined threat classifier keeps only the strongest type.
+	if (snapshot.state.cntT[T5][P1] == 0 && snapshot.state.cntT[T5][P2] == 0) {
+		for (int side = P1; side < SIDE_NUM; ++side) {
+			check(snapshot.state.cntT[TH4][side] == 0 || snapshot.state.cntT[T4][side] > 0,
+				  prefix + ": TH4 threat has no T4 witness for side " + std::to_string(side));
+		}
+	}
 
 	for (int x = 0; x < board.size(); ++x) {
 		for (int y = 0; y < board.size(); ++y) {
@@ -344,30 +356,31 @@ void validate_position(const Position& position, const ReferenceBoard& board, st
 			if (board.at(x, y) != Empty)
 				continue;
 
-			const Eval::Line lines[4] = {
+			const Eval::LinePatternPair lines[4] = {
 				reference_line(board, x, y, 0, 1),
 				reference_line(board, x, y, 1, 0),
 				reference_line(board, x, y, 1, 1),
 				reference_line(board, x, y, -1, 1),
 			};
-			const Eval::CombPattern expectedP1 =
-				Eval::decodeComb(lines[0].lineP1, lines[1].lineP1, lines[2].lineP1, lines[3].lineP1);
-			const Eval::CombPattern expectedP2 =
-				Eval::decodeComb(lines[0].lineP2, lines[1].lineP2, lines[2].lineP2, lines[3].lineP2);
+			const Eval::CombEntry expectedP1 = Eval::combine(lines[0][P1], lines[1][P1], lines[2][P1], lines[3][P1]);
+			const Eval::CombEntry expectedP2 = Eval::combine(lines[0][P2], lines[1][P2], lines[2][P2], lines[3][P2]);
+			const auto actualPair = snapshot.units[raw].combPair();
 
-			check(snapshot.units[raw].line[0].lineP1 == lines[0].lineP1 &&
-					  snapshot.units[raw].line[0].lineP2 == lines[0].lineP2 &&
-					  snapshot.units[raw].line[1].lineP1 == lines[1].lineP1 &&
-					  snapshot.units[raw].line[1].lineP2 == lines[1].lineP2 &&
-					  snapshot.units[raw].line[2].lineP1 == lines[2].lineP1 &&
-					  snapshot.units[raw].line[2].lineP2 == lines[2].lineP2 &&
-					  snapshot.units[raw].line[3].lineP1 == lines[3].lineP1 &&
-					  snapshot.units[raw].line[3].lineP2 == lines[3].lineP2,
+			check(snapshot.units[raw].line[0].p1 == lines[0].p1 && snapshot.units[raw].line[0].p2 == lines[0].p2 &&
+					  snapshot.units[raw].line[1].p1 == lines[1].p1 && snapshot.units[raw].line[1].p2 == lines[1].p2 &&
+					  snapshot.units[raw].line[2].p1 == lines[2].p1 && snapshot.units[raw].line[2].p2 == lines[2].p2 &&
+					  snapshot.units[raw].line[3].p1 == lines[3].p1 && snapshot.units[raw].line[3].p2 == lines[3].p2,
 				  prefix + ": per-square line cache differs at " + square_name(square));
-			check(position.type(P1, square) == expectedP1.type && position.value(P1, square) == expectedP1.value,
+			check(actualPair[P1].raw == expectedP1.raw && actualPair[P2].raw == expectedP2.raw,
+				  prefix + ": combined pair lookup differs at " + square_name(square));
+			check(position.type(P1, square) == expectedP1.type() &&
+					  position.value(P1, square) == Eval::emptyPointWeight(expectedP1.index()),
 				  prefix + ": P1 evaluation differs at " + square_name(square));
-			check(position.type(P2, square) == expectedP2.type && position.value(P2, square) == expectedP2.value,
+			check(position.type(P2, square) == expectedP2.type() &&
+					  position.value(P2, square) == Eval::emptyPointWeight(expectedP2.index()),
 				  prefix + ": P2 evaluation differs at " + square_name(square));
+			check(snapshot.typePairs[raw] == expected.typePairs[raw],
+				  prefix + ": tactical-type cache differs at " + square_name(square));
 			check(snapshot.candidates[raw] == expected.candidates[raw],
 				  prefix + ": candidate count differs at " + square_name(square));
 		}
@@ -399,15 +412,232 @@ uint64_t swap_colors(uint64_t code) {
 	return result;
 }
 
-void test_eval_lookup_color_symmetry() {
-	check(Eval::decodeLine(0).lineP1 == 0 && Eval::decodeLine(0).lineP2 == 0, "empty line must have no material id");
-
-	for (uint64_t code = 0; code < Eval::NUMCODE; ++code) {
-		const Eval::Line normal = Eval::decodeLine(code);
-		const Eval::Line swapped = Eval::decodeLine(swap_colors(code));
-		check(normal.lineP1 == swapped.lineP2 && normal.lineP2 == swapped.lineP1,
-			  "evaluation lookup violates color symmetry at code " + std::to_string(code));
+uint64_t line_code(std::string_view shape) {
+	check(shape.size() == 9, "line-pattern fixture must contain nine cells");
+	uint64_t code = 0;
+	for (size_t index = 0; index < shape.size(); ++index) {
+		PieceCode piece = C_Empty;
+		if (shape[index] == 'X')
+			piece = C_P1;
+		else if (shape[index] == 'O')
+			piece = C_P2;
+		else
+			check(shape[index] == '_', "unknown line-pattern fixture symbol");
+		code |= static_cast<uint64_t>(piece) << (2 * index);
 	}
+	return code;
+}
+
+void test_eval_line_pattern_contract() {
+	constexpr std::array<std::pair<std::string_view, Eval::LinePattern>, Eval::LINE_PATTERN_NB> fixtures{{
+		{"____X____", Eval::L_NONE},
+		{"X___X____", Eval::L_TWO_SPLIT},
+		{"___XXO___", Eval::L_TWO_ADJACENT},
+		{"_X__X____", Eval::L_OPEN_TWO_WIDE},
+		{"__X_X____", Eval::L_OPEN_TWO_SPLIT},
+		{"___XX____", Eval::L_OPEN_TWO_ADJACENT},
+		{"X_X_X____", Eval::L_THREE_GAPPED},
+		{"_X_XXO___", Eval::L_THREE_SPLIT},
+		{"__XXXO___", Eval::L_THREE_STRAIGHT},
+		{"_X_XX____", Eval::L_OPEN_THREE_SPLIT},
+		{"__XXX____", Eval::L_OPEN_THREE_STRAIGHT},
+		{"OXXXX____", Eval::L_BLOCK_FOUR},
+		{"_XXXX____", Eval::L_OPEN_FOUR},
+		{"XXXXX____", Eval::L_FIVE},
+		{"XXX_X_XXX", Eval::L_DOUBLE_FOUR},
+		{"XXXXXX___", Eval::L_OVERLINE},
+	}};
+
+	for (const auto& [shape, expected] : fixtures) {
+		const Eval::LinePattern actual = Eval::decodeLine(line_code(shape)).p1;
+		check(actual == expected, "line-pattern fixture '" + std::string(shape) + "' classified as " +
+									  std::to_string(actual) + ", expected " + std::to_string(expected));
+	}
+}
+
+void test_eval_lookup_color_symmetry() {
+	check(Eval::decodeLine(0).p1 == Eval::L_NONE && Eval::decodeLine(0).p2 == Eval::L_NONE,
+		  "empty line must have no pattern");
+
+	uint64_t legacySignature = 1469598103934665603ULL;
+	for (uint64_t code = 0; code < Eval::LINE_CODE_NB; ++code) {
+		const Eval::LinePatternPair normal = Eval::LINE_TABLE[code];
+		const Eval::LinePatternPair swapped = Eval::LINE_TABLE[swap_colors(code)];
+		check(normal.p1 == swapped.p2 && normal.p2 == swapped.p1,
+			  "evaluation lookup violates color symmetry at code " + std::to_string(code));
+		legacySignature ^= std::bit_cast<uint8_t>(normal);
+		legacySignature *= 1099511628211ULL;
+	}
+	check(legacySignature == 0xdf59da632af9be39ULL,
+		  "readable line matcher no longer reproduces the legacy 65536-entry table");
+}
+
+void test_comb_index_contract() {
+	std::array<bool, Eval::COMB_NB> seen{};
+	int uniqueCount = 0;
+
+	for (int a = 0; a < Eval::LINE_PATTERN_NB; ++a) {
+		for (int b = a; b < Eval::LINE_PATTERN_NB; ++b) {
+			for (int c = b; c < Eval::LINE_PATTERN_NB; ++c) {
+				for (int d = c; d < Eval::LINE_PATTERN_NB; ++d) {
+					std::array<int, 4> permutation{a, b, c, d};
+					const Eval::CombEntry expected =
+						Eval::combine(static_cast<Eval::LinePattern>(a), static_cast<Eval::LinePattern>(b),
+									  static_cast<Eval::LinePattern>(c), static_cast<Eval::LinePattern>(d));
+					check(expected.index() < Eval::COMB_NB, "comb index is outside the dense table");
+					check(!seen[expected.index()], "two unordered line combinations share a comb index");
+					seen[expected.index()] = true;
+					++uniqueCount;
+
+					do {
+						const Eval::CombEntry actual = Eval::combine(static_cast<Eval::LinePattern>(permutation[0]),
+																	 static_cast<Eval::LinePattern>(permutation[1]),
+																	 static_cast<Eval::LinePattern>(permutation[2]),
+																	 static_cast<Eval::LinePattern>(permutation[3]));
+						check(actual.raw == expected.raw, "comb index or threat type depends on direction order");
+					} while (std::next_permutation(permutation.begin(), permutation.end()));
+				}
+			}
+		}
+	}
+
+	check(uniqueCount == Eval::COMB_NB && std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }),
+		  "comb indices are not dense");
+	check(Eval::combine(Eval::L_BLOCK_FOUR, Eval::L_BLOCK_FOUR, Eval::L_NONE, Eval::L_NONE).type() == TH4,
+		  "two block fours must combine into TH4");
+	check(Eval::combine(Eval::L_BLOCK_FOUR, Eval::L_OPEN_THREE_SPLIT, Eval::L_NONE, Eval::L_NONE).type() == T4H3,
+		  "block-four plus open-three must combine into T4H3");
+	check(Eval::combine(Eval::L_OPEN_THREE_SPLIT, Eval::L_OPEN_THREE_STRAIGHT, Eval::L_NONE, Eval::L_NONE).type() ==
+			  TDH3,
+		  "two open threes must combine into TDH3");
+	check(Eval::combine(Eval::L_FIVE, Eval::L_DOUBLE_FOUR, Eval::L_NONE, Eval::L_NONE).type() == T5,
+		  "a five must dominate every weaker line pattern");
+
+	uint64_t legacySignature = 1469598103934665603ULL;
+	for (int a = 0; a < Eval::LINE_PATTERN_NB; ++a) {
+		for (int b = 0; b < Eval::LINE_PATTERN_NB; ++b) {
+			for (int c = 0; c < Eval::LINE_PATTERN_NB; ++c) {
+				for (int d = 0; d < Eval::LINE_PATTERN_NB; ++d) {
+					const Eval::CombEntry entry =
+						Eval::combine(static_cast<Eval::LinePattern>(a), static_cast<Eval::LinePattern>(b),
+									  static_cast<Eval::LinePattern>(c), static_cast<Eval::LinePattern>(d));
+					const uint64_t legacyEntry = static_cast<uint64_t>(entry.type()) |
+												 (static_cast<uint64_t>(Eval::emptyPointWeight(entry.index())) << 8);
+					legacySignature ^= legacyEntry;
+					legacySignature *= 1099511628211ULL;
+				}
+			}
+		}
+	}
+	check(legacySignature == 0x91fc8d3828af6f6bULL, "comb threat/value lookup no longer reproduces the legacy table");
+}
+
+void write_weight_fixture(const std::filesystem::path& path, std::string_view kind, int base) {
+	std::ofstream output(path);
+	check(static_cast<bool>(output), "cannot create temporary weight table");
+	output << "momoku-weight-table-v1 " << kind << ' ' << Eval::COMB_NB << '\n';
+	for (int index = 0; index < Eval::COMB_NB; ++index) {
+		output << base + index % 97;
+		if (kind == "policy")
+			output << ' ' << base + 1000 + index % 97;
+		output << '\n';
+	}
+	check(static_cast<bool>(output), "cannot write temporary weight table");
+}
+
+void test_independent_weight_tables() {
+	const std::filesystem::path tempDirectory = std::filesystem::temp_directory_path();
+	const std::filesystem::path evalPath = tempDirectory / "momoku_eval_weight_test.txt";
+	const std::filesystem::path policyPath = tempDirectory / "momoku_policy_weight_test.txt";
+	const std::filesystem::path truncatedPath = tempDirectory / "momoku_truncated_weight_test.txt";
+	struct Cleanup {
+		std::array<std::filesystem::path, 3> paths;
+		~Cleanup() {
+			std::error_code error;
+			for (const auto& path : paths)
+				std::filesystem::remove(path, error);
+		}
+	} cleanup{{evalPath, policyPath, truncatedPath}};
+
+	Eval::resetWeightTable(Eval::WeightTableKind::EmptyPoint);
+	Eval::resetWeightTable(Eval::WeightTableKind::Policy);
+	const auto defaultEval = Eval::EMPTY_POINT_WEIGHTS;
+	const auto defaultPolicy = Eval::POLICY_WEIGHTS;
+
+	write_weight_fixture(evalPath, "eval", -1000);
+	write_weight_fixture(policyPath, "policy", 2000);
+	std::string error;
+	const bool evalLoaded = Eval::loadWeightTable(Eval::WeightTableKind::EmptyPoint, evalPath, error);
+	check(evalLoaded, "valid eval weight table failed to load: " + error);
+	check(Eval::EMPTY_POINT_WEIGHTS[0] == -1000 && Eval::EMPTY_POINT_WEIGHTS[96] == -904,
+		  "eval weight table loaded incorrect values");
+	check(Eval::POLICY_WEIGHTS == defaultPolicy, "loading eval weights modified policy weights");
+
+	{
+		std::ofstream output(truncatedPath);
+		output << "momoku-weight-table-v1 eval " << Eval::COMB_NB << "\n1\n2\n";
+	}
+	const auto loadedEval = Eval::EMPTY_POINT_WEIGHTS;
+	check(!Eval::loadWeightTable(Eval::WeightTableKind::EmptyPoint, truncatedPath, error),
+		  "truncated eval table unexpectedly loaded");
+	check(Eval::EMPTY_POINT_WEIGHTS == loadedEval, "failed eval load partially modified the live table");
+
+	{
+		std::ofstream output(truncatedPath);
+		output << "momoku-weight-table-v1 eval " << Eval::COMB_NB << "\n40000\n";
+	}
+	check(!Eval::loadWeightTable(Eval::WeightTableKind::EmptyPoint, truncatedPath, error),
+		  "out-of-range eval weight unexpectedly loaded");
+	check(Eval::EMPTY_POINT_WEIGHTS == loadedEval, "out-of-range eval load modified the live table");
+
+	write_weight_fixture(truncatedPath, "eval", 0);
+	{
+		std::ofstream output(truncatedPath, std::ios::app);
+		output << "trailing-data\n";
+	}
+	check(!Eval::loadWeightTable(Eval::WeightTableKind::EmptyPoint, truncatedPath, error),
+		  "eval table with trailing data unexpectedly loaded");
+	check(Eval::EMPTY_POINT_WEIGHTS == loadedEval, "trailing-data eval load modified the live table");
+
+	const bool policyLoaded = Eval::loadWeightTable(Eval::WeightTableKind::Policy, policyPath, error);
+	check(policyLoaded, "valid policy weight table failed to load: " + error);
+	check(Eval::POLICY_WEIGHTS[0] == Eval::PolicyWeightPair{2000, 3000} &&
+			  Eval::POLICY_WEIGHTS[96] == Eval::PolicyWeightPair{2096, 3096},
+		  "policy weight table loaded incorrect values");
+	check(Eval::EMPTY_POINT_WEIGHTS == loadedEval, "loading policy weights modified eval weights");
+	Position weightedPosition(RULE_BOARD_SIZE);
+	const Square centre(RULE_BOARD_SIZE / 2, RULE_BOARD_SIZE / 2);
+	check(weightedPosition.value(P1, centre) == -1000 &&
+			  weightedPosition.policy(P1, centre) == Eval::PolicyWeightPair{2000, 3000} &&
+			  weightedPosition.policyScore(P1, centre) == 5000,
+		  "Position does not query eval and policy through independent tables");
+	check(!Eval::loadWeightTable(Eval::WeightTableKind::EmptyPoint, policyPath, error),
+		  "policy table unexpectedly loaded as an eval table");
+	check(Eval::EMPTY_POINT_WEIGHTS == loadedEval, "wrong-kind table load modified eval weights");
+
+	Eval::resetWeightTable(Eval::WeightTableKind::EmptyPoint);
+	Eval::resetWeightTable(Eval::WeightTableKind::Policy);
+	check(Eval::EMPTY_POINT_WEIGHTS == defaultEval && Eval::POLICY_WEIGHTS == defaultPolicy,
+		  "reset did not restore internal default weight tables");
+}
+
+void test_th4_has_t4_witness() {
+	Position position(RULE_BOARD_SIZE);
+	ReferenceBoard board;
+	const std::array<Square, 5> sequence{
+		Square(5, 7), Square(0, 0), Square(6, 7), Square(0, 1), Square(7, 7),
+	};
+
+	for (Square move : sequence) {
+		position.make_move(move);
+		board.play(move);
+	}
+
+	validate_position(position, board, "TH4-to-T4 threat-closure fixture");
+	check(position.type(P1, Square(4, 7)) == TH4, "fixture did not create the expected P1 TH4 point");
+	check(position.type(P1, Square(3, 7)) == T4, "fixture did not create the expected P1 T4 witness");
+	check(position.st().cntT[TH4][P1] > 0, "fixture has no P1 TH4 threat");
+	check(position.st().cntT[T4][P1] > 0, "P1 TH4 threat has no counted T4 witness");
 }
 
 void validate_candidate_contract(const Position& position, std::string_view context);
@@ -606,7 +836,11 @@ void run_test(std::string_view name, void (*test)()) {
 
 int main() {
 	try {
+		run_test("eval_line_pattern_contract", test_eval_line_pattern_contract);
 		run_test("eval_lookup_color_symmetry", test_eval_lookup_color_symmetry);
+		run_test("comb_index_contract", test_comb_index_contract);
+		run_test("independent_weight_tables", test_independent_weight_tables);
+		run_test("th4_has_t4_witness", test_th4_has_t4_witness);
 		run_test("position_round_trip_seed_0", [] { run_round_trip(0x00000000U, 225); });
 		run_test("position_round_trip_seed_1", [] { run_round_trip(0xC0FFEEU, 225); });
 		run_test("position_round_trip_seed_2", [] { run_round_trip(0xA11CEU, 160); });
