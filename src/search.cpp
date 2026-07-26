@@ -35,6 +35,12 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 	if (op5)
 		return op5 > 1 ? mated_in(ss->ply + 1) : 0;
 
+	// The T5 exits above establish the precondition for this Freestyle threat
+	// closure: every remaining TH4 has a companion T4 witness. Therefore the
+	// T4 test below also excludes an opponent TH4 counterattack without an
+	// extra release-build counter lookup.
+	assert(!st.cntT[TH4][op] || st.cntT[T4][op]);
+
 	if (st.cntT[TH4][us])
 		return mate_in(ss->ply + 2);
 
@@ -48,9 +54,7 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 static int staticEval(const Position& pos) {
 	Piece us = pos.side_to_move();
 	const StateInfo& st = pos.st();
-	const StateInfo& prevst = pos.prevst();
-
-	int evalP1 = (st.valueP1 + prevst.valueP1) / 2;
+	const int evalP1 = (st.valueP1 + pos.prevst().valueP1) / 2;
 
 	if (evalP1 == 0)
 		return 1;

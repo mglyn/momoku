@@ -23,6 +23,43 @@
 
 uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
+namespace {
+
+inline void removeEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2) {
+	st.valueP1 -= Eval::emptyPointWeight(p1.index());
+	st.cntT[p1.type()][P1]--;
+	st.valueP1 += Eval::emptyPointWeight(p2.index());
+	st.cntT[p2.type()][P2]--;
+}
+
+inline void addEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2) {
+	st.valueP1 += Eval::emptyPointWeight(p1.index());
+	st.cntT[p1.type()][P1]++;
+	st.valueP1 -= Eval::emptyPointWeight(p2.index());
+	st.cntT[p2.type()][P2]++;
+}
+
+inline void replaceEmptyPoint(StateInfo& st, Eval::CombEntry oldP1, Eval::CombEntry oldP2, Eval::CombEntry newP1,
+							  Eval::CombEntry newP2) {
+	st.valueP1 += Eval::emptyPointWeight(newP1.index()) - Eval::emptyPointWeight(oldP1.index()) +
+				  Eval::emptyPointWeight(oldP2.index()) - Eval::emptyPointWeight(newP2.index());
+
+	if (oldP1.type() != newP1.type()) {
+		st.cntT[oldP1.type()][P1]--;
+		st.cntT[newP1.type()][P1]++;
+	}
+	if (oldP2.type() != newP2.type()) {
+		st.cntT[oldP2.type()][P2]--;
+		st.cntT[newP2.type()][P2]++;
+	}
+}
+
+constexpr uint8_t packTypes(FType p1, FType p2) {
+	return static_cast<uint8_t>(p1 | (p2 << 4));
+}
+
+} // namespace
+
 bool init = []() -> bool {
 	PRNG rng(1070372);
 	for (int i = 0; i < 2; i++) {
@@ -71,7 +108,7 @@ Position::Position(int gameSize) {
 	_cntMove = 0;
 	_side_to_move = P1;
 
-	unitsCache = new UnitsCache[_gameSize * _gameSize + 1]{};
+	moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
 	_st = new StateInfo[_gameSize * _gameSize + 1]{};
 
 	StateInfo& st = _st[_cntMove];
@@ -104,12 +141,9 @@ Position::Position(int gameSize) {
 			for (int i = 0; i < 4; i++) {
 				v.line[i] = Eval::decodeLine(code[i] >> 8);
 			}
-			v.updateCombPattern();
-
-			st.valueP1 += v.cp[P1].value;
-			st.cntT[v.cp[P1].type][P1]++;
-			st.valueP1 -= v.cp[P2].value;
-			st.cntT[v.cp[P2].type][P2]++;
+			const auto pair = v.combPair();
+			addEmptyPoint(st, pair[P1], pair[P2]);
+			v.typePair = packTypes(pair[P1].type(), pair[P2].type());
 		}
 	}
 }
@@ -128,9 +162,9 @@ Position::Position(const Position& cpos) {
 	std::memcpy(_cand, cpos._cand, sizeof(_cand));
 	std::memcpy(units, cpos.units, sizeof(units));
 
-	unitsCache = new UnitsCache[_gameSize * _gameSize + 1]{};
+	moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
 	_st = new StateInfo[_gameSize * _gameSize + 1]{};
-	std::memcpy(unitsCache, cpos.unitsCache, (_gameSize * _gameSize + 1) * sizeof(UnitsCache));
+	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
 	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
 }
 
@@ -139,10 +173,10 @@ Position& Position::operator=(const Position& cpos) {
 		return *this;
 
 	if (_gameSize != cpos._gameSize) {
-		delete[] unitsCache;
+		delete[] moveRestore;
 		delete[] _st;
 		_gameSize = cpos._gameSize;
-		unitsCache = new UnitsCache[_gameSize * _gameSize + 1]{};
+		moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
 		_st = new StateInfo[_gameSize * _gameSize + 1]{};
 	}
 
@@ -157,7 +191,7 @@ Position& Position::operator=(const Position& cpos) {
 	std::memcpy(content, cpos.content, sizeof(content));
 	std::memcpy(_cand, cpos._cand, sizeof(_cand));
 	std::memcpy(units, cpos.units, sizeof(units));
-	std::memcpy(unitsCache, cpos.unitsCache, (_gameSize * _gameSize + 1) * sizeof(UnitsCache));
+	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
 	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
 
 	return *this;
@@ -200,7 +234,8 @@ void Position::make_move(Square sq) {
 	next.key = previous.key ^ Zobrist[_side_to_move][sq];
 	updateRange(next.range, previous.range, sq, _gameSize);
 
-	Unit* ic = &unitsCache[_cntMove][0];
+	MoveRestore& restore = moveRestore[_cntMove];
+	int restoreIndex = 0;
 
 	_cntMove++;
 
@@ -210,10 +245,8 @@ void Position::make_move(Square sq) {
 	content[sq] = _side_to_move;
 	or2Bits(static_cast<PieceCode>(_side_to_move + 1), sq);
 
-	st.valueP1 -= units[sq].cp[P1].value;
-	st.cntT[units[sq].cp[P1].type][P1]--;
-	st.valueP1 += units[sq].cp[P2].value;
-	st.cntT[units[sq].cp[P2].type][P2]--;
+	const auto placedPair = units[sq].combPair();
+	removeEmptyPoint(st, placedPair[P1], placedPair[P2]);
 
 	constexpr int d = Eval::HALF_LINE_LEN;
 	int x = sq.abx(), y = sq.aby();
@@ -234,27 +267,43 @@ void Position::make_move(Square sq) {
 				continue;
 
 			Unit& v = units[npos];
-			*ic++ = v;
-
-			st.valueP1 -= v.cp[P1].value;
-			st.cntT[v.cp[P1].type][P1]--;
-			st.valueP1 += v.cp[P2].value;
-			st.cntT[v.cp[P2].type][P2]--;
+			restore[restoreIndex++] = v;
 
 			_cand[npos]++;
 
-			v.line[i] = Eval::decodeLine(code[i]);
-			v.updateCombPattern();
+			// COMB_TABLE is direction-order independent. Put the changed line
+			// last so old and new combinations are two reads from the same row;
+			// the board never stores either combined index.
+			const int d1 = (i + 1) & 3;
+			const int d2 = (i + 2) & 3;
+			const int d3 = (i + 3) & 3;
+			const Eval::LinePatternPair oldLine = v.line[i];
+			const Eval::LinePatternPair newLine = Eval::decodeLine(code[i]);
+			if (oldLine == newLine) {
+				const uint8_t typePair = v.typePair;
+				const FType moverType = static_cast<FType>(_side_to_move == P1 ? typePair & 0xF : typePair >> 4);
+				if (moverType == T5)
+					st.T5Square = npos;
+				continue;
+			}
+			const Eval::CombEntry* rowP1 = Eval::combineRow(v.line[d1][P1], v.line[d2][P1], v.line[d3][P1]);
+			const Eval::CombEntry* rowP2 = Eval::combineRow(v.line[d1][P2], v.line[d2][P2], v.line[d3][P2]);
 
-			st.valueP1 += v.cp[P1].value;
-			st.cntT[v.cp[P1].type][P1]++;
-			st.valueP1 -= v.cp[P2].value;
-			st.cntT[v.cp[P2].type][P2]++;
+			const Eval::CombEntry oldP1 = rowP1[oldLine[P1]];
+			const Eval::CombEntry oldP2 = rowP2[oldLine[P2]];
+			v.line[i] = newLine;
+			const Eval::CombEntry newP1 = rowP1[newLine[P1]];
+			const Eval::CombEntry newP2 = rowP2[newLine[P2]];
+			replaceEmptyPoint(st, oldP1, oldP2, newP1, newP2);
+			const uint8_t newTypePair = packTypes(newP1.type(), newP2.type());
+			if (newTypePair != v.typePair)
+				v.typePair = newTypePair;
 
-			if (v.cp[_side_to_move].type == T5)
+			if ((_side_to_move == P1 ? newP1 : newP2).type() == T5)
 				st.T5Square = npos;
 		}
 	}
+	assert(restoreIndex <= 4 * 2 * Eval::HALF_LINE_LEN);
 	_side_to_move = ~_side_to_move;
 
 #ifndef NDEBUG
@@ -265,7 +314,7 @@ void Position::make_move(Square sq) {
 	const Piece us = _side_to_move;
 	const Piece opponent = ~us;
 	if (st.cntT[T5][us] == 0 && st.cntT[T5][opponent] == 1) {
-		assert(!notin(st.T5Square) && content[st.T5Square] == Empty && units[st.T5Square].cp[opponent].type == T5);
+		assert(!notin(st.T5Square) && content[st.T5Square] == Empty && type(opponent, st.T5Square) == T5);
 	}
 #endif
 }
@@ -282,7 +331,8 @@ void Position::undo() {
 
 	_cntMove--;
 
-	Unit* ic = &unitsCache[_cntMove][0];
+	const MoveRestore& restore = moveRestore[_cntMove];
+	int restoreIndex = 0;
 
 	constexpr int d = Eval::HALF_LINE_LEN;
 
@@ -296,7 +346,7 @@ void Position::undo() {
 			if (content[npos] != Empty)
 				continue;
 
-			units[npos] = *ic++;
+			units[npos] = restore[restoreIndex++];
 			_cand[npos]--;
 		}
 	}

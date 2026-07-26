@@ -25,7 +25,9 @@
 #include "tt.h"
 
 #include <cstddef>
+#include <filesystem>
 #include <map>
+#include <string>
 #include <vector>
 
 class Options {
@@ -92,6 +94,7 @@ class Engine {
 	uint64_t nodes_searched() const;
 
 	bool set_options(std::string option, size_t value);
+	bool load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error);
 
 	const Options& get_options() const;
 
