@@ -31,6 +31,16 @@ size_t normalized_hash_bytes(size_t bytes) {
 }
 } // namespace
 
+TimePoint Engine::search_time_budget(TimePoint turnLimit) {
+	if (turnLimit <= 0)
+		return turnLimit;
+
+	// Rapfi reserves 30 ms for GUI/protocol delay. Use the same ceiling while
+	// scaling the reserve down for very short test limits so they remain useful.
+	const TimePoint reserve = std::clamp(turnLimit / 20, TimePoint(1), TimePoint(30));
+	return std::max(TimePoint(1), turnLimit - reserve);
+}
+
 std::size_t Options::count(const std::string& name) const {
 	return optionsMap.count(name);
 }
@@ -106,6 +116,9 @@ const Options& Engine::get_options() const {
 }
 
 void Engine::go(int gameSize, std::vector<Square> seq) {
+	// The caller's deadline begins at the protocol command, not after replaying
+	// the supplied position. Start our clock before doing that setup work.
+	const TimePoint startTime = now();
 
 	Position pos(gameSize);
 	for (auto& sq : seq) {
@@ -113,9 +126,9 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	}
 
 	LimitsType limits;
-	limits.movetime = options["timeout_turn"];
+	limits.movetime = search_time_budget(options["timeout_turn"]);
 	limits.nodes = options["nodes_limit"];
-	limits.startTime = now();
+	limits.startTime = startTime;
 
 	threads.start_thinking(pos, limits);
 }
