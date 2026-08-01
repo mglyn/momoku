@@ -57,6 +57,11 @@ class Engine {
 
 	SearchManager::UpdateContext updateContext;
 
+	// Convert the externally promised turn deadline into an internal search
+	// budget. The remainder covers command parsing, position setup, worker
+	// shutdown and writing bestmove back through the protocol pipe.
+	static TimePoint search_time_budget(TimePoint turnLimit);
+
   public:
 	Engine();
 	explicit Engine(std::size_t initialHashBytes);

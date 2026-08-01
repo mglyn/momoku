@@ -17,6 +17,10 @@
 
 class EngineTestAccess {
   public:
+	static TimePoint search_time_budget(TimePoint turnLimit) {
+		return Engine::search_time_budget(turnLimit);
+	}
+
 	static Value qsearch(Engine& engine, const std::vector<Square>& moves, Value alpha, Value beta) {
 		engine.search_clear();
 
@@ -65,6 +69,15 @@ std::set<int> move_set(const std::vector<Square>& moves) {
 void play(Position& position, const std::vector<Square>& moves) {
 	for (Square move : moves)
 		position.make_move(move);
+}
+
+void test_search_time_budget_reserves_protocol_margin() {
+	check(EngineTestAccess::search_time_budget(0) == 0, "unlimited search acquired a deadline");
+	check(EngineTestAccess::search_time_budget(1) == 1, "one-millisecond search lost its only millisecond");
+	check(EngineTestAccess::search_time_budget(20) == 19, "short search reserve is not scaled down");
+	check(EngineTestAccess::search_time_budget(100) == 95, "100 ms search reserve is not five percent");
+	check(EngineTestAccess::search_time_budget(1'000) == 970, "1000 ms search does not reserve 30 ms");
+	check(EngineTestAccess::search_time_budget(10'000) == 9'970, "long search reserve exceeds 30 ms");
 }
 
 void test_position_key_transposition() {
@@ -447,6 +460,7 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 
 int main() {
 	try {
+		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
 		run_test("transposition_table_probe_and_cluster", test_transposition_table_probe_and_cluster);
 
