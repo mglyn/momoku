@@ -85,6 +85,14 @@ const std::vector<Square>& quiet_midgame() {
 	return moves;
 }
 
+const std::vector<Square>& opponent_t4h3() {
+	static const std::vector<Square> moves{
+		Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(2, 4),
+		Square(6, 7), Square(4, 1), Square(7, 6), Square(6, 5), Square(7, 8),
+	};
+	return moves;
+}
+
 void play(Position& position, const std::vector<Square>& moves) {
 	for (Square move : moves)
 		position.make_move(move);
@@ -194,6 +202,24 @@ Sample bench_move_picker(int scale) {
 	const auto finish = std::chrono::steady_clock::now();
 	benchmarkSink ^= signature;
 	return {std::chrono::duration<double>(finish - start).count(), generated, signature};
+}
+
+Sample bench_t4h3_defence_picker(int scale) {
+	const int iterations = 100'000 * scale;
+	Position position(RULE_BOARD_SIZE);
+	play(position, opponent_t4h3());
+	uint64_t signature = FNV_OFFSET;
+
+	const auto start = std::chrono::steady_clock::now();
+	for (int iteration = 0; iteration < iterations; ++iteration) {
+		MovePicker picker(P_main, position, nullptr, nullptr, Square::NONE);
+		for (Square move = picker.nextMove(); move != Square::NONE; move = picker.nextMove()) {
+			signature = mix(signature, uint64_t(move._sq));
+		}
+	}
+	const auto finish = std::chrono::steady_clock::now();
+	benchmarkSink ^= signature;
+	return {std::chrono::duration<double>(finish - start).count(), uint64_t(iterations), signature};
 }
 
 Sample bench_tt_probe_write(int scale) {
@@ -347,18 +373,22 @@ int main(int argc, char* argv[]) {
 	bench_position_initialization(1);
 	bench_make_undo(1);
 	bench_move_picker(1);
+	bench_t4h3_defence_picker(1);
 	bench_tt_probe_write(1);
 
 	const auto positionInitSamples =
 		sample_work(config.samples, [&] { return bench_position_initialization(config.scale); });
 	const auto makeUndoSamples = sample_work(config.samples, [&] { return bench_make_undo(config.scale); });
 	const auto movePickerSamples = sample_work(config.samples, [&] { return bench_move_picker(config.scale); });
+	const auto t4h3DefenceSamples =
+		sample_work(config.samples, [&] { return bench_t4h3_defence_picker(config.scale); });
 	const auto ttSamples = sample_work(config.samples, [&] { return bench_tt_probe_write(config.scale); });
 
 	uint64_t suiteSignature = FNV_OFFSET;
 	suiteSignature = mix(suiteSignature, print_metric("position_init", positionInitSamples));
 	suiteSignature = mix(suiteSignature, print_metric("make_undo", makeUndoSamples));
 	suiteSignature = mix(suiteSignature, print_metric("move_picker", movePickerSamples));
+	suiteSignature = mix(suiteSignature, print_metric("t4h3_defence_picker", t4h3DefenceSamples));
 	suiteSignature = mix(suiteSignature, print_metric("tt_probe_write", ttSamples));
 
 	SearchBench searchBench;

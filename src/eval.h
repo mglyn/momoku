@@ -56,6 +56,24 @@ enum LinePattern : uint8_t {
 	LINE_PATTERN_NB
 };
 
+constexpr FType lineThreat(LinePattern pattern) {
+	switch (pattern) {
+	case L_OPEN_THREE_SPLIT:
+	case L_OPEN_THREE_STRAIGHT:
+		return TH3;
+	case L_BLOCK_FOUR:
+		return T4;
+	case L_OPEN_FOUR:
+	case L_DOUBLE_FOUR:
+		return TH4;
+	case L_FIVE:
+	case L_OVERLINE:
+		return T5;
+	default:
+		return TNone;
+	}
+}
+
 // Both players' single-line classifications fit in one byte. Unit stores one
 // of these for each of the four directions and nothing derived from all four.
 struct LinePatternPair {
@@ -118,6 +136,11 @@ alignas(64) extern std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
 alignas(64) extern std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
 
 LinePatternPair decodeLine(uint64_t code);
+
+// Return an eight-neighbour mask (-4..-1,+1..+4) of defender stones that
+// reduce the attacker's hypothetical centre move below an open-three threat.
+// The table is indexed by the same raw nine-cell window as decodeLine().
+uint8_t lineDefenceMask(uint64_t code, Piece attacker);
 
 inline CombEntry combine(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
 	return COMB_TABLE[a][b][c][d];

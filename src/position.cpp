@@ -99,6 +99,33 @@ void Position::and2Bits(PieceCode k, Square sq) {
 	codeVice[x + y] &= v;
 }
 
+uint64_t Position::lineCode(Square sq, int direction) const {
+	assert(!notin(sq));
+	assert(direction >= 0 && direction < 4);
+
+	const int x = sq.abx(), y = sq.aby();
+	uint64_t code = 0;
+	int coordinate = y;
+	switch (direction) {
+	case 0:
+		code = codeLR[x];
+		break;
+	case 1:
+		code = codeUD[y];
+		coordinate = x;
+		break;
+	case 2:
+		code = codeMain[x - y + BOARD_LENGTH - 1];
+		break;
+	case 3:
+		code = codeVice[x + y];
+		break;
+	}
+
+	assert(coordinate >= Eval::HALF_LINE_LEN);
+	return code >> (2 * (coordinate - Eval::HALF_LINE_LEN));
+}
+
 // set empty board
 Position::Position(int gameSize) {
 	assert(gameSize == RULE_BOARD_SIZE);

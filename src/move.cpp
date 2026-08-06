@@ -20,6 +20,9 @@
 #include "misc.h"
 #include "search.h"
 
+#include <array>
+#include <bitset>
+
 template <typename Comparator> void insertionSort(ExtMove* cur, ExtMove* end, Comparator comp) {
 
 	for (ExtMove *sortedEnd = cur, *p = cur + 1; p < end; ++p) {
@@ -41,12 +44,99 @@ enum MoveStage {
 	M_VCF,
 };
 
+namespace {
+
+constexpr std::array<int, 8> LINE_DEFENCE_OFFSETS{-4, -3, -2, -1, 1, 2, 3, 4};
+
+bool hasT4H3DefenceObligation(const Position& pos) {
+	if (pos.cntMove() == 0)
+		return false;
+
+	const Piece us = pos.side_to_move(), opponent = ~us;
+	const StateInfo& state = pos.st();
+	return !state.cntT[T5][us] && !state.cntT[T5][opponent] && !state.cntT[TH4][us] && !state.cntT[TH4][opponent] &&
+		   state.cntT[T4H3][opponent];
+}
+
+bool remainsCombinedWin(FType type) {
+	return type == TDH3 || type >= T4H3;
+}
+
+template <typename Emit> void collectT4H3Defence(const Position& pos, Emit&& emit) {
+	const Piece us = pos.side_to_move(), opponent = ~us;
+	const StateInfo& state = pos.st();
+	std::bitset<BOARD_SIZE> emitted;
+
+	auto append = [&](Square square) {
+		assert(!pos.notin(square) && pos[square] == Empty);
+		if (!emitted.test(square._sq)) {
+			emitted.set(square._sq);
+			emit(square);
+		}
+	};
+
+	for (int x = state.range.x1; x <= state.range.x2; ++x) {
+		for (int y = state.range.y1; y <= state.range.y2; ++y) {
+			const Square attack(x, y);
+			if (pos[attack] != Empty || pos.type(opponent, attack) != T4H3)
+				continue;
+
+			// Occupying the attack square always prevents the combined threat.
+			append(attack);
+
+			std::array<Eval::LinePattern, 4> patterns{};
+			for (int direction = 0; direction < 4; ++direction)
+				patterns[direction] = pos.linePattern(opponent, attack, direction);
+
+			for (int direction = 0; direction < 4; ++direction) {
+				const FType lineType = Eval::lineThreat(patterns[direction]);
+				if (lineType != TH3 && lineType != T4)
+					continue;
+
+				// A mask bit guarantees this direction falls below TH3 after the
+				// defender occupies it. Ignore the direction when another unchanged
+				// line would still leave a double-three or four-three forced win.
+				auto reduced = patterns;
+				reduced[direction] = Eval::L_NONE;
+				if (remainsCombinedWin(Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type()))
+					continue;
+
+				const uint8_t mask = Eval::lineDefenceMask(pos.lineCode(attack, direction), opponent);
+				for (int bit = 0; bit < 8; ++bit) {
+					if (mask & (1U << bit))
+						append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));
+				}
+			}
+		}
+	}
+
+	// A forcing counter-threat can answer on tempo and must not be pruned by
+	// the direct-defence generator. This matches Momoku's VCF move contract.
+	for (int x = state.range.x1; x <= state.range.x2; ++x) {
+		for (int y = state.range.y1; y <= state.range.y2; ++y) {
+			const Square square(x, y);
+			if (pos[square] == Empty && pos.type(us, square) >= T4)
+				append(square);
+		}
+	}
+}
+
+bool isT4H3Defence(const Position& pos, Square move) {
+	bool found = false;
+	collectT4H3Defence(pos, [&](Square square) { found = found || square == move; });
+	return found;
+}
+
+} // namespace
+
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
 					   Square ttMove)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), ttMove(ttMove), cur(moves), end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	bool ttValid = ttMove.is_ok() && pos[ttMove] == Empty;
+	if (mod == P_main && ttValid && hasT4H3DefenceObligation(pos))
+		ttValid = isT4H3Defence(pos, ttMove);
 	stage += !ttValid;
 }
 
@@ -166,6 +256,13 @@ void MovePicker::genMove() {
 				}
 			}
 		}
+	}
+
+	else if (st.cntT[T4H3][op]) {
+		collectT4H3Defence(pos, [&](Square square) {
+			if (square != ttMove)
+				*end++ = ExtMove(square, pos.policyScore(us, square));
+		});
 	}
 
 	else {
@@ -291,6 +388,10 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		}
 	}
 
+	else if (st.cntT[T4H3][op]) {
+		collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
+	}
+
 	else {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
@@ -300,5 +401,12 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		}
 	}
 
+	return moves;
+}
+
+std::vector<Square> genT4H3Defence(const Position& pos) {
+	std::vector<Square> moves;
+	if (hasT4H3DefenceObligation(pos))
+		collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
 	return moves;
 }

@@ -412,6 +412,10 @@ uint64_t swap_colors(uint64_t code) {
 	return result;
 }
 
+uint64_t expand_line_code(uint64_t compactCode) {
+	return (compactCode & 0x00FFULL) | ((compactCode & 0xFF00ULL) << 2);
+}
+
 uint64_t line_code(std::string_view shape) {
 	check(shape.size() == 9, "line-pattern fixture must contain nine cells");
 	uint64_t code = 0;
@@ -470,6 +474,29 @@ void test_eval_lookup_color_symmetry() {
 	}
 	check(legacySignature == 0xdf59da632af9be39ULL,
 		  "readable line matcher no longer reproduces the legacy 65536-entry table");
+}
+
+void test_line_defence_lookup_contract() {
+	for (uint32_t code = 0; code < Eval::LINE_CODE_NB; ++code) {
+		const uint64_t rawCode = expand_line_code(code);
+		for (Piece attacker : {P1, P2}) {
+			uint8_t expected = 0;
+			if (Eval::lineThreat(Eval::LINE_TABLE[code][attacker]) >= TH3) {
+				const uint32_t defender = static_cast<uint32_t>((~attacker) + 1);
+				for (int bit = 0; bit < 8; ++bit) {
+					const int shift = 2 * bit;
+					if (((code >> shift) & 0b11U) == C_Empty &&
+						Eval::lineThreat(Eval::LINE_TABLE[code | (defender << shift)][attacker]) < TH3)
+						expected |= static_cast<uint8_t>(1U << bit);
+				}
+			}
+
+			const uint8_t actual = Eval::lineDefenceMask(rawCode, attacker);
+			check(actual == expected, "line-defence LUT mismatch at code " + std::to_string(code));
+			check(actual == Eval::lineDefenceMask(expand_line_code(swap_colors(code)), ~attacker),
+				  "line-defence LUT violates color symmetry at code " + std::to_string(code));
+		}
+	}
 }
 
 void test_comb_index_contract() {
@@ -717,6 +744,8 @@ std::vector<Square> expected_candidate_moves(const Position& position) {
 	} else if (state.cntT[TH4][opponent]) {
 		collect(
 			[&](Square square) { return position.type(us, square) >= T4 || position.type(opponent, square) >= T4; });
+	} else if (state.cntT[T4H3][opponent]) {
+		expected = genT4H3Defence(position);
 	} else {
 		collect([&](Square square) { return position.cand(square); });
 	}
@@ -750,6 +779,74 @@ void validate_candidate_contract(const Position& position, std::string_view cont
 	check(pickerSet.size() == pickerMoves.size(), prefix + ": MovePicker returned duplicate moves");
 	check(rootSet == expectedSet, prefix + ": root candidate set violates its tactical contract");
 	check(pickerSet == expectedSet, prefix + ": MovePicker candidate set violates its tactical contract");
+}
+
+void test_opponent_t4h3_defence_generation() {
+	const std::vector<Square> sequence{
+		Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(2, 4),
+		Square(6, 7), Square(4, 1), Square(7, 6), Square(6, 5), Square(7, 8),
+	};
+	Position position(RULE_BOARD_SIZE);
+	for (Square move : sequence)
+		position.make_move(move);
+
+	const Square attack(7, 7);
+	const std::vector<Square> expected{attack, Square(8, 7), Square(7, 5), Square(7, 9)};
+	check(position.side_to_move() == P1, "T4H3 defence fixture must leave P1 to move");
+	check(position.type(P2, attack) == T4H3, "opponent attack point is not T4H3");
+	check(position.linePattern(P2, attack, 0) == Eval::L_OPEN_THREE_STRAIGHT,
+		  "T4H3 fixture horizontal line is not a straight open three");
+	check(position.linePattern(P2, attack, 1) == Eval::L_BLOCK_FOUR, "T4H3 fixture vertical line is not a block four");
+	check(position.st().cntT[T5][P1] == 0 && position.st().cntT[T5][P2] == 0 && position.st().cntT[TH4][P1] == 0 &&
+			  position.st().cntT[TH4][P2] == 0,
+		  "a higher-priority threat masks the T4H3 defence fixture");
+
+	const uint8_t horizontalMask = Eval::lineDefenceMask(position.lineCode(attack, 0), P2);
+	const uint8_t verticalMask = Eval::lineDefenceMask(position.lineCode(attack, 1), P2);
+	check(horizontalMask == ((1U << 2) | (1U << 5)), "open-three defence LUT returned unexpected points");
+	check(verticalMask == (1U << 4), "block-four defence LUT returned an unexpected point");
+	check(move_set(genT4H3Defence(position)) == move_set(expected),
+		  "T4H3 direct-defence generator returned the wrong move set");
+	check(move_set(genRootMove(position)) == move_set(expected),
+		  "root generator did not restrict opponent T4H3 to exact defences");
+
+	auto collectPicker = [&](Square ttMove) {
+		MovePicker picker(P_main, position, nullptr, nullptr, ttMove);
+		std::vector<Square> moves;
+		for (Square move = picker.nextMove(); move != Square::NONE; move = picker.nextMove())
+			moves.push_back(move);
+		return moves;
+	};
+	check(move_set(collectPicker(Square::NONE)) == move_set(expected),
+		  "MovePicker did not restrict opponent T4H3 to exact defences");
+	check(move_set(collectPicker(Square(14, 14))) == move_set(expected),
+		  "MovePicker admitted a non-defence TT move against T4H3");
+	const std::vector<Square> validTtMoves = collectPicker(Square(8, 7));
+	check(move_set(validTtMoves) == move_set(expected) && validTtMoves.size() == expected.size(),
+		  "MovePicker duplicated or omitted a valid T4H3 TT defence");
+
+	for (Square defence : expected) {
+		Position defended(position);
+		defended.make_move(defence);
+		check(defence == attack || defended.type(P2, attack) != T4H3,
+			  "generated move did not remove the opponent T4H3 combination");
+	}
+	validate_candidate_contract(position, "opponent T4H3 defence contract");
+
+	const std::vector<Square> counterSequence{
+		Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(0, 1),
+		Square(6, 7), Square(0, 2), Square(7, 6), Square(6, 5), Square(7, 8),
+	};
+	Position counterPosition(RULE_BOARD_SIZE);
+	for (Square move : counterSequence)
+		counterPosition.make_move(move);
+	const Square counter(0, 3);
+	check(counterPosition.type(P1, counter) == T4, "T4H3 fixture did not create the forcing counter-threat");
+	check(counterPosition.type(P2, attack) == T4H3, "counter-threat fixture lost the opponent T4H3 point");
+	const std::vector<Square> counterDefences = genT4H3Defence(counterPosition);
+	check(std::find(counterDefences.begin(), counterDefences.end(), counter) != counterDefences.end(),
+		  "T4H3 generator pruned an own forcing counter-threat");
+	validate_candidate_contract(counterPosition, "opponent T4H3 with forcing counter-threat");
 }
 
 void test_single_t5_cache_contract_and_fallback() {
@@ -838,6 +935,7 @@ int main() {
 	try {
 		run_test("eval_line_pattern_contract", test_eval_line_pattern_contract);
 		run_test("eval_lookup_color_symmetry", test_eval_lookup_color_symmetry);
+		run_test("line_defence_lookup_contract", test_line_defence_lookup_contract);
 		run_test("comb_index_contract", test_comb_index_contract);
 		run_test("independent_weight_tables", test_independent_weight_tables);
 		run_test("th4_has_t4_witness", test_th4_has_t4_witness);
@@ -845,6 +943,7 @@ int main() {
 		run_test("position_round_trip_seed_1", [] { run_round_trip(0xC0FFEEU, 225); });
 		run_test("position_round_trip_seed_2", [] { run_round_trip(0xA11CEU, 160); });
 		run_test("position_round_trip_seed_3", [] { run_round_trip(0x5EEDU, 96); });
+		run_test("opponent_t4h3_defence_generation", test_opponent_t4h3_defence_generation);
 		run_test("single_t5_cache_contract_and_fallback", test_single_t5_cache_contract_and_fallback);
 		run_test("multiple_t5_cache_fallback", test_multiple_t5_cache_fallback);
 	} catch (const std::exception& error) {
