@@ -19,6 +19,8 @@
 #ifndef MOVE
 #define MOVE
 
+#include <vector>
+
 #include "common.h"
 #include "history.h"
 #include "position.h"
@@ -57,4 +59,5 @@ class MovePicker {
 };
 
 std::vector<Square> genRootMove(const Position& pos);
+std::vector<Square> genT4H3Defence(const Position& pos);
 #endif

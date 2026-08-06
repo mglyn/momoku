@@ -142,6 +142,11 @@ class Position {
 		const uint8_t pair = units[sq].typePair;
 		return static_cast<FType>(p == P1 ? pair & 0xF : pair >> 4);
 	}
+	Eval::LinePattern linePattern(Piece p, Square sq, int direction) const {
+		assert(direction >= 0 && direction < 4);
+		return units[sq].line[direction][p];
+	}
+	uint64_t lineCode(Square sq, int direction) const;
 	int value(Piece p, Square sq) const {
 		return Eval::emptyPointWeight(comb(p, sq).index());
 	}

@@ -104,12 +104,13 @@ constexpr std::array<int, LINE_PATTERN_NB> DEFAULT_LINE_WEIGHTS{
 	0, 3, 4, 5, 6, 7, 14, 16, 19, 32, 38, 60, 100, 100, 100, 100,
 };
 
-constexpr std::array<FType, LINE_PATTERN_NB> LINE_THREATS{
-	TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TNone, TH3, TH3, T4, TH4, T5, TH4, T5,
-};
-
 std::array<Weight, COMB_NB> DEFAULT_EMPTY_POINT_WEIGHTS{};
 std::array<PolicyWeightPair, COMB_NB> DEFAULT_POLICY_WEIGHTS{};
+alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_NB> LINE_DEFENCE_TABLE{};
+
+constexpr uint16_t compactLineCode(uint64_t code) {
+	return static_cast<uint16_t>(((code >> 2) & 0xFF00ULL) | (code & 0x00FFULL));
+}
 
 constexpr bool matches(const std::array<PieceCode, 9>& line, PieceCode self, std::string_view shape, int offset) {
 	for (size_t i = 0; i < shape.size(); ++i) {
@@ -134,10 +135,10 @@ LinePattern classifyLine(const std::array<PieceCode, 9>& line, PieceCode self) {
 
 FType classifyComb(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
 	int count[FTYPE_NUM]{};
-	++count[LINE_THREATS[a]];
-	++count[LINE_THREATS[b]];
-	++count[LINE_THREATS[c]];
-	++count[LINE_THREATS[d]];
+	++count[lineThreat(a)];
+	++count[lineThreat(b)];
+	++count[lineThreat(c)];
+	++count[lineThreat(d)];
 
 	if (count[T5])
 		return T5;
@@ -182,6 +183,30 @@ void initializeLineTable() {
 	}
 }
 
+void initializeLineDefenceTable() {
+	// LINE_TABLE must be complete first: every probe is just the original
+	// eight-neighbour code with one empty cell replaced by a defender stone.
+	for (uint32_t code = 0; code < LINE_CODE_NB; ++code) {
+		for (Piece attacker : {P1, P2}) {
+			if (lineThreat(LINE_TABLE[code][attacker]) < TH3)
+				continue;
+
+			const uint32_t defender = static_cast<uint32_t>((~attacker) + 1);
+			uint8_t mask = 0;
+			for (int bit = 0; bit < 8; ++bit) {
+				const int shift = 2 * bit;
+				if (((code >> shift) & 0b11U) != C_Empty)
+					continue;
+
+				const uint32_t defendedCode = code | (defender << shift);
+				if (lineThreat(LINE_TABLE[defendedCode][attacker]) < TH3)
+					mask |= static_cast<uint8_t>(1U << bit);
+			}
+			LINE_DEFENCE_TABLE[code][attacker] = mask;
+		}
+	}
+}
+
 void initializeCombTable() {
 	CombIndex index = 0;
 	for (int a = 0; a < LINE_PATTERN_NB; ++a) {
@@ -219,6 +244,7 @@ void initializeCombTable() {
 
 [[maybe_unused]] const bool INITIALIZED = [] {
 	initializeLineTable();
+	initializeLineDefenceTable();
 	initializeCombTable();
 	EMPTY_POINT_WEIGHTS = DEFAULT_EMPTY_POINT_WEIGHTS;
 	POLICY_WEIGHTS = DEFAULT_POLICY_WEIGHTS;
@@ -230,8 +256,12 @@ void initializeCombTable() {
 LinePatternPair decodeLine(uint64_t code) {
 	// Runtime callers provide a nine-cell 2-bit window. Remove the unused
 	// centre slot to address the dense eight-neighbour table.
-	const uint64_t compactCode = ((code >> 2) & 0b1111111100000000ULL) | (code & 0b11111111ULL);
-	return LINE_TABLE[compactCode];
+	return LINE_TABLE[compactLineCode(code)];
+}
+
+uint8_t lineDefenceMask(uint64_t code, Piece attacker) {
+	assert(attacker == P1 || attacker == P2);
+	return LINE_DEFENCE_TABLE[compactLineCode(code)][attacker];
 }
 
 std::string_view weightTableKindName(WeightTableKind kind) {

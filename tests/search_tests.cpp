@@ -379,6 +379,21 @@ void test_forced_threat_classes(SearchHarness& harness) {
 	check_legal_bestmove(t4h3, t4h3Result, "T4H3");
 	check(t4h3Result.bestMove == centre,
 		  "four-three search did not play the T4H3 move; got " + square_name(t4h3Result.bestMove));
+
+	const std::vector<Square> defendT4H3{
+		Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(2, 4),
+		Square(6, 7), Square(4, 1), Square(7, 6), Square(6, 5), Square(7, 8),
+	};
+	Position defendT4H3Position(RULE_BOARD_SIZE);
+	play(defendT4H3Position, defendT4H3);
+	const std::vector<Square> defences{centre, Square(8, 7), Square(7, 5), Square(7, 9)};
+	check(defendT4H3Position.type(P2, centre) == T4H3, "opponent four-three fixture centre is not T4H3");
+	check(move_set(genRootMove(defendT4H3Position)) == move_set(defences),
+		  "opponent four-three root generation did not produce exact defences");
+	const SearchResult defendT4H3Result = harness.run(defendT4H3, 4'096, true);
+	check_legal_bestmove(defendT4H3, defendT4H3Result, "opponent T4H3 defence");
+	check(std::find(defences.begin(), defences.end(), defendT4H3Result.bestMove) != defences.end(),
+		  "opponent four-three search played a non-defence move " + square_name(defendT4H3Result.bestMove));
 }
 
 void test_full_board_terminal_result(SearchHarness& harness) {
