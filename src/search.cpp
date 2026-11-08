@@ -18,6 +18,7 @@
 
 #include "search.h"
 #include "engine.h"
+#include "nnue.h"
 #include "threads.h"
 #include "tt.h"
 
@@ -51,7 +52,10 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 	return VALUE_ZERO;
 }
 
-static int staticEval(const Position& pos) {
+static int staticEval(const Position& pos, const Options& options) {
+	if (Nnue::enabled())
+		return std::clamp(int(Nnue::evaluate(pos) * options["NNUEValueScale"] / 100), -VALUE_MATE_IN_MAX_PLY + 1,
+						  VALUE_MATE_IN_MAX_PLY - 1);
 	Piece us = pos.side_to_move();
 	const StateInfo& st = pos.st();
 	const int evalP1 = (st.valueP1 + pos.prevst().valueP1) / 2;
@@ -187,7 +191,7 @@ void Worker::iterative_deepening() {
 	Stack stack[MAX_PLY + STACK_PREFIX + STACK_SUFFIX] = {};
 	Stack* ss = stack + STACK_PREFIX;
 
-	const Value rootStaticEval = staticEval(rootPos);
+	const Value rootStaticEval = staticEval(rootPos, options);
 	for (int i = 1; i <= 2; ++i)
 		(ss - i)->staticEval = rootStaticEval;
 
@@ -382,8 +386,9 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + st.cntT[TH4][op];
 	bestValue = -VALUE_INFINITE;
-	if (PvNode)
-		ss->pv[0] = Square::NONE;
+	// A null-window probe can return before visiting children. Never retain a
+	// previous sibling's PV in this reusable stack frame.
+	ss->pv[0] = Square::NONE;
 
 	ValueList<Square, 32> threatsSearched;
 	ValueList<Square, 32> quietsSearched;
@@ -461,6 +466,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		return ttData.value;
 	}
 
+	const int nnuePruning = Nnue::enabled() ? int(options["NNUEPruning"]) : 0;
+	const int razorScale = Nnue::enabled() ? int(options["NNUERazorScale"]) : 100;
+	const int futilityScale = Nnue::enabled() ? int(options["NNUEFutilityScale"]) : 100;
+	const int moveCountScale = Nnue::enabled() ? int(options["NNUEMoveCountScale"]) : 100;
 	// Step 5. Static evaluation of the position
 	if (opT) {
 		// Skip early pruning when in check
@@ -469,28 +478,32 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 			goto moves_loop;
 	} else if (ttHit) {
 		// Never assume anything about values stored in TT
-		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos);
+		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, options);
 		// ttValue can be used as a better position evaluation
 		if (is_valid(ttData.value) && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
 			eval = ttData.value;
 	} else {
-		ss->staticEval = eval = staticEval(pos);
+		ss->staticEval = eval = staticEval(pos, options);
 		// Static evaluation is saved as it was before adjustment by correction history
 		ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE, eval, tt.generation());
 	}
 
+	// 0: legacy; 1: verified, wider eval pruning; 2: no forward-pruning reference.
 	// Step 6. Razoring
 	// If eval is really low, skip search entirely and return the qsearch value.
 	// For PvNodes, we must have a guard against mates being returned.
-	if (!PvNode && depth < 14 && (!is_win(alpha) || !ttHit) && eval + 10 * depth * depth + 48 < alpha) {
+	if (nnuePruning != 2 && (nnuePruning == 0 || !opT) && !PvNode && depth < (nnuePruning ? 8 : 14) &&
+		(!is_win(alpha) || !ttHit) && eval + (10 * depth * depth + 48) * (nnuePruning ? 2 : 1) * razorScale / 100 < alpha) {
 		testData[razor + (int)depth]++;
 		value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
-		return value;
+		if (nnuePruning == 0 || value <= alpha || threads.stop)
+			return value;
 	}
 
 	// Step 7. Futility pruning: child node
 	// The depth condition is important for mate finding.
-	if (!ss->ttPv && depth < 14 && !is_loss(beta) && !is_win(eval) && eval - (12 * depth * depth + 80) >= beta &&
+	if (nnuePruning != 2 && (nnuePruning == 0 || (!opT && !PvNode)) && !ss->ttPv && depth < (nnuePruning ? 8 : 14) &&
+		!is_loss(beta) && !is_win(eval) && eval - (12 * depth * depth + 80) * (nnuePruning ? 2 : 1) * futilityScale / 100 >= beta &&
 		(!ttData.move)) {
 		testData[futility + (int)depth]++;
 		return eval;
@@ -501,7 +514,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// This heuristic is known to scale non-linearly, current version was tested at VVLTC.
 	// Further improvements need to be tested at similar time control if they make IIR
 	// more aggressive.
-	if ((PvNode || (cutNode && depth >= 7)) && !ttData.move) {
+	if (nnuePruning != 2 && (PvNode || (cutNode && depth >= 7)) && !ttData.move) {
 		depth -= 2;
 		// Use qsearch if depth <= 0
 		if (depth <= 0)
@@ -542,7 +555,7 @@ moves_loop:
 		bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
 
 		// pruning at shallow depth
-		if (!rootNode && !is_loss(bestValue)) {
+		if (!rootNode && !is_loss(bestValue) && nnuePruning != 2) {
 
 			// Prun distract defence move which is likely to delay a winning
 			if (dispersed && opT && pos.type(op, move) < T4 && depth <= 4) {
@@ -551,17 +564,24 @@ moves_loop:
 			}
 
 			// Skip trivial moves at lower depth
-			if (trivialMove && depth <= 4)
+			if (trivialMove && depth <= 4) {
+				if (nnuePruning)
+					continue;
 				break;
+			}
 
 			// Move count pruning: skip move if movecount is above threshold
-			if (moveCount > (1.6f * depth + 3) / (2 - improving))
+			if (moveCount > (1.6f * depth + 3) * (nnuePruning ? 2 : 1) / (2 - improving) * (moveCountScale / 100.0f))
 				break;
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
 
 		// Step 15. Make the move
+		if (limits.nodes && threads.nodes_searched() >= limits.nodes) {
+			threads.stop = threads.abortedSearch = true;
+			return VALUE_ZERO;
+		}
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
 		uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
@@ -737,8 +757,9 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	int opT5;
 
 	// Step 1. Initialize node
-	if (PvNode)
-		ss->pv[0] = Square::NONE;
+	// A null-window probe can return before visiting children. Never retain a
+	// previous sibling's PV in this reusable stack frame.
+	ss->pv[0] = Square::NONE;
 
 	Worker* thisThread = this;
 	Piece us = pos.side_to_move(), op = ~us;
@@ -761,7 +782,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 	// max ply
 	if (ss->ply >= MAX_PLY)
-		return staticEval(pos);
+		return staticEval(pos, options);
 
 	// mate distance pruning
 	alpha = std::max(mated_in(ss->ply), alpha);
@@ -788,18 +809,18 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	// Step 4. Static evaluation of the position
 
 	if (opT5) {
-		ss->staticEval = staticEval(pos);
+		ss->staticEval = staticEval(pos, options);
 		bestValue = -VALUE_INFINITE;
 	} else {
 		if (ttHit) {
 			// Never assume anything about values stored in TT
-			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos);
+			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, options);
 
 			// ttValue can be used as a better position evaluation (~7 Elo)
 			if (is_valid(ttData.value) && (ttData.bound & (ttData.value > bestValue ? BOUND_LOWER : BOUND_UPPER)))
 				bestValue = ttData.value;
 		} else {
-			ss->staticEval = bestValue = staticEval(pos);
+			ss->staticEval = bestValue = staticEval(pos, options);
 		}
 
 		// Stand pat. Return immediately if static value is at least beta
@@ -822,16 +843,22 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		// Futility pruning and moveCount pruning
 		if (!is_loss(bestValue) && pos.type(us, move) < T4) {
 
-			if (moveCount > 3)
+			if (moveCount > 3 && !(Nnue::enabled() && options["NNUEPruning"] == 2))
 				continue;
 		}
 
+		if (limits.nodes && threads.nodes_searched() >= limits.nodes) {
+			threads.stop = threads.abortedSearch = true;
+			return VALUE_ZERO;
+		}
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
 
 		value = -qsearch(NT, pos, ss + 1, -beta, -alpha);
 
 		pos.undo();
+		if (threads.stop.load(std::memory_order_relaxed))
+			return VALUE_ZERO;
 
 		if (value > bestValue) {
 
