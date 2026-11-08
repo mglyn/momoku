@@ -1,6 +1,7 @@
 #include "engine.h"
 #include "misc.h"
 #include "move.h"
+#include "nnue.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -235,6 +236,9 @@ class SearchHarness {
 		check(engine.set_options("timeout_turn", 0), "failed to disable time limit for search tests");
 	}
 
+	void configure(const std::string& name, size_t value) {
+		check(engine.set_options(name, value), "invalid test option");
+	}
 	void clear() {
 		engine.search_clear();
 	}
@@ -274,7 +278,8 @@ void check_legal_bestmove(const std::vector<Square>& moves, const SearchResult& 
 	for (std::size_t index = 0; index < result.pv.size(); ++index) {
 		const Square move = result.pv[index];
 		check(move != Square::NONE && !pvPosition.notin(move) && pvPosition[move] == Empty,
-			  std::string(context) + ": PV contains an illegal move at ply " + std::to_string(index));
+			  std::string(context) + ": PV contains an illegal move " + square_name(move) + " at ply " +
+				  std::to_string(index));
 		pvPosition.make_move(move);
 	}
 }
@@ -465,6 +470,18 @@ void test_warm_tt_search_repeat(SearchHarness& harness) {
 	check(cold.bestMove == warm.bestMove, "cold and warm single-thread searches selected different best moves");
 }
 
+void test_strict_node_budget(SearchHarness& harness) {
+	const std::vector<Square> moves{Square(7, 7), Square(8, 8), Square(6, 7)};
+	for (size_t budget : {size_t(1), size_t(7), size_t(513), size_t(2048)}) {
+		const auto first = harness.run(moves, budget, true);
+		const auto second = harness.run(moves, budget, true);
+		check_legal_bestmove(moves, first, "strict node budget");
+		check(first.nodes <= budget, "single-thread search exceeded node budget");
+		check(first.nodes == second.nodes && first.bestMove == second.bestMove,
+			  "cold fixed-node search is not deterministic");
+	}
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -473,18 +490,46 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	try {
 		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
 		run_test("transposition_table_probe_and_cluster", test_transposition_table_probe_and_cluster);
 
 		SearchHarness harness;
+		run_test("strict_node_budget", [&] { test_strict_node_budget(harness); });
 		run_test("search_t5_priority_matrix", [&] { test_t5_priority_matrix(harness); });
 		run_test("search_forced_threat_classes", [&] { test_forced_threat_classes(harness); });
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
+
+		if (argc > 1) {
+			std::string error;
+			check(Nnue::load(argv[1], error), error);
+			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
+				harness.configure("NNUEPruning", profile);
+				for (size_t scale : {size_t(100), size_t(192)}) {
+					harness.configure("NNUEValueScale", scale);
+					std::cout << "NNUE profile=" << profile << " scale=" << scale << std::endl;
+					test_strict_node_budget(harness);
+					test_t5_priority_matrix(harness);
+					test_forced_threat_classes(harness);
+				}
+			}
+			harness.configure("NNUEPruning", 0);
+			harness.configure("NNUEValueScale", 100);
+			for (const char* parameter : {"NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale"}) {
+				for (size_t value : {size_t(50), size_t(125), size_t(150), size_t(250)}) {
+					harness.configure(parameter, value);
+					test_strict_node_budget(harness);
+					test_t5_priority_matrix(harness);
+					test_forced_threat_classes(harness);
+				}
+				harness.configure(parameter, 100);
+			}
+			check(Nnue::load("default", error), error);
+		}
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;
