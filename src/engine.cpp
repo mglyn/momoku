@@ -68,11 +68,6 @@ Engine::Engine(std::size_t initialHashBytes) {
 	// options["folder"]					//- folder for persistent files
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
-	options["NNUEValueScale"] = 100;
-	options["NNUEPruning"] = 0;
-	options["NNUERazorScale"] = 100;
-	options["NNUEFutilityScale"] = 100;
-	options["NNUEMoveCountScale"] = 100;
 
 	// A single thread is the deterministic baseline for correctness tests and
 	// bench signatures. Users can still opt into parallel search through UCI.
@@ -87,8 +82,6 @@ bool Engine::set_options(std::string option, size_t value) {
 	if (options.count(option)) {
 		threads.wait_for_search_finished();
 		options[option] = value;
-		if (option.compare(0, 4, "NNUE") == 0)
-			search_clear();
 
 		if (option == "Threads")
 			threads.set({options, threads, tt}, updateContext);

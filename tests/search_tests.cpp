@@ -1,7 +1,6 @@
 #include "engine.h"
 #include "misc.h"
 #include "move.h"
-#include "nnue.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -236,9 +235,6 @@ class SearchHarness {
 		check(engine.set_options("timeout_turn", 0), "failed to disable time limit for search tests");
 	}
 
-	void configure(const std::string& name, size_t value) {
-		check(engine.set_options(name, value), "invalid test option");
-	}
 	void clear() {
 		engine.search_clear();
 	}
@@ -490,7 +486,7 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
 	try {
 		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
@@ -503,33 +499,6 @@ int main(int argc, char** argv) {
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
-
-		if (argc > 1) {
-			std::string error;
-			check(Nnue::load(argv[1], error), error);
-			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
-				harness.configure("NNUEPruning", profile);
-				for (size_t scale : {size_t(100), size_t(192)}) {
-					harness.configure("NNUEValueScale", scale);
-					std::cout << "NNUE profile=" << profile << " scale=" << scale << std::endl;
-					test_strict_node_budget(harness);
-					test_t5_priority_matrix(harness);
-					test_forced_threat_classes(harness);
-				}
-			}
-			harness.configure("NNUEPruning", 0);
-			harness.configure("NNUEValueScale", 100);
-			for (const char* parameter : {"NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale"}) {
-				for (size_t value : {size_t(50), size_t(125), size_t(150), size_t(250)}) {
-					harness.configure(parameter, value);
-					test_strict_node_budget(harness);
-					test_t5_priority_matrix(harness);
-					test_forced_threat_classes(harness);
-				}
-				harness.configure(parameter, 100);
-			}
-			check(Nnue::load("default", error), error);
-		}
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;
