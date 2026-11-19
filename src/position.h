@@ -120,10 +120,6 @@ class Position {
 	constexpr int gameSize() const {
 		return _gameSize;
 	}
-	Square moveAt(int index) const {
-		assert(index >= 0 && index < _cntMove);
-		return _st[index + 1].move;
-	}
 	constexpr int cntMove() const {
 		return _cntMove;
 	}

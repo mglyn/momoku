@@ -17,7 +17,6 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "engine.h"
-#include "nnue.h"
 
 #include <cctype>
 #include <charconv>
@@ -143,27 +142,6 @@ bool parse_setoption(const std::string& line, std::string& name, std::string& va
 }
 
 bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value, std::string& error) {
-	if (name == "NNUERazorScale" || name == "NNUEFutilityScale" || name == "NNUEMoveCountScale") {
-		auto v = parse_integer<size_t>(value);
-		return v && *v >= 50 && *v <= 250 && engine.set_options(name, *v);
-	}
-	if (name == "NNUEValueScale" || name == "NNUEPruning") {
-		auto v = parse_integer<size_t>(value);
-		if (!v || (name == "NNUEValueScale" ? (*v < 25 || *v > 400) : *v > 2))
-			return false;
-		return engine.set_options(name, *v);
-	}
-	if (name == "NNUEFile") {
-		engine.wait_for_search_finished();
-		if (boardSize != 15) {
-			error = "Rapfi NNUE requires BoardSize 15";
-			return false;
-		}
-		if (!Nnue::load(value, error))
-			return false;
-		engine.search_clear();
-		return true;
-	}
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
 		return threads && *threads >= 1 && *threads <= MAX_THREADS && engine.set_options("Threads", *threads);
@@ -181,10 +159,6 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 		auto size = parse_integer<int>(value);
 		if (!size || *size < MIN_BOARD_SIZE || *size > MAX_BOARD_SIZE)
 			return false;
-		if (Nnue::enabled() && *size != 15) {
-			error = "Rapfi NNUE requires BoardSize 15";
-			return false;
-		}
 		boardSize = *size;
 		return true;
 	}
@@ -252,11 +226,6 @@ void print_uci_options(const Engine& engine) {
 			  << std::endl;
 	std::cout << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
 			  << std::endl;
-	std::cout << "option name NNUEValueScale type spin default 100 min 25 max 400" << std::endl;
-	std::cout << "option name NNUEPruning type spin default 0 min 0 max 2" << std::endl;
-	for (const char* name : {"NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale"})
-		std::cout << "option name " << name << " type spin default 100 min 50 max 250" << std::endl;
-	std::cout << "option name NNUEFile type string default <internal>" << std::endl;
 	std::cout << "option name EvalFile type string default <internal>" << std::endl;
 	std::cout << "option name PolicyFile type string default <internal>" << std::endl;
 	std::cout << "uciok" << std::endl;

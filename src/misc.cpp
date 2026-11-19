@@ -17,6 +17,7 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "misc.h"
+#include <cstdlib>
 
 #ifdef _WIN32
 #if _WIN32_WINNT < 0x0601
@@ -202,9 +203,16 @@ void* aligned_large_pages_alloc(size_t allocSize) {
 
 	// Round up to multiples of alignment
 	size_t size = ((allocSize + alignment - 1) / alignment) * alignment;
-	void* mem = std_aligned_alloc(alignment, size);
+	void* mem = nullptr;
+#if defined(POSIXALIGNEDALLOC)
+	if (posix_memalign(&mem, alignment, size) != 0)
+		return nullptr;
+#else
+	mem = std::aligned_alloc(alignment, size);
+#endif
 #if defined(MADV_HUGEPAGE)
-	madvise(mem, size, MADV_HUGEPAGE);
+	if (mem)
+		madvise(mem, size, MADV_HUGEPAGE);
 #endif
 	return mem;
 }
@@ -228,7 +236,7 @@ void aligned_large_pages_free(void* mem) {
 #else
 
 void aligned_large_pages_free(void* mem) {
-	std_aligned_free(mem);
+	std::free(mem);
 }
 
 #endif

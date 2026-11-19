@@ -75,17 +75,12 @@ def run(args):
     if min(args.nodes, args.games, args.hash_mb, args.watchdog_seconds) <= 0:
         raise ValueError('nodes, games, hash and watchdog must be positive')
     executable = args.engine.resolve(strict=True)
-    nnue = args.nnue.resolve(strict=True) if args.nnue else None
     args.output.mkdir(parents=True, exist_ok=False)
     metadata = dict(schema='momoku-node-selfplay-v1', script_sha256=sha(__file__), engine=str(executable),
-        engine_sha256=sha(executable), nnue=str(nnue) if nnue else None,
-        nnue_sha256=sha(nnue) if nnue else None, nodes_per_move=args.nodes,
+        engine_sha256=sha(executable), nodes_per_move=args.nodes,
         threads=1, hash_mb=args.hash_mb, seed=args.seed, games=args.games,
         board_size=15, rule='freestyle', watchdog_seconds=args.watchdog_seconds,
         status='running', opening='center plus two seeded distinct cells in central 5x5')
-    bridge = executable.parent / 'momoku_rapfi.dll'
-    if bridge.exists():
-        metadata['bridge_sha256'] = sha(bridge)
     manifest = args.output / 'manifest.json'
     def save():
         manifest.write_text(json.dumps(metadata, indent=2), encoding='utf-8')
@@ -99,8 +94,6 @@ def run(args):
             engine.wait('uciok')
             engine.send('setoption name Threads value 1')
             engine.send(f'setoption name Hash value {args.hash_mb}')
-            if nnue:
-                engine.send(f'setoption name NNUEFile value {nnue}')
             engine.send('isready')
             engine.wait('readyok')
             for game_id in range(args.games):
@@ -149,7 +142,6 @@ def run(args):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--engine', type=Path, required=True)
-    p.add_argument('--nnue', type=Path)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--nodes', type=int, default=10000)
     p.add_argument('--games', type=int, default=1)

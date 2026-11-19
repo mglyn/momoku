@@ -26,6 +26,7 @@
 #include "time_management.h"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 
