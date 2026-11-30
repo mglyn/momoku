@@ -12,40 +12,48 @@
 #include "game/board.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <mutex>
-#include <vector>
 
 namespace {
 
+// Evaluation::mix9svq::Evaluator only queries board.sideToMove() inside
+// beforeMove(), afterUndo(), evaluateValue(), and evaluatePolicy(). Keeping two
+// immutable proxy boards (one for BLACK to move, one for WHITE to move) avoids
+// running Rapfi's full 15x15 pattern/bitboard/threat engine on every NNUE leaf
+// evaluation while producing bit-identical value and policy outputs.
 struct Context {
-	Board board{15};
+	Board sideProxy[2]{Board{15}, Board{15}};
 	Evaluation::mix9svq::Evaluator evaluator;
 	Evaluation::PolicyBuffer policyBuffer{15};
-	std::vector<int> moves;
+	int moves[225]{};
+	int moveCount = 0;
 
 	explicit Context(const char* path) : evaluator(15, FREESTYLE, 0, path, path) {
-		board.newGame<FREESTYLE>();
+		sideProxy[0].newGame<FREESTYLE>();
+		sideProxy[1].newGame<FREESTYLE>();
+		sideProxy[1].move<FREESTYLE, Board::MoveType::NO_EVAL>(Pos(0, 0));
+		assert(sideProxy[0].sideToMove() == BLACK);
+		assert(sideProxy[1].sideToMove() == WHITE);
 		evaluator.initEmptyBoard();
 	}
 
 	void syncMoves(const int* targetMoves, int count) {
-		size_t common = 0;
-		while (common < moves.size() && common < size_t(count) && moves[common] == targetMoves[common])
+		int common = 0;
+		while (common < moveCount && common < count && moves[common] == targetMoves[common])
 			++common;
 
-		while (moves.size() > common) {
-			const int m = moves.back();
-			board.undo<FREESTYLE, Board::MoveType::NO_EVAL>();
-			evaluator.afterUndo(board, Pos(m % 15, m / 15));
-			moves.pop_back();
+		while (moveCount > common) {
+			--moveCount;
+			const int m = moves[moveCount];
+			evaluator.afterUndo(sideProxy[moveCount & 1], Pos(m % 15, m / 15));
 		}
 
-		for (int i = int(common); i < count; ++i) {
-			const Pos pos(targetMoves[i] % 15, targetMoves[i] / 15);
-			evaluator.beforeMove(board, pos);
-			board.move<FREESTYLE, Board::MoveType::NO_EVAL>(pos);
-			moves.push_back(targetMoves[i]);
+		for (int i = common; i < count; ++i) {
+			const int m = targetMoves[i];
+			evaluator.beforeMove(sideProxy[moveCount & 1], Pos(m % 15, m / 15));
+			moves[moveCount++] = m;
 		}
 	}
 };
@@ -70,7 +78,7 @@ void momoku_nnue_destroy(void* handle) {
 int momoku_nnue_probe(void* handle, const int* moves, int count, float* wdl) {
 	auto& c = *static_cast<Context*>(handle);
 	c.syncMoves(moves, count);
-	auto result = c.evaluator.evaluateValue(c.board, Evaluation::ACC_LEVEL_BEST);
+	auto result = c.evaluator.evaluateValue(c.sideProxy[c.moveCount & 1], Evaluation::ACC_LEVEL_BEST);
 	if (wdl) {
 		wdl[0] = result.win();
 		wdl[1] = result.draw();
@@ -89,12 +97,12 @@ void momoku_nnue_policy(void* handle, const int* moves, int count, const int* ca
 		return;
 	auto& c = *static_cast<Context*>(handle);
 	c.syncMoves(moves, count);
-	c.policyBuffer.setComputeFlagForAllCell(c.board, false);
+	c.policyBuffer.setComputeFlagForAllCell(c.sideProxy[0], false);
 	for (int i = 0; i < candidateCount; ++i) {
 		const int idx = candidates[i];
 		c.policyBuffer.setComputeFlag(Pos(idx % 15, idx / 15), true);
 	}
-	c.evaluator.evaluatePolicy(c.board, c.policyBuffer, Evaluation::ACC_LEVEL_BEST);
+	c.evaluator.evaluatePolicy(c.sideProxy[c.moveCount & 1], c.policyBuffer, Evaluation::ACC_LEVEL_BEST);
 	for (int i = 0; i < candidateCount; ++i) {
 		outScores[i] = c.policyBuffer(candidates[i]);
 	}
