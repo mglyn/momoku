@@ -151,8 +151,9 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 	if (const TuneParamDesc* tune = findTuneParam(name)) {
 		auto parsed = parse_integer<int64_t>(value);
 		if (!parsed || *parsed < tune->minValue || *parsed > tune->maxValue) {
-			error = name + " must be in [" + std::to_string(tune->minValue) + ", " + std::to_string(tune->maxValue) +
-					"]";
+			const std::string lo = std::to_string(tune->minValue);
+			const std::string hi = std::to_string(tune->maxValue);
+			error = name + " must be in [" + lo + ", " + hi + "]";
 			return false;
 		}
 		return engine.set_options(tune->name, static_cast<size_t>(*parsed));
@@ -257,7 +258,8 @@ void print_uci_options(const Engine& engine) {
 			  << "option name Hash type spin default " << options["max_memory"] / MEBIBYTE << " min " << MIN_HASH_MB
 			  << " max " << MAX_HASH_MB << '\n'
 			  << "option name MultiPV type spin default " << options["MultiPV"] << " min 1 max " << MAX_MULTIPV << '\n'
-			  << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE << '\n'
+			  << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
+			  << '\n'
 			  << "option name NNUEFile type string default <internal>" << '\n'
 			  << "option name EvalFile type string default <internal>" << '\n'
 			  << "option name PolicyFile type string default <internal>" << '\n';
