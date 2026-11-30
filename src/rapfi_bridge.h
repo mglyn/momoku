@@ -28,5 +28,4 @@ RAPFI_API void momoku_nnue_destroy(void* handle);
 RAPFI_API int momoku_nnue_probe(void* handle, const int* moves, int count, float* wdl);
 RAPFI_API int momoku_nnue_value(void* handle, const int* moves, int count);
 RAPFI_API void momoku_nnue_policy(void* handle, const int* moves, int count, const int* cands, int n, float* scores);
-
 }
