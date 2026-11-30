@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "move.h"
+#include "nnue.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -20,6 +21,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -35,6 +39,8 @@ struct Config {
 	int scale = 1;
 	int searchTimeMs = 1'000;
 	int cpu = -1;
+	std::string nnuePath;
+	size_t searchBatchNodes = 0;
 };
 
 struct Sample {
@@ -81,6 +87,14 @@ const std::vector<Square>& quiet_midgame() {
 	static const std::vector<Square> moves{
 		Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7), Square(7, 6),
 		Square(9, 8), Square(6, 6), Square(9, 7), Square(7, 8), Square(8, 6),
+	};
+	return moves;
+}
+
+const std::vector<Square>& fighting_midgame() {
+	static const std::vector<Square> moves{
+		Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7),
+		Square(8, 8), Square(6, 8), Square(9, 6), Square(7, 6),
 	};
 	return moves;
 }
@@ -257,9 +271,10 @@ class SearchBench {
 	std::mutex mutex;
 	Square bestMove = Square::NONE;
 	Engine engine;
+	bool nnueLoaded = false;
 
   public:
-	SearchBench() : engine(BENCH_HASH_BYTES) {
+	explicit SearchBench(const std::string& nnuePath) : engine(BENCH_HASH_BYTES) {
 		engine.set_on_update_no_moves([](const InfoShort&) {});
 		engine.set_on_update_full([](const InfoFull&) {});
 		engine.set_on_iter([](const InfoIteration&) {});
@@ -269,10 +284,19 @@ class SearchBench {
 		});
 		engine.set_options("Threads", 1);
 		engine.set_options("timeout_turn", 0);
+		if (!nnuePath.empty()) {
+			std::string error;
+			if (!engine.load_nnue(nnuePath, error)) {
+				std::cerr << "Failed to load NNUE for bench: " << error << '\n';
+				std::exit(2);
+			}
+			nnueLoaded = true;
+		}
 	}
 
-	Sample run(int minimumSearchTimeMs) {
-		engine.set_options("nodes_limit", 0);
+	Sample run(int minimumSearchTimeMs, size_t batchNodesOverride) {
+		const size_t batchNodes = batchNodesOverride > 0 ? batchNodesOverride : (nnueLoaded ? 20'000 : 100'000);
+		engine.set_options("nodes_limit", batchNodes);
 		engine.set_options("timeout_turn", 0);
 
 		std::chrono::duration<double> activeSearchTime{};
@@ -289,7 +313,7 @@ class SearchBench {
 			}
 
 			const auto start = std::chrono::steady_clock::now();
-			engine.go(RULE_BOARD_SIZE, quiet_midgame());
+			engine.go(RULE_BOARD_SIZE, fighting_midgame());
 			engine.wait_for_search_finished();
 			const auto finish = std::chrono::steady_clock::now();
 			activeSearchTime += finish - start;
@@ -321,8 +345,13 @@ Config parse_config(int argc, char* argv[]) {
 			config.searchTimeMs = std::max(1, std::atoi(argv[++index]));
 		else if (argument == "--cpu" && index + 1 < argc)
 			config.cpu = std::max(0, std::atoi(argv[++index]));
+		else if (argument == "--nnue" && index + 1 < argc)
+			config.nnuePath = argv[++index];
+		else if (argument == "--batch-nodes" && index + 1 < argc)
+			config.searchBatchNodes = static_cast<size_t>(std::max(1, std::atoi(argv[++index])));
 		else {
-			std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-time-ms N] [--cpu N]\n";
+			std::cerr << "usage: momoku_bench [--samples N] [--scale N] [--search-time-ms N] [--cpu N] [--nnue PATH] "
+						 "[--batch-nodes N]\n";
 			std::exit(2);
 		}
 	}
@@ -343,8 +372,16 @@ void pin_to_cpu(int cpu) {
 		std::cerr << "Failed to pin benchmark to logical CPU " << cpu << " (Windows error " << GetLastError() << ")\n";
 		std::exit(2);
 	}
+#elif defined(__linux__)
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(cpu, &set);
+	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+		std::cerr << "Failed to pin benchmark to logical CPU " << cpu << '\n';
+		std::exit(2);
+	}
 #else
-	std::cerr << "--cpu is currently supported only on Windows\n";
+	std::cerr << "--cpu is not supported on this platform\n";
 	std::exit(2);
 #endif
 }
@@ -391,8 +428,9 @@ int main(int argc, char* argv[]) {
 	suiteSignature = mix(suiteSignature, print_metric("t4h3_defence_picker", t4h3DefenceSamples));
 	suiteSignature = mix(suiteSignature, print_metric("tt_probe_write", ttSamples));
 
-	SearchBench searchBench;
-	const auto searchSamples = sample_work(config.samples, [&] { return searchBench.run(config.searchTimeMs); });
+	SearchBench searchBench(config.nnuePath);
+	const auto searchSamples =
+		sample_work(config.samples, [&] { return searchBench.run(config.searchTimeMs, config.searchBatchNodes); });
 	const uint64_t searchSignature = print_timed_search_metric("timed_cold_search", searchSamples, config.searchTimeMs);
 	suiteSignature = mix(suiteSignature, searchSignature);
 	const Square searchBestMove = searchSamples.front().bestMove;

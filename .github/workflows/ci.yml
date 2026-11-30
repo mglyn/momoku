@@ -1,0 +1,98 @@
+name: Momoku CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  guardrails:
+    name: PR Guardrails & Harness Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Python tuning harness unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Check PR does not tamper with VERSION or frozen openings
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED="$(git diff --name-only "$BASE_SHA"...HEAD)"
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qx "VERSION"; then
+            echo "::error::Contributor PRs must not modify VERSION."
+            exit 1
+          fi
+          if echo "$CHANGED" | grep -q "^bench/openings/"; then
+            echo "::error::PRs must not modify frozen opening books in bench/openings/."
+            exit 1
+          fi
+
+  format:
+    name: clang-format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y clang-format
+      - name: Verify C++ formatting
+        run: |
+          clang-format --dry-run --Werror src/*.cpp src/*.h tests/*.cpp bench/*.cpp
+
+  linux-build-test:
+    name: Linux (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - name: Configure & Build Release
+        env:
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
+        run: |
+          cmake --preset linux-release
+          cmake --build --preset linux-release-build -j "$(nproc)"
+      - name: Run CTest
+        run: ctest --test-dir build/cmake/linux-release --output-on-failure
+      - name: Protocol Smoke & Deterministic Bench
+        run: |
+          BIN="$(ls build/release/momok_*_alpha_release | head -n 1)"
+          python3 scripts/momoku_tune.py bench --engine "$BIN" --depth 10
+          python3 -c "from pathlib import Path; import scripts.momoku_tune as m; m.run_protocol_smoke(Path('$BIN'))"
+
+  linux-sanitizers:
+    name: Linux ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build & Test under ASan + UBSan
+        run: |
+          cmake --preset linux-asan
+          cmake --build --preset linux-asan-build -j "$(nproc)"
+          ctest --test-dir build/cmake/linux-asan --output-on-failure
+
+  windows-msvc:
+    name: Windows MSVC Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build Release
+        run: |
+          cmake --preset release
+          cmake --build --preset release-build --parallel
+      - name: Run CTest
+        run: ctest --test-dir build/cmake/release -C Release --output-on-failure

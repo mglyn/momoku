@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -123,6 +123,10 @@ class Position {
 	constexpr int cntMove() const {
 		return _cntMove;
 	}
+	Square moveAt(int index) const {
+		assert(index >= 0 && index < _cntMove);
+		return _st[index + 1].move;
+	}
 	constexpr Piece side_to_move() const {
 		return _side_to_move;
 	}
@@ -156,6 +160,12 @@ class Position {
 	int policyScore(Piece self, Square sq) const {
 		const auto pair = units[sq].combPair();
 		return Eval::policyWeight(pair[self].index()).self + Eval::policyWeight(pair[~self].index()).opponent;
+	}
+	int policyScore(Piece self, Square sq, int selfWeightPct, int oppWeightPct) const {
+		const auto pair = units[sq].combPair();
+		return (Eval::policyWeight(pair[self].index()).self * selfWeightPct +
+				Eval::policyWeight(pair[~self].index()).opponent * oppWeightPct) /
+			   100;
 	}
 	bool cand(Square sq) const {
 		return _cand[sq];

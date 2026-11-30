@@ -1,128 +1,121 @@
 # Momoku
 
-Momoku 是一个无界面的五子棋搜索引擎。它只通过标准输入和标准输出提供
-UCI-like 协议；GUI、调优框架和比赛管理器均应作为独立进程连接引擎。
+Momoku 是一个无界面的 15×15 无禁手（Freestyle / Swap1）五子棋 C++20 搜索引擎。它通过标准输入/输出提供 UCI-like 协议，内置古典 CombIndex 评估与 **Rapfi Mix9SVQ NNUE**（Value + 可选 Policy 排序）桥接，并自带参考 **Stockfish Fishtest** 方法的跨平台调优与 PR 验证闭环。
 
-当前目标为 15×15、无禁手、面向 Swap1 规则的强棋力；开局策略暂不在引擎
-范围内。
+## 快速构建
 
-## 构建
+### Linux / macOS（Ninja + GCC/Clang）
 
-在仓库根目录运行：
+```bash
+# 推荐：Rapfi Mix9SVQ NNUE (AVX2 + LTO)
+cmake --preset linux-nnue-avx2
+cmake --build --preset linux-nnue-avx2-build -j
+ctest --test-dir build/cmake/linux-nnue-avx2 --output-on-failure
+
+# 纯古典引擎（无需 Rapfi 源码）
+cmake --preset linux-release
+cmake --build --preset linux-release-build -j
+ctest --test-dir build/cmake/linux-release --output-on-failure
+
+# Sanitizer (ASan + UBSan)
+cmake --preset linux-asan
+cmake --build --preset linux-asan-build -j
+ctest --test-dir build/cmake/linux-asan --output-on-failure
+```
+
+### Windows（MSVC 2022）
 
 ```powershell
+# Rapfi Mix9SVQ NNUE (AVX2 + LTO)
+cmake --preset nnue-avx2
+cmake --build --preset nnue-avx2-build
+
+# 纯古典 Release / Debug
 cmake --preset release
 cmake --build --preset release-build
 ```
 
-Release 产物位于：
+`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）与 `AVX512`（F/BW/DQ），编译期校验原生 SIMDe 宏防止静默退回软件模拟。可通过 `-DRAPFI_ROOT=/path/to/rapfi/Rapfi` 指定 Rapfi 源码路径。
 
-```text
-build/release/momok_<MAJOR>.<MINOR>.<PATCH>_alpha_release.exe
+## Agent 调优与 PR 工作流（参考 Stockfish）
+
+贡献者或 Coding Agent 可直接阅读 [AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，使用零依赖跨平台 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成全流程：
+
+```bash
+# 1. 全量验证（编译 + 单元测试 + NNUE 回归 + 协议冒烟 + 确定性 bench + ASan/UBSan）
+python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/verify.json
+
+# 2. Stockfish 风格确定性 bench（固定深度输出总节点数与签名）
+python3 scripts/momoku_tune.py bench --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+
+# 3. 成对交替 A/B 测速（纯性能优化 [perf] 必须保证 bench 签名一致且 NPS 为正）
+python3 scripts/momoku_tune.py bench-ab --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+
+# 4. SPSA 自动参数调优（支持 pruning / ordering / aspiration / nnue 分类或任意参数子集，仅用 STC 集）
+python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
+
+# 5. 两阶段 Pentanomial SPRT 对局验证：Stage 1 STC -> Stage 2 严格留出 LTC
+python3 scripts/momoku_tune.py match --preset stc --mode nodes --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/stc
+python3 scripts/momoku_tune.py match --preset ltc --mode movetime --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/ltc
+
+# 6. 红线审计 + 生成标准 PR 描述
+python3 scripts/momoku_tune.py pr-check --base-ref origin/master --verify-report /tmp/verify.json --stc-report /tmp/stc/report.json --ltc-report /tmp/ltc/report.json --output /tmp/pr_body.md
+
+# 7. 维护者权威复验（在隔离 worktree 中用私有盲测集复跑 bench-ab + LTC SPRT，并可 --comment 回帖到 PR）
+python3 scripts/momoku_tune.py review-pr --pr <PR编号> --mode movetime --workers 16 --comment
 ```
 
-调试版本：
+仓库内置两份完全互斥（D4 对称去重）的冻结平衡开局库：
+- `bench/openings/stc_tune_256.json`（256 个开局，仅用于 STC 初筛与 SPSA 调参）；
+- `bench/openings/ltc_validate_256.json`（256 个留出开局，仅用于最终 LTC / PR 验收，严禁用于调参）；
+- 维护者还可通过 `make-private-book` 在仓库外生成私有盲测开局库（默认读取 `MOMOKU_PRIVATE_OPENINGS` 或 `../data/momoku-private/blind_review_256.json`），配合 `.github/CODEOWNERS` 与 `review-pr` 把关最终合入。
 
-```powershell
-cmake --preset debug
-cmake --build --preset debug-build
-```
+## 协议与可调参数
 
-```text
-build/debug/momok_<MAJOR>.<MINOR>.<PATCH>_alpha_debug.exe
-```
-
-版本由 `VERSION` 文件提供。
-
-正式 Release、Debug、回归测试和基准统一使用 Visual Studio 2022 的 MSVC
-工具链；脚本会自动定位随 Visual Studio 安装的 CMake。性能基准运行：
-
-```powershell
-.\scripts\run-bench.ps1 -Samples 9 -SearchTimeMs 1000
-```
-
-默认 Release 是 portable x64 + LTO；`-Native` 仅用于本机 `/arch:AVX2` 对比，
-`-NoLto` 仅用于测量 LTO 的实际收益。
-
-## 协议
-
-常用输入命令：
+常用命令：
 
 ```text
 uci
+tuneparams
 isready
-setoption name Threads value 4
-setoption name Hash value 256
-setoption name MultiPV value 2
-setoption name BoardSize value 15
-setoption name EvalFile value C:\models\momoku-eval.txt
-setoption name PolicyFile value C:\models\momoku-policy.txt
+setoption name Threads value 1
+setoption name Hash value 64
+setoption name NNUEFile value /path/to/mix9svqfreestyle_bsmix.bin.lz4
+setoption name EvalFile value /path/to/momoku-eval.txt
+setoption name PolicyFile value /path/to/momoku-policy.txt
 ucinewgame
 position startpos moves 7,7 7,8
 go movetime 1000
 go nodes 100000
+go depth 12
+bench 12
 stop
 quit
 ```
 
-输出使用 `info ...` 与 `bestmove x,y`。坐标固定为 0-based 的 `x,y`；标准输出
-只写协议行，诊断信息写入标准错误。
-
-`EvalFile` 与 `PolicyFile` 分别加载空点 value 权重和着法排序权重，二者互不覆盖；
-把值设为 `<internal>` 或 `default` 可恢复内置表。路径允许包含空格。文本文件格式为：
-
-```text
-momoku-weight-table-v1 eval 3876
-<CombIndex 0..3875 对应的 3876 个 int16 权重>
-```
-
-policy 表将头部的 `eval` 改成 `policy`，每个 CombIndex 依次保存两个 int16：`self`
-表示行动方在该点形成自身棋型的排序分，`opponent` 表示抢占对方该棋型点的排序分。
-加载采用完整校验后一次替换；错误类型、数量、越界权重或尾部数据不会改变当前表。
-成功切换权重会清空 TT 和搜索历史。
+- `tuneparams` 以 JSON 输出 [src/search_params.h](src/search_params.h) 中全部可调参数（含 `default`/`min`/`max`/`step`/`category`），涵盖：
+  - **NNUE 控制**：`NNUEValueScale`、`NNUEPruning`、`NNUERazorScale`、`NNUEFutilityScale`、`NNUEMoveCountScale`；
+  - **剪枝阈值**：`Razor*`、`Futility*`、`IIR*`、`LMP*`、`TrivialPruneDepth`、`Dispersed*`、`QSearchQuietLimit`；
+  - **Aspiration 窗口**：`AspirationMinDepth`、`AspirationDeltaBase`、`AspirationDeltaDiv`；
+  - **选点与排序权重**：`PolicySelfWeight`、`PolicyOppWeight`、`History*`、`CounterMoveBonus`、`NNUEPolicyWeight`、`NNUEPolicyMinDepth`，以及 3876 维外部 `EvalFile` / `PolicyFile`。
+- 切换权重或参数会自动清空置换表与搜索历史。
 
 ## 代码结构
 
 - `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、候选点、单线模式及增量统计。
-- `src/eval.*`：单线模式初始化、稠密 comb 索引、战术分类及独立 value/policy 权重表。
-- `src/move.*`：强制手、候选点生成与历史启发排序。
-- `src/search.*`：迭代加深、Alpha-Beta、qsearch/VCF、置换表和 MultiPV。
-- `src/threads.*`：根节点并行搜索及线程生命周期。
-- `src/tt.*`：共享置换表。
-- `src/engine.*`：供协议层调用的门面，持有 Options、线程池与 TT。
-- `src/uci.cpp`：唯一可执行入口，负责协议解析、输入验证和搜索回调输出。
+- `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
+- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：Rapfi Mix9SVQ NNUE 共享库桥接（Value + Policy）与原生 SIMD 校验。
+- `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
+- `src/move.*`：强制手（含精确 T4H3 防守）、候选点生成、历史/反手/Policy/NNUE Policy 排序。
+- `src/search.*`：迭代加深、Aspiration、Alpha-Beta、qsearch/VCF、置换表和 MultiPV。
+- `src/threads.*` / `src/tt.*` / `src/engine.*` / `src/uci.cpp`：线程池、64B 5-slot TT、门面与协议入口（含内置 `bench`）。
 
-引擎不包含窗口、棋盘绘制、EasyX 或 pisqpipe 依赖。规则、评估参数和 NNUE
-文件应在协议或实验元数据中显式标识，以保证实验可复现。
+## 提交规范
 
-## 手动开发检查
+- `[perf]`：非功能性性能优化（必须保持 `bench` 节点数与签名完全一致，且 `bench-ab` 显著提速）；
+- `[tune]`：参数或权重调优（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[feature]`：新搜索机制/剪枝策略/协议能力（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[refactor]`：代码简化/重构（须通过 `simplify` 非退化 SPRT 或零功能变更校验）；
+- `[bugfix]`：正确性/稳定性修复（须附回归测试）。
 
-首次使用时安装依赖：
-
-```powershell
-python -m pip install -r requirements-dev.txt
-```
-
-提交前手动运行：
-
-```powershell
-python -m pre_commit run --all-files
-```
-
-这不是 Git 自动钩子；普通 `git commit` 不会触发它。`--all-files` 会处理整个
-仓库中受管的 C/C++ 文件，而非仅处理暂存区。
-
-检查会全量格式化 C/C++ 代码，运行 position/search 回归测试与协议入口语法检查，
-随后递增 `VERSION` 的补丁号，构建并冒烟测试 Release 产物，最后构建 Debug 产物。
-格式化修改文件或测试失败时，版本不会递增；若首次运行只产生格式化改动，确认改动
-后再运行一次即可完成其余检查。
-
-提交标题按改动性质使用以下可叠加前缀：
-
-- `[perf]`：性能、内存布局或热路径改动；
-- `[feature]`：新增能力或接口；
-- `[bugfix]`：正确性、稳定性或工具链修复；
-- `[tune]`：评估、搜索等参数调优。
-
-例如：`[feature][perf] eval: add loadable policy tables (v0.0.7-alpha)`。版本号应使用
-本次手动检查递增后的 `VERSION`，便于后续按提交和版本复现实验、统计 Elo。
+普通 PR 严禁修改 `VERSION`（版本号由维护者发版时统一通过 `scripts/bump-version-and-build.ps1` 递增）。

@@ -17,11 +17,17 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "engine.h"
+#include "misc.h"
+#include "nnue.h"
+#include "search_params.h"
 
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -39,7 +45,7 @@ constexpr size_t MAX_THREADS = 128;
 constexpr size_t MAX_MULTIPV = 64;
 
 void info_string(const std::string& message) {
-	std::cout << "info string " << message << std::endl;
+	sync_cout << "info string " << message << sync_endl;
 }
 
 bool command_with_arguments(std::string_view line, std::string_view command) {
@@ -142,6 +148,22 @@ bool parse_setoption(const std::string& line, std::string& name, std::string& va
 }
 
 bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value, std::string& error) {
+	if (const TuneParamDesc* tune = findTuneParam(name)) {
+		auto parsed = parse_integer<int64_t>(value);
+		if (!parsed || *parsed < tune->minValue || *parsed > tune->maxValue) {
+			error = name + " must be in [" + std::to_string(tune->minValue) + ", " + std::to_string(tune->maxValue) +
+					"]";
+			return false;
+		}
+		return engine.set_options(tune->name, static_cast<size_t>(*parsed));
+	}
+	if (name == "NNUEFile") {
+		if (boardSize != 15) {
+			error = "Rapfi NNUE requires BoardSize 15";
+			return false;
+		}
+		return engine.load_nnue(value, error);
+	}
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
 		return threads && *threads >= 1 && *threads <= MAX_THREADS && engine.set_options("Threads", *threads);
@@ -159,6 +181,10 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 		auto size = parse_integer<int>(value);
 		if (!size || *size < MIN_BOARD_SIZE || *size > MAX_BOARD_SIZE)
 			return false;
+		if (Nnue::enabled() && *size != 15) {
+			error = "Rapfi NNUE requires BoardSize 15";
+			return false;
+		}
 		boardSize = *size;
 		return true;
 	}
@@ -174,6 +200,7 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 struct GoLimits {
 	std::optional<TimePoint> moveTime;
 	std::optional<size_t> nodes;
+	std::optional<int> depth;
 };
 
 bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
@@ -185,7 +212,7 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 			limits.moveTime = TimePoint(0);
 			continue;
 		}
-		if (token != "movetime" && token != "nodes") {
+		if (token != "movetime" && token != "nodes" && token != "depth") {
 			error = "unsupported go argument '" + token + "'";
 			return false;
 		}
@@ -202,13 +229,20 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 				return false;
 			}
 			limits.moveTime = *moveTime;
-		} else {
+		} else if (token == "nodes") {
 			auto nodes = parse_integer<size_t>(value);
 			if (!nodes || *nodes == 0) {
 				error = "nodes must be a positive integer";
 				return false;
 			}
 			limits.nodes = *nodes;
+		} else {
+			auto depth = parse_integer<int>(value);
+			if (!depth || *depth <= 0 || *depth >= MAX_PLY) {
+				error = "depth must be in [1, " + std::to_string(MAX_PLY - 1) + "]";
+				return false;
+			}
+			limits.depth = *depth;
 		}
 	}
 	return true;
@@ -216,65 +250,256 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 
 void print_uci_options(const Engine& engine) {
 	const Options& options = engine.get_options();
-	std::cout << "id name momoku" << std::endl;
-	std::cout << "id author momoku-team" << std::endl;
-	std::cout << "option name Threads type spin default " << options["Threads"] << " min 1 max " << MAX_THREADS
-			  << std::endl;
-	std::cout << "option name Hash type spin default " << options["max_memory"] / MEBIBYTE << " min " << MIN_HASH_MB
-			  << " max " << MAX_HASH_MB << std::endl;
-	std::cout << "option name MultiPV type spin default " << options["MultiPV"] << " min 1 max " << MAX_MULTIPV
-			  << std::endl;
-	std::cout << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
-			  << std::endl;
-	std::cout << "option name EvalFile type string default <internal>" << std::endl;
-	std::cout << "option name PolicyFile type string default <internal>" << std::endl;
-	std::cout << "uciok" << std::endl;
+	sync_cout << "id name momoku" << '\n'
+			  << "id author momoku-team" << '\n'
+			  << "info string nnue_isa " << Nnue::isa() << '\n'
+			  << "option name Threads type spin default " << options["Threads"] << " min 1 max " << MAX_THREADS << '\n'
+			  << "option name Hash type spin default " << options["max_memory"] / MEBIBYTE << " min " << MIN_HASH_MB
+			  << " max " << MAX_HASH_MB << '\n'
+			  << "option name MultiPV type spin default " << options["MultiPV"] << " min 1 max " << MAX_MULTIPV << '\n'
+			  << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE << '\n'
+			  << "option name NNUEFile type string default <internal>" << '\n'
+			  << "option name EvalFile type string default <internal>" << '\n'
+			  << "option name PolicyFile type string default <internal>" << '\n';
+	forEachTuneParam([](const TuneParamDesc& desc) {
+		std::cout << "option name " << desc.name << " type spin default " << desc.defaultValue << " min "
+				  << desc.minValue << " max " << desc.maxValue << '\n';
+	});
+	std::cout << "uciok" << sync_endl;
+}
+
+void print_tune_params_json(const Engine& engine) {
+	const Options& options = engine.get_options();
+	std::ostringstream out;
+	out << "[";
+	bool first = true;
+	forEachTuneParam([&](const TuneParamDesc& desc) {
+		if (!first)
+			out << ",";
+		first = false;
+		out << "{\"name\":\"" << desc.name << "\",\"default\":" << desc.defaultValue << ",\"min\":" << desc.minValue
+			<< ",\"max\":" << desc.maxValue << ",\"step\":" << desc.step << ",\"category\":\"" << desc.category
+			<< "\",\"value\":" << options[desc.name] << "}";
+	});
+	out << "]";
+	sync_cout << out.str() << sync_endl;
+}
+
+// Stockfish-style deterministic benchmark suite across diverse 15x15 freestyle positions.
+// Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
+// that immediately detects any functional change in search, pruning, ordering, or eval.
+int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
+					  const std::string& nnuePath) {
+	Engine benchEngine(16ULL * MEBIBYTE);
+	if (inheritedOptions) {
+		forEachTuneParam([&](const TuneParamDesc& desc) {
+			benchEngine.set_options(desc.name, static_cast<size_t>((*inheritedOptions)[desc.name]));
+		});
+	}
+	if (!nnuePath.empty()) {
+		std::string error;
+		if (!benchEngine.load_nnue(nnuePath, error)) {
+			std::cerr << "bench failed to load NNUE: " << error << '\n';
+			return 1;
+		}
+	}
+
+	static const std::vector<std::vector<Square>> SUITE{
+		// 1. Opening 3-ply diagonal
+		{Square(7, 7), Square(8, 8), Square(6, 7)},
+		// 2. Swap1 corner-balance 1-ply
+		{Square(2, 11)},
+		// 3. Balanced 5-ply freestyle skirmish (rapfi-balanced-18-5ply)
+		{Square(10, 13), Square(10, 10), Square(11, 13), Square(12, 12), Square(10, 11)},
+		// 4. Balanced 8-ply fighting midgame
+		{Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7), Square(8, 8), Square(6, 8), Square(9, 6),
+		 Square(7, 6)},
+		// 5. Asymmetric 10-ply multi-wing position
+		{Square(7, 7), Square(8, 6), Square(6, 8), Square(7, 6), Square(8, 8), Square(8, 7), Square(9, 7), Square(6, 6),
+		 Square(6, 7), Square(9, 9)},
+		// 6. Tactical T4H3 defense test
+		{Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(2, 4), Square(6, 7), Square(4, 1), Square(7, 6),
+		 Square(6, 5), Square(7, 8)},
+		// 7. Spread 4-ply Rapfi-screened opening
+		{Square(5, 13), Square(6, 12), Square(7, 11), Square(6, 11)},
+		// 8. Balanced 6-ply freestyle position (rapfi-balanced-21-6ply)
+		{Square(2, 9), Square(2, 11), Square(6, 12), Square(4, 8), Square(1, 12), Square(5, 12)},
+	};
+
+	benchEngine.set_options("Threads", 1);
+	benchEngine.set_options("max_memory", 16ULL * MEBIBYTE);
+	benchEngine.set_options("MultiPV", 1);
+	benchEngine.set_options("timeout_turn", 0);
+	benchEngine.set_options("nodes_limit", nodesPerPos);
+	benchEngine.set_options("depth_limit", static_cast<size_t>(nodesPerPos == 0 ? depthLimit : 0));
+
+	std::mutex benchMutex;
+	Square lastBest = Square::NONE;
+	Value lastScore = 0;
+
+	benchEngine.set_on_update_no_moves([](const InfoShort&) {});
+	benchEngine.set_on_iter([](const InfoIteration&) {});
+	benchEngine.set_on_update_full([](const InfoFull&) {});
+	benchEngine.set_on_bestmove([&](const std::vector<RootMove>& rootMoves) {
+		std::lock_guard<std::mutex> lock(benchMutex);
+		if (!rootMoves.empty() && !rootMoves.front().pv.empty()) {
+			lastBest = rootMoves.front().pv.front();
+			lastScore = rootMoves.front().uciScore;
+		} else {
+			lastBest = Square::NONE;
+			lastScore = 0;
+		}
+	});
+
+	constexpr uint64_t FNV_OFFSET = 1469598103934665603ULL;
+	constexpr uint64_t FNV_PRIME = 1099511628211ULL;
+	auto mix = [&](uint64_t h, uint64_t v) { return (h ^ v) * FNV_PRIME; };
+
+	uint64_t totalNodes = 0;
+	uint64_t moveSig = FNV_OFFSET;
+	const auto t0 = std::chrono::steady_clock::now();
+
+	for (size_t i = 0; i < SUITE.size(); ++i) {
+		benchEngine.search_clear();
+		benchEngine.go(RULE_BOARD_SIZE, SUITE[i]);
+		benchEngine.wait_for_search_finished();
+
+		const uint64_t nodes = benchEngine.nodes_searched();
+		totalNodes += nodes;
+		Square bm;
+		Value sc;
+		{
+			std::lock_guard<std::mutex> lock(benchMutex);
+			bm = lastBest;
+			sc = lastScore;
+		}
+		moveSig = mix(moveSig, uint64_t(bm._sq));
+		moveSig = mix(moveSig, uint64_t(uint32_t(sc)));
+		moveSig = mix(moveSig, nodes);
+
+		std::cerr << "Position " << (i + 1) << "/" << SUITE.size() << ": bestmove " << format_move(bm) << " score "
+				  << sc << " nodes " << nodes << '\n';
+	}
+
+	const auto t1 = std::chrono::steady_clock::now();
+	const double elapsedSec = std::max(1e-6, std::chrono::duration<double>(t1 - t0).count());
+	const uint64_t nps = static_cast<uint64_t>(double(totalNodes) / elapsedSec);
+
+	std::cerr << "\n===========================\n"
+			  << "NNUE enabled        : " << (Nnue::enabled() ? "yes" : "no") << " (" << Nnue::isa() << ")\n"
+			  << "Total time (ms)     : " << static_cast<uint64_t>(elapsedSec * 1000.0) << '\n'
+			  << "Nodes searched      : " << totalNodes << '\n'
+			  << "Nodes/second        : " << nps << '\n'
+			  << "Bench signature     : 0x" << std::hex << moveSig << std::dec << '\n';
+	return 0;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	std::ios::sync_with_stdio(false);
 
+	if (argc >= 2 && std::string_view(argv[1]) == "bench") {
+		int depthLimit = 12;
+		size_t nodesPerPos = 0;
+		std::string nnuePath;
+		for (int i = 2; i < argc; ++i) {
+			std::string_view arg(argv[i]);
+			if (arg == "--nnue" && i + 1 < argc) {
+				nnuePath = argv[++i];
+			} else if (arg == "--nodes" && i + 1 < argc) {
+				if (auto v = parse_integer<size_t>(argv[++i]); v && *v > 0)
+					nodesPerPos = *v;
+			} else if (arg == "--depth" && i + 1 < argc) {
+				if (auto v = parse_integer<int>(argv[++i]); v && *v > 0)
+					depthLimit = *v;
+			} else if (auto v = parse_integer<int>(arg); v && *v > 0) {
+				if (*v <= 30)
+					depthLimit = *v;
+				else
+					nodesPerPos = static_cast<size_t>(*v);
+			} else {
+				nnuePath = std::string(arg);
+			}
+		}
+		return run_builtin_bench(nullptr, depthLimit, nodesPerPos, nnuePath);
+	}
+
 	Engine engine;
+
 	int boardSize = 15;
 	std::vector<Square> moves;
 
 	engine.set_on_update_no_moves([](const InfoShort& info) {
-		std::cout << "info depth " << info.depth << " score cp " << info.score << std::endl;
+		sync_cout << "info depth " << info.depth << " score cp " << info.score << sync_endl;
 	});
 
 	engine.set_on_iter([](const InfoIteration&) {});
 
 	engine.set_on_update_full([](const InfoFull& info) {
-		std::cout << "info depth " << info.depth;
+		std::ostringstream out;
+		out << "info depth " << info.depth;
 		if (info.selDepth)
-			std::cout << " seldepth " << info.selDepth;
-		std::cout << " score cp " << info.score << " nodes " << info.nodes << " nps " << info.nps << " time "
-				  << info.timeMs << " pv";
+			out << " seldepth " << info.selDepth;
+		out << " score cp " << info.score;
+		if (!info.bound.empty())
+			out << ' ' << info.bound;
+		out << " nodes " << info.nodes << " nps " << info.nps << " time " << info.timeMs << " pv";
 		for (Square move : info.pv)
-			std::cout << ' ' << format_move(move);
-		std::cout << std::endl;
+			out << ' ' << format_move(move);
+		sync_cout << out.str() << sync_endl;
 	});
 
 	engine.set_on_bestmove([&engine](const std::vector<RootMove>& rootMoves) {
-		std::cout << "info nodes " << engine.nodes_searched() << std::endl;
+		std::ostringstream out;
+		out << "info nodes " << engine.nodes_searched() << '\n';
 		if (rootMoves.empty() || rootMoves.front().pv.empty()) {
-			std::cout << "bestmove none" << std::endl;
-			return;
+			out << "bestmove none";
+		} else {
+			out << "bestmove " << format_move(rootMoves.front().pv.front());
 		}
-		std::cout << "bestmove " << format_move(rootMoves.front().pv.front()) << std::endl;
+		sync_cout << out.str() << sync_endl;
 	});
 
 	std::string line;
 	while (std::getline(std::cin, line)) {
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+
 		if (line == "uci") {
 			print_uci_options(engine);
+		} else if (line == "tuneparams") {
+			print_tune_params_json(engine);
 		} else if (line == "isready") {
-			std::cout << "readyok" << std::endl;
+			sync_cout << "readyok" << sync_endl;
 		} else if (line == "ucinewgame") {
 			moves.clear();
 			engine.search_clear();
+		} else if (command_with_arguments(line, "bench")) {
+			std::istringstream input(line);
+			std::string cmd;
+			int depthLimit = 12;
+			size_t nodesPerPos = 0;
+			std::string nnuePath;
+			input >> cmd;
+			std::string tok;
+			while (input >> tok) {
+				if (tok == "--nodes" && (input >> tok)) {
+					if (auto v = parse_integer<size_t>(tok); v && *v > 0)
+						nodesPerPos = *v;
+				} else if (tok == "--depth" && (input >> tok)) {
+					if (auto v = parse_integer<int>(tok); v && *v > 0)
+						depthLimit = *v;
+				} else if (auto v = parse_integer<int>(tok); v && *v > 0) {
+					if (*v <= 30)
+						depthLimit = *v;
+					else
+						nodesPerPos = static_cast<size_t>(*v);
+				} else {
+					nnuePath = tok;
+				}
+			}
+			run_builtin_bench(&engine.get_options(), depthLimit, nodesPerPos, nnuePath);
 		} else if (command_with_arguments(line, "setoption")) {
 			std::string name;
 			std::string value;
@@ -300,6 +525,7 @@ int main() {
 
 			engine.set_options("timeout_turn", limits.moveTime.value_or(TimePoint(0)));
 			engine.set_options("nodes_limit", limits.nodes.value_or(0));
+			engine.set_options("depth_limit", static_cast<size_t>(limits.depth.value_or(0)));
 			engine.go(boardSize, moves);
 		} else if (line == "stop") {
 			engine.stop();
