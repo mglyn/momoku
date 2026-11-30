@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -24,6 +24,7 @@
 #include "common.h"
 #include "history.h"
 #include "position.h"
+#include "search_params.h"
 
 enum PickerMod {
 	P_main,
@@ -35,13 +36,15 @@ struct ExtMove {
 	int16_t val = 0;
 	ExtMove() = default;
 	ExtMove(Square sq) : sq(sq), val(0) {};
-	ExtMove(Square sq, int val) : sq(sq), val(val) {}
+	ExtMove(Square sq, int val) : sq(sq), val(static_cast<int16_t>(std::clamp(val, -30000, 30000))) {}
 };
 
 class MovePicker {
 	const Position& pos;
 	const MainHistory* mainHistory;
 	const CounterMoveHistory* counterMoveHistory;
+	const SearchParams* params;
+	Depth searchDepth;
 
 	Square ttMove;
 	int stage;
@@ -53,7 +56,8 @@ class MovePicker {
 	void genVCFMove();
 
   public:
-	MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch, Square ttMove);
+	MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch, Square ttMove,
+			   const SearchParams* params = nullptr, Depth depth = 0);
 
 	Square nextMove();
 };

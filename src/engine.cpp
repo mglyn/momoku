@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -17,6 +17,8 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "engine.h"
+#include "nnue.h"
+#include "search_params.h"
 
 #include <algorithm>
 
@@ -68,6 +70,8 @@ Engine::Engine(std::size_t initialHashBytes) {
 	// options["folder"]					//- folder for persistent files
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
+	options["depth_limit"] = 0;
+	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = desc.defaultValue; });
 
 	// A single thread is the deterministic baseline for correctness tests and
 	// bench signatures. Users can still opt into parallel search through UCI.
@@ -78,6 +82,15 @@ Engine::Engine(std::size_t initialHashBytes) {
 }
 
 bool Engine::set_options(std::string option, size_t value) {
+
+	if (const TuneParamDesc* tune = findTuneParam(option)) {
+		if (static_cast<int64_t>(value) < tune->minValue || static_cast<int64_t>(value) > tune->maxValue)
+			return false;
+		wait_for_search_finished();
+		options[tune->name] = static_cast<int64_t>(value);
+		search_clear();
+		return true;
+	}
 
 	if (options.count(option)) {
 		threads.wait_for_search_finished();
@@ -91,6 +104,14 @@ bool Engine::set_options(std::string option, size_t value) {
 		return true;
 	} else
 		return false;
+}
+
+bool Engine::load_nnue(const std::filesystem::path& path, std::string& error) {
+	wait_for_search_finished();
+	if (!Nnue::load(path.string(), error))
+		return false;
+	search_clear();
+	return true;
 }
 
 bool Engine::load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error) {
@@ -127,6 +148,7 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	LimitsType limits;
 	limits.movetime = search_time_budget(options["timeout_turn"]);
 	limits.nodes = options["nodes_limit"];
+	limits.depth = static_cast<int>(options["depth_limit"]);
 	limits.startTime = startTime;
 
 	threads.start_thinking(pos, limits);

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -31,13 +31,14 @@
 #include <vector>
 
 class Options {
-	struct CaseInsensitiveCompare;
-	std::map<std::string, int64_t, decltype([](const std::string& s1, const std::string& s2) {
-				 return std::lexicographical_compare(s1.begin(), s1.end(), s2.begin(), s2.end(), [](char c1, char c2) {
-					 return std::tolower(c1) < std::tolower(c2);
-				 });
-			 })>
-		optionsMap;
+	struct CaseInsensitiveCompare {
+		bool operator()(const std::string& s1, const std::string& s2) const {
+			return std::lexicographical_compare(s1.begin(), s1.end(), s2.begin(), s2.end(), [](char c1, char c2) {
+				return std::tolower(static_cast<unsigned char>(c1)) < std::tolower(static_cast<unsigned char>(c2));
+			});
+		}
+	};
+	std::map<std::string, int64_t, CaseInsensitiveCompare> optionsMap;
 
   public:
 	int64_t operator[](const std::string&) const;
@@ -100,6 +101,7 @@ class Engine {
 
 	bool set_options(std::string option, size_t value);
 	bool load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error);
+	bool load_nnue(const std::filesystem::path& path, std::string& error);
 
 	const Options& get_options() const;
 

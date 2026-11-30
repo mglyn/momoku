@@ -198,18 +198,21 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		for (const auto& m : legalmoves)
 			rootMoves.emplace_back(m);
 
-	// We use Position::set() to set root position across threads. But there are
-	// some StateInfo fields (previous, pliesFromNull, capturedPiece) that cannot
-	// be deduced from move sequence, so set() clears them and they are set from
-	// states->back() later. The rootState is per thread, earlier states are
-	// shared since they are read-only.
+	SearchParams snapshotParams;
+	forEachTuneParam([&](const TuneParamDesc& desc) {
+		snapshotParams.*(desc.field) = static_cast<int>(main_thread()->worker->options[desc.name]);
+	});
+
 	for (auto&& th : threads) {
-		th->run_custom_job([&]() {
-			th->worker->limits = limits;
-			th->worker->nodes = th->worker->bestMoveChanges = 0;
-			th->worker->rootDepth = th->worker->completedDepth = 0;
-			th->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
-			th->worker->rootPos = pos;
+		Thread* thread = th.get();
+		thread->run_custom_job([&, thread]() {
+			thread->worker->limits = limits;
+			thread->worker->params = snapshotParams;
+			thread->worker->nodes = thread->worker->bestMoveChanges = 0;
+			thread->worker->qnodes = 0;
+			thread->worker->rootDepth = thread->worker->completedDepth = 0;
+			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
+			thread->worker->rootPos = pos;
 		});
 	}
 

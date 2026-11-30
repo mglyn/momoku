@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -18,8 +18,10 @@
 
 #include "move.h"
 #include "misc.h"
+#include "nnue.h"
 #include "search.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 
@@ -127,16 +129,56 @@ bool isT4H3Defence(const Position& pos, Square move) {
 	return found;
 }
 
+bool isValidMainTTMove(const Position& pos, Square move) {
+	if (!move.is_ok() || pos[move] != Empty)
+		return false;
+	if (pos.cntMove() == 0)
+		return move == Square(pos.gameSize() / 2, pos.gameSize() / 2);
+
+	const Piece us = pos.side_to_move(), op = ~us;
+	const StateInfo& st = pos.st();
+	if (st.cntT[T5][us])
+		return pos.type(us, move) == T5;
+	if (st.cntT[T5][op])
+		return pos.type(op, move) == T5;
+	if (st.cntT[TH4][us])
+		return pos.type(us, move) == TH4;
+	if (st.cntT[TH4][op])
+		return pos.type(us, move) >= T4 || pos.type(op, move) >= T4;
+	if (st.cntT[T4H3][op])
+		return isT4H3Defence(pos, move);
+	return true;
+}
+
+bool isValidVCFTTMove(const Position& pos, Square move) {
+	if (!move.is_ok() || pos[move] != Empty)
+		return false;
+	const Piece us = pos.side_to_move(), op = ~us;
+	const StateInfo& st = pos.st();
+	if (st.move == Square::NONE)
+		return false;
+	if (st.cntT[T5][us])
+		return pos.type(us, move) == T5;
+	if (st.cntT[T5][op])
+		return pos.type(op, move) == T5;
+	return pos.type(us, move) >= T4;
+}
+
+inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchParams* params) {
+	if (!params || (params->policySelfWeight == 100 && params->policyOppWeight == 100))
+		return pos.policyScore(us, sq);
+	return pos.policyScore(us, sq, params->policySelfWeight, params->policyOppWeight);
+}
+
 } // namespace
 
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
-					   Square ttMove)
-	: pos(pos), mainHistory(mh), counterMoveHistory(ch), ttMove(ttMove), cur(moves), end(moves) {
+					   Square ttMove, const SearchParams* params, Depth depth)
+	: pos(pos), mainHistory(mh), counterMoveHistory(ch), params(params), searchDepth(depth), ttMove(ttMove), cur(moves),
+	  end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
-	bool ttValid = ttMove.is_ok() && pos[ttMove] == Empty;
-	if (mod == P_main && ttValid && hasT4H3DefenceObligation(pos))
-		ttValid = isT4H3Defence(pos, ttMove);
+	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
 	stage += !ttValid;
 }
 
@@ -251,8 +293,8 @@ void MovePicker::genMove() {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j);
 					(pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
-					int score = pos.policyScore(us, sq);
-					*end++ = ExtMove(sq, score); /////////
+					int score = scorePolicy(pos, us, sq, params);
+					*end++ = ExtMove(sq, score);
 				}
 			}
 		}
@@ -261,7 +303,7 @@ void MovePicker::genMove() {
 	else if (st.cntT[T4H3][op]) {
 		collectT4H3Defence(pos, [&](Square square) {
 			if (square != ttMove)
-				*end++ = ExtMove(square, pos.policyScore(us, square));
+				*end++ = ExtMove(square, scorePolicy(pos, us, square, params));
 		});
 	}
 
@@ -269,8 +311,8 @@ void MovePicker::genMove() {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty && sq != ttMove) {
-					int score = pos.policyScore(us, sq);
-					*end++ = ExtMove(sq, score); ///////////
+					int score = scorePolicy(pos, us, sq, params);
+					*end++ = ExtMove(sq, score);
 				}
 			}
 		}
@@ -306,7 +348,7 @@ void MovePicker::genVCFMove() {
 		constexpr int len = arrLen(EXPAND_L4);
 		for (int i = 0; i < len; i++) {
 			if (Square sq{lastMove + EXPAND_L4[i]}; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove) {
-				*end++ = ExtMove(sq, pos.policyScore(us, sq));
+				*end++ = ExtMove(sq, scorePolicy(pos, us, sq, params));
 			}
 		}
 	}
@@ -317,24 +359,45 @@ void MovePicker::extraScore() {
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
 
-	for (ExtMove* m = cur; m != end; m++) {
+	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
+	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;
+	const int cmBonus = params ? params->counterMoveBonus : 20;
+	const bool allowCounter =
+		counterMoveHistory && !(st.cntT[T5][op] + st.cntT[TH4][op] + st.cntT[T4H3][op]) && st.move != Square::NONE;
+	const auto counterEntry = allowCounter ? (*counterMoveHistory)[op][st.move.moveIndex()]
+										   : std::pair<Square, FType>{Square::NONE, TNone};
+
+	const int count = int(end - cur);
+	float nnueLogits[MAX_MOVE];
+	const bool useNnuePolicy = params && params->nnuePolicyWeight > 0 && searchDepth >= params->nnuePolicyMinDepth &&
+							   count > 1 && Nnue::enabled() && !st.cntT[T5][us] && !st.cntT[T5][op] &&
+							   !st.cntT[TH4][us];
+	bool hasNnuePolicy = false;
+	if (useNnuePolicy) {
+		Square cands[MAX_MOVE];
+		for (int i = 0; i < count; ++i)
+			cands[i] = cur[i].sq;
+		hasNnuePolicy = Nnue::evaluatePolicy(pos, cands, count, nnueLogits);
+	}
+
+	for (int i = 0; i < count; ++i) {
+		ExtMove* m = cur + i;
+		int score = m->val;
 
 		if (mainHistory) {
 			if (pos.type(us, m->sq) >= TH3)
-				m->val += (*mainHistory)[us][m->sq][HIST_THREAT] / 128;
+				score += (*mainHistory)[us][m->sq][HIST_THREAT] / threatDiv;
 			else
-				m->val += (*mainHistory)[us][m->sq][HIST_QUIET] / 256;
+				score += (*mainHistory)[us][m->sq][HIST_QUIET] / quietDiv;
 		}
 
-		if (counterMoveHistory && !(st.cntT[TH4][op] + st.cntT[T4H3][op] + st.cntT[TH4][op])) {
-			if (Square lastMove = pos.prevst().move; lastMove) {
-				const int CounterMoveBonus = 20;
-				auto [counterMove, counterMoveP4] = (*counterMoveHistory)[op][lastMove.moveIndex()];
+		if (allowCounter && counterEntry.first == m->sq && counterEntry.second <= pos.type(us, m->sq))
+			score += cmBonus;
 
-				if (counterMove == m->sq && counterMoveP4 <= pos.type(us, m->sq))
-					m->val += CounterMoveBonus;
-			}
-		}
+		if (hasNnuePolicy)
+			score += static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight));
+
+		m->val = static_cast<int16_t>(std::clamp(score, -30000, 30000));
 	}
 }
 

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -23,6 +23,7 @@
 #include "history.h"
 #include "move.h"
 #include "position.h"
+#include "search_params.h"
 #include "time_management.h"
 
 #include <array>
@@ -57,7 +58,7 @@ struct RootMove {
 	Value score = -VALUE_INFINITE;
 	Value previousScore = -VALUE_INFINITE;
 	Value averageScore = -VALUE_INFINITE;
-	Value meanSquaredScore = -VALUE_INFINITE * VALUE_INFINITE;
+	int64_t meanSquaredScore = -int64_t(VALUE_INFINITE) * VALUE_INFINITE;
 	Value uciScore = -VALUE_INFINITE;
 	bool scoreLowerbound = false;
 	bool scoreUpperbound = false;
@@ -79,11 +80,13 @@ struct LimitsType {
 	std::vector<Square> searchmoves;
 	TimePoint time[2], startTime, movetime;
 	size_t nodes;
+	int depth;
 
 	// Init explicitly due to broken value-initialization of non POD in MSVC
 	LimitsType() {
 		startTime = time[P1] = time[P2] = movetime = TimePoint(0);
 		nodes = 0;
+		depth = 0;
 	}
 
 	bool use_time_management() const {
@@ -191,8 +194,10 @@ class Worker {
 
 	size_t pvIdx, pvLast;
 	std::atomic<uint64_t> nodes, bestMoveChanges;
+	uint64_t qnodes = 0;
 	int selDepth;
 
+	SearchParams params;
 	Position rootPos;
 	std::vector<RootMove> rootMoves;
 	Depth rootDepth, completedDepth;

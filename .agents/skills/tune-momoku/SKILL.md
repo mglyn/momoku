@@ -1,0 +1,115 @@
+---
+name: tune-momoku
+description: End-to-end Stockfish-style tuning, search optimization, Pentanomial SPRT verification, and PR creation workflow for Momoku (with Rapfi Mix9SVQ NNUE).
+---
+
+# Momoku Agent Tuning & PR Workflow
+
+Use this skill whenever asked to tune parameters (pruning thresholds, move ordering / policy weights), implement search/pruning optimizations, improve NPS, and open a verified Pull Request in `momoku`.
+
+## Step 0: Read Constraints & Check Environment
+
+1. Read `AGENTS.md` and `bench/experiments.md`.
+2. Ensure the working tree is clean and create a dedicated feature branch from `master`:
+   ```bash
+   git checkout -b tune/<short-topic>
+   ```
+3. Confirm Rapfi NNUE weight path (use local file; **never download weights**):
+   - Default local path: `../third_party/rapfi/Networks/mix9svq/mix9svqfreestyle_bsmix.bin.lz4` or `$MOMOKU_NNUE_WEIGHT`.
+
+## Step 1: Freeze Baseline Binary & Signature
+
+Build the unmodified baseline and copy its binary + shared library to `/tmp/momoku-base/` so `base` and `cand` can be compared fairly even after you edit `src/`:
+
+```bash
+python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --output /tmp/momoku-base/verify.json
+mkdir -p /tmp/momoku-base
+cp build/nnue/AVX2/release/momok_*_nnue_release build/nnue/AVX2/release/libmomoku_rapfi.so /tmp/momoku-base/
+```
+Record the baseline binary path (`/tmp/momoku-base/momok_0.0.9_nnue_release`) and its exact `bench_nnue` node count and signature.
+
+## Step 2: Choose Optimization Track & Iterate
+
+Pick **one** clear, attributable hypothesis per PR:
+
+### Track A — Parameter Tuning (Pruning Thresholds / Ordering Weights)
+1. Inspect available parameters:
+   ```bash
+   printf "tuneparams\nquit\n" | /tmp/momoku-base/momok_0.0.9_nnue_release
+   ```
+2. Run SPSA on the STC book (`bench/openings/stc_tune_256.json` ONLY — never touch LTC during tuning):
+   ```bash
+   python3 scripts/momoku_tune.py spsa \
+     --engine /tmp/momoku-base/momok_0.0.9_nnue_release \
+     --category pruning \
+     --mode nodes --nodes 8000 \
+     --iterations 40 --pairs-per-iter 8 \
+     --output /tmp/momoku-exp/spsa
+   ```
+3. Promote the winning defaults into `src/search_params.h`, rebuild, and proceed to Step 3.
+
+### Track B — Search Optimization / New Pruning Mechanism
+Examples: LMR, Killer Moves, Continuation History, NNUE Policy move ordering (`NNUEPolicyWeight`), threat extensions, refined forward pruning or VCF qsearch.
+1. Implement the minimal, clean C++ change in `src/`.
+2. Format with `clang-format -i` on modified files.
+3. Run fast correctness & quick screen (`verify`, then `match --preset quick --mode nodes`).
+4. If quick screen is negative or neutral, revert or revise your hypothesis and log what happened; do not keep noisy/regressing changes.
+
+### Track C — Pure Speedup (Non-Functional Change, `[perf]`)
+1. Implement the speed optimization in `src/`.
+2. Run `verify --asan` and `bench-ab --rounds 9`:
+   ```bash
+   python3 scripts/momoku_tune.py bench-ab \
+     --base /tmp/momoku-base/momok_0.0.9_nnue_release \
+     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --rounds 9 --depth 14 \
+     --output /tmp/momoku-exp/bench_ab.json
+   ```
+3. Accept ONLY if `non_functional_identical == true` AND median NPS delta >= `+1.5%`.
+
+## Step 3: Stockfish-Style Two-Stage Gate (STC → Held-Out LTC)
+
+For any functional change (Track A or Track B):
+
+1. **Correctness + Sanitizers**:
+   ```bash
+   python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/momoku-exp/verify.json
+   ```
+2. **Stage 1 — STC Pentanomial SPRT** (`[0, +20]` on `stc_tune_256.json`):
+   ```bash
+   python3 scripts/momoku_tune.py match --preset stc --mode nodes \
+     --base /tmp/momoku-base/momok_0.0.9_nnue_release \
+     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --output /tmp/momoku-exp/stc
+   ```
+   Require `H1_ACCEPTED` (zero faults). If `H0_REJECTED`, stop and discard/revise.
+3. **Stage 2 — Held-Out LTC Pentanomial SPRT** (`[0, +15]` on `ltc_validate_256.json`):
+   - Use `--mode movetime` if your change alters per-node CPU cost or NPS (such as NNUE policy calls, extra evaluation/movegen work, or heavier search checks).
+   - Use `--mode nodes` (or both!) if your change has zero per-node speed penalty (verified by `bench-ab`).
+   ```bash
+   python3 scripts/momoku_tune.py match --preset ltc --mode movetime \
+     --base /tmp/momoku-base/momok_0.0.9_nnue_release \
+     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --output /tmp/momoku-exp/ltc
+   ```
+   Require `H1_ACCEPTED` (zero faults) before opening a PR.
+
+## Step 4: PR Guardrail Audit & Open Pull Request
+
+1. Generate the Stockfish-style PR body and check guardrails (`VERSION`, `bench/openings/` untouched):
+   ```bash
+   python3 scripts/momoku_tune.py pr-check \
+     --base-ref master \
+     --summary "<concise description of hypothesis and change>" \
+     --verify-report /tmp/momoku-exp/verify.json \
+     --bench-ab-report /tmp/momoku-exp/bench_ab.json \
+     --stc-report /tmp/momoku-exp/stc/report.json \
+     --ltc-report /tmp/momoku-exp/ltc/report.json \
+     --output /tmp/momoku-exp/pr_body.md
+   ```
+2. Commit cleanly with an appropriate prefix (`[perf]`, `[tune]`, `[feature]`, `[bugfix]`, `[refactor]`) and include `Bench: <nodes> (<sig>)` in the commit message body (Stockfish convention).
+3. Push branch and open PR:
+   ```bash
+   git push -u origin HEAD
+   gh pr create --title "[tune] search: <short title>" --body-file /tmp/momoku-exp/pr_body.md
+   ```

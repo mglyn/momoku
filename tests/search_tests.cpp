@@ -1,6 +1,7 @@
 #include "engine.h"
 #include "misc.h"
 #include "move.h"
+#include "nnue.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -39,7 +40,11 @@ class EngineTestAccess {
 				(ss + ply)->pv = (ss + ply)->pvStorage.data();
 			}
 
-			result = engine.threads.main_thread()->worker->qsearch(PV, position, ss, alpha, beta);
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->qnodes = 0;
+			worker->params = SearchParams{};
+			result = worker->qsearch(PV, position, ss, alpha, beta);
+			testData[qn] = worker->qnodes;
 		});
 		engine.threads.wait_on_thread(0);
 		return result;
@@ -233,6 +238,10 @@ class SearchHarness {
 
 		check(engine.set_options("Threads", 1), "failed to set single-thread search");
 		check(engine.set_options("timeout_turn", 0), "failed to disable time limit for search tests");
+	}
+
+	void configure(const std::string& name, size_t value) {
+		check(engine.set_options(name, value), "invalid test option: " + name);
 	}
 
 	void clear() {
@@ -478,6 +487,29 @@ void test_strict_node_budget(SearchHarness& harness) {
 	}
 }
 
+void test_multithread_search_smoke(SearchHarness& harness) {
+	const std::vector<Square> moves{Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7)};
+	harness.configure("Threads", 2);
+	const auto result = harness.run(moves, 2'048, true);
+	check_legal_bestmove(moves, result, "multithread search");
+	harness.configure("Threads", 1);
+}
+
+void test_tunable_params_roundtrip(SearchHarness& harness) {
+	const std::vector<Square> moves{Square(7, 7), Square(8, 8), Square(6, 7)};
+	harness.configure("RazorBase", 60);
+	harness.configure("FutilityBase", 96);
+	harness.configure("PolicySelfWeight", 120);
+	harness.configure("PolicyOppWeight", 90);
+	harness.configure("CounterMoveBonus", 35);
+	const auto tuned = harness.run(moves, 1'024, true);
+	check_legal_bestmove(moves, tuned, "tuned params search");
+	check(tuned.nodes <= 1'024, "tuned params exceeded node budget");
+	forEachTuneParam([&](const TuneParamDesc& desc) {
+		harness.configure(desc.name, static_cast<size_t>(desc.defaultValue));
+	});
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -486,7 +518,7 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	try {
 		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
@@ -499,6 +531,45 @@ int main() {
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
+		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
+		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
+
+		if (argc > 1) {
+			std::string error;
+			check(Nnue::load(argv[1], error), error);
+			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
+			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
+				harness.configure("NNUEPruning", profile);
+				for (size_t scale : {size_t(100), size_t(192)}) {
+					harness.configure("NNUEValueScale", scale);
+					std::cout << "NNUE profile=" << profile << " scale=" << scale << std::endl;
+					test_strict_node_budget(harness);
+					test_t5_priority_matrix(harness);
+					test_forced_threat_classes(harness);
+				}
+			}
+			harness.configure("NNUEPruning", 0);
+			harness.configure("NNUEValueScale", 100);
+			for (const char* parameter : {"NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale"}) {
+				for (size_t value : {size_t(50), size_t(125), size_t(250)}) {
+					harness.configure(parameter, value);
+					test_strict_node_budget(harness);
+					test_t5_priority_matrix(harness);
+					test_forced_threat_classes(harness);
+				}
+				harness.configure(parameter, 100);
+			}
+			// Verify optional NNUE policy move ordering integration.
+			harness.configure("NNUEPolicyWeight", 64);
+			harness.configure("NNUEPolicyMinDepth", 2);
+			test_strict_node_budget(harness);
+			test_forced_threat_classes(harness);
+			harness.configure("NNUEPolicyWeight", 0);
+			harness.configure("NNUEPolicyMinDepth", 4);
+			// Verify multithreaded NNUE evaluator isolation.
+			test_multithread_search_smoke(harness);
+			check(Nnue::load("default", error), error);
+		}
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;

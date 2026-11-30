@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 //
 // Copyright (C) 2024-2026 Momoku contributors
 //
@@ -18,6 +18,7 @@
 
 #include "search.h"
 #include "engine.h"
+#include "nnue.h"
 #include "threads.h"
 #include "tt.h"
 
@@ -51,7 +52,10 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 	return VALUE_ZERO;
 }
 
-static int staticEval(const Position& pos) {
+static int staticEval(const Position& pos, const SearchParams& params) {
+	if (Nnue::enabled())
+		return std::clamp(int(Nnue::evaluate(pos) * params.nnueValueScale / 100), -VALUE_MATE_IN_MAX_PLY + 1,
+						  VALUE_MATE_IN_MAX_PLY - 1);
 	Piece us = pos.side_to_move();
 	const StateInfo& st = pos.st();
 	const int evalP1 = (st.valueP1 + pos.prevst().valueP1) / 2;
@@ -61,8 +65,8 @@ static int staticEval(const Position& pos) {
 	return us == P1 ? evalP1 : -evalP1;
 }
 
-static constexpr int statBonus(Depth d) {
-	return std::min(25 * d * d + 105 * d - 130, 9000);
+static constexpr int statBonus(Depth d, const SearchParams& params) {
+	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
 }
 
 // Adjusts a mate from "plies to mate from the root" to
@@ -187,7 +191,7 @@ void Worker::iterative_deepening() {
 	Stack stack[MAX_PLY + STACK_PREFIX + STACK_SUFFIX] = {};
 	Stack* ss = stack + STACK_PREFIX;
 
-	const Value rootStaticEval = staticEval(rootPos);
+	const Value rootStaticEval = staticEval(rootPos, params);
 	for (int i = 1; i <= 2; ++i)
 		(ss - i)->staticEval = rootStaticEval;
 
@@ -199,11 +203,12 @@ void Worker::iterative_deepening() {
 	size_t multiPV = size_t(options["MultiPV"]);
 	multiPV = std::min(multiPV, rootMoves.size());
 
+	const int maxDepth = limits.depth > 0 ? std::min(limits.depth, 199) : 199;
 	// Iterative deepening loop until requested to stop or the target depth is reached
-	for (; rootDepth < 200 && !threads.stop; rootDepth = pick_next_depth(rootDepth)) {
+	for (rootDepth = 1; rootDepth <= maxDepth && !threads.stop; rootDepth = pick_next_depth(rootDepth)) {
 		// Age out PV variability metric
 		if (mainThread)
-			totBestMoveChanges /= 2; ///////////////////////////////////////////////////////////////time
+			totBestMoveChanges /= 2;
 
 		// Save the last iteration's scores before the first PV line is searched and
 		// all the move scores except the (new) PV are set to -VAL_INF.
@@ -218,11 +223,20 @@ void Worker::iterative_deepening() {
 			// Reset protocol selDepth for each depth and each PV line
 			selDepth = 0;
 
-			// Reset aspiration window starting size
-			delta = 10 + std::abs(rootMoves[pvIdx].meanSquaredScore) / 44000;
-			int avg = rootMoves[pvIdx].averageScore;
-			alpha = std::max(avg - delta, -VALUE_INFINITE);
-			beta = std::min(avg + delta, VALUE_INFINITE);
+			// Use a full window for shallow depths or until a real score exists;
+			// then enable aspiration windows around the running average score.
+			if (rootDepth < params.aspirationMinDepth || rootMoves[pvIdx].averageScore == -VALUE_INFINITE) {
+				delta = VALUE_INFINITE;
+				alpha = -VALUE_INFINITE;
+				beta = VALUE_INFINITE;
+			} else {
+				delta = params.aspirationDeltaBase +
+						static_cast<int>(std::abs(rootMoves[pvIdx].meanSquaredScore) /
+										 std::max(1, params.aspirationDeltaDiv));
+				int avg = rootMoves[pvIdx].averageScore;
+				alpha = std::max(avg - delta, -VALUE_INFINITE);
+				beta = std::min(avg + delta, VALUE_INFINITE);
+			}
 
 			// Start with a small aspiration window and, in the case of a fail
 			// high/low, re-search with a bigger window until we don't fail
@@ -234,9 +248,6 @@ void Worker::iterative_deepening() {
 				int adjustedDepth = std::max(1, rootDepth - failedHighCnt / 4);
 				rootDelta = beta - alpha;
 
-				/*if (mainThread) {
-					sync_cout << alpha << " " << beta << sync_endl;
-				}*/
 				bestValue = search(Root, rootPos, ss, alpha, beta, adjustedDepth, false);
 				// Bring the best move to the front. It is critical that sorting
 				// is done with a stable algorithm because all the values but the
@@ -252,9 +263,7 @@ void Worker::iterative_deepening() {
 				if (threads.stop)
 					break;
 
-				// When failing high/low give some update before a re-search. To avoid
-				// excessive output that could congest protocol clients, only start at nodes > 10M
-				// (rather than depth N, which can be reached quickly)
+				// When failing high/low give some update before a re-search.
 				if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta))
 					main_manager()->pv(*this, threads, tt, rootDepth);
 
@@ -272,7 +281,7 @@ void Worker::iterative_deepening() {
 					break;
 				}
 
-				delta += delta / 3;
+				delta = std::min(delta + delta / 3, VALUE_INFINITE);
 
 				assert(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
 			}
@@ -326,8 +335,10 @@ void Worker::iterative_deepening() {
 
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
-			// Stop the search if we have exceeded the totalTime
-			if ((limits.movetime && elapsed_time() > limits.movetime) ||
+			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && completedDepth >= 1;
+			const bool provenWin =
+				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
+			if (singleForcedMove || provenWin || (limits.movetime && elapsed_time() > limits.movetime) ||
 				(limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}
@@ -359,8 +370,6 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if (depth <= 0) {
 		return qsearch(NT, pos, ss, alpha, beta);
 	}
-
-	testData[mainn]++;
 
 	assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
 	assert(PvNode || (alpha == beta - 1));
@@ -445,11 +454,11 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		&& (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)) &&
 		(cutNode == (ttData.value >= beta) || depth > 9)) {
 
-		// Update move heruistics for ttMove
+		// Update move heuristics for ttMove
 		// Validate ttMove first
 		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT && pos.type(us, ttData.move) < TH3) {
 
-			int bonus = statBonus(depth);
+			int bonus = statBonus(depth, params);
 
 			// Bonus for a quiet ttMove that fails high
 			if (ttData.value >= beta)
@@ -462,6 +471,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		return ttData.value;
 	}
 
+	const bool useNnue = Nnue::enabled();
+	const int nnuePruning = useNnue ? params.nnuePruning : 0;
+	const int razorScale = useNnue ? params.nnueRazorScale : 100;
+	const int futilityScale = useNnue ? params.nnueFutilityScale : 100;
+	const int moveCountScale = useNnue ? params.nnueMoveCountScale : 100;
+
 	// Step 5. Static evaluation of the position
 	if (opT) {
 		// Skip early pruning when in check
@@ -470,12 +485,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 			goto moves_loop;
 	} else if (ttHit) {
 		// Never assume anything about values stored in TT
-		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos);
+		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
 		// ttValue can be used as a better position evaluation
 		if (is_valid(ttData.value) && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
 			eval = ttData.value;
 	} else {
-		ss->staticEval = eval = staticEval(pos);
+		ss->staticEval = eval = staticEval(pos, params);
 		// Static evaluation is saved as it was before adjustment by correction history
 		ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE, eval, tt.generation());
 	}
@@ -483,38 +498,48 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Step 6. Razoring
 	// If eval is really low, skip search entirely and return the qsearch value.
 	// For PvNodes, we must have a guard against mates being returned.
-	if (!PvNode && depth < 14 && (!is_win(alpha) || !ttHit) && eval + 10 * depth * depth + 48 < alpha) {
-		testData[razor + (int)depth]++;
-		value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
-		return value;
+	{
+		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
+		const int razorMargin =
+			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
+		if (nnuePruning != 2 && (nnuePruning == 0 || !opT) && !PvNode && depth < maxRazorDepth &&
+			(!is_win(alpha) || !ttHit) && eval + razorMargin < alpha) {
+			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
+			if (nnuePruning == 0 || value <= alpha || threads.stop.load(std::memory_order_relaxed))
+				return value;
+		}
 	}
 
 	// Step 7. Futility pruning: child node
 	// The depth condition is important for mate finding.
-	if (!ss->ttPv && depth < 14 && !is_loss(beta) && !is_win(eval) && eval - (12 * depth * depth + 80) >= beta &&
-		(!ttData.move)) {
-		testData[futility + (int)depth]++;
-		return eval;
+	{
+		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
+		const int futMargin =
+			(params.futilityQuad * depth * depth + params.futilityBase) * (nnuePruning == 1 ? 2 : 1) * futilityScale /
+			100;
+		if (nnuePruning != 2 && (nnuePruning == 0 || (!opT && !PvNode)) && !ss->ttPv && depth < maxFutDepth &&
+			!is_loss(beta) && !is_win(eval) && eval - futMargin >= beta && (!ttData.move)) {
+			return eval;
+		}
 	}
 
 	// Step 9. Internal iterative reductions
 	// For PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
-	// This heuristic is known to scale non-linearly, current version was tested at VVLTC.
-	// Further improvements need to be tested at similar time control if they make IIR
-	// more aggressive.
-	if ((PvNode || (cutNode && depth >= 7)) && !ttData.move) {
-		depth -= 2;
+	if (nnuePruning != 2 && params.iirReduction > 0 && (PvNode || (cutNode && depth >= params.iirCutDepth)) &&
+		!ttData.move) {
+		depth -= params.iirReduction;
 		// Use qsearch if depth <= 0
 		if (depth <= 0)
-			return qsearch(PV, pos, ss, alpha, beta);
+			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
 	}
 
 moves_loop:
-	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move);
+	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth);
 
 	value = bestValue;
 
 	int moveCount = 0;
+	const bool singleThread = threads.size() == 1;
 
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
@@ -535,37 +560,41 @@ moves_loop:
 		ss->moveFT[P1] = pos.type(P1, move);
 		ss->moveFT[P2] = pos.type(P2, move);
 
-		bool trivialMove = pos.type(P1, move) == TNone && pos.type(P2, move) == TNone;
+		bool trivialMove = ss->moveFT[P1] == TNone && ss->moveFT[P2] == TNone;
 
-		int disop = Square::distance(st.move, move);
-		int disus = Square::distance(pos.prevst().move, move);
-		bool dispersed = disus > 4 && disop > 4;
+		int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
+		int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
+		bool dispersed = disus > params.dispersedDistance && disop > params.dispersedDistance;
 		bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
 
 		// pruning at shallow depth
-		if (!rootNode && !is_loss(bestValue)) {
+		if (!rootNode && !is_loss(bestValue) && nnuePruning != 2) {
 
-			// Prun distract defence move which is likely to delay a winning
-			if (dispersed && opT && pos.type(op, move) < T4 && depth <= 4) {
-				testData[dispersedT]++;
+			// Prune distracted defence move which is likely to delay a winning line
+			if (dispersed && opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
 				continue;
 			}
 
-			// Skip trivial moves at lower depth
-			if (trivialMove && depth <= 4)
-				break;
+			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
+			if (trivialMove && depth <= params.trivialPruneDepth)
+				continue;
 
 			// Move count pruning: skip move if movecount is above threshold
-			if (moveCount > (1.6f * depth + 3) / (2 - improving))
+			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * (nnuePruning == 1 ? 2.0f : 1.0f);
+			if (moveCount > lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f))
 				break;
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
 
 		// Step 15. Make the move
-		if (limits.nodes && threads.nodes_searched() >= limits.nodes) {
-			threads.stop = threads.abortedSearch = true;
-			return VALUE_ZERO;
+		if (limits.nodes) {
+			const uint64_t searched =
+				singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
+			if (searched >= limits.nodes) {
+				threads.stop = threads.abortedSearch = true;
+				return VALUE_ZERO;
+			}
 		}
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
@@ -604,9 +633,9 @@ moves_loop:
 
 			rm.averageScore = rm.averageScore != -VALUE_INFINITE ? (2 * value + rm.averageScore) / 3 : value;
 
-			rm.meanSquaredScore = rm.meanSquaredScore != -VALUE_INFINITE * VALUE_INFINITE
-									  ? (value * std::abs(value) + rm.meanSquaredScore) / 2
-									  : value * std::abs(value);
+			const int64_t signedSq = int64_t(value) * std::abs(int64_t(value));
+			const int64_t unsetSq = -int64_t(VALUE_INFINITE) * VALUE_INFINITE;
+			rm.meanSquaredScore = rm.meanSquaredScore != unsetSq ? (signedSq + rm.meanSquaredScore) / 2 : signedSq;
 
 			if (moveCount == 1 || value > alpha) {
 
@@ -654,7 +683,6 @@ moves_loop:
 					updatePV(ss->pv, move, (ss + 1)->pv);
 
 				if (value >= beta) {
-					testData[betacutoff]++;
 					break;
 				} else {
 					alpha = value; // Update alpha! Always alpha < beta
@@ -674,8 +702,7 @@ moves_loop:
 
 	// Step 20. Check for mate
 	// All legal moves have been searched and if there are no legal moves,
-	// it must be a mate. If we are in a singular extension search then
-	// return a fail low score.
+	// it must be a mate.
 	if (!moveCount)
 		bestValue = mated_in(ss->ply);
 
@@ -683,7 +710,7 @@ moves_loop:
 	// we update the stats of searched moves.
 	else if (bestMove) {
 
-		int bonus = statBonus(depth);
+		int bonus = statBonus(depth, params);
 
 		if (pos.type(us, bestMove) >= TH3) {
 
@@ -700,13 +727,13 @@ moves_loop:
 		for (Square sq : threatsSearched)
 			mainHistory[us][sq][HIST_THREAT] << -bonus;
 
-		// Update counter move history
-		if (Square lastMove = pos.prevst().move; lastMove)
+		// Update counter move history keyed by opponent's last move
+		if (Square lastMove = st.move; lastMove != Square::NONE)
 			counterMoveHistory[op][lastMove.moveIndex()] = std::make_pair(bestMove, pos.type(us, bestMove));
 	}
 
 	// If no good move is found and the previous position was ttPv, then the previous
-	// opponent move is probably good and the new position is added to the search tree. (~7 Elo)
+	// opponent move is probably good and the new position is added to the search tree.
 	if (bestValue <= alpha)
 		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
 
@@ -725,7 +752,7 @@ moves_loop:
 }
 
 int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta) {
-	testData[qn]++;
+	this->qnodes++;
 
 	bool PvNode = NT != NonPV;
 
@@ -735,8 +762,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	const StateInfo& st = pos.st();
 
 	Key posKey;
-	Square move, bestMove;	// excludedMove;
-	Value bestValue, value; // maxValue, probCutBeta;
+	Square move, bestMove;
+	Value bestValue, value;
 	bool pvHit;
 	int moveCount;
 	int opT5;
@@ -767,7 +794,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 	// max ply
 	if (ss->ply >= MAX_PLY)
-		return staticEval(pos);
+		return staticEval(pos, params);
 
 	// mate distance pruning
 	alpha = std::max(mated_in(ss->ply), alpha);
@@ -787,25 +814,24 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	if (!PvNode && ttData.depth >= DEPTH_QS &&
 		is_valid(ttData.value) // Can happen when !ttHit or when access race in probe()
 		&& (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))) {
-		testData[vcfTTcutoff]++;
 		return ttData.value;
 	}
 
 	// Step 4. Static evaluation of the position
 
 	if (opT5) {
-		ss->staticEval = staticEval(pos);
+		ss->staticEval = staticEval(pos, params);
 		bestValue = -VALUE_INFINITE;
 	} else {
 		if (ttHit) {
 			// Never assume anything about values stored in TT
-			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos);
+			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
 
 			// ttValue can be used as a better position evaluation (~7 Elo)
 			if (is_valid(ttData.value) && (ttData.bound & (ttData.value > bestValue ? BOUND_LOWER : BOUND_UPPER)))
 				bestValue = ttData.value;
 		} else {
-			ss->staticEval = bestValue = staticEval(pos);
+			ss->staticEval = bestValue = staticEval(pos, params);
 		}
 
 		// Stand pat. Return immediately if static value is at least beta
@@ -820,21 +846,29 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 			alpha = bestValue;
 	}
 
-	MovePicker mp(P_VCF, pos, &mainHistory, nullptr, ttData.move);
+	const bool disableQsQuietPrune = Nnue::enabled() && params.nnuePruning == 2;
+	const bool singleThread = threads.size() == 1;
+	MovePicker mp(P_VCF, pos, &mainHistory, nullptr, ttData.move, &params, 0);
 	while ((move = mp.nextMove()) != Square::NONE) {
 
 		moveCount++;
 
-		// Futility pruning and moveCount pruning
-		if (!is_loss(bestValue) && pos.type(us, move) < T4) {
+		ss->moveFT[P1] = pos.type(P1, move);
+		ss->moveFT[P2] = pos.type(P2, move);
 
-			if (moveCount > 3)
+		// Futility pruning and moveCount pruning
+		if (!is_loss(bestValue) && ss->moveFT[us] < T4) {
+			if (!disableQsQuietPrune && moveCount > params.qsearchQuietLimit)
 				continue;
 		}
 
-		if (limits.nodes && threads.nodes_searched() >= limits.nodes) {
-			threads.stop = threads.abortedSearch = true;
-			return VALUE_ZERO;
+		if (limits.nodes) {
+			const uint64_t searched =
+				singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
+			if (searched >= limits.nodes) {
+				threads.stop = threads.abortedSearch = true;
+				return VALUE_ZERO;
+			}
 		}
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
@@ -859,15 +893,13 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				if (value < beta) // Update alpha
 					alpha = value;
 				else {
-					testData[vcfbetacutoff]++;
 					break;
 				}
 			}
 		}
 	}
 
-	// Save gathered info in transposition table. The static evaluation
-	// is saved as it was before adjustment by correction history.
+	// Save gathered info in transposition table.
 	ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), pvHit, bestValue >= beta ? BOUND_LOWER : BOUND_UPPER,
 				   DEPTH_QS, bestMove, ss->staticEval, tt.generation());
 

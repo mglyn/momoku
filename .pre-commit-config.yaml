@@ -10,18 +10,19 @@ repos:
 
   - repo: local
     hooks:
+      - id: momoku-harness-tests
+        name: momoku tuning harness tests
+        entry: python3 -m unittest discover -s tests -p "test_*.py" -v
+        language: system
+        pass_filenames: false
+        files: ^(scripts/momoku_tune\.py|tests/test_momoku_tune\.py|bench/openings/)
+        require_serial: true
+
       - id: momoku-regression-tests
-        name: momoku regression tests
+        name: momoku regression tests (Windows MSVC)
         entry: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-precommit-tests.ps1
         language: system
         pass_filenames: false
         files: ^(src/|tests/|bench/|CMakeLists\.txt|CMakePresets\.json|scripts/)
-        require_serial: true
-
-      - id: momoku-versioned-build
-        name: momoku version bump and artifacts
-        entry: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bump-version-and-build.ps1
-        language: system
-        pass_filenames: false
-        always_run: true
+        stages: [manual]
         require_serial: true

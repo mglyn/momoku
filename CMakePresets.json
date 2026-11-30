@@ -74,6 +74,102 @@
                 "MOMOKU_ENABLE_NATIVE": "ON",
                 "MOMOKU_BUILD_LABEL": "native-avx2-no-lto"
             }
+        },
+        {
+            "name": "nnue-avx2",
+            "displayName": "NNUE AVX2 - MSVC 2022 (x64)",
+            "description": "Windows Rapfi Mix9SVQ NNUE AVX2 release build.",
+            "inherits": "release",
+            "binaryDir": "${sourceDir}/build/cmake/nnue-avx2",
+            "cacheVariables": {
+                "MOMOKU_RAPFI_NNUE": "ON",
+                "MOMOKU_NNUE_ISA": "AVX2",
+                "MOMOKU_BUILD_BENCH": "ON",
+                "MOMOKU_BUILD_LABEL": "nnue-avx2-lto"
+            }
+        },
+        {
+            "name": "linux-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "cacheVariables": {
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}"
+            }
+        },
+        {
+            "name": "linux-debug",
+            "displayName": "Linux Debug (Ninja)",
+            "description": "Linux debug build with tests.",
+            "inherits": "linux-base",
+            "binaryDir": "${sourceDir}/build/cmake/linux-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "BUILD_TESTING": "ON",
+                "MOMOKU_BUILD_LABEL": "linux-debug"
+            }
+        },
+        {
+            "name": "linux-release",
+            "displayName": "Linux Release (Ninja + LTO)",
+            "description": "Linux portable classical release build with tests and bench.",
+            "inherits": "linux-base",
+            "binaryDir": "${sourceDir}/build/cmake/linux-release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "MOMOKU_ENABLE_IPO": "ON",
+                "BUILD_TESTING": "ON",
+                "MOMOKU_BUILD_BENCH": "ON",
+                "MOMOKU_BUILD_LABEL": "linux-portable-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-sse",
+            "displayName": "Linux NNUE SSE4.1 (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE SSE4.1 release build.",
+            "inherits": "linux-release",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-sse",
+            "cacheVariables": {
+                "MOMOKU_RAPFI_NNUE": "ON",
+                "MOMOKU_NNUE_ISA": "SSE",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-sse-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-avx2",
+            "displayName": "Linux NNUE AVX2 (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE AVX2 release build.",
+            "inherits": "linux-release",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx2",
+            "cacheVariables": {
+                "MOMOKU_RAPFI_NNUE": "ON",
+                "MOMOKU_NNUE_ISA": "AVX2",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-avx2-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-avx512",
+            "displayName": "Linux NNUE AVX512 (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE AVX512 release build.",
+            "inherits": "linux-release",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx512",
+            "cacheVariables": {
+                "MOMOKU_RAPFI_NNUE": "ON",
+                "MOMOKU_NNUE_ISA": "AVX512",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-avx512-lto"
+            }
+        },
+        {
+            "name": "linux-asan",
+            "displayName": "Linux ASan+UBSan (Ninja)",
+            "description": "Linux RelWithDebInfo build with AddressSanitizer and UndefinedBehaviorSanitizer.",
+            "inherits": "linux-base",
+            "binaryDir": "${sourceDir}/build/cmake/linux-asan",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "MOMOKU_ENABLE_SANITIZERS": "ON",
+                "BUILD_TESTING": "ON",
+                "MOMOKU_BUILD_LABEL": "linux-asan-ubsan"
+            }
         }
     ],
     "buildPresets": [
@@ -112,6 +208,42 @@
             "displayName": "Build native non-LTO benchmark",
             "configurePreset": "bench-native-no-lto",
             "configuration": "Release"
+        },
+        {
+            "name": "nnue-avx2-build",
+            "displayName": "Build Windows NNUE AVX2",
+            "configurePreset": "nnue-avx2",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-debug-build",
+            "displayName": "Build Linux Debug",
+            "configurePreset": "linux-debug"
+        },
+        {
+            "name": "linux-release-build",
+            "displayName": "Build Linux Release",
+            "configurePreset": "linux-release"
+        },
+        {
+            "name": "linux-nnue-sse-build",
+            "displayName": "Build Linux NNUE SSE",
+            "configurePreset": "linux-nnue-sse"
+        },
+        {
+            "name": "linux-nnue-avx2-build",
+            "displayName": "Build Linux NNUE AVX2",
+            "configurePreset": "linux-nnue-avx2"
+        },
+        {
+            "name": "linux-nnue-avx512-build",
+            "displayName": "Build Linux NNUE AVX512",
+            "configurePreset": "linux-nnue-avx512"
+        },
+        {
+            "name": "linux-asan-build",
+            "displayName": "Build Linux ASan+UBSan",
+            "configurePreset": "linux-asan"
         }
     ]
 }
