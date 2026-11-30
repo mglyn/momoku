@@ -506,7 +506,8 @@ void test_tunable_params_roundtrip(SearchHarness& harness) {
 	check_legal_bestmove(moves, tuned, "tuned params search");
 	check(tuned.nodes <= 1'024, "tuned params exceeded node budget");
 	forEachTuneParam([&](const TuneParamDesc& desc) {
-		harness.configure(desc.name, static_cast<size_t>(desc.defaultValue));
+		const auto value = static_cast<size_t>(desc.defaultValue);
+		harness.configure(desc.name, value);
 	});
 }
 

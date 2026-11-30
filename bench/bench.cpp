@@ -93,8 +93,7 @@ const std::vector<Square>& quiet_midgame() {
 
 const std::vector<Square>& fighting_midgame() {
 	static const std::vector<Square> moves{
-		Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7),
-		Square(8, 8), Square(6, 8), Square(9, 6), Square(7, 6),
+		Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7), Square(8, 8), Square(6, 8), Square(9, 6), Square(7, 6),
 	};
 	return moves;
 }

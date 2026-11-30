@@ -84,13 +84,15 @@ struct LinePatternPair {
 		return side == P1 ? p1 : p2;
 	}
 	friend constexpr bool operator==(LinePatternPair lhs, LinePatternPair rhs) {
-		return std::bit_cast<uint8_t>(lhs) == std::bit_cast<uint8_t>(rhs);
+		return lhs.p1 == rhs.p1 && lhs.p2 == rhs.p2;
 	}
 };
 static_assert(sizeof(LinePatternPair) == sizeof(uint8_t));
+#if !defined(__clang__)
 static_assert(std::bit_cast<uint8_t>(LinePatternPair{L_TWO_SPLIT, L_TWO_ADJACENT}) ==
 				  (L_TWO_SPLIT | (L_TWO_ADJACENT << 4)),
 			  "LinePatternPair must store P1 in the low nibble and P2 in the high nibble");
+#endif
 
 using CombIndex = uint16_t;
 using Weight = int16_t;

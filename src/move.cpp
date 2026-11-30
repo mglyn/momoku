@@ -364,8 +364,9 @@ void MovePicker::extraScore() {
 	const int cmBonus = params ? params->counterMoveBonus : 20;
 	const bool allowCounter =
 		counterMoveHistory && !(st.cntT[T5][op] + st.cntT[TH4][op] + st.cntT[T4H3][op]) && st.move != Square::NONE;
-	const auto counterEntry = allowCounter ? (*counterMoveHistory)[op][st.move.moveIndex()]
-										   : std::pair<Square, FType>{Square::NONE, TNone};
+	std::pair<Square, FType> counterEntry{Square::NONE, TNone};
+	if (allowCounter)
+		counterEntry = (*counterMoveHistory)[op][st.move.moveIndex()];
 
 	const int count = int(end - cur);
 	float nnueLogits[MAX_MOVE];

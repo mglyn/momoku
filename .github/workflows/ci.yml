@@ -52,6 +52,7 @@ jobs:
     name: Linux (${{ matrix.compiler }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         compiler: [gcc, clang]
     steps:
@@ -92,7 +93,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Configure & Build Release
         run: |
-          cmake --preset release
-          cmake --build --preset release-build --parallel
+          cmake -S . -B build/cmake/win-release -DMOMOKU_ENABLE_IPO=ON -DBUILD_TESTING=ON
+          cmake --build build/cmake/win-release --config Release --parallel
       - name: Run CTest
-        run: ctest --test-dir build/cmake/release -C Release --output-on-failure
+        run: ctest --test-dir build/cmake/win-release -C Release --output-on-failure

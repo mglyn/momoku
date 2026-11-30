@@ -230,9 +230,9 @@ void Worker::iterative_deepening() {
 				alpha = -VALUE_INFINITE;
 				beta = VALUE_INFINITE;
 			} else {
-				delta = params.aspirationDeltaBase +
-						static_cast<int>(std::abs(rootMoves[pvIdx].meanSquaredScore) /
-										 std::max(1, params.aspirationDeltaDiv));
+				const int64_t spread = std::abs(rootMoves[pvIdx].meanSquaredScore);
+				const int div = std::max(1, params.aspirationDeltaDiv);
+				delta = params.aspirationDeltaBase + static_cast<int>(spread / div);
 				int avg = rootMoves[pvIdx].averageScore;
 				alpha = std::max(avg - delta, -VALUE_INFINITE);
 				beta = std::min(avg + delta, VALUE_INFINITE);
@@ -514,9 +514,9 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// The depth condition is important for mate finding.
 	{
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
-		const int futMargin =
-			(params.futilityQuad * depth * depth + params.futilityBase) * (nnuePruning == 1 ? 2 : 1) * futilityScale /
-			100;
+		const int futBase = params.futilityQuad * depth * depth + params.futilityBase;
+		const int futMul = nnuePruning == 1 ? 2 : 1;
+		const int futMargin = futBase * futMul * futilityScale / 100;
 		if (nnuePruning != 2 && (nnuePruning == 0 || (!opT && !PvNode)) && !ss->ttPv && depth < maxFutDepth &&
 			!is_loss(beta) && !is_win(eval) && eval - futMargin >= beta && (!ttData.move)) {
 			return eval;
@@ -580,7 +580,8 @@ moves_loop:
 				continue;
 
 			// Move count pruning: skip move if movecount is above threshold
-			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * (nnuePruning == 1 ? 2.0f : 1.0f);
+			const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
+			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
 			if (moveCount > lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f))
 				break;
 		}
