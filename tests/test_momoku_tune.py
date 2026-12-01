@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Copyright (C) 2024-2026 Momoku contributors
+#
+# This file is part of Momoku.
 """Unit tests for Momoku's Stockfish-style Pentanomial SPRT, win checker, and frozen opening books."""
 
 from __future__ import annotations

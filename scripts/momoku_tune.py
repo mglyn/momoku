@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Copyright (C) 2024-2026 Momoku contributors
+#
+# This file is part of Momoku.
 """Momoku cross-platform verification, Stockfish-style Pentanomial SPRT, SPSA tuner, and PR helper.
 
 Zero external dependencies (Python 3.10+ standard library only).

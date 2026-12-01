@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Copyright (C) 2024-2026 Momoku contributors
+#
+# This file is part of Momoku.
 """Deterministic 15x15 freestyle self-play. A watchdog failure aborts the run."""
 from __future__ import annotations
 import argparse
