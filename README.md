@@ -1,5 +1,7 @@
 # Momoku
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 Momoku 是一个无界面的 15×15 无禁手（Freestyle / Swap1）五子棋 C++20 搜索引擎。它通过标准输入/输出提供 UCI-like 协议，内置古典 CombIndex 评估与 **Rapfi Mix9SVQ NNUE**（Value + 可选 Policy 排序）桥接，并自带参考 **Stockfish Fishtest** 方法的跨平台调优与 PR 验证闭环。
 
 ## 快速构建
@@ -119,3 +121,11 @@ quit
 - `[bugfix]`：正确性/稳定性修复（须附回归测试）。
 
 普通 PR 严禁修改 `VERSION`（版本号由维护者发版时统一通过 `scripts/bump-version-and-build.ps1` 递增）。
+
+## 开源协议与致谢
+
+- Momoku 基于 **GNU General Public License v3.0（GPL-3.0-only）** 开源，完整协议条款见 [LICENSE](LICENSE)。
+- 与 [Stockfish](https://github.com/official-stockfish/Stockfish) 及 [Rapfi](https://github.com/dhbloo/rapfi) 采用一致的 GPL-3.0 协议：
+  - 致谢 **Stockfish** 提供的搜索架构灵感及 Fishtest Pentanomial SPRT / SPSA 统计验证范式；
+  - 致谢 **Rapfi** 提供的 Mix9SVQ NNUE 评估网络与五子棋评估生态。
+- 二次分发本项目的二进制或衍生修改版本时，请遵守 GPL-3.0 协议，提供相应源码并保留原有版权与许可声明。

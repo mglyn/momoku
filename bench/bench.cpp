@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Copyright (C) 2024-2026 Momoku contributors
+//
+// This file is part of Momoku.
+
 #include "engine.h"
 #include "move.h"
 #include "nnue.h"
