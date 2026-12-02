@@ -37,7 +37,7 @@ cmake --preset release
 cmake --build --preset release-build
 ```
 
-`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）与 `AVX512`（F/BW/DQ），编译期校验原生 SIMDe 宏防止静默退回软件模拟。可通过 `-DRAPFI_ROOT=/path/to/rapfi/Rapfi` 指定 Rapfi 源码路径。
+`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），编译期校验原生 SIMDe 宏防止静默退回软件模拟。可通过 `-DRAPFI_ROOT=/path/to/rapfi/Rapfi` 指定 Rapfi 源码路径。
 
 ## Agent 调优与 PR 工作流（参考 Stockfish）
 

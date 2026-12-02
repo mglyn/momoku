@@ -159,6 +159,16 @@
             }
         },
         {
+            "name": "linux-nnue-avx512vnni",
+            "displayName": "Linux NNUE AVX512 VNNI (Ninja + LTO)",
+            "inherits": "linux-nnue-avx512",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx512vnni",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "AVX512VNNI",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-avx512vnni-lto"
+            }
+        },
+        {
             "name": "linux-asan",
             "displayName": "Linux ASan+UBSan (Ninja)",
             "description": "Linux RelWithDebInfo build with AddressSanitizer and UndefinedBehaviorSanitizer.",
@@ -239,6 +249,10 @@
             "name": "linux-nnue-avx512-build",
             "displayName": "Build Linux NNUE AVX512",
             "configurePreset": "linux-nnue-avx512"
+        },
+        {
+            "name": "linux-nnue-avx512vnni-build",
+            "configurePreset": "linux-nnue-avx512vnni"
         },
         {
             "name": "linux-asan-build",
