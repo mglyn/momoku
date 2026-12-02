@@ -39,10 +39,11 @@ struct Range {
 
 // Four shared single-line bytes plus the deterministic two-side FType cache.
 // Eight-byte alignment makes the complete undo record one load/store; the
-// three padding bytes carry no feature and no four-line combination.
+// square index lets undo restore the journal without rescanning the board.
 struct alignas(uint64_t) Unit {
 	Eval::LinePatternPair line[4] = {};
 	uint8_t typePair = 0;
+	uint16_t square = 0;
 
 	inline Eval::CombEntry comb(Piece side) const {
 		return Eval::combine(line[0][side], line[1][side], line[2][side], line[3][side]);
@@ -75,6 +76,7 @@ struct StateInfo {
 	Square T5Square;
 
 	// Not copied when making a move (will be recomputed anyhow)
+	uint8_t restoredNeighbors = 0;
 	Square move = Square::NONE;
 	Key key = 5211314;
 	Range range;

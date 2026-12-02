@@ -164,6 +164,7 @@ Position::Position(int gameSize) {
 												: codeVice[x + y] >> 2 * (y - 2 * d)};
 
 			Unit& v = units[sq];
+			v.square = static_cast<uint16_t>(sq._sq);
 
 			for (int i = 0; i < 4; i++) {
 				v.line[i] = Eval::decodeLine(code[i] >> 8);
@@ -331,6 +332,7 @@ void Position::make_move(Square sq) {
 		}
 	}
 	assert(restoreIndex <= 4 * 2 * Eval::HALF_LINE_LEN);
+	st.restoredNeighbors = static_cast<uint8_t>(restoreIndex);
 	_side_to_move = ~_side_to_move;
 
 #ifndef NDEBUG
@@ -351,6 +353,7 @@ void Position::undo() {
 	assert(_cntMove >= 1);
 
 	_side_to_move = ~_side_to_move;
+	const int count = _st[_cntMove].restoredNeighbors;
 	Square sq = _st[_cntMove].move;
 
 	content[sq] = Empty;
@@ -359,22 +362,9 @@ void Position::undo() {
 	_cntMove--;
 
 	const MoveRestore& restore = moveRestore[_cntMove];
-	int restoreIndex = 0;
-
-	constexpr int d = Eval::HALF_LINE_LEN;
-
-	for (int i = 0; i < 4; i++) {
-		for (int j = -d; j <= d; j++) {
-
-			if (j == 0)
-				continue;
-
-			Square npos{sq + j * Direction4[i]};
-			if (content[npos] != Empty)
-				continue;
-
-			units[npos] = restore[restoreIndex++];
-			_cand[npos]--;
-		}
+	for (int i = 0; i < count; ++i) {
+		const Unit& previous = restore[i];
+		units[previous.square] = previous;
+		_cand[previous.square]--;
 	}
 }
