@@ -104,7 +104,7 @@ void Worker::start_searching() {
 		return;
 	}
 
-	main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.cntMove());
+	main_manager()->tm.init(limits, rootPos.side_to_move(), params);
 	tt.new_search();
 
 	if (rootMoves.empty()) {
@@ -338,7 +338,9 @@ void Worker::iterative_deepening() {
 			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && completedDepth >= 1;
 			const bool provenWin =
 				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
-			if (singleForcedMove || provenWin || (limits.movetime && elapsed_time() > limits.movetime) ||
+			const bool softTimeUp = limits.use_time_management() &&
+									elapsed_time() > main_manager()->tm.optimum() * params.timeIterStopPct / 100;
+			if (singleForcedMove || provenWin || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
 				(limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}

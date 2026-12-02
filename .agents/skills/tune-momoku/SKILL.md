@@ -52,7 +52,7 @@ Pick **one** clear, attributable hypothesis per PR:
 Examples: LMR, Killer Moves, Continuation History, NNUE Policy move ordering (`NNUEPolicyWeight`), threat extensions, refined forward pruning or VCF qsearch.
 1. Implement the minimal, clean C++ change in `src/`.
 2. Format with `clang-format -i` on modified files.
-3. Run fast correctness & quick screen (`verify`, then `match --preset quick --mode nodes`).
+3. Run fast correctness & quick screen (`verify`, then `match --preset quick`, a 5+0.05 clock).
 4. If quick screen is negative or neutral, revert or revise your hypothesis and log what happened; do not keep noisy/regressing changes.
 
 ### Track C — Pure Speedup (Non-Functional Change, `[perf]`)
@@ -75,19 +75,18 @@ For any functional change (Track A or Track B):
    ```bash
    python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/momoku-exp/verify.json
    ```
-2. **Stage 1 — STC Pentanomial SPRT** (`[0, +20]` on `stc_tune_256.json`):
+2. **Stage 1 — STC Pentanomial SPRT** (`[0, +20]` on `stc_tune_256.json`, Fishtest clock 10+0.1 auto-scaled by NPS):
    ```bash
-   python3 scripts/momoku_tune.py match --preset stc --mode nodes \
+   python3 scripts/momoku_tune.py match --preset stc \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
      --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
      --output /tmp/momoku-exp/stc
    ```
    Require `H1_ACCEPTED` (zero faults). If `H0_REJECTED`, stop and discard/revise.
 3. **Stage 2 — Held-Out LTC Pentanomial SPRT** (`[0, +15]` on `ltc_validate_256.json`):
-   - Use `--mode movetime` if your change alters per-node CPU cost or NPS (such as NNUE policy calls, extra evaluation/movegen work, or heavier search checks).
-   - Use `--mode nodes` (or both!) if your change has zero per-node speed penalty (verified by `bench-ab`).
+   - Both stages use the default game-clock mode (`--mode clock`), so NPS changes, pruning efficiency and time management all count, exactly like Fishtest. `--mode nodes` is only for deterministic debugging.
    ```bash
-   python3 scripts/momoku_tune.py match --preset ltc --mode movetime \
+   python3 scripts/momoku_tune.py match --preset ltc \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
      --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
      --output /tmp/momoku-exp/ltc

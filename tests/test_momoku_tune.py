@@ -175,6 +175,95 @@ class TestMomokuTune(unittest.TestCase):
         self.assertIsNone(info["bound"])
         self.assertEqual(info["pv"], ["8,7", "8,6", "9,5"])
 
+    def test_parse_tc_and_budget_label(self):
+        self.assertEqual(mt.parse_tc("10+0.1"), (10000.0, 100.0))
+        self.assertEqual(mt.parse_tc("60+0.6"), (60000.0, 600.0))
+        self.assertEqual(mt.parse_tc("5"), (5000.0, 0.0))
+        with self.assertRaises(ValueError):
+            mt.parse_tc("10/40")
+        label = mt.budget_label({"mode": "clock", "tc": "10+0.1", "tc_ms": [10710.0, 107.1], "tc_scale": 1.071})
+        self.assertIn("10+0.1", label)
+        self.assertIn("1.071", label)
+
+    def test_rejudge_time_forfeit(self):
+        opening = ["7,7", "8,8"]
+        moves = opening + ["0,0", "14,14", "1,0"]  # white to move, then flags
+        game = {"winner": "black", "end": "time_forfeit", "forfeit": {"side": "white", "ms": 120.0, "clock_before": 80.0}, "moves": moves}
+        self.assertEqual(mt.rejudge_game(game, opening), ("black", []))
+        wrong_side = dict(game, forfeit={"side": "black", "ms": 120.0, "clock_before": 80.0})
+        _, problems = mt.rejudge_game(wrong_side, opening)
+        self.assertTrue(any("was to move" in p for p in problems))
+
+    def test_clock_audit_replays_clocks_and_flags_forfeits(self):
+        import dataclasses
+        import tempfile
+
+        book = json.loads(mt.DEFAULT_STC_OPENINGS.read_text(encoding="utf-8"))["openings"]
+        seed = 11
+        schedule = list(book)
+        mt.random.Random(seed).shuffle(schedule)
+        base_ms, inc_ms = 1000.0, 10.0
+
+        def clock_game(opening: list[str], spend_ms: float, forfeit_at: int | None) -> dict:
+            used = set(opening)
+            ya, yb = [y for y in (0, 14, 1, 13) if not any(f"{x},{y}" in used for x in range(15))][:2]
+            moves, search = list(opening), []
+            clk = {"black": base_ms, "white": base_ms}
+            for k in range(9):
+                side = "black" if len(moves) % 2 == 0 else "white"
+                if forfeit_at == k:
+                    ff = {"side": side, "ms": clk[side] + 50.0, "clock_before": round(clk[side], 1)}
+                    winner = "white" if side == "black" else "black"
+                    return {"winner": winner, "end": "time_forfeit", "forfeit": ff, "plies": len(moves),
+                            "opening_plies": len(opening), "moves": moves, "search": search}
+                clk[side] = clk[side] - spend_ms + inc_ms
+                search.append({"depth": 5, "seldepth": 5, "score": 0, "bound": None, "nodes": 100, "ms": spend_ms, "pv": [], "clock": round(clk[side], 1)})
+                moves.append(f"{k // 2},{ya}" if k % 2 == 0 else f"{10 + k // 2},{yb}")
+            first = "black" if len(opening) % 2 == 0 else "white"
+            return {"winner": first, "end": "five", "forfeit": None, "plies": len(moves),
+                    "opening_plies": len(opening), "moves": moves, "search": search}
+
+        def write_match(out: Path, games: list[tuple[dict, dict]]) -> None:
+            pairs, pent, w, l = [], [0] * 5, 0, 0
+            for i, (ga, gb) in enumerate(games):
+                pa, pb = mt.cand_points(ga, "black"), mt.cand_points(gb, "white")
+                pairs.append({"pair_idx": i, "opening_id": schedule[i]["id"], "opening_moves": schedule[i]["moves"],
+                              "pair_bin": pa + pb, "cand_wins": int(pa == 2) + int(pb == 2), "draws": 0,
+                              "cand_losses": int(pa == 0) + int(pb == 0), "game_cand_black": ga, "game_cand_white": gb})
+                pent[pa + pb] += 1
+                w += pairs[-1]["cand_wins"]
+                l += pairs[-1]["cand_losses"]
+            (out / "games.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pairs), encoding="utf-8")
+            st = mt.compute_pentanomial_sprt(pent, w, 0, l, 0.0, 20.0)
+            report = {"mode": "clock", "tc": "1+0.01", "tc_ms": [base_ms, inc_ms], "tc_scale": 1.0, "nodes": 0, "movetime": 0,
+                      "elo0": 0.0, "elo1": 20.0, "alpha": 0.05, "beta": 0.05, "seed": seed, "min_pairs": 12,
+                      "planned_pairs": len(pairs), "workers": 1, "openings": str(mt.DEFAULT_STC_OPENINGS),
+                      "openings_sha256": mt.sha256_file(mt.DEFAULT_STC_OPENINGS), "base_options": {}, "cand_options": {},
+                      "games_sha256": mt.sha256_file(out / "games.jsonl"),
+                      "sprt": dataclasses.asdict(dataclasses.replace(st, status="INCONCLUSIVE" if st.status == "running" else st.status))}
+            (out / "report.json").write_text(json.dumps(report), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            clean = [(clock_game(schedule[i]["moves"], 50.0, None), clock_game(schedule[i]["moves"], 50.0, None)) for i in range(2)]
+            write_match(out, clean)
+            audit = mt.audit_match_dir(out)
+            status = {c["name"]: c["status"] for c in audit["checks"]}
+            self.assertEqual(audit["status"], "PASS", audit["checks"])
+            self.assertEqual((status["search_budget"], status["time_forfeits"]), ("pass", "pass"))
+
+            # A game that overspent its clock without being forfeited is caught by the clock replay.
+            overspent = clock_game(schedule[0]["moves"], 400.0, None)
+            write_match(out, [(overspent, clean[0][1]), clean[1]])
+            status = {c["name"]: c["status"] for c in mt.audit_match_dir(out)["checks"]}
+            self.assertEqual(status["search_budget"], "fail")
+
+            # A legitimate flag is scored as a loss and fails the zero-fault check.
+            flagged = clock_game(schedule[0]["moves"], 50.0, 3)
+            write_match(out, [(flagged, clean[0][1]), clean[1]])
+            status = {c["name"]: c["status"] for c in mt.audit_match_dir(out)["checks"]}
+            self.assertEqual((status["game_rejudge"], status["search_budget"], status["time_forfeits"]), ("pass", "pass", "fail"))
+
     def test_rejudge_game_detects_forged_results(self):
         opening = ["7,7", "8,8"]
         black_five = opening + ["0,0", "14,14", "1,0", "14,13", "2,0", "14,12", "3,0", "14,11", "4,0"]

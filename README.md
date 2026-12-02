@@ -56,9 +56,9 @@ python3 scripts/momoku_tune.py bench-ab --base /tmp/base_bin --cand build/nnue/A
 # 4. SPSA 自动参数调优（支持 pruning / ordering / aspiration / nnue 分类或任意参数子集，仅用 STC 集）
 python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
 
-# 5. 两阶段 Pentanomial SPRT 对局验证：Stage 1 STC -> Stage 2 严格留出 LTC
-python3 scripts/momoku_tune.py match --preset stc --mode nodes --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/stc
-python3 scripts/momoku_tune.py match --preset ltc --mode movetime --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/ltc
+# 5. 两阶段 Pentanomial SPRT 对局验证（与 Stockfish Fishtest 对齐的棋钟：STC 10+0.1 -> 严格留出 LTC 60+0.6，按本机 NPS 自动缩放时控）
+python3 scripts/momoku_tune.py match --preset stc --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/stc
+python3 scripts/momoku_tune.py match --preset ltc --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/ltc
 
 # 5b. 独立审计（逐局按原始落子重新裁判、重算 Pentanomial/LLR/Elo、校验种子开局排程与停止规则，固定节点模式下抽样用同一哈希二进制重下对局）
 python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
@@ -67,7 +67,7 @@ python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
 python3 scripts/momoku_tune.py pr-check --base-ref origin/master --verify-report /tmp/verify.json --stc-report /tmp/stc/report.json --ltc-report /tmp/ltc/report.json --output /tmp/pr_body.md
 
 # 7. 维护者权威复验（在隔离 worktree 中用私有盲测集复跑 bench-ab + LTC SPRT，并可 --comment 回帖到 PR）
-python3 scripts/momoku_tune.py review-pr --pr <PR编号> --mode movetime --workers 16 --comment
+python3 scripts/momoku_tune.py review-pr --pr <PR编号> --workers 16 --comment
 ```
 
 每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。比赛进行中该页面每 5 秒更新、浏览器每 10 秒自动刷新。

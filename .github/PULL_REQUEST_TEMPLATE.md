@@ -19,7 +19,7 @@
 - Status / LLR / Elo / Pentanomial `[LL, LD, WL/DD, WD, WW]` / Budget:
 
 ### Stage 2: Held-out LTC (`ltc_validate_256.json`)
-- Status / LLR / Elo / Pentanomial `[LL, LD, WL/DD, WD, WW]` / Budget (`nodes` or `movetime`):
+- Status / LLR / Elo / Pentanomial `[LL, LD, WL/DD, WD, WW]` / Time control (e.g. `clock 60+0.6`, scale) / audit:
 
 ## Guardrail Checklist
 - [ ] Single, attributable change (no unrelated reformatting or mixed features)

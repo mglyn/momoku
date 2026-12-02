@@ -78,13 +78,13 @@ struct RootMove {
 // LimitsType struct stores information sent by the caller about the analysis required.
 struct LimitsType {
 	std::vector<Square> searchmoves;
-	TimePoint time[2], startTime, movetime;
+	TimePoint time[2], inc[2], startTime, movetime;
 	size_t nodes;
 	int depth;
 
 	// Init explicitly due to broken value-initialization of non POD in MSVC
 	LimitsType() {
-		startTime = time[P1] = time[P2] = movetime = TimePoint(0);
+		startTime = time[P1] = time[P2] = inc[P1] = inc[P2] = movetime = TimePoint(0);
 		nodes = 0;
 		depth = 0;
 	}

@@ -202,7 +202,22 @@ struct GoLimits {
 	std::optional<TimePoint> moveTime;
 	std::optional<size_t> nodes;
 	std::optional<int> depth;
+	// Sudden-death clock in ms. Black (first player) is P1, White is P2.
+	std::optional<TimePoint> time[2];
+	std::optional<TimePoint> inc[2];
 };
+
+std::optional<TimePoint>* clock_field(GoLimits& limits, const std::string& token) {
+	if (token == "btime")
+		return &limits.time[P1];
+	if (token == "wtime")
+		return &limits.time[P2];
+	if (token == "binc")
+		return &limits.inc[P1];
+	if (token == "winc")
+		return &limits.inc[P2];
+	return nullptr;
+}
 
 bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 	std::istringstream input(line);
@@ -213,7 +228,8 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 			limits.moveTime = TimePoint(0);
 			continue;
 		}
-		if (token != "movetime" && token != "nodes" && token != "depth") {
+		std::optional<TimePoint>* clock = clock_field(limits, token);
+		if (!clock && token != "movetime" && token != "nodes" && token != "depth") {
 			error = "unsupported go argument '" + token + "'";
 			return false;
 		}
@@ -223,7 +239,15 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 			error = "missing value after '" + token + "'";
 			return false;
 		}
-		if (token == "movetime") {
+		if (clock) {
+			// Clocks may legitimately be negative after a flag; clamp instead of rejecting.
+			auto ms = parse_integer<TimePoint>(value);
+			if (!ms) {
+				error = token + " must be an integer number of milliseconds";
+				return false;
+			}
+			*clock = std::max(TimePoint(0), *ms);
+		} else if (token == "movetime") {
 			auto moveTime = parse_integer<TimePoint>(value);
 			if (!moveTime || *moveTime <= 0) {
 				error = "movetime must be a positive integer";
@@ -245,6 +269,10 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 			}
 			limits.depth = *depth;
 		}
+	}
+	if ((limits.time[P1] || limits.time[P2]) && (limits.moveTime || limits.nodes || limits.depth)) {
+		error = "btime/wtime cannot be combined with movetime, nodes, depth or infinite";
+		return false;
 	}
 	return true;
 }
@@ -528,6 +556,10 @@ int main(int argc, char** argv) {
 			engine.set_options("timeout_turn", limits.moveTime.value_or(TimePoint(0)));
 			engine.set_options("nodes_limit", limits.nodes.value_or(0));
 			engine.set_options("depth_limit", static_cast<size_t>(limits.depth.value_or(0)));
+			engine.set_options("clock_p1", limits.time[P1].value_or(0));
+			engine.set_options("clock_p2", limits.time[P2].value_or(0));
+			engine.set_options("inc_p1", limits.inc[P1].value_or(0));
+			engine.set_options("inc_p2", limits.inc[P2].value_or(0));
 			engine.go(boardSize, moves);
 		} else if (line == "stop") {
 			engine.stop();

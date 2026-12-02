@@ -32,11 +32,24 @@ TimePoint TimeManagement::maximum() const {
 	return maximumTime;
 }
 
-void TimeManagement::init(LimitsType& limits, Piece us, [[maybe_unused]] int movestogo) {
-
-	// startTime is used by movetime and useNodesTime is used in elapsed calls.
+void TimeManagement::init(const LimitsType& limits, Piece us, const SearchParams& params) {
 	startTime = limits.startTime;
+	optimumTime = maximumTime = TimePoint(0);
+	if (!limits.use_time_management())
+		return;
 
-	// Limit the maximum possible time for this move.
-	maximumTime = limits.time[us] - 1000;
+	// Stockfish-style split of a sudden-death clock with increment: pretend the
+	// remaining time plus future increments must cover `mtg` more own moves, keep
+	// a per-move latency reserve, and allow a hard cap a few times the target.
+	const TimePoint time = std::max(TimePoint(0), limits.time[us]);
+	const TimePoint inc = std::max(TimePoint(0), limits.inc[us]);
+	const TimePoint overhead = std::max(0, params.moveOverhead);
+	const TimePoint mtg = std::max(1, params.timeMovesToGo);
+
+	const TimePoint timeLeft = std::max(TimePoint(1), time + inc * (mtg - 1) - overhead * (2 + mtg));
+	const TimePoint target = timeLeft * std::max(1, params.timeOptimumPct) / (100 * mtg);
+	const TimePoint hardCap = std::max(TimePoint(1), time * 8 / 10 - overhead);
+
+	maximumTime = std::clamp(target * std::max(100, params.timeMaximumPct) / 100, TimePoint(1), hardCap);
+	optimumTime = std::clamp(target, TimePoint(1), maximumTime);
 }

@@ -16,11 +16,11 @@ python3 scripts/momoku_tune.py bench --engine build/nnue/AVX2/release/momok_0.0.
 # 3. Paired alternating A/B speed test (for [perf] patches)
 python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/bench_ab.json
 
-# 4. Stage 1 STC Pentanomial SPRT [0, +20] on stc_tune_256.json
-python3 scripts/momoku_tune.py match --preset stc --mode nodes --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/stc
+# 4. Stage 1 STC Pentanomial SPRT [0, +20] on stc_tune_256.json, fishtest clock 10+0.1 (auto-scaled by NPS)
+python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/stc
 
-# 5. Stage 2 LTC Pentanomial SPRT [0, +15] on HELD-OUT ltc_validate_256.json
-python3 scripts/momoku_tune.py match --preset ltc --mode movetime --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
+# 5. Stage 2 LTC Pentanomial SPRT [0, +15] on HELD-OUT ltc_validate_256.json, fishtest clock 60+0.6
+python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
 
 # 5b. Independent audit of a match directory: re-judges every game from raw moves, re-derives the
 #     pentanomial/LLR/Elo, checks the seeded opening schedule & stopping rule, and (fixed-node only)
@@ -63,7 +63,7 @@ Every PR must represent **one clean, attributable hypothesis** (do not mix unrel
 
 | PR Type | Commit Prefix | Required Gates |
 |---|---|---|
-| **Functional Gain** (search/pruning/ordering/params) | `[feature]` or `[tune]` | 1. `verify --asan` PASS<br>2. **STC** Pentanomial SPRT `[0, +20]` (`stc_tune_256.json`) → `H1_ACCEPTED`<br>3. **Held-out LTC** Pentanomial SPRT `[0, +15]` (`ltc_validate_256.json`) → `H1_ACCEPTED` (**must use `--mode movetime`** if per-node CPU cost changed!)<br>4. Report old & new `bench` node count + signature |
+| **Functional Gain** (search/pruning/ordering/params) | `[feature]` or `[tune]` | 1. `verify --asan` PASS<br>2. **STC** Pentanomial SPRT `[0, +20]` (`stc_tune_256.json`) → `H1_ACCEPTED`<br>3. **Held-out LTC** Pentanomial SPRT `[0, +15]` (`ltc_validate_256.json`) → `H1_ACCEPTED` (default game-clock mode, so speed and per-node cost both count)<br>4. Report old & new `bench` node count + signature |
 | **Simplification / Non-Regression** | `[refactor]` | 1. `verify --asan` PASS<br>2. **Held-out LTC** `simplify` SPRT `[-15, +2]` → `H1_ACCEPTED` |
 | **Pure Speedup (NFC)** | `[perf]` | 1. `verify --asan` PASS<br>2. `bench-ab --rounds 9` → `non_functional_identical == true` AND median NPS gain `>= +1.5%` |
 | **Bugfix** | `[bugfix]` | 1. New regression test in `tests/`<br>2. `verify --asan` PASS (plus `simplify` / `stc` if search output changed) |
@@ -75,7 +75,8 @@ Every PR must represent **one clean, attributable hypothesis** (do not mix unrel
 - **NEVER use `bench/openings/ltc_validate_256.json` during SPSA or iterative tuning** — it is strictly held-out for final PR validation.
 - **NEVER bump `VERSION`** in contributor PRs (maintainers bump `VERSION` only on release).
 - **NEVER download model weights automatically** — always use local weights provided via `MOMOKU_NNUE_WEIGHT` or `--nnue`.
-- **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately.
+- **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately; a time forfeit in clock mode scores as a loss and fails the audit.
+- **Time controls follow Fishtest**: gate matches run a real game clock (`--mode clock`, STC 10+0.1 / LTC 60+0.6) scaled by the measured NPS (`REFERENCE_NPS` in `scripts/momoku_tune.py`). `--mode nodes` is only for deterministic debugging / replay, never as the final gate. Engines always run with `Threads=1` (multi-threaded search is not validated).
 - **Never hand-edit match artifacts** (`games.jsonl`, `report.json`, `audit.json`). Every match directory cited in a PR must pass `verify-games` (`pr-check` re-runs it and blocks on `FAIL`); attach the generated `report.html` so reviewers can inspect curves and replay games.
 - **Check `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., child TT prefetch, MovePicker/NodeType template explosion).
 - When tuning parameters via `setoption`/SPSA, promote winning values into `src/search_params.h` defaults before running the final held-out LTC gate and opening the PR.

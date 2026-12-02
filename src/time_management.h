@@ -23,6 +23,7 @@
 #include "misc.h"
 
 struct LimitsType;
+struct SearchParams;
 
 class TimeManagement {
 	TimePoint startTime;
@@ -30,7 +31,9 @@ class TimeManagement {
 	TimePoint maximumTime;
 
   public:
-	void init(LimitsType& limits, Piece us, int movestogo);
+	// Splits the remaining clock (`go btime/wtime/binc/winc`) into a soft per-move
+	// target (optimum) and a hard cap (maximum). No-op without a clock.
+	void init(const LimitsType& limits, Piece us, const SearchParams& params);
 
 	TimePoint optimum() const;
 	TimePoint maximum() const;

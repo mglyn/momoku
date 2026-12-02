@@ -45,6 +45,7 @@ DEFAULT_NNUE_CANDIDATES = [
 
 PRESETS: dict[str, dict[str, Any]] = {
     "quick": {
+        "tc": "5+0.05",
         "openings": DEFAULT_STC_OPENINGS,
         "elo0": 0.0,
         "elo1": 30.0,
@@ -56,6 +57,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Fast inner-loop screening on STC book (up to 64 games)",
     },
     "stc": {
+        "tc": "10+0.1",
         "openings": DEFAULT_STC_OPENINGS,
         "elo0": 0.0,
         "elo1": 20.0,
@@ -67,6 +69,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Short-control Pentanomial SPRT [0, +20] on STC book (up to 512 games)",
     },
     "ltc": {
+        "tc": "60+0.6",
         "openings": DEFAULT_LTC_OPENINGS,
         "elo0": 0.0,
         "elo1": 15.0,
@@ -78,6 +81,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Long-control Pentanomial SPRT [0, +15] on HELD-OUT LTC book (up to 512 games)",
     },
     "simplify": {
+        "tc": "60+0.6",
         "openings": DEFAULT_LTC_OPENINGS,
         "elo0": -15.0,
         "elo1": 2.0,
@@ -89,6 +93,23 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Stockfish-style non-regression / simplification SPRT [-15, +2] on HELD-OUT LTC book",
     },
 }
+
+
+# Fishtest-style time-control scaling. Every clock match first measures the base engine's
+# single-thread NPS while `workers` copies run concurrently (the same load as the match) and
+# multiplies the nominal TC by REFERENCE_NPS / measured, so a slower or busier machine gets
+# proportionally more time and results stay comparable across hosts.
+# Reference: dell03 (2x Xeon, 104 logical CPUs), 16 concurrent `bench --depth 16`, 2026-12-02.
+REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
+NPS_PROBE_DEPTH = 16
+
+
+def parse_tc(tc: str) -> tuple[float, float]:
+    """'10+0.1' -> (10000.0, 100.0) milliseconds (base, increment)."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:\+\s*(\d+(?:\.\d+)?))?\s*", tc)
+    if not m:
+        raise ValueError(f"invalid time control {tc!r}; expected BASE+INC in seconds, e.g. 10+0.1")
+    return float(m.group(1)) * 1000.0, float(m.group(2) or 0.0) * 1000.0
 
 
 def sha256_file(path: Path) -> str:
@@ -470,6 +491,33 @@ def run_builtin_bench_once(
     }
 
 
+def measure_concurrent_nps(binary: Path, nnue: Path | None, concurrency: int, depth: int = NPS_PROBE_DEPTH) -> dict[str, Any]:
+    """Single-thread NPS of `binary` while `concurrency` copies run at once (fishtest-style probe)."""
+    concurrency = max(1, concurrency)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        runs = list(pool.map(lambda _: run_builtin_bench_once(binary, depth=depth, nnue=nnue), range(concurrency)))
+    samples = sorted(r["nps"] for r in runs)
+    return {
+        "median_nps": int(statistics.median(samples)),
+        "min_nps": samples[0],
+        "max_nps": samples[-1],
+        "concurrency": concurrency,
+        "depth": depth,
+        "signature": runs[0]["signature"],
+    }
+
+
+def budget_label(report: dict[str, Any]) -> str:
+    mode = report.get("mode")
+    if mode == "clock":
+        base_ms, inc_ms = report["tc_ms"]
+        scaled = f"{base_ms / 1000:.3g}+{inc_ms / 1000:.3g}s"
+        return f"clock {report['tc']} (scaled x{report.get('tc_scale', 1.0):.3f} -> {scaled})"
+    if mode == "nodes":
+        return f"nodes={report['nodes']}"
+    return f"movetime={report['movetime']}ms"
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     binary = Path(args.engine).resolve()
     nnue = Path(args.nnue).resolve() if args.nnue else None
@@ -779,8 +827,14 @@ def play_single_game(
     nodes_budget: int,
     movetime_ms: int,
     watchdog_s: float,
+    tc_ms: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Plays one 15x15 freestyle game with strict legality, timeout, and node-budget checks.
+
+    mode="clock" plays a sudden-death game clock (`tc_ms` = (base, increment) in ms) exactly like
+    cutechess/fishtest: the harness owns both clocks, charges the full wall time of every `go`
+    (including protocol latency), adds the increment after each move, and forfeits a side whose
+    clock drops below zero.
 
     Every engine move is recorded with its search telemetry so the game can be replayed,
     audited (`verify-games`) and visualised (`report.html`) after the fact.
@@ -801,7 +855,11 @@ def play_single_game(
         occupied = set(moves)
         winner: str | None = None
         search_log: list[dict[str, Any]] = []
-        go_cmd = f"go nodes {nodes_budget}" if mode == "nodes" else f"go movetime {movetime_ms}"
+        forfeit: dict[str, Any] | None = None
+        base_ms, inc_ms = tc_ms if tc_ms else (0.0, 0.0)
+        clock = {"black": float(base_ms), "white": float(base_ms)}
+        if mode == "clock" and not tc_ms:
+            raise ValueError("clock mode requires tc_ms=(base_ms, inc_ms)")
 
         while len(moves) < 225:
             side = "black" if len(moves) % 2 == 0 else "white"
@@ -809,10 +867,26 @@ def play_single_game(
 
             mstr = " ".join(f"{x},{y}" for x, y in moves)
             eng.send(f"position startpos moves {mstr}" if moves else "position startpos")
+            if mode == "clock":
+                go_cmd = (
+                    f"go btime {int(clock['black'])} wtime {int(clock['white'])} "
+                    f"binc {int(inc_ms)} winc {int(inc_ms)}"
+                )
+            elif mode == "nodes":
+                go_cmd = f"go nodes {nodes_budget}"
+            else:
+                go_cmd = f"go movetime {movetime_ms}"
             t0 = time.monotonic()
             eng.send(go_cmd)
             lines = eng.wait("bestmove ")
             elapsed = time.monotonic() - t0
+            if mode == "clock":
+                clock_before = clock[side]
+                clock[side] -= elapsed * 1000.0
+                if clock[side] < 0:
+                    forfeit = {"side": side, "ms": round(elapsed * 1000.0, 1), "clock_before": round(clock_before, 1)}
+                    break
+                clock[side] += inc_ms
 
             best_parts = lines[-1].split()
             if len(best_parts) < 2 or best_parts[1] == "none":
@@ -826,7 +900,7 @@ def play_single_game(
             if mode == "nodes":
                 if info["nodes"] is None or info["nodes"] > nodes_budget:
                     raise RuntimeError(f"{side} node budget violated: {info['nodes']} > {nodes_budget}")
-            elif elapsed > movetime_limit_s(movetime_ms):
+            elif mode == "movetime" and elapsed > movetime_limit_s(movetime_ms):
                 raise RuntimeError(f"{side} severely exceeded movetime ({elapsed:.2f}s vs {movetime_ms}ms)")
 
             search_log.append(
@@ -838,6 +912,7 @@ def play_single_game(
                     "nodes": info["nodes"],
                     "ms": round(elapsed * 1000.0, 1),
                     "pv": info["pv"][:10],
+                    "clock": round(clock[side], 1) if mode == "clock" else None,
                 }
             )
             moves.append(move)
@@ -846,9 +921,12 @@ def play_single_game(
                 winner = side
                 break
 
+        if forfeit is not None:
+            winner = "white" if forfeit["side"] == "black" else "black"
         return {
             "winner": winner,  # "black" | "white" | None (draw)
-            "end": "five" if winner else "board_full",
+            "end": "time_forfeit" if forfeit else ("five" if winner else "board_full"),
+            "forfeit": forfeit,
             "plies": len(moves),
             "opening_plies": len(opening_moves),
             "moves": [f"{x},{y}" for x, y in moves],
@@ -877,13 +955,15 @@ def play_opening_pair(
     nodes_budget: int,
     movetime_ms: int,
     watchdog_s: float,
+    tc_ms: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     coords = [tuple(map(int, m.split(","))) for m in opening["moves"]]
+    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms)
 
     # Game A: cand = black, base = white
-    g1 = play_single_game(coords, cand_bin, base_bin, cand_opts, base_opts, mode, nodes_budget, movetime_ms, watchdog_s)
+    g1 = play_single_game(coords, cand_bin, base_bin, cand_opts, base_opts, *limits)
     # Game B: base = black, cand = white
-    g2 = play_single_game(coords, base_bin, cand_bin, base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog_s)
+    g2 = play_single_game(coords, base_bin, cand_bin, base_opts, cand_opts, *limits)
 
     p1 = cand_points(g1, "black")
     p2 = cand_points(g2, "white")
@@ -916,8 +996,17 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
         f"- **Elo**: `{s['elo']:+.2f} ± {s['elo_err95']:.2f}` (95% CI), `nElo = {s['nelo']:+.2f}`, `LOS = {s['los']*100:.1f}%`",
         f"- **Score**: `{s['score']*100:.2f}%` over **{s['games']} games** ({s['pairs']} pairs) — `W/D/L = {s['wins']}/{s['draws']}/{s['losses']}`",
         f"- **Pentanomial `[LL, LD, WL/DD, WD, WW]`**: `{p}`",
-        f"- **Budget**: `{report['mode']}={report['nodes'] if report['mode'] == 'nodes' else str(report['movetime']) + 'ms'}`, `Hash={report['hash_mb']}MiB`, `Threads=1`",
+        f"- **Budget**: `{budget_label(report)}`, `Hash={report['hash_mb']}MiB`, `Threads=1`",
         f"- **Openings**: `{Path(report['openings']).name}` (`sha256:{report['openings_sha256'][:12]}`)",
+        *(
+            [
+                f"- **Speed probe**: base `{report['nps_probe']['median_nps']:,}` NPS x{report['nps_probe']['concurrency']} concurrent "
+                f"vs reference `{report['reference_nps']:,}` -> TC scale `{report['tc_scale']:.3f}`; "
+                f"time forfeits: `{report.get('time_forfeits', 0)}`"
+            ]
+            if report.get("nps_probe")
+            else []
+        ),
         f"- **NNUE**: `{Path(report['nnue']).name if report['nnue'] else 'disabled'}`"
         + (f" (`sha256:{report['nnue_sha256'][:12]}`)" if report.get("nnue_sha256") else ""),
         f"- **Base opts**: `{report['base_options']}`",
@@ -941,6 +1030,22 @@ def cmd_match(args: argparse.Namespace) -> int:
     alpha = args.alpha if args.alpha is not None else preset_cfg["alpha"]
     beta = args.beta if args.beta is not None else preset_cfg["beta"]
     max_pairs = args.max_pairs if args.max_pairs is not None else preset_cfg["max_pairs"]
+    use_nnue = nnue is not None and not args.no_nnue
+    tc_nominal = getattr(args, "tc", None) or preset_cfg["tc"]
+    tc_ms: tuple[float, float] | None = None
+    tc_scale = 1.0
+    nps_probe: dict[str, Any] | None = None
+    reference_nps = REFERENCE_NPS["nnue" if use_nnue else "classical"]
+    watchdog = args.watchdog
+    if mode == "clock":
+        base_ms, inc_ms = parse_tc(tc_nominal)
+        if not getattr(args, "no_tc_scaling", False):
+            print(f"[match] measuring base NPS with {args.workers} concurrent bench runs...", flush=True)
+            nps_probe = measure_concurrent_nps(base_bin, nnue if use_nnue else None, args.workers)
+            if reference_nps > 0:
+                tc_scale = reference_nps / max(1, nps_probe["median_nps"])
+        tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
+        watchdog = max(args.watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
 
     book = json.loads(openings_path.read_text(encoding="utf-8"))
     openings = list(book["openings"])
@@ -964,6 +1069,9 @@ def cmd_match(args: argparse.Namespace) -> int:
         common_opts["NNUEFile"] = str(nnue)
     base_opts = {**common_opts, **parse_kv_options(args.base_opt or [])}
     cand_opts = {**common_opts, **parse_kv_options(args.cand_opt or [])}
+    for side, opts in (("base", base_opts), ("cand", cand_opts)):
+        if str(opts.get("Threads", 1)) != "1":
+            raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
 
     out_dir = Path(args.output).resolve() if args.output else None
     meta: dict[str, Any] = {
@@ -973,6 +1081,11 @@ def cmd_match(args: argparse.Namespace) -> int:
         "mode": mode,
         "nodes": nodes_budget,
         "movetime": movetime_ms,
+        "tc": tc_nominal if mode == "clock" else None,
+        "tc_ms": [round(tc_ms[0], 1), round(tc_ms[1], 2)] if tc_ms else None,
+        "tc_scale": round(tc_scale, 4),
+        "reference_nps": reference_nps if mode == "clock" else None,
+        "nps_probe": nps_probe,
         "hash_mb": args.hash_mb,
         "elo0": elo0,
         "elo1": elo1,
@@ -1011,7 +1124,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     last_live_render = 0.0
 
     print(
-        f"[match:{args.preset}] mode={mode} budget={nodes_budget if mode == 'nodes' else f'{movetime_ms}ms'} "
+        f"[match:{args.preset}] budget={budget_label(meta)} "
         f"SPRT=[{elo0:+.1f}, {elo1:+.1f}] pairs<= {len(openings)} workers={args.workers} "
         f"book={openings_path.name} nnue={nnue.name if (nnue and not args.no_nnue) else 'off'}",
         flush=True,
@@ -1038,7 +1151,8 @@ def cmd_match(args: argparse.Namespace) -> int:
                         mode,
                         nodes_budget,
                         movetime_ms,
-                        args.watchdog,
+                        watchdog,
+                        tc_ms,
                     )
                     in_flight[fut] = next_idx
                     next_idx += 1
@@ -1089,8 +1203,14 @@ def cmd_match(args: argparse.Namespace) -> int:
     if stats.status == "running":
         stats = dataclasses.replace(stats, status="INCONCLUSIVE")
 
+    forfeits = 0
+    if out_dir is not None and mode == "clock":
+        for line in (out_dir / "games.jsonl").read_text(encoding="utf-8").splitlines():
+            pr = json.loads(line)
+            forfeits += sum(1 for k in ("game_cand_black", "game_cand_white") if pr[k].get("end") == "time_forfeit")
     report = {
         **meta,
+        "time_forfeits": forfeits,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
         "games_sha256": sha256_file(out_dir / "games.jsonl") if out_dir is not None else None,
@@ -1198,7 +1318,14 @@ def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | 
                 problems.append(f"ply {ply + 1}: five in a row but the game continued for {len(raw) - ply - 1} more plies")
             winner = "black" if color == 0 else "white"
             break
-    if winner is None and len(raw) != 225:
+    if game.get("end") == "time_forfeit":
+        to_move = "black" if len(raw) % 2 == 0 else "white"
+        if winner is not None:
+            problems.append("time forfeit recorded although the board already has five in a row")
+        if (game.get("forfeit") or {}).get("side") != to_move:
+            problems.append(f"time forfeit charged to {(game.get('forfeit') or {}).get('side')!r} but {to_move} was to move")
+        winner = "white" if to_move == "black" else "black"
+    elif winner is None and len(raw) != 225:
         problems.append(f"game stopped at ply {len(raw)} without five in a row on a non-full board")
     if game.get("winner") != winner:
         problems.append(f"logged winner {game.get('winner')!r} != re-judged winner {winner!r}")
@@ -1300,7 +1427,10 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     game_errors: list[str] = []
     budget_errors: list[str] = []
     telemetry_games = 0
+    forfeits: list[str] = []
     nodes_mode = meta.get("mode") == "nodes"
+    clock_mode = meta.get("mode") == "clock"
+    tc_base, tc_inc = (meta.get("tc_ms") or [0.0, 0.0])
     limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
     for pr in pairs:
         pts: list[int] = []
@@ -1314,11 +1444,29 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
                 telemetry_games += 1
                 if game.get("opening_plies") != len(pr["opening_moves"]) or len(search) != len(game["moves"]) - len(pr["opening_moves"]):
                     budget_errors.append(f"pair {pr['pair_idx']} {key}: telemetry not aligned with engine moves")
+                clk = {"black": float(tc_base), "white": float(tc_base)}
                 for k, s in enumerate(search):
+                    if clock_mode:
+                        side = "black" if (len(pr["opening_moves"]) + k) % 2 == 0 else "white"
+                        clk[side] -= float(s.get("ms") or 0.0)
+                        if clk[side] < 0:
+                            budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: clock below zero but no forfeit called")
+                        clk[side] += tc_inc
+                        if s.get("clock") is not None and abs(float(s["clock"]) - clk[side]) > 0.06 * (k + 1) + 0.2:
+                            budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: logged clock {s['clock']} != replayed {clk[side]:.1f}")
                     if nodes_mode and (s.get("nodes") is None or s["nodes"] > meta["nodes"]):
                         budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: nodes {s.get('nodes')} > {meta['nodes']}")
-                    if not nodes_mode and s.get("ms", 0) > limit_ms:
+                    if meta.get("mode") == "movetime" and s.get("ms", 0) > limit_ms:
                         budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: {s['ms']} ms > {limit_ms:.0f} ms")
+            if game.get("end") == "time_forfeit":
+                ff = game.get("forfeit") or {}
+                forfeits.append(f"pair {pr['pair_idx']} {key}: {ff.get('side')} flagged ({ff.get('ms')} ms used, {ff.get('clock_before')} ms left)")
+                if clock_mode and search is not None:
+                    side = ff.get("side")
+                    if side in clk and abs(float(ff.get("clock_before", -1)) - clk[side]) > 0.06 * (len(search) + 1) + 0.2:
+                        budget_errors.append(f"pair {pr['pair_idx']} {key}: forfeit clock {ff.get('clock_before')} != replayed {clk[side]:.1f}")
+                    if float(ff.get("clock_before", 0)) - float(ff.get("ms", 0)) >= 0:
+                        budget_errors.append(f"pair {pr['pair_idx']} {key}: forfeit declared although the clock did not run out")
         pair_bin = pts[0] + pts[1]
         if pair_bin != pr.get("pair_bin"):
             game_errors.append(f"pair {pr['pair_idx']}: logged bin {pr.get('pair_bin')} != re-judged {pair_bin}")
@@ -1334,10 +1482,19 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     if budget_errors:
         add("search_budget", "fail", f"{len(budget_errors)} violations: " + "; ".join(budget_errors[:5]))
     elif telemetry_games:
-        budget = f"nodes <= {meta['nodes']}" if nodes_mode else f"wall time <= {limit_ms:.0f} ms"
+        if clock_mode:
+            budget = f"the {meta.get('tc')} clock (scaled {tc_base / 1000:.3g}+{tc_inc / 1000:.3g}s), replayed move by move"
+        else:
+            budget = f"nodes <= {meta['nodes']}" if nodes_mode else f"wall time <= {limit_ms:.0f} ms"
         add("search_budget", "pass", f"every engine move in {telemetry_games} games respected {budget}")
     else:
         add("search_budget", "skip", "legacy log without per-move telemetry")
+
+    if clock_mode:
+        if forfeits:
+            add("time_forfeits", "fail", f"{len(forfeits)} game(s) lost on time (zero-fault policy): " + "; ".join(forfeits[:5]))
+        else:
+            add("time_forfeits", "pass" if pairs else "skip", f"no time forfeits in {n_games} games")
 
     # 5. Recompute SPRT statistics & the stopping rule from the re-judged results
     elo0, elo1, alpha, beta = meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]
@@ -1430,10 +1587,15 @@ def _compact_game(game: dict[str, Any], cand_black: bool) -> dict[str, Any]:
         "cb": cand_black,
         "w": {"black": "b", "white": "w"}.get(game.get("winner")),
         "op": game.get("opening_plies", 0),
+        "e": game.get("end"),
+        "ff": game.get("forfeit"),
         "mv": [list(map(int, m.split(","))) for m in game["moves"]],
         "s": None
         if search is None
-        else [[s.get("depth"), s.get("seldepth"), s.get("score"), s.get("bound"), s.get("nodes"), s.get("ms"), " ".join(s.get("pv") or [])] for s in search],
+        else [
+            [s.get("depth"), s.get("seldepth"), s.get("score"), s.get("bound"), s.get("nodes"), s.get("ms"), " ".join(s.get("pv") or []), s.get("clock")]
+            for s in search
+        ],
     }
 
 
@@ -2189,7 +2351,14 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--base", required=True, help="Baseline engine binary")
     pm.add_argument("--cand", default=None, help="Candidate engine binary (defaults to --base for option-only tests)")
     pm.add_argument("--preset", choices=sorted(PRESETS.keys()), default="stc")
-    pm.add_argument("--mode", choices=("nodes", "movetime"), default="nodes")
+    pm.add_argument(
+        "--mode",
+        choices=("clock", "nodes", "movetime"),
+        default="clock",
+        help="clock = fishtest-style BASE+INC game clock (default); nodes = fixed nodes/move (deterministic); movetime = fixed ms/move",
+    )
+    pm.add_argument("--tc", default=None, help="Game clock BASE+INC in seconds (default: preset, e.g. stc 10+0.1, ltc 60+0.6)")
+    pm.add_argument("--no-tc-scaling", action="store_true", help="Use the nominal TC without NPS-based scaling")
     pm.add_argument("--nodes", type=int, default=None)
     pm.add_argument("--movetime", type=int, default=None)
     pm.add_argument("--elo0", type=float, default=None)
@@ -2279,7 +2448,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--cand-bin", default=None, help="Prebuilt candidate binary (skips worktree build)")
     pr.add_argument("--preset", default=None, help="CMake build preset (default: linux-nnue-avx2 / nnue-avx2)")
     pr.add_argument("--preset-match", choices=sorted(PRESETS.keys()), default="ltc")
-    pr.add_argument("--mode", choices=("nodes", "movetime"), default="movetime")
+    pr.add_argument("--mode", choices=("clock", "nodes", "movetime"), default="clock")
     pr.add_argument("--nodes", type=int, default=None)
     pr.add_argument("--movetime", type=int, default=None)
     pr.add_argument("--elo0", type=float, default=None)

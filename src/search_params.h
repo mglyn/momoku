@@ -52,6 +52,17 @@ struct SearchParams {
 	int historyBonusBias = 130;
 	int nnuePolicyWeight = 0;
 	int nnuePolicyMinDepth = 4;
+
+	// Clock time management (only used for `go btime/wtime/binc/winc`).
+	// moveOverhead: ms reserved per move for protocol / OS latency.
+	// timeMovesToGo: assumed remaining own moves when splitting the clock.
+	// timeOptimumPct / timeMaximumPct: soft per-move target and hard cap (percent of the target).
+	// timeIterStopPct: no new iteration once this share of the target is used.
+	int moveOverhead = 10;
+	int timeMovesToGo = 20;
+	int timeOptimumPct = 100;
+	int timeMaximumPct = 400;
+	int timeIterStopPct = 60;
 };
 
 struct TuneParamDesc {
@@ -100,10 +111,15 @@ inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
 }};
 
 // Additional ordering parameters kept alongside for completeness.
-inline constexpr std::array<TuneParamDesc, 3> EXTRA_TUNE_PARAM_DESCS{{
+inline constexpr std::array<TuneParamDesc, 8> EXTRA_TUNE_PARAM_DESCS{{
 	{"HistoryBonusBias", 130, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
 	{"NNUEPolicyWeight", 0, 0, 500, 20, &SearchParams::nnuePolicyWeight, "ordering"},
 	{"NNUEPolicyMinDepth", 4, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
+	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},
+	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time"},
+	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time"},
+	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time"},
+	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time"},
 }};
 
 template <typename Fn> inline void forEachTuneParam(Fn&& fn) {

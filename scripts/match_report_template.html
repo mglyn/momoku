@@ -104,7 +104,9 @@ const M = D.meta, S = D.sprt;
 const BIN = ['LL','LD','WL/DD','WD','WW'];
 const STATUS = {H1_ACCEPTED:'通过 · 接受 H1', H0_REJECTED:'否决 · 接受 H0', INCONCLUSIVE:'未决 · 用尽对局', running:'进行中'};
 const MATE = 30000;
-const budget = M.mode === 'nodes' ? `固定 ${Number(M.nodes).toLocaleString()} 节点/步` : `${M.movetime} ms/步`;
+const secs = ms => `${+(ms / 1000).toFixed(3)}`;
+const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${secs(M.tc_ms[0])}+${secs(M.tc_ms[1])}s）` : ''}`
+  : M.mode === 'nodes' ? `固定 ${Number(M.nodes).toLocaleString()} 节点/步` : `${M.movetime} ms/步`;
 const base = p => String(p || '').split(/[\\/]/).pop();
 
 /* ---------- header & live mode ---------- */
@@ -178,6 +180,8 @@ const niceTicks = (lo, hi, n=5) => { const step = (hi - lo) / n; return Array.fr
 /* ---------- per-game helpers ---------- */
 // Result of one game from the candidate's point of view: 'w' | 'd' | 'l'
 const candRes = g => g.w == null ? 'd' : ((g.w === 'b') === g.cb ? 'w' : 'l');
+const endTxt = g => g.e === 'time_forfeit' ? `${g.ff?.side === 'black' ? '黑' : '白'}方超时判负` : g.w ? `${g.w === 'b' ? '黑' : '白'}方五连胜` : '满盘和棋';
+const clockTxt = ms => ms == null ? '' : `${(ms / 1000).toFixed(2)} s`;
 const RES_TXT = {w:'胜', d:'和', l:'负'};
 const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜 (${v})` : `必败 (${v})`) : `${v > 0 ? '+' : ''}${v}`;
 
@@ -209,7 +213,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
     ${r('引擎落子数', a => a.n.toLocaleString())}${r('平均深度', a => avg(a, 'depth'))}${r('平均选择性深度', a => avg(a, 'sel'))}
     ${r('平均节点/步', a => a.n ? Math.round(a.nodes / a.n).toLocaleString() : '—')}${r('平均耗时/步 (ms)', a => avg(a, 'ms'))}
     ${r('平均 NPS', a => a.ms ? Math.round(a.nodes / a.ms * 1000).toLocaleString() : '—')}</tbody></table>
-    <p class="hint" style="margin-top:8px">平均对局长度 ${games ? fmt(plies / games, 1) : '—'} 手（含开局）。${M.mode === 'nodes' ? '固定节点模式下双方每步搜索量相同，NPS 差异只影响耗时、不影响棋力判定。' : '限时模式下 NPS 提升会直接转化为更深的搜索。'}</p>`;
+    <p class="hint" style="margin-top:8px">平均对局长度 ${games ? fmt(plies / games, 1) : '—'} 手（含开局）。${M.mode === 'nodes' ? '固定节点模式下双方每步搜索量相同，NPS 差异只影响耗时、不影响棋力判定。' : M.mode === 'clock' ? '棋钟模式下双方各自分配时间：NPS、剪枝效率和时间管理都会直接体现在棋力上。' : '限时模式下 NPS 提升会直接转化为更深的搜索。'}</p>`;
 })();
 
 /* ---------- audit ---------- */
@@ -217,7 +221,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
   const cmd = `python3 scripts/momoku_tune.py verify-games --dir ${D.dir} --replay 16`;
   if (!D.audit) { $('audit').innerHTML = `<p class="hint">${D.live ? '比赛进行中，结束后会自动对全部原始棋谱执行独立审计。' : '尚未生成 audit.json。'}</p><h3>自行复核</h3><code>${esc(cmd)}</code>`; return; }
   const A = D.audit, cls = A.status === 'PASS' ? 'st-H1_ACCEPTED' : A.status === 'FAIL' ? 'st-H0_REJECTED' : 'st-INCONCLUSIVE';
-  const names = {games_log_integrity:'原始日志完整性', artifact_hashes:'二进制/权重/开局库哈希', opening_schedule:'开局按种子排程（防挑选）', pair_completeness:'对局完整性（防丢弃）', game_rejudge:'逐局重新裁判', search_budget:'每手搜索预算', sprt_recompute:'SPRT 统计重算', stopping_rule:'SPRT 停止规则', determinism_replay:'确定性重放'};
+  const names = {games_log_integrity:'原始日志完整性', artifact_hashes:'二进制/权重/开局库哈希', opening_schedule:'开局按种子排程（防挑选）', pair_completeness:'对局完整性（防丢弃）', game_rejudge:'逐局重新裁判', search_budget:'每手搜索预算', sprt_recompute:'SPRT 统计重算', stopping_rule:'SPRT 停止规则', determinism_replay:'确定性重放', time_forfeits:'超时判负（零故障）'};
   $('audit').innerHTML = `<p><span class="badge ${cls}">${esc(A.status)}</span> <small>${esc(A.summary)} · ${esc(A.audited_at)} @ ${esc(A.audit_host)}</small></p><div style="margin-top:10px">` +
     A.checks.map(c => `<div class="check"><span class="ck-${c.status}">${c.status.toUpperCase()}</span><div><b>${esc(names[c.name] || c.name)}</b><br><small>${esc(c.detail)}</small></div></div>`).join('') +
     `</div><h3>自行复核（会用同一组哈希二进制重下抽样对局）</h3><code>${esc(cmd)}</code>`;
@@ -233,6 +237,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
     ['Base', `${esc(base(M.base))}<br>${sha('base_sha256')}`], ['Cand', `${esc(base(M.cand))}<br>${sha('cand_sha256')}`],
     ['NNUE', M.nnue ? `${esc(base(M.nnue))}<br>${sha('nnue_sha256')}` : '未启用'], ['开局库', `${esc(base(M.openings))}<br>${sha('openings_sha256')} · seed <code>${M.seed}</code>`],
     ['games.jsonl', D.live ? '进行中' : sha('games_sha256')], ['选项差异', optDiff()],
+    ...(M.mode === 'clock' ? [['时控', `${esc(M.tc)} → 实际 ${secs(M.tc_ms[0])}+${secs(M.tc_ms[1])}s` + (M.nps_probe ? `<br><small>速度探针：base ${M.nps_probe.median_nps.toLocaleString()} NPS（${M.nps_probe.concurrency} 并发 bench depth ${M.nps_probe.depth}）vs 参考 ${Number(M.reference_nps).toLocaleString()} → ×${fmt(M.tc_scale, 3)}</small>` : '<br><small>未做速度缩放</small>')]] : []),
     ['公共选项', `<code>${esc(JSON.stringify(M.base_options))}</code>`], ['调度', `${M.workers} 并发 · 每对换色 · min_pairs ${M.min_pairs} · 计划 ${M.planned_pairs} 对`],
     ['环境', `git <code>${esc(M.git_rev)}</code> · ${esc(M.host || '')}<br><small>${esc(M.started_at || '')} → ${esc(M.finished_at || '…')}${M.elapsed_seconds ? ` · ${fmt(M.elapsed_seconds / 60, 1)} 分钟` : ''}</small>`],
   ];
@@ -246,7 +251,7 @@ function renderFilters() {
   $('filters').innerHTML = FILTERS.map(([k, t]) => `<button type="button" class="${filter === k ? 'on' : 'ghost'}" data-f="${k}">${t}</button>`).join('');
   $('filters').querySelectorAll('button').forEach(b => b.onclick = () => { filter = b.dataset.f; renderFilters(); renderTable(); });
 }
-const gameCell = g => { const r = candRes(g); return `<span class="res-${r}">${RES_TXT[r]}</span> <small>${g.mv.length} 手${g.w ? '' : ' · 满盘'}</small>`; };
+const gameCell = g => { const r = candRes(g); return `<span class="res-${r}">${RES_TXT[r]}</span> <small>${g.mv.length} 手${g.e === 'time_forfeit' ? ' · <b class="res-l">超时</b>' : g.w ? '' : ' · 满盘'}</small>`; };
 function renderTable() {
   const rows = D.pairs.map((pr, i) => ({pr, i})).filter(({pr}) => filter === 'all' || (filter === 'draw' ? pr.g.some(g => g.w == null) : String(pr.bin) === filter));
   $('games-count').textContent = `${rows.length} / ${D.pairs.length} 对 · 点击行回放`;
@@ -274,7 +279,7 @@ function moverOf(g, ply) { const black = ply % 2 === 0; return {color: black ? '
 function draw() {
   const {g, ply} = view, n = g.mv.length;
   const blackName = g.cb ? 'Cand' : 'Base', whiteName = g.cb ? 'Base' : 'Cand';
-  $('viewer-sub').textContent = `黑 ${blackName} · 白 ${whiteName} · ${g.w ? (g.w === 'b' ? '黑' : '白') + '方五连胜' : '满盘和棋'} · 共 ${n} 手（开局 ${g.op} 手）`;
+  $('viewer-sub').textContent = `黑 ${blackName} · 白 ${whiteName} · ${endTxt(g)} · 共 ${n} 手（开局 ${g.op} 手）`;
   const idx = new Map(); g.mv.slice(0, ply).forEach((m, k) => idx.set(m[0] + ',' + m[1], k));
   const ghosts = new Map();
   const cur = ply > g.op && g.s ? g.s[ply - 1 - g.op] : null;
@@ -296,7 +301,8 @@ function draw() {
   else {
     const mv = moverOf(g, ply - 1), s = cur;
     $('move-info').innerHTML = `<b>第 ${ply} 手</b> · ${mv.color === 'black' ? '黑' : '白'}（<b style="color:${mv.who === 'cand' ? '#81dfb0' : '#fbbf24'}">${mv.who === 'cand' ? 'Cand' : 'Base'}</b>）落 <code>${g.mv[ply - 1].join(',')}</code>${ply === n && g.w ? ' · <b class="res-w">五连！</b>' : ''}<br>` +
-      (s ? `评分（行棋方）<b>${scoreTxt(s[2])}</b>${s[3] ? ` <small>${s[3] === 'l' ? '下界' : '上界'}</small>` : ''} · 深度 ${s[0] ?? '—'}/${s[1] ?? '—'} · ${s[4] != null ? s[4].toLocaleString() : '—'} 节点 · ${fmt(s[5], 1)} ms<br><small>PV：<code>${esc(s[6] || '—')}</code></small>` : '<span class="hint">无搜索遥测</span>');
+      (s ? `评分（行棋方）<b>${scoreTxt(s[2])}</b>${s[3] ? ` <small>${s[3] === 'l' ? '下界' : '上界'}</small>` : ''} · 深度 ${s[0] ?? '—'}/${s[1] ?? '—'} · ${s[4] != null ? s[4].toLocaleString() : '—'} 节点 · ${fmt(s[5], 1)} ms${s[7] != null ? ` · 剩余 <b>${clockTxt(s[7])}</b>` : ''}<br><small>PV：<code>${esc(s[6] || '—')}</code></small>` : '<span class="hint">无搜索遥测</span>') +
+      (ply === n && g.e === 'time_forfeit' ? `<br><b class="res-l">之后 ${g.ff.side === 'black' ? '黑' : '白'}方用时 ${fmt(g.ff.ms, 0)} ms，超过剩余 ${fmt(g.ff.clock_before, 0)} ms，超时判负</b>` : '');
   }
   drawScore(); drawMoveList();
   history.replaceState(null, '', `#p=${view.pair}&s=${view.side}&m=${view.ply}`);
