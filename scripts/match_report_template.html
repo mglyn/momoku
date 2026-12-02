@@ -23,7 +23,7 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
 .tiles { display:flex; gap:12px; flex-wrap:wrap } .tile { background:#203248; border-radius:8px; padding:12px; display:grid; gap:5px; min-width:150px; flex:1 } .tile strong { color:#81dfb0; font-size:1.35rem } .tile.neg strong { color:#fca5a5 }
 .gauge { position:relative; height:12px; border-radius:6px; background:linear-gradient(90deg,#7f1d1d,#334155 50%,#14532d); margin-top:6px } .gauge i { position:absolute; top:-4px; width:4px; height:20px; background:#fff; border-radius:2px; transform:translateX(-50%) }
 .chart svg { width:100%; height:auto; display:block } .chart text { fill:#93a7bd; font-size:11px } .chart .axis { stroke:#3a4d62 } .chart .grid { stroke:#25344a }
-.bars { display:grid; gap:6px } .bar { display:grid; grid-template-columns:64px 1fr 72px; gap:8px; align-items:center; font-size:.85rem } .bar span.fill { display:block; height:16px; border-radius:4px; background:#3577d4 }
+.bars { display:grid; gap:6px } .bar { display:grid; grid-template-columns:64px 1fr 116px; gap:8px; align-items:center; font-size:.85rem; white-space:nowrap } .bar span.fill { display:block; height:16px; border-radius:4px; background:#3577d4 }
 .pill { display:inline-block; min-width:52px; text-align:center; padding:2px 8px; border-radius:999px; font-size:.78rem; font-weight:700 }
 .b0 { background:#5b1a1a; color:#fca5a5 } .b1 { background:#4a2a14; color:#fdba74 } .b2 { background:#334155; color:#cbd5e1 } .b3 { background:#1e4a33; color:#86efac } .b4 { background:#14532d; color:#4ade80 }
 .res-w { color:#4ade80; font-weight:700 } .res-l { color:#f87171; font-weight:700 } .res-d { color:#cbd5e1; font-weight:700 }
@@ -34,16 +34,16 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
 /* 15x15 board: same drawing as momolab (wooden grid, stones centred in cells, red ring on last move) */
 .board { aspect-ratio:1; width:min(100%,600px); display:grid; grid-template-columns:repeat(15,1fr); grid-template-rows:repeat(15,1fr); background:#c99555; border:10px solid #69411f; margin:auto }
 .point { position:relative; border:1px solid #ae783d; min-width:0; min-height:0; background:transparent; padding:0; display:flex; align-items:center; justify-content:center }
-.stone::after, .ghost::after { content:""; position:absolute; inset:13%; border-radius:50%; background:#1c232d; box-shadow:1px 2px 3px #0008 }
-.stone.white::after, .ghost.white::after { background:#e8ecf2 }
-.ghost::after { opacity:.38; box-shadow:none; border:2px dashed #2563b9 }
-.point span { position:relative; z-index:1; font-size:clamp(8px,1.05vw,13px); color:white; pointer-events:none } .white span { color:#111 }
-.ghost span { color:#0b3a8a; font-weight:700 } .ghost.black span { color:#cfe3ff }
-.opening::after { box-shadow:0 0 0 2px #69411f inset, 1px 2px 3px #0008 } .opening span { opacity:.65; font-style:italic }
-.last::after { box-shadow:0 0 0 3px #e24e32 }
+.point.stone::after, .point.pv::after { content:""; position:absolute; inset:13%; border-radius:50%; background:#1c232d; box-shadow:1px 2px 3px #0008 }
+.point.white::after { background:#e8ecf2 }
+.point.pv::after { opacity:.38; box-shadow:none; border:2px dashed #2563b9 }
+.point span { position:relative; z-index:1; font-size:clamp(8px,1.05vw,13px); color:white; pointer-events:none } .point.white span { color:#111 }
+.point.pv span { color:#0b3a8a; font-weight:700 } .point.pv.black span { color:#cfe3ff }
+.point.opening::after { box-shadow:0 0 0 2px #69411f inset, 1px 2px 3px #0008 } .point.opening span { opacity:.65; font-style:italic }
+.point.last::after { box-shadow:0 0 0 3px #e24e32 }
 .viewer-heading { display:flex; justify-content:space-between; align-items:start; gap:12px; flex-wrap:wrap; margin-bottom:12px }
 .viewer-body { display:grid; grid-template-columns:minmax(0,600px) minmax(0,1fr); gap:20px }
-.controls { display:flex; gap:6px; align-items:center; flex-wrap:wrap } .controls input[type=range] { flex:1; min-width:140px }
+.controls button { min-width:38px; font-size:1.05rem } .controls { display:flex; gap:6px; align-items:center; flex-wrap:wrap } .controls input[type=range] { flex:1; min-width:140px }
 .toggles { display:flex; gap:14px; margin:8px 0; font-size:.85rem } .toggles label { display:flex; gap:4px; align-items:center }
 #move-info { background:#203248; border-radius:8px; padding:10px 12px; font-size:.86rem; line-height:1.65; min-height:92px }
 #move-list { max-height:220px; overflow:auto; display:flex; flex-wrap:wrap; gap:4px; font-size:.78rem }
@@ -65,7 +65,7 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
   <section class="card"><h2>LLR 轨迹（随完成对数）</h2><div id="llr-chart" class="chart"></div><div class="legend"><span><i style="background:#60a5fa"></i>LLR</span><span><i style="background:#4ade80"></i>上界 · 接受 H1</span><span><i style="background:#f87171"></i>下界 · 接受 H0</span></div></section>
   <section class="card"><h2>Elo ± 95% CI 收敛</h2><div id="elo-chart" class="chart"></div><div class="legend"><span><i style="background:#81dfb0"></i>Elo</span><span><i style="background:#81dfb055;height:8px"></i>95% CI</span><span><i style="background:#fbbf24"></i>SPRT [elo0, elo1]</span></div></section>
   <section class="card"><h2>Pentanomial 与执色</h2><div id="ptnml"></div></section>
-  <section class="card"><h2>搜索遥测对比（每手均值）</h2><div id="telemetry"></div></section>
+  <section class="card"><h2>搜索遥测对比（每手统计）</h2><div id="telemetry"></div></section>
   <section class="card"><h2>独立审计 <small>verify-games</small></h2><div id="audit"></div></section>
   <section class="card"><h2>可复现信息</h2><div id="provenance"></div></section>
   <section class="card wide"><h2>对局列表 <small id="games-count"></small></h2><div id="filters"></div><div id="games-table"></div></section>
@@ -79,9 +79,9 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
       <div><div id="board" class="board"></div><p class="hint" style="text-align:center;margin-top:6px">← / → 单步 · Home / End 首末 · 空格 自动播放 · 斜体为开局库落子</p></div>
       <div>
         <div class="controls">
-          <button id="b-first" class="ghost" type="button">⏮</button><button id="b-prev" class="ghost" type="button">◀</button>
+          <button id="b-first" class="ghost" type="button" title="第一手">«</button><button id="b-prev" class="ghost" type="button" title="上一手">‹</button>
           <button id="b-play" type="button">▶ 播放</button>
-          <button id="b-next" class="ghost" type="button">▶</button><button id="b-last" class="ghost" type="button">⏭</button>
+          <button id="b-next" class="ghost" type="button" title="下一手">›</button><button id="b-last" class="ghost" type="button" title="最后一手">»</button>
           <input id="b-range" type="range" min="0" value="0"><span id="b-ply" class="hint"></span>
         </div>
         <div class="toggles"><label><input id="t-num" type="checkbox" checked>手数</label><label><input id="t-pv" type="checkbox">显示 PV（预测变化）</label></div>
@@ -140,7 +140,8 @@ if (D.live) {
 
 /* ---------- generic SVG line chart ---------- */
 function chart(el, o) {
-  const W = 640, H = o.height || 240, L = 46, R = 12, T = 10, B = 26;
+  // Match the drawing width to the container so 11px labels stay legible on phones.
+  const W = Math.max(320, Math.min(640, el.clientWidth || 640)), H = o.height || 240, L = 46, R = 12, T = 10, B = 26;
   const xs = o.xMax || 1, y0 = o.yMin, y1 = o.yMax;
   const X = x => L + (x - (o.xMin || 0)) / Math.max(1e-9, xs - (o.xMin || 0)) * (W - L - R);
   const Y = y => T + (1 - (y - y0) / Math.max(1e-9, y1 - y0)) * (H - T - B);
@@ -157,23 +158,29 @@ function chart(el, o) {
   el.innerHTML = s + '</svg>';
   if (o.onClick) { el.style.cursor = 'pointer'; el.firstChild.onclick = ev => { const r = el.firstChild.getBoundingClientRect(); const px = (ev.clientX - r.left) / r.width * W; o.onClick((o.xMin || 0) + (px - L) / (W - L - R) * (xs - (o.xMin || 0))); }; }
 }
-const niceTicks = (lo, hi, n=5) => { const step = (hi - lo) / n; return Array.from({length:n+1}, (_, i) => lo + step * i); };
+// Round tick values to 1/2/2.5/5 x 10^k so axes read naturally.
+const niceTicks = (lo, hi, n=5) => {
+  const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(st => st >= raw) || raw;
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+  return out;
+};
 
 /* ---------- LLR & Elo charts ---------- */
 (function trajectories() {
   const tr = D.trajectory, n = Math.max(1, tr.length);
   const llrs = tr.map(t => t[1]);
   const lo = Math.min(S.lower_bound, ...llrs) - .3, hi = Math.max(S.upper_bound, ...llrs) + .3;
-  chart($('llr-chart'), { xMax:n, yMin:lo, yMax:hi, yTicks:niceTicks(lo, hi).map(v => ({v, label:v.toFixed(1)})),
+  chart($('llr-chart'), { xMax:n, yMin:lo, yMax:hi, yTicks:niceTicks(lo, hi).map(v => ({v, label:String(v)})),
     hlines:[{v:S.upper_bound, color:'#4ade80', label:'H1'}, {v:S.lower_bound, color:'#f87171', label:'H0'}, {v:0, color:'#475569', dash:true}],
     lines:[{pts:[[0,0], ...tr.map(t => [t[0], t[1]])], color:'#60a5fa'}] });
   const pts = tr.filter(t => t[0] >= Math.min(4, n)).map(t => [t[0], t[2] - t[3], t[2] + t[3], t[2]]);
   const vals = pts.flatMap(p => [p[1], p[2]]).concat([M.elo0, M.elo1, 0]);
   const clip = v => Math.max(-400, Math.min(400, v));
   const ylo = clip(Math.min(...vals)) - 5, yhi = clip(Math.max(...vals)) + 5;
-  chart($('elo-chart'), { xMax:n, yMin:ylo, yMax:yhi, yTicks:niceTicks(ylo, yhi).map(v => ({v, label:v.toFixed(0)})),
+  chart($('elo-chart'), { xMax:n, yMin:ylo, yMax:yhi, yTicks:niceTicks(ylo, yhi).map(v => ({v, label:String(Math.round(v))})),
     bands:[{pts:pts.map(p => [p[0], clip(p[1]), clip(p[2])]), color:'#81dfb033'}],
-    hlines:[{v:M.elo1, color:'#fbbf24', dash:true, label:'elo1'}, {v:M.elo0, color:'#fbbf24', dash:true, label:'elo0'}, {v:0, color:'#475569'}],
+    hlines:[{v:0, color:'#475569'}, {v:M.elo1, color:'#fbbf24', dash:true, label:`SPRT [${fmt(M.elo0,0,true)}, ${fmt(M.elo1,0,true)}]`}, {v:M.elo0, color:'#fbbf24', dash:true}],
     lines:[{pts:pts.map(p => [p[0], clip(p[3])]), color:'#81dfb0'}] });
 })();
 
@@ -200,20 +207,23 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
 
 /* ---------- telemetry ---------- */
 (function telemetry() {
-  const acc = {cand:{n:0,depth:0,sel:0,nodes:0,ms:0}, base:{n:0,depth:0,sel:0,nodes:0,ms:0}}; let plies = 0, games = 0, has = false;
+  // Medians: forced wins / single replies make depth and time heavy-tailed, so means mislead.
+  const mk = () => ({depth:[], nodes:[], ms:[], nodeSum:0, msSum:0});
+  const acc = {cand:mk(), base:mk()}; let plies = 0, games = 0, has = false;
   for (const pr of D.pairs) for (const g of pr.g) {
     games++; plies += g.mv.length; if (!g.s) continue; has = true;
-    g.s.forEach((s, k) => { const ply = g.op + k, blackMoved = ply % 2 === 0, who = blackMoved === g.cb ? 'cand' : 'base', a = acc[who];
-      a.n++; a.depth += s[0] || 0; a.sel += s[1] || 0; a.nodes += s[4] || 0; a.ms += s[5] || 0; });
+    g.s.forEach((s, k) => { const ply = g.op + k, who = (ply % 2 === 0) === g.cb ? 'cand' : 'base', a = acc[who];
+      if (s[0] != null) a.depth.push(s[0]); if (s[4] != null) { a.nodes.push(s[4]); a.nodeSum += s[4]; } if (s[5] != null) { a.ms.push(s[5]); a.msSum += s[5]; } });
   }
   if (!has) { $('telemetry').innerHTML = '<p class="hint">该日志为旧格式，未记录每手搜索遥测。</p>'; return; }
-  const r = (k, f, d=1) => `<tr><td>${k}</td><td>${f(acc.cand)}</td><td>${f(acc.base)}</td></tr>`;
-  const avg = (a, key, d=1) => a.n ? fmt(a[key] / a.n, d) : '—';
+  const med = xs => { if (!xs.length) return null; const v = xs.slice().sort((x, y) => x - y), m = v.length >> 1; return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
+  const r = (k, f) => `<tr><td>${k}</td><td>${f(acc.cand)}</td><td>${f(acc.base)}</td></tr>`;
+  const int = v => v == null ? '—' : Math.round(v).toLocaleString();
   $('telemetry').innerHTML = `<table><thead><tr><th>指标</th><th>Cand</th><th>Base</th></tr></thead><tbody>
-    ${r('引擎落子数', a => a.n.toLocaleString())}${r('平均深度', a => avg(a, 'depth'))}${r('平均选择性深度', a => avg(a, 'sel'))}
-    ${r('平均节点/步', a => a.n ? Math.round(a.nodes / a.n).toLocaleString() : '—')}${r('平均耗时/步 (ms)', a => avg(a, 'ms'))}
-    ${r('平均 NPS', a => a.ms ? Math.round(a.nodes / a.ms * 1000).toLocaleString() : '—')}</tbody></table>
-    <p class="hint" style="margin-top:8px">平均对局长度 ${games ? fmt(plies / games, 1) : '—'} 手（含开局）。${M.mode === 'nodes' ? '固定节点模式下双方每步搜索量相同，NPS 差异只影响耗时、不影响棋力判定。' : M.mode === 'clock' ? '棋钟模式下双方各自分配时间：NPS、剪枝效率和时间管理都会直接体现在棋力上。' : '限时模式下 NPS 提升会直接转化为更深的搜索。'}</p>`;
+    ${r('引擎落子数', a => a.ms.length.toLocaleString())}${r('中位搜索深度', a => fmt(med(a.depth), 1))}
+    ${r('中位节点/步', a => int(med(a.nodes)))}${r('中位耗时/步 (ms)', a => fmt(med(a.ms), 1))}
+    ${r('总耗时 (s)', a => fmt(a.msSum / 1000, 1))}${r('整体 NPS（总节点 ÷ 总耗时）', a => a.msSum ? int(a.nodeSum / a.msSum * 1000) : '—')}</tbody></table>
+    <p class="hint" style="margin-top:8px">平均对局长度 ${games ? fmt(plies / games, 1) : '—'} 手（含开局）。${M.mode === 'nodes' ? '固定节点模式下双方每步搜索量相同，NPS 差异只影响耗时、不影响棋力判定。' : M.mode === 'clock' ? '棋钟模式下双方各自分配时间：NPS、剪枝效率和时间管理都会直接体现在棋力上。' : '限时模式下 NPS 提升会直接转化为更深的搜索。'}必胜/唯一应手局面会提前结束搜索，因此用中位数而非均值。</p>`;
 })();
 
 /* ---------- audit ---------- */
@@ -232,7 +242,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
   const sha = k => M[k] ? `<code>${esc(String(M[k]).slice(0, 16))}…</code>` : '—';
   const optDiff = () => { const keys = [...new Set([...Object.keys(M.base_options || {}), ...Object.keys(M.cand_options || {})])];
     const diff = keys.filter(k => String(M.base_options?.[k]) !== String(M.cand_options?.[k]));
-    return diff.length ? diff.map(k => `<code>${esc(k)}</code>: ${esc(M.base_options?.[k] ?? '—')} → <b>${esc(M.cand_options?.[k] ?? '—')}</b>`).join('<br>') : '无（仅二进制不同）'; };
+    return diff.length ? diff.map(k => `<code>${esc(k)}</code>: ${esc(M.base_options?.[k] ?? '默认')} → <b>${esc(M.cand_options?.[k] ?? '默认')}</b>`).join('<br>') : '无（仅二进制不同）'; };
   const rows = [
     ['Base', `${esc(base(M.base))}<br>${sha('base_sha256')}`], ['Cand', `${esc(base(M.cand))}<br>${sha('cand_sha256')}`],
     ['NNUE', M.nnue ? `${esc(base(M.nnue))}<br>${sha('nnue_sha256')}` : '未启用'], ['开局库', `${esc(base(M.openings))}<br>${sha('openings_sha256')} · seed <code>${M.seed}</code>`],
@@ -291,7 +301,7 @@ function draw() {
   for (let y = 0; y < 15; y++) for (let x = 0; x < 15; x++) {
     const key = x + ',' + y, k = idx.get(key);
     if (k != null) h += `<div class="point stone ${k % 2 ? 'white' : 'black'}${k < g.op ? ' opening' : ''}${k === ply - 1 ? ' last' : ''}" title="${key} · 第 ${k + 1} 手"><span>${showNum ? k + 1 : ''}</span></div>`;
-    else if (ghosts.has(key)) { const gk = ghosts.get(key); h += `<div class="point ghost ${(ply + gk) % 2 ? 'white' : 'black'}" title="PV ${gk + 1}: ${key}"><span>${gk + 1}</span></div>`; }
+    else if (ghosts.has(key)) { const gk = ghosts.get(key); h += `<div class="point pv ${(ply + gk) % 2 ? 'white' : 'black'}" title="PV ${gk + 1}: ${key}"><span>${gk + 1}</span></div>`; }
     else h += `<div class="point" title="${key}"></div>`;
   }
   $('board').innerHTML = h;
@@ -314,7 +324,7 @@ function drawScore() {
     line.push([p, v]); dots.push([p, v, moverOf(g, p - 1).who === 'cand' ? '#81dfb0' : '#fbbf24']); });
   const tick = cp => ({v: cpY(cp), label: Math.abs(cp) >= MATE ? (cp > 0 ? '黑胜' : '白胜') : (cp > 0 ? '+' : '') + cp});
   chart($('score-chart'), { height:200, xMin:g.op, xMax:Math.max(g.op + 1, g.mv.length), yMin:-1, yMax:1, xTicks:6,
-    yTicks:[tick(-32000), tick(-1500), tick(-300), tick(0), tick(300), tick(1500), tick(32000)],
+    yTicks:[tick(-32000), tick(-1000), tick(-200), tick(0), tick(200), tick(1000), tick(32000)],
     hlines:[{v:0, color:'#475569'}], lines:[{pts:line, color:'#60a5fa'}], dots, marker:ply,
     onClick: x => go(Math.round(x)) });
 }
