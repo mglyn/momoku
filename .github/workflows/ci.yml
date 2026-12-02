@@ -33,8 +33,12 @@ jobs:
             exit 1
           fi
           if echo "$CHANGED" | grep -q "^bench/openings/"; then
-            echo "::error::PRs must not modify frozen opening books in bench/openings/."
-            exit 1
+            if [ "${{ github.event.pull_request.user.login }}" = "${{ github.repository_owner }}" ]; then
+              echo "::notice::Maintainer PR rebuilds the frozen opening books (scripts/openings/build_books.py)."
+            else
+              echo "::error::PRs must not modify frozen opening books in bench/openings/."
+              exit 1
+            fi
           fi
 
   format:

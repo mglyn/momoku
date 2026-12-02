@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Copyright (C) 2024-2026 Momoku contributors
+#
+# This file is part of Momoku.
+"""Build Momoku's frozen 15x15 freestyle opening books from public balanced positions.
+
+Candidate sources (all recorded per opening in the output books):
+  gomocup      Official Gomocup tournament openings (freestyle15 / freestyle20 that fit on 15x15 /
+               standard / renju sets, 2016-2025), curated by the organisers to be playable.
+  swap1        Swap1 ("一手交换") single-stone balance points: the three published points from the
+               2021 Peking Union Medical College Hospital rules plus a full scan of every first move.
+  dadian       The 26 standard 3-stone openings (13 direct + 13 indirect) followed by White's best
+               4th moves and Black's balanced 5th-move "打点" offers found by Rapfi YXBALANCEONE.
+  rapfi29      Rapfi Mix9SVQ deep-search balanced set from momolab (4M / 16M nodes).
+  opengen      Rapfi `opengen` balanced random openings (Gomocup swap-style generator), used only to
+               fill the books after the curated sources are exhausted.
+
+Every candidate is re-verified with Rapfi Mix9SVQ at two node budgets and must stay inside the
+balance window at both, with limited drift. Openings are D4-deduplicated (colour-aware, move-order
+independent) and split into STC (tuning), LTC (held-out) and a private maintainer book with the
+same source mix in each.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import queue
+import random
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[2]
+SRC = REPO / "bench" / "openings" / "sources"
+DEFAULT_RAPFI = REPO.parent / "third_party" / "rapfi" / "build" / "nps-avx2" / "pbrain-rapfi"
+DEFAULT_RAPFI_DIR = REPO.parent / ".local" / "rapfi-run"  # holds config.toml + the Mix9SVQ weight
+N = 15
+CENTER = 7
+MOVE_RE = re.compile(r"^(\d+),(\d+)$")
+EVAL_RE = re.compile(r"Eval (-?\d+)")
+MATE_THRESHOLD = 20000
+
+Moves = list[tuple[int, int]]
+
+
+def canonical(moves: Moves) -> tuple:
+    """D4 equivalence of coloured occupancy, independent of same-colour move order."""
+    variants = []
+    for mirror in range(2):
+        for turns in range(4):
+            stones = []
+            for i, (x, y) in enumerate(moves):
+                if mirror:
+                    x = N - 1 - x
+                for _ in range(turns):
+                    x, y = N - 1 - y, x
+                stones.append((i % 2, x, y))
+            variants.append(tuple(sorted(stones)))
+    return (len(moves), min(variants))
+
+
+def has_five(moves: Moves) -> bool:
+    owner: dict[tuple[int, int], int] = {}
+    for i, (x, y) in enumerate(moves):
+        owner[(x, y)] = i % 2
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            count = 1
+            for s in (-1, 1):
+                xx, yy = x + dx * s, y + dy * s
+                while owner.get((xx, yy)) == i % 2:
+                    count += 1
+                    xx, yy = xx + dx * s, yy + dy * s
+            if count >= 5:
+                return True
+    return False
+
+
+def valid(moves: Moves) -> bool:
+    return (
+        bool(moves)
+        and len(set(moves)) == len(moves)
+        and all(0 <= x < N and 0 <= y < N for x, y in moves)
+        and not has_five(moves)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rapfi driver (Gomocup protocol + Yixin extensions)
+# ---------------------------------------------------------------------------
+
+
+class Rapfi:
+    def __init__(self, exe: Path, workdir: Path):
+        self.p = subprocess.Popen(
+            [str(exe), "--config", str(workdir / "config.toml")],
+            cwd=workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.send("START 15")
+        self._until(lambda ln: ln == "OK")
+        for cmd in ("INFO rule 0", "INFO THREAD_NUM 1", "INFO timeout_turn 0", "INFO timeout_match 0", "INFO max_memory 268435456"):
+            self.send(cmd)
+
+    def _read(self) -> None:
+        assert self.p.stdout is not None
+        for line in self.p.stdout:
+            self.lines.put(line.strip())
+        self.lines.put(None)
+
+    def send(self, cmd: str) -> None:
+        assert self.p.stdin is not None
+        self.p.stdin.write(cmd + "\n")
+        self.p.stdin.flush()
+
+    def _until(self, pred, timeout: float = 900.0) -> list[str]:
+        out, deadline = [], time.monotonic() + timeout
+        while True:
+            ln = self.lines.get(timeout=max(1.0, deadline - time.monotonic()))
+            if ln is None:
+                raise RuntimeError("rapfi exited")
+            out.append(ln)
+            if pred(ln):
+                return out
+            if time.monotonic() > deadline:
+                raise TimeoutError("rapfi timed out")
+
+    def _board(self, head: str, moves: Moves) -> None:
+        side = len(moves) % 2  # 0 = black to move
+        self.send(head)
+        for i, (x, y) in enumerate(moves):
+            self.send(f"{x},{y},{1 if i % 2 == side else 2}")
+        self.send("DONE")
+
+    def _prepare(self, nodes: int, block: Moves) -> None:
+        self.send("YXHASHCLEAR")
+        self.send(f"INFO max_node {nodes}")
+        self.send("YXBLOCKRESET")
+        if block:
+            self.send("YXBLOCK")
+            for x, y in block:
+                self.send(f"{x},{y}")
+            self.send("DONE")
+
+    def search(self, moves: Moves, nodes: int, block: Moves | None = None) -> tuple[int, tuple[int, int]]:
+        """Returns (eval from Black's point of view, best move)."""
+        self._prepare(nodes, block or [])
+        self._board("BOARD", moves)
+        out = self._until(lambda ln: MOVE_RE.match(ln) is not None)
+        evals = [int(m.group(1)) for ln in out if ln.startswith("MESSAGE") and (m := EVAL_RE.search(ln))]
+        best = tuple(map(int, out[-1].split(",")))
+        if not evals:  # immediate tactical answer (e.g. forced five) - treat as decisive
+            value = 30000
+        else:
+            value = evals[-1]
+        return (value if len(moves) % 2 == 0 else -value), best
+
+    def balance_one(self, moves: Moves, nodes: int, block: Moves | None = None) -> tuple[int, int]:
+        self._prepare(nodes, block or [])
+        self._board("YXBOARD", moves)
+        self.send("YXBALANCEONE 0")
+        out = self._until(lambda ln: MOVE_RE.match(ln) is not None)
+        return tuple(map(int, out[-1].split(",")))
+
+    def close(self) -> None:
+        try:
+            self.send("END")
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+class RapfiPool:
+    def __init__(self, exe: Path, workdir: Path, size: int):
+        self.engines: queue.Queue[Rapfi] = queue.Queue()
+        for _ in range(size):
+            self.engines.put(Rapfi(exe, workdir))
+        self.size = size
+
+    def run(self, fn, items: list, label: str) -> list:
+        results: list = [None] * len(items)
+        done = 0
+        t0 = time.monotonic()
+
+        def work(i_item):
+            i, item = i_item
+            eng = self.engines.get()
+            try:
+                return i, fn(eng, item)
+            finally:
+                self.engines.put(eng)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.size) as ex:
+            for i, res in ex.map(work, enumerate(items)):
+                results[i] = res
+                done += 1
+                if done % max(1, len(items) // 20) == 0 or done == len(items):
+                    print(f"  [{label}] {done}/{len(items)} ({time.monotonic() - t0:.0f}s)", flush=True)
+        return results
+
+    def close(self) -> None:
+        while not self.engines.empty():
+            self.engines.get().close()
+
+
+# ---------------------------------------------------------------------------
+# Candidate sources
+# ---------------------------------------------------------------------------
+
+
+def gomocup_candidates(max_stones: int) -> list[dict[str, Any]]:
+    out = []
+    for path in sorted((SRC / "gomocup").glob("*.txt")):
+        year, kind = path.stem.split("_openings_")
+        src_board = 20 if kind == "freestyle20" or (kind == "freestyle" and int(year) <= 2021) else 15
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            nums = [int(t) for t in re.findall(r"-?\d+", line)]
+            if len(nums) < 2 or len(nums) % 2:
+                continue
+            moves = [(CENTER + nums[i], CENTER + nums[i + 1]) for i in range(0, len(nums), 2)]
+            if len(moves) > max_stones or not valid(moves):
+                continue
+            out.append(
+                {
+                    "moves": moves,
+                    "category": "gomocup",
+                    "source": f"gomocup-{year}-{kind}#{idx}",
+                    "note": f"Gomocup {year} {kind} opening #{idx}" + (" (20x20 set, fits 15x15)" if src_board == 20 else ""),
+                }
+            )
+    return out
+
+
+def json_candidates(name: str, category: str) -> list[dict[str, Any]]:
+    data = json.loads((SRC / name).read_text(encoding="utf-8"))
+    out = []
+    for item in data["openings"]:
+        moves = [tuple(map(int, m.split(","))) for m in item["moves"]]
+        if valid(moves):
+            out.append({"moves": moves, "category": category, "source": f"{data['id']}:{item['id']}", "note": item.get("name", "")})
+    return out
+
+
+def swap1_scan_candidates() -> list[dict[str, Any]]:
+    """Every first move (D4-unique) as a Swap1 single-stone offer."""
+    seen, out = set(), []
+    for x in range(N):
+        for y in range(N):
+            key = canonical([(x, y)])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"moves": [(x, y)], "category": "swap1", "source": f"swap1-scan:{x},{y}", "note": "Swap1 single-stone offer"})
+    return out
+
+
+def standard_26_openings() -> list[Moves]:
+    """The 26 renju standard openings: black centre, white direct/indirect, 3rd stone in the 5x5."""
+    seen, out = set(), []
+    for white in ((CENTER, CENTER - 1), (CENTER + 1, CENTER - 1)):
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                third = (CENTER + dx, CENTER + dy)
+                if third in ((CENTER, CENTER), white):
+                    continue
+                moves = [(CENTER, CENTER), white, third]
+                key = canonical(moves)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(moves)
+    assert len(out) == 26, len(out)
+    return out
+
+
+def dadian_candidates(pool: RapfiPool, nodes: int, fourth_k: int, dots: int) -> list[dict[str, Any]]:
+    openings = standard_26_openings()
+
+    def expand(eng: Rapfi, three: Moves) -> list[dict[str, Any]]:
+        res, fourths = [], []
+        for _ in range(fourth_k):
+            _, mv = eng.search(three, nodes, block=fourths)
+            fourths.append(mv)
+        for j, w4 in enumerate(fourths, 1):
+            four = three + [w4]
+            offered: Moves = []
+            for _ in range(dots):
+                b5 = eng.balance_one(four, nodes, block=offered)
+                if b5 in four or b5 in offered:
+                    break
+                offered.append(b5)
+                res.append(
+                    {
+                        "moves": four + [b5],
+                        "category": "dadian",
+                        "source": f"std26:{'-'.join(f'{x},{y}' for x, y in three)}|w4#{j}|dot#{len(offered)}",
+                        "note": "26-opening + White best 4th + Black balanced 5th-move dot",
+                    }
+                )
+        return res
+
+    return [c for group in pool.run(expand, openings, "dadian") for c in group]
+
+
+def opengen_candidates(exe: Path, workdir: Path, count: int, threads: int, nodes: int) -> list[dict[str, Any]]:
+    out_file = workdir / "opengen.txt"
+    out_file.unlink(missing_ok=True)
+    cmd = [
+        str(exe), "--mode", "opengen", "--config", str(workdir / "config.toml"),
+        "-n", str(count), "-o", str(out_file), "--rule", "freestyle", "--boardsize", "15",
+        "--thread", str(threads), "--min-move", "3", "--max-move", "7",
+        "--balance1-node", str(nodes), "--balance2-node", str(nodes * 2), "-q",
+    ]
+    subprocess.run(cmd, cwd=workdir, check=True, capture_output=True, text=True)
+    out = []
+    for idx, line in enumerate(out_file.read_text(encoding="utf-8").splitlines(), 1):
+        coords = re.findall(r"([a-o])(\d{1,2})", line.strip())
+        moves = [(ord(c) - ord("a"), int(r) - 1) for c, r in coords]
+        if valid(moves):
+            out.append({"moves": moves, "category": "opengen", "source": f"rapfi-opengen#{idx}", "note": "Rapfi balanced random opening"})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Verification & book assembly
+# ---------------------------------------------------------------------------
+
+
+def verify(pool: RapfiPool, cands: list[dict[str, Any]], n1: int, n2: int, window: int, drift: int) -> list[dict[str, Any]]:
+    def check(eng: Rapfi, cand):
+        e1, _ = eng.search(cand["moves"], n1)
+        if abs(e1) > window + drift:
+            return {**cand, "eval": [e1, None], "ok": False}
+        e2, _ = eng.search(cand["moves"], n2)
+        ok = abs(e1) <= window and abs(e2) <= window and abs(e1 - e2) <= drift and max(abs(e1), abs(e2)) < MATE_THRESHOLD
+        return {**cand, "eval": [e1, e2], "ok": ok}
+
+    return pool.run(check, cands, "verify")
+
+
+def assemble(verified: list[dict[str, Any]], sizes: dict[str, int], seed: int) -> dict[str, list[dict[str, Any]]]:
+    rng = random.Random(seed)
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for c in verified:
+        by_cat.setdefault(c["category"], []).append(c)
+    for lst in by_cat.values():
+        lst.sort(key=lambda c: (abs(c["eval"][1]), c["source"]))
+        rng.shuffle(lst)
+    books: dict[str, list[dict[str, Any]]] = {name: [] for name in sizes}
+    order = list(sizes)
+    # Curated categories are dealt round-robin so every book gets the same mix; opengen fills the rest.
+    for cat in ("gomocup", "dadian", "swap1", "rapfi29"):
+        for i, c in enumerate(by_cat.get(cat, [])):
+            books[order[i % len(order)]].append(c)
+    filler = by_cat.get("opengen", [])
+    for name in order:
+        books[name] = books[name][: sizes[name]]
+        while len(books[name]) < sizes[name] and filler:
+            books[name].append(filler.pop())
+    return books
+
+
+def write_book(path: Path, name: str, items: list[dict[str, Any]], description: str, meta: dict[str, Any]) -> None:
+    openings = []
+    for i, c in enumerate(items, 1):
+        openings.append(
+            {
+                "id": f"{name}-{i:03d}-{c['category']}-{len(c['moves'])}ply",
+                "moves": [f"{x},{y}" for x, y in c["moves"]],
+                "category": c["category"],
+                "source": c["source"],
+                "rapfi_eval": c["eval"],
+            }
+        )
+    counts: dict[str, int] = {}
+    for c in items:
+        counts[c["category"]] = counts.get(c["category"], 0) + 1
+    book = {
+        "schema": "momoku-opening-book-v2",
+        "board_size": 15,
+        "rule": "freestyle",
+        "coordinate_system": "gomocup-zero-based",
+        "description": description,
+        "count": len(openings),
+        "composition": counts,
+        "verification": meta,
+        "openings": openings,
+    }
+    path.write_text(json.dumps(book, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rapfi", type=Path, default=DEFAULT_RAPFI)
+    ap.add_argument("--rapfi-dir", type=Path, default=DEFAULT_RAPFI_DIR)
+    ap.add_argument("--workers", type=int, default=48)
+    ap.add_argument("--work", type=Path, default=Path("/tmp/momoku-openings"), help="Cache directory for candidates/verification")
+    ap.add_argument("--max-stones", type=int, default=10)
+    ap.add_argument("--gen-nodes", type=int, default=1_000_000)
+    ap.add_argument("--nodes1", type=int, default=1_000_000)
+    ap.add_argument("--nodes2", type=int, default=4_000_000)
+    ap.add_argument("--window", type=int, default=75, help="Rapfi eval window (~46-54%% winrate in Mix9SVQ)")
+    ap.add_argument("--drift", type=int, default=50)
+    ap.add_argument("--dadian-fourth", type=int, default=4, help="Best 4th moves per standard 26 opening")
+    ap.add_argument("--dadian-dots", type=int, default=5, help="Balanced 5th-move dots per 4-ply position")
+    ap.add_argument("--opengen", type=int, default=1600)
+    ap.add_argument("--stc", type=int, default=256)
+    ap.add_argument("--ltc", type=int, default=256)
+    ap.add_argument("--private", type=int, default=256)
+    ap.add_argument("--private-out", type=Path, default=REPO.parent / "data" / "momoku-private" / "blind_review_256.json")
+    ap.add_argument("--seed", type=int, default=20261202)
+    args = ap.parse_args()
+    args.work.mkdir(parents=True, exist_ok=True)
+
+    cand_path = args.work / "candidates.json"
+    ver_path = args.work / "verified.json"
+
+    # Load any previously verified results keyed by D4-canonical position so reruns are incremental.
+    cache: dict[tuple, list[int | None]] = {}
+    if ver_path.exists():
+        for prev in json.loads(ver_path.read_text(encoding="utf-8")):
+            mv = [tuple(m) for m in prev["moves"]]
+            cache[canonical(mv)] = prev["eval"]
+
+    cands = gomocup_candidates(args.max_stones)
+    cands += json_candidates("classic-balanced.json", "swap1")
+    cands += swap1_scan_candidates()
+    cands += json_candidates("rapfi-balanced-29-v1.json", "rapfi29")
+
+    dadian_cache = args.work / f"dadian_f{args.dadian_fourth}_d{args.dadian_dots}.json"
+    if dadian_cache.exists():
+        dad = json.loads(dadian_cache.read_text(encoding="utf-8"))
+        for c in dad:
+            c["moves"] = [tuple(m) for m in c["moves"]]
+    else:
+        print(f"[sources] generating 26-opening dadian (fourth={args.dadian_fourth}, dots={args.dadian_dots})...", flush=True)
+        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers)
+        try:
+            dad = dadian_candidates(pool, args.gen_nodes, fourth_k=args.dadian_fourth, dots=args.dadian_dots)
+        finally:
+            pool.close()
+        dadian_cache.write_text(json.dumps(dad), encoding="utf-8")
+    cands += dad
+
+    opengen_cache = args.work / f"opengen_{args.opengen}.json"
+    if opengen_cache.exists():
+        og = json.loads(opengen_cache.read_text(encoding="utf-8"))
+        for c in og:
+            c["moves"] = [tuple(m) for m in c["moves"]]
+    else:
+        print(f"[sources] running Rapfi opengen x{args.opengen}...", flush=True)
+        og = opengen_candidates(args.rapfi, args.rapfi_dir, args.opengen, args.workers, args.gen_nodes)
+        opengen_cache.write_text(json.dumps(og), encoding="utf-8")
+    cands += og
+    cand_path.write_text(json.dumps(cands), encoding="utf-8")
+
+    # De-duplicate (D4, colour-aware); earlier = more authoritative source wins.
+    priority = {"gomocup": 0, "swap1": 1, "rapfi29": 2, "dadian": 3, "opengen": 4}
+    cands.sort(key=lambda c: priority[c["category"]])
+    seen, unique = set(), []
+    for c in cands:
+        key = canonical(c["moves"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    print(f"[dedup] {len(cands)} -> {len(unique)} unique candidates: "
+          + ", ".join(f"{k}={sum(c['category'] == k for c in unique)}" for k in priority), flush=True)
+
+    # Only run Rapfi on candidates not already verified (or whose stage-1 eval now passes the wider window).
+    need_verify = []
+    for c in unique:
+        ev = cache.get(canonical(c["moves"]))
+        if ev is None or (ev[1] is None and abs(ev[0]) <= args.window + args.drift):
+            need_verify.append(c)
+    if need_verify:
+        print(f"[verify] {len(unique) - len(need_verify)} cached, verifying {len(need_verify)} new candidates...", flush=True)
+        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers)
+        try:
+            fresh = verify(pool, need_verify, args.nodes1, args.nodes2, args.window, args.drift)
+        finally:
+            pool.close()
+        for r in fresh:
+            cache[canonical(r["moves"])] = r["eval"]
+
+    results = []
+    for c in unique:
+        ev = cache[canonical(c["moves"])]
+        ok = (
+            ev[1] is not None
+            and abs(ev[0]) <= args.window
+            and abs(ev[1]) <= args.window
+            and abs(ev[0] - ev[1]) <= args.drift
+            and max(abs(ev[0]), abs(ev[1])) < MATE_THRESHOLD
+        )
+        results.append({**c, "eval": ev, "ok": ok})
+    ver_path.write_text(json.dumps(results), encoding="utf-8")
+    ok = [r for r in results if r["ok"]]
+    print("[verify] accepted " + ", ".join(
+        f"{k}={sum(r['category'] == k for r in ok)}/{sum(r['category'] == k for r in results)}" for k in priority), flush=True)
+
+    sizes = {"stc": args.stc, "ltc": args.ltc, "private": args.private}
+    total_needed = sum(sizes.values())
+    if len(ok) < total_needed:
+        raise SystemExit(f"Only {len(ok)} verified openings (< {total_needed} needed); increase --opengen or --dadian-dots.")
+    books = assemble(ok, sizes, args.seed)
+    meta = {
+        "engine": "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread",
+        "nodes": [args.nodes1, args.nodes2],
+        "window": args.window,
+        "drift": args.drift,
+        "rapfi_eval_perspective": "black",
+        "builder": "scripts/openings/build_books.py",
+        "seed": args.seed,
+    }
+    common = (
+        "Balanced 15x15 freestyle openings from public sources (Gomocup tournament openings, Swap1 balance points, "
+        "26 standard openings + balanced 5th-move dots, Rapfi deep-search set, Rapfi opengen filler), each verified "
+        f"by Rapfi Mix9SVQ at {args.nodes1:,} and {args.nodes2:,} nodes within +/-{args.window} (drift <= {args.drift}). "
+        "D4-deduplicated and disjoint across books."
+    )
+    out_dir = REPO / "bench" / "openings"
+    write_book(out_dir / "stc_tune_256.json", "stc", books["stc"], "STC SPRT + SPSA tuning book. " + common, meta)
+    write_book(out_dir / "ltc_validate_256.json", "ltc", books["ltc"], "HELD-OUT LTC / simplify validation book (never tune on it). " + common, meta)
+    args.private_out.parent.mkdir(parents=True, exist_ok=True)
+    write_book(args.private_out, "private-blind", books["private"], "Maintainer-only blind review book (keep outside git). " + common, meta)
+    for name, items in books.items():
+        print(f"[book] {name}: {len(items)} openings " + json.dumps({k: sum(c['category'] == k for c in items) for k in priority}))
+    digest = hashlib.sha256(json.dumps([[c["moves"] for c in books[n]] for n in sizes]).encode()).hexdigest()[:12]
+    print(f"[done] books written (content digest {digest})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

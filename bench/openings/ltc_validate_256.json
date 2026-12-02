@@ -1,2842 +1,4181 @@
 {
-  "schema": "momoku-opening-book-v1",
-  "board_size": 15,
-  "rule": "freestyle",
-  "coordinate_system": "gomocup-zero-based",
-  "description": "Frozen 256 held-out balanced 15x15 freestyle openings for final LTC PR verification (31 momolab verified + 225 Rapfi Mix9SVQ screened, disjoint from STC).",
-  "count": 256,
-  "openings": [
-    {
-      "id": "swap1-balance-corner-1",
-      "moves": [
-        "2,11"
-      ],
-      "source": "classic-balanced.json"
-    },
-    {
-      "id": "swap1-balance-edge-1",
-      "moves": [
-        "7,13"
-      ],
-      "source": "classic-balanced.json"
-    },
-    {
-      "id": "rapfi-balanced-01-1ply",
-      "moves": [
-        "5,13"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-02-2ply",
-      "moves": [
-        "13,10",
-        "10,9"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-03-2ply",
-      "moves": [
-        "5,13",
-        "5,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-04-2ply",
-      "moves": [
-        "8,14",
-        "10,12"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-05-2ply",
-      "moves": [
-        "7,13",
-        "7,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-06-2ply",
-      "moves": [
-        "8,13",
-        "8,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-07-3ply",
-      "moves": [
-        "6,1",
-        "5,0",
-        "4,0"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-08-3ply",
-      "moves": [
-        "5,10",
-        "6,11",
-        "3,12"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-09-3ply",
-      "moves": [
-        "4,3",
-        "6,2",
-        "7,1"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-10-3ply",
-      "moves": [
-        "5,8",
-        "6,6",
-        "7,11"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-11-3ply",
-      "moves": [
-        "7,7",
-        "8,9",
-        "5,5"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-12-4ply",
-      "moves": [
-        "11,14",
-        "7,13",
-        "7,14",
-        "11,13"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-13-4ply",
-      "moves": [
-        "9,13",
-        "9,11",
-        "5,11",
-        "7,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-14-4ply",
-      "moves": [
-        "5,14",
-        "5,11",
-        "7,12",
-        "9,12"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-15-4ply",
-      "moves": [
-        "10,4",
-        "8,4",
-        "12,2",
-        "9,5"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-16-5ply",
-      "moves": [
-        "5,7",
-        "3,5",
-        "2,9",
-        "5,9",
-        "3,4"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-17-5ply",
-      "moves": [
-        "10,2",
-        "12,3",
-        "13,3",
-        "11,3",
-        "13,4"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-18-5ply",
-      "moves": [
-        "10,13",
-        "10,10",
-        "11,13",
-        "12,12",
-        "10,11"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-19-5ply",
-      "moves": [
-        "3,0",
-        "4,0",
-        "5,0",
-        "3,2",
-        "3,5"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-20-5ply",
-      "moves": [
-        "9,11",
-        "11,10",
-        "13,14",
-        "12,14",
-        "13,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-21-6ply",
-      "moves": [
-        "2,9",
-        "2,11",
-        "6,12",
-        "4,8",
-        "1,12",
-        "5,12"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-22-6ply",
-      "moves": [
-        "7,7",
-        "7,6",
-        "6,4",
-        "6,3",
-        "10,2",
-        "5,6"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-23-6ply",
-      "moves": [
-        "14,12",
-        "10,11",
-        "12,10",
-        "13,10",
-        "9,11",
-        "8,10"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-24-6ply",
-      "moves": [
-        "11,8",
-        "7,11",
-        "7,10",
-        "8,10",
-        "10,13",
-        "10,9"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-25-7ply",
-      "moves": [
-        "9,10",
-        "10,10",
-        "9,9",
-        "9,12",
-        "9,11",
-        "8,12",
-        "13,8"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-26-7ply",
-      "moves": [
-        "12,1",
-        "12,5",
-        "12,3",
-        "14,5",
-        "10,3",
-        "13,3",
-        "7,0"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-27-7ply",
-      "moves": [
-        "9,9",
-        "10,11",
-        "10,9",
-        "9,8",
-        "11,10",
-        "11,11",
-        "13,7"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-28-7ply",
-      "moves": [
-        "4,9",
-        "3,9",
-        "7,9",
-        "2,5",
-        "3,4",
-        "7,8",
-        "1,8"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "rapfi-balanced-29-7ply",
-      "moves": [
-        "4,5",
-        "6,4",
-        "4,4",
-        "4,7",
-        "5,8",
-        "5,4",
-        "3,2"
-      ],
-      "source": "rapfi-balanced-29-v1.json"
-    },
-    {
-      "id": "ltc-001-5ply",
-      "moves": [
-        "4,11",
-        "4,10",
-        "4,9",
-        "5,9",
-        "8,9"
-      ],
-      "screen_score_cp": 34,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-002-5ply",
-      "moves": [
-        "9,12",
-        "7,10",
-        "7,11",
-        "10,10",
-        "9,7"
-      ],
-      "screen_score_cp": 44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-003-4ply",
-      "moves": [
-        "10,13",
-        "10,10",
-        "14,9",
-        "6,14"
-      ],
-      "screen_score_cp": 26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-004-4ply",
-      "moves": [
-        "2,8",
-        "4,8",
-        "8,6",
-        "4,5"
-      ],
-      "screen_score_cp": -2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-005-3ply",
-      "moves": [
-        "8,2",
-        "11,2",
-        "12,2"
-      ],
-      "screen_score_cp": 28,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-006-4ply",
-      "moves": [
-        "8,9",
-        "4,7",
-        "10,5",
-        "6,7"
-      ],
-      "screen_score_cp": 7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-007-5ply",
-      "moves": [
-        "10,12",
-        "6,8",
-        "11,13",
-        "9,9",
-        "10,9"
-      ],
-      "screen_score_cp": 7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-008-5ply",
-      "moves": [
-        "5,4",
-        "9,6",
-        "8,0",
-        "10,10",
-        "8,4"
-      ],
-      "screen_score_cp": 35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-009-3ply",
-      "moves": [
-        "6,5",
-        "9,8",
-        "8,8"
-      ],
-      "screen_score_cp": -4,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-010-3ply",
-      "moves": [
-        "4,9",
-        "9,5",
-        "4,5"
-      ],
-      "screen_score_cp": -16,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-011-5ply",
-      "moves": [
-        "13,7",
-        "14,5",
-        "11,10",
-        "11,7",
-        "14,8"
-      ],
-      "screen_score_cp": -17,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-012-6ply",
-      "moves": [
-        "3,1",
-        "6,3",
-        "10,1",
-        "9,4",
-        "7,3",
-        "7,10"
-      ],
-      "screen_score_cp": 14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-013-6ply",
-      "moves": [
-        "3,6",
-        "6,10",
-        "0,8",
-        "5,7",
-        "8,8",
-        "6,3"
-      ],
-      "screen_score_cp": 35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-014-5ply",
-      "moves": [
-        "6,5",
-        "6,9",
-        "9,3",
-        "7,10",
-        "10,3"
-      ],
-      "screen_score_cp": 19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-015-3ply",
-      "moves": [
-        "1,13",
-        "10,10",
-        "2,11"
-      ],
-      "screen_score_cp": 1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-016-5ply",
-      "moves": [
-        "3,2",
-        "7,1",
-        "9,4",
-        "11,1",
-        "13,1"
-      ],
-      "screen_score_cp": -33,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-017-4ply",
-      "moves": [
-        "2,4",
-        "2,7",
-        "3,10",
-        "5,7"
-      ],
-      "screen_score_cp": 28,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-018-3ply",
-      "moves": [
-        "6,10",
-        "8,6",
-        "2,10"
-      ],
-      "screen_score_cp": -38,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-019-2ply",
-      "moves": [
-        "10,12",
-        "10,10"
-      ],
-      "screen_score_cp": 36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-020-6ply",
-      "moves": [
-        "10,5",
-        "8,5",
-        "10,9",
-        "9,7",
-        "12,2",
-        "6,10"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-021-3ply",
-      "moves": [
-        "10,7",
-        "9,5",
-        "13,6"
-      ],
-      "screen_score_cp": 28,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-022-3ply",
-      "moves": [
-        "2,8",
-        "6,11",
-        "4,4"
-      ],
-      "screen_score_cp": -18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-023-3ply",
-      "moves": [
-        "10,1",
-        "12,4",
-        "12,3"
-      ],
-      "screen_score_cp": -24,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-024-3ply",
-      "moves": [
-        "9,12",
-        "9,9",
-        "6,9"
-      ],
-      "screen_score_cp": -10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-025-5ply",
-      "moves": [
-        "5,11",
-        "7,12",
-        "7,14",
-        "7,8",
-        "4,12"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-026-4ply",
-      "moves": [
-        "12,4",
-        "9,3",
-        "12,0",
-        "6,8"
-      ],
-      "screen_score_cp": -22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-027-6ply",
-      "moves": [
-        "1,11",
-        "8,10",
-        "1,8",
-        "4,13",
-        "2,6",
-        "6,13"
-      ],
-      "screen_score_cp": -12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-028-5ply",
-      "moves": [
-        "10,12",
-        "8,12",
-        "7,10",
-        "9,11",
-        "6,9"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-029-3ply",
-      "moves": [
-        "5,13",
-        "9,12",
-        "8,11"
-      ],
-      "screen_score_cp": -21,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-030-3ply",
-      "moves": [
-        "8,5",
-        "4,2",
-        "9,1"
-      ],
-      "screen_score_cp": -19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-031-5ply",
-      "moves": [
-        "3,3",
-        "5,9",
-        "3,6",
-        "6,7",
-        "1,6"
-      ],
-      "screen_score_cp": 42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-032-4ply",
-      "moves": [
-        "4,4",
-        "6,5",
-        "1,8",
-        "6,8"
-      ],
-      "screen_score_cp": 22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-033-4ply",
-      "moves": [
-        "13,6",
-        "9,6",
-        "13,8",
-        "11,5"
-      ],
-      "screen_score_cp": 1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-034-5ply",
-      "moves": [
-        "8,7",
-        "9,11",
-        "4,10",
-        "6,5",
-        "2,12"
-      ],
-      "screen_score_cp": -10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-035-4ply",
-      "moves": [
-        "4,4",
-        "7,4",
-        "11,1",
-        "10,6"
-      ],
-      "screen_score_cp": 8,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-036-5ply",
-      "moves": [
-        "5,6",
-        "5,2",
-        "9,9",
-        "9,3",
-        "10,8"
-      ],
-      "screen_score_cp": 1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-037-6ply",
-      "moves": [
-        "4,9",
-        "9,9",
-        "7,10",
-        "9,7",
-        "6,8",
-        "8,6"
-      ],
-      "screen_score_cp": 29,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-038-4ply",
-      "moves": [
-        "13,5",
-        "9,8",
-        "12,1",
-        "11,9"
-      ],
-      "screen_score_cp": 20,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-039-5ply",
-      "moves": [
-        "1,13",
-        "1,12",
-        "4,13",
-        "8,10",
-        "2,13"
-      ],
-      "screen_score_cp": 30,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-040-5ply",
-      "moves": [
-        "12,7",
-        "13,8",
-        "10,4",
-        "8,2",
-        "12,0"
-      ],
-      "screen_score_cp": 36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-041-5ply",
-      "moves": [
-        "3,13",
-        "6,13",
-        "6,9",
-        "6,10",
-        "4,11"
-      ],
-      "screen_score_cp": -14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-042-2ply",
-      "moves": [
-        "13,4",
-        "10,3"
-      ],
-      "screen_score_cp": 8,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-043-5ply",
-      "moves": [
-        "7,8",
-        "11,10",
-        "9,9",
-        "9,11",
-        "9,12"
-      ],
-      "screen_score_cp": -2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-044-5ply",
-      "moves": [
-        "12,1",
-        "5,6",
-        "14,0",
-        "13,1",
-        "10,3"
-      ],
-      "screen_score_cp": 39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-045-5ply",
-      "moves": [
-        "10,1",
-        "8,4",
-        "13,2",
-        "11,0",
-        "13,1"
-      ],
-      "screen_score_cp": 9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-046-6ply",
-      "moves": [
-        "10,7",
-        "4,10",
-        "6,12",
-        "6,9",
-        "8,13",
-        "9,12"
-      ],
-      "screen_score_cp": -40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-047-4ply",
-      "moves": [
-        "11,1",
-        "10,4",
-        "6,3",
-        "10,1"
-      ],
-      "screen_score_cp": 8,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-048-3ply",
-      "moves": [
-        "6,8",
-        "10,4",
-        "11,4"
-      ],
-      "screen_score_cp": -3,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-049-3ply",
-      "moves": [
-        "4,2",
-        "8,5",
-        "8,4"
-      ],
-      "screen_score_cp": 27,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-050-5ply",
-      "moves": [
-        "11,2",
-        "8,5",
-        "11,4",
-        "9,2",
-        "6,5"
-      ],
-      "screen_score_cp": -12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-051-5ply",
-      "moves": [
-        "6,2",
-        "6,0",
-        "3,1",
-        "5,1",
-        "5,0"
-      ],
-      "screen_score_cp": 6,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-052-6ply",
-      "moves": [
-        "7,7",
-        "5,9",
-        "7,11",
-        "9,9",
-        "6,3",
-        "6,8"
-      ],
-      "screen_score_cp": 39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-053-3ply",
-      "moves": [
-        "4,9",
-        "6,11",
-        "10,8"
-      ],
-      "screen_score_cp": 44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-054-3ply",
-      "moves": [
-        "7,1",
-        "9,8",
-        "6,5"
-      ],
-      "screen_score_cp": 14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-055-4ply",
-      "moves": [
-        "10,5",
-        "6,10",
-        "5,14",
-        "9,4"
-      ],
-      "screen_score_cp": 13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-056-3ply",
-      "moves": [
-        "9,12",
-        "11,11",
-        "8,13"
-      ],
-      "screen_score_cp": -1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-057-4ply",
-      "moves": [
-        "8,11",
-        "4,5",
-        "3,5",
-        "7,5"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-058-4ply",
-      "moves": [
-        "12,1",
-        "12,4",
-        "10,4",
-        "8,4"
-      ],
-      "screen_score_cp": -15,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-059-5ply",
-      "moves": [
-        "3,6",
-        "2,10",
-        "1,6",
-        "4,12",
-        "3,9"
-      ],
-      "screen_score_cp": -36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-060-3ply",
-      "moves": [
-        "7,5",
-        "3,2",
-        "10,8"
-      ],
-      "screen_score_cp": 44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-061-5ply",
-      "moves": [
-        "4,7",
-        "8,7",
-        "5,5",
-        "7,3",
-        "3,4"
-      ],
-      "screen_score_cp": -9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-062-5ply",
-      "moves": [
-        "7,12",
-        "5,6",
-        "3,10",
-        "4,10",
-        "4,9"
-      ],
-      "screen_score_cp": -44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-063-6ply",
-      "moves": [
-        "4,12",
-        "4,9",
-        "7,10",
-        "8,10",
-        "3,7",
-        "8,7"
-      ],
-      "screen_score_cp": 7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-064-2ply",
-      "moves": [
-        "2,13",
-        "3,11"
-      ],
-      "screen_score_cp": -24,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-065-5ply",
-      "moves": [
-        "4,1",
-        "9,9",
-        "5,0",
-        "1,4",
-        "2,4"
-      ],
-      "screen_score_cp": -16,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-066-4ply",
-      "moves": [
-        "10,10",
-        "6,12",
-        "2,9",
-        "8,8"
-      ],
-      "screen_score_cp": 36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-067-6ply",
-      "moves": [
-        "9,9",
-        "8,7",
-        "10,6",
-        "10,5",
-        "5,5",
-        "11,7"
-      ],
-      "screen_score_cp": -44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-068-3ply",
-      "moves": [
-        "13,11",
-        "12,14",
-        "12,13"
-      ],
-      "screen_score_cp": 13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-069-5ply",
-      "moves": [
-        "1,7",
-        "10,5",
-        "3,3",
-        "4,9",
-        "7,5"
-      ],
-      "screen_score_cp": 23,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-070-3ply",
-      "moves": [
-        "2,13",
-        "8,10",
-        "5,10"
-      ],
-      "screen_score_cp": 25,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-071-4ply",
-      "moves": [
-        "10,5",
-        "7,9",
-        "14,2",
-        "9,7"
-      ],
-      "screen_score_cp": 22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-072-5ply",
-      "moves": [
-        "5,12",
-        "9,12",
-        "11,11",
-        "10,6",
-        "8,8"
-      ],
-      "screen_score_cp": -13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-073-3ply",
-      "moves": [
-        "4,5",
-        "6,6",
-        "1,4"
-      ],
-      "screen_score_cp": 45,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-074-4ply",
-      "moves": [
-        "7,8",
-        "9,9",
-        "11,5",
-        "9,10"
-      ],
-      "screen_score_cp": 26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-075-6ply",
-      "moves": [
-        "6,12",
-        "7,8",
-        "7,5",
-        "7,6",
-        "6,9",
-        "7,10"
-      ],
-      "screen_score_cp": -20,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-076-3ply",
-      "moves": [
-        "4,4",
-        "7,5",
-        "7,1"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-077-6ply",
-      "moves": [
-        "6,5",
-        "9,5",
-        "8,2",
-        "9,7",
-        "13,8",
-        "6,9"
-      ],
-      "screen_score_cp": -39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-078-5ply",
-      "moves": [
-        "6,8",
-        "9,6",
-        "8,4",
-        "7,5",
-        "10,7"
-      ],
-      "screen_score_cp": -19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-079-3ply",
-      "moves": [
-        "10,3",
-        "8,8",
-        "6,5"
-      ],
-      "screen_score_cp": 39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-080-6ply",
-      "moves": [
-        "13,6",
-        "10,9",
-        "13,10",
-        "4,6",
-        "10,13",
-        "7,6"
-      ],
-      "screen_score_cp": -17,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-081-4ply",
-      "moves": [
-        "6,13",
-        "8,10",
-        "12,8",
-        "7,6"
-      ],
-      "screen_score_cp": 25,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-082-3ply",
-      "moves": [
-        "2,1",
-        "2,4",
-        "5,5"
-      ],
-      "screen_score_cp": 19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-083-3ply",
-      "moves": [
-        "3,11",
-        "9,7",
-        "2,7"
-      ],
-      "screen_score_cp": -19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-084-3ply",
-      "moves": [
-        "10,5",
-        "5,4",
-        "5,5"
-      ],
-      "screen_score_cp": -13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-085-4ply",
-      "moves": [
-        "10,9",
-        "6,6",
-        "7,4",
-        "5,8"
-      ],
-      "screen_score_cp": -25,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-086-3ply",
-      "moves": [
-        "5,4",
-        "7,7",
-        "3,1"
-      ],
-      "screen_score_cp": 22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-087-5ply",
-      "moves": [
-        "9,3",
-        "8,8",
-        "8,5",
-        "4,6",
-        "5,6"
-      ],
-      "screen_score_cp": -3,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-088-5ply",
-      "moves": [
-        "6,12",
-        "6,4",
-        "6,11",
-        "8,9",
-        "10,12"
-      ],
-      "screen_score_cp": 18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-089-4ply",
-      "moves": [
-        "2,11",
-        "1,7",
-        "0,10",
-        "6,8"
-      ],
-      "screen_score_cp": 22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-090-4ply",
-      "moves": [
-        "7,11",
-        "6,4",
-        "6,3",
-        "10,6"
-      ],
-      "screen_score_cp": 34,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-091-3ply",
-      "moves": [
-        "2,8",
-        "5,5",
-        "4,4"
-      ],
-      "screen_score_cp": 30,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-092-5ply",
-      "moves": [
-        "12,11",
-        "9,13",
-        "7,9",
-        "4,4",
-        "0,4"
-      ],
-      "screen_score_cp": -22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-093-5ply",
-      "moves": [
-        "11,9",
-        "7,7",
-        "8,7",
-        "13,12",
-        "13,13"
-      ],
-      "screen_score_cp": -20,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-094-3ply",
-      "moves": [
-        "9,6",
-        "9,8",
-        "12,10"
-      ],
-      "screen_score_cp": 33,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-095-3ply",
-      "moves": [
-        "10,1",
-        "6,6",
-        "11,1"
-      ],
-      "screen_score_cp": -20,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-096-5ply",
-      "moves": [
-        "3,8",
-        "10,6",
-        "5,10",
-        "9,6",
-        "6,13"
-      ],
-      "screen_score_cp": 31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-097-3ply",
-      "moves": [
-        "8,6",
-        "7,5",
-        "11,7"
-      ],
-      "screen_score_cp": -29,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-098-5ply",
-      "moves": [
-        "9,1",
-        "12,1",
-        "14,5",
-        "11,1",
-        "13,4"
-      ],
-      "screen_score_cp": -39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-099-4ply",
-      "moves": [
-        "9,1",
-        "8,6",
-        "12,2",
-        "10,1"
-      ],
-      "screen_score_cp": 22,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-100-3ply",
-      "moves": [
-        "4,9",
-        "7,5",
-        "7,7"
-      ],
-      "screen_score_cp": 11,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-101-6ply",
-      "moves": [
-        "1,2",
-        "2,6",
-        "0,5",
-        "6,9",
-        "10,5",
-        "10,4"
-      ],
-      "screen_score_cp": 13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-102-5ply",
-      "moves": [
-        "11,9",
-        "4,6",
-        "5,5",
-        "10,9",
-        "5,2"
-      ],
-      "screen_score_cp": -33,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-103-5ply",
-      "moves": [
-        "6,10",
-        "8,9",
-        "7,9",
-        "8,5",
-        "12,7"
-      ],
-      "screen_score_cp": 41,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-104-6ply",
-      "moves": [
-        "11,6",
-        "10,7",
-        "11,2",
-        "7,9",
-        "13,4",
-        "9,9"
-      ],
-      "screen_score_cp": 12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-105-3ply",
-      "moves": [
-        "9,3",
-        "10,4",
-        "12,8"
-      ],
-      "screen_score_cp": 19,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-106-5ply",
-      "moves": [
-        "5,4",
-        "9,8",
-        "4,4",
-        "4,9",
-        "8,4"
-      ],
-      "screen_score_cp": 1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-107-6ply",
-      "moves": [
-        "7,4",
-        "4,9",
-        "7,8",
-        "2,6",
-        "5,5",
-        "4,8"
-      ],
-      "screen_score_cp": 16,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-108-6ply",
-      "moves": [
-        "5,4",
-        "8,5",
-        "7,8",
-        "6,7",
-        "10,3",
-        "10,5"
-      ],
-      "screen_score_cp": -11,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-109-4ply",
-      "moves": [
-        "5,13",
-        "6,8",
-        "3,12",
-        "5,9"
-      ],
-      "screen_score_cp": 42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-110-3ply",
-      "moves": [
-        "6,9",
-        "5,9",
-        "2,11"
-      ],
-      "screen_score_cp": -6,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-111-2ply",
-      "moves": [
-        "13,3",
-        "8,7"
-      ],
-      "screen_score_cp": 10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-112-2ply",
-      "moves": [
-        "1,7",
-        "3,7"
-      ],
-      "screen_score_cp": 38,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-113-2ply",
-      "moves": [
-        "10,1",
-        "9,3"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-114-4ply",
-      "moves": [
-        "8,8",
-        "4,8",
-        "2,8",
-        "6,5"
-      ],
-      "screen_score_cp": 40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-115-6ply",
-      "moves": [
-        "4,12",
-        "2,9",
-        "6,10",
-        "2,6",
-        "0,8",
-        "4,7"
-      ],
-      "screen_score_cp": -13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-116-3ply",
-      "moves": [
-        "8,1",
-        "7,4",
-        "6,3"
-      ],
-      "screen_score_cp": -23,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-117-3ply",
-      "moves": [
-        "10,12",
-        "11,10",
-        "12,10"
-      ],
-      "screen_score_cp": -40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-118-6ply",
-      "moves": [
-        "4,7",
-        "6,10",
-        "7,10",
-        "4,9",
-        "9,14",
-        "7,4"
-      ],
-      "screen_score_cp": -9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-119-5ply",
-      "moves": [
-        "2,2",
-        "2,6",
-        "3,7",
-        "6,10",
-        "2,9"
-      ],
-      "screen_score_cp": 30,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-120-6ply",
-      "moves": [
-        "13,6",
-        "9,5",
-        "10,7",
-        "7,6",
-        "6,9",
-        "5,8"
-      ],
-      "screen_score_cp": 14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-121-5ply",
-      "moves": [
-        "3,4",
-        "9,7",
-        "6,5",
-        "9,6",
-        "4,4"
-      ],
-      "screen_score_cp": -21,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-122-5ply",
-      "moves": [
-        "6,13",
-        "9,11",
-        "8,13",
-        "10,9",
-        "6,10"
-      ],
-      "screen_score_cp": -28,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-123-6ply",
-      "moves": [
-        "10,8",
-        "4,10",
-        "6,12",
-        "4,8",
-        "7,9",
-        "1,6"
-      ],
-      "screen_score_cp": 9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-124-5ply",
-      "moves": [
-        "9,1",
-        "10,1",
-        "10,3",
-        "6,7",
-        "11,0"
-      ],
-      "screen_score_cp": 12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-125-6ply",
-      "moves": [
-        "1,6",
-        "8,9",
-        "5,10",
-        "12,12",
-        "7,14",
-        "6,10"
-      ],
-      "screen_score_cp": -7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-126-6ply",
-      "moves": [
-        "1,3",
-        "6,5",
-        "3,7",
-        "5,8",
-        "9,4",
-        "10,7"
-      ],
-      "screen_score_cp": -30,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-127-2ply",
-      "moves": [
-        "13,7",
-        "9,6"
-      ],
-      "screen_score_cp": -41,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-128-3ply",
-      "moves": [
-        "11,12",
-        "8,10",
-        "8,8"
-      ],
-      "screen_score_cp": 21,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-129-3ply",
-      "moves": [
-        "6,1",
-        "5,7",
-        "3,4"
-      ],
-      "screen_score_cp": -18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-130-4ply",
-      "moves": [
-        "8,13",
-        "10,5",
-        "10,1",
-        "5,6"
-      ],
-      "screen_score_cp": 35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-131-3ply",
-      "moves": [
-        "8,10",
-        "8,6",
-        "8,4"
-      ],
-      "screen_score_cp": 2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-132-2ply",
-      "moves": [
-        "1,12",
-        "2,10"
-      ],
-      "screen_score_cp": 34,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-133-6ply",
-      "moves": [
-        "3,13",
-        "5,8",
-        "7,11",
-        "0,10",
-        "7,6",
-        "4,8"
-      ],
-      "screen_score_cp": 0,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-134-5ply",
-      "moves": [
-        "5,7",
-        "4,7",
-        "2,7",
-        "10,6",
-        "8,11"
-      ],
-      "screen_score_cp": -3,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-135-5ply",
-      "moves": [
-        "9,11",
-        "5,13",
-        "12,10",
-        "9,13",
-        "6,14"
-      ],
-      "screen_score_cp": -10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-136-2ply",
-      "moves": [
-        "13,5",
-        "11,7"
-      ],
-      "screen_score_cp": 18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-137-3ply",
-      "moves": [
-        "12,10",
-        "13,11",
-        "14,11"
-      ],
-      "screen_score_cp": 4,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-138-5ply",
-      "moves": [
-        "11,5",
-        "7,8",
-        "9,8",
-        "7,5",
-        "8,5"
-      ],
-      "screen_score_cp": 31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-139-4ply",
-      "moves": [
-        "3,12",
-        "10,8",
-        "9,8",
-        "12,10"
-      ],
-      "screen_score_cp": 35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-140-5ply",
-      "moves": [
-        "2,1",
-        "1,3",
-        "2,2",
-        "0,3",
-        "4,0"
-      ],
-      "screen_score_cp": -7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-141-6ply",
-      "moves": [
-        "2,5",
-        "9,8",
-        "13,12",
-        "7,11",
-        "10,8",
-        "5,4"
-      ],
-      "screen_score_cp": 23,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-142-5ply",
-      "moves": [
-        "1,11",
-        "4,9",
-        "1,10",
-        "5,4",
-        "5,7"
-      ],
-      "screen_score_cp": -8,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-143-5ply",
-      "moves": [
-        "7,2",
-        "9,10",
-        "7,8",
-        "10,5",
-        "9,3"
-      ],
-      "screen_score_cp": -34,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-144-4ply",
-      "moves": [
-        "12,12",
-        "7,8",
-        "8,9",
-        "5,9"
-      ],
-      "screen_score_cp": 18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-145-4ply",
-      "moves": [
-        "12,1",
-        "8,3",
-        "13,1",
-        "13,3"
-      ],
-      "screen_score_cp": 40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-146-4ply",
-      "moves": [
-        "5,10",
-        "10,9",
-        "10,6",
-        "8,7"
-      ],
-      "screen_score_cp": 25,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-147-4ply",
-      "moves": [
-        "3,11",
-        "3,8",
-        "3,14",
-        "1,10"
-      ],
-      "screen_score_cp": -21,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-148-5ply",
-      "moves": [
-        "4,4",
-        "6,6",
-        "2,0",
-        "3,2",
-        "5,3"
-      ],
-      "screen_score_cp": 25,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-149-6ply",
-      "moves": [
-        "5,2",
-        "7,6",
-        "4,3",
-        "6,8",
-        "9,7",
-        "9,11"
-      ],
-      "screen_score_cp": -2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-150-3ply",
-      "moves": [
-        "10,12",
-        "7,13",
-        "3,9"
-      ],
-      "screen_score_cp": 16,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-151-4ply",
-      "moves": [
-        "11,2",
-        "5,4",
-        "6,6",
-        "6,8"
-      ],
-      "screen_score_cp": -35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-152-4ply",
-      "moves": [
-        "1,6",
-        "8,10",
-        "9,7",
-        "4,9"
-      ],
-      "screen_score_cp": 2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-153-3ply",
-      "moves": [
-        "3,12",
-        "1,11",
-        "1,13"
-      ],
-      "screen_score_cp": 13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-154-5ply",
-      "moves": [
-        "13,3",
-        "13,1",
-        "13,0",
-        "11,1",
-        "12,4"
-      ],
-      "screen_score_cp": 5,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-155-6ply",
-      "moves": [
-        "5,9",
-        "8,5",
-        "5,5",
-        "8,7",
-        "9,1",
-        "4,5"
-      ],
-      "screen_score_cp": 14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-156-5ply",
-      "moves": [
-        "7,4",
-        "7,6",
-        "11,7",
-        "6,9",
-        "7,5"
-      ],
-      "screen_score_cp": 24,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-157-4ply",
-      "moves": [
-        "7,11",
-        "7,4",
-        "10,5",
-        "4,7"
-      ],
-      "screen_score_cp": 20,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-158-3ply",
-      "moves": [
-        "7,4",
-        "9,9",
-        "8,8"
-      ],
-      "screen_score_cp": 39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-159-6ply",
-      "moves": [
-        "11,3",
-        "10,10",
-        "13,7",
-        "6,9",
-        "13,9",
-        "7,9"
-      ],
-      "screen_score_cp": -31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-160-5ply",
-      "moves": [
-        "5,13",
-        "7,11",
-        "3,10",
-        "8,7",
-        "6,9"
-      ],
-      "screen_score_cp": -29,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-161-2ply",
-      "moves": [
-        "13,7",
-        "11,8"
-      ],
-      "screen_score_cp": -2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-162-3ply",
-      "moves": [
-        "1,6",
-        "5,4",
-        "2,8"
-      ],
-      "screen_score_cp": -6,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-163-2ply",
-      "moves": [
-        "2,1",
-        "8,6"
-      ],
-      "screen_score_cp": -26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-164-3ply",
-      "moves": [
-        "12,9",
-        "10,7",
-        "13,9"
-      ],
-      "screen_score_cp": 12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-165-3ply",
-      "moves": [
-        "12,11",
-        "7,10",
-        "11,8"
-      ],
-      "screen_score_cp": -43,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-166-5ply",
-      "moves": [
-        "3,7",
-        "4,8",
-        "5,11",
-        "5,10",
-        "3,5"
-      ],
-      "screen_score_cp": 34,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-167-6ply",
-      "moves": [
-        "2,13",
-        "2,12",
-        "6,11",
-        "5,8",
-        "2,6",
-        "7,7"
-      ],
-      "screen_score_cp": 27,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-168-3ply",
-      "moves": [
-        "1,4",
-        "5,10",
-        "1,7"
-      ],
-      "screen_score_cp": -39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-169-5ply",
-      "moves": [
-        "4,9",
-        "3,11",
-        "5,13",
-        "6,7",
-        "3,13"
-      ],
-      "screen_score_cp": 39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-170-5ply",
-      "moves": [
-        "9,11",
-        "5,5",
-        "6,12",
-        "8,5",
-        "4,10"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-171-3ply",
-      "moves": [
-        "4,4",
-        "5,7",
-        "1,4"
-      ],
-      "screen_score_cp": 12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-172-5ply",
-      "moves": [
-        "2,9",
-        "2,11",
-        "6,12",
-        "5,7",
-        "2,8"
-      ],
-      "screen_score_cp": -4,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-173-5ply",
-      "moves": [
-        "4,7",
-        "9,6",
-        "8,6",
-        "12,6",
-        "11,7"
-      ],
-      "screen_score_cp": 38,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-174-6ply",
-      "moves": [
-        "6,4",
-        "10,6",
-        "3,8",
-        "9,8",
-        "9,12",
-        "4,6"
-      ],
-      "screen_score_cp": 15,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-175-5ply",
-      "moves": [
-        "1,4",
-        "4,8",
-        "8,8",
-        "10,7",
-        "6,8"
-      ],
-      "screen_score_cp": -41,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-176-2ply",
-      "moves": [
-        "2,12",
-        "6,8"
-      ],
-      "screen_score_cp": 10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-177-3ply",
-      "moves": [
-        "12,11",
-        "12,8",
-        "9,5"
-      ],
-      "screen_score_cp": 2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-178-4ply",
-      "moves": [
-        "6,8",
-        "8,9",
-        "12,6",
-        "7,12"
-      ],
-      "screen_score_cp": -8,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-179-3ply",
-      "moves": [
-        "5,5",
-        "3,7",
-        "1,4"
-      ],
-      "screen_score_cp": 9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-180-5ply",
-      "moves": [
-        "7,11",
-        "6,10",
-        "5,13",
-        "8,5",
-        "3,7"
-      ],
-      "screen_score_cp": -14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-181-4ply",
-      "moves": [
-        "12,3",
-        "10,6",
-        "9,9",
-        "12,7"
-      ],
-      "screen_score_cp": -37,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-182-3ply",
-      "moves": [
-        "3,10",
-        "4,9",
-        "8,11"
-      ],
-      "screen_score_cp": -18,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-183-4ply",
-      "moves": [
-        "4,8",
-        "6,4",
-        "10,4",
-        "9,7"
-      ],
-      "screen_score_cp": -9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-184-4ply",
-      "moves": [
-        "7,7",
-        "9,5",
-        "8,11",
-        "8,5"
-      ],
-      "screen_score_cp": -42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-185-6ply",
-      "moves": [
-        "6,7",
-        "5,7",
-        "6,3",
-        "7,10",
-        "8,10",
-        "7,11"
-      ],
-      "screen_score_cp": 1,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-186-3ply",
-      "moves": [
-        "5,13",
-        "5,14",
-        "8,14"
-      ],
-      "screen_score_cp": -29,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-187-4ply",
-      "moves": [
-        "5,12",
-        "8,10",
-        "6,14",
-        "10,7"
-      ],
-      "screen_score_cp": -26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-188-5ply",
-      "moves": [
-        "6,10",
-        "7,10",
-        "6,11",
-        "6,12",
-        "8,13"
-      ],
-      "screen_score_cp": 23,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-189-3ply",
-      "moves": [
-        "10,7",
-        "6,6",
-        "8,11"
-      ],
-      "screen_score_cp": 26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-190-4ply",
-      "moves": [
-        "3,10",
-        "4,8",
-        "0,10",
-        "7,7"
-      ],
-      "screen_score_cp": 40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-191-5ply",
-      "moves": [
-        "4,10",
-        "8,11",
-        "7,8",
-        "4,11",
-        "1,10"
-      ],
-      "screen_score_cp": -39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-192-5ply",
-      "moves": [
-        "4,9",
-        "6,11",
-        "6,7",
-        "7,8",
-        "8,12"
-      ],
-      "screen_score_cp": -3,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-193-3ply",
-      "moves": [
-        "9,3",
-        "6,7",
-        "7,6"
-      ],
-      "screen_score_cp": -12,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-194-3ply",
-      "moves": [
-        "6,9",
-        "5,6",
-        "2,6"
-      ],
-      "screen_score_cp": 17,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-195-4ply",
-      "moves": [
-        "13,11",
-        "8,5",
-        "11,1",
-        "13,3"
-      ],
-      "screen_score_cp": -29,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-196-5ply",
-      "moves": [
-        "5,9",
-        "5,8",
-        "5,7",
-        "2,9",
-        "9,10"
-      ],
-      "screen_score_cp": 15,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-197-2ply",
-      "moves": [
-        "12,12",
-        "7,9"
-      ],
-      "screen_score_cp": 10,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-198-2ply",
-      "moves": [
-        "13,2",
-        "6,4"
-      ],
-      "screen_score_cp": 40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-199-2ply",
-      "moves": [
-        "1,3",
-        "3,3"
-      ],
-      "screen_score_cp": 31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-200-3ply",
-      "moves": [
-        "4,10",
-        "6,5",
-        "5,7"
-      ],
-      "screen_score_cp": -36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-201-5ply",
-      "moves": [
-        "6,7",
-        "7,7",
-        "5,8",
-        "6,4",
-        "2,11"
-      ],
-      "screen_score_cp": -4,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-202-4ply",
-      "moves": [
-        "9,8",
-        "6,10",
-        "2,9",
-        "9,9"
-      ],
-      "screen_score_cp": -9,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-203-3ply",
-      "moves": [
-        "9,3",
-        "10,9",
-        "5,4"
-      ],
-      "screen_score_cp": 44,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-204-5ply",
-      "moves": [
-        "1,5",
-        "4,5",
-        "5,3",
-        "8,4",
-        "6,4"
-      ],
-      "screen_score_cp": 0,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-205-4ply",
-      "moves": [
-        "10,12",
-        "4,9",
-        "1,6",
-        "7,5"
-      ],
-      "screen_score_cp": -42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-206-3ply",
-      "moves": [
-        "10,9",
-        "10,12",
-        "13,13"
-      ],
-      "screen_score_cp": 13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-207-6ply",
-      "moves": [
-        "8,10",
-        "8,7",
-        "10,7",
-        "11,4",
-        "13,1",
-        "7,7"
-      ],
-      "screen_score_cp": 7,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-208-5ply",
-      "moves": [
-        "10,10",
-        "7,11",
-        "6,14",
-        "3,12",
-        "10,8"
-      ],
-      "screen_score_cp": -32,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-209-5ply",
-      "moves": [
-        "1,13",
-        "0,13",
-        "0,14",
-        "5,4",
-        "3,9"
-      ],
-      "screen_score_cp": -39,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-210-4ply",
-      "moves": [
-        "4,4",
-        "10,9",
-        "14,10",
-        "9,5"
-      ],
-      "screen_score_cp": 30,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-211-3ply",
-      "moves": [
-        "6,13",
-        "9,12",
-        "10,9"
-      ],
-      "screen_score_cp": 42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-212-3ply",
-      "moves": [
-        "6,5",
-        "2,6",
-        "2,2"
-      ],
-      "screen_score_cp": 31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-213-5ply",
-      "moves": [
-        "2,12",
-        "6,8",
-        "4,11",
-        "5,9",
-        "4,10"
-      ],
-      "screen_score_cp": 36,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-214-5ply",
-      "moves": [
-        "4,11",
-        "5,9",
-        "6,8",
-        "5,5",
-        "1,8"
-      ],
-      "screen_score_cp": 40,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-215-6ply",
-      "moves": [
-        "8,5",
-        "9,1",
-        "5,2",
-        "7,5",
-        "2,0",
-        "5,6"
-      ],
-      "screen_score_cp": 31,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-216-4ply",
-      "moves": [
-        "8,7",
-        "10,6",
-        "14,7",
-        "6,5"
-      ],
-      "screen_score_cp": -35,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-217-3ply",
-      "moves": [
-        "12,8",
-        "10,4",
-        "9,6"
-      ],
-      "screen_score_cp": 3,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-218-3ply",
-      "moves": [
-        "9,1",
-        "10,6",
-        "6,1"
-      ],
-      "screen_score_cp": -13,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-219-5ply",
-      "moves": [
-        "10,9",
-        "8,10",
-        "10,11",
-        "9,8",
-        "6,11"
-      ],
-      "screen_score_cp": 15,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-220-3ply",
-      "moves": [
-        "9,9",
-        "9,10",
-        "5,12"
-      ],
-      "screen_score_cp": 42,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-221-4ply",
-      "moves": [
-        "13,3",
-        "9,3",
-        "12,2",
-        "12,7"
-      ],
-      "screen_score_cp": -14,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-222-3ply",
-      "moves": [
-        "7,1",
-        "7,9",
-        "9,5"
-      ],
-      "screen_score_cp": -2,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-223-4ply",
-      "moves": [
-        "13,5",
-        "9,7",
-        "12,6",
-        "9,6"
-      ],
-      "screen_score_cp": -26,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-224-6ply",
-      "moves": [
-        "11,5",
-        "7,3",
-        "7,4",
-        "9,5",
-        "13,3",
-        "9,6"
-      ],
-      "screen_score_cp": 6,
-      "source": "rapfi-mix9svq-4k-screened"
-    },
-    {
-      "id": "ltc-225-6ply",
-      "moves": [
-        "4,7",
-        "4,5",
-        "8,2",
-        "2,5",
-        "2,4",
-        "6,7"
-      ],
-      "screen_score_cp": 37,
-      "source": "rapfi-mix9svq-4k-screened"
-    }
-  ]
+ "schema": "momoku-opening-book-v2",
+ "board_size": 15,
+ "rule": "freestyle",
+ "coordinate_system": "gomocup-zero-based",
+ "description": "HELD-OUT LTC / simplify validation book (never tune on it). Balanced 15x15 freestyle openings from public sources (Gomocup tournament openings, Swap1 balance points, 26 standard openings + balanced 5th-move dots, Rapfi deep-search set, Rapfi opengen filler), each verified by Rapfi Mix9SVQ at 1,000,000 and 4,000,000 nodes within +/-75 (drift <= 50). D4-deduplicated and disjoint across books.",
+ "count": 256,
+ "composition": {
+  "gomocup": 17,
+  "dadian": 45,
+  "swap1": 1,
+  "rapfi29": 9,
+  "opengen": 184
+ },
+ "verification": {
+  "engine": "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread",
+  "nodes": [
+   1000000,
+   4000000
+  ],
+  "window": 75,
+  "drift": 50,
+  "rapfi_eval_perspective": "black",
+  "builder": "scripts/openings/build_books.py",
+  "seed": 20261202
+ },
+ "openings": [
+  {
+   "id": "ltc-001-gomocup-6ply",
+   "moves": [
+    "13,13",
+    "11,13",
+    "13,11",
+    "11,11",
+    "13,9",
+    "11,9"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2020-freestyle#2",
+   "rapfi_eval": [
+    -75,
+    -73
+   ]
+  },
+  {
+   "id": "ltc-002-gomocup-7ply",
+   "moves": [
+    "3,12",
+    "3,10",
+    "5,10",
+    "6,9",
+    "7,9",
+    "8,10",
+    "6,7"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2021-standard#5",
+   "rapfi_eval": [
+    19,
+    -1
+   ]
+  },
+  {
+   "id": "ltc-003-gomocup-6ply",
+   "moves": [
+    "0,0",
+    "12,3",
+    "11,4",
+    "10,4",
+    "10,3",
+    "9,2"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2024-standard#6",
+   "rapfi_eval": [
+    -30,
+    -26
+   ]
+  },
+  {
+   "id": "ltc-004-gomocup-3ply",
+   "moves": [
+    "8,13",
+    "7,11",
+    "9,11"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2020-standard#7",
+   "rapfi_eval": [
+    1,
+    18
+   ]
+  },
+  {
+   "id": "ltc-005-gomocup-5ply",
+   "moves": [
+    "7,3",
+    "7,2",
+    "7,0",
+    "5,2",
+    "6,5"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2025-standard#11",
+   "rapfi_eval": [
+    -68,
+    -40
+   ]
+  },
+  {
+   "id": "ltc-006-gomocup-6ply",
+   "moves": [
+    "7,11",
+    "7,12",
+    "7,13",
+    "6,10",
+    "6,12",
+    "5,11"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2024-standard#9",
+   "rapfi_eval": [
+    7,
+    54
+   ]
+  },
+  {
+   "id": "ltc-007-gomocup-11ply",
+   "moves": [
+    "6,14",
+    "7,14",
+    "6,13",
+    "7,13",
+    "6,12",
+    "7,12",
+    "6,11",
+    "7,11",
+    "7,10",
+    "6,10",
+    "9,10"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2018-standard#1",
+   "rapfi_eval": [
+    38,
+    26
+   ]
+  },
+  {
+   "id": "ltc-008-gomocup-7ply",
+   "moves": [
+    "3,10",
+    "13,7",
+    "9,3",
+    "5,2",
+    "3,5",
+    "12,13",
+    "12,9"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2025-standard#7",
+   "rapfi_eval": [
+    42,
+    28
+   ]
+  },
+  {
+   "id": "ltc-009-gomocup-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "5,9",
+    "4,9",
+    "8,3"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2020-standard#2",
+   "rapfi_eval": [
+    21,
+    16
+   ]
+  },
+  {
+   "id": "ltc-010-gomocup-3ply",
+   "moves": [
+    "6,13",
+    "6,11",
+    "5,11"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2020-standard#3",
+   "rapfi_eval": [
+    28,
+    30
+   ]
+  },
+  {
+   "id": "ltc-011-gomocup-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "9,8",
+    "7,8",
+    "5,4"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2024-freestyle15#10",
+   "rapfi_eval": [
+    27,
+    40
+   ]
+  },
+  {
+   "id": "ltc-012-gomocup-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "9,7",
+    "10,7",
+    "11,7"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2024-freestyle15#9",
+   "rapfi_eval": [
+    17,
+    41
+   ]
+  },
+  {
+   "id": "ltc-013-gomocup-3ply",
+   "moves": [
+    "6,0",
+    "2,2",
+    "3,3"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2016-standard#2",
+   "rapfi_eval": [
+    3,
+    2
+   ]
+  },
+  {
+   "id": "ltc-014-gomocup-9ply",
+   "moves": [
+    "12,10",
+    "12,11",
+    "10,9",
+    "11,9",
+    "9,11",
+    "9,10",
+    "11,12",
+    "10,12",
+    "7,12"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2017-standard#10",
+   "rapfi_eval": [
+    72,
+    69
+   ]
+  },
+  {
+   "id": "ltc-015-gomocup-7ply",
+   "moves": [
+    "4,11",
+    "8,12",
+    "1,13",
+    "4,10",
+    "5,8",
+    "5,9",
+    "6,10"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2025-freestyle15#2",
+   "rapfi_eval": [
+    -38,
+    -35
+   ]
+  },
+  {
+   "id": "ltc-016-gomocup-7ply",
+   "moves": [
+    "6,14",
+    "7,14",
+    "5,14",
+    "8,14",
+    "4,14",
+    "9,14",
+    "10,12"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2018-standard#12",
+   "rapfi_eval": [
+    -4,
+    10
+   ]
+  },
+  {
+   "id": "ltc-017-gomocup-9ply",
+   "moves": [
+    "13,1",
+    "11,1",
+    "9,2",
+    "10,3",
+    "10,4",
+    "9,5",
+    "7,5",
+    "7,6",
+    "6,7"
+   ],
+   "category": "gomocup",
+   "source": "gomocup-2021-standard#3",
+   "rapfi_eval": [
+    27,
+    23
+   ]
+  },
+  {
+   "id": "ltc-018-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "8,8",
+    "10,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#1|dot#2",
+   "rapfi_eval": [
+    -63,
+    -64
+   ]
+  },
+  {
+   "id": "ltc-019-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "6,7",
+    "6,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#3|dot#3",
+   "rapfi_eval": [
+    0,
+    -1
+   ]
+  },
+  {
+   "id": "ltc-020-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "7,5",
+    "6,8",
+    "5,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-7,5|w4#2|dot#2",
+   "rapfi_eval": [
+    -73,
+    -56
+   ]
+  },
+  {
+   "id": "ltc-021-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,6",
+    "8,8",
+    "10,8"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,6|w4#1|dot#5",
+   "rapfi_eval": [
+    63,
+    63
+   ]
+  },
+  {
+   "id": "ltc-022-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,8",
+    "6,7",
+    "5,4"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,8|w4#2|dot#5",
+   "rapfi_eval": [
+    64,
+    57
+   ]
+  },
+  {
+   "id": "ltc-023-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "7,6",
+    "7,5",
+    "4,7"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-7,6|w4#3|dot#5",
+   "rapfi_eval": [
+    -59,
+    -29
+   ]
+  },
+  {
+   "id": "ltc-024-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "7,5",
+    "7,8",
+    "6,10"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-7,5|w4#4|dot#4",
+   "rapfi_eval": [
+    12,
+    29
+   ]
+  },
+  {
+   "id": "ltc-025-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,6",
+    "8,7",
+    "9,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,6|w4#4|dot#1",
+   "rapfi_eval": [
+    22,
+    -22
+   ]
+  },
+  {
+   "id": "ltc-026-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,5",
+    "6,6",
+    "5,8"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,5|w4#1|dot#1",
+   "rapfi_eval": [
+    -9,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-027-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "8,5",
+    "6,7",
+    "3,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-8,5|w4#2|dot#1",
+   "rapfi_eval": [
+    31,
+    39
+   ]
+  },
+  {
+   "id": "ltc-028-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,8",
+    "5,7",
+    "4,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,8|w4#4|dot#5",
+   "rapfi_eval": [
+    -21,
+    21
+   ]
+  },
+  {
+   "id": "ltc-029-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "8,8",
+    "9,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#1|dot#3",
+   "rapfi_eval": [
+    46,
+    43
+   ]
+  },
+  {
+   "id": "ltc-030-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,5",
+    "5,5",
+    "9,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,5|w4#4|dot#1",
+   "rapfi_eval": [
+    -12,
+    31
+   ]
+  },
+  {
+   "id": "ltc-031-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,8",
+    "8,7",
+    "4,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,8|w4#2|dot#4",
+   "rapfi_eval": [
+    -11,
+    6
+   ]
+  },
+  {
+   "id": "ltc-032-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "5,7",
+    "2,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#4|dot#1",
+   "rapfi_eval": [
+    19,
+    9
+   ]
+  },
+  {
+   "id": "ltc-033-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,6",
+    "5,5",
+    "5,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,6|w4#2|dot#1",
+   "rapfi_eval": [
+    43,
+    60
+   ]
+  },
+  {
+   "id": "ltc-034-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "7,6",
+    "6,5",
+    "10,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-7,6|w4#4|dot#2",
+   "rapfi_eval": [
+    9,
+    0
+   ]
+  },
+  {
+   "id": "ltc-035-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,6",
+    "6,7",
+    "10,8"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,6|w4#4|dot#2",
+   "rapfi_eval": [
+    51,
+    37
+   ]
+  },
+  {
+   "id": "ltc-036-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,6",
+    "6,8",
+    "5,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,6|w4#3|dot#4",
+   "rapfi_eval": [
+    -3,
+    -2
+   ]
+  },
+  {
+   "id": "ltc-037-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,5",
+    "4,4",
+    "2,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,5|w4#4|dot#5",
+   "rapfi_eval": [
+    0,
+    -1
+   ]
+  },
+  {
+   "id": "ltc-038-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "8,5",
+    "6,7",
+    "10,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-8,5|w4#2|dot#3",
+   "rapfi_eval": [
+    39,
+    60
+   ]
+  },
+  {
+   "id": "ltc-039-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "5,5",
+    "8,8",
+    "8,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-5,5|w4#1|dot#4",
+   "rapfi_eval": [
+    42,
+    25
+   ]
+  },
+  {
+   "id": "ltc-040-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,8",
+    "8,7",
+    "9,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,8|w4#4|dot#1",
+   "rapfi_eval": [
+    41,
+    20
+   ]
+  },
+  {
+   "id": "ltc-041-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,6",
+    "5,5",
+    "3,7"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,6|w4#2|dot#5",
+   "rapfi_eval": [
+    -17,
+    -48
+   ]
+  },
+  {
+   "id": "ltc-042-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "7,5",
+    "6,6",
+    "8,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-7,5|w4#3|dot#5",
+   "rapfi_eval": [
+    -5,
+    36
+   ]
+  },
+  {
+   "id": "ltc-043-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "5,5",
+    "6,6",
+    "5,8"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-5,5|w4#3|dot#2",
+   "rapfi_eval": [
+    -27,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-044-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "7,8",
+    "5,7",
+    "5,10"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-7,8|w4#2|dot#4",
+   "rapfi_eval": [
+    2,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-045-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,5",
+    "6,7",
+    "4,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,5|w4#3|dot#5",
+   "rapfi_eval": [
+    66,
+    69
+   ]
+  },
+  {
+   "id": "ltc-046-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "7,5",
+    "6,4",
+    "10,7"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-7,5|w4#1|dot#5",
+   "rapfi_eval": [
+    -23,
+    -64
+   ]
+  },
+  {
+   "id": "ltc-047-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "5,6",
+    "5,7",
+    "9,10"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-5,6|w4#1|dot#3",
+   "rapfi_eval": [
+    -18,
+    -14
+   ]
+  },
+  {
+   "id": "ltc-048-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,5",
+    "6,8",
+    "3,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,5|w4#1|dot#2",
+   "rapfi_eval": [
+    -48,
+    -63
+   ]
+  },
+  {
+   "id": "ltc-049-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "9,5",
+    "7,5",
+    "7,8"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-9,5|w4#2|dot#2",
+   "rapfi_eval": [
+    -12,
+    10
+   ]
+  },
+  {
+   "id": "ltc-050-dadian-5ply",
+   "moves": [
+    "7,7",
+    "7,6",
+    "6,7",
+    "6,8",
+    "6,3"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-7,6-6,7|w4#2|dot#1",
+   "rapfi_eval": [
+    -8,
+    8
+   ]
+  },
+  {
+   "id": "ltc-051-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "8,5",
+    "7,5",
+    "5,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-8,5|w4#3|dot#5",
+   "rapfi_eval": [
+    31,
+    -1
+   ]
+  },
+  {
+   "id": "ltc-052-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "5,5",
+    "8,4"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#2|dot#4",
+   "rapfi_eval": [
+    5,
+    42
+   ]
+  },
+  {
+   "id": "ltc-053-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,7",
+    "7,8",
+    "11,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,7|w4#3|dot#4",
+   "rapfi_eval": [
+    -15,
+    13
+   ]
+  },
+  {
+   "id": "ltc-054-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "9,5",
+    "9,4",
+    "9,9"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-9,5|w4#4|dot#2",
+   "rapfi_eval": [
+    -13,
+    -4
+   ]
+  },
+  {
+   "id": "ltc-055-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,7",
+    "5,7",
+    "3,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,7|w4#1|dot#5",
+   "rapfi_eval": [
+    24,
+    23
+   ]
+  },
+  {
+   "id": "ltc-056-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,7",
+    "7,8",
+    "10,10"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,7|w4#3|dot#2",
+   "rapfi_eval": [
+    17,
+    59
+   ]
+  },
+  {
+   "id": "ltc-057-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "6,6",
+    "5,7",
+    "11,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-6,6|w4#4|dot#5",
+   "rapfi_eval": [
+    -9,
+    -21
+   ]
+  },
+  {
+   "id": "ltc-058-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "8,5",
+    "7,5",
+    "10,5"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-8,5|w4#3|dot#3",
+   "rapfi_eval": [
+    -27,
+    -23
+   ]
+  },
+  {
+   "id": "ltc-059-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "7,6",
+    "6,5",
+    "3,6"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-7,6|w4#4|dot#5",
+   "rapfi_eval": [
+    42,
+    68
+   ]
+  },
+  {
+   "id": "ltc-060-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "9,5",
+    "9,4",
+    "10,4"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-9,5|w4#4|dot#3",
+   "rapfi_eval": [
+    -64,
+    -75
+   ]
+  },
+  {
+   "id": "ltc-061-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "7,6",
+    "7,5",
+    "9,4"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-7,6|w4#3|dot#1",
+   "rapfi_eval": [
+    -14,
+    -8
+   ]
+  },
+  {
+   "id": "ltc-062-dadian-5ply",
+   "moves": [
+    "7,7",
+    "8,6",
+    "8,5",
+    "7,4",
+    "10,2"
+   ],
+   "category": "dadian",
+   "source": "std26:7,7-8,6-8,5|w4#1|dot#5",
+   "rapfi_eval": [
+    -24,
+    -25
+   ]
+  },
+  {
+   "id": "ltc-063-swap1-1ply",
+   "moves": [
+    "1,5"
+   ],
+   "category": "swap1",
+   "source": "swap1-scan:1,5",
+   "rapfi_eval": [
+    52,
+    52
+   ]
+  },
+  {
+   "id": "ltc-064-rapfi29-2ply",
+   "moves": [
+    "5,13",
+    "5,10"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-03-2ply",
+   "rapfi_eval": [
+    55,
+    16
+   ]
+  },
+  {
+   "id": "ltc-065-rapfi29-4ply",
+   "moves": [
+    "5,14",
+    "5,11",
+    "7,12",
+    "9,12"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-14-4ply",
+   "rapfi_eval": [
+    40,
+    54
+   ]
+  },
+  {
+   "id": "ltc-066-rapfi29-6ply",
+   "moves": [
+    "11,8",
+    "7,11",
+    "7,10",
+    "8,10",
+    "10,13",
+    "10,9"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-24-6ply",
+   "rapfi_eval": [
+    7,
+    1
+   ]
+  },
+  {
+   "id": "ltc-067-rapfi29-7ply",
+   "moves": [
+    "4,5",
+    "6,4",
+    "4,4",
+    "4,7",
+    "5,8",
+    "5,4",
+    "3,2"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-29-7ply",
+   "rapfi_eval": [
+    -1,
+    -1
+   ]
+  },
+  {
+   "id": "ltc-068-rapfi29-7ply",
+   "moves": [
+    "12,1",
+    "12,5",
+    "12,3",
+    "14,5",
+    "10,3",
+    "13,3",
+    "7,0"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-26-7ply",
+   "rapfi_eval": [
+    8,
+    4
+   ]
+  },
+  {
+   "id": "ltc-069-rapfi29-5ply",
+   "moves": [
+    "10,13",
+    "10,10",
+    "11,13",
+    "12,12",
+    "10,11"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-18-5ply",
+   "rapfi_eval": [
+    3,
+    46
+   ]
+  },
+  {
+   "id": "ltc-070-rapfi29-7ply",
+   "moves": [
+    "9,10",
+    "10,10",
+    "9,9",
+    "9,12",
+    "9,11",
+    "8,12",
+    "13,8"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-25-7ply",
+   "rapfi_eval": [
+    1,
+    45
+   ]
+  },
+  {
+   "id": "ltc-071-rapfi29-5ply",
+   "moves": [
+    "3,0",
+    "4,0",
+    "5,0",
+    "3,2",
+    "3,5"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-19-5ply",
+   "rapfi_eval": [
+    0,
+    -18
+   ]
+  },
+  {
+   "id": "ltc-072-rapfi29-6ply",
+   "moves": [
+    "2,9",
+    "2,11",
+    "6,12",
+    "4,8",
+    "1,12",
+    "5,12"
+   ],
+   "category": "rapfi29",
+   "source": "rapfi-balanced-29-v1:rapfi-balanced-21-6ply",
+   "rapfi_eval": [
+    31,
+    14
+   ]
+  },
+  {
+   "id": "ltc-073-opengen-7ply",
+   "moves": [
+    "4,10",
+    "3,10",
+    "3,9",
+    "4,9",
+    "7,12",
+    "6,8",
+    "7,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1291",
+   "rapfi_eval": [
+    32,
+    24
+   ]
+  },
+  {
+   "id": "ltc-074-opengen-7ply",
+   "moves": [
+    "10,12",
+    "7,9",
+    "6,9",
+    "5,9",
+    "5,8",
+    "5,10",
+    "4,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#34",
+   "rapfi_eval": [
+    -18,
+    -28
+   ]
+  },
+  {
+   "id": "ltc-075-opengen-6ply",
+   "moves": [
+    "9,9",
+    "9,10",
+    "8,8",
+    "8,9",
+    "12,12",
+    "11,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1354",
+   "rapfi_eval": [
+    -12,
+    0
+   ]
+  },
+  {
+   "id": "ltc-076-opengen-5ply",
+   "moves": [
+    "7,13",
+    "3,13",
+    "7,14",
+    "3,12",
+    "4,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1193",
+   "rapfi_eval": [
+    -57,
+    -40
+   ]
+  },
+  {
+   "id": "ltc-077-opengen-5ply",
+   "moves": [
+    "6,4",
+    "6,3",
+    "3,6",
+    "4,6",
+    "1,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1236",
+   "rapfi_eval": [
+    22,
+    15
+   ]
+  },
+  {
+   "id": "ltc-078-opengen-6ply",
+   "moves": [
+    "7,4",
+    "8,3",
+    "5,5",
+    "6,1",
+    "10,0",
+    "5,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#827",
+   "rapfi_eval": [
+    -22,
+    4
+   ]
+  },
+  {
+   "id": "ltc-079-opengen-4ply",
+   "moves": [
+    "8,11",
+    "12,10",
+    "13,12",
+    "10,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#608",
+   "rapfi_eval": [
+    -35,
+    -63
+   ]
+  },
+  {
+   "id": "ltc-080-opengen-6ply",
+   "moves": [
+    "4,13",
+    "4,11",
+    "3,11",
+    "2,12",
+    "0,9",
+    "4,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1185",
+   "rapfi_eval": [
+    -39,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-081-opengen-7ply",
+   "moves": [
+    "5,10",
+    "4,9",
+    "7,14",
+    "5,9",
+    "5,11",
+    "1,9",
+    "3,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1396",
+   "rapfi_eval": [
+    -10,
+    -19
+   ]
+  },
+  {
+   "id": "ltc-082-opengen-3ply",
+   "moves": [
+    "9,11",
+    "8,10",
+    "8,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#476",
+   "rapfi_eval": [
+    49,
+    48
+   ]
+  },
+  {
+   "id": "ltc-083-opengen-5ply",
+   "moves": [
+    "10,12",
+    "13,9",
+    "10,8",
+    "11,7",
+    "13,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1180",
+   "rapfi_eval": [
+    -37,
+    -30
+   ]
+  },
+  {
+   "id": "ltc-084-opengen-3ply",
+   "moves": [
+    "5,5",
+    "5,4",
+    "3,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1090",
+   "rapfi_eval": [
+    9,
+    9
+   ]
+  },
+  {
+   "id": "ltc-085-opengen-7ply",
+   "moves": [
+    "11,14",
+    "9,12",
+    "10,13",
+    "14,14",
+    "9,10",
+    "13,11",
+    "14,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1482",
+   "rapfi_eval": [
+    -41,
+    1
+   ]
+  },
+  {
+   "id": "ltc-086-opengen-6ply",
+   "moves": [
+    "13,3",
+    "12,6",
+    "12,3",
+    "10,7",
+    "10,2",
+    "10,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1463",
+   "rapfi_eval": [
+    72,
+    60
+   ]
+  },
+  {
+   "id": "ltc-087-opengen-5ply",
+   "moves": [
+    "4,4",
+    "1,1",
+    "6,1",
+    "4,3",
+    "2,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#61",
+   "rapfi_eval": [
+    38,
+    28
+   ]
+  },
+  {
+   "id": "ltc-088-opengen-6ply",
+   "moves": [
+    "4,11",
+    "2,12",
+    "4,13",
+    "4,12",
+    "5,14",
+    "5,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1016",
+   "rapfi_eval": [
+    1,
+    21
+   ]
+  },
+  {
+   "id": "ltc-089-opengen-7ply",
+   "moves": [
+    "13,12",
+    "14,10",
+    "9,12",
+    "13,11",
+    "14,9",
+    "10,6",
+    "11,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1413",
+   "rapfi_eval": [
+    38,
+    48
+   ]
+  },
+  {
+   "id": "ltc-090-opengen-6ply",
+   "moves": [
+    "10,12",
+    "8,8",
+    "11,9",
+    "9,9",
+    "13,13",
+    "12,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#780",
+   "rapfi_eval": [
+    -41,
+    -34
+   ]
+  },
+  {
+   "id": "ltc-091-opengen-3ply",
+   "moves": [
+    "7,4",
+    "11,1",
+    "13,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1391",
+   "rapfi_eval": [
+    54,
+    63
+   ]
+  },
+  {
+   "id": "ltc-092-opengen-4ply",
+   "moves": [
+    "10,4",
+    "6,1",
+    "3,1",
+    "7,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1132",
+   "rapfi_eval": [
+    -59,
+    -47
+   ]
+  },
+  {
+   "id": "ltc-093-opengen-3ply",
+   "moves": [
+    "8,7",
+    "4,5",
+    "3,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#513",
+   "rapfi_eval": [
+    -14,
+    -58
+   ]
+  },
+  {
+   "id": "ltc-094-opengen-6ply",
+   "moves": [
+    "5,12",
+    "0,10",
+    "0,13",
+    "1,8",
+    "1,6",
+    "4,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#745",
+   "rapfi_eval": [
+    -12,
+    -36
+   ]
+  },
+  {
+   "id": "ltc-095-opengen-4ply",
+   "moves": [
+    "12,3",
+    "10,3",
+    "13,5",
+    "12,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1202",
+   "rapfi_eval": [
+    6,
+    34
+   ]
+  },
+  {
+   "id": "ltc-096-opengen-6ply",
+   "moves": [
+    "10,3",
+    "11,3",
+    "12,6",
+    "13,5",
+    "14,9",
+    "10,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1244",
+   "rapfi_eval": [
+    -37,
+    3
+   ]
+  },
+  {
+   "id": "ltc-097-opengen-7ply",
+   "moves": [
+    "11,3",
+    "10,2",
+    "12,5",
+    "11,6",
+    "10,6",
+    "12,2",
+    "14,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#986",
+   "rapfi_eval": [
+    -39,
+    -21
+   ]
+  },
+  {
+   "id": "ltc-098-opengen-7ply",
+   "moves": [
+    "9,8",
+    "11,9",
+    "11,8",
+    "10,4",
+    "12,8",
+    "8,8",
+    "9,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#810",
+   "rapfi_eval": [
+    -8,
+    0
+   ]
+  },
+  {
+   "id": "ltc-099-opengen-4ply",
+   "moves": [
+    "6,6",
+    "2,6",
+    "0,7",
+    "4,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#82",
+   "rapfi_eval": [
+    -20,
+    -4
+   ]
+  },
+  {
+   "id": "ltc-100-opengen-3ply",
+   "moves": [
+    "4,12",
+    "5,12",
+    "7,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#511",
+   "rapfi_eval": [
+    0,
+    19
+   ]
+  },
+  {
+   "id": "ltc-101-opengen-5ply",
+   "moves": [
+    "14,13",
+    "11,11",
+    "9,9",
+    "14,9",
+    "13,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#910",
+   "rapfi_eval": [
+    38,
+    36
+   ]
+  },
+  {
+   "id": "ltc-102-opengen-7ply",
+   "moves": [
+    "10,8",
+    "11,7",
+    "13,5",
+    "12,5",
+    "9,8",
+    "9,7",
+    "9,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#544",
+   "rapfi_eval": [
+    -18,
+    -26
+   ]
+  },
+  {
+   "id": "ltc-103-opengen-4ply",
+   "moves": [
+    "3,1",
+    "4,4",
+    "5,0",
+    "0,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1470",
+   "rapfi_eval": [
+    14,
+    6
+   ]
+  },
+  {
+   "id": "ltc-104-opengen-6ply",
+   "moves": [
+    "9,9",
+    "11,12",
+    "11,9",
+    "10,9",
+    "13,14",
+    "10,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#946",
+   "rapfi_eval": [
+    -23,
+    -42
+   ]
+  },
+  {
+   "id": "ltc-105-opengen-7ply",
+   "moves": [
+    "6,10",
+    "3,10",
+    "4,14",
+    "3,14",
+    "6,14",
+    "8,10",
+    "6,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#593",
+   "rapfi_eval": [
+    -18,
+    -41
+   ]
+  },
+  {
+   "id": "ltc-106-opengen-4ply",
+   "moves": [
+    "10,1",
+    "6,4",
+    "7,2",
+    "10,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#626",
+   "rapfi_eval": [
+    23,
+    61
+   ]
+  },
+  {
+   "id": "ltc-107-opengen-6ply",
+   "moves": [
+    "8,2",
+    "9,4",
+    "10,0",
+    "8,4",
+    "11,4",
+    "12,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1387",
+   "rapfi_eval": [
+    27,
+    2
+   ]
+  },
+  {
+   "id": "ltc-108-opengen-6ply",
+   "moves": [
+    "14,7",
+    "12,5",
+    "9,6",
+    "11,8",
+    "10,8",
+    "10,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1153",
+   "rapfi_eval": [
+    61,
+    47
+   ]
+  },
+  {
+   "id": "ltc-109-opengen-5ply",
+   "moves": [
+    "5,8",
+    "7,7",
+    "7,9",
+    "6,10",
+    "8,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#65",
+   "rapfi_eval": [
+    38,
+    9
+   ]
+  },
+  {
+   "id": "ltc-110-opengen-7ply",
+   "moves": [
+    "10,13",
+    "10,12",
+    "10,9",
+    "10,10",
+    "13,13",
+    "12,11",
+    "9,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1069",
+   "rapfi_eval": [
+    -2,
+    -12
+   ]
+  },
+  {
+   "id": "ltc-111-opengen-6ply",
+   "moves": [
+    "5,9",
+    "5,13",
+    "3,13",
+    "3,12",
+    "0,9",
+    "6,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1280",
+   "rapfi_eval": [
+    18,
+    27
+   ]
+  },
+  {
+   "id": "ltc-112-opengen-5ply",
+   "moves": [
+    "5,2",
+    "8,4",
+    "10,3",
+    "6,3",
+    "8,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#972",
+   "rapfi_eval": [
+    36,
+    68
+   ]
+  },
+  {
+   "id": "ltc-113-opengen-6ply",
+   "moves": [
+    "1,2",
+    "0,3",
+    "2,2",
+    "3,1",
+    "0,1",
+    "2,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1043",
+   "rapfi_eval": [
+    -36,
+    -57
+   ]
+  },
+  {
+   "id": "ltc-114-opengen-4ply",
+   "moves": [
+    "11,3",
+    "9,7",
+    "9,8",
+    "8,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1395",
+   "rapfi_eval": [
+    20,
+    11
+   ]
+  },
+  {
+   "id": "ltc-115-opengen-6ply",
+   "moves": [
+    "3,9",
+    "5,5",
+    "4,5",
+    "4,10",
+    "7,12",
+    "4,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#415",
+   "rapfi_eval": [
+    75,
+    65
+   ]
+  },
+  {
+   "id": "ltc-116-opengen-4ply",
+   "moves": [
+    "4,7",
+    "3,8",
+    "1,4",
+    "4,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#613",
+   "rapfi_eval": [
+    -40,
+    -60
+   ]
+  },
+  {
+   "id": "ltc-117-opengen-4ply",
+   "moves": [
+    "8,3",
+    "5,7",
+    "4,7",
+    "5,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1335",
+   "rapfi_eval": [
+    -53,
+    -19
+   ]
+  },
+  {
+   "id": "ltc-118-opengen-4ply",
+   "moves": [
+    "12,4",
+    "9,3",
+    "8,2",
+    "7,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#110",
+   "rapfi_eval": [
+    -39,
+    -39
+   ]
+  },
+  {
+   "id": "ltc-119-opengen-6ply",
+   "moves": [
+    "12,5",
+    "12,3",
+    "10,7",
+    "9,5",
+    "9,0",
+    "8,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#277",
+   "rapfi_eval": [
+    -25,
+    -27
+   ]
+  },
+  {
+   "id": "ltc-120-opengen-3ply",
+   "moves": [
+    "3,10",
+    "4,11",
+    "5,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#936",
+   "rapfi_eval": [
+    41,
+    43
+   ]
+  },
+  {
+   "id": "ltc-121-opengen-7ply",
+   "moves": [
+    "13,11",
+    "13,10",
+    "9,12",
+    "9,9",
+    "11,8",
+    "14,9",
+    "7,14"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1032",
+   "rapfi_eval": [
+    55,
+    27
+   ]
+  },
+  {
+   "id": "ltc-122-opengen-5ply",
+   "moves": [
+    "6,9",
+    "7,8",
+    "8,5",
+    "6,10",
+    "7,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1484",
+   "rapfi_eval": [
+    -28,
+    -68
+   ]
+  },
+  {
+   "id": "ltc-123-opengen-3ply",
+   "moves": [
+    "7,7",
+    "9,6",
+    "10,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#847",
+   "rapfi_eval": [
+    73,
+    26
+   ]
+  },
+  {
+   "id": "ltc-124-opengen-3ply",
+   "moves": [
+    "8,5",
+    "11,2",
+    "12,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#603",
+   "rapfi_eval": [
+    -12,
+    31
+   ]
+  },
+  {
+   "id": "ltc-125-opengen-3ply",
+   "moves": [
+    "2,14",
+    "1,12",
+    "6,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#837",
+   "rapfi_eval": [
+    -28,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-126-opengen-7ply",
+   "moves": [
+    "8,4",
+    "6,3",
+    "8,0",
+    "7,3",
+    "5,3",
+    "3,0",
+    "5,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1496",
+   "rapfi_eval": [
+    39,
+    7
+   ]
+  },
+  {
+   "id": "ltc-127-opengen-3ply",
+   "moves": [
+    "9,4",
+    "10,5",
+    "11,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1449",
+   "rapfi_eval": [
+    -10,
+    -23
+   ]
+  },
+  {
+   "id": "ltc-128-opengen-5ply",
+   "moves": [
+    "11,10",
+    "12,9",
+    "10,9",
+    "12,8",
+    "7,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#324",
+   "rapfi_eval": [
+    61,
+    59
+   ]
+  },
+  {
+   "id": "ltc-129-opengen-6ply",
+   "moves": [
+    "12,12",
+    "14,11",
+    "11,11",
+    "9,7",
+    "14,13",
+    "10,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#236",
+   "rapfi_eval": [
+    23,
+    -17
+   ]
+  },
+  {
+   "id": "ltc-130-opengen-5ply",
+   "moves": [
+    "8,8",
+    "10,10",
+    "6,10",
+    "7,8",
+    "9,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#263",
+   "rapfi_eval": [
+    20,
+    -16
+   ]
+  },
+  {
+   "id": "ltc-131-opengen-7ply",
+   "moves": [
+    "8,4",
+    "9,3",
+    "9,5",
+    "7,2",
+    "6,4",
+    "7,3",
+    "10,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#121",
+   "rapfi_eval": [
+    50,
+    14
+   ]
+  },
+  {
+   "id": "ltc-132-opengen-5ply",
+   "moves": [
+    "6,5",
+    "7,4",
+    "10,6",
+    "8,4",
+    "7,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#291",
+   "rapfi_eval": [
+    -59,
+    -40
+   ]
+  },
+  {
+   "id": "ltc-133-opengen-4ply",
+   "moves": [
+    "11,0",
+    "8,0",
+    "4,0",
+    "11,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1168",
+   "rapfi_eval": [
+    -60,
+    -40
+   ]
+  },
+  {
+   "id": "ltc-134-opengen-7ply",
+   "moves": [
+    "11,7",
+    "11,4",
+    "8,4",
+    "6,4",
+    "7,5",
+    "10,3",
+    "11,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#132",
+   "rapfi_eval": [
+    39,
+    46
+   ]
+  },
+  {
+   "id": "ltc-135-opengen-5ply",
+   "moves": [
+    "5,11",
+    "2,11",
+    "3,11",
+    "6,9",
+    "1,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1020",
+   "rapfi_eval": [
+    -48,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-136-opengen-7ply",
+   "moves": [
+    "2,4",
+    "2,2",
+    "7,3",
+    "4,3",
+    "3,4",
+    "4,2",
+    "4,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1189",
+   "rapfi_eval": [
+    -14,
+    -22
+   ]
+  },
+  {
+   "id": "ltc-137-opengen-7ply",
+   "moves": [
+    "2,8",
+    "5,8",
+    "5,11",
+    "5,12",
+    "1,7",
+    "2,7",
+    "4,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#717",
+   "rapfi_eval": [
+    -34,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-138-opengen-5ply",
+   "moves": [
+    "9,5",
+    "13,5",
+    "9,4",
+    "9,6",
+    "14,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1235",
+   "rapfi_eval": [
+    20,
+    11
+   ]
+  },
+  {
+   "id": "ltc-139-opengen-7ply",
+   "moves": [
+    "6,11",
+    "9,10",
+    "7,11",
+    "8,12",
+    "3,6",
+    "5,4",
+    "11,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1474",
+   "rapfi_eval": [
+    71,
+    24
+   ]
+  },
+  {
+   "id": "ltc-140-opengen-7ply",
+   "moves": [
+    "8,9",
+    "12,13",
+    "9,12",
+    "10,11",
+    "13,14",
+    "7,11",
+    "12,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1058",
+   "rapfi_eval": [
+    -2,
+    -18
+   ]
+  },
+  {
+   "id": "ltc-141-opengen-4ply",
+   "moves": [
+    "10,2",
+    "11,2",
+    "12,1",
+    "7,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#320",
+   "rapfi_eval": [
+    -15,
+    -22
+   ]
+  },
+  {
+   "id": "ltc-142-opengen-5ply",
+   "moves": [
+    "6,2",
+    "8,2",
+    "9,2",
+    "8,3",
+    "9,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1082",
+   "rapfi_eval": [
+    7,
+    3
+   ]
+  },
+  {
+   "id": "ltc-143-opengen-3ply",
+   "moves": [
+    "12,14",
+    "14,12",
+    "10,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1260",
+   "rapfi_eval": [
+    4,
+    33
+   ]
+  },
+  {
+   "id": "ltc-144-opengen-4ply",
+   "moves": [
+    "10,7",
+    "9,7",
+    "13,10",
+    "8,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1036",
+   "rapfi_eval": [
+    48,
+    58
+   ]
+  },
+  {
+   "id": "ltc-145-opengen-4ply",
+   "moves": [
+    "1,2",
+    "1,3",
+    "1,6",
+    "3,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#887",
+   "rapfi_eval": [
+    -34,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-146-opengen-7ply",
+   "moves": [
+    "8,6",
+    "9,6",
+    "10,5",
+    "9,8",
+    "10,3",
+    "10,6",
+    "12,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#200",
+   "rapfi_eval": [
+    -20,
+    -21
+   ]
+  },
+  {
+   "id": "ltc-147-opengen-7ply",
+   "moves": [
+    "11,5",
+    "9,5",
+    "12,5",
+    "10,6",
+    "9,6",
+    "12,6",
+    "8,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1345",
+   "rapfi_eval": [
+    18,
+    13
+   ]
+  },
+  {
+   "id": "ltc-148-opengen-4ply",
+   "moves": [
+    "9,6",
+    "9,2",
+    "11,0",
+    "10,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#260",
+   "rapfi_eval": [
+    -46,
+    -36
+   ]
+  },
+  {
+   "id": "ltc-149-opengen-7ply",
+   "moves": [
+    "8,6",
+    "8,8",
+    "7,8",
+    "6,5",
+    "9,6",
+    "7,6",
+    "8,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#901",
+   "rapfi_eval": [
+    14,
+    -18
+   ]
+  },
+  {
+   "id": "ltc-150-opengen-7ply",
+   "moves": [
+    "13,10",
+    "11,10",
+    "14,8",
+    "11,9",
+    "11,11",
+    "12,14",
+    "11,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#504",
+   "rapfi_eval": [
+    36,
+    1
+   ]
+  },
+  {
+   "id": "ltc-151-opengen-5ply",
+   "moves": [
+    "7,2",
+    "8,0",
+    "10,4",
+    "8,4",
+    "12,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#259",
+   "rapfi_eval": [
+    46,
+    12
+   ]
+  },
+  {
+   "id": "ltc-152-opengen-7ply",
+   "moves": [
+    "9,7",
+    "6,3",
+    "6,7",
+    "7,5",
+    "5,6",
+    "6,5",
+    "8,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#221",
+   "rapfi_eval": [
+    64,
+    36
+   ]
+  },
+  {
+   "id": "ltc-153-opengen-7ply",
+   "moves": [
+    "11,7",
+    "10,6",
+    "10,4",
+    "11,5",
+    "10,5",
+    "8,6",
+    "8,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#210",
+   "rapfi_eval": [
+    -10,
+    12
+   ]
+  },
+  {
+   "id": "ltc-154-opengen-6ply",
+   "moves": [
+    "8,5",
+    "9,2",
+    "9,3",
+    "7,6",
+    "11,0",
+    "7,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#725",
+   "rapfi_eval": [
+    -61,
+    -11
+   ]
+  },
+  {
+   "id": "ltc-155-opengen-5ply",
+   "moves": [
+    "6,11",
+    "6,12",
+    "6,9",
+    "7,11",
+    "6,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#983",
+   "rapfi_eval": [
+    -5,
+    13
+   ]
+  },
+  {
+   "id": "ltc-156-opengen-7ply",
+   "moves": [
+    "12,13",
+    "7,10",
+    "12,12",
+    "9,11",
+    "11,10",
+    "13,11",
+    "7,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#173",
+   "rapfi_eval": [
+    0,
+    10
+   ]
+  },
+  {
+   "id": "ltc-157-opengen-4ply",
+   "moves": [
+    "5,9",
+    "6,11",
+    "9,13",
+    "4,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#41",
+   "rapfi_eval": [
+    -40,
+    -72
+   ]
+  },
+  {
+   "id": "ltc-158-opengen-5ply",
+   "moves": [
+    "10,4",
+    "6,0",
+    "9,1",
+    "9,3",
+    "4,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#747",
+   "rapfi_eval": [
+    25,
+    20
+   ]
+  },
+  {
+   "id": "ltc-159-opengen-5ply",
+   "moves": [
+    "7,2",
+    "5,1",
+    "7,4",
+    "6,4",
+    "3,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#617",
+   "rapfi_eval": [
+    74,
+    51
+   ]
+  },
+  {
+   "id": "ltc-160-opengen-4ply",
+   "moves": [
+    "6,11",
+    "4,11",
+    "1,10",
+    "7,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#432",
+   "rapfi_eval": [
+    15,
+    -35
+   ]
+  },
+  {
+   "id": "ltc-161-opengen-3ply",
+   "moves": [
+    "12,10",
+    "13,10",
+    "13,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#428",
+   "rapfi_eval": [
+    22,
+    28
+   ]
+  },
+  {
+   "id": "ltc-162-opengen-7ply",
+   "moves": [
+    "7,10",
+    "8,13",
+    "8,11",
+    "7,12",
+    "8,10",
+    "8,9",
+    "11,14"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#895",
+   "rapfi_eval": [
+    -71,
+    -46
+   ]
+  },
+  {
+   "id": "ltc-163-opengen-5ply",
+   "moves": [
+    "3,3",
+    "1,1",
+    "5,0",
+    "4,5",
+    "2,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#104",
+   "rapfi_eval": [
+    53,
+    54
+   ]
+  },
+  {
+   "id": "ltc-164-opengen-5ply",
+   "moves": [
+    "6,8",
+    "3,4",
+    "3,3",
+    "5,11",
+    "1,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1489",
+   "rapfi_eval": [
+    54,
+    36
+   ]
+  },
+  {
+   "id": "ltc-165-opengen-5ply",
+   "moves": [
+    "1,11",
+    "3,13",
+    "2,11",
+    "4,11",
+    "4,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#13",
+   "rapfi_eval": [
+    51,
+    67
+   ]
+  },
+  {
+   "id": "ltc-166-opengen-4ply",
+   "moves": [
+    "9,4",
+    "7,7",
+    "9,9",
+    "6,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#830",
+   "rapfi_eval": [
+    -61,
+    -62
+   ]
+  },
+  {
+   "id": "ltc-167-opengen-7ply",
+   "moves": [
+    "3,6",
+    "3,3",
+    "2,3",
+    "4,4",
+    "1,7",
+    "2,5",
+    "5,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#262",
+   "rapfi_eval": [
+    -45,
+    -37
+   ]
+  },
+  {
+   "id": "ltc-168-opengen-5ply",
+   "moves": [
+    "7,12",
+    "6,10",
+    "3,12",
+    "10,11",
+    "6,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1251",
+   "rapfi_eval": [
+    -36,
+    -54
+   ]
+  },
+  {
+   "id": "ltc-169-opengen-3ply",
+   "moves": [
+    "4,10",
+    "6,6",
+    "1,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#874",
+   "rapfi_eval": [
+    23,
+    17
+   ]
+  },
+  {
+   "id": "ltc-170-opengen-5ply",
+   "moves": [
+    "13,13",
+    "12,10",
+    "10,13",
+    "13,12",
+    "11,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#977",
+   "rapfi_eval": [
+    -25,
+    16
+   ]
+  },
+  {
+   "id": "ltc-171-opengen-5ply",
+   "moves": [
+    "0,11",
+    "4,11",
+    "0,8",
+    "0,14",
+    "4,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#114",
+   "rapfi_eval": [
+    -33,
+    -53
+   ]
+  },
+  {
+   "id": "ltc-172-opengen-3ply",
+   "moves": [
+    "9,1",
+    "6,2",
+    "6,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#39",
+   "rapfi_eval": [
+    -42,
+    -19
+   ]
+  },
+  {
+   "id": "ltc-173-opengen-3ply",
+   "moves": [
+    "5,9",
+    "5,10",
+    "6,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1276",
+   "rapfi_eval": [
+    24,
+    21
+   ]
+  },
+  {
+   "id": "ltc-174-opengen-7ply",
+   "moves": [
+    "12,10",
+    "10,11",
+    "11,8",
+    "10,10",
+    "9,8",
+    "9,9",
+    "8,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1166",
+   "rapfi_eval": [
+    41,
+    40
+   ]
+  },
+  {
+   "id": "ltc-175-opengen-4ply",
+   "moves": [
+    "3,10",
+    "1,6",
+    "1,4",
+    "3,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#701",
+   "rapfi_eval": [
+    -33,
+    -51
+   ]
+  },
+  {
+   "id": "ltc-176-opengen-4ply",
+   "moves": [
+    "9,5",
+    "10,4",
+    "13,3",
+    "7,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#852",
+   "rapfi_eval": [
+    -11,
+    18
+   ]
+  },
+  {
+   "id": "ltc-177-opengen-4ply",
+   "moves": [
+    "8,13",
+    "11,10",
+    "12,10",
+    "11,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#380",
+   "rapfi_eval": [
+    25,
+    18
+   ]
+  },
+  {
+   "id": "ltc-178-opengen-5ply",
+   "moves": [
+    "3,8",
+    "4,9",
+    "1,9",
+    "2,8",
+    "2,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1246",
+   "rapfi_eval": [
+    -14,
+    -11
+   ]
+  },
+  {
+   "id": "ltc-179-opengen-6ply",
+   "moves": [
+    "1,4",
+    "1,5",
+    "3,1",
+    "3,6",
+    "6,8",
+    "3,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#150",
+   "rapfi_eval": [
+    -9,
+    0
+   ]
+  },
+  {
+   "id": "ltc-180-opengen-5ply",
+   "moves": [
+    "2,6",
+    "6,4",
+    "1,5",
+    "7,8",
+    "7,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1171",
+   "rapfi_eval": [
+    -25,
+    -15
+   ]
+  },
+  {
+   "id": "ltc-181-opengen-6ply",
+   "moves": [
+    "3,9",
+    "8,8",
+    "8,10",
+    "8,12",
+    "11,10",
+    "7,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#793",
+   "rapfi_eval": [
+    5,
+    24
+   ]
+  },
+  {
+   "id": "ltc-182-opengen-6ply",
+   "moves": [
+    "6,4",
+    "8,6",
+    "5,4",
+    "4,4",
+    "11,8",
+    "5,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#112",
+   "rapfi_eval": [
+    18,
+    25
+   ]
+  },
+  {
+   "id": "ltc-183-opengen-6ply",
+   "moves": [
+    "9,0",
+    "12,3",
+    "13,1",
+    "11,1",
+    "11,2",
+    "7,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1207",
+   "rapfi_eval": [
+    8,
+    44
+   ]
+  },
+  {
+   "id": "ltc-184-opengen-4ply",
+   "moves": [
+    "2,8",
+    "1,8",
+    "0,7",
+    "4,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#978",
+   "rapfi_eval": [
+    -29,
+    -18
+   ]
+  },
+  {
+   "id": "ltc-185-opengen-3ply",
+   "moves": [
+    "6,10",
+    "4,10",
+    "6,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#243",
+   "rapfi_eval": [
+    -33,
+    -8
+   ]
+  },
+  {
+   "id": "ltc-186-opengen-7ply",
+   "moves": [
+    "10,6",
+    "4,9",
+    "10,11",
+    "9,6",
+    "9,5",
+    "9,8",
+    "5,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#505",
+   "rapfi_eval": [
+    -25,
+    -32
+   ]
+  },
+  {
+   "id": "ltc-187-opengen-5ply",
+   "moves": [
+    "3,12",
+    "0,9",
+    "3,8",
+    "4,8",
+    "5,14"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#647",
+   "rapfi_eval": [
+    -32,
+    5
+   ]
+  },
+  {
+   "id": "ltc-188-opengen-7ply",
+   "moves": [
+    "9,14",
+    "10,13",
+    "7,10",
+    "10,12",
+    "4,14",
+    "3,13",
+    "9,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1182",
+   "rapfi_eval": [
+    27,
+    52
+   ]
+  },
+  {
+   "id": "ltc-189-opengen-7ply",
+   "moves": [
+    "8,9",
+    "9,9",
+    "10,11",
+    "7,11",
+    "8,13",
+    "8,10",
+    "10,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1418",
+   "rapfi_eval": [
+    26,
+    1
+   ]
+  },
+  {
+   "id": "ltc-190-opengen-6ply",
+   "moves": [
+    "11,14",
+    "8,9",
+    "8,10",
+    "11,9",
+    "8,11",
+    "10,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#69",
+   "rapfi_eval": [
+    -11,
+    -9
+   ]
+  },
+  {
+   "id": "ltc-191-opengen-3ply",
+   "moves": [
+    "7,13",
+    "9,10",
+    "8,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#305",
+   "rapfi_eval": [
+    16,
+    53
+   ]
+  },
+  {
+   "id": "ltc-192-opengen-5ply",
+   "moves": [
+    "4,14",
+    "5,14",
+    "2,14",
+    "2,11",
+    "5,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1374",
+   "rapfi_eval": [
+    14,
+    11
+   ]
+  },
+  {
+   "id": "ltc-193-opengen-4ply",
+   "moves": [
+    "4,14",
+    "4,10",
+    "6,14",
+    "0,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#49",
+   "rapfi_eval": [
+    -38,
+    -10
+   ]
+  },
+  {
+   "id": "ltc-194-opengen-6ply",
+   "moves": [
+    "7,5",
+    "7,6",
+    "12,2",
+    "11,4",
+    "12,4",
+    "10,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#303",
+   "rapfi_eval": [
+    25,
+    0
+   ]
+  },
+  {
+   "id": "ltc-195-opengen-7ply",
+   "moves": [
+    "2,9",
+    "4,9",
+    "5,12",
+    "6,8",
+    "2,12",
+    "3,9",
+    "5,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#213",
+   "rapfi_eval": [
+    -61,
+    -60
+   ]
+  },
+  {
+   "id": "ltc-196-opengen-5ply",
+   "moves": [
+    "9,6",
+    "12,9",
+    "9,8",
+    "8,9",
+    "13,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#843",
+   "rapfi_eval": [
+    -23,
+    -17
+   ]
+  },
+  {
+   "id": "ltc-197-opengen-7ply",
+   "moves": [
+    "3,12",
+    "6,10",
+    "3,11",
+    "3,13",
+    "5,11",
+    "7,10",
+    "7,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1095",
+   "rapfi_eval": [
+    -47,
+    -18
+   ]
+  },
+  {
+   "id": "ltc-198-opengen-3ply",
+   "moves": [
+    "5,5",
+    "3,3",
+    "3,1"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#33",
+   "rapfi_eval": [
+    61,
+    48
+   ]
+  },
+  {
+   "id": "ltc-199-opengen-5ply",
+   "moves": [
+    "7,9",
+    "10,10",
+    "11,13",
+    "8,13",
+    "9,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#123",
+   "rapfi_eval": [
+    9,
+    -28
+   ]
+  },
+  {
+   "id": "ltc-200-opengen-7ply",
+   "moves": [
+    "12,8",
+    "11,9",
+    "6,12",
+    "10,12",
+    "12,12",
+    "3,9",
+    "12,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1498",
+   "rapfi_eval": [
+    -3,
+    11
+   ]
+  },
+  {
+   "id": "ltc-201-opengen-5ply",
+   "moves": [
+    "5,11",
+    "4,10",
+    "1,9",
+    "1,11",
+    "8,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1495",
+   "rapfi_eval": [
+    0,
+    20
+   ]
+  },
+  {
+   "id": "ltc-202-opengen-7ply",
+   "moves": [
+    "11,5",
+    "10,5",
+    "9,3",
+    "9,4",
+    "10,6",
+    "13,4",
+    "14,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1056",
+   "rapfi_eval": [
+    36,
+    38
+   ]
+  },
+  {
+   "id": "ltc-203-opengen-7ply",
+   "moves": [
+    "7,12",
+    "9,9",
+    "7,11",
+    "7,13",
+    "10,9",
+    "9,13",
+    "13,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#787",
+   "rapfi_eval": [
+    -48,
+    -55
+   ]
+  },
+  {
+   "id": "ltc-204-opengen-7ply",
+   "moves": [
+    "10,11",
+    "12,10",
+    "7,10",
+    "8,12",
+    "10,13",
+    "9,11",
+    "11,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1438",
+   "rapfi_eval": [
+    60,
+    55
+   ]
+  },
+  {
+   "id": "ltc-205-opengen-5ply",
+   "moves": [
+    "13,3",
+    "12,4",
+    "11,5",
+    "10,4",
+    "9,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1324",
+   "rapfi_eval": [
+    -10,
+    8
+   ]
+  },
+  {
+   "id": "ltc-206-opengen-6ply",
+   "moves": [
+    "10,10",
+    "9,10",
+    "10,9",
+    "7,12",
+    "9,14",
+    "10,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#551",
+   "rapfi_eval": [
+    -22,
+    -31
+   ]
+  },
+  {
+   "id": "ltc-207-opengen-3ply",
+   "moves": [
+    "9,6",
+    "8,6",
+    "11,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#818",
+   "rapfi_eval": [
+    -48,
+    -49
+   ]
+  },
+  {
+   "id": "ltc-208-opengen-3ply",
+   "moves": [
+    "7,5",
+    "7,4",
+    "10,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#737",
+   "rapfi_eval": [
+    11,
+    40
+   ]
+  },
+  {
+   "id": "ltc-209-opengen-6ply",
+   "moves": [
+    "1,9",
+    "3,9",
+    "3,7",
+    "3,11",
+    "1,10",
+    "5,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#736",
+   "rapfi_eval": [
+    72,
+    66
+   ]
+  },
+  {
+   "id": "ltc-210-opengen-4ply",
+   "moves": [
+    "8,3",
+    "11,5",
+    "13,6",
+    "10,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#776",
+   "rapfi_eval": [
+    -51,
+    -14
+   ]
+  },
+  {
+   "id": "ltc-211-opengen-7ply",
+   "moves": [
+    "1,8",
+    "1,4",
+    "2,5",
+    "0,6",
+    "5,4",
+    "3,5",
+    "0,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#105",
+   "rapfi_eval": [
+    -30,
+    -21
+   ]
+  },
+  {
+   "id": "ltc-212-opengen-4ply",
+   "moves": [
+    "9,8",
+    "11,8",
+    "13,10",
+    "10,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#671",
+   "rapfi_eval": [
+    -38,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-213-opengen-3ply",
+   "moves": [
+    "8,1",
+    "9,4",
+    "8,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#621",
+   "rapfi_eval": [
+    -21,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-214-opengen-4ply",
+   "moves": [
+    "0,14",
+    "2,14",
+    "3,13",
+    "5,12"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#363",
+   "rapfi_eval": [
+    36,
+    25
+   ]
+  },
+  {
+   "id": "ltc-215-opengen-5ply",
+   "moves": [
+    "6,9",
+    "6,10",
+    "10,12",
+    "12,8",
+    "3,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1139",
+   "rapfi_eval": [
+    11,
+    0
+   ]
+  },
+  {
+   "id": "ltc-216-opengen-5ply",
+   "moves": [
+    "5,1",
+    "5,2",
+    "7,5",
+    "8,3",
+    "4,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#932",
+   "rapfi_eval": [
+    -9,
+    -9
+   ]
+  },
+  {
+   "id": "ltc-217-opengen-6ply",
+   "moves": [
+    "4,7",
+    "5,4",
+    "5,2",
+    "3,6",
+    "3,1",
+    "2,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#189",
+   "rapfi_eval": [
+    39,
+    34
+   ]
+  },
+  {
+   "id": "ltc-218-opengen-4ply",
+   "moves": [
+    "2,8",
+    "2,7",
+    "1,7",
+    "4,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1304",
+   "rapfi_eval": [
+    -2,
+    -11
+   ]
+  },
+  {
+   "id": "ltc-219-opengen-5ply",
+   "moves": [
+    "13,2",
+    "12,4",
+    "10,1",
+    "9,1",
+    "9,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#63",
+   "rapfi_eval": [
+    29,
+    19
+   ]
+  },
+  {
+   "id": "ltc-220-opengen-7ply",
+   "moves": [
+    "2,13",
+    "4,11",
+    "1,10",
+    "3,9",
+    "7,10",
+    "10,13",
+    "4,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#425",
+   "rapfi_eval": [
+    -24,
+    -10
+   ]
+  },
+  {
+   "id": "ltc-221-opengen-5ply",
+   "moves": [
+    "6,10",
+    "5,10",
+    "9,8",
+    "5,5",
+    "9,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#125",
+   "rapfi_eval": [
+    -21,
+    23
+   ]
+  },
+  {
+   "id": "ltc-222-opengen-5ply",
+   "moves": [
+    "3,6",
+    "4,3",
+    "0,2",
+    "1,6",
+    "5,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#453",
+   "rapfi_eval": [
+    -15,
+    -47
+   ]
+  },
+  {
+   "id": "ltc-223-opengen-4ply",
+   "moves": [
+    "11,9",
+    "12,6",
+    "7,11",
+    "11,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1142",
+   "rapfi_eval": [
+    35,
+    30
+   ]
+  },
+  {
+   "id": "ltc-224-opengen-3ply",
+   "moves": [
+    "12,10",
+    "9,13",
+    "12,13"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#445",
+   "rapfi_eval": [
+    9,
+    39
+   ]
+  },
+  {
+   "id": "ltc-225-opengen-4ply",
+   "moves": [
+    "0,9",
+    "1,8",
+    "3,6",
+    "3,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1078",
+   "rapfi_eval": [
+    -27,
+    14
+   ]
+  },
+  {
+   "id": "ltc-226-opengen-6ply",
+   "moves": [
+    "9,6",
+    "8,5",
+    "8,8",
+    "10,8",
+    "5,2",
+    "8,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1093",
+   "rapfi_eval": [
+    -42,
+    -50
+   ]
+  },
+  {
+   "id": "ltc-227-opengen-6ply",
+   "moves": [
+    "6,0",
+    "3,0",
+    "5,2",
+    "1,3",
+    "0,0",
+    "4,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#653",
+   "rapfi_eval": [
+    -26,
+    -14
+   ]
+  },
+  {
+   "id": "ltc-228-opengen-6ply",
+   "moves": [
+    "8,12",
+    "5,13",
+    "4,9",
+    "7,12",
+    "4,14",
+    "8,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#508",
+   "rapfi_eval": [
+    -75,
+    -35
+   ]
+  },
+  {
+   "id": "ltc-229-opengen-3ply",
+   "moves": [
+    "7,7",
+    "7,5",
+    "10,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#670",
+   "rapfi_eval": [
+    68,
+    73
+   ]
+  },
+  {
+   "id": "ltc-230-opengen-5ply",
+   "moves": [
+    "14,1",
+    "8,6",
+    "9,7",
+    "12,3",
+    "9,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1176",
+   "rapfi_eval": [
+    -25,
+    -42
+   ]
+  },
+  {
+   "id": "ltc-231-opengen-7ply",
+   "moves": [
+    "14,0",
+    "11,1",
+    "10,2",
+    "13,1",
+    "10,1",
+    "13,4",
+    "13,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#475",
+   "rapfi_eval": [
+    -8,
+    -31
+   ]
+  },
+  {
+   "id": "ltc-232-opengen-5ply",
+   "moves": [
+    "14,10",
+    "13,8",
+    "14,7",
+    "13,11",
+    "10,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1259",
+   "rapfi_eval": [
+    -15,
+    -10
+   ]
+  },
+  {
+   "id": "ltc-233-opengen-6ply",
+   "moves": [
+    "4,5",
+    "5,4",
+    "2,5",
+    "7,5",
+    "8,7",
+    "6,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1055",
+   "rapfi_eval": [
+    -52,
+    -46
+   ]
+  },
+  {
+   "id": "ltc-234-opengen-5ply",
+   "moves": [
+    "5,3",
+    "1,4",
+    "0,5",
+    "3,4",
+    "5,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1386",
+   "rapfi_eval": [
+    -20,
+    -13
+   ]
+  },
+  {
+   "id": "ltc-235-opengen-7ply",
+   "moves": [
+    "6,12",
+    "7,13",
+    "8,14",
+    "6,13",
+    "4,13",
+    "3,11",
+    "5,9"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#365",
+   "rapfi_eval": [
+    12,
+    -20
+   ]
+  },
+  {
+   "id": "ltc-236-opengen-3ply",
+   "moves": [
+    "12,2",
+    "11,4",
+    "9,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#352",
+   "rapfi_eval": [
+    47,
+    45
+   ]
+  },
+  {
+   "id": "ltc-237-opengen-4ply",
+   "moves": [
+    "8,4",
+    "11,4",
+    "14,7",
+    "7,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#997",
+   "rapfi_eval": [
+    35,
+    53
+   ]
+  },
+  {
+   "id": "ltc-238-opengen-5ply",
+   "moves": [
+    "6,13",
+    "6,12",
+    "3,12",
+    "3,9",
+    "4,10"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#231",
+   "rapfi_eval": [
+    33,
+    -6
+   ]
+  },
+  {
+   "id": "ltc-239-opengen-6ply",
+   "moves": [
+    "13,1",
+    "14,3",
+    "12,1",
+    "11,4",
+    "9,0",
+    "13,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#777",
+   "rapfi_eval": [
+    -30,
+    -55
+   ]
+  },
+  {
+   "id": "ltc-240-opengen-5ply",
+   "moves": [
+    "5,2",
+    "1,3",
+    "2,5",
+    "3,4",
+    "1,4"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#339",
+   "rapfi_eval": [
+    36,
+    56
+   ]
+  },
+  {
+   "id": "ltc-241-opengen-4ply",
+   "moves": [
+    "5,4",
+    "2,8",
+    "1,7",
+    "4,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1476",
+   "rapfi_eval": [
+    -8,
+    8
+   ]
+  },
+  {
+   "id": "ltc-242-opengen-7ply",
+   "moves": [
+    "7,2",
+    "12,0",
+    "10,2",
+    "9,1",
+    "9,2",
+    "8,2",
+    "14,0"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1277",
+   "rapfi_eval": [
+    4,
+    16
+   ]
+  },
+  {
+   "id": "ltc-243-opengen-7ply",
+   "moves": [
+    "9,3",
+    "10,4",
+    "10,5",
+    "12,4",
+    "14,7",
+    "10,8",
+    "10,3"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#711",
+   "rapfi_eval": [
+    -10,
+    -22
+   ]
+  },
+  {
+   "id": "ltc-244-opengen-4ply",
+   "moves": [
+    "4,14",
+    "6,12",
+    "5,12",
+    "3,11"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1060",
+   "rapfi_eval": [
+    -20,
+    5
+   ]
+  },
+  {
+   "id": "ltc-245-opengen-7ply",
+   "moves": [
+    "5,5",
+    "3,5",
+    "8,1",
+    "9,2",
+    "3,4",
+    "4,6",
+    "2,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#204",
+   "rapfi_eval": [
+    59,
+    19
+   ]
+  },
+  {
+   "id": "ltc-246-opengen-7ply",
+   "moves": [
+    "7,10",
+    "5,13",
+    "6,13",
+    "5,8",
+    "2,8",
+    "3,13",
+    "1,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1409",
+   "rapfi_eval": [
+    -3,
+    30
+   ]
+  },
+  {
+   "id": "ltc-247-opengen-3ply",
+   "moves": [
+    "3,2",
+    "4,1",
+    "1,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#185",
+   "rapfi_eval": [
+    -15,
+    -12
+   ]
+  },
+  {
+   "id": "ltc-248-opengen-3ply",
+   "moves": [
+    "9,3",
+    "10,2",
+    "13,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#638",
+   "rapfi_eval": [
+    -27,
+    -33
+   ]
+  },
+  {
+   "id": "ltc-249-opengen-5ply",
+   "moves": [
+    "9,6",
+    "8,6",
+    "11,1",
+    "8,1",
+    "11,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1192",
+   "rapfi_eval": [
+    10,
+    31
+   ]
+  },
+  {
+   "id": "ltc-250-opengen-7ply",
+   "moves": [
+    "9,7",
+    "9,10",
+    "10,10",
+    "6,6",
+    "6,7",
+    "8,6",
+    "7,5"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#903",
+   "rapfi_eval": [
+    32,
+    19
+   ]
+  },
+  {
+   "id": "ltc-251-opengen-6ply",
+   "moves": [
+    "3,5",
+    "2,4",
+    "4,2",
+    "6,3",
+    "0,5",
+    "3,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1191",
+   "rapfi_eval": [
+    -31,
+    -28
+   ]
+  },
+  {
+   "id": "ltc-252-opengen-4ply",
+   "moves": [
+    "2,2",
+    "5,2",
+    "4,1",
+    "6,2"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#498",
+   "rapfi_eval": [
+    -8,
+    -8
+   ]
+  },
+  {
+   "id": "ltc-253-opengen-3ply",
+   "moves": [
+    "5,5",
+    "9,6",
+    "10,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#530",
+   "rapfi_eval": [
+    23,
+    37
+   ]
+  },
+  {
+   "id": "ltc-254-opengen-4ply",
+   "moves": [
+    "5,10",
+    "3,12",
+    "1,14",
+    "4,8"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#194",
+   "rapfi_eval": [
+    48,
+    41
+   ]
+  },
+  {
+   "id": "ltc-255-opengen-6ply",
+   "moves": [
+    "12,2",
+    "7,5",
+    "10,6",
+    "9,4",
+    "8,7",
+    "9,7"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#800",
+   "rapfi_eval": [
+    0,
+    14
+   ]
+  },
+  {
+   "id": "ltc-256-opengen-5ply",
+   "moves": [
+    "5,1",
+    "2,4",
+    "3,3",
+    "3,5",
+    "4,6"
+   ],
+   "category": "opengen",
+   "source": "rapfi-opengen#1080",
+   "rapfi_eval": [
+    -14,
+    -1
+   ]
+  }
+ ]
 }

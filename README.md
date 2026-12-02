@@ -72,10 +72,10 @@ python3 scripts/momoku_tune.py review-pr --pr <PR编号> --workers 16 --comment
 
 每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。比赛进行中该页面每 5 秒更新、浏览器每 10 秒自动刷新。
 
-仓库内置两份完全互斥（D4 对称去重）的冻结平衡开局库：
+仓库内置两份完全互斥（D4 对称去重）的冻结平衡开局库，均由 [scripts/openings/build_books.py](scripts/openings/build_books.py) 从五类公开来源构建（Gomocup 2016–2025 官方开局、26 标准开局 + 第五手打点、Swap1 一手交换平衡点、Rapfi 深搜均势集 `rapfi-balanced-29-v1` 及 Rapfi `opengen` 均势补全），全部经 **Rapfi Mix9SVQ 100 万 + 400 万节点双档复核**（评分 `±75` 以内、漂移 `≤50`）后按相同配比分层切分：
 - `bench/openings/stc_tune_256.json`（256 个开局，仅用于 STC 初筛与 SPSA 调参）；
 - `bench/openings/ltc_validate_256.json`（256 个留出开局，仅用于最终 LTC / PR 验收，严禁用于调参）；
-- 维护者还可通过 `make-private-book` 在仓库外生成私有盲测开局库（默认读取 `MOMOKU_PRIVATE_OPENINGS` 或 `../data/momoku-private/blind_review_256.json`），配合 `.github/CODEOWNERS` 与 `review-pr` 把关最终合入。
+- 仓库外还配有同源互斥的私有盲测开局库（默认读取 `MOMOKU_PRIVATE_OPENINGS` 或 `../data/momoku-private/blind_review_256.json`，由 `build_books.py` 或 `make-private-book` 生成），配合 `.github/CODEOWNERS` 与 `review-pr` 把关最终合入。
 
 ## 协议与可调参数
 
