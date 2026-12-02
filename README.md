@@ -41,7 +41,7 @@ cmake --build --preset release-build
 
 ## Agent 调优与 PR 工作流（参考 Stockfish）
 
-贡献者或 Coding Agent 可直接阅读 [AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，使用零依赖跨平台 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成全流程：
+贡献者或 Coding Agent 可直接阅读 [docs/TUNING_GUIDE.md](docs/TUNING_GUIDE.md)（覆盖搜索性能、剪枝、选点、NNUE 阈值、数据库/时间管理、VCF 六大方向实战指南）、[AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，使用零依赖跨平台 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成全流程：
 
 ```bash
 # 1. 全量验证（编译 + 单元测试 + NNUE 回归 + 协议冒烟 + 确定性 bench + ASan/UBSan）
