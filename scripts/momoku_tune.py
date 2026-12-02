@@ -722,6 +722,53 @@ def cmd_verify(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+MATE_SCORE_THRESHOLD = 30000  # |cp| at or above this is a proven win/loss (VALUE_MATE - ply)
+MOVETIME_SOFT_LIMIT_S = 2.0  # movetime overrun guard: max(2 s, 3 x movetime)
+
+
+def movetime_limit_s(movetime_ms: int) -> float:
+    return max(MOVETIME_SOFT_LIMIT_S, 3.0 * movetime_ms / 1000.0)
+
+
+def parse_search_info(lines: list[str]) -> dict[str, Any]:
+    """Extracts the final search telemetry (depth/score/nodes/pv) from one `go` response."""
+    info: dict[str, Any] = {"depth": None, "seldepth": None, "score": None, "bound": None, "nodes": None, "pv": []}
+    for ln in lines:
+        if not ln.startswith("info ") or ln.startswith("info string "):
+            continue
+        ws = ln.split()
+        has_depth = "depth" in ws
+        i = 1
+        while i < len(ws):
+            key = ws[i]
+            if key in ("depth", "seldepth", "nodes") and i + 1 < len(ws):
+                try:
+                    info[key] = int(ws[i + 1])
+                except ValueError:
+                    pass
+                i += 2
+            elif key == "score" and i + 2 < len(ws):
+                try:
+                    value = int(ws[i + 2])
+                except ValueError:
+                    value = None
+                if ws[i + 1] == "mate" and value is not None:
+                    value = (32000 - abs(value)) * (1 if value > 0 else -1)
+                info["score"] = value
+                info["bound"] = None
+                i += 3
+            elif key in ("lowerbound", "upperbound"):
+                info["bound"] = key[0]  # "l" | "u"
+                i += 1
+            elif key == "pv":
+                if has_depth:
+                    info["pv"] = ws[i + 1 :]
+                break
+            else:
+                i += 1
+    return info
+
+
 def play_single_game(
     opening_moves: list[tuple[int, int]],
     black_bin: Path,
@@ -733,7 +780,11 @@ def play_single_game(
     movetime_ms: int,
     watchdog_s: float,
 ) -> dict[str, Any]:
-    """Plays one 15x15 freestyle game with strict legality, timeout, and node-budget checks."""
+    """Plays one 15x15 freestyle game with strict legality, timeout, and node-budget checks.
+
+    Every engine move is recorded with its search telemetry so the game can be replayed,
+    audited (`verify-games`) and visualised (`report.html`) after the fact.
+    """
     black_eng = UciEngine(black_bin, timeout=watchdog_s)
     white_eng = UciEngine(white_bin, timeout=watchdog_s)
     try:
@@ -749,6 +800,7 @@ def play_single_game(
         moves = list(opening_moves)
         occupied = set(moves)
         winner: str | None = None
+        search_log: list[dict[str, Any]] = []
         go_cmd = f"go nodes {nodes_budget}" if mode == "nodes" else f"go movetime {movetime_ms}"
 
         while len(moves) < 225:
@@ -770,21 +822,24 @@ def play_single_game(
             if not (0 <= move[0] < 15 and 0 <= move[1] < 15) or move in occupied:
                 raise RuntimeError(f"{side} played illegal move {move} at ply {len(moves)}")
 
+            info = parse_search_info(lines)
             if mode == "nodes":
-                reported_nodes = None
-                for ln in lines:
-                    ws = ln.split()
-                    if "nodes" in ws:
-                        idx = ws.index("nodes")
-                        if idx + 1 < len(ws):
-                            reported_nodes = int(ws[idx + 1])
-                if reported_nodes is None or reported_nodes > nodes_budget:
-                    raise RuntimeError(f"{side} node budget violated: {reported_nodes} > {nodes_budget}")
-            else:
-                # Soft guard against severe timeout overrun (> max(2s, 3x movetime))
-                if elapsed > max(2.0, 3.0 * movetime_ms / 1000.0):
-                    raise RuntimeError(f"{side} severely exceeded movetime ({elapsed:.2f}s vs {movetime_ms}ms)")
+                if info["nodes"] is None or info["nodes"] > nodes_budget:
+                    raise RuntimeError(f"{side} node budget violated: {info['nodes']} > {nodes_budget}")
+            elif elapsed > movetime_limit_s(movetime_ms):
+                raise RuntimeError(f"{side} severely exceeded movetime ({elapsed:.2f}s vs {movetime_ms}ms)")
 
+            search_log.append(
+                {
+                    "depth": info["depth"],
+                    "seldepth": info["seldepth"],
+                    "score": info["score"],  # centipawns from the mover's perspective
+                    "bound": info["bound"],
+                    "nodes": info["nodes"],
+                    "ms": round(elapsed * 1000.0, 1),
+                    "pv": info["pv"][:10],
+                }
+            )
             moves.append(move)
             occupied.add(move)
             if is_freestyle_win(moves):
@@ -793,12 +848,22 @@ def play_single_game(
 
         return {
             "winner": winner,  # "black" | "white" | None (draw)
+            "end": "five" if winner else "board_full",
             "plies": len(moves),
+            "opening_plies": len(opening_moves),
             "moves": [f"{x},{y}" for x, y in moves],
+            "search": search_log,  # aligned with moves[opening_plies:]
         }
     finally:
         black_eng.close()
         white_eng.close()
+
+
+def cand_points(game: dict[str, Any], cand_color: str) -> int:
+    """Candidate points of one game, doubled (2 = win, 1 = draw, 0 = loss)."""
+    if game["winner"] is None:
+        return 1
+    return 2 if game["winner"] == cand_color else 0
 
 
 def play_opening_pair(
@@ -819,11 +884,6 @@ def play_opening_pair(
     g1 = play_single_game(coords, cand_bin, base_bin, cand_opts, base_opts, mode, nodes_budget, movetime_ms, watchdog_s)
     # Game B: base = black, cand = white
     g2 = play_single_game(coords, base_bin, cand_bin, base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog_s)
-
-    def cand_points(game: dict[str, Any], cand_color: str) -> int:
-        if game["winner"] is None:
-            return 1  # draw -> 0.5 (x2 = 1)
-        return 2 if game["winner"] == cand_color else 0
 
     p1 = cand_points(g1, "black")
     p2 = cand_points(g2, "white")
@@ -906,15 +966,49 @@ def cmd_match(args: argparse.Namespace) -> int:
     cand_opts = {**common_opts, **parse_kv_options(args.cand_opt or [])}
 
     out_dir = Path(args.output).resolve() if args.output else None
+    meta: dict[str, Any] = {
+        "schema": "momoku-sprt-match-v2",
+        "git_rev": git_rev_short(),
+        "preset": args.preset,
+        "mode": mode,
+        "nodes": nodes_budget,
+        "movetime": movetime_ms,
+        "hash_mb": args.hash_mb,
+        "elo0": elo0,
+        "elo1": elo1,
+        "alpha": alpha,
+        "beta": beta,
+        "seed": args.seed,
+        "min_pairs": args.min_pairs,
+        "planned_pairs": len(openings),
+        "workers": args.workers,
+        "host": platform.node(),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "base": str(base_bin),
+        "base_sha256": sha256_file(base_bin),
+        "cand": str(cand_bin),
+        "cand_sha256": sha256_file(cand_bin),
+        "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
+        "nnue_sha256": sha256_file(nnue) if (nnue and not args.no_nnue) else None,
+        "openings": str(openings_path),
+        "openings_sha256": sha256_file(openings_path),
+        "base_options": base_opts,
+        "cand_options": cand_opts,
+    }
+
     games_log = None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "match_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         games_log = (out_dir / "games.jsonl").open("w", encoding="utf-8")
+        for stale in ("report.json", "audit.json", "pr_report.md"):
+            (out_dir / stale).unlink(missing_ok=True)
 
     pentanomial = [0, 0, 0, 0, 0]
     wins = draws = losses = 0
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
+    last_live_render = 0.0
 
     print(
         f"[match:{args.preset}] mode={mode} budget={nodes_budget if mode == 'nodes' else f'{movetime_ms}ms'} "
@@ -922,6 +1016,8 @@ def cmd_match(args: argparse.Namespace) -> int:
         f"book={openings_path.name} nnue={nnue.name if (nnue and not args.no_nnue) else 'off'}",
         flush=True,
     )
+    if out_dir is not None:
+        print(f"[match] live report: {out_dir / 'report.html'}", flush=True)
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -957,12 +1053,13 @@ def cmd_match(args: argparse.Namespace) -> int:
                     wins += pair_res["cand_wins"]
                     draws += pair_res["draws"]
                     losses += pair_res["cand_losses"]
-                    if games_log is not None:
-                        games_log.write(json.dumps(pair_res) + "\n")
-                        games_log.flush()
-
                     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
                     elapsed = time.monotonic() - t_start
+                    if games_log is not None:
+                        pair_res["seq"] = stats.pairs
+                        pair_res["elapsed_s"] = round(elapsed, 2)
+                        games_log.write(json.dumps(pair_res, separators=(",", ":")) + "\n")
+                        games_log.flush()
                     print(
                         f"  pairs={stats.pairs:3d}/{len(openings)} games={stats.games:3d} "
                         f"W/D/L={wins}/{draws}/{losses} ptnml={pentanomial} "
@@ -971,6 +1068,13 @@ def cmd_match(args: argparse.Namespace) -> int:
                         f"({elapsed:.1f}s)",
                         flush=True,
                     )
+
+                if out_dir is not None and time.monotonic() - last_live_render >= LIVE_REPORT_INTERVAL_S:
+                    last_live_render = time.monotonic()
+                    try:
+                        render_match_html(out_dir)
+                    except Exception as exc:  # live view must never abort a match
+                        print(f"  [warn] live report render failed: {exc}", file=sys.stderr, flush=True)
 
                 if stats.status != "running" and stats.pairs >= args.min_pairs:
                     # Stop launching new pairs; let already-running pairs finish cleanly
@@ -986,38 +1090,425 @@ def cmd_match(args: argparse.Namespace) -> int:
         stats = dataclasses.replace(stats, status="INCONCLUSIVE")
 
     report = {
-        "schema": "momoku-sprt-match-v1",
-        "git_rev": git_rev_short(),
-        "preset": args.preset,
-        "mode": mode,
-        "nodes": nodes_budget,
-        "movetime": movetime_ms,
-        "hash_mb": args.hash_mb,
-        "elo0": elo0,
-        "elo1": elo1,
-        "alpha": alpha,
-        "beta": beta,
-        "seed": args.seed,
+        **meta,
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
-        "base": str(base_bin),
-        "base_sha256": sha256_file(base_bin),
-        "cand": str(cand_bin),
-        "cand_sha256": sha256_file(cand_bin),
-        "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
-        "nnue_sha256": sha256_file(nnue) if (nnue and not args.no_nnue) else None,
-        "openings": str(openings_path),
-        "openings_sha256": sha256_file(openings_path),
-        "base_options": base_opts,
-        "cand_options": cand_opts,
+        "games_sha256": sha256_file(out_dir / "games.jsonl") if out_dir is not None else None,
         "sprt": dataclasses.asdict(stats),
     }
 
     md = render_pr_match_markdown(report)
     if out_dir is not None:
         (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        audit = audit_match_dir(out_dir)
+        (out_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+        md += f"- **Independent audit (`verify-games`)**: `{audit['status']}` — {audit['summary']}\n"
         (out_dir / "pr_report.md").write_text(md, encoding="utf-8")
+        html_path = render_match_html(out_dir)
+        print(f"[match] audit: {audit['status']} — {audit['summary']}")
+        print(f"[match] interactive report: {html_path}")
 
     print("\n" + md)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Match audit (`verify-games`) & interactive HTML report (`render-report`)
+# ---------------------------------------------------------------------------
+
+LIVE_REPORT_INTERVAL_S = 5.0
+REPORT_TEMPLATE = Path(__file__).resolve().parent / "match_report_template.html"
+REPORT_DATA_PLACEHOLDER = "/*__MOMOKU_REPORT_DATA__*/null"
+PAIR_BIN_LABELS = ("LL", "LD", "WL/DD", "WD", "WW")
+_FIVE_DIRS = ((1, 0), (0, 1), (1, 1), (1, -1))
+
+
+def load_match_dir(out_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Returns (meta-or-final-report, logged pairs in completion order, is_final)."""
+    report_path = out_dir / "report.json"
+    meta_path = out_dir / "match_meta.json"
+    final = report_path.exists()
+    if final:
+        meta = json.loads(report_path.read_text(encoding="utf-8"))
+    elif meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    else:
+        raise FileNotFoundError(f"{out_dir} contains neither report.json nor match_meta.json")
+
+    pairs: list[dict[str, Any]] = []
+    games_path = out_dir / "games.jsonl"
+    if games_path.exists():
+        lines = games_path.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                pairs.append(json.loads(line))
+            except json.JSONDecodeError:
+                if final or i != len(lines) - 1:
+                    raise
+                # A live match may be mid-write on the final line; ignore it until the next render.
+    return meta, pairs, final
+
+
+def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -> bool:
+    for dx, dy in _FIVE_DIRS:
+        count = 1
+        for sign in (-1, 1):
+            xx, yy = x + dx * sign, y + dy * sign
+            while owner.get((xx, yy)) == color:
+                count += 1
+                xx += dx * sign
+                yy += dy * sign
+        if count >= 5:
+            return True
+    return False
+
+
+def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | None, list[str]]:
+    """Re-plays a recorded game from its raw move list and independently decides the result.
+
+    Returns (winner, problems). The recorded `winner` field is never trusted.
+    """
+    problems: list[str] = []
+    raw = list(game.get("moves") or [])
+    if raw[: len(opening_moves)] != list(opening_moves):
+        problems.append("move list does not start with the logged opening")
+    owner: dict[tuple[int, int], int] = {}
+    winner: str | None = None
+    for ply, token in enumerate(raw):
+        try:
+            x_s, y_s = token.split(",")
+            x, y = int(x_s), int(y_s)
+        except (ValueError, AttributeError):
+            problems.append(f"ply {ply + 1}: malformed move {token!r}")
+            return None, problems
+        if not (0 <= x < 15 and 0 <= y < 15):
+            problems.append(f"ply {ply + 1}: move {token} is off the 15x15 board")
+            return None, problems
+        if (x, y) in owner:
+            problems.append(f"ply {ply + 1}: move {token} lands on an occupied point")
+            return None, problems
+        color = ply % 2
+        owner[(x, y)] = color
+        if _forms_five(owner, x, y, color):
+            if ply < len(opening_moves):
+                problems.append(f"ply {ply + 1}: opening already contains five in a row")
+            elif ply != len(raw) - 1:
+                problems.append(f"ply {ply + 1}: five in a row but the game continued for {len(raw) - ply - 1} more plies")
+            winner = "black" if color == 0 else "white"
+            break
+    if winner is None and len(raw) != 225:
+        problems.append(f"game stopped at ply {len(raw)} without five in a row on a non-full board")
+    if game.get("winner") != winner:
+        problems.append(f"logged winner {game.get('winner')!r} != re-judged winner {winner!r}")
+    if game.get("plies") not in (None, len(raw)):
+        problems.append(f"logged plies {game.get('plies')} != {len(raw)} recorded moves")
+    return winner, problems
+
+
+def _replay_one(game: dict[str, Any], cand_black: bool, meta: dict[str, Any], watchdog: float) -> list[str]:
+    base_bin, cand_bin = Path(meta["base"]), Path(meta["cand"])
+    opening = [tuple(map(int, m.split(","))) for m in game["moves"][: game["opening_plies"]]]
+    black_bin, white_bin = (cand_bin, base_bin) if cand_black else (base_bin, cand_bin)
+    black_opts, white_opts = (
+        (meta["cand_options"], meta["base_options"]) if cand_black else (meta["base_options"], meta["cand_options"])
+    )
+    fresh = play_single_game(opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog)
+    return fresh["moves"]
+
+
+def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, watchdog: float = 120.0) -> dict[str, Any]:
+    """Independently re-derives every number of a match from the raw per-game move logs."""
+    out_dir = Path(out_dir).resolve()
+    meta, pairs, final = load_match_dir(out_dir)
+    checks: list[dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    # 1. Integrity of the raw log against the frozen summary
+    if final and meta.get("games_sha256"):
+        actual = sha256_file(out_dir / "games.jsonl")
+        if actual == meta["games_sha256"]:
+            add("games_log_integrity", "pass", f"games.jsonl sha256 matches report ({actual[:12]})")
+        else:
+            add("games_log_integrity", "fail", f"games.jsonl sha256 {actual[:12]} != report {meta['games_sha256'][:12]}")
+    else:
+        add("games_log_integrity", "skip", "match still running or legacy report without games_sha256")
+
+    # 2. Binaries / weights / book still match the hashes recorded at match start
+    hashed = [("base", "base_sha256"), ("cand", "cand_sha256"), ("nnue", "nnue_sha256"), ("openings", "openings_sha256")]
+    present, missing, mismatched = [], [], []
+    for key, sha_key in hashed:
+        if not meta.get(key) or not meta.get(sha_key):
+            continue
+        path = Path(meta[key])
+        if not path.exists():
+            missing.append(key)
+        elif sha256_file(path) != meta[sha_key]:
+            mismatched.append(key)
+        else:
+            present.append(key)
+    if mismatched:
+        add("artifact_hashes", "fail", f"files changed since the match: {', '.join(mismatched)}")
+    elif present:
+        add("artifact_hashes", "pass", f"sha256 verified: {', '.join(present)}" + (f"; not on this host: {', '.join(missing)}" if missing else ""))
+    else:
+        add("artifact_hashes", "skip", "recorded binaries/book are not available on this host")
+
+    # 3. Opening provenance: the seeded schedule must reproduce every logged opening (no cherry-picking)
+    book_path = Path(meta["openings"]) if meta.get("openings") else None
+    schedule: list[dict[str, Any]] | None = None
+    if book_path and book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256"):
+        book_openings = list(json.loads(book_path.read_text(encoding="utf-8"))["openings"])
+        random.Random(meta["seed"]).shuffle(book_openings)
+        schedule = book_openings
+    seen_idx: set[int] = set()
+    schedule_errors: list[str] = []
+    for pr in pairs:
+        idx = pr["pair_idx"]
+        if idx in seen_idx:
+            schedule_errors.append(f"pair_idx {idx} logged twice")
+        seen_idx.add(idx)
+        if schedule is not None:
+            expected = schedule[idx % len(schedule)]
+            if pr["opening_id"] != expected["id"] or list(pr["opening_moves"]) != list(expected["moves"]):
+                schedule_errors.append(f"pair_idx {idx}: opening {pr['opening_id']} != seeded schedule {expected['id']}")
+    if schedule_errors:
+        add("opening_schedule", "fail", "; ".join(schedule_errors[:5]))
+    elif schedule is not None:
+        add("opening_schedule", "pass", f"all {len(pairs)} openings match seed {meta['seed']} shuffle of {book_path.name}")
+    else:
+        add("opening_schedule", "skip", "opening book unavailable on this host; only the duplicate check was performed")
+
+    workers = int(meta.get("workers") or 1)
+    if seen_idx:
+        gaps = sorted(set(range(max(seen_idx) + 1)) - seen_idx)
+        planned = int(meta.get("planned_pairs") or 0)
+        ran_to_end = final and meta["sprt"]["status"] == "INCONCLUSIVE" and planned > 0
+        if len(gaps) > max(0, workers - 1) or (ran_to_end and len(seen_idx) != planned):
+            add("pair_completeness", "fail", f"{len(gaps)} scheduled pairs missing from the log (e.g. {gaps[:5]})")
+        else:
+            add("pair_completeness", "pass", f"{len(seen_idx)} pairs logged; {len(gaps)} in-flight pairs dropped at the stop point (<= workers-1)")
+    else:
+        add("pair_completeness", "skip", "no pairs logged yet")
+
+    # 4. Re-judge every game from raw moves & recompute pentanomial / W-D-L
+    pentanomial = [0, 0, 0, 0, 0]
+    wins = draws = losses = 0
+    game_errors: list[str] = []
+    budget_errors: list[str] = []
+    telemetry_games = 0
+    nodes_mode = meta.get("mode") == "nodes"
+    limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
+    for pr in pairs:
+        pts: list[int] = []
+        for key, cand_color in (("game_cand_black", "black"), ("game_cand_white", "white")):
+            game = pr[key]
+            winner, problems = rejudge_game(game, pr["opening_moves"])
+            game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
+            pts.append(cand_points({"winner": winner}, cand_color))
+            search = game.get("search")
+            if search is not None:
+                telemetry_games += 1
+                if game.get("opening_plies") != len(pr["opening_moves"]) or len(search) != len(game["moves"]) - len(pr["opening_moves"]):
+                    budget_errors.append(f"pair {pr['pair_idx']} {key}: telemetry not aligned with engine moves")
+                for k, s in enumerate(search):
+                    if nodes_mode and (s.get("nodes") is None or s["nodes"] > meta["nodes"]):
+                        budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: nodes {s.get('nodes')} > {meta['nodes']}")
+                    if not nodes_mode and s.get("ms", 0) > limit_ms:
+                        budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: {s['ms']} ms > {limit_ms:.0f} ms")
+        pair_bin = pts[0] + pts[1]
+        if pair_bin != pr.get("pair_bin"):
+            game_errors.append(f"pair {pr['pair_idx']}: logged bin {pr.get('pair_bin')} != re-judged {pair_bin}")
+        pentanomial[pair_bin] += 1
+        wins += sum(p == 2 for p in pts)
+        draws += sum(p == 1 for p in pts)
+        losses += sum(p == 0 for p in pts)
+    n_games = 2 * len(pairs)
+    if game_errors:
+        add("game_rejudge", "fail", f"{len(game_errors)} problems: " + "; ".join(game_errors[:5]))
+    else:
+        add("game_rejudge", "pass" if pairs else "skip", f"{n_games} games re-played from raw moves: legal, correctly terminated, results match")
+    if budget_errors:
+        add("search_budget", "fail", f"{len(budget_errors)} violations: " + "; ".join(budget_errors[:5]))
+    elif telemetry_games:
+        budget = f"nodes <= {meta['nodes']}" if nodes_mode else f"wall time <= {limit_ms:.0f} ms"
+        add("search_budget", "pass", f"every engine move in {telemetry_games} games respected {budget}")
+    else:
+        add("search_budget", "skip", "legacy log without per-move telemetry")
+
+    # 5. Recompute SPRT statistics & the stopping rule from the re-judged results
+    elo0, elo1, alpha, beta = meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]
+    recomputed = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
+    if final:
+        rep = meta["sprt"]
+        expected_status = recomputed.status if recomputed.status != "running" else "INCONCLUSIVE"
+        diffs = []
+        if rep["pentanomial"] != pentanomial or [rep["wins"], rep["draws"], rep["losses"]] != [wins, draws, losses]:
+            diffs.append(f"counts {rep['pentanomial']} vs {pentanomial}")
+        for key in ("llr", "elo", "elo_err95", "los"):
+            if abs(float(rep[key]) - float(getattr(recomputed, key))) > 1e-6:
+                diffs.append(f"{key} {rep[key]:.6f} vs {getattr(recomputed, key):.6f}")
+        if rep["status"] != expected_status:
+            diffs.append(f"status {rep['status']} vs {expected_status}")
+        if diffs:
+            add("sprt_recompute", "fail", "; ".join(diffs))
+        else:
+            add("sprt_recompute", "pass", f"LLR {recomputed.llr:+.3f}, Elo {recomputed.elo:+.2f} ± {recomputed.elo_err95:.2f}, status {expected_status} reproduced exactly")
+    else:
+        add("sprt_recompute", "skip", f"match running: LLR {recomputed.llr:+.3f} after {recomputed.pairs} pairs")
+
+    first_cross = None
+    run_p, run_w, run_d, run_l = [0, 0, 0, 0, 0], 0, 0, 0
+    for k, pr in enumerate(pairs):
+        run_p[pr["pair_bin"]] += 1
+        run_w += pr["cand_wins"]
+        run_d += pr["draws"]
+        run_l += pr["cand_losses"]
+        st = compute_pentanomial_sprt(run_p, run_w, run_d, run_l, elo0, elo1, alpha, beta)
+        if st.status != "running" and st.pairs >= int(meta.get("min_pairs") or 0):
+            first_cross = k + 1
+            break
+    if first_cross is None:
+        add("stopping_rule", "pass" if pairs else "skip", "LLR never crossed a bound; no early stop taken")
+    elif len(pairs) - first_cross < workers:
+        add("stopping_rule", "pass", f"first bound crossing at pair {first_cross}; stopped within the same completion batch")
+    else:
+        add("stopping_rule", "fail", f"LLR crossed a bound at pair {first_cross} but {len(pairs) - first_cross} more pairs were logged")
+
+    # 6. Optional determinism replay: fixed-node games must be bit-exact reproducible by the hashed binaries
+    replayed = 0
+    if replay > 0:
+        artifacts_ok = "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"} and not missing
+        if not nodes_mode:
+            add("determinism_replay", "skip", "only fixed-node matches are deterministic")
+        elif not artifacts_ok:
+            add("determinism_replay", "skip", "binaries / weights / book not all present with matching sha256")
+        else:
+            pool_items = [(pr, key == "game_cand_black", pr[key]) for pr in pairs for key in ("game_cand_black", "game_cand_white")]
+            sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
+            mismatches: list[str] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
+                futs = {pool.submit(_replay_one, g, cb, meta, watchdog): (pr, cb, g) for pr, cb, g in sample}
+                for fut in concurrent.futures.as_completed(futs):
+                    pr, cb, g = futs[fut]
+                    fresh = fut.result()
+                    replayed += 1
+                    if fresh != g["moves"]:
+                        div = next((i for i, (a, b) in enumerate(zip(fresh, g["moves"])) if a != b), min(len(fresh), len(g["moves"])))
+                        mismatches.append(f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'} diverges at ply {div + 1}")
+            if mismatches:
+                add("determinism_replay", "fail", f"{len(mismatches)}/{replayed} games not reproduced: " + "; ".join(mismatches[:5]))
+            else:
+                add("determinism_replay", "pass", f"{replayed} randomly sampled games re-played by the hashed binaries: move-for-move identical")
+
+    failed = [c for c in checks if c["status"] == "fail"]
+    passed = [c for c in checks if c["status"] == "pass"]
+    status = "FAIL" if failed else ("PASS" if final else "PARTIAL")
+    summary = (
+        f"{len(passed)} passed, {len(failed)} failed, {len(checks) - len(passed) - len(failed)} skipped; "
+        f"{n_games} games re-judged" + (f", {replayed} replayed" if replayed else "")
+    )
+    return {
+        "schema": "momoku-match-audit-v1",
+        "status": status,
+        "summary": summary,
+        "audited_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "audit_host": platform.node(),
+        "games_sha256": sha256_file(out_dir / "games.jsonl") if (out_dir / "games.jsonl").exists() else None,
+        "games_replayed": replayed,
+        "checks": checks,
+        "recomputed": dataclasses.asdict(recomputed),
+    }
+
+
+def _compact_game(game: dict[str, Any], cand_black: bool) -> dict[str, Any]:
+    search = game.get("search")
+    return {
+        "cb": cand_black,
+        "w": {"black": "b", "white": "w"}.get(game.get("winner")),
+        "op": game.get("opening_plies", 0),
+        "mv": [list(map(int, m.split(","))) for m in game["moves"]],
+        "s": None
+        if search is None
+        else [[s.get("depth"), s.get("seldepth"), s.get("score"), s.get("bound"), s.get("nodes"), s.get("ms"), " ".join(s.get("pv") or [])] for s in search],
+    }
+
+
+def render_match_html(out_dir: Path) -> Path:
+    """Writes a self-contained interactive report.html (charts + 15x15 replay) next to games.jsonl."""
+    out_dir = Path(out_dir).resolve()
+    meta, pairs, final = load_match_dir(out_dir)
+    elo0, elo1, alpha, beta = meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]
+
+    trajectory = []
+    pent, w, d, l = [0, 0, 0, 0, 0], 0, 0, 0
+    stats = compute_pentanomial_sprt(pent, w, d, l, elo0, elo1, alpha, beta)
+    for pr in pairs:
+        pent[pr["pair_bin"]] += 1
+        w += pr["cand_wins"]
+        d += pr["draws"]
+        l += pr["cand_losses"]
+        stats = compute_pentanomial_sprt(pent, w, d, l, elo0, elo1, alpha, beta)
+        trajectory.append([stats.pairs, round(stats.llr, 4), round(stats.elo, 3), round(stats.elo_err95, 3)])
+
+    audit = None
+    audit_path = out_dir / "audit.json"
+    if final and audit_path.exists():
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+
+    data = {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "live": not final,
+        "dir": str(out_dir),
+        "meta": {k: v for k, v in meta.items() if k != "sprt"},
+        "sprt": meta["sprt"] if final else dataclasses.asdict(stats),
+        "trajectory": trajectory,
+        "audit": audit,
+        "pairs": [
+            {
+                "idx": pr["pair_idx"],
+                "seq": pr.get("seq", k + 1),
+                "id": pr["opening_id"],
+                "bin": pr["pair_bin"],
+                "t": pr.get("elapsed_s"),
+                "g": [_compact_game(pr["game_cand_black"], True), _compact_game(pr["game_cand_white"], False)],
+            }
+            for k, pr in enumerate(pairs)
+        ],
+    }
+    payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
+    html = REPORT_TEMPLATE.read_text(encoding="utf-8").replace(REPORT_DATA_PLACEHOLDER, payload)
+    target = out_dir / "report.html"
+    tmp = out_dir / ".report.html.tmp"
+    tmp.write_text(html, encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def _print_audit(audit: dict[str, Any]) -> None:
+    icons = {"pass": "PASS", "fail": "FAIL", "skip": "skip"}
+    print(f"\n=== Match audit: {audit['status']} ===")
+    for c in audit["checks"]:
+        print(f"  [{icons[c['status']]:>4}] {c['name']:<20} {c['detail']}")
+    print(f"  -> {audit['summary']}")
+
+
+def cmd_verify_games(args: argparse.Namespace) -> int:
+    out_dir = Path(args.dir).resolve()
+    audit = audit_match_dir(out_dir, replay=args.replay, replay_workers=args.workers, watchdog=args.watchdog)
+    _print_audit(audit)
+    if not args.no_write and (out_dir / "report.json").exists():
+        (out_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+        print(f"  audit.json + report.html refreshed: {render_match_html(out_dir)}")
+    return 0 if audit["status"] != "FAIL" else 1
+
+
+def cmd_render_report(args: argparse.Namespace) -> int:
+    path = render_match_html(Path(args.dir))
+    print(f"Interactive report: {path}")
     return 0
 
 
@@ -1336,6 +1827,9 @@ def evaluate_review_verdict(
     if guardrail_errors:
         return "BLOCKED_GUARDRAIL", "Guardrail violation(s) detected; do not merge."
     if match_report:
+        audit = match_report.get("audit") or {}
+        if audit.get("status") == "FAIL":
+            return "BLOCKED_AUDIT_FAIL", f"Independent games.jsonl audit FAILED: {audit.get('summary', '')}"
         status = match_report["sprt"]["status"]
         elo = match_report["sprt"]["elo"]
         llr = match_report["sprt"]["llr"]
@@ -1476,6 +1970,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             )
             cmd_match(match_args)
             match_report = json.loads((match_dir / "report.json").read_text(encoding="utf-8"))
+            audit_file = match_dir / "audit.json"
+            if audit_file.exists():
+                match_report["audit"] = json.loads(audit_file.read_text(encoding="utf-8"))
         elif bench_ab["non_functional_identical"]:
             print("[review-pr] Identical deterministic bench signature (NFC); skipping Elo match.", flush=True)
 
@@ -1511,6 +2008,13 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         if match_report:
             lines.append("")
             lines.append(render_pr_match_markdown(match_report).rstrip())
+            if match_report.get("audit"):
+                a = match_report["audit"]
+                lines.append(f"- **Independent audit (`verify-games`)**: `{a['status']}` — {a['summary']}")
+            lines.append(
+                f"- **Interactive report**: `{match_dir / 'report.html'}` (LLR/Elo curves + 15x15 replay of every game; "
+                "maintainers may attach it to the PR)"
+            )
 
         review_md = "\n".join(lines) + "\n"
         (out_dir / "review.md").write_text(review_md, encoding="utf-8")
@@ -1609,8 +2113,20 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
 
     for label, path in (("STC", args.stc_report), ("LTC", args.ltc_report)):
         if path:
-            mr = json.loads(Path(path).read_text(encoding="utf-8"))
+            report_path = Path(path)
+            mr = json.loads(report_path.read_text(encoding="utf-8"))
             sections.append(render_pr_match_markdown(mr).rstrip())
+            audit = audit_match_dir(report_path.parent) if (report_path.parent / "games.jsonl").exists() else None
+            if audit is None:
+                violations.append(f"{label}: games.jsonl missing next to {report_path.name}; the match cannot be audited.")
+            else:
+                sections.append(f"- **Independent audit (`verify-games`)**: `{audit['status']}` — {audit['summary']}")
+                if audit["status"] == "FAIL":
+                    failed = ", ".join(c["name"] for c in audit["checks"] if c["status"] == "fail")
+                    violations.append(f"{label}: games.jsonl audit FAILED ({failed}).")
+            sections.append(
+                "- **Interactive report**: attach `report.html` from the match directory (LLR/Elo curves + replay of every game)."
+            )
             sections.append("")
 
     body = "\n".join(sections) + "\n"
@@ -1691,8 +2207,24 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--seed", type=int, default=20261130)
     pm.add_argument("--base-opt", action="append", help="Extra UCI option for base (KEY=VALUE)")
     pm.add_argument("--cand-opt", action="append", help="Extra UCI option for candidate (KEY=VALUE)")
-    pm.add_argument("--output", default=None, help="Directory to save report.json, games.jsonl, pr_report.md")
+    pm.add_argument(
+        "--output",
+        default=None,
+        help="Directory for games.jsonl, report.json, audit.json, pr_report.md and the live interactive report.html",
+    )
     pm.set_defaults(func=cmd_match)
+
+    pvg = sub.add_parser("verify-games", help="Independently re-judge a match from raw games.jsonl and recompute SPRT")
+    pvg.add_argument("--dir", required=True, help="Match output directory (games.jsonl + report.json)")
+    pvg.add_argument("--replay", type=int, default=0, help="Re-play N sampled fixed-node games with the hashed binaries")
+    pvg.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 4) // 2)))
+    pvg.add_argument("--watchdog", type=float, default=120.0)
+    pvg.add_argument("--no-write", action="store_true", help="Do not write audit.json / refresh report.html")
+    pvg.set_defaults(func=cmd_verify_games)
+
+    prr = sub.add_parser("render-report", help="(Re)generate the interactive report.html for a match directory")
+    prr.add_argument("--dir", required=True)
+    prr.set_defaults(func=cmd_render_report)
 
     ps = sub.add_parser("spsa", help="Run SPSA parameter tuning on STC opening book")
     ps.add_argument("--engine", required=True)

@@ -22,6 +22,13 @@ python3 scripts/momoku_tune.py match --preset stc --mode nodes --base /tmp/momok
 # 5. Stage 2 LTC Pentanomial SPRT [0, +15] on HELD-OUT ltc_validate_256.json
 python3 scripts/momoku_tune.py match --preset ltc --mode movetime --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
 
+# 5b. Independent audit of a match directory: re-judges every game from raw moves, re-derives the
+#     pentanomial/LLR/Elo, checks the seeded opening schedule & stopping rule, and (fixed-node only)
+#     replays sampled games with the hashed binaries. `match` already runs it once automatically.
+python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
+#     Open /tmp/stc/report.html in a browser: LLR / Elo curves, pentanomial, telemetry, and a
+#     15x15 replay of every game (live-refreshing while the match is still running).
+
 # 6. SPSA parameter tuning (always on STC book, NEVER on LTC book)
 python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
 
@@ -69,6 +76,7 @@ Every PR must represent **one clean, attributable hypothesis** (do not mix unrel
 - **NEVER bump `VERSION`** in contributor PRs (maintainers bump `VERSION` only on release).
 - **NEVER download model weights automatically** — always use local weights provided via `MOMOKU_NNUE_WEIGHT` or `--nnue`.
 - **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately.
+- **Never hand-edit match artifacts** (`games.jsonl`, `report.json`, `audit.json`). Every match directory cited in a PR must pass `verify-games` (`pr-check` re-runs it and blocks on `FAIL`); attach the generated `report.html` so reviewers can inspect curves and replay games.
 - **Check `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., child TT prefetch, MovePicker/NodeType template explosion).
 - When tuning parameters via `setoption`/SPSA, promote winning values into `src/search_params.h` defaults before running the final held-out LTC gate and opening the PR.
 - **Maintainer Authority**: PRs are reviewed and merged by repository maintainers (`.github/CODEOWNERS`) after independent verification (`scripts/momoku_tune.py review-pr`) on a private blind-test opening book. Never self-approve or bypass review gates.

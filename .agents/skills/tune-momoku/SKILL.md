@@ -94,6 +94,22 @@ For any functional change (Track A or Track B):
    ```
    Require `H1_ACCEPTED` (zero faults) before opening a PR.
 
+## Step 3b: Audit & Inspect the Match Evidence
+
+Each `match --output <dir>` writes `games.jsonl` (every move + per-move depth/score/nodes/time/PV),
+`report.json`, `audit.json` and a self-contained `report.html`. Before trusting any result:
+
+```bash
+python3 scripts/momoku_tune.py verify-games --dir /tmp/momoku-exp/stc --replay 16
+python3 scripts/momoku_tune.py verify-games --dir /tmp/momoku-exp/ltc
+```
+
+- All checks must be `PASS` (games re-judged from raw moves, seeded opening schedule, no dropped pairs,
+  search budget respected, SPRT/LLR recomputed exactly, stopping rule honoured, sampled fixed-node games
+  reproduced move-for-move by the hashed binaries).
+- Open `report.html` and skim the LLR/Elo curves plus a few `WW` and `LL` games in the 15x15 replay to make
+  sure wins come from better play rather than an engine bug (e.g. a side blundering an open four).
+
 ## Step 4: PR Guardrail Audit & Open Pull Request
 
 1. Generate the Stockfish-style PR body and check guardrails (`VERSION`, `bench/openings/` untouched):
