@@ -71,6 +71,10 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
 	options["depth_limit"] = 0;
+	options["clock_p1"] = 0;
+	options["clock_p2"] = 0;
+	options["inc_p1"] = 0;
+	options["inc_p2"] = 0;
 	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = desc.defaultValue; });
 
 	// A single thread is the deterministic baseline for correctness tests and
@@ -149,6 +153,10 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	limits.movetime = search_time_budget(options["timeout_turn"]);
 	limits.nodes = options["nodes_limit"];
 	limits.depth = static_cast<int>(options["depth_limit"]);
+	limits.time[P1] = options["clock_p1"];
+	limits.time[P2] = options["clock_p2"];
+	limits.inc[P1] = options["inc_p1"];
+	limits.inc[P2] = options["inc_p2"];
 	limits.startTime = startTime;
 
 	threads.start_thinking(pos, limits);

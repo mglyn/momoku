@@ -8,6 +8,7 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
+#include "time_management.h"
 #include "tt.h"
 
 #include <algorithm>
@@ -517,6 +518,37 @@ void test_tunable_params_roundtrip(SearchHarness& harness) {
 	});
 }
 
+void test_clock_time_management_budget() {
+	const SearchParams params;
+	struct ClockCase {
+		TimePoint time;
+		TimePoint inc;
+	};
+	for (const ClockCase c : {ClockCase{10'000, 100}, ClockCase{60'000, 600}, ClockCase{300, 10}, ClockCase{40, 0}}) {
+		LimitsType limits;
+		limits.time[P1] = limits.time[P2] = c.time;
+		limits.inc[P1] = limits.inc[P2] = c.inc;
+		limits.startTime = now();
+		TimeManagement tm;
+		tm.init(limits, P1, params);
+		check(tm.optimum() >= 1 && tm.optimum() <= tm.maximum(), "clock target must lie within the hard cap");
+		const TimePoint hardCap = std::max<TimePoint>(1, c.time * 8 / 10 - params.moveOverhead);
+		check(tm.maximum() <= hardCap, "clock hard cap must keep 20% of the remaining time");
+	}
+
+	LimitsType stc;
+	stc.time[P1] = stc.time[P2] = 10'000;
+	stc.inc[P1] = stc.inc[P2] = 100;
+	TimeManagement tm;
+	tm.init(stc, P2, params);
+	check(tm.optimum() >= 200 && tm.optimum() <= 1'500, "10+0.1 should target a few hundred ms per move");
+
+	LimitsType noClock;
+	noClock.movetime = 500;
+	tm.init(noClock, P1, params);
+	check(tm.optimum() == 0 && tm.maximum() == 0, "movetime searches must not use clock management");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -540,6 +572,7 @@ int main(int argc, char** argv) {
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
+		run_test("clock_time_management_budget", test_clock_time_management_budget);
 
 		if (argc > 1) {
 			std::string error;
