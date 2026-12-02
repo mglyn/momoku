@@ -68,6 +68,52 @@ Every PR must represent **one clean, attributable hypothesis** (do not mix unrel
 | **Pure Speedup (NFC)** | `[perf]` | 1. `verify --asan` PASS<br>2. `bench-ab --rounds 9` → `non_functional_identical == true` AND median NPS gain `>= +1.5%` |
 | **Bugfix** | `[bugfix]` | 1. New regression test in `tests/`<br>2. `verify --asan` PASS (plus `simplify` / `stc` if search output changed) |
 
+## Automatic Evaluation Procedure (branch vs `master`)
+
+Agents evaluating any branch (their own or a contributor's) run this loop end to end without asking, and
+only report once every required SPRT has **reached a bound**.
+
+1. **Build the baseline from `master` in an isolated worktree** (never reuse a stale binary):
+   ```bash
+   RAPFI=$(git rev-parse --show-toplevel)/../third_party/rapfi/Rapfi
+   git fetch origin && git worktree add /tmp/momoku-base origin/master
+   (cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 -DRAPFI_ROOT=$RAPFI && cmake --build --preset linux-nnue-avx2-build -j)
+   ```
+   Build the candidate from the branch the same way (`build/nnue/AVX2/release/momok_*_nnue_release`).
+2. **Classify the change with the bench signature** (`bench --depth 12` with NNUE, base vs cand):
+   - identical signature -> *no functional change*: run `bench-ab --rounds 9`; a `[perf]` PR needs a median
+     NPS gain >= +1.5%. If the change also touched protocol / time handling, add step 4's `simplify` gate.
+   - different signature -> *functional change*: run step 3.
+3. **Functional gate**: `match --preset stc` (clock 10+0.1, `[0, +20]`), and only after `H1_ACCEPTED`,
+   `match --preset ltc` (clock 60+0.6, `[0, +15]`, held-out book). Both use the default `--mode clock`.
+4. **Non-regression gate** (`[refactor]`, protocol/time-management changes, or when the baseline cannot
+   play the candidate's mode): `match --preset simplify` (`[-15, +2]`). `match` refuses clock mode if
+   `master` predates `go btime/wtime` support; then use `--mode movetime` (both sides search a fixed
+   250 ms per move), as in the first evaluation of the time-management PR.
+5. **Run settings**: `--workers 48` on a 104-thread host (never more than half the logical CPUs; check
+   `uptime` first and lower it if the box is busy), presets' default caps (`stc` 3000 pairs, `ltc`/`simplify`
+   4000 pairs), `Threads=1`. Do not stop a match by hand and do not restart it with a new seed to get a
+   different answer; the only valid conclusions are the LLR bounds.
+6. **When to conclude**: as soon as `match` exits. `H1_ACCEPTED` = gate passed, `H0_REJECTED` = gate
+   failed (discard or revise), `INCONCLUSIVE` = cap reached without a decision, which is **not** a pass.
+   Then confirm `verify-games` (auto-run by `match`) is `PASS`, open `report.html`, and report: status,
+   LLR, Elo ± CI, pentanomial, number of games, wall time, and the report path.
+
+**Expected length** (Monte-Carlo of this SPRT; real runs fall between the two variance profiles):
+
+| True gain | STC `[0, +20]` median pairs | LTC `[0, +15]` median pairs |
+|---|---|---|
+| 0 Elo | 330-700 | 500-1100 |
+| +10 Elo | 430-1250 | 730-2200 |
+| +20 Elo | 300-750 | 360-780 |
+| +30 Elo | 170-400 | 200-480 |
+
+Calibration point, `feat/auditable-match-report` vs `master` (2026-12-02, NNUE, `simplify`, movetime
+250 ms, 48 workers): `H1_ACCEPTED` after **472 pairs / 944 games in 201 s**, Elo +7.4 ± 17.2,
+pentanomial `[61, 22, 293, 28, 68]` (62% WL/DD). Wall-time budget with 48 workers: about 45 s per 100
+pairs at movetime 250 ms, about 1.5 min per 100 pairs at STC 10+0.1, and about 9 min per 100 pairs at
+LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
+
 ## Hard Rules (Anti-Gaming Guardrails)
 
 - **NEVER weaken or remove tests** in `tests/` to make a change pass.

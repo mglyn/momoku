@@ -53,8 +53,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "beta": 0.05,
         "nodes": 8_000,
         "movetime": 80,
-        "max_pairs": 32,
-        "description": "Fast inner-loop screening on STC book (up to 64 games)",
+        "max_pairs": 64,
+        "description": "Fast inner-loop screening on STC book (up to 128 games; INCONCLUSIVE is normal)",
     },
     "stc": {
         "tc": "10+0.1",
@@ -65,8 +65,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "beta": 0.05,
         "nodes": 20_000,
         "movetime": 150,
-        "max_pairs": 256,
-        "description": "Short-control Pentanomial SPRT [0, +20] on STC book (up to 512 games)",
+        "max_pairs": 3000,
+        "description": "Short-control Pentanomial SPRT [0, +20] on STC book (runs to a bound; cap 6000 games)",
     },
     "ltc": {
         "tc": "60+0.6",
@@ -77,8 +77,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "beta": 0.05,
         "nodes": 60_000,
         "movetime": 400,
-        "max_pairs": 256,
-        "description": "Long-control Pentanomial SPRT [0, +15] on HELD-OUT LTC book (up to 512 games)",
+        "max_pairs": 4000,
+        "description": "Long-control Pentanomial SPRT [0, +15] on HELD-OUT LTC book (runs to a bound; cap 8000 games)",
     },
     "simplify": {
         "tc": "60+0.6",
@@ -89,7 +89,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "beta": 0.05,
         "nodes": 40_000,
         "movetime": 250,
-        "max_pairs": 256,
+        "max_pairs": 4000,
         "description": "Stockfish-style non-regression / simplification SPRT [-15, +2] on HELD-OUT LTC book",
     },
 }
@@ -505,6 +505,23 @@ def measure_concurrent_nps(binary: Path, nnue: Path | None, concurrency: int, de
         "depth": depth,
         "signature": runs[0]["signature"],
     }
+
+
+def probe_clock_support(binary: Path, options: dict[str, str | int]) -> None:
+    """Fails fast if an engine predates `go btime/wtime/binc/winc` support."""
+    eng = UciEngine(binary, timeout=30.0)
+    try:
+        eng.configure(options)
+        eng.send("position startpos moves 7,7")
+        eng.send("go btime 2000 wtime 2000 binc 0 winc 0")
+        eng.wait("bestmove ")
+    except RuntimeError as exc:
+        raise SystemExit(
+            f"{binary} does not support game clocks ({exc}). It predates the time-management change; "
+            "compare it with --mode movetime (both engines search a fixed time per move) instead."
+        ) from exc
+    finally:
+        eng.close()
 
 
 def budget_label(report: dict[str, Any]) -> str:
@@ -1072,6 +1089,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         if str(opts.get("Threads", 1)) != "1":
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
+    if mode == "clock":
+        probe_clock_support(base_bin, base_opts)
+        if cand_bin != base_bin:
+            probe_clock_support(cand_bin, cand_opts)
 
     out_dir = Path(args.output).resolve() if args.output else None
     meta: dict[str, Any] = {
