@@ -578,6 +578,8 @@ int main(int argc, char** argv) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
+			if (argc > 2)
+				check(std::string_view(Nnue::isa()).starts_with(argv[2]), "NNUE kernel does not match configured ISA");
 			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
 				harness.configure("NNUEPruning", profile);
 				for (size_t scale : {size_t(100), size_t(192)}) {

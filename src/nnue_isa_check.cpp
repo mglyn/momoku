@@ -14,9 +14,18 @@
 #if !defined(SIMDE_X86_AVX512F_NATIVE) || !defined(SIMDE_X86_AVX512BW_NATIVE) || !defined(SIMDE_X86_AVX512DQ_NATIVE)
 #error "AVX512 NNUE requires native SIMDe AVX512 F/BW/DQ"
 #endif
+#if defined(USE_VNNI)
+#if !defined(SIMDE_X86_AVX512VNNI_NATIVE) || !defined(SIMDE_X86_AVX512VL_NATIVE)
+#error "AVX512VNNI NNUE requires native SIMDe AVX512 VNNI/VL"
+#endif
+const char* momoku_nnue_isa() {
+	return "AVX512VNNI F/BW/DQ/VL native";
+}
+#else
 const char* momoku_nnue_isa() {
 	return "AVX512 F/BW/DQ native (VNNI off)";
 }
+#endif
 #elif defined(USE_AVX2)
 #if !defined(SIMDE_X86_AVX2_NATIVE) || !defined(SIMDE_X86_FMA_NATIVE)
 #error "AVX2 NNUE requires native SIMDe AVX2/FMA"
