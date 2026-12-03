@@ -504,6 +504,30 @@ void test_qsearch_terminal_and_forcing_paths(SearchHarness& harness) {
 	check(testData[qn] >= 2, "qsearch did not search the required single-T5 defense");
 }
 
+void test_qsearch_four_counterthreats(SearchHarness& harness) {
+	auto checkCounter = [&](const std::vector<Square>& moves, FType counter, std::string_view failure) {
+		Position pos(RULE_BOARD_SIZE);
+		play(pos, moves);
+		const auto& count = pos.st().cntT;
+		check(pos.side_to_move() == P2 && count[TDH3][P2] && !count[TH4][P2], "expected White's double three");
+		check(!count[T5][P1] && !count[T5][P2] && !count[T4][P1], "unexpected five or plain counter-four");
+		check(count[counter][P1] && !count[counter == TH4 ? T4H3 : TH4][P1], "expected an isolated counter type");
+		// With this beta, stand pat cuts off as soon as the mate shortcut defers to search.
+		const Value score = harness.qsearch(moves, -VALUE_INFINITE, -VALUE_MATE);
+		check(is_valid(score) && !is_win(score), failure);
+	};
+
+	// Both ends of Black's horizontal three create a four-three.
+	checkCounter(
+		{{4, 4}, {2, 4}, {5, 4}, {8, 4}, {6, 4}, {9, 10}, {3, 3}, {11, 10}, {3, 5}, {10, 9}, {7, 3}, {10, 11}, {7, 5}},
+		T4H3, "opposing four-three ignored by mate shortcut");
+
+	// Each empty corner of Black's square creates two perpendicular fours.
+	checkCounter({{4, 3}, {3, 2}, {4, 7}, {3, 8}, {3, 4}, {2, 3},	{7, 4}, {8, 3}, {5, 3}, {7, 2},	  {5, 7}, {7, 8},
+				  {3, 5}, {2, 7}, {7, 5}, {8, 7}, {6, 3}, {10, 14}, {6, 7}, {9, 8}, {3, 6}, {13, 13}, {7, 6}},
+				 TH4, "opposing double four ignored by mate shortcut");
+}
+
 void test_warm_tt_search_repeat(SearchHarness& harness) {
 	const std::vector<Square> quietMidgame{
 		Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7), Square(7, 6),
@@ -606,6 +630,7 @@ int main(int argc, char** argv) {
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
+		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
