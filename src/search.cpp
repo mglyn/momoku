@@ -572,6 +572,13 @@ moves_loop:
 		// pruning at shallow depth
 		if (!rootNode && !is_loss(bestValue) && nnuePruning != 2) {
 
+			// Once over the limit, later moves only increase moveCount. Stop before
+			// filtering individual moves so the picker need not rank the rest.
+			const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
+			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
+			if (moveCount > lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f))
+				break;
+
 			// Prune distracted defence move which is likely to delay a winning line
 			if (dispersed && opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
 				continue;
@@ -580,12 +587,6 @@ moves_loop:
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
 			if (trivialMove && depth <= params.trivialPruneDepth)
 				continue;
-
-			// Move count pruning: skip move if movecount is above threshold
-			const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
-			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
-			if (moveCount > lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f))
-				break;
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
