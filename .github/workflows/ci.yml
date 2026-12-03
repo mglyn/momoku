@@ -116,4 +116,4 @@ jobs:
       - name: Verify Debug with an existing Release binary
         run: |
           cmake --build build/cmake/debug --config Debug --parallel
-          python -c "from pathlib import Path; from scripts import momoku_tune as m; root = Path.cwd(); cfg = m.build_configuration(root, 'debug'); exe = m.built_engine_path(root, 'debug', cfg); assert cfg == 'Debug' and exe.parent.name == 'debug', exe; m.run_build_tests('ctest', root, 'debug', cfg); m.run_protocol_smoke(exe)"
+          python -c "from pathlib import Path; from scripts import momoku_tune as m; root = Path.cwd(); cfg = m.build_configuration(root, 'debug'); exe = m.built_engine_path(root, 'debug', cfg); assert cfg == 'Debug' and exe.parent.name == 'debug', exe; record = m.build_record(root, 'debug', exe, None); assert record['configuration'] == 'Debug' and record['build_settings']['CMAKE_CXX_COMPILER_ID'] == 'MSVC', record; m.run_build_tests('ctest', root, 'debug', cfg); m.run_protocol_smoke(exe)"

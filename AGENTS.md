@@ -123,9 +123,9 @@ LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
 - **NEVER download model weights automatically** — always use local weights provided via `MOMOKU_NNUE_WEIGHT` or `--nnue`.
 - **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately; a time forfeit in clock mode scores as a loss and fails the audit.
 - **Time controls follow Fishtest**: gate matches run a real game clock (`--mode clock`, STC 10+0.1 / LTC 60+0.6) scaled by the measured NPS (`REFERENCE_NPS` in `scripts/momoku_tune.py`). `--mode nodes` is only for deterministic debugging / replay, never as the final gate. Engines always run with `Threads=1` (multi-threaded search is not validated).
-- For a performance gate, run `verify --asan` on the clean candidate commit and supply both its report and
-  the paired `bench-ab` report to `pr-check`. The gate binds the candidate artifacts to that commit and
-  reconstructs signatures and gains from the individual rounds. Summary-only benchmarks are insufficient.
+- For a performance gate, run the candidate harness's `verify --worktree /tmp/momoku-base --preset <preset> --output /tmp/base-verify.json` on the clean checkout of `--base-ref`, then `verify --asan` on the clean candidate.
+  Supply `--base-verify-report /tmp/base-verify.json`, `--verify-report` and `--bench-ab-report` to `pr-check`. Both builds, weight digests, sampled NNUE modes and compiler settings must match the intended comparison.
+  Declare an intentional NNUE ISA change with e.g. `--isa-comparison AVX512 AVX512VNNI`; this only relaxes ISA equality.
 - **Never hand-edit match artifacts** (`games.jsonl`, `report.json`, `audit.json`). Every match directory cited in a PR must pass `verify-games` (`pr-check` re-runs it and blocks on `FAIL`); attach the generated `report.html` so reviewers can inspect curves and replay games.
 - **Check `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., child TT prefetch, MovePicker/NodeType template explosion).
 - When tuning parameters via `setoption`/SPSA, promote winning values into `src/search_params.h` defaults before running the final held-out LTC gate and opening the PR.

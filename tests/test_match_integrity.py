@@ -137,27 +137,64 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(len(mt.gate_configuration(report, "stc", preset["openings"])), 2)
 
     def test_check_bench_binds_and_recomputes_samples(self):
-        head = "ab" * 20
-        digest = "c" * 64
-        vr = {"git_commit": head, "git_rev": head[:7], "engine_sha256": digest, "engine_bridge_sha256": None}
+        head, parent = "ab"*20, "cd"*20
+        digest, base_digest = "c"*64, "b"*64
+        vr = {"git_commit": head, "git_rev": head[:7], "engine_sha256": digest, "engine_bridge_sha256": None,
+              "configuration": "Release", "build_settings": {"compiler": "gcc"}, "engine_isa": "disabled", "nnue_sha256": None}
+        bv = dict(vr, git_commit=parent, git_rev=parent[:7], engine_sha256=base_digest)
         rows = [{"order": ["base", "cand"] if i % 2 == 0 else ["cand", "base"],
-                 "base": {"nodes": 30, "signature": "0x10", "nps": 1000},
-                 "cand": {"nodes": 30, "signature": "0x10", "nps": 1020}} for i in range(9)]
-        ab = {"samples": rows, **mt.summarize_bench_pairs(rows), "cand_sha256": digest, "cand_bridge_sha256": None}
-        with patch.object(mt.subprocess, "check_output", return_value=head), patch.object(mt, "git_rev_short", return_value=head[:7]):
-            self.assertEqual(mt.check_bench_evidence(ab, vr, True), [])
-            for changed in ({}, dict(vr, git_commit="d"*40), dict(vr, engine_sha256="e"*64),
-                            dict(vr, engine_bridge_sha256="f"*64), dict(vr, git_rev=head[:7]+"-dirty")):
-                self.assertTrue(mt.check_bench_evidence(ab, changed, True))
-            for changed in (dict(ab, samples=None), dict(ab, median_delta_pct=9), dict(ab, rounds=10),
-                            dict(ab, base_nodes=29), dict(ab, cand_signature="0x20")):
-                self.assertTrue(mt.check_bench_evidence(changed, vr, True))
-            rows[1]["base"]["signature"] = "0x11"
-            self.assertTrue(mt.check_bench_evidence(ab, vr, True))
-            rows[1]["base"]["signature"] = "0x10"
-            for row in rows:
-                row["cand"]["nps"] = 1010
-            self.assertTrue(mt.check_bench_evidence({**ab, **mt.summarize_bench_pairs(rows)}, vr, True))
+                 "base": {"nodes": 30, "signature": "0x10", "nps": 1000, "nnue_info": "no (disabled)"},
+                 "cand": {"nodes": 30, "signature": "0x10", "nps": 1020, "nnue_info": "no (disabled)"}} for i in range(9)]
+        ab = {"samples": rows, **mt.summarize_bench_pairs(rows), "base_sha256": base_digest, "base_bridge_sha256": None,
+              "cand_sha256": digest, "cand_bridge_sha256": None, "nnue": None, "nnue_sha256": None}
+
+        def check(report=ab, base=bv, cand=vr, comparison=None):
+            return mt.check_bench_evidence(report, base, cand, parent, head, True, comparison)
+
+        self.assertEqual(check(), [])
+        for changed in ({}, dict(vr, git_commit="d"*40), dict(vr, engine_sha256="e"*64),
+                        dict(vr, engine_bridge_sha256="f"*64), dict(vr, git_rev=head[:7]+"-dirty")):
+            self.assertTrue(check(cand=changed))
+        for changed in ({}, vr, dict(bv, configuration="Debug"), dict(bv, engine_sha256=digest),
+                        dict(bv, engine_bridge_sha256=digest), dict(bv, build_settings={"compiler": "clang"})):
+            self.assertTrue(check(base=changed))
+        for changed in (dict(ab, samples=None), dict(ab, median_delta_pct=9), dict(ab, rounds=10),
+                        dict(ab, base_nodes=29), dict(ab, cand_signature="0x20")):
+            self.assertTrue(check(report=changed))
+        rows[1]["base"]["signature"] = "0x11"
+        self.assertTrue(check())
+        rows[1]["base"]["signature"] = "0x10"
+        for row in rows:
+            row["cand"]["nps"] = 1010
+        self.assertTrue(check(report={**ab, **mt.summarize_bench_pairs(rows)}))
+
+        weight = "a"*64
+        for record in (bv, vr):
+            record.update(engine_isa="AVX512", engine_bridge_sha256=digest, nnue_sha256=weight)
+        ab.update(base_bridge_sha256=digest, cand_bridge_sha256=digest)
+        for row in rows:
+            row["cand"]["nps"] = 1020
+            for arm in ("base", "cand"):
+                row[arm]["nnue_info"] = "no (AVX512 F/BW/DQ native (VNNI off))"
+        self.assertTrue(check())  # NNUE verification, classical benchmark
+        ab.update(nnue="network", nnue_sha256=weight)
+        for row in rows:
+            for arm in ("base", "cand"):
+                row[arm]["nnue_info"] = "yes (AVX512 F/BW/DQ native (VNNI off))"
+        self.assertEqual(check(), [])
+        for arm in ("base", "cand"):
+            rows[1][arm]["nnue_info"] = "no (AVX512 F/BW/DQ native (VNNI off))"
+            self.assertTrue(check())
+            rows[1][arm]["nnue_info"] = rows[0][arm]["nnue_info"]
+        self.assertTrue(check(base=dict(bv, nnue_sha256=None)))
+        self.assertTrue(check(cand=dict(vr, nnue_sha256="d"*64)))
+        for row in rows:
+            row["cand"]["nnue_info"] = "yes (AVX512VNNI F/BW/DQ/VL native)"
+        vr["engine_isa"] = "AVX512VNNI"
+        self.assertTrue(check())
+        self.assertTrue(check(comparison=["AVX2", "AVX512VNNI"]))
+        self.assertEqual(check(comparison=["AVX512", "AVX512VNNI"]), [])
+        self.assertTrue(check(base=dict(bv, configuration="Debug"), comparison=["AVX512", "AVX512VNNI"]))
 
     def test_multi_config_tests_and_binary_follow_build_preset(self):
         preset = "debug"

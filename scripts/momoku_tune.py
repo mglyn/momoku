@@ -199,10 +199,11 @@ def find_ctest(cmake_bin: str) -> str:
     raise FileNotFoundError("ctest not found")
 
 
-def git_rev_short() -> str:
+def git_rev_short(worktree: Path | None = None) -> str:
+    worktree = worktree or REPO_ROOT
     try:
-        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-        dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True).strip()
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=worktree, text=True).strip()
+        dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=worktree, text=True).strip()
         return f"{out}-dirty" if dirty else out
     except Exception:
         return "unknown"
@@ -646,6 +647,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         "depth": args.depth,
         "nodes": args.nodes,
         "samples": samples,
+        "base_bridge_sha256": bridge_hash(base),
         "cand_bridge_sha256": bridge_hash(cand),
         "nnue_sha256": sha256_file(nnue) if nnue else None,
         **summarize_bench_pairs(samples),
@@ -716,6 +718,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    worktree = Path(args.worktree).resolve() if args.worktree else REPO_ROOT
     nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
 
     preset = args.preset
@@ -733,24 +736,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
     ctest = find_ctest(cmake)
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
-        "git_rev": git_rev_short(),
         "preset": preset,
-        "nnue": str(nnue) if nnue else None,
+        "nnue": str(nnue) if nnue and "nnue" in preset else None,
         "checks": {},
     }
-
-    if summary["git_rev"] != "unknown":
-        summary["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
 
     # 1. Optional clang-format check
     if not args.skip_format and shutil.which("clang-format"):
         src_files = [
             str(p)
             for p in sorted(
-                list((REPO_ROOT / "src").glob("*.cpp"))
-                + list((REPO_ROOT / "src").glob("*.h"))
-                + list((REPO_ROOT / "tests").glob("*.cpp"))
-                + list((REPO_ROOT / "bench").glob("*.cpp"))
+                list((worktree / "src").glob("*.cpp"))
+                + list((worktree / "src").glob("*.h"))
+                + list((worktree / "tests").glob("*.cpp"))
+                + list((worktree / "bench").glob("*.cpp"))
             )
         ]
         cf = subprocess.run(["clang-format", "--dry-run", "--Werror"] + src_files, capture_output=True, text=True)
@@ -767,21 +766,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
     cfg_cmd = [cmake, "--preset", preset]
     if "nnue" in preset and nnue is not None:
         cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
-    subprocess.run(cfg_cmd, cwd=REPO_ROOT, check=True)
+        rapfi_root = REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi"
+        if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
+            cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
+    subprocess.run(cfg_cmd, cwd=worktree, check=True)
     build_preset = f"{preset}-build"
-    subprocess.run([cmake, "--build", "--preset", build_preset, "-j", str(args.jobs)], cwd=REPO_ROOT, check=True)
+    subprocess.run([cmake, "--build", "--preset", build_preset, "-j", str(args.jobs)], cwd=worktree, check=True)
     summary["checks"]["build"] = "PASS"
 
-    configuration = build_configuration(REPO_ROOT, preset)
-    run_build_tests(ctest, REPO_ROOT, preset, configuration)
+    configuration = build_configuration(worktree, preset)
+    run_build_tests(ctest, worktree, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
-    summary["configuration"] = configuration
-
-    engine_bin = built_engine_path(REPO_ROOT, preset, configuration)
-    summary["engine_binary"] = str(engine_bin)
-    summary["engine_sha256"] = sha256_file(engine_bin)
-    summary["engine_bridge_sha256"] = bridge_hash(engine_bin)
-    summary["nnue_sha256"] = sha256_file(nnue) if nnue and "nnue" in preset else None
+    engine_bin = built_engine_path(worktree, preset, configuration)
+    summary.update(build_record(worktree, preset, engine_bin, nnue if "nnue" in preset else None))
 
     print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
     run_protocol_smoke(engine_bin, nnue if "nnue" in preset else None)
@@ -797,11 +794,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # 5. Optional ASan + UBSan check on Linux
     if args.asan and platform.system() == "Linux":
         print("[verify] Running ASan + UBSan suite (linux-asan)...", flush=True)
-        subprocess.run([cmake, "--preset", "linux-asan"], cwd=REPO_ROOT, check=True)
-        subprocess.run([cmake, "--build", "--preset", "linux-asan-build", "-j", str(args.jobs)], cwd=REPO_ROOT, check=True)
+        subprocess.run([cmake, "--preset", "linux-asan"], cwd=worktree, check=True)
+        subprocess.run([cmake, "--build", "--preset", "linux-asan-build", "-j", str(args.jobs)], cwd=worktree, check=True)
         subprocess.run(
-            [ctest, "--test-dir", str(REPO_ROOT / "build" / "cmake" / "linux-asan"), "--output-on-failure"],
-            cwd=REPO_ROOT,
+            [ctest, "--test-dir", str(worktree / "build" / "cmake" / "linux-asan"), "--output-on-failure"],
+            cwd=worktree,
             check=True,
         )
         summary["checks"]["asan_ubsan"] = "PASS"
@@ -2197,6 +2194,34 @@ def run_build_tests(ctest: str, worktree: Path, preset: str, configuration: str)
                    cwd=worktree, check=True)
 
 
+def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None) -> dict[str, Any]:
+    build = worktree / "build" / "cmake" / preset
+    configuration = build_configuration(worktree, preset)
+    cache = dict(re.findall(r"^([A-Za-z_0-9]+):[A-Z_]+=(.*)$", (build / "CMakeCache.txt").read_text(encoding="utf-8"), re.M))
+    # The compiler identification is generator-independent, including MSVC multi-config builds.
+    version = ".".join(cache["CMAKE_CACHE_" + key + "_VERSION"] for key in ("MAJOR", "MINOR", "PATCH"))
+    compiler = (build / "CMakeFiles" / version / "CMakeCXXCompiler.cmake").read_text(encoding="utf-8")
+    toolchain = dict(re.findall(r'^set\((CMAKE_CXX_COMPILER_(?:ID|VERSION|ARCHITECTURE_ID)) "([^"]*)"\)', compiler, re.M))
+    if not toolchain.get("CMAKE_CXX_COMPILER_ID") or not toolchain.get("CMAKE_CXX_COMPILER_VERSION"):
+        raise ValueError(f"cannot identify compiler for {preset}")
+    settings = {key: cache.get(key, "") for key in (
+        "MOMOKU_ENABLE_IPO", "MOMOKU_ENABLE_NATIVE", "MOMOKU_ENABLE_SANITIZERS", "CMAKE_GENERATOR_PLATFORM",
+        "CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS",
+        *(f"{name}_{configuration.upper()}" for name in ("CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")),
+    )}
+    revision = git_rev_short(worktree)
+    return {
+        "git_rev": revision,
+        "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
+                      if revision != "unknown" else None,
+        "configuration": configuration,
+        "build_settings": {**toolchain, **settings},
+        "engine_isa": cache["MOMOKU_NNUE_ISA"] if cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1") else "disabled",
+        "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
+        "nnue_sha256": sha256_file(weight) if weight else None,
+    }
+
+
 def built_engine_path(worktree: Path, preset: str, configuration: str | None = None) -> Path:
     if configuration is None:
         configuration = build_configuration(worktree, preset)
@@ -2327,6 +2352,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         if args.base_bin and args.cand_bin:
             base_bin = Path(args.base_bin).resolve()
             cand_bin = Path(args.cand_bin).resolve()
+            base_record = json.loads(args.base_verify_report.read_text(encoding="utf-8")) if args.base_verify_report else {}
+            cand_record = json.loads(args.verify_report.read_text(encoding="utf-8")) if args.verify_report else {}
             ctest_status = "SKIPPED (prebuilt binaries)"
         else:
             preset = args.preset or ("nnue-avx2" if platform.system() == "Windows" else "linux-nnue-avx2")
@@ -2342,6 +2369,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=nnue)
             run_protocol_smoke(cand_bin, nnue if "nnue" in preset else None)
             ctest_status = "PASS (ctest + protocol_smoke)"
+            weight = nnue if not args.no_nnue and "nnue" in preset else None
+            base_record = build_record(base_wt, preset, base_bin, weight)
+            cand_record = build_record(cand_wt, preset, cand_bin, weight)
 
         # Paired A/B bench
         ab_json = out_dir / "bench_ab.json"
@@ -2402,8 +2432,10 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             if issues:
                 verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(issues)
 
-        if verdict == "APPROVE_NFC_PERF" and args.bench_rounds < 9:
-            verdict, reason = "NEEDS_MANUAL_REVIEW", "The performance gate requires at least nine paired rounds."
+        bench_errors = check_bench_evidence(bench_ab, base_record, cand_record, base_sha, cand_sha,
+                                            verdict == "APPROVE_NFC_PERF", args.isa_comparison)
+        if bench_errors and not verdict.startswith("BLOCKED"):
+            verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(bench_errors)
 
         lines = [
             f"## Maintainer Authoritative Review — `{verdict}`",
@@ -2489,27 +2521,58 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def check_bench_evidence(ab: dict[str, Any], verify: dict[str, Any], performance_gate: bool) -> list[str]:
+def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[str, Any],
+                         base_commit: str, cand_commit: str, performance_gate: bool,
+                         isa_comparison: list[str] | None = None) -> list[str]:
     errors = []
-    if not verify:
-        errors.append("insufficient evidence: supply --verify-report for the current clean HEAD")
-    else:
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-        revision = git_rev_short()
-        if verify.get("git_commit") != head or verify.get("git_rev") != revision or not head.startswith(revision):
-            errors.append("verification does not identify the current clean HEAD")
-        digest = ab.get("cand_sha256")
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or digest != verify.get("engine_sha256"):
-            errors.append("bench candidate differs from verified binary")
-        if ("cand_bridge_sha256" not in ab or "engine_bridge_sha256" not in verify
-                or ab["cand_bridge_sha256"] != verify["engine_bridge_sha256"]):
-            errors.append("missing or mismatched bridge provenance")
-        if ab.get("nnue") and (not verify.get("nnue_sha256") or ab.get("nnue_sha256") != verify["nnue_sha256"]):
-            errors.append("missing or mismatched NNUE weight provenance")
+    weight = ab.get("nnue_sha256")
+    hash_pattern = r"[0-9a-f]{64}"
+    if ("nnue_sha256" not in ab or bool(ab.get("nnue")) != (weight is not None)
+            or (weight is not None and not re.fullmatch(hash_pattern, str(weight)))):
+        errors.append("missing or inconsistent benchmark weight identity")
+    expected_mode = "yes" if weight is not None else "no"
     try:
         derived = summarize_bench_pairs(ab.get("samples"))
     except (KeyError, TypeError, ValueError) as exc:
         return errors + [f"insufficient bench evidence: {exc}"]
+    isa_names = {"AVX2": "AVX2/FMA", "AVX512": "AVX512", "AVX512VNNI": "AVX512VNNI",
+                 "SSE": "SSE4.1", "disabled": "disabled"}
+    for side, record, commit in (("base", base, base_commit), ("cand", cand, cand_commit)):
+        if not record:
+            errors.append(f"insufficient evidence: missing {side} verification record")
+            continue
+        short = record.get("git_rev") or ""
+        if (not re.fullmatch(r"[0-9a-f]{7,40}", short) or not commit.startswith(short)
+                or record.get("git_commit") != commit):
+            errors.append(f"{side} verification is not for the specified clean commit")
+        digest = ab.get(f"{side}_sha256")
+        if not re.fullmatch(hash_pattern, str(digest)) or digest != record.get("engine_sha256"):
+            errors.append(f"{side} executable differs from verified build")
+        bridge = record.get("engine_bridge_sha256")
+        isa = record.get("engine_isa")
+        if (f"{side}_bridge_sha256" not in ab or "engine_bridge_sha256" not in record
+                or ab[f"{side}_bridge_sha256"] != bridge or (isa != "disabled" and not re.fullmatch(hash_pattern, str(bridge)))):
+            errors.append(f"missing or mismatched {side} bridge provenance")
+        if "nnue_sha256" not in record or weight != record["nnue_sha256"]:
+            errors.append(f"{side} verification and benchmark weights differ")
+        if isa not in isa_names or not record.get("configuration") or not record.get("build_settings"):
+            errors.append(f"missing {side} build configuration or ISA")
+            continue
+        for i, sample in enumerate(ab["samples"], 1):
+            info = str(sample[side].get("nnue_info", ""))
+            match = re.fullmatch(r"(yes|no) \(([^ )]+)(?: [^\n]*)?\)", info)
+            if not match or match[1] != expected_mode or match[2] != isa_names[isa]:
+                errors.append(f"{side} round {i}: NNUE mode or ISA differs from verification")
+                break
+    if base and cand:
+        if base.get("configuration") != cand.get("configuration") or base.get("build_settings") != cand.get("build_settings"):
+            errors.append("base and candidate build configurations/toolchains differ")
+        isas = [base.get("engine_isa"), cand.get("engine_isa")]
+        if isa_comparison is not None:
+            if weight is None or isa_comparison != isas or isas[0] == isas[1]:
+                errors.append("declared ISA comparison differs from verified NNUE builds")
+        elif isas[0] != isas[1]:
+            errors.append("different ISA builds require --isa-comparison BASE_ISA CAND_ISA")
     for key, value in derived.items():
         if ab.get(key) != value:
             errors.append(f"bench summary disagrees with paired samples: {key}")
@@ -2559,13 +2622,23 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
 
     if args.bench_ab_report:
         ab = json.loads(Path(args.bench_ab_report).read_text(encoding="utf-8"))
-        errors = check_bench_evidence(ab, vr if args.verify_report else {}, not (args.stc_report or args.ltc_report))
+        base_verify = json.loads(args.base_verify_report.read_text(encoding="utf-8")) if args.base_verify_report else {}
+        base_commit, head = (
+            subprocess.check_output(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=REPO_ROOT, text=True).strip()
+            for ref in (base_ref, "HEAD")
+        )
+        errors = check_bench_evidence(ab, base_verify, vr if args.verify_report else {}, base_commit, head,
+                                      not (args.stc_report or args.ltc_report), args.isa_comparison)
+        if git_rev_short().endswith("-dirty"):
+            errors.append("candidate working tree is dirty")
         violations.extend(errors)
         if errors:
             sections.append("Paired A/B speed evidence rejected: " + "; ".join(errors))
             sections.append("")
         else:
             sections.append("## Paired A/B Speedup Benchmark")
+            sections.append(f"- **Verified builds**: `{base_verify['git_commit'][:12]}` ({base_verify['configuration']}, "
+                            f"{base_verify['engine_isa']}) vs `{vr['git_commit'][:12]}` ({vr['configuration']}, {vr['engine_isa']})")
             sections.append(
                 f"- **Median NPS delta**: `{ab['median_delta_pct']:+.2f}%` "
                 f"(base `{ab['base_median_nps']:,}` vs cand `{ab['cand_median_nps']:,}`, "
@@ -2641,6 +2714,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pv = sub.add_parser("verify", help="Build, run unit/NNUE tests, protocol smoke, bench, and optional ASan")
+    pv.add_argument("--worktree", type=Path, help="Build and verify this checkout, recording its commit and product hashes")
     pv.add_argument("--preset", help="CMake configure preset (auto-detected if omitted)")
     pv.add_argument("--nnue", help="Path to Rapfi Mix9SVQ weight file")
     pv.add_argument("--jobs", type=int, default=min(16, available_cpus()))
@@ -2751,6 +2825,9 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--output", default=None)
     pp.add_argument("--allow-version", action="store_true")
     pp.add_argument("--allow-openings", action="store_true")
+    pp.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
+    pp.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
+                    choices=("SSE", "AVX2", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
     pp.set_defaults(func=cmd_pr_check)
 
     pmb = sub.add_parser("make-private-book", help="Generate maintainer-only private blind-test opening book outside repo")
@@ -2795,6 +2872,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--force-match", action="store_true", help="Run SPRT match even if bench signature is identical")
     pr.add_argument("--comment", action="store_true", help="Post review.md directly to GitHub PR via gh pr comment")
     pr.add_argument("--output", default=None)
+    pr.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
+    pr.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
+                    choices=("SSE", "AVX2", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
+    pr.add_argument("--verify-report", type=Path, help="Candidate verification record for prebuilt binaries")
     pr.set_defaults(func=cmd_review_pr)
 
     return p
