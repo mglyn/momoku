@@ -132,9 +132,8 @@ Alpha-Beta 的效率极度依赖“第一手就发生 Beta 截断”。
 
 ```bash
 # 0. 在隔离 worktree 编译干净的 master 基线（切勿复用旧二进制）
-RAPFI=$(git rev-parse --show-toplevel)/../third_party/rapfi/Rapfi
 git fetch origin && git worktree add /tmp/momoku-base origin/master
-(cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 -DRAPFI_ROOT=$RAPFI && cmake --build --preset linux-nnue-avx2-build -j)
+(cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 && cmake --build --preset linux-nnue-avx2-build -j)
 
 # 1. 快速消融初筛（STC 库，5+0.05 棋钟，48 并发约 40–60 秒）
 python3 scripts/momoku_tune.py match --preset quick --mode clock --no-tc-scaling \

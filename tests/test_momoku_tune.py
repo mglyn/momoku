@@ -12,6 +12,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -45,6 +46,14 @@ def d4_canonical(moves: list[tuple[int, int]], n: int = 15):
 
 
 class TestMomokuTune(unittest.TestCase):
+    def test_verify_nnue_requires_local_weights(self):
+        with patch.object(mt, "find_default_nnue", return_value=None), patch.object(mt, "find_cmake") as find_cmake:
+            for extra in ([], ["--nnue", str(Path(__file__) / "missing.lz4")]):
+                with self.subTest(extra=extra):
+                    args = mt.build_parser().parse_args(["verify", "--preset", "linux-nnue-avx2", *extra])
+                    self.assertNotEqual(mt.cmd_verify(args), 0)
+            find_cmake.assert_not_called()
+
     def test_freestyle_win_detection(self):
         # 5 in a row horizontal for Black
         moves = [(3, 7), (0, 0), (4, 7), (0, 1), (5, 7), (0, 2), (6, 7), (0, 3), (7, 7)]
