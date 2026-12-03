@@ -2,6 +2,12 @@
 """Drive the engine through its real pipes; every search must emit exactly one reply."""
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
+
+
+class WeightLoadError(AssertionError):
+    pass
 
 
 def check(engine, weight=None):
@@ -9,11 +15,15 @@ def check(engine, weight=None):
         def send(command):
             proc.stdin.write((command + "\n").encode())
 
-        def receive(prefix):
+        def receive(prefix, *, setting_weight=False):
             for line in iter(proc.stdout.readline, b""):
                 if line.startswith(prefix):
                     return line
-                if line.startswith(b"bestmove ") or line.startswith(b"info string error"):
+                if line.startswith(b"info string ") and prefix != b"uciok":
+                    if setting_weight:
+                        raise WeightLoadError(line.decode(errors="replace").strip())
+                    raise AssertionError(f"unexpected engine diagnostic: {line!r}")
+                if line.startswith(b"bestmove "):
                     raise AssertionError(f"unexpected engine reply: {line!r}")
             raise AssertionError(f"EOF waiting for {prefix!r}")
 
@@ -22,10 +32,12 @@ def check(engine, weight=None):
             receive(b"uciok")
             send("setoption name Threads value 1")
             send("setoption name Hash value 32")
-            if weight:
-                send("setoption name NNUEFile value " + weight)
             send("isready")
             receive(b"readyok")
+            if weight:
+                send("setoption name NNUEFile value " + weight)
+                send("isready")
+                receive(b"readyok", setting_weight=True)
             for _ in range(80):
                 send("position startpos moves 7,7 8,8 6,7")
                 send("go movetime 80")
@@ -48,4 +60,13 @@ def check(engine, weight=None):
 
 
 if __name__ == "__main__":
-    check(*sys.argv[1:])
+    if sys.argv[2:] == ["--check-missing-weight"]:
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                check(sys.argv[1], str(Path(directory) / "missing-weight.lz4"))
+            except WeightLoadError:
+                pass  # The NNUEFile command failed before the search loop.
+            else:
+                raise AssertionError("engine accepted a missing weight")
+    else:
+        check(*sys.argv[1:])

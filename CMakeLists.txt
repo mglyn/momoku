@@ -111,12 +111,6 @@ add_executable(momoku
 target_link_libraries(momoku PRIVATE momoku_core)
 
 if(BUILD_TESTING)
-    find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME momoku.protocol.replies COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_replies.py" "$<TARGET_FILE:momoku>")
-        set_tests_properties(momoku.protocol.replies PROPERTIES TIMEOUT 60)
-    endif()
     add_executable(momoku_position_tests
         tests/position_tests.cpp
     )
@@ -260,7 +254,11 @@ if(MOMOKU_RAPFI_NNUE)
     endif()
     target_compile_definitions(momoku_core PUBLIC MOMOKU_RAPFI_NNUE)
     target_link_libraries(momoku_core PUBLIC momoku_rapfi)
-    set(MOMOKU_NNUE_TEST_WEIGHT "${RAPFI_ROOT}/../Networks/mix9svq/mix9svqfreestyle_bsmix.bin.lz4" CACHE FILEPATH "NNUE regression fixture")
+    set(default_weight "${RAPFI_ROOT}/../Networks/mix9svq/mix9svqfreestyle_bsmix.bin.lz4")
+    if(NOT EXISTS "${default_weight}")
+        set(default_weight "")
+    endif()
+    set(MOMOKU_NNUE_TEST_WEIGHT "${default_weight}" CACHE FILEPATH "NNUE regression fixture")
     if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
         add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
     endif()
@@ -285,4 +283,20 @@ if(MOMOKU_RAPFI_NNUE)
     endif()
     add_custom_command(TARGET momoku POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:momoku_rapfi> $<TARGET_FILE_DIR:momoku>)
+endif()
+
+if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        set(protocol_driver "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_replies.py")
+        set(protocol_weight_args)
+        if(MOMOKU_RAPFI_NNUE AND MOMOKU_NNUE_TEST_WEIGHT)
+            list(APPEND protocol_weight_args "${MOMOKU_NNUE_TEST_WEIGHT}")
+        endif()
+        add_test(NAME momoku.protocol.replies COMMAND "${Python3_EXECUTABLE}"
+            "${protocol_driver}" "$<TARGET_FILE:momoku>" ${protocol_weight_args})
+        add_test(NAME momoku.protocol.missing_weight COMMAND "${Python3_EXECUTABLE}"
+            "${protocol_driver}" "$<TARGET_FILE:momoku>" --check-missing-weight)
+        set_tests_properties(momoku.protocol.replies momoku.protocol.missing_weight PROPERTIES TIMEOUT 60)
+    endif()
 endif()
