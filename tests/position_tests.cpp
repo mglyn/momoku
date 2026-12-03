@@ -345,15 +345,6 @@ void validate_position(const Position& position, const ReferenceBoard& board, st
 					  std::to_string(side));
 		}
 	}
-	// checkMate() reaches the TH4/T4 shortcut only after ruling out T5 for
-	// both sides. A T5 can otherwise absorb the companion point because the
-	// combined threat classifier keeps only the strongest type.
-	if (snapshot.state.cntT[T5][P1] == 0 && snapshot.state.cntT[T5][P2] == 0) {
-		for (int side = P1; side < SIDE_NUM; ++side) {
-			check(snapshot.state.cntT[TH4][side] == 0 || snapshot.state.cntT[T4][side] > 0,
-				  prefix + ": TH4 threat has no T4 witness for side " + std::to_string(side));
-		}
-	}
 
 	for (int x = 0; x < board.size(); ++x) {
 		for (int y = 0; y < board.size(); ++y) {
@@ -658,7 +649,7 @@ void test_independent_weight_tables() {
 		  "reset did not restore internal default weight tables");
 }
 
-void test_th4_has_t4_witness() {
+void test_straight_three_four_points() {
 	Position position(RULE_BOARD_SIZE);
 	ReferenceBoard board;
 	const std::array<Square, 5> sequence{
@@ -670,11 +661,41 @@ void test_th4_has_t4_witness() {
 		board.play(move);
 	}
 
-	validate_position(position, board, "TH4-to-T4 threat-closure fixture");
+	validate_position(position, board, "straight three");
 	check(position.type(P1, Square(4, 7)) == TH4, "fixture did not create the expected P1 TH4 point");
 	check(position.type(P1, Square(3, 7)) == T4, "fixture did not create the expected P1 T4 witness");
 	check(position.st().cntT[TH4][P1] > 0, "fixture has no P1 TH4 threat");
 	check(position.st().cntT[T4][P1] > 0, "P1 TH4 threat has no counted T4 witness");
+}
+
+void test_open_four_with_four_three_companions() {
+	// Position reached during consecutive protocol searches.
+	const std::array<Square, 13> sequence{{
+		{7, 7},
+		{8, 8},
+		{6, 7},
+		{7, 9},
+		{7, 6},
+		{5, 8},
+		{9, 8},
+		{9, 7},
+		{6, 10},
+		{6, 8},
+		{5, 7},
+		{7, 8},
+		{4, 8},
+	}};
+	Position position(RULE_BOARD_SIZE);
+	ReferenceBoard board;
+	for (Square move : sequence) {
+		position.make_move(move);
+		board.play(move);
+	}
+	validate_position(position, board, "open four with four-three companions");
+	check(position.type(P1, Square(4, 7)) == TH4, "expected an open four at (4,7)");
+	check(position.type(P1, Square(3, 7)) == T4H3 && position.type(P1, Square(8, 7)) == T4H3,
+		  "both companion squares should be four-threes");
+	check(position.st().cntT[T4][P1] == 0, "unexpected plain four in the protocol position");
 }
 
 void validate_candidate_contract(const Position& position, std::string_view context);
@@ -948,7 +969,8 @@ int main() {
 		run_test("line_defence_lookup_contract", test_line_defence_lookup_contract);
 		run_test("comb_index_contract", test_comb_index_contract);
 		run_test("independent_weight_tables", test_independent_weight_tables);
-		run_test("th4_has_t4_witness", test_th4_has_t4_witness);
+		run_test("straight_three_four_points", test_straight_three_four_points);
+		run_test("open_four_with_four_three_companions", test_open_four_with_four_three_companions);
 		run_test("position_round_trip_seed_0", [] { run_round_trip(0x00000000U, 225); });
 		run_test("position_round_trip_seed_1", [] { run_round_trip(0xC0FFEEU, 225); });
 		run_test("position_round_trip_seed_2", [] { run_round_trip(0xA11CEU, 160); });
