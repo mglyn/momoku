@@ -153,14 +153,14 @@ class TestMomokuTune(unittest.TestCase):
         v, _ = mt.evaluate_review_verdict(
             [],
             {"non_functional_identical": False, "median_delta_pct": -0.3},
-            {"sprt": {"status": "H1_ACCEPTED", "elo": 24.5, "llr": 3.01}},
+            {"audit": {"status": "PASS"}, "sprt": {"status": "H1_ACCEPTED", "elo": 24.5, "llr": 3.01}},
         )
         self.assertEqual(v, "APPROVE_SPRT_PASS")
 
         v, _ = mt.evaluate_review_verdict(
             [],
             {"non_functional_identical": False, "median_delta_pct": 0.1},
-            {"sprt": {"status": "H0_REJECTED", "elo": -12.0, "llr": -3.05}},
+            {"audit": {"status": "PASS"}, "sprt": {"status": "H0_REJECTED", "elo": -12.0, "llr": -3.05}},
         )
         self.assertEqual(v, "REJECT_SPRT_FAIL")
 

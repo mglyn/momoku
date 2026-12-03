@@ -117,6 +117,7 @@ python3 scripts/momoku_tune.py verify-games --dir /tmp/momoku-exp/ltc
      --base-ref master \
      --summary "<concise description of hypothesis and change>" \
      --verify-report /tmp/momoku-exp/verify.json \
+     --base-verify-report /tmp/base-verify.json \
      --bench-ab-report /tmp/momoku-exp/bench_ab.json \
      --stc-report /tmp/momoku-exp/stc/report.json \
      --ltc-report /tmp/momoku-exp/ltc/report.json \

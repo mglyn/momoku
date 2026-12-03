@@ -109,6 +109,7 @@ add_executable(momoku
     src/uci.cpp
 )
 target_link_libraries(momoku PRIVATE momoku_core)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/engine-path-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:momoku>\n")
 
 if(BUILD_TESTING)
     add_executable(momoku_position_tests

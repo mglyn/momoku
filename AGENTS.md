@@ -27,7 +27,7 @@ python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand
 #     replays sampled games with the hashed binaries. `match` already runs it once automatically.
 python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
 #     Open /tmp/stc/report.html in a browser: LLR / Elo curves, pentanomial, telemetry, and a
-#     15x15 replay of every game (live-refreshing while the match is still running).
+#     15x15 replay of every game (opt in to a separate live renderer with --live-report).
 
 # 6. SPSA parameter tuning (always on STC book, NEVER on LTC book)
 python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
@@ -88,7 +88,8 @@ only report once every required SPRT has **reached a bound**.
 4. **Non-regression gate** (`[refactor]`, protocol/time-management changes, or when the baseline cannot
    play the candidate's mode): `match --preset simplify` (`[-15, +2]`). `match` refuses clock mode if
    `master` predates `go btime/wtime` support; then use `--mode movetime` (both sides search a fixed
-   250 ms per move), as in the first evaluation of the time-management PR.
+   250 ms per move), as in the first evaluation of the time-management PR. New runs record the baseline clock probe. For an older report without the probe, pass
+   `pr-check --legacy-clock-base <trusted-baseline-binary>` to check its digest and probe it locally.
 5. **Run settings**: `--workers 48` on a 104-thread host (never more than half the logical CPUs; check
    `uptime` first and lower it if the box is busy), presets' default caps (`stc` 3000 pairs, `ltc`/`simplify`
    4000 pairs), `Threads=1`. Do not stop a match by hand and do not restart it with a new seed to get a
@@ -122,6 +123,9 @@ LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
 - **NEVER download model weights automatically** — always use local weights provided via `MOMOKU_NNUE_WEIGHT` or `--nnue`.
 - **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately; a time forfeit in clock mode scores as a loss and fails the audit.
 - **Time controls follow Fishtest**: gate matches run a real game clock (`--mode clock`, STC 10+0.1 / LTC 60+0.6) scaled by the measured NPS (`REFERENCE_NPS` in `scripts/momoku_tune.py`). `--mode nodes` is only for deterministic debugging / replay, never as the final gate. Engines always run with `Threads=1` (multi-threaded search is not validated).
+- For a performance gate, run the candidate harness's `verify --worktree /tmp/momoku-base --preset <preset> --output /tmp/base-verify.json` on the clean checkout of `--base-ref`, then `verify --asan` on the clean candidate.
+  Supply `--base-verify-report /tmp/base-verify.json`, `--verify-report` and `--bench-ab-report` to `pr-check`. Both builds, weight digests, sampled NNUE modes and compiler settings must match the intended comparison.
+  Declare an intentional NNUE ISA change with e.g. `--isa-comparison AVX512 AVX512VNNI`; this only relaxes ISA equality.
 - **Never hand-edit match artifacts** (`games.jsonl`, `report.json`, `audit.json`). Every match directory cited in a PR must pass `verify-games` (`pr-check` re-runs it and blocks on `FAIL`); attach the generated `report.html` so reviewers can inspect curves and replay games.
 - **Check `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., child TT prefetch, MovePicker/NodeType template explosion).
 - When tuning parameters via `setoption`/SPSA, promote winning values into `src/search_params.h` defaults before running the final held-out LTC gate and opening the PR.
