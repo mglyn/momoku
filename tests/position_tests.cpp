@@ -579,18 +579,22 @@ void write_weight_fixture(const std::filesystem::path& path, std::string_view ki
 }
 
 void test_independent_weight_tables() {
-	const std::filesystem::path tempDirectory = std::filesystem::temp_directory_path();
-	const std::filesystem::path evalPath = tempDirectory / "momoku_eval_weight_test.txt";
-	const std::filesystem::path policyPath = tempDirectory / "momoku_policy_weight_test.txt";
-	const std::filesystem::path truncatedPath = tempDirectory / "momoku_truncated_weight_test.txt";
+	const auto parent = std::filesystem::temp_directory_path();
+	std::random_device random;
+	std::filesystem::path tempDirectory;
+	do {
+		tempDirectory = parent / ("momoku-weight-test-" + std::to_string(random()));
+	} while (!std::filesystem::create_directory(tempDirectory));
 	struct Cleanup {
-		std::array<std::filesystem::path, 3> paths;
+		std::filesystem::path directory;
 		~Cleanup() {
 			std::error_code error;
-			for (const auto& path : paths)
-				std::filesystem::remove(path, error);
+			std::filesystem::remove_all(directory, error);
 		}
-	} cleanup{{evalPath, policyPath, truncatedPath}};
+	} cleanup{tempDirectory};
+	const auto evalPath = tempDirectory / "eval.txt";
+	const auto policyPath = tempDirectory / "policy.txt";
+	const auto truncatedPath = tempDirectory / "truncated.txt";
 
 	Eval::resetWeightTable(Eval::WeightTableKind::EmptyPoint);
 	Eval::resetWeightTable(Eval::WeightTableKind::Policy);

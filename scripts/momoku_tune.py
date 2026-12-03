@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from collections import deque
+from contextlib import ExitStack, closing
 import dataclasses
 import hashlib
 import json
@@ -104,6 +106,12 @@ REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
 NPS_PROBE_DEPTH = 16
 
 
+def available_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
 def parse_tc(tc: str) -> tuple[float, float]:
     """'10+0.1' -> (10000.0, 100.0) milliseconds (base, increment)."""
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:\+\s*(\d+(?:\.\d+)?))?\s*", tc)
@@ -124,8 +132,9 @@ def find_default_nnue() -> Path | None:
     env = os.environ.get("MOMOKU_NNUE_WEIGHT")
     if env:
         p = Path(env)
-        if p.is_file():
-            return p.resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"MOMOKU_NNUE_WEIGHT: {p}")
+        return p.resolve()
     for cand in DEFAULT_NNUE_CANDIDATES:
         if cand.is_file():
             return cand.resolve()
@@ -136,8 +145,9 @@ def find_private_openings() -> Path | None:
     env = os.environ.get("MOMOKU_PRIVATE_OPENINGS")
     if env:
         p = Path(env)
-        if p.is_file():
-            return p.resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"MOMOKU_PRIVATE_OPENINGS: {p}")
+        return p.resolve()
     if DEFAULT_PRIVATE_OPENINGS.is_file():
         return DEFAULT_PRIVATE_OPENINGS.resolve()
     return None
@@ -235,14 +245,14 @@ class UciEngine:
             errors="replace",
             bufsize=1,
         )
-        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._lines: queue.Queue[tuple[str | None, float]] = queue.Queue()
         self._stderr_lines: list[str] = []
 
         def _read_stdout() -> None:
             assert self.proc.stdout is not None
             for line in self.proc.stdout:
-                self._lines.put(line.strip())
-            self._lines.put(None)
+                self._lines.put((line.strip(), time.monotonic()))
+            self._lines.put((None, time.monotonic()))
 
         def _read_stderr() -> None:
             assert self.proc.stderr is not None
@@ -267,7 +277,7 @@ class UciEngine:
             if remaining <= 0:
                 raise TimeoutError(f"engine watchdog expired ({self.timeout}s) waiting for '{prefix}'")
             try:
-                line = self._lines.get(timeout=remaining)
+                line, self.received_at = self._lines.get(timeout=remaining)
             except queue.Empty as exc:
                 raise TimeoutError(f"engine watchdog expired ({self.timeout}s) waiting for '{prefix}'") from exc
             if line is None:
@@ -276,6 +286,8 @@ class UciEngine:
                 # Non-diagnostic errors are reported as info string
                 if not line.startswith("info string nnue_isa "):
                     raise RuntimeError(f"engine protocol error: {line}")
+            if line.startswith("bestmove ") and prefix != "bestmove ":
+                raise RuntimeError(f"unexpected bestmove while awaiting {prefix!r}")
             collected.append(line)
             if line.startswith(prefix):
                 return collected
@@ -463,6 +475,8 @@ def run_builtin_bench_once(
     cpu: int | None = None,
 ) -> dict[str, Any]:
     cmd: list[str] = []
+    if cpu is not None and hasattr(os, "sched_getaffinity") and cpu not in os.sched_getaffinity(0):
+        raise ValueError(f"bench CPU {cpu} is outside the process affinity")
     if cpu is not None and platform.system() == "Linux" and shutil.which("taskset"):
         cmd.extend(["taskset", "-c", str(cpu)])
     cmd.extend([str(binary), "bench"])
@@ -496,6 +510,8 @@ def measure_concurrent_nps(binary: Path, nnue: Path | None, concurrency: int, de
     concurrency = max(1, concurrency)
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         runs = list(pool.map(lambda _: run_builtin_bench_once(binary, depth=depth, nnue=nnue), range(concurrency)))
+    if len({(r["signature"], r["nodes"]) for r in runs}) != 1 or any(r["nps"] <= 0 for r in runs):
+        raise ValueError("speed probe produced inconsistent search signatures or invalid NPS")
     samples = sorted(r["nps"] for r in runs)
     return {
         "median_nps": int(statistics.median(samples)),
@@ -552,6 +568,9 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
     cand = Path(args.cand).resolve()
     nnue = Path(args.nnue).resolve() if args.nnue else None
 
+    if args.rounds < 1:
+        raise ValueError("bench-ab requires at least one paired round")
+
     # Warmup
     run_builtin_bench_once(base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
     run_builtin_bench_once(cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
@@ -564,6 +583,8 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
     base_nodes = None
     cand_nodes = None
 
+    signatures = set()
+    samples = []
     for r in range(args.rounds):
         order = ("base", "cand") if r % 2 == 0 else ("cand", "base")
         res: dict[str, dict[str, Any]] = {}
@@ -581,6 +602,8 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         cand_sig = res["cand"]["signature"]
         base_nodes = res["base"]["nodes"]
         cand_nodes = res["cand"]["nodes"]
+        signatures.update(((base_sig, base_nodes), (cand_sig, cand_nodes)))
+        samples.append({"order": order, "base": res["base"], "cand": res["cand"]})
         print(
             f"round {r + 1}/{args.rounds}: base={b_nps:,} nps  cand={c_nps:,} nps  delta={delta_pct:+.2f}%",
             flush=True,
@@ -589,7 +612,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
     med_delta = statistics.median(deltas)
     mean_delta = statistics.mean(deltas)
     stdev_delta = statistics.stdev(deltas) if len(deltas) > 1 else 0.0
-    sig_match = (base_sig == cand_sig) and (base_nodes == cand_nodes)
+    sig_match = len(signatures) == 1
 
     report = {
         "schema": "momoku-bench-ab-v1",
@@ -601,6 +624,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         "depth": args.depth,
         "nodes": args.nodes,
         "rounds": args.rounds,
+        "samples": samples,
         "base_median_nps": int(statistics.median(base_nps_list)),
         "cand_median_nps": int(statistics.median(cand_nps_list)),
         "median_delta_pct": round(med_delta, 3),
@@ -643,7 +667,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
         assert any("option name NNUEFile" in l for l in uci_lines), "missing NNUEFile option"
 
         eng.send("tuneparams")
-        tp_line = eng._lines.get(timeout=5.0)
+        tp_line = eng._lines.get(timeout=5.0)[0]
         assert tp_line is not None
         params = json.loads(tp_line)
         assert isinstance(params, list) and len(params) >= 20, "unexpected tuneparams payload"
@@ -657,7 +681,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
 
         # Invalid option must report info string and keep engine alive
         eng.send("setoption name DefinitelyUnknownOption value 42")
-        err_line = eng._lines.get(timeout=5.0)
+        err_line = eng._lines.get(timeout=5.0)[0]
         assert err_line and err_line.startswith("info string "), f"expected info string error, got {err_line}"
 
         # Test go nodes, go depth, go movetime
@@ -676,6 +700,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
         eng.send("go movetime 100")
         lines = eng.wait("bestmove ")
         assert lines[-1].startswith("bestmove ") and lines[-1] != "bestmove none"
+
     finally:
         eng.close()
 
@@ -683,7 +708,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
 def cmd_verify(args: argparse.Namespace) -> int:
     cmake = find_cmake()
     ctest = find_ctest(cmake)
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
 
     preset = args.preset
     if not preset:
@@ -699,6 +724,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "nnue": str(nnue) if nnue else None,
         "checks": {},
     }
+
+    if "nnue" in preset and (nnue is None or not nnue.is_file()):
+        raise ValueError("NNUE verification requires local weights")
 
     # 1. Optional clang-format check
     if not args.skip_format and shutil.which("clang-format"):
@@ -722,7 +750,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     # 2. Configure & build target preset
     print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
-    subprocess.run([cmake, "--preset", preset], cwd=REPO_ROOT, check=True)
+    configure = [cmake, "--preset", preset]
+    if "nnue" in preset:
+        configure.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    subprocess.run(configure, cwd=REPO_ROOT, check=True)
     build_preset = f"{preset}-build"
     subprocess.run([cmake, "--build", "--preset", build_preset, "-j", str(args.jobs)], cwd=REPO_ROOT, check=True)
     summary["checks"]["build"] = "PASS"
@@ -736,14 +767,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     subprocess.run(ctest_cmd, cwd=REPO_ROOT, check=True)
     summary["checks"]["ctest"] = "PASS"
 
-    # 4. Locate built engine executable & run protocol smoke + builtin bench
-    exe_candidates = list((REPO_ROOT / "build" / "nnue").rglob("momok_*_nnue_release*")) if "nnue" in preset else list(
-        (REPO_ROOT / "build" / "release").glob("momok_*_alpha_release*")
-    )
-    exe_candidates = [p for p in exe_candidates if p.is_file() and not p.name.endswith((".pdb", ".lib", ".exp", ".so", ".dll"))]
-    if not exe_candidates:
-        raise FileNotFoundError(f"Could not locate built engine binary for preset '{preset}'")
-    engine_bin = sorted(exe_candidates, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+    engine_bin = built_engine_path(REPO_ROOT, preset)
     summary["engine_binary"] = str(engine_bin)
     summary["engine_sha256"] = sha256_file(engine_bin)
 
@@ -856,9 +880,9 @@ def play_single_game(
     Every engine move is recorded with its search telemetry so the game can be replayed,
     audited (`verify-games`) and visualised (`report.html`) after the fact.
     """
-    black_eng = UciEngine(black_bin, timeout=watchdog_s)
-    white_eng = UciEngine(white_bin, timeout=watchdog_s)
-    try:
+    with ExitStack() as engines:
+        black_eng = engines.enter_context(closing(UciEngine(black_bin, timeout=watchdog_s)))
+        white_eng = engines.enter_context(closing(UciEngine(white_bin, timeout=watchdog_s)))
         black_eng.configure(black_opts)
         white_eng.configure(white_opts)
         black_eng.send("ucinewgame")
@@ -896,12 +920,18 @@ def play_single_game(
             t0 = time.monotonic()
             eng.send(go_cmd)
             lines = eng.wait("bestmove ")
-            elapsed = time.monotonic() - t0
+            elapsed = eng.received_at - t0
+            dispatch_ms = (time.monotonic() - eng.received_at) * 1000.0
+            if elapsed < 0:
+                raise RuntimeError("bestmove predates go")
+            # Finish the response before the next turn. Extra replies are protocol faults.
+            eng.send("isready")
+            eng.wait("readyok")
             if mode == "clock":
                 clock_before = clock[side]
                 clock[side] -= elapsed * 1000.0
                 if clock[side] < 0:
-                    forfeit = {"side": side, "ms": round(elapsed * 1000.0, 1), "clock_before": round(clock_before, 1)}
+                    forfeit = {"side": side, "ms": elapsed * 1000.0, "clock_before": clock_before}
                     break
                 clock[side] += inc_ms
 
@@ -927,9 +957,10 @@ def play_single_game(
                     "score": info["score"],  # centipawns from the mover's perspective
                     "bound": info["bound"],
                     "nodes": info["nodes"],
-                    "ms": round(elapsed * 1000.0, 1),
+                    "ms": round(elapsed * 1000.0, 4),
+                    "dispatch_ms": round(dispatch_ms, 4),
                     "pv": info["pv"][:10],
-                    "clock": round(clock[side], 1) if mode == "clock" else None,
+                    "clock": round(clock[side], 4) if mode == "clock" else None,
                 }
             )
             moves.append(move)
@@ -949,9 +980,6 @@ def play_single_game(
             "moves": [f"{x},{y}" for x, y in moves],
             "search": search_log,  # aligned with moves[opening_plies:]
         }
-    finally:
-        black_eng.close()
-        white_eng.close()
 
 
 def cand_points(game: dict[str, Any], cand_color: str) -> int:
@@ -977,10 +1005,12 @@ def play_opening_pair(
     coords = [tuple(map(int, m.split(","))) for m in opening["moves"]]
     limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms)
 
-    # Game A: cand = black, base = white
-    g1 = play_single_game(coords, cand_bin, base_bin, cand_opts, base_opts, *limits)
-    # Game B: base = black, cand = white
-    g2 = play_single_game(coords, base_bin, cand_bin, base_opts, cand_opts, *limits)
+    # Alternate which color assignment runs first, keeping result keys stable.
+    games = {}
+    for cand_black in ((True, False) if pair_idx % 2 == 0 else (False, True)):
+        arms = (cand_bin, base_bin, cand_opts, base_opts) if cand_black else (base_bin, cand_bin, base_opts, cand_opts)
+        games[cand_black] = play_single_game(coords, *arms, *limits)
+    g1, g2 = games[True], games[False]
 
     p1 = cand_points(g1, "black")
     p2 = cand_points(g2, "white")
@@ -1032,12 +1062,41 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def gate_configuration(report: dict[str, Any], preset: str, book: Path) -> list[str]:
+    """Check the actual clock and resources, including runs supplied to pr-check."""
+    expected = PRESETS[preset]
+    errors = []
+    if report["preset"] != preset or report["mode"] != "clock" or report.get("tc") != expected["tc"]:
+        errors.append("incorrect preset, mode or clock")
+    if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
+        errors.append("incorrect SPRT hypotheses or bounds")
+    if report["openings_sha256"] != sha256_file(book):
+        errors.append("wrong opening book")
+    opts = [report[key] for key in ("base_options", "cand_options")]
+    if any(str(o.get("Threads")) != "1" or str(o.get("Hash")) != str(report["hash_mb"]) for o in opts):
+        errors.append("unequal or unsupported search resources")
+    probe = report.get("nps_probe") or {}
+    nps = probe.get("median_nps", 0)
+    if any(o.get("NNUEFile") != report.get("nnue") for o in opts):
+        errors.append("NNUE differs from the calibrated network")
+    nps_ref = REFERENCE_NPS["nnue" if report.get("nnue_sha256") else "classical"]
+    if nps <= 0 or probe.get("concurrency") != report["workers"] or report.get("reference_nps") != nps_ref:
+        errors.append("missing or inconsistent NPS calibration")
+    else:
+        actual = report.get("tc_ms") or []
+        nominal = parse_tc(expected["tc"])
+        if len(actual) != 2 or any(not math.isclose(a, n*nps_ref/nps, rel_tol=0, abs_tol=0.051)
+                                   for a, n in zip(actual, nominal)):
+            errors.append("clock differs from measured calibration")
+    return errors
+
+
 def cmd_match(args: argparse.Namespace) -> int:
     preset_cfg = PRESETS[args.preset]
     base_bin = Path(args.base).resolve()
     cand_bin = Path(args.cand).resolve() if args.cand else base_bin
     openings_path = Path(args.openings).resolve() if args.openings else preset_cfg["openings"]
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
 
     mode = args.mode
     nodes_budget = args.nodes if args.nodes is not None else preset_cfg["nodes"]
@@ -1047,6 +1106,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     alpha = args.alpha if args.alpha is not None else preset_cfg["alpha"]
     beta = args.beta if args.beta is not None else preset_cfg["beta"]
     max_pairs = args.max_pairs if args.max_pairs is not None else preset_cfg["max_pairs"]
+    if min(max_pairs, args.min_pairs, args.workers, args.hash_mb, nodes_budget, movetime_ms) <= 0:
+        raise ValueError("budgets, workers and pair counts must be positive")
+    if not (math.isfinite(elo0) and math.isfinite(elo1) and elo0 < elo1 and 0 < alpha < 1 - beta < 1):
+        raise ValueError("invalid SPRT hypotheses or error probabilities")
     use_nnue = nnue is not None and not args.no_nnue
     tc_nominal = getattr(args, "tc", None) or preset_cfg["tc"]
     tc_ms: tuple[float, float] | None = None
@@ -1054,6 +1117,8 @@ def cmd_match(args: argparse.Namespace) -> int:
     nps_probe: dict[str, Any] | None = None
     reference_nps = REFERENCE_NPS["nnue" if use_nnue else "classical"]
     watchdog = args.watchdog
+    if not math.isfinite(watchdog) or watchdog <= 0:
+        raise ValueError("watchdog must be finite and positive")
     if mode == "clock":
         base_ms, inc_ms = parse_tc(tc_nominal)
         if not getattr(args, "no_tc_scaling", False):
@@ -1062,10 +1127,23 @@ def cmd_match(args: argparse.Namespace) -> int:
             if reference_nps > 0:
                 tc_scale = reference_nps / max(1, nps_probe["median_nps"])
         tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
+        if not all(math.isfinite(v) for v in tc_ms) or tc_ms[0] < 1:
+            raise ValueError("invalid scaled clock")
         watchdog = max(args.watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
 
     book = json.loads(openings_path.read_text(encoding="utf-8"))
     openings = list(book["openings"])
+    if not openings:
+        raise ValueError("opening book is empty")
+    for opening in openings:
+        moves = []
+        for token in opening["moves"]:
+            x, y = map(int, token.split(","))
+            if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in moves:
+                raise ValueError(f"illegal opening {opening['id']}: {token}")
+            moves.append((x, y))
+            if is_freestyle_win(moves) or len(moves) == 225:
+                raise ValueError(f"terminal opening {opening['id']}")
     rng = random.Random(args.seed)
     rng.shuffle(openings)
     if max_pairs > len(openings):
@@ -1091,19 +1169,19 @@ def cmd_match(args: argparse.Namespace) -> int:
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
     if mode == "clock":
         probe_clock_support(base_bin, base_opts)
-        if cand_bin != base_bin:
+        if cand_bin != base_bin or cand_opts != base_opts:
             probe_clock_support(cand_bin, cand_opts)
 
     out_dir = Path(args.output).resolve() if args.output else None
     meta: dict[str, Any] = {
-        "schema": "momoku-sprt-match-v2",
+        "schema": "momoku-sprt-match-v3",
         "git_rev": git_rev_short(),
         "preset": args.preset,
         "mode": mode,
         "nodes": nodes_budget,
         "movetime": movetime_ms,
         "tc": tc_nominal if mode == "clock" else None,
-        "tc_ms": [round(tc_ms[0], 1), round(tc_ms[1], 2)] if tc_ms else None,
+        "tc_ms": list(tc_ms) if tc_ms else None,
         "tc_scale": round(tc_scale, 4),
         "reference_nps": reference_nps if mode == "clock" else None,
         "nps_probe": nps_probe,
@@ -1116,6 +1194,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         "min_pairs": args.min_pairs,
         "planned_pairs": len(openings),
         "workers": args.workers,
+        "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "host": platform.node(),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "base": str(base_bin),
@@ -1130,108 +1209,104 @@ def cmd_match(args: argparse.Namespace) -> int:
         "cand_options": cand_opts,
     }
 
+    for side, binary in (("base", base_bin), ("cand", cand_bin)):
+        for name in ("libmomoku_rapfi.so", "libmomoku_rapfi.dylib", "momoku_rapfi.dll", "libmomoku_rapfi.dll"):
+            bridge = binary.parent / name
+            if bridge.is_file():
+                meta[f"{side}_bridge"] = str(bridge)
+                meta[f"{side}_bridge_sha256"] = sha256_file(bridge)
+                break
+
+    for side, opts in (("base", base_opts), ("cand", cand_opts)):
+        for option in ("NNUEFile", "EvalFile", "PolicyFile"):
+            value = opts.get(option)
+            if value and value not in ("<internal>", "default"):
+                asset = Path(value).resolve()
+                meta[f"{side}_{option}"] = str(asset)
+                meta[f"{side}_{option}_sha256"] = sha256_file(asset)
+
     games_log = None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "match_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-        games_log = (out_dir / "games.jsonl").open("w", encoding="utf-8")
-        for stale in ("report.json", "audit.json", "pr_report.md"):
-            (out_dir / stale).unlink(missing_ok=True)
+        if any((out_dir / name).exists() for name in ("games.jsonl", "report.json", "unscored.jsonl")):
+            raise FileExistsError(f"existing match evidence in {out_dir}; choose a new output directory")
+        with (out_dir / "match_meta.json").open("x", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        games_log = (out_dir / "games.jsonl").open("x", encoding="utf-8")
 
     pentanomial = [0, 0, 0, 0, 0]
-    wins = draws = losses = 0
+    wins = draws = losses = forfeits = unscored = 0
+    errors: list[str] = []
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
-    last_live_render = 0.0
-
-    print(
-        f"[match:{args.preset}] budget={budget_label(meta)} "
-        f"SPRT=[{elo0:+.1f}, {elo1:+.1f}] pairs<= {len(openings)} workers={args.workers} "
-        f"book={openings_path.name} nnue={nnue.name if (nnue and not args.no_nnue) else 'off'}",
-        flush=True,
-    )
-    if out_dir is not None:
-        print(f"[match] live report: {out_dir / 'report.html'}", flush=True)
-
+    print(f"[match:{args.preset}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
+    renderer = None
+    last_render = -math.inf
+    pending = deque()
+    next_idx = 0
+    stopped = False
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            next_idx = 0
-            in_flight: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
-
-            def submit_more() -> None:
-                nonlocal next_idx
-                while len(in_flight) < args.workers and next_idx < len(openings):
-                    fut = pool.submit(
-                        play_opening_pair,
-                        next_idx,
-                        openings[next_idx],
-                        base_bin,
-                        cand_bin,
-                        base_opts,
-                        cand_opts,
-                        mode,
-                        nodes_budget,
-                        movetime_ms,
-                        watchdog,
-                        tc_ms,
-                    )
-                    in_flight[fut] = next_idx
+            while pending or (not stopped and next_idx < len(openings)):
+                while not stopped and len(pending) < args.workers and next_idx < len(openings):
+                    future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
+                                         base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms)
+                    pending.append((next_idx, future))
                     next_idx += 1
-
-            submit_more()
-            while in_flight:
-                done, _ = concurrent.futures.wait(in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
-                for fut in done:
-                    in_flight.pop(fut)
-                    pair_res = fut.result()
-                    pentanomial[pair_res["pair_bin"]] += 1
-                    wins += pair_res["cand_wins"]
-                    draws += pair_res["draws"]
-                    losses += pair_res["cand_losses"]
-                    stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
-                    elapsed = time.monotonic() - t_start
-                    if games_log is not None:
-                        pair_res["seq"] = stats.pairs
-                        pair_res["elapsed_s"] = round(elapsed, 2)
-                        games_log.write(json.dumps(pair_res, separators=(",", ":")) + "\n")
-                        games_log.flush()
-                    print(
-                        f"  pairs={stats.pairs:3d}/{len(openings)} games={stats.games:3d} "
-                        f"W/D/L={wins}/{draws}/{losses} ptnml={pentanomial} "
-                        f"Elo={stats.elo:+6.2f}±{stats.elo_err95:5.2f} "
-                        f"LLR={stats.llr:+6.3f} [{stats.lower_bound:.2f},{stats.upper_bound:.2f}] "
-                        f"({elapsed:.1f}s)",
-                        flush=True,
-                    )
-
-                if out_dir is not None and time.monotonic() - last_live_render >= LIVE_REPORT_INTERVAL_S:
-                    last_live_render = time.monotonic()
-                    try:
-                        render_match_html(out_dir)
-                    except Exception as exc:  # live view must never abort a match
-                        print(f"  [warn] live report render failed: {exc}", file=sys.stderr, flush=True)
-
-                if stats.status != "running" and stats.pairs >= args.min_pairs:
-                    # Stop launching new pairs; let already-running pairs finish cleanly
-                    for fut in list(in_flight.keys()):
-                        fut.cancel()
-                    break
-                submit_more()
+                idx, future = pending.popleft()
+                if stopped and future.cancel():
+                    continue
+                try:
+                    pair = future.result()
+                except Exception as exc:
+                    errors.append(f"pair {idx}: {type(exc).__name__}: {exc}")
+                    stopped = True
+                    continue
+                flags = sum(pair[k]["end"] == "time_forfeit" for k in ("game_cand_black", "game_cand_white"))
+                if stopped:
+                    unscored += 1
+                    if flags:
+                        errors.append(f"unscored pair {idx}: {flags} time forfeit(s)")
+                    if out_dir:
+                        with (out_dir / "unscored.jsonl").open("a", encoding="utf-8") as f:
+                            f.write(json.dumps(pair, separators=(",", ":")) + "\n")
+                    continue
+                forfeits += flags
+                pentanomial[pair["pair_bin"]] += 1
+                wins += pair["cand_wins"]
+                draws += pair["draws"]
+                losses += pair["cand_losses"]
+                stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
+                pair["seq"] = stats.pairs
+                pair["elapsed_s"] = round(time.monotonic() - t_start, 2)
+                if games_log:
+                    games_log.write(json.dumps(pair, separators=(",", ":")) + "\n")
+                    games_log.flush()
+                print(f"  pairs={stats.pairs}/{len(openings)} W/D/L={wins}/{draws}/{losses} "
+                      f"Elo={stats.elo:+.2f}±{stats.elo_err95:.2f} LLR={stats.llr:+.3f}", flush=True)
+                if out_dir and getattr(args, "live_report", False) and time.monotonic() - last_render >= 5:
+                    if renderer is None or renderer.poll() is not None:
+                        renderer = subprocess.Popen([sys.executable, __file__, "render-report", "--dir", str(out_dir)],
+                                                    stdout=subprocess.DEVNULL)
+                        last_render = time.monotonic()
+                stopped = flags > 0 or (stats.status != "running" and stats.pairs >= args.min_pairs)
     finally:
-        if games_log is not None:
+        if games_log:
             games_log.close()
+        if renderer is not None:
+            renderer.wait()  # prevent a stale live snapshot replacing the final report
 
-    if stats.status == "running":
+    if errors or forfeits:
+        stats = dataclasses.replace(stats, status="INVALID")
+    elif stats.status == "running" or stats.pairs < args.min_pairs:
         stats = dataclasses.replace(stats, status="INCONCLUSIVE")
 
-    forfeits = 0
-    if out_dir is not None and mode == "clock":
-        for line in (out_dir / "games.jsonl").read_text(encoding="utf-8").splitlines():
-            pr = json.loads(line)
-            forfeits += sum(1 for k in ("game_cand_black", "game_cand_white") if pr[k].get("end") == "time_forfeit")
     report = {
         **meta,
         "time_forfeits": forfeits,
+        "run_errors": errors,
+        "unscored_pairs": unscored,
+        "unscored_sha256": sha256_file(out_dir / "unscored.jsonl") if out_dir and unscored else None,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
         "games_sha256": sha256_file(out_dir / "games.jsonl") if out_dir is not None else None,
@@ -1250,14 +1325,15 @@ def cmd_match(args: argparse.Namespace) -> int:
         print(f"[match] interactive report: {html_path}")
 
     print("\n" + md)
-    return 0
+    for err in errors:
+        print(err, file=sys.stderr)
+    return int(bool(errors or forfeits or (out_dir and audit["status"] != "PASS")))
 
 
 # ---------------------------------------------------------------------------
 # Match audit (`verify-games`) & interactive HTML report (`render-report`)
 # ---------------------------------------------------------------------------
 
-LIVE_REPORT_INTERVAL_S = 5.0
 REPORT_TEMPLATE = Path(__file__).resolve().parent / "match_report_template.html"
 REPORT_DATA_PLACEHOLDER = "/*__MOMOKU_REPORT_DATA__*/null"
 PAIR_BIN_LABELS = ("LL", "LD", "WL/DD", "WD", "WW")
@@ -1348,6 +1424,8 @@ def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | 
         winner = "white" if to_move == "black" else "black"
     elif winner is None and len(raw) != 225:
         problems.append(f"game stopped at ply {len(raw)} without five in a row on a non-full board")
+    elif game.get("end") is not None and game["end"] != ("five" if winner else "board_full"):
+        problems.append(f"terminal reason {game['end']!r} does not match board")
     if game.get("winner") != winner:
         problems.append(f"logged winner {game.get('winner')!r} != re-judged winner {winner!r}")
     if game.get("plies") not in (None, len(raw)):
@@ -1370,10 +1448,41 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     """Independently re-derives every number of a match from the raw per-game move logs."""
     out_dir = Path(out_dir).resolve()
     meta, pairs, final = load_match_dir(out_dir)
+    initial_path = out_dir / "match_meta.json"
+    initial = json.loads(initial_path.read_text(encoding="utf-8")) if initial_path.exists() else {}
+    ordered = "momoku-sprt-match-v3" in (meta.get("schema"), initial.get("schema"))
     checks: list[dict[str, str]] = []
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({"name": name, "status": status, "detail": detail})
+
+    if ordered and final:
+        discrepancies = [key for key, value in initial.items() if meta.get(key) != value]
+        errors = list(meta["run_errors"])
+        if not initial:
+            errors.append("missing original match configuration")
+        if discrepancies:
+            errors.append(f"configuration changed: {discrepancies}")
+        extra = out_dir / "unscored.jsonl"
+        if extra.exists():
+            if sha256_file(extra) != meta["unscored_sha256"]:
+                errors.append("unscored log hash mismatch")
+            with extra.open(encoding="utf-8") as f:
+                count = 0
+                for line in f:
+                    pair = json.loads(line)
+                    if pair["pair_idx"] < len(pairs) or any(pair[k]["end"] == "time_forfeit"
+                            for k in ("game_cand_black", "game_cand_white")):
+                        errors.append(f"invalid unscored pair {pair['pair_idx']}")
+                    count += 1
+                if count != meta["unscored_pairs"]:
+                    errors.append("unscored pair count mismatch")
+        elif meta["unscored_pairs"] or meta["unscored_sha256"]:
+            errors.append("missing unscored log")
+        add("run_integrity", "fail" if errors else "pass", "; ".join(errors) or "configuration and run outcomes verified")
+
+    if ordered and final and not pairs:
+        add("scored_games", "fail", "no completed pairs")
 
     # 1. Integrity of the raw log against the frozen summary
     if final and meta.get("games_sha256"):
@@ -1382,11 +1491,16 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             add("games_log_integrity", "pass", f"games.jsonl sha256 matches report ({actual[:12]})")
         else:
             add("games_log_integrity", "fail", f"games.jsonl sha256 {actual[:12]} != report {meta['games_sha256'][:12]}")
+    elif ordered and final:
+        add("games_log_integrity", "fail", "missing games digest")
     else:
         add("games_log_integrity", "skip", "match still running or legacy report without games_sha256")
 
     # 2. Binaries / weights / book still match the hashes recorded at match start
     hashed = [("base", "base_sha256"), ("cand", "cand_sha256"), ("nnue", "nnue_sha256"), ("openings", "openings_sha256")]
+    hashed.extend((f"{side}_bridge", f"{side}_bridge_sha256") for side in ("base", "cand"))
+    hashed.extend((f"{side}_{option}", f"{side}_{option}_sha256")
+                  for side in ("base", "cand") for option in ("NNUEFile", "EvalFile", "PolicyFile"))
     present, missing, mismatched = [], [], []
     for key, sha_key in hashed:
         if not meta.get(key) or not meta.get(sha_key):
@@ -1407,6 +1521,11 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
 
     # 3. Opening provenance: the seeded schedule must reproduce every logged opening (no cherry-picking)
     book_path = Path(meta["openings"]) if meta.get("openings") else None
+    if book_path and not book_path.exists():
+        for public in (DEFAULT_STC_OPENINGS, DEFAULT_LTC_OPENINGS):
+            if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
+                book_path = public
+                break
     schedule: list[dict[str, Any]] | None = None
     if book_path and book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256"):
         book_openings = list(json.loads(book_path.read_text(encoding="utf-8"))["openings"])
@@ -1423,6 +1542,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             expected = schedule[idx % len(schedule)]
             if pr["opening_id"] != expected["id"] or list(pr["opening_moves"]) != list(expected["moves"]):
                 schedule_errors.append(f"pair_idx {idx}: opening {pr['opening_id']} != seeded schedule {expected['id']}")
+    if "planned_pairs" in meta and any(type(idx) is not int or not 0 <= idx < meta["planned_pairs"] for idx in seen_idx):
+        schedule_errors.append("pair index outside planned schedule")
     if schedule_errors:
         add("opening_schedule", "fail", "; ".join(schedule_errors[:5]))
     elif schedule is not None:
@@ -1431,14 +1552,21 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         add("opening_schedule", "skip", "opening book unavailable on this host; only the duplicate check was performed")
 
     workers = int(meta.get("workers") or 1)
-    if seen_idx:
-        gaps = sorted(set(range(max(seen_idx) + 1)) - seen_idx)
+    if ordered:
+        count = len(pairs)
+        planned = int(meta["planned_pairs"])
+        complete = 0 < count <= planned and all(p["pair_idx"] == i and p.get("seq") == i + 1 for i, p in enumerate(pairs))
+        if final and meta["sprt"]["status"] == "INCONCLUSIVE":
+            complete = complete and count == planned
+        add("pair_completeness", "pass" if complete else "fail", f"{count} pairs checked against the scheduled prefix of {planned}")
+    elif seen_idx:
+        gap_count = max(seen_idx) + 1 - len(seen_idx)
         planned = int(meta.get("planned_pairs") or 0)
         ran_to_end = final and meta["sprt"]["status"] == "INCONCLUSIVE" and planned > 0
-        if len(gaps) > max(0, workers - 1) or (ran_to_end and len(seen_idx) != planned):
-            add("pair_completeness", "fail", f"{len(gaps)} scheduled pairs missing from the log (e.g. {gaps[:5]})")
+        if gap_count > max(0, workers - 1) or (ran_to_end and len(seen_idx) != planned):
+            add("pair_completeness", "fail", f"{gap_count} scheduled pairs missing from the log")
         else:
-            add("pair_completeness", "pass", f"{len(seen_idx)} pairs logged; {len(gaps)} in-flight pairs dropped at the stop point (<= workers-1)")
+            add("pair_completeness", "pass", f"{len(seen_idx)} pairs logged; {gap_count} in-flight pairs dropped at the stop point (<= workers-1)")
     else:
         add("pair_completeness", "skip", "no pairs logged yet")
 
@@ -1461,21 +1589,30 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
             pts.append(cand_points({"winner": winner}, cand_color))
             search = game.get("search")
+            if ordered and search is None:
+                budget_errors.append(f"pair {pr['pair_idx']} {key}: missing telemetry")
             if search is not None:
                 telemetry_games += 1
                 if game.get("opening_plies") != len(pr["opening_moves"]) or len(search) != len(game["moves"]) - len(pr["opening_moves"]):
                     budget_errors.append(f"pair {pr['pair_idx']} {key}: telemetry not aligned with engine moves")
                 clk = {"black": float(tc_base), "white": float(tc_base)}
                 for k, s in enumerate(search):
+                    if ordered and (not isinstance(s.get("ms"), (int, float)) or not math.isfinite(s["ms"]) or s["ms"] < 0):
+                        budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid elapsed time")
+                        continue
                     if clock_mode:
+                        tolerance = (0.00006 * (k + 1) + 0.0002) if ordered else (0.06 * (k + 1) + 0.2)
+                        if ordered and (not isinstance(s.get("clock"), (int, float)) or not math.isfinite(s["clock"])):
+                            budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid clock")
+                            continue
                         side = "black" if (len(pr["opening_moves"]) + k) % 2 == 0 else "white"
                         clk[side] -= float(s.get("ms") or 0.0)
-                        if clk[side] < 0:
+                        if clk[side] < -tolerance:
                             budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: clock below zero but no forfeit called")
                         clk[side] += tc_inc
-                        if s.get("clock") is not None and abs(float(s["clock"]) - clk[side]) > 0.06 * (k + 1) + 0.2:
+                        if s.get("clock") is not None and abs(float(s["clock"]) - clk[side]) > tolerance:
                             budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: logged clock {s['clock']} != replayed {clk[side]:.1f}")
-                    if nodes_mode and (s.get("nodes") is None or s["nodes"] > meta["nodes"]):
+                    if nodes_mode and (s.get("nodes") is None or not 0 <= s["nodes"] <= meta["nodes"]):
                         budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: nodes {s.get('nodes')} > {meta['nodes']}")
                     if meta.get("mode") == "movetime" and s.get("ms", 0) > limit_ms:
                         budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: {s['ms']} ms > {limit_ms:.0f} ms")
@@ -1491,6 +1628,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         pair_bin = pts[0] + pts[1]
         if pair_bin != pr.get("pair_bin"):
             game_errors.append(f"pair {pr['pair_idx']}: logged bin {pr.get('pair_bin')} != re-judged {pair_bin}")
+        if (pr["cand_wins"], pr["draws"], pr["cand_losses"]) != (pts.count(2), pts.count(1), pts.count(0)):
+            game_errors.append(f"pair {pr['pair_idx']}: incorrect W/D/L")
         pentanomial[pair_bin] += 1
         wins += sum(p == 2 for p in pts)
         draws += sum(p == 1 for p in pts)
@@ -1523,11 +1662,17 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     if final:
         rep = meta["sprt"]
         expected_status = recomputed.status if recomputed.status != "running" else "INCONCLUSIVE"
+        if ordered and recomputed.pairs < meta["min_pairs"]:
+            expected_status = "INCONCLUSIVE"
+        if ordered and (forfeits or meta.get("run_errors")):
+            expected_status = "INVALID"
         diffs = []
+        if ordered and (rep["games"] != n_games or rep["pairs"] != len(pairs) or meta["time_forfeits"] != len(forfeits)):
+            diffs.append("reported sample or time-forfeit count mismatch")
         if rep["pentanomial"] != pentanomial or [rep["wins"], rep["draws"], rep["losses"]] != [wins, draws, losses]:
             diffs.append(f"counts {rep['pentanomial']} vs {pentanomial}")
-        for key in ("llr", "elo", "elo_err95", "los"):
-            if abs(float(rep[key]) - float(getattr(recomputed, key))) > 1e-6:
+        for key in ("llr", "elo", "elo_err95", "los", "score", "nelo", "lower_bound", "upper_bound"):
+            if not math.isclose(float(rep[key]), float(getattr(recomputed, key)), rel_tol=0, abs_tol=1e-6):
                 diffs.append(f"{key} {rep[key]:.6f} vs {getattr(recomputed, key):.6f}")
         if rep["status"] != expected_status:
             diffs.append(f"status {rep['status']} vs {expected_status}")
@@ -1551,6 +1696,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             break
     if first_cross is None:
         add("stopping_rule", "pass" if pairs else "skip", "LLR never crossed a bound; no early stop taken")
+    elif ordered:
+        add("stopping_rule", "pass" if first_cross == len(pairs) else "fail", f"first crossing at {first_cross}, logged {len(pairs)}")
     elif len(pairs) - first_cross < workers:
         add("stopping_rule", "pass", f"first bound crossing at pair {first_cross}; stopped within the same completion batch")
     else:
@@ -1665,7 +1812,7 @@ def render_match_html(out_dir: Path) -> Path:
     payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
     html = REPORT_TEMPLATE.read_text(encoding="utf-8").replace(REPORT_DATA_PLACEHOLDER, payload)
     target = out_dir / "report.html"
-    tmp = out_dir / ".report.html.tmp"
+    tmp = out_dir / f".report.{os.getpid()}.html.tmp"
     tmp.write_text(html, encoding="utf-8")
     os.replace(tmp, target)
     return target
@@ -1686,7 +1833,7 @@ def cmd_verify_games(args: argparse.Namespace) -> int:
     if not args.no_write and (out_dir / "report.json").exists():
         (out_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
         print(f"  audit.json + report.html refreshed: {render_match_html(out_dir)}")
-    return 0 if audit["status"] != "FAIL" else 1
+    return 0 if audit["status"] == "PASS" else 1
 
 
 def cmd_render_report(args: argparse.Namespace) -> int:
@@ -1704,20 +1851,34 @@ def query_tuneparams(binary: Path) -> list[dict[str, Any]]:
     eng = UciEngine(binary, timeout=15.0)
     try:
         eng.send("tuneparams")
-        line = eng._lines.get(timeout=5.0)
+        line = eng._lines.get(timeout=5.0)[0]
         assert line is not None
         return json.loads(line)
     finally:
         eng.close()
 
 
+def check_disjoint_openings(openings: list[dict[str, Any]], other: Path) -> None:
+    def position_key(op: dict[str, Any]):
+        return d4_canonical_key([tuple(map(int, move.split(","))) for move in op["moves"]])
+
+    excluded = {position_key(op) for op in json.loads(other.read_text(encoding="utf-8"))["openings"]}
+    if any(position_key(op) in excluded for op in openings):
+        raise ValueError(f"opening set overlaps {other.name} under board symmetries")
+
+
 def cmd_spsa(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
     openings_path = Path(args.openings).resolve() if args.openings else DEFAULT_STC_OPENINGS
     book = json.loads(openings_path.read_text(encoding="utf-8"))
     openings = list(book["openings"])
 
+    for held_out in (DEFAULT_LTC_OPENINGS, find_private_openings()):
+        if held_out:
+            check_disjoint_openings(openings, held_out)
+    if not openings or min(args.iterations, args.pairs_per_iter, args.workers) < 1:
+        raise ValueError("SPSA requires openings, iterations, pairs and workers")
     all_params = query_tuneparams(engine_bin)
     by_name = {p["name"]: p for p in all_params}
 
@@ -1740,6 +1901,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     if nnue is not None and not args.no_nnue:
         common_opts["NNUEFile"] = str(nnue)
     common_opts.update(fixed_opts)
+    if str(common_opts["Threads"]) != "1":
+        raise ValueError("SPSA requires Threads=1")
 
     theta = {p["name"]: float(fixed_opts.get(p["name"], p["default"])) for p in tuned_defs}
     out_dir = Path(args.output).resolve()
@@ -1832,7 +1995,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     best_params = {p["name"]: int(round(theta[p["name"]])) for p in tuned_defs}
     opt_flags = " ".join(f"--cand-opt {k}={v}" for k, v in best_params.items())
     validate_cmd = (
-        f"python3 scripts/momoku_tune.py match --preset ltc --mode {args.mode} "
+        f"python3 scripts/momoku_tune.py match --preset ltc --mode clock "
         f"--base {engine_bin} --cand {engine_bin} {opt_flags}"
     )
     if nnue and not args.no_nnue:
@@ -1861,7 +2024,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
 
 def cmd_make_private_book(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
     out_path = Path(args.output).resolve()
     if REPO_ROOT in out_path.parents:
         raise ValueError(f"Private blind book must live OUTSIDE the git repo (got {out_path})")
@@ -1989,16 +2152,33 @@ def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnu
         if platform.system() == "Windows":
             ctest_cmd.extend(["-C", "Release"])
         subprocess.run(ctest_cmd, cwd=worktree, check=True)
-    search_root = (worktree / "build" / "nnue") if "nnue" in preset else (worktree / "build" / "release")
-    pattern = "momok_*_nnue_release*" if "nnue" in preset else "momok_*_alpha_release*"
-    cands = [
-        p
-        for p in search_root.rglob(pattern)
-        if p.is_file() and not p.name.endswith((".pdb", ".lib", ".exp", ".so", ".dll"))
-    ]
-    if not cands:
-        raise FileNotFoundError(f"Could not find built binary under {search_root}")
-    return sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+    return built_engine_path(worktree, preset)
+
+
+def built_engine_path(worktree: Path, preset: str) -> Path:
+    build_dir = worktree / "build" / "cmake" / preset
+    # New builds publish the actual CMake target, including non-Release configs.
+    markers = list(build_dir.glob("engine-path-*.txt"))
+    for marker in sorted(markers, key=lambda p: p.name != "engine-path-Release.txt"):
+        exe = Path(marker.read_text(encoding="utf-8").strip())
+        if exe.is_file():
+            return exe
+    # Older base revisions predate that marker. Resolve their Release layout
+    # from their own cache; other presets may have newer binaries in build/.
+    cache = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+    version = re.search(r"^CMAKE_PROJECT_VERSION:STATIC=(.+)$", cache, re.M)[1]
+    isa = re.search(r"^MOMOKU_NNUE_ISA:STRING=(.+)$", cache, re.M)
+    nnue = "nnue" in preset
+    output = worktree / "build"
+    if nnue:
+        output /= "nnue"
+        if isa and isa[1] != "SSE":
+            output /= isa[1]
+    name = f"momok_{version}_{'nnue' if nnue else 'alpha'}_release"
+    exe = output / "release" / (name + (".exe" if os.name == "nt" else ""))
+    if not exe.is_file():
+        raise FileNotFoundError(exe)
+    return exe
 
 
 def evaluate_review_verdict(
@@ -2011,8 +2191,8 @@ def evaluate_review_verdict(
         return "BLOCKED_GUARDRAIL", "Guardrail violation(s) detected; do not merge."
     if match_report:
         audit = match_report.get("audit") or {}
-        if audit.get("status") == "FAIL":
-            return "BLOCKED_AUDIT_FAIL", f"Independent games.jsonl audit FAILED: {audit.get('summary', '')}"
+        if audit.get("status") != "PASS":
+            return "BLOCKED_AUDIT_FAIL", f"Independent games.jsonl audit did not pass: {audit.get('summary', '')}"
         status = match_report["sprt"]["status"]
         elo = match_report["sprt"]["elo"]
         llr = match_report["sprt"]["llr"]
@@ -2037,10 +2217,14 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     if not args.pr and not args.cand_ref and not (args.base_bin and args.cand_bin):
         raise ValueError("Provide --pr <NUM>, --cand-ref <REF>, or both --base-bin and --cand-bin")
 
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
     private_book = Path(args.openings).resolve() if args.openings else find_private_openings()
     book_used = private_book if private_book else DEFAULT_LTC_OPENINGS
     book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
+    if private_book:
+        blind = json.loads(private_book.read_text(encoding="utf-8"))["openings"]
+        for public in (DEFAULT_STC_OPENINGS, DEFAULT_LTC_OPENINGS):
+            check_disjoint_openings(blind, public)
 
     out_dir = Path(args.output).resolve() if args.output else Path(tempfile.mkdtemp(prefix="momoku-review-"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2049,16 +2233,18 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     cand_ref = args.cand_ref
     pr_meta: dict[str, Any] = {}
 
+    if bool(args.base_bin) != bool(args.cand_bin):
+        raise ValueError("provide both --base-bin and --cand-bin")
     if args.pr:
         pr_info = subprocess.check_output(
-            ["gh", "pr", "view", str(args.pr), "--json", "number,title,author,baseRefName,headRefOid,url"],
-            cwd=REPO_ROOT,
-            text=True,
+            ["gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{args.pr}"], cwd=REPO_ROOT, text=True,
         )
-        pr_meta = json.loads(pr_info)
-        base_ref = args.base_ref or f"origin/{pr_meta['baseRefName']}"
-        subprocess.run(["git", "fetch", "origin", pr_meta["baseRefName"], f"pull/{args.pr}/head"], cwd=REPO_ROOT, check=True)
-        cand_ref = "FETCH_HEAD"
+        info = json.loads(pr_info)
+        pr_meta = {"number": info["number"], "title": info["title"], "author": {"login": info["user"]["login"]},
+                   "url": info["html_url"], "baseRefName": info["base"]["ref"], "headRefOid": info["head"]["sha"]}
+        subprocess.run(["git", "fetch", "origin", info["base"]["ref"], f"pull/{args.pr}/head"], cwd=REPO_ROOT, check=True)
+        base_ref = args.base_ref or info["base"]["sha"]
+        cand_ref = info["head"]["sha"]
     else:
         base_ref = base_ref or "origin/master"
 
@@ -2160,6 +2346,15 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             print("[review-pr] Identical deterministic bench signature (NFC); skipping Elo match.", flush=True)
 
         verdict, reason = evaluate_review_verdict(guardrail_errors, bench_ab, match_report)
+        if match_report and verdict == "APPROVE_SPRT_PASS":
+            issues = gate_configuration(match_report, args.preset_match, book_used)
+            if not private_book or args.preset_match not in ("ltc", "simplify"):
+                issues.append("authoritative review requires a private LTC or simplify gate")
+            if issues:
+                verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(issues)
+
+        if verdict == "APPROVE_NFC_PERF" and args.bench_rounds < 9:
+            verdict, reason = "NEEDS_MANUAL_REVIEW", "The performance gate requires at least nine paired rounds."
 
         lines = [
             f"## Maintainer Authoritative Review — `{verdict}`",
@@ -2270,6 +2465,9 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
 
     if args.verify_report:
         vr = json.loads(Path(args.verify_report).read_text(encoding="utf-8"))
+        checks = vr.get("checks", {})
+        if any(checks.get(key) != "PASS" for key in ("build", "ctest", "protocol_smoke", "asan_ubsan")) or "FAIL" in checks.values():
+            violations.append("correctness / sanitizer verification incomplete or failed")
         sections.append("## Correctness & Bench")
         sections.append(f"- **Checks**: `{vr.get('checks')}`")
         if "bench_nnue" in vr:
@@ -2282,6 +2480,12 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
 
     if args.bench_ab_report:
         ab = json.loads(Path(args.bench_ab_report).read_text(encoding="utf-8"))
+        if not (args.stc_report or args.ltc_report) and (
+            ab["rounds"] < 9 or not ab["non_functional_identical"] or ab["median_delta_pct"] < 1.5
+        ):
+            violations.append("performance gate requires 9+ matching rounds and median gain >= 1.5%")
+        if args.verify_report and ab["cand_sha256"] != vr.get("engine_sha256"):
+            violations.append("bench candidate differs from verified binary")
         sections.append("## Paired A/B Speedup Benchmark")
         sections.append(
             f"- **Median NPS delta**: `{ab['median_delta_pct']:+.2f}%` "
@@ -2294,23 +2498,42 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
         )
         sections.append("")
 
+    stage_reports = []
     for label, path in (("STC", args.stc_report), ("LTC", args.ltc_report)):
         if path:
             report_path = Path(path)
+            if report_path.resolve() != (report_path.parent / "report.json").resolve():
+                violations.append(f"{label}: supply the canonical report.json next to games.jsonl")
+                continue
             mr = json.loads(report_path.read_text(encoding="utf-8"))
+            stage_reports.append(mr)
+            if args.verify_report and mr.get("cand_sha256") != vr.get("engine_sha256"):
+                violations.append(f"{label}: candidate differs from verified binary")
+            if args.bench_ab_report and any(mr.get(k) != ab.get(k) for k in ("base_sha256", "cand_sha256")):
+                violations.append(f"{label}: match binaries differ from bench")
+            preset = "simplify" if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify" else label.lower()
+            issues = gate_configuration(mr, preset, PRESETS[preset]["openings"])
+            if mr["sprt"]["status"] != "H1_ACCEPTED":
+                issues.append("SPRT did not pass")
+            violations.extend(f"{label}: {issue}" for issue in issues)
             sections.append(render_pr_match_markdown(mr).rstrip())
             audit = audit_match_dir(report_path.parent) if (report_path.parent / "games.jsonl").exists() else None
             if audit is None:
                 violations.append(f"{label}: games.jsonl missing next to {report_path.name}; the match cannot be audited.")
             else:
                 sections.append(f"- **Independent audit (`verify-games`)**: `{audit['status']}` — {audit['summary']}")
-                if audit["status"] == "FAIL":
+                if audit["status"] != "PASS":
                     failed = ", ".join(c["name"] for c in audit["checks"] if c["status"] == "fail")
                     violations.append(f"{label}: games.jsonl audit FAILED ({failed}).")
             sections.append(
                 "- **Interactive report**: attach `report.html` from the match directory (LLR/Elo curves + replay of every game)."
             )
             sections.append("")
+
+    if len(stage_reports) == 2:
+        for key in ("base_sha256", "cand_sha256", "base_bridge_sha256", "cand_bridge_sha256", "nnue_sha256", "base_options", "cand_options"):
+            if stage_reports[0].get(key) != stage_reports[1].get(key):
+                violations.append(f"STC and LTC disagree on {key}")
 
     body = "\n".join(sections) + "\n"
     if args.output:
@@ -2341,7 +2564,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv = sub.add_parser("verify", help="Build, run unit/NNUE tests, protocol smoke, bench, and optional ASan")
     pv.add_argument("--preset", help="CMake configure preset (auto-detected if omitted)")
     pv.add_argument("--nnue", help="Path to Rapfi Mix9SVQ weight file")
-    pv.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
+    pv.add_argument("--jobs", type=int, default=min(16, available_cpus()))
     pv.add_argument("--bench-depth", type=int, default=12)
     pv.add_argument("--asan", action="store_true", help="Also build & test linux-asan (ASan+UBSan)")
     pv.add_argument("--skip-format", action="store_true")
@@ -2392,7 +2615,7 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--nnue", default=None)
     pm.add_argument("--no-nnue", action="store_true", help="Disable NNUE even if default weight exists")
     pm.add_argument("--hash-mb", type=int, default=32)
-    pm.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 4) // 2)))
+    pm.add_argument("--workers", type=int, default=max(1, min(16, available_cpus() // 2)))
     pm.add_argument("--watchdog", type=float, default=120.0)
     pm.add_argument("--seed", type=int, default=20261130)
     pm.add_argument("--base-opt", action="append", help="Extra UCI option for base (KEY=VALUE)")
@@ -2400,14 +2623,15 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument(
         "--output",
         default=None,
-        help="Directory for games.jsonl, report.json, audit.json, pr_report.md and the live interactive report.html",
+        help="Directory for games.jsonl, report.json, audit.json, pr_report.md and final interactive report.html",
     )
+    pm.add_argument("--live-report", action="store_true", help="Refresh HTML in a separate process during play")
     pm.set_defaults(func=cmd_match)
 
     pvg = sub.add_parser("verify-games", help="Independently re-judge a match from raw games.jsonl and recompute SPRT")
     pvg.add_argument("--dir", required=True, help="Match output directory (games.jsonl + report.json)")
     pvg.add_argument("--replay", type=int, default=0, help="Re-play N sampled fixed-node games with the hashed binaries")
-    pvg.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 4) // 2)))
+    pvg.add_argument("--workers", type=int, default=max(1, min(16, available_cpus() // 2)))
     pvg.add_argument("--watchdog", type=float, default=120.0)
     pvg.add_argument("--no-write", action="store_true", help="Do not write audit.json / refresh report.html")
     pvg.set_defaults(func=cmd_verify_games)
@@ -2431,7 +2655,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--pairs-per-iter", type=int, default=8)
     ps.add_argument("--lr", type=float, default=1.0, help="SPSA learning rate multiplier")
     ps.add_argument("--hash-mb", type=int, default=16)
-    ps.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 4) // 2)))
+    ps.add_argument("--workers", type=int, default=max(1, min(16, available_cpus() // 2)))
     ps.add_argument("--watchdog", type=float, default=120.0)
     ps.add_argument("--seed", type=int, default=20261130)
     ps.add_argument("--output", required=True)
@@ -2457,7 +2681,7 @@ def build_parser() -> argparse.ArgumentParser:
     pmb.add_argument("--pool-size", type=int, default=12000)
     pmb.add_argument("--screen-nodes", type=int, default=4000)
     pmb.add_argument("--max-abs-cp", type=int, default=60)
-    pmb.add_argument("--workers", type=int, default=max(1, min(32, os.cpu_count() or 8)))
+    pmb.add_argument("--workers", type=int, default=max(1, min(32, available_cpus())))
     pmb.add_argument("--seed", type=int, default=20261201)
     pmb.set_defaults(func=cmd_make_private_book)
 
@@ -2480,10 +2704,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--nnue", default=None)
     pr.add_argument("--no-nnue", action="store_true")
     pr.add_argument("--hash-mb", type=int, default=32)
-    pr.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
-    pr.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 4) // 2)))
-    pr.add_argument("--bench-rounds", type=int, default=7)
-    pr.add_argument("--bench-depth", type=int, default=12)
+    pr.add_argument("--jobs", type=int, default=min(16, available_cpus()))
+    pr.add_argument("--workers", type=int, default=max(1, min(16, available_cpus() // 2)))
+    pr.add_argument("--bench-rounds", type=int, default=9)
+    pr.add_argument("--bench-depth", type=int, default=14)
     pr.add_argument("--cpu", type=int, default=None)
     pr.add_argument("--seed", type=int, default=20261201)
     pr.add_argument("--base-opt", action="append")

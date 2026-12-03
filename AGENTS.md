@@ -27,7 +27,7 @@ python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand
 #     replays sampled games with the hashed binaries. `match` already runs it once automatically.
 python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
 #     Open /tmp/stc/report.html in a browser: LLR / Elo curves, pentanomial, telemetry, and a
-#     15x15 replay of every game (live-refreshing while the match is still running).
+#     15x15 replay of every game (opt in to a separate live renderer with --live-report).
 
 # 6. SPSA parameter tuning (always on STC book, NEVER on LTC book)
 python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa

@@ -19,7 +19,7 @@ button.ghost { background:#22324a } button.ghost:hover { background:#2d4466 } bu
 table { width:100%; border-collapse:collapse; font-size:.85rem } th,td { padding:6px; border-bottom:1px solid #2d3c4e; text-align:left; vertical-align:top } th { color:#9bb9d9; font-weight:600 }
 code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:.8rem; color:#a9d1ff; word-break:break-all }
 .badge { display:inline-block; padding:6px 12px; border-radius:999px; font-weight:700; font-size:.92rem }
-.st-H1_ACCEPTED { background:#14532d; color:#86efac } .st-H0_REJECTED { background:#5b1a1a; color:#fca5a5 } .st-INCONCLUSIVE { background:#4a3a10; color:#fcd34d } .st-running { background:#1e3a5f; color:#93c5fd }
+.st-H1_ACCEPTED { background:#14532d; color:#86efac } .st-INVALID, .st-H0_REJECTED { background:#5b1a1a; color:#fca5a5 } .st-INCONCLUSIVE { background:#4a3a10; color:#fcd34d } .st-running { background:#1e3a5f; color:#93c5fd }
 .tiles { display:flex; gap:12px; flex-wrap:wrap } .tile { background:#203248; border-radius:8px; padding:12px; display:grid; gap:5px; min-width:150px; flex:1 } .tile strong { color:#81dfb0; font-size:1.35rem } .tile.neg strong { color:#fca5a5 }
 .gauge { position:relative; height:12px; border-radius:6px; background:linear-gradient(90deg,#7f1d1d,#334155 50%,#14532d); margin-top:6px } .gauge i { position:absolute; top:-4px; width:4px; height:20px; background:#fff; border-radius:2px; transform:translateX(-50%) }
 .chart svg { width:100%; height:auto; display:block } .chart text { fill:#93a7bd; font-size:11px } .chart .axis { stroke:#3a4d62 } .chart .grid { stroke:#25344a }
@@ -102,7 +102,7 @@ const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmt = (v, d=2, sign=false) => v == null || Number.isNaN(v) ? '—' : (sign && v > 0 ? '+' : '') + Number(v).toFixed(d);
 const M = D.meta, S = D.sprt;
 const BIN = ['LL','LD','WL/DD','WD','WW'];
-const STATUS = {H1_ACCEPTED:'通过 · 接受 H1', H0_REJECTED:'否决 · 接受 H0', INCONCLUSIVE:'未决 · 用尽对局', running:'进行中'};
+const STATUS = {INVALID:'无效 · 审计或运行故障', H1_ACCEPTED:'通过 · 接受 H1', H0_REJECTED:'否决 · 接受 H0', INCONCLUSIVE:'未决 · 用尽对局', running:'进行中'};
 const MATE = 30000;
 const secs = ms => `${+(ms / 1000).toFixed(3)}`;
 const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${secs(M.tc_ms[0])}+${secs(M.tc_ms[1])}s）` : ''}`
@@ -112,7 +112,7 @@ const base = p => String(p || '').split(/[\\/]/).pop();
 /* ---------- header & live mode ---------- */
 $('title').textContent = `Cand vs Base · ${String(M.preset).toUpperCase()} · ${budget}`;
 $('subtitle').textContent = `SPRT [${fmt(M.elo0,1,true)}, ${fmt(M.elo1,1,true)}] · α=${M.alpha} β=${M.beta} · ${base(M.openings)} · 生成于 ${D.generated_at}`;
-const status = D.live ? 'running' : S.status;
+const status = D.live ? 'running' : D.audit?.status === 'FAIL' ? 'INVALID' : S.status;
 $('status-badge').textContent = STATUS[status] || status; $('status-badge').className = `badge st-${status}`;
 let liveTimer = null;
 if (D.live) {
@@ -231,7 +231,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
   const cmd = `python3 scripts/momoku_tune.py verify-games --dir ${D.dir} --replay 16`;
   if (!D.audit) { $('audit').innerHTML = `<p class="hint">${D.live ? '比赛进行中，结束后会自动对全部原始棋谱执行独立审计。' : '尚未生成 audit.json。'}</p><h3>自行复核</h3><code>${esc(cmd)}</code>`; return; }
   const A = D.audit, cls = A.status === 'PASS' ? 'st-H1_ACCEPTED' : A.status === 'FAIL' ? 'st-H0_REJECTED' : 'st-INCONCLUSIVE';
-  const names = {games_log_integrity:'原始日志完整性', artifact_hashes:'二进制/权重/开局库哈希', opening_schedule:'开局按种子排程（防挑选）', pair_completeness:'对局完整性（防丢弃）', game_rejudge:'逐局重新裁判', search_budget:'每手搜索预算', sprt_recompute:'SPRT 统计重算', stopping_rule:'SPRT 停止规则', determinism_replay:'确定性重放', time_forfeits:'超时判负（零故障）'};
+  const names = {run_integrity:'运行配置与在途对局', games_log_integrity:'原始日志完整性', artifact_hashes:'二进制/权重/开局库哈希', opening_schedule:'开局按种子排程（防挑选）', pair_completeness:'对局完整性（防丢弃）', game_rejudge:'逐局重新裁判', search_budget:'每手搜索预算', sprt_recompute:'SPRT 统计重算', stopping_rule:'SPRT 停止规则', determinism_replay:'确定性重放', time_forfeits:'超时判负（零故障）'};
   $('audit').innerHTML = `<p><span class="badge ${cls}">${esc(A.status)}</span> <small>${esc(A.summary)} · ${esc(A.audited_at)} @ ${esc(A.audit_host)}</small></p><div style="margin-top:10px">` +
     A.checks.map(c => `<div class="check"><span class="ck-${c.status}">${c.status.toUpperCase()}</span><div><b>${esc(names[c.name] || c.name)}</b><br><small>${esc(c.detail)}</small></div></div>`).join('') +
     `</div><h3>自行复核（会用同一组哈希二进制重下抽样对局）</h3><code>${esc(cmd)}</code>`;
