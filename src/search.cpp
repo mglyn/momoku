@@ -829,7 +829,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	// Step 4. Static evaluation of the position
 
 	if (opT5) {
-		ss->staticEval = staticEval(pos, params);
+		// A forced reply has no stand pat. Preserve any cached evaluation for the TT.
+		ss->staticEval = ttHit ? ttData.eval : VALUE_NONE;
 		bestValue = -VALUE_INFINITE;
 	} else {
 		if (ttHit) {
