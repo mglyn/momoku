@@ -196,6 +196,30 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(check(comparison=["AVX512", "AVX512VNNI"]), [])
         self.assertTrue(check(base=dict(bv, configuration="Debug"), comparison=["AVX512", "AVX512VNNI"]))
 
+    def test_build_record_uses_full_configuring_cmake_version(self):
+        preset = "debug"
+        (self.root / "CMakePresets.json").write_text(json.dumps({
+            "buildPresets": [{"name": "debug-build", "configuration": "Debug"}]}))
+        build = self.root / "build" / "cmake" / preset
+        build.mkdir(parents=True)
+        cache = build / "CMakeCache.txt"
+        # Model an upgraded build tree: both valid compiler files exist.
+        # The numerically identical Kitware version must not supply the VS build's identity.
+        for version, compiler in [("3.31.6", "GNU"), ("3.31.6-msvc6", "MSVC")]:
+            info = build / "CMakeFiles" / version / "CMakeCXXCompiler.cmake"
+            info.parent.mkdir(parents=True)
+            info.write_text(f'set(CMAKE_CXX_COMPILER_ID "{compiler}")\nset(CMAKE_CXX_COMPILER_VERSION "1.2")\n')
+        binary = self.root / "momoku"
+        binary.touch()
+        with patch.object(mt, "git_rev_short", return_value="unknown"):
+            for version, expected in [("3.31.6-msvc6", "MSVC"), ("3.31.6", "GNU")]:
+                with self.subTest(version=version):
+                    cache.write_text("CMAKE_CACHE_MAJOR_VERSION:INTERNAL=3\nCMAKE_CACHE_MINOR_VERSION:INTERNAL=31\n"
+                                     "CMAKE_CACHE_PATCH_VERSION:INTERNAL=6\n"
+                                     f"MOMOKU_VERIFY_CMAKE_VERSION:INTERNAL={version}\n")
+                    record = mt.build_record(self.root, preset, binary, None)
+                    self.assertEqual(record["build_settings"]["CMAKE_CXX_COMPILER_ID"], expected)
+
     def test_multi_config_tests_and_binary_follow_build_preset(self):
         preset = "debug"
         (self.root/"CMakePresets.json").write_text(json.dumps({"buildPresets": [

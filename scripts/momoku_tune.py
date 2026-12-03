@@ -36,6 +36,7 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+VERIFY_CMAKE_INIT = REPO_ROOT / "scripts" / "verify-cmake-version.cmake"
 OPENINGS_DIR = REPO_ROOT / "bench" / "openings"
 DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"
@@ -763,7 +764,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     # 2. Configure & build target preset
     print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
-    cfg_cmd = [cmake, "--preset", preset]
+    cfg_cmd = [cmake, "--preset", preset, "-C", str(VERIFY_CMAKE_INIT)]
     if "nnue" in preset and nnue is not None:
         cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
         rapfi_root = REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi"
@@ -2160,7 +2161,7 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
 def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnue: Path | None = None) -> Path:
     cmake = find_cmake()
     ctest = find_ctest(cmake)
-    cfg_cmd = [cmake, "--preset", preset]
+    cfg_cmd = [cmake, "--preset", preset, "-C", str(VERIFY_CMAKE_INIT)]
     if "nnue" in preset:
         rapfi_root = (REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi").resolve()
         # Older comparison revisions still build the external Rapfi sources.
@@ -2199,7 +2200,7 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
     configuration = build_configuration(worktree, preset)
     cache = dict(re.findall(r"^([A-Za-z_0-9]+):[A-Z_]+=(.*)$", (build / "CMakeCache.txt").read_text(encoding="utf-8"), re.M))
     # The compiler identification is generator-independent, including MSVC multi-config builds.
-    version = ".".join(cache["CMAKE_CACHE_" + key + "_VERSION"] for key in ("MAJOR", "MINOR", "PATCH"))
+    version = cache["MOMOKU_VERIFY_CMAKE_VERSION"]
     compiler = (build / "CMakeFiles" / version / "CMakeCXXCompiler.cmake").read_text(encoding="utf-8")
     toolchain = dict(re.findall(r'^set\((CMAKE_CXX_COMPILER_(?:ID|VERSION|ARCHITECTURE_ID)) "([^"]*)"\)', compiler, re.M))
     if not toolchain.get("CMAKE_CXX_COMPILER_ID") or not toolchain.get("CMAKE_CXX_COMPILER_VERSION"):
