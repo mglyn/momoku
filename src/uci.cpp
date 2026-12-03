@@ -428,6 +428,8 @@ int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t no
 
 int main(int argc, char** argv) {
 	std::ios::sync_with_stdio(false);
+	// Search replies explicitly flush cout. Reading a command must not also flush it.
+	std::cin.tie(nullptr);
 
 	if (argc >= 2 && std::string_view(argv[1]) == "bench") {
 		int depthLimit = 12;
