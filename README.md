@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/momoku.png" width="144" height="144" alt="灰白长毛猫把前爪搭在五子棋盘上，五枚黑子横向连成一线">
+  <img src="docs/assets/momoku.png" width="144" height="144" alt="木色棋盘上，五枚黑子沿对角线连成一线">
 </p>
 
 <h1 align="center">Momoku</h1>
