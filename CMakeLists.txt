@@ -159,6 +159,7 @@ if(MOMOKU_RAPFI_NNUE)
         src/nnue_isa_check.cpp
         src/nnue/network.cpp
         src/nnue/nnue_accumulator.cpp
+        src/nnue/weight_stream.cpp
         src/nnue/weights.cpp)
     if(MSVC)
         target_compile_options(momoku_rapfi PRIVATE /utf-8 /Zc:__cplusplus)
@@ -209,6 +210,12 @@ if(MOMOKU_RAPFI_NNUE)
     target_compile_definitions(momoku_core PUBLIC MOMOKU_RAPFI_NNUE)
     target_link_libraries(momoku_core PUBLIC momoku_rapfi)
     set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
+    if(BUILD_TESTING)
+        add_executable(momoku_weight_stream_tests tests/weight_stream_tests.cpp src/nnue/weight_stream.cpp)
+        target_include_directories(momoku_weight_stream_tests PRIVATE src)
+        target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
+        add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
+    endif()
     if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
         add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
     endif()

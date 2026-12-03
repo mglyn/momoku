@@ -18,7 +18,7 @@
 
 #include "layers/linear.h"
 #include "network.h"
-#include <lz4frame.h>
+#include "weight_stream.h"
 
 #include <array>
 #include <cstring>
@@ -62,44 +62,11 @@ constexpr size_t PayloadBytes = PackedBytes + sizeof(Weight::mapping_index) + si
 using Header = std::array<uint32_t, 5>;
 constexpr size_t MaxDescription = 1 << 20;
 
-std::vector<char> decodeFrame(const char* path) {
+std::shared_ptr<const Weight> readNetwork(const char* path) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file)
 		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
-	LZ4F_dctx* raw = nullptr;
-	if (LZ4F_isError(LZ4F_createDecompressionContext(&raw, LZ4F_VERSION)))
-		throw std::runtime_error("Cannot initialize LZ4");
-	std::unique_ptr<LZ4F_dctx, decltype(&LZ4F_freeDecompressionContext)> context(raw, LZ4F_freeDecompressionContext);
-
-	std::vector<char> data(sizeof(Header) + MaxDescription + PayloadBytes);
-	std::array<char, 65536> chunk;
-	size_t written = 0;
-	while (file.read(chunk.data(), chunk.size()) || file.gcount()) {
-		size_t available = static_cast<size_t>(file.gcount());
-		size_t offset = 0;
-		while (offset < available) {
-			size_t consumed = available - offset;
-			size_t produced = data.size() - written;
-			auto rc = LZ4F_decompress(raw, data.data() + written, &produced, chunk.data() + offset, &consumed, nullptr);
-			if (LZ4F_isError(rc))
-				throw std::runtime_error(LZ4F_getErrorName(rc));
-			written += produced;
-			offset += consumed;
-			if (rc == 0) {
-				if (offset != available || file.peek() != std::char_traits<char>::eof())
-					throw std::runtime_error("Trailing data after NNUE weight frame");
-				data.resize(written);
-				return data;
-			}
-			if (!produced && !consumed)
-				throw std::runtime_error("Oversized NNUE weight frame");
-		}
-	}
-	throw std::runtime_error("Truncated NNUE weight frame");
-}
-
-std::shared_ptr<const Weight> readNetwork(const char* path) {
-	auto data = decodeFrame(path);
+	auto data = decodeWeightFrames(file, sizeof(Header) + MaxDescription + PayloadBytes);
 	Header header;
 	if (data.size() < sizeof(header))
 		throw std::runtime_error("Missing NNUE weight header");

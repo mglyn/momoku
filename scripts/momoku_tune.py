@@ -681,8 +681,6 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    cmake = find_cmake()
-    ctest = find_ctest(cmake)
     nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
 
     preset = args.preset
@@ -692,6 +690,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             preset = "linux-nnue-avx2" if nnue else "linux-release"
 
+    if "nnue" in preset and (nnue is None or not nnue.is_file()):
+        print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
+        return 1
+
+    cmake = find_cmake()
+    ctest = find_ctest(cmake)
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
         "git_rev": git_rev_short(),
