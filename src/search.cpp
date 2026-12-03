@@ -605,7 +605,12 @@ moves_loop:
 		uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
 
 		if (!PvNode || moveCount > 1) {
-			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth, true);
+			// Probe late quiet alternatives one ply shallower at unthreatened cut nodes.
+			// A move that raises alpha must still pass the full-depth null window.
+			const bool reduce = cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4;
+			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth - (reduce ? 2 : 0), true);
+			if (reduce && value > alpha && !threads.stop.load(std::memory_order_relaxed))
+				value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth, true);
 		}
 
 		if (PvNode && (moveCount == 1 || (value > alpha && (value < beta || rootNode)))) {
