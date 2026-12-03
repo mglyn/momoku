@@ -523,21 +523,24 @@ def measure_concurrent_nps(binary: Path, nnue: Path | None, concurrency: int, de
     }
 
 
-def probe_clock_support(binary: Path, options: dict[str, str | int]) -> None:
-    """Fails fast if an engine predates `go btime/wtime/binc/winc` support."""
-    eng = UciEngine(binary, timeout=30.0)
-    try:
+def supports_game_clock(binary: Path, options: dict[str, str | int]) -> bool:
+    """Only the legacy parser's explicit rejection of btime proves lack of clock support."""
+    with closing(UciEngine(binary, timeout=30.0)) as eng:
         eng.configure(options)
         eng.send("position startpos moves 7,7")
         eng.send("go btime 2000 wtime 2000 binc 0 winc 0")
-        eng.wait("bestmove ")
-    except RuntimeError as exc:
-        raise SystemExit(
-            f"{binary} does not support game clocks ({exc}). It predates the time-management change; "
-            "compare it with --mode movetime (both engines search a fixed time per move) instead."
-        ) from exc
-    finally:
-        eng.close()
+        try:
+            eng.wait("bestmove ")
+        except RuntimeError as exc:
+            if str(exc) == "engine protocol error: info string unsupported go argument 'btime'":
+                return False
+            raise
+    return True
+
+
+def probe_clock_support(binary: Path, options: dict[str, str | int]) -> None:
+    if not supports_game_clock(binary, options):
+        raise SystemExit(f"{binary} rejects btime; use simplify --mode movetime for the legacy baseline")
 
 
 def budget_label(report: dict[str, Any]) -> str:
@@ -563,6 +566,47 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def bridge_hash(binary: Path) -> str | None:
+    for name in ("libmomoku_rapfi.so", "libmomoku_rapfi.dylib", "momoku_rapfi.dll", "libmomoku_rapfi.dll"):
+        path = binary.parent / name
+        if path.is_file():
+            return sha256_file(path)
+    return None
+
+
+def summarize_bench_pairs(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("insufficient evidence: missing paired samples")
+    deltas = []
+    signatures = set()
+    for i, sample in enumerate(samples):
+        order = ["base", "cand"] if i % 2 == 0 else ["cand", "base"]
+        if list(sample["order"]) != order:
+            raise ValueError(f"incorrect order in paired round {i + 1}")
+        for tag in order:
+            row = sample[tag]
+            if (type(row["nps"]) is not int or row["nps"] <= 0 or type(row["nodes"]) is not int
+                    or row["nodes"] <= 0 or not isinstance(row["signature"], str) or not row["signature"]):
+                raise ValueError(f"invalid {tag} sample in round {i + 1}")
+            signatures.add((row["nodes"], row["signature"]))
+        base = sample["base"]["nps"]
+        deltas.append((sample["cand"]["nps"] - base) * 100 / base)
+    summary = {
+        "rounds": len(samples),
+        "non_functional_identical": len(signatures) == 1,
+        "median_delta_pct": statistics.median(deltas),
+        "mean_delta_pct": statistics.mean(deltas),
+        "min_delta_pct": min(deltas),
+        "max_delta_pct": max(deltas),
+        "stdev_delta_pct": statistics.stdev(deltas) if len(deltas) > 1 else 0.0,
+    }
+    for tag in ("base", "cand"):
+        summary[f"{tag}_nodes"] = samples[-1][tag]["nodes"]
+        summary[f"{tag}_signature"] = samples[-1][tag]["signature"]
+        summary[f"{tag}_median_nps"] = int(statistics.median(pair[tag]["nps"] for pair in samples))
+    return summary
+
+
 def cmd_bench_ab(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     cand = Path(args.cand).resolve()
@@ -575,15 +619,6 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
     run_builtin_bench_once(base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
     run_builtin_bench_once(cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
 
-    deltas: list[float] = []
-    base_nps_list: list[int] = []
-    cand_nps_list: list[int] = []
-    base_sig = None
-    cand_sig = None
-    base_nodes = None
-    cand_nodes = None
-
-    signatures = set()
     samples = []
     for r in range(args.rounds):
         order = ("base", "cand") if r % 2 == 0 else ("cand", "base")
@@ -595,24 +630,11 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         b_nps = res["base"]["nps"]
         c_nps = res["cand"]["nps"]
         delta_pct = (c_nps - b_nps) * 100.0 / max(1, b_nps)
-        deltas.append(delta_pct)
-        base_nps_list.append(b_nps)
-        cand_nps_list.append(c_nps)
-        base_sig = res["base"]["signature"]
-        cand_sig = res["cand"]["signature"]
-        base_nodes = res["base"]["nodes"]
-        cand_nodes = res["cand"]["nodes"]
-        signatures.update(((base_sig, base_nodes), (cand_sig, cand_nodes)))
         samples.append({"order": order, "base": res["base"], "cand": res["cand"]})
         print(
             f"round {r + 1}/{args.rounds}: base={b_nps:,} nps  cand={c_nps:,} nps  delta={delta_pct:+.2f}%",
             flush=True,
         )
-
-    med_delta = statistics.median(deltas)
-    mean_delta = statistics.mean(deltas)
-    stdev_delta = statistics.stdev(deltas) if len(deltas) > 1 else 0.0
-    sig_match = len(signatures) == 1
 
     report = {
         "schema": "momoku-bench-ab-v1",
@@ -623,20 +645,10 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         "nnue": str(nnue) if nnue else None,
         "depth": args.depth,
         "nodes": args.nodes,
-        "rounds": args.rounds,
         "samples": samples,
-        "base_median_nps": int(statistics.median(base_nps_list)),
-        "cand_median_nps": int(statistics.median(cand_nps_list)),
-        "median_delta_pct": round(med_delta, 3),
-        "mean_delta_pct": round(mean_delta, 3),
-        "stdev_delta_pct": round(stdev_delta, 3),
-        "min_delta_pct": round(min(deltas), 3),
-        "max_delta_pct": round(max(deltas), 3),
-        "base_nodes": base_nodes,
-        "cand_nodes": cand_nodes,
-        "base_signature": base_sig,
-        "cand_signature": cand_sig,
-        "non_functional_identical": sig_match,
+        "cand_bridge_sha256": bridge_hash(cand),
+        "nnue_sha256": sha256_file(nnue) if nnue else None,
+        **summarize_bench_pairs(samples),
     }
     if args.output:
         out_path = Path(args.output)
@@ -644,12 +656,10 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print("\n=== Paired A/B Bench Summary ===")
-    print(f"Base median NPS : {report['base_median_nps']:,} (nodes={base_nodes}, sig={base_sig})")
-    print(f"Cand median NPS : {report['cand_median_nps']:,} (nodes={cand_nodes}, sig={cand_sig})")
-    print(
-        f"Paired delta    : median {med_delta:+.2f}% (mean {mean_delta:+.2f}%, range [{min(deltas):+.2f}%, {max(deltas):+.2f}%])"
-    )
-    print(f"Identical bench : {'YES (No functional change)' if sig_match else 'NO (Functional change)'}")
+    for tag in ("base", "cand"):
+        print(f"{tag}: {report[f'{tag}_median_nps']:,} nps, nodes={report[f'{tag}_nodes']}, sig={report[f'{tag}_signature']}")
+    print(f"Paired median: {report['median_delta_pct']:+.2f}% (range [{report['min_delta_pct']:+.2f}%, {report['max_delta_pct']:+.2f}%])")
+    print(f"Identical bench: {report['non_functional_identical']}")
     return 0
 
 
@@ -725,6 +735,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "checks": {},
     }
 
+    if summary["git_rev"] != "unknown":
+        summary["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
     if "nnue" in preset and (nnue is None or not nnue.is_file()):
         raise ValueError("NNUE verification requires local weights")
 
@@ -758,18 +771,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     subprocess.run([cmake, "--build", "--preset", build_preset, "-j", str(args.jobs)], cwd=REPO_ROOT, check=True)
     summary["checks"]["build"] = "PASS"
 
-    # 3. CTest unit & NNUE regression tests
-    build_dir = REPO_ROOT / "build" / "cmake" / preset
-    print(f"[verify] Running ctest in {build_dir}...", flush=True)
-    ctest_cmd = [ctest, "--test-dir", str(build_dir), "--output-on-failure"]
-    if platform.system() == "Windows":
-        ctest_cmd.extend(["-C", "Release"])
-    subprocess.run(ctest_cmd, cwd=REPO_ROOT, check=True)
+    configuration = build_configuration(REPO_ROOT, preset)
+    run_build_tests(ctest, REPO_ROOT, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
+    summary["configuration"] = configuration
 
-    engine_bin = built_engine_path(REPO_ROOT, preset)
+    engine_bin = built_engine_path(REPO_ROOT, preset, configuration)
     summary["engine_binary"] = str(engine_bin)
     summary["engine_sha256"] = sha256_file(engine_bin)
+    summary["engine_bridge_sha256"] = bridge_hash(engine_bin)
+    summary["nnue_sha256"] = sha256_file(nnue) if nnue and "nnue" in preset else None
 
     print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
     run_protocol_smoke(engine_bin, nnue if "nnue" in preset else None)
@@ -1062,11 +1073,12 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def gate_configuration(report: dict[str, Any], preset: str, book: Path) -> list[str]:
+def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_base: Path | None = None) -> list[str]:
     """Check the actual clock and resources, including runs supplied to pr-check."""
     expected = PRESETS[preset]
     errors = []
-    if report["preset"] != preset or report["mode"] != "clock" or report.get("tc") != expected["tc"]:
+    fixed_legacy = preset == "simplify" and report["mode"] == "movetime"
+    if report["preset"] != preset or (not fixed_legacy and (report["mode"] != "clock" or report.get("tc") != expected["tc"])):
         errors.append("incorrect preset, mode or clock")
     if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
         errors.append("incorrect SPRT hypotheses or bounds")
@@ -1079,6 +1091,16 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path) -> list[
     nps = probe.get("median_nps", 0)
     if any(o.get("NNUEFile") != report.get("nnue") for o in opts):
         errors.append("NNUE differs from the calibrated network")
+    if fixed_legacy:
+        unsupported = report.get("base_supports_game_clock") is False
+        if "base_supports_game_clock" not in report and legacy_base is not None:
+            # For archived reports, execute only a caller-supplied file with the recorded digest.
+            unsupported = (sha256_file(legacy_base) == report.get("base_sha256")
+                           and not supports_game_clock(legacy_base, {"Threads": 1}))
+        if (not unsupported or report.get("movetime") != expected["movetime"]
+                or report.get("tc") is not None or report.get("tc_ms") is not None or probe):
+            errors.append("simplify movetime requires a verified clock-unsupported baseline and 250 ms per move")
+        return errors
     nps_ref = REFERENCE_NPS["nnue" if report.get("nnue_sha256") else "classical"]
     if nps <= 0 or probe.get("concurrency") != report["workers"] or report.get("reference_nps") != nps_ref:
         errors.append("missing or inconsistent NPS calibration")
@@ -1208,6 +1230,9 @@ def cmd_match(args: argparse.Namespace) -> int:
         "base_options": base_opts,
         "cand_options": cand_opts,
     }
+
+    if args.preset == "simplify" and mode == "movetime":
+        meta["base_supports_game_clock"] = supports_game_clock(base_bin, base_opts)
 
     for side, binary in (("base", base_bin), ("cand", cand_bin)):
         for name in ("libmomoku_rapfi.so", "libmomoku_rapfi.dylib", "momoku_rapfi.dll", "libmomoku_rapfi.dll"):
@@ -2146,24 +2171,43 @@ def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnu
             cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
     subprocess.run(cfg_cmd, cwd=worktree, check=True)
     subprocess.run([cmake, "--build", "--preset", f"{preset}-build", "-j", str(jobs)], cwd=worktree, check=True)
+    configuration = build_configuration(worktree, preset)
     if run_tests:
-        build_dir = worktree / "build" / "cmake" / preset
-        ctest_cmd = [ctest, "--test-dir", str(build_dir), "--output-on-failure"]
-        if platform.system() == "Windows":
-            ctest_cmd.extend(["-C", "Release"])
-        subprocess.run(ctest_cmd, cwd=worktree, check=True)
-    return built_engine_path(worktree, preset)
+        run_build_tests(ctest, worktree, preset, configuration)
+    return built_engine_path(worktree, preset, configuration)
 
 
-def built_engine_path(worktree: Path, preset: str) -> Path:
+def build_configuration(worktree: Path, preset: str) -> str:
+    presets = json.loads((worktree / "CMakePresets.json").read_text(encoding="utf-8"))["buildPresets"]
+    selected = next(p for p in presets if p["name"] == f"{preset}-build")
+    if selected.get("configuration"):
+        return selected["configuration"]
+    cache = (worktree / "build" / "cmake" / preset / "CMakeCache.txt").read_text(encoding="utf-8")
+    match = re.search(r"^CMAKE_BUILD_TYPE:STRING=(.*)$", cache, re.M)
+    if not match:
+        raise ValueError(f"missing configuration for {preset}-build")
+    return match[1].strip()
+
+
+def run_build_tests(ctest: str, worktree: Path, preset: str, configuration: str) -> None:
     build_dir = worktree / "build" / "cmake" / preset
-    # New builds publish the actual CMake target, including non-Release configs.
-    markers = list(build_dir.glob("engine-path-*.txt"))
-    for marker in sorted(markers, key=lambda p: p.name != "engine-path-Release.txt"):
+    subprocess.run([ctest, "--test-dir", str(build_dir), "-C", configuration, "--output-on-failure"],
+                   cwd=worktree, check=True)
+
+
+def built_engine_path(worktree: Path, preset: str, configuration: str | None = None) -> Path:
+    if configuration is None:
+        configuration = build_configuration(worktree, preset)
+    build_dir = worktree / "build" / "cmake" / preset
+    marker = build_dir / f"engine-path-{configuration}.txt"
+    if marker.exists():
         exe = Path(marker.read_text(encoding="utf-8").strip())
-        if exe.is_file():
-            return exe
-    # Older base revisions predate that marker. Resolve their Release layout
+        if not exe.is_file():
+            raise FileNotFoundError(exe)
+        return exe
+    if any(build_dir.glob("engine-path-*.txt")):
+        raise FileNotFoundError(marker)
+    # Older base revisions predate that marker. Resolve their output layout
     # from their own cache; other presets may have newer binaries in build/.
     cache = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
     version = re.search(r"^CMAKE_PROJECT_VERSION:STATIC=(.+)$", cache, re.M)[1]
@@ -2174,8 +2218,11 @@ def built_engine_path(worktree: Path, preset: str) -> Path:
         output /= "nnue"
         if isa and isa[1] != "SSE":
             output /= isa[1]
-    name = f"momok_{version}_{'nnue' if nnue else 'alpha'}_release"
-    exe = output / "release" / (name + (".exe" if os.name == "nt" else ""))
+    if configuration not in ("Debug", "Release"):
+        raise ValueError(f"no target marker for legacy configuration {configuration}")
+    suffix = configuration.lower()
+    name = f"momok_{version}_{'nnue' if nnue else 'alpha'}_{suffix}"
+    exe = output / suffix / (name + (".exe" if os.name == "nt" else ""))
     if not exe.is_file():
         raise FileNotFoundError(exe)
     return exe
@@ -2440,6 +2487,36 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def check_bench_evidence(ab: dict[str, Any], verify: dict[str, Any], performance_gate: bool) -> list[str]:
+    errors = []
+    if not verify:
+        errors.append("insufficient evidence: supply --verify-report for the current clean HEAD")
+    else:
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        revision = git_rev_short()
+        if verify.get("git_commit") != head or verify.get("git_rev") != revision or not head.startswith(revision):
+            errors.append("verification does not identify the current clean HEAD")
+        digest = ab.get("cand_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or digest != verify.get("engine_sha256"):
+            errors.append("bench candidate differs from verified binary")
+        if ("cand_bridge_sha256" not in ab or "engine_bridge_sha256" not in verify
+                or ab["cand_bridge_sha256"] != verify["engine_bridge_sha256"]):
+            errors.append("missing or mismatched bridge provenance")
+        if ab.get("nnue") and (not verify.get("nnue_sha256") or ab.get("nnue_sha256") != verify["nnue_sha256"]):
+            errors.append("missing or mismatched NNUE weight provenance")
+    try:
+        derived = summarize_bench_pairs(ab.get("samples"))
+    except (KeyError, TypeError, ValueError) as exc:
+        return errors + [f"insufficient bench evidence: {exc}"]
+    for key, value in derived.items():
+        if ab.get(key) != value:
+            errors.append(f"bench summary disagrees with paired samples: {key}")
+    if performance_gate and (derived["rounds"] < 9 or not derived["non_functional_identical"]
+                             or derived["median_delta_pct"] < 1.5):
+        errors.append("performance gate requires 9+ matching rounds and median gain >= 1.5%")
+    return errors
+
+
 def cmd_pr_check(args: argparse.Namespace) -> int:
     base_ref = args.base_ref
     diff_files = subprocess.check_output(
@@ -2480,23 +2557,23 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
 
     if args.bench_ab_report:
         ab = json.loads(Path(args.bench_ab_report).read_text(encoding="utf-8"))
-        if not (args.stc_report or args.ltc_report) and (
-            ab["rounds"] < 9 or not ab["non_functional_identical"] or ab["median_delta_pct"] < 1.5
-        ):
-            violations.append("performance gate requires 9+ matching rounds and median gain >= 1.5%")
-        if args.verify_report and ab["cand_sha256"] != vr.get("engine_sha256"):
-            violations.append("bench candidate differs from verified binary")
-        sections.append("## Paired A/B Speedup Benchmark")
-        sections.append(
-            f"- **Median NPS delta**: `{ab['median_delta_pct']:+.2f}%` "
-            f"(base `{ab['base_median_nps']:,}` vs cand `{ab['cand_median_nps']:,}`, "
-            f"range `[{ab['min_delta_pct']:+.2f}%, {ab['max_delta_pct']:+.2f}%]` over {ab['rounds']} alternating rounds)"
-        )
-        sections.append(
-            f"- **Non-functional identical bench**: `{'YES' if ab['non_functional_identical'] else 'NO'}` "
-            f"(base `{ab['base_signature']}` vs cand `{ab['cand_signature']}`)"
-        )
-        sections.append("")
+        errors = check_bench_evidence(ab, vr if args.verify_report else {}, not (args.stc_report or args.ltc_report))
+        violations.extend(errors)
+        if errors:
+            sections.append("Paired A/B speed evidence rejected: " + "; ".join(errors))
+            sections.append("")
+        else:
+            sections.append("## Paired A/B Speedup Benchmark")
+            sections.append(
+                f"- **Median NPS delta**: `{ab['median_delta_pct']:+.2f}%` "
+                f"(base `{ab['base_median_nps']:,}` vs cand `{ab['cand_median_nps']:,}`, "
+                f"range `[{ab['min_delta_pct']:+.2f}%, {ab['max_delta_pct']:+.2f}%]` over {ab['rounds']} alternating rounds)"
+            )
+            sections.append(
+                f"- **Non-functional identical bench**: `{'YES' if ab['non_functional_identical'] else 'NO'}` "
+                f"(base `{ab['base_signature']}` vs cand `{ab['cand_signature']}`)"
+            )
+            sections.append("")
 
     stage_reports = []
     for label, path in (("STC", args.stc_report), ("LTC", args.ltc_report)):
@@ -2512,7 +2589,7 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             if args.bench_ab_report and any(mr.get(k) != ab.get(k) for k in ("base_sha256", "cand_sha256")):
                 violations.append(f"{label}: match binaries differ from bench")
             preset = "simplify" if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify" else label.lower()
-            issues = gate_configuration(mr, preset, PRESETS[preset]["openings"])
+            issues = gate_configuration(mr, preset, PRESETS[preset]["openings"], args.legacy_clock_base)
             if mr["sprt"]["status"] != "H1_ACCEPTED":
                 issues.append("SPRT did not pass")
             violations.extend(f"{label}: {issue}" for issue in issues)
@@ -2665,6 +2742,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--base-ref", default="origin/master")
     pp.add_argument("--summary", default=None)
     pp.add_argument("--verify-report", default=None)
+    pp.add_argument("--legacy-clock-base", type=Path, help="Trusted base binary to re-probe legacy simplify reports without capability metadata")
     pp.add_argument("--bench-ab-report", default=None)
     pp.add_argument("--stc-report", default=None)
     pp.add_argument("--ltc-report", default=None)

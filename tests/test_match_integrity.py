@@ -136,6 +136,70 @@ class MatchIntegrityTests(unittest.TestCase):
         report.update(tc_ms=[1000, 10], cand_options={"Threads": 2, "Hash": 32})
         self.assertEqual(len(mt.gate_configuration(report, "stc", preset["openings"])), 2)
 
+    def test_check_bench_binds_and_recomputes_samples(self):
+        head = "ab" * 20
+        digest = "c" * 64
+        vr = {"git_commit": head, "git_rev": head[:7], "engine_sha256": digest, "engine_bridge_sha256": None}
+        rows = [{"order": ["base", "cand"] if i % 2 == 0 else ["cand", "base"],
+                 "base": {"nodes": 30, "signature": "0x10", "nps": 1000},
+                 "cand": {"nodes": 30, "signature": "0x10", "nps": 1020}} for i in range(9)]
+        ab = {"samples": rows, **mt.summarize_bench_pairs(rows), "cand_sha256": digest, "cand_bridge_sha256": None}
+        with patch.object(mt.subprocess, "check_output", return_value=head), patch.object(mt, "git_rev_short", return_value=head[:7]):
+            self.assertEqual(mt.check_bench_evidence(ab, vr, True), [])
+            for changed in ({}, dict(vr, git_commit="d"*40), dict(vr, engine_sha256="e"*64),
+                            dict(vr, engine_bridge_sha256="f"*64), dict(vr, git_rev=head[:7]+"-dirty")):
+                self.assertTrue(mt.check_bench_evidence(ab, changed, True))
+            for changed in (dict(ab, samples=None), dict(ab, median_delta_pct=9), dict(ab, rounds=10),
+                            dict(ab, base_nodes=29), dict(ab, cand_signature="0x20")):
+                self.assertTrue(mt.check_bench_evidence(changed, vr, True))
+            rows[1]["base"]["signature"] = "0x11"
+            self.assertTrue(mt.check_bench_evidence(ab, vr, True))
+            rows[1]["base"]["signature"] = "0x10"
+            for row in rows:
+                row["cand"]["nps"] = 1010
+            self.assertTrue(mt.check_bench_evidence({**ab, **mt.summarize_bench_pairs(rows)}, vr, True))
+
+    def test_multi_config_tests_and_binary_follow_build_preset(self):
+        preset = "debug"
+        (self.root/"CMakePresets.json").write_text(json.dumps({"buildPresets": [
+            {"name": "debug-build", "configuration": "Debug"}]}))
+        build = self.root/"build"/"cmake"/preset
+        build.mkdir(parents=True)
+        for name in ("Debug", "Release"):
+            binary = self.root/name
+            binary.touch()
+            (build/f"engine-path-{name}.txt").write_text(str(binary))
+        configuration = mt.build_configuration(self.root, preset)
+        self.assertEqual(mt.built_engine_path(self.root, preset), self.root/"Debug")
+        with patch.object(mt.subprocess, "run") as run:
+            mt.run_build_tests("ctest", self.root, preset, configuration)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-C") + 1], "Debug")
+        (self.root/"Debug").unlink()
+        with self.assertRaises(FileNotFoundError):
+            mt.built_engine_path(self.root, preset)
+
+    def test_only_legacy_simplify_can_use_250ms(self):
+        cfg = mt.PRESETS["simplify"]
+        report = {**cfg, "preset": "simplify", "mode": "movetime", "tc": None, "base_supports_game_clock": False,
+                  "openings_sha256": mt.sha256_file(cfg["openings"]), "base_options": {"Threads": 1, "Hash": 32},
+                  "cand_options": {"Threads": 1, "Hash": 32}, "hash_mb": 32, "workers": 4}
+        self.assertEqual(mt.gate_configuration(report, "simplify", cfg["openings"]), [])
+        for change in ({"base_supports_game_clock": True}, {"movetime": 251}, {"elo1": 3}, {"tc": "60+0.6"}):
+            self.assertTrue(mt.gate_configuration({**report, **change}, "simplify", cfg["openings"]))
+        for preset in ("stc", "ltc"):
+            self.assertTrue(mt.gate_configuration({**report, "preset": preset}, preset, cfg["openings"]))
+        del report["base_supports_game_clock"]
+        self.assertTrue(mt.gate_configuration(report, "simplify", cfg["openings"]))
+        report["base_sha256"] = mt.sha256_file(self.book)
+        with patch.object(mt, "supports_game_clock", return_value=False) as probe:
+            self.assertEqual(mt.gate_configuration(report, "simplify", cfg["openings"], self.book), [])
+            probe.assert_called_once()
+            probe.reset_mock()
+            report["base_sha256"] = "0"*64
+            self.assertTrue(mt.gate_configuration(report, "simplify", cfg["openings"], self.book))
+            probe.assert_not_called()
+
     def test_extra_bestmove_is_a_protocol_fault(self):
         eng = object.__new__(mt.UciEngine)
         eng.timeout = 1
