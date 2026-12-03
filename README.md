@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Momoku 是一个无界面的 15×15 无禁手（Freestyle / Swap1）五子棋 C++20 搜索引擎。它通过标准输入/输出提供 UCI-like 协议，内置古典 CombIndex 评估与 **Rapfi Mix9SVQ NNUE**（Value + 可选 Policy 排序）桥接，并自带参考 **Stockfish Fishtest** 方法的跨平台调优与 PR 验证闭环。
+Momoku 是一个无界面的 15×15 无禁手（Freestyle / Swap1）五子棋 C++20 搜索引擎。它通过标准输入/输出提供 UCI-like 协议，内置古典 CombIndex 评估与 **Rapfi Mix9SVQ NNUE**（Value + 可选 Policy 排序）推理，并自带参考 **Stockfish Fishtest** 方法的跨平台调优与 PR 验证闭环。
 
 ## 快速构建
 
@@ -14,7 +14,7 @@ cmake --preset linux-nnue-avx2
 cmake --build --preset linux-nnue-avx2-build -j
 ctest --test-dir build/cmake/linux-nnue-avx2 --output-on-failure
 
-# 纯古典引擎（无需 Rapfi 源码）
+# 纯古典引擎
 cmake --preset linux-release
 cmake --build --preset linux-release-build -j
 ctest --test-dir build/cmake/linux-release --output-on-failure
@@ -37,7 +37,7 @@ cmake --preset release
 cmake --build --preset release-build
 ```
 
-`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），编译期校验原生 SIMDe 宏防止静默退回软件模拟。可通过 `-DRAPFI_ROOT=/path/to/rapfi/Rapfi` 指定 Rapfi 源码路径。
+`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），编译期校验原生 SIMDe 宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
 
 ## Agent 调优与 PR 工作流（参考 Stockfish）
 
@@ -113,7 +113,8 @@ quit
 
 - `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、候选点、单线模式及增量统计。
 - `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
-- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：Rapfi Mix9SVQ NNUE 共享库桥接（Value + Policy）与原生 SIMD 校验。
+- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：线程级 NNUE 求值器、共享库接口与原生 SIMD 校验。
+- `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` 读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
 - `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
 - `src/move.*`：强制手（含精确 T4H3 防守）、候选点生成、历史/反手/Policy/NNUE Policy 排序。
 - `src/search.*`：迭代加深、Aspiration、Alpha-Beta、qsearch/VCF、置换表和 MultiPV。

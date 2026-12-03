@@ -716,9 +716,7 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    cmake = find_cmake()
-    ctest = find_ctest(cmake)
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
+    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
 
     preset = args.preset
     if not preset:
@@ -727,6 +725,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             preset = "linux-nnue-avx2" if nnue else "linux-release"
 
+    if "nnue" in preset and (nnue is None or not nnue.is_file()):
+        print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
+        return 1
+
+    cmake = find_cmake()
+    ctest = find_ctest(cmake)
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
         "git_rev": git_rev_short(),
@@ -737,9 +741,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     if summary["git_rev"] != "unknown":
         summary["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-
-    if "nnue" in preset and (nnue is None or not nnue.is_file()):
-        raise ValueError("NNUE verification requires local weights")
 
     # 1. Optional clang-format check
     if not args.skip_format and shutil.which("clang-format"):
@@ -763,10 +764,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     # 2. Configure & build target preset
     print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
-    configure = [cmake, "--preset", preset]
-    if "nnue" in preset:
-        configure.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
-    subprocess.run(configure, cwd=REPO_ROOT, check=True)
+    cfg_cmd = [cmake, "--preset", preset]
+    if "nnue" in preset and nnue is not None:
+        cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    subprocess.run(cfg_cmd, cwd=REPO_ROOT, check=True)
     build_preset = f"{preset}-build"
     subprocess.run([cmake, "--build", "--preset", build_preset, "-j", str(args.jobs)], cwd=REPO_ROOT, check=True)
     summary["checks"]["build"] = "PASS"
@@ -2165,7 +2166,8 @@ def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnu
     cfg_cmd = [cmake, "--preset", preset]
     if "nnue" in preset:
         rapfi_root = (REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi").resolve()
-        if rapfi_root.is_dir():
+        # Older comparison revisions still build the external Rapfi sources.
+        if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
             cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
         if nnue is not None:
             cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")

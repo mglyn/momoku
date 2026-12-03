@@ -143,7 +143,7 @@ set_target_properties(momoku PROPERTIES
     OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_alpha_debug"
 )
 
-# Keep Rapfi's global C++ symbols isolated from Momoku in a shared library.
+# Keep ISA-specific inference kernels in their own compilation target.
 option(MOMOKU_RAPFI_NNUE "Build Rapfi Mix9SVQ value/policy evaluator" OFF)
 if(MOMOKU_RAPFI_NNUE)
     enable_language(C)
@@ -153,63 +153,18 @@ if(MOMOKU_RAPFI_NNUE)
     if(NOT MOMOKU_NNUE_ISA MATCHES "^(SSE|AVX2|AVX512|AVX512VNNI)$")
         message(FATAL_ERROR "Unsupported MOMOKU_NNUE_ISA")
     endif()
-    set(RAPFI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rapfi/Rapfi" CACHE PATH "Rapfi sources")
-    if(NOT EXISTS "${RAPFI_ROOT}/eval/mix9svqnnue.cpp")
-        message(FATAL_ERROR "RAPFI_ROOT does not contain Rapfi sources: ${RAPFI_ROOT}")
-    endif()
-    set(RAPFI_CORE
-        "${RAPFI_ROOT}/command/argutils.cpp"
-        "${RAPFI_ROOT}/command/benchmark.cpp"
-        "${RAPFI_ROOT}/command/command.cpp"
-        "${RAPFI_ROOT}/command/dbcommand.cpp"
-        "${RAPFI_ROOT}/command/gomocup.cpp"
-        "${RAPFI_ROOT}/core/compressor.cpp"
-        "${RAPFI_ROOT}/core/hash.cpp"
-        "${RAPFI_ROOT}/core/iohelper.cpp"
-        "${RAPFI_ROOT}/core/utils.cpp"
-        "${RAPFI_ROOT}/core/platform.cpp"
-        "${RAPFI_ROOT}/core/version.cpp"
-        "${RAPFI_ROOT}/database/dbclient.cpp"
-        "${RAPFI_ROOT}/database/dbconfig.cpp"
-        "${RAPFI_ROOT}/database/dbutils.cpp"
-        "${RAPFI_ROOT}/database/dbtypes.cpp"
-        "${RAPFI_ROOT}/database/renlib.cpp"
-        "${RAPFI_ROOT}/database/yxdbstorage.cpp"
-        "${RAPFI_ROOT}/eval/classicalpolicy.cpp"
-        "${RAPFI_ROOT}/eval/eval.cpp"
-        "${RAPFI_ROOT}/eval/evalconfig.cpp"
-        "${RAPFI_ROOT}/eval/evaluator.cpp"
-        "${RAPFI_ROOT}/eval/mix9svqnnue.cpp"
-        "${RAPFI_ROOT}/eval/mix10nnue.cpp"
-        "${RAPFI_ROOT}/game/board.cpp"
-        "${RAPFI_ROOT}/game/movegen.cpp"
-        "${RAPFI_ROOT}/game/pattern.cpp"
-        "${RAPFI_ROOT}/search/hashtable.cpp"
-        "${RAPFI_ROOT}/search/movepick.cpp"
-        "${RAPFI_ROOT}/search/opening.cpp"
-        "${RAPFI_ROOT}/search/searchcommon.cpp"
-        "${RAPFI_ROOT}/search/searchconfig.cpp"
-        "${RAPFI_ROOT}/search/searchengine.cpp"
-        "${RAPFI_ROOT}/search/searchoutput.cpp"
-        "${RAPFI_ROOT}/search/searchthread.cpp"
-        "${RAPFI_ROOT}/search/timecontrol.cpp"
-        "${RAPFI_ROOT}/search/ab/history.cpp"
-        "${RAPFI_ROOT}/search/ab/search.cpp"
-        "${RAPFI_ROOT}/search/mcts/node.cpp"
-        "${RAPFI_ROOT}/search/mcts/search.cpp"
-        "${RAPFI_ROOT}/config.cpp"
-        "${RAPFI_ROOT}/internalConfig.cpp"
-    )
-    add_subdirectory("${RAPFI_ROOT}/external/cpptoml" rapfi-cpptoml)
-    add_subdirectory("${RAPFI_ROOT}/external/cxxopts" rapfi-cxxopts)
-    add_subdirectory("${RAPFI_ROOT}/external/lz4" rapfi-lz4)
-    add_subdirectory("${RAPFI_ROOT}/external/simde" rapfi-simde)
-    add_library(momoku_rapfi SHARED src/rapfi_bridge.cpp src/nnue_isa_check.cpp ${RAPFI_CORE})
-    set_target_properties(momoku_rapfi PROPERTIES CXX_STANDARD 17)
+    add_subdirectory(third_party/lz4)
+    add_subdirectory(third_party/simde)
+    add_library(momoku_rapfi SHARED
+        src/rapfi_bridge.cpp
+        src/nnue_isa_check.cpp
+        src/nnue/network.cpp
+        src/nnue/nnue_accumulator.cpp
+        src/nnue/weight_stream.cpp
+        src/nnue/weights.cpp)
     if(MSVC)
         target_compile_options(momoku_rapfi PRIVATE /utf-8 /Zc:__cplusplus)
     endif()
-    target_include_directories(momoku_rapfi PRIVATE "${RAPFI_ROOT}")
     target_compile_definitions(momoku_rapfi PRIVATE MOMOKU_RAPFI_EXPORT NOMINMAX USE_SSE)
     # SIMDe does not infer all MSVC ISA capabilities. Match upstream Rapfi's
     # native feature macros as well as its compiler target, avoiding emulation.
@@ -248,14 +203,20 @@ if(MOMOKU_RAPFI_NNUE)
             target_compile_options(momoku_rapfi PRIVATE -mavx512vnni -mavx512vl)
         endif()
     endif()
-    target_link_libraries(momoku_rapfi PRIVATE cpptoml cxxopts lz4 simde Threads::Threads)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        # Clang emits __atomic_load/store calls for Rapfi's aggregate atomics.
-        target_link_libraries(momoku_rapfi PRIVATE atomic)
+    target_link_libraries(momoku_rapfi PRIVATE lz4 simde Threads::Threads)
+    if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(momoku_rapfi PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(momoku_rapfi PRIVATE -fsanitize=address,undefined)
     endif()
     target_compile_definitions(momoku_core PUBLIC MOMOKU_RAPFI_NNUE)
     target_link_libraries(momoku_core PUBLIC momoku_rapfi)
-    set(MOMOKU_NNUE_TEST_WEIGHT "${RAPFI_ROOT}/../Networks/mix9svq/mix9svqfreestyle_bsmix.bin.lz4" CACHE FILEPATH "NNUE regression fixture")
+    set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
+    if(BUILD_TESTING)
+        add_executable(momoku_weight_stream_tests tests/weight_stream_tests.cpp src/nnue/weight_stream.cpp)
+        target_include_directories(momoku_weight_stream_tests PRIVATE src)
+        target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
+        add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
+    endif()
     if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
         add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
     endif()

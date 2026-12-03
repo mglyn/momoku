@@ -4,69 +4,52 @@
 //
 // This file is part of Momoku.
 
-// Rapfi types stay inside this shared library: both engines define Board/StateInfo/Value.
 #include "rapfi_bridge.h"
-
-#include "config.h"
-#include "eval/mix9svqnnue.h"
-#include "game/board.h"
+#include "nnue/nnue_accumulator.h"
 
 #include <algorithm>
-#include <cassert>
+#include <cmath>
 #include <cstdio>
-#include <mutex>
 
 namespace {
+using namespace Momoku::NNUE;
 
-// Evaluation::mix9svq::Evaluator only queries board.sideToMove() inside
-// beforeMove(), afterUndo(), evaluateValue(), and evaluatePolicy(). Keeping two
-// immutable proxy boards (one for BLACK to move, one for WHITE to move) avoids
-// running Rapfi's full 15x15 pattern/bitboard/threat engine on every NNUE leaf
-// evaluation while producing bit-identical value and policy outputs.
+// Each perspective remembers the position it last evaluated. On a search
+// branch, rewind to the common prefix and transform just the new stones.
 struct Context {
-	Board sideProxy[2]{Board{15}, Board{15}};
-	Evaluation::mix9svq::Evaluator evaluator;
-	Evaluation::PolicyBuffer policyBuffer{15};
-	int moves[225]{};
-	int moveCount = 0;
+	std::shared_ptr<const Weight> weight;
+	Accumulator accumulators[2];
+	int moves[2][225];
+	int lengths[2]{};
 
-	explicit Context(const char* path) : evaluator(15, FREESTYLE, 0, path, path) {
-		sideProxy[0].newGame<FREESTYLE>();
-		sideProxy[1].newGame<FREESTYLE>();
-		sideProxy[1].move<FREESTYLE, Board::MoveType::NO_EVAL>(Pos(0, 0));
-		assert(sideProxy[0].sideToMove() == BLACK);
-		assert(sideProxy[1].sideToMove() == WHITE);
-		evaluator.initEmptyBoard();
-	}
+	explicit Context(const char* path)
+		: weight(loadNetwork(path)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
 
-	void syncMoves(const int* targetMoves, int count) {
+	Accumulator& sync(const int* target, int count) {
+		int side = count & 1;
+		auto& acc = accumulators[side];
 		int common = 0;
-		while (common < moveCount && common < count && moves[common] == targetMoves[common])
+		while (common < std::min(count, lengths[side]) && moves[side][common] == target[common])
 			++common;
-
-		while (moveCount > common) {
-			--moveCount;
-			const int m = moves[moveCount];
-			evaluator.afterUndo(sideProxy[moveCount & 1], Pos(m % 15, m / 15));
+		for (int ply = lengths[side]; ply > common; --ply)
+			acc.undo();
+		for (int ply = common; ply < count; ++ply) {
+			int cell = target[ply];
+			acc.move(*weight, (ply & 1) ^ side, cell % 15, cell / 15);
+			moves[side][ply] = cell;
 		}
-
-		for (int i = common; i < count; ++i) {
-			const int m = targetMoves[i];
-			evaluator.beforeMove(sideProxy[moveCount & 1], Pos(m % 15, m / 15));
-			moves[moveCount++] = m;
-		}
+		lengths[side] = count;
+		return acc;
 	}
 };
-
 } // namespace
 
 void* momoku_nnue_create(const char* path, char* error, int capacity) {
 	try {
-		static std::once_flag configured;
-		std::call_once(configured, [] { Config::GeneralCfg.messageMode = MsgMode::NONE; });
 		return new Context(path);
 	} catch (const std::exception& e) {
-		std::snprintf(error, capacity, "%s", e.what());
+		if (error && capacity > 0)
+			std::snprintf(error, capacity, "%s", e.what());
 		return nullptr;
 	}
 }
@@ -76,15 +59,23 @@ void momoku_nnue_destroy(void* handle) {
 }
 
 int momoku_nnue_probe(void* handle, const int* moves, int count, float* wdl) {
-	auto& c = *static_cast<Context*>(handle);
-	c.syncMoves(moves, count);
-	auto result = c.evaluator.evaluateValue(c.sideProxy[c.moveCount & 1], Evaluation::ACC_LEVEL_BEST);
+	auto& ctx = *static_cast<Context*>(handle);
+	auto [win, loss, draw] = ctx.sync(moves, count).evaluateValue(*ctx.weight);
+	const float peak = std::max({win, loss, draw});
+	win = std::exp(win - peak);
+	loss = std::exp(loss - peak);
+	draw = std::exp(draw - peak);
+	const float scale = 1.0f / (win + loss + draw);
+	win *= scale;
+	loss *= scale;
+	draw *= scale;
 	if (wdl) {
-		wdl[0] = result.win();
-		wdl[1] = result.draw();
-		wdl[2] = result.loss();
+		wdl[0] = win;
+		wdl[1] = draw;
+		wdl[2] = loss;
 	}
-	return result.value();
+	const float rate = (win - loss + 1.0f) * 0.5f;
+	return static_cast<int>(std::clamp(200.0f * std::log(rate / (1.0f - rate)), -6000.0f, 6000.0f));
 }
 
 int momoku_nnue_value(void* handle, const int* moves, int count) {
@@ -92,18 +83,9 @@ int momoku_nnue_value(void* handle, const int* moves, int count) {
 }
 
 void momoku_nnue_policy(void* handle, const int* moves, int count, const int* candidates, int candidateCount,
-						float* outScores) {
+						float* scores) {
 	if (candidateCount <= 0)
 		return;
-	auto& c = *static_cast<Context*>(handle);
-	c.syncMoves(moves, count);
-	c.policyBuffer.setComputeFlagForAllCell(c.sideProxy[0], false);
-	for (int i = 0; i < candidateCount; ++i) {
-		const int idx = candidates[i];
-		c.policyBuffer.setComputeFlag(Pos(idx % 15, idx / 15), true);
-	}
-	c.evaluator.evaluatePolicy(c.sideProxy[c.moveCount & 1], c.policyBuffer, Evaluation::ACC_LEVEL_BEST);
-	for (int i = 0; i < candidateCount; ++i) {
-		outScores[i] = c.policyBuffer(candidates[i]);
-	}
+	auto& ctx = *static_cast<Context*>(handle);
+	ctx.sync(moves, count).evaluatePolicy(*ctx.weight, candidates, candidateCount, scores);
 }

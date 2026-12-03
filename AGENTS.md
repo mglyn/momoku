@@ -75,9 +75,8 @@ only report once every required SPRT has **reached a bound**.
 
 1. **Build the baseline from `master` in an isolated worktree** (never reuse a stale binary):
    ```bash
-   RAPFI=$(git rev-parse --show-toplevel)/../third_party/rapfi/Rapfi
    git fetch origin && git worktree add /tmp/momoku-base origin/master
-   (cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 -DRAPFI_ROOT=$RAPFI && cmake --build --preset linux-nnue-avx2-build -j)
+   (cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 && cmake --build --preset linux-nnue-avx2-build -j)
    ```
    Build the candidate from the branch the same way (`build/nnue/AVX2/release/momok_*_nnue_release`).
 2. **Classify the change with the bench signature** (`bench --depth 12` with NNUE, base vs cand):

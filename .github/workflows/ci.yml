@@ -77,6 +77,18 @@ jobs:
           python3 scripts/momoku_tune.py bench --engine "$BIN" --depth 10
           python3 -c "from pathlib import Path; import scripts.momoku_tune as m; m.run_protocol_smoke(Path('$BIN'))"
 
+  linux-nnue-build:
+    name: Linux NNUE AVX2 (compile only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build NNUE engine
+        run: |
+          cmake --preset linux-nnue-avx2 -DBUILD_TESTING=OFF
+          cmake --build --preset linux-nnue-avx2-build --target momoku --parallel
+
   linux-sanitizers:
     name: Linux ASan + UBSan
     runs-on: ubuntu-latest
