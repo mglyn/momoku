@@ -1,0 +1,30 @@
+# 开发说明
+
+## 代码结构
+
+- `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、候选点、单线模式及增量统计。
+- `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
+- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：线程级 NNUE 求值器、共享库接口与原生 SIMD 校验。
+- `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` 读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
+- `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
+- `src/move.*`：强制手（含精确 T4H3 防守）、候选点生成、历史/反手/Policy/NNUE Policy 排序。
+- `src/search.*`：迭代加深、Aspiration、Alpha-Beta、qsearch/VCF、置换表和 MultiPV。
+- `src/threads.*` / `src/tt.*` / `src/engine.*` / `src/uci.cpp`：线程池、64B 5-slot TT、门面与协议入口（含内置 `bench`）。
+
+## 提交规范
+
+- `[perf]`：非功能性性能优化（必须保持 `bench` 节点数与签名完全一致，且 `bench-ab` 显著提速）；
+- `[tune]`：参数或权重调优（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[feature]`：新搜索机制/剪枝策略/协议能力（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[refactor]`：代码简化/重构（须通过 `simplify` 非退化 SPRT 或零功能变更校验）；
+- `[bugfix]`：正确性/稳定性修复（须附回归测试）。
+
+普通 PR 严禁修改 `VERSION`（版本号由维护者发版时统一通过 `scripts/bump-version-and-build.ps1` 递增）。
+
+## 开源协议与致谢
+
+- Momoku 基于 **GNU General Public License v3.0（GPL-3.0-only）** 开源，完整协议条款见 [LICENSE](../LICENSE)。
+- 与 [Stockfish](https://github.com/official-stockfish/Stockfish) 及 [Rapfi](https://github.com/dhbloo/rapfi) 采用一致的 GPL-3.0 协议：
+  - 致谢 **Stockfish** 提供的搜索架构灵感及 Fishtest Pentanomial SPRT / SPSA 统计验证范式；
+  - 致谢 **Rapfi** 提供的 Mix9SVQ NNUE 评估网络与五子棋评估生态。
+- 二次分发本项目的二进制或衍生修改版本时，请遵守 GPL-3.0 协议，提供相应源码并保留原有版权与许可声明。
