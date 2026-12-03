@@ -111,6 +111,12 @@ add_executable(momoku
 target_link_libraries(momoku PRIVATE momoku_core)
 
 if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME momoku.protocol.replies COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_replies.py" "$<TARGET_FILE:momoku>")
+        set_tests_properties(momoku.protocol.replies PROPERTIES TIMEOUT 60)
+    endif()
     add_executable(momoku_position_tests
         tests/position_tests.cpp
     )
