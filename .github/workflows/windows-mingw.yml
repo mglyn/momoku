@@ -27,6 +27,8 @@ jobs:
           "$env:RUNNER_TEMP/momoku-toolchain/mingw64/bin" >> $env:GITHUB_PATH
       - name: Install CMake and Ninja
         run: python -m pip install cmake==3.31.6 ninja==1.13.0
+      - name: Reject 32-bit Windows targets
+        run: python tests/windows_build_contract.py
       - name: Verify Release, native and Debug builds
         run: |
           g++ --version
@@ -38,6 +40,7 @@ jobs:
             if ($record.git_commit -ne (git rev-parse HEAD) -or $record.configuration -ne $configuration -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'GNU') { throw 'Wrong MinGW build record' }
             $imports = & objdump -p $record.engine_binary
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($imports -match 'file format pei-x86-64\s*$')) { throw 'Executable is not a Windows x86-64 PE image' }
             if ($imports -match 'DLL Name:.*(libgcc|libstdc\+\+|libwinpthread|libatomic)') { throw 'Executable requires a MinGW runtime DLL' }
           }
       - uses: actions/upload-artifact@v4

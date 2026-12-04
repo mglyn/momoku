@@ -25,6 +25,7 @@ Windows 的 Release、Debug、native 和 benchmark 构建统一使用 MinGW-w64 
 安装 CMake、Ninja 和
 [MinGW-w64 GCC 15.2](https://github.com/niXman/mingw-builds-binaries/releases/tag/15.2.0-rt_v13-rev0)，
 将工具的 `bin` 目录加入 `PATH`。本机验证和 CI 使用 `x86_64 / win32 / seh / ucrt` 版本。
+Windows 构建只支持 64 位目标；误选 i686 工具链或使用 `-m32` 会在配置阶段报错。
 CMake/Ninja 也可通过 `python -m pip install cmake==3.31.6 ninja==1.13.0` 安装，需将 Python Scripts 目录加入 `PATH`。
 无需安装 Visual Studio。
 
@@ -88,6 +89,8 @@ python scripts/momoku_tune.py verify --preset native --nnue C:/path/to/mix9svqfr
 它们使用 GCC/Clang 的 GNU 命令行，编译器必须支持对应的 `-mavxvnni` /
 `-mavxvnniint8` 选项。Windows 使用 MinGW-w64 GCC 和 Ninja。
 
+Linux：
+
 ```bash
 # 先确认目标 CPU 支持 AVX-VNNI-INT8；也可把后缀改为 avx2vnni。
 cmake --preset linux-nnue-avx2vnniint8
@@ -100,6 +103,21 @@ ctest --test-dir build/cmake/linux-nnue-avx2vnniint8 --parallel 1 --output-on-fa
 ```bash
 "$(cat build/cmake/linux-nnue-avx2vnniint8/engine-path-Release.txt)"
 ```
+
+Windows PowerShell（与专项 CI 使用同一预设，保留 GCC 运行库静态链接）：
+
+```powershell
+# 只编译，不执行 INT8 指令。
+cmake --preset native -B build/cmake/mingw-int8 -DMOMOKU_NNUE_ISA=AVX2VNNIINT8
+cmake --build build/cmake/mingw-int8 --parallel 2
+
+# 仅在目标 CPU 支持 AVX-VNNI-INT8 时运行：
+ctest --test-dir build/cmake/mingw-int8 --parallel 1 --output-on-failure
+& (Get-Content build/cmake/mingw-int8/engine-path-Release.txt).Trim()
+```
+
+普通 AVX-VNNI 使用 `-DMOMOKU_NNUE_ISA=AVX2VNNI`，并将以上各处目录统一改为
+`build/cmake/mingw-vnni`。Windows 不应使用 `linux-*` 预设，它们不包含 Windows 的静态运行库设置。
 
 `uci` 的 `nnue_isa` 和 benchmark 输出会明确显示采用的指令集。
 跨指令集的性能 PR 检查需显式传入 `--isa-comparison AVX2 AVX2VNNIINT8`。
