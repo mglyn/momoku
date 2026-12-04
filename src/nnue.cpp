@@ -41,7 +41,7 @@ class Evaluator {
 
 	Accumulator& sync(const Position& pos) {
 		const Piece side = pos.side_to_move();
-		if (auto* cache = pos.nnueMoves) {
+		if (auto* cache = pos.nnueMoves; cache && cache == activeCache) {
 			if (!cache->valid) {
 				// Reconcile once when a search begins, or after a position
 				// assignment / an evaluation of another board on this thread.

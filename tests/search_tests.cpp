@@ -141,6 +141,7 @@ void test_nnue_move_cache(const char* path) {
 			std::array<float, 4> policy;
 			const int value = Nnue::evaluate(fresh, wdl.data());
 			Nnue::evaluatePolicy(fresh, candidates.data(), candidates.size(), policy.data());
+			check(Nnue::evaluate(tracked) == value, "another thread borrowed the active move cache");
 			return std::make_tuple(value, wdl, policy);
 		});
 		auto [value, wdl, policy] = future.get();
