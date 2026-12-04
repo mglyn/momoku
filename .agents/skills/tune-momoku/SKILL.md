@@ -24,7 +24,7 @@ Build the unmodified baseline and copy its engine binary to `/tmp/momoku-base/` 
 ```bash
 python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --output /tmp/momoku-base/verify.json
 mkdir -p /tmp/momoku-base
-cp build/nnue/AVX2/release/momok_*_nnue_release /tmp/momoku-base/
+cp "$(cat build/cmake/linux-nnue-avx2/engine-path-Release.txt)" /tmp/momoku-base/
 ```
 Record the baseline binary path (`/tmp/momoku-base/momok_0.0.9_nnue_release`) and its exact `bench_nnue` node count and signature.
 
@@ -61,7 +61,7 @@ Examples: LMR, Killer Moves, Continuation History, NNUE Policy move ordering (`N
    ```bash
    python3 scripts/momoku_tune.py bench-ab \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
-     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --cand "$(cat build/cmake/linux-nnue-avx2/engine-path-Release.txt)" \
      --rounds 9 --depth 14 \
      --output /tmp/momoku-exp/bench_ab.json
    ```
@@ -79,7 +79,7 @@ For any functional change (Track A or Track B):
    ```bash
    python3 scripts/momoku_tune.py match --preset stc \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
-     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --cand "$(cat build/cmake/linux-nnue-avx2/engine-path-Release.txt)" \
      --output /tmp/momoku-exp/stc
    ```
    Require `H1_ACCEPTED` (zero faults). If `H0_REJECTED`, stop and discard/revise.
@@ -88,7 +88,7 @@ For any functional change (Track A or Track B):
    ```bash
    python3 scripts/momoku_tune.py match --preset ltc \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
-     --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+     --cand "$(cat build/cmake/linux-nnue-avx2/engine-path-Release.txt)" \
      --output /tmp/momoku-exp/ltc
    ```
    Require `H1_ACCEPTED` (zero faults) before opening a PR.
