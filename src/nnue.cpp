@@ -38,7 +38,7 @@ Evaluator::~Evaluator() = default;
 void Evaluator::syncWithBoard(const Position& pos) {
 	for (Piece side : {P1, P2}) {
 		moveCache.pending[side].clear();
-		accumulators[side]->clear(*weight);
+		accumulators[side]->clear();
 	}
 	for (int ply = 0; ply < pos.cntMove(); ++ply)
 		beforeMove(static_cast<Piece>(ply & 1), pos.moveAt(ply));

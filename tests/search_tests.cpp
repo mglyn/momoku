@@ -196,7 +196,10 @@ void test_nnue_move_cache(const char* path) {
 		uint32_t random = 0x19A20;
 		for (int step = 0; step < 600; ++step) {
 			random = random * 1664525U + 1013904223U;
-			if (tracked.cntMove() && (tracked.full() || (random % 4 == 0)))
+			// Do not continue a game through a winning move: Position's tactical
+			// state assumes search stops when a five can be completed.
+			if (tracked.cntMove() &&
+				(tracked.full() || tracked.st().cntT[T5][P1] || tracked.st().cntT[T5][P2] || (random % 4 == 0)))
 				tracked.undo();
 			else {
 				int cell = (random >> 8) % MAX_MOVE;
