@@ -88,11 +88,14 @@ MinGW GCC 也可使用 Ninja 的 `linux-native` 预设。
 配置时的 CPUID 小程序检查 XCR0，确保操作系统支持对应寄存器状态；编译器探测实际编译 SIMD 定义，
 不支持某档位时向下选择。此顺序沿用 Stockfish 对现有档位的优先关系，并插入本项目的 INT8 档位；
 不是启动时测速，也不保证每台机器上绝对最快。
+MSVC/clang-cl 的 `/arch:AVX512` 同时启用 CD、VL，因此这两类编译器的 AVX512 档位还要求这些特性。
 
 裸 CMake 新构建目录默认 `MOMOKU_NNUE_ISA=native`。已有 `release` / `linux-release` 等固定预设
 继续显式选择 SSE4.1，适合按声明的 CPU 要求分发。自动构建仅适用于本机或具有相同指令支持的机器，
 不生成多架构通用二进制。运行期间没有新增 ISA 分派开销。
 `MOMOKU_ENABLE_NATIVE` 仍独立控制搜索核心的编译优化；选择 NNUE 的 `native` 不会自动打开它。
+Windows benchmark 预设开启此选项时，只有探测到所需 AVX2/FMA 支持才为核心添加 `/arch:AVX2`；
+低档 CPU 使用核心的默认指令集。
 
 手动覆盖使用 `-DMOMOKU_NNUE_ISA=AVX2` 等已有档位，交叉编译必须显式指定。
 配置输出显示请求与实际档位；`CMakeCache.txt` 中 `MOMOKU_NNUE_ISA` 保留请求，

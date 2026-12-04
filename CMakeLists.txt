@@ -16,6 +16,7 @@ project(momoku VERSION "${MOMOKU_VERSION}" LANGUAGES CXX)
 
 include(CTest)
 include(CheckIPOSupported)
+include(cmake/NNUEArchitectures.cmake)
 
 # Generate compile_commands.json for IDE IntelliSense
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -75,9 +76,9 @@ endif()
 
 if(MOMOKU_ENABLE_NATIVE)
     if(MSVC)
-        # Zen 5 supports AVX2. Keep this opt-in: /arch:AVX2 is not safe for a
-        # portable release binary.
-        target_compile_options(momoku_core PRIVATE /arch:AVX2)
+        momoku_host_features(core_features)
+        momoku_msvc_core_options("${core_features}" core_options)
+        target_compile_options(momoku_core PRIVATE ${core_options})
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(momoku_core PRIVATE -march=native)
     else()
@@ -137,7 +138,6 @@ endif()
 set(MOMOKU_NNUE_STATIC_LINK ON CACHE INTERNAL "NNUE is linked into every executable")
 enable_language(C)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-include(cmake/NNUEArchitectures.cmake)
 set(MOMOKU_NNUE_ISA "native" CACHE STRING "NNUE architecture: native or an explicit CPU target")
 set_property(CACHE MOMOKU_NNUE_ISA PROPERTY STRINGS native ${MOMOKU_NNUE_ARCHITECTURES})
 if(MOMOKU_NNUE_ISA STREQUAL "native")

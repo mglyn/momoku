@@ -37,6 +37,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_CMAKE_INIT = REPO_ROOT / "scripts" / "verify-cmake-version.cmake"
+NNUE_ISA_NAMES = {"SSE": "SSE4.1", "AVX2": "AVX2/FMA", "AVX2VNNI": "AVX2VNNI",
+                  "AVX2VNNIINT8": "AVX2VNNIINT8", "AVX512": "AVX512",
+                  "AVX512VNNI": "AVX512VNNI", "disabled": "disabled"}
 OPENINGS_DIR = REPO_ROOT / "bench" / "openings"
 DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"
@@ -790,10 +793,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     print(f"[verify] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
     bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None)
+    verify_bench_identity(summary, bench_classical, enabled=False)
     summary["bench_classical"] = bench_classical
     if weight is not None:
         bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight)
+        verify_bench_identity(summary, bench_nnue, enabled=True)
         summary["bench_nnue"] = bench_nnue
+    summary["checks"]["engine_isa"] = "PASS"
 
     # 5. Optional ASan + UBSan check on Linux
     if args.asan and platform.system() == "Linux":
@@ -2206,6 +2212,15 @@ def verification_weight(record: dict[str, Any], weight: Path | None) -> Path | N
     return weight if record["engine_isa"] != "disabled" else None
 
 
+def verify_bench_identity(record: dict[str, Any], bench: dict[str, Any], *, enabled: bool) -> None:
+    info = str(bench.get("nnue_info", ""))
+    match = re.fullmatch(r"(yes|no) \(([^ )]+)(?: [^\n]*)?\)", info)
+    expected = NNUE_ISA_NAMES.get(record.get("engine_isa"))
+    if not expected or not match or match[2] != expected or match[1] != ("yes" if enabled else "no"):
+        raise ValueError(f"Engine NNUE mode/ISA differs from build record: expected "
+                         f"{'yes' if enabled else 'no'} ({expected}), got {info!r}")
+
+
 def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None) -> dict[str, Any]:
     build = worktree / "build" / "cmake" / preset
     configuration = build_configuration(worktree, preset)
@@ -2226,13 +2241,20 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
     # provenance of historical baselines that predate static NNUE linking.
     has_nnue = (cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON"
                 or cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1"))
+    isa = cache.get("MOMOKU_NNUE_ISA") if has_nnue else "disabled"
+    # An older checkout does not clear a newer checkout's INTERNAL cache keys.
+    # Explicit targets must therefore ignore any stale native resolution.
+    if isa == "native":
+        isa = cache.get("MOMOKU_NNUE_RESOLVED_ISA")
+        if isa not in NNUE_ISA_NAMES or isa == "disabled":
+            raise ValueError("native NNUE build has no valid resolved ISA")
     return {
         "git_rev": revision,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
                       if revision != "unknown" else None,
         "configuration": configuration,
         "build_settings": {**toolchain, **settings},
-        "engine_isa": cache.get("MOMOKU_NNUE_RESOLVED_ISA", cache.get("MOMOKU_NNUE_ISA")) if has_nnue else "disabled",
+        "engine_isa": isa,
         "nnue_static_link": cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON",
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
         "nnue_sha256": sha256_file(weight) if has_nnue and weight else None,
@@ -2561,8 +2583,7 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         derived = summarize_bench_pairs(ab.get("samples"))
     except (KeyError, TypeError, ValueError) as exc:
         return errors + [f"insufficient bench evidence: {exc}"]
-    isa_names = {"AVX2VNNI": "AVX2VNNI", "AVX2VNNIINT8": "AVX2VNNIINT8", "AVX2": "AVX2/FMA", "AVX512": "AVX512", "AVX512VNNI": "AVX512VNNI",
-                 "SSE": "SSE4.1", "disabled": "disabled"}
+    isa_names = NNUE_ISA_NAMES
     for side, record, commit in (("base", base, base_commit), ("cand", cand, cand_commit)):
         if not record:
             errors.append(f"insufficient evidence: missing {side} verification record")

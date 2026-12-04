@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <iostream>
 
-#if defined(_M_X64) || defined(_M_IX86)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
@@ -60,6 +60,7 @@ int main() {
 		emit(avx && (extended.b & (1u << 5)), "avx2");
 		emit(avx512 && (extended.b & (1u << 16)), "avx512f");
 		emit(avx512 && (extended.b & (1u << 17)), "avx512dq");
+		emit(avx512 && (extended.b & (1u << 28)), "avx512cd");
 		emit(avx512 && (extended.b & (1u << 30)), "avx512bw");
 		emit(avx512 && (extended.b & (1u << 31)), "avx512vl");
 		emit(avx512 && (extended.c & (1u << 11)), "avx512vnni");

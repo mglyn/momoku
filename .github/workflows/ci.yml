@@ -80,6 +80,11 @@ jobs:
       - name: Check isolated build outputs and explicit weight paths
         if: matrix.compiler == 'gcc'
         run: python3 tests/build_contract.py --jobs 4
+      - name: Compile CPU probe for MinGW (GNU-style Windows target)
+        if: matrix.compiler == 'gcc'
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
+          x86_64-w64-mingw32-g++-posix -std=c++20 -D_M_X64=100 -fsyntax-only cmake/cpu_features.cpp
       - name: Protocol Smoke & Deterministic Bench
         run: |
           BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"
