@@ -7,7 +7,7 @@
 """Momoku cross-platform verification, Stockfish-style Pentanomial SPRT, SPSA tuner, and PR helper.
 
 Zero external dependencies (Python 3.10+ standard library only).
-Supports both classical and Rapfi Mix9SVQ NNUE builds on Linux, macOS, and Windows.
+Supports classical and Rapfi Mix9SVQ NNUE evaluation on Linux, macOS, and Windows.
 """
 
 from __future__ import annotations
@@ -729,7 +729,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             preset = "linux-nnue-avx2" if nnue else "linux-release"
 
-    if "nnue" in preset and (nnue is None or not nnue.is_file()):
+    if ("nnue" in preset or args.nnue) and (nnue is None or not nnue.is_file()):
         print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
         return 1
 
@@ -738,7 +738,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
         "preset": preset,
-        "nnue": str(nnue) if nnue and "nnue" in preset else None,
+        "nnue": None,
         "checks": {},
     }
 
@@ -765,8 +765,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # 2. Configure & build target preset
     print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
     cfg_cmd = [cmake, "--preset", preset, "-C", str(VERIFY_CMAKE_INIT)]
-    if "nnue" in preset and nnue is not None:
+    if nnue is not None:
         cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    if "nnue" in preset:
         rapfi_root = REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi"
         if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
             cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
@@ -779,23 +780,28 @@ def cmd_verify(args: argparse.Namespace) -> int:
     run_build_tests(ctest, worktree, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
     engine_bin = built_engine_path(worktree, preset, configuration)
-    summary.update(build_record(worktree, preset, engine_bin, nnue if "nnue" in preset else None))
+    summary.update(build_record(worktree, preset, engine_bin, nnue))
+    weight = verification_weight(summary, nnue)
+    summary["nnue"] = str(weight) if weight else None
 
     print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
-    run_protocol_smoke(engine_bin, nnue if "nnue" in preset else None)
+    run_protocol_smoke(engine_bin, weight)
     summary["checks"]["protocol_smoke"] = "PASS"
 
     print(f"[verify] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
     bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None)
     summary["bench_classical"] = bench_classical
-    if "nnue" in preset and nnue is not None:
-        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=nnue)
+    if weight is not None:
+        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight)
         summary["bench_nnue"] = bench_nnue
 
     # 5. Optional ASan + UBSan check on Linux
     if args.asan and platform.system() == "Linux":
         print("[verify] Running ASan + UBSan suite (linux-asan)...", flush=True)
-        subprocess.run([cmake, "--preset", "linux-asan"], cwd=worktree, check=True)
+        asan_cfg = [cmake, "--preset", "linux-asan"]
+        if nnue is not None:
+            asan_cfg.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+        subprocess.run(asan_cfg, cwd=worktree, check=True)
         subprocess.run([cmake, "--build", "--preset", "linux-asan-build", "-j", str(args.jobs)], cwd=worktree, check=True)
         subprocess.run(
             [ctest, "--test-dir", str(worktree / "build" / "cmake" / "linux-asan"), "--output-on-failure"],
@@ -2167,8 +2173,8 @@ def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnu
         # Older comparison revisions still build the external Rapfi sources.
         if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
             cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
-        if nnue is not None:
-            cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    if nnue is not None:
+        cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
     subprocess.run(cfg_cmd, cwd=worktree, check=True)
     subprocess.run([cmake, "--build", "--preset", f"{preset}-build", "-j", str(jobs)], cwd=worktree, check=True)
     configuration = build_configuration(worktree, preset)
@@ -2195,6 +2201,11 @@ def run_build_tests(ctest: str, worktree: Path, preset: str, configuration: str)
                    cwd=worktree, check=True)
 
 
+def verification_weight(record: dict[str, Any], weight: Path | None) -> Path | None:
+    """Use the configured engine capability, including historical classical builds."""
+    return weight if record["engine_isa"] != "disabled" else None
+
+
 def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None) -> dict[str, Any]:
     build = worktree / "build" / "cmake" / preset
     configuration = build_configuration(worktree, preset)
@@ -2211,16 +2222,20 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
         *(f"{name}_{configuration.upper()}" for name in ("CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")),
     )}
     revision = git_rev_short(worktree)
+    # Current builds always link NNUE. The old optional flag is read only for
+    # provenance of historical baselines that predate static NNUE linking.
+    has_nnue = (cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON"
+                or cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1"))
     return {
         "git_rev": revision,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
                       if revision != "unknown" else None,
         "configuration": configuration,
         "build_settings": {**toolchain, **settings},
-        "engine_isa": cache["MOMOKU_NNUE_ISA"] if cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1") else "disabled",
+        "engine_isa": cache["MOMOKU_NNUE_ISA"] if has_nnue else "disabled",
         "nnue_static_link": cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON",
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
-        "nnue_sha256": sha256_file(weight) if weight else None,
+        "nnue_sha256": sha256_file(weight) if has_nnue and weight else None,
     }
 
 
@@ -2293,7 +2308,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     if not args.pr and not args.cand_ref and not (args.base_bin and args.cand_bin):
         raise ValueError("Provide --pr <NUM>, --cand-ref <REF>, or both --base-bin and --cand-bin")
 
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
+    nnue = None if args.no_nnue else (Path(args.nnue).resolve() if args.nnue else find_default_nnue())
+    if nnue is not None and not nnue.is_file():
+        raise FileNotFoundError(f"NNUE weight: {nnue}")
     private_book = Path(args.openings).resolve() if args.openings else find_private_openings()
     book_used = private_book if private_book else DEFAULT_LTC_OPENINGS
     book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
@@ -2369,11 +2386,16 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=nnue)
             print(f"[review-pr] Building & testing candidate ({preset})...", flush=True)
             cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=nnue)
-            run_protocol_smoke(cand_bin, nnue if "nnue" in preset else None)
+            base_record = build_record(base_wt, preset, base_bin, nnue)
+            cand_record = build_record(cand_wt, preset, cand_bin, nnue)
+            base_weight = verification_weight(base_record, nnue)
+            cand_weight = verification_weight(cand_record, nnue)
+            if base_weight != cand_weight:
+                raise ValueError("NNUE capability differs between base and candidate; use --no-nnue "
+                                 "for a classical comparison or select a preset supporting NNUE on both")
+            nnue = cand_weight
+            run_protocol_smoke(cand_bin, cand_weight)
             ctest_status = "PASS (ctest + protocol_smoke)"
-            weight = nnue if not args.no_nnue and "nnue" in preset else None
-            base_record = build_record(base_wt, preset, base_bin, weight)
-            cand_record = build_record(cand_wt, preset, cand_bin, weight)
 
         # Paired A/B bench
         ab_json = out_dir / "bench_ab.json"
@@ -2409,7 +2431,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 min_pairs=args.min_pairs,
                 openings=str(book_used),
                 nnue=str(nnue) if (nnue and not args.no_nnue) else None,
-                no_nnue=args.no_nnue,
+                # Preserve the resolved mode: a legacy classical build may have
+                # discarded an environment weight even without --no-nnue.
+                no_nnue=nnue is None,
                 hash_mb=args.hash_mb,
                 workers=args.workers,
                 watchdog=120.0,
@@ -2574,7 +2598,10 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         if isa_comparison is not None:
             if weight is None or isa_comparison != isas or isas[0] == isas[1]:
                 errors.append("declared ISA comparison differs from verified NNUE builds")
-        elif isas[0] != isas[1]:
+        # A historical classical-only build can be compared with an unloaded
+        # NNUE build. Every sample still has to match its own verified ISA and
+        # the classical mode above; compiler/settings checks remain unchanged.
+        elif isas[0] != isas[1] and not (weight is None and "disabled" in isas):
             errors.append("different ISA builds require --isa-comparison BASE_ISA CAND_ISA")
     for key, value in derived.items():
         if ab.get(key) != value:

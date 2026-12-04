@@ -24,7 +24,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# The normal release is portable x64. Local benchmarks may opt into the host
+# The normal release uses SSE4.1 NNUE kernels. Local benchmarks may opt into the host
 # ISA and/or interprocedural optimization through dedicated CMake presets; do
 # not make an executable that happens to run on the developer's CPU the
 # default distributable artifact.
@@ -133,113 +133,98 @@ if(MOMOKU_BUILD_BENCH)
     target_link_libraries(momoku_bench PRIVATE momoku_core)
 endif()
 
-# Keep distributable engine artifacts outside generator-specific CMake trees.
-set(MOMOKU_ARTIFACT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build")
-set_target_properties(momoku PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/release"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/debug"
-    OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_alpha_release"
-    OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_alpha_debug"
-)
-
 # Keep ISA-specific inference kernels in their own compilation target.
-option(MOMOKU_RAPFI_NNUE "Build Rapfi Mix9SVQ value/policy evaluator" OFF)
-set(MOMOKU_NNUE_STATIC_LINK ${MOMOKU_RAPFI_NNUE} CACHE INTERNAL "NNUE is linked into the executable")
-if(MOMOKU_RAPFI_NNUE)
-    enable_language(C)
-    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-    set(MOMOKU_NNUE_ISA "SSE" CACHE STRING "NNUE ISA: SSE, AVX2, AVX512, AVX512VNNI (explicit CPU requirement)")
-    set_property(CACHE MOMOKU_NNUE_ISA PROPERTY STRINGS SSE AVX2 AVX512 AVX512VNNI)
-    if(NOT MOMOKU_NNUE_ISA MATCHES "^(SSE|AVX2|AVX512|AVX512VNNI)$")
-        message(FATAL_ERROR "Unsupported MOMOKU_NNUE_ISA")
-    endif()
-    add_subdirectory(third_party/lz4)
-    add_subdirectory(third_party/simde)
-    add_library(momoku_nnue STATIC
-        src/nnue.cpp
-        src/nnue_isa_check.cpp
-        src/nnue/network.cpp
-        src/nnue/nnue_accumulator.cpp
-        src/nnue/weight_stream.cpp
-        src/nnue/weights.cpp)
-    if(MSVC)
-        target_compile_options(momoku_nnue PRIVATE /utf-8 /Zc:__cplusplus)
-    endif()
-    target_compile_definitions(momoku_nnue PRIVATE MOMOKU_RAPFI_NNUE NOMINMAX USE_SSE)
-    # SIMDe does not infer all MSVC ISA capabilities. Match upstream Rapfi's
-    # native feature macros as well as its compiler target, avoiding emulation.
-    if(MSVC)
-        target_compile_definitions(momoku_nnue PRIVATE __SSE3__ __SSSE3__ __SSE4_1__)
-    else()
-        target_compile_options(momoku_nnue PRIVATE -msse4.1)
-    endif()
-    if(MOMOKU_NNUE_ISA MATCHES "^(AVX2|AVX512|AVX512VNNI)$")
-        target_compile_definitions(momoku_nnue PRIVATE USE_AVX2)
-        if(MSVC)
-            target_compile_definitions(momoku_nnue PRIVATE __AVX__ __AVX2__ __FMA__)
-            if(MOMOKU_NNUE_ISA STREQUAL "AVX2")
-                target_compile_options(momoku_nnue PRIVATE /arch:AVX2)
-            endif()
-        else()
-            target_compile_options(momoku_nnue PRIVATE -mavx2 -mfma)
-        endif()
-    endif()
-    if(MOMOKU_NNUE_ISA MATCHES "^AVX512")
-        target_compile_definitions(momoku_nnue PRIVATE USE_AVX512)
-        if(MSVC)
-            target_compile_options(momoku_nnue PRIVATE /arch:AVX512)
-            target_compile_definitions(momoku_nnue PRIVATE __AVX512F__ __AVX512DQ__ __AVX512BW__)
-        else()
-            target_compile_options(momoku_nnue PRIVATE -mavx512f -mavx512dq -mavx512bw)
-        endif()
-    endif()
-    if(MOMOKU_NNUE_ISA STREQUAL "AVX512VNNI")
-        target_compile_definitions(momoku_nnue PRIVATE USE_VNNI)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-            target_compile_definitions(momoku_nnue PRIVATE __AVX512VNNI__ __AVX512VL__)
-        elseif(MSVC)
-            target_compile_options(momoku_nnue PRIVATE /clang:-mavx512vnni /clang:-mavx512vl)
-        else()
-            target_compile_options(momoku_nnue PRIVATE -mavx512vnni -mavx512vl)
-        endif()
-    endif()
-    target_link_libraries(momoku_nnue PRIVATE lz4 simde Threads::Threads)
-    if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(momoku_nnue PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(momoku_nnue PRIVATE -fsanitize=address,undefined)
-    endif()
-    target_compile_definitions(momoku_core PUBLIC MOMOKU_RAPFI_NNUE)
-    target_link_libraries(momoku_core PUBLIC momoku_nnue)
-    set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
-    if(BUILD_TESTING)
-        add_executable(momoku_weight_stream_tests tests/weight_stream_tests.cpp src/nnue/weight_stream.cpp)
-        target_include_directories(momoku_weight_stream_tests PRIVATE src)
-        target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
-        add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
-    endif()
-    if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
-        add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
-    endif()
-    set_target_properties(momoku PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/release"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/debug"
-        OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_nnue_release"
-        OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_nnue_debug")
-    if(NOT MOMOKU_NNUE_ISA STREQUAL "SSE")
-        set_target_properties(momoku PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/release"
-            RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/debug")
-    endif()
-else()
-    target_sources(momoku_core PRIVATE src/nnue.cpp)
+set(MOMOKU_NNUE_STATIC_LINK ON CACHE INTERNAL "NNUE is linked into every executable")
+enable_language(C)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(MOMOKU_NNUE_ISA "SSE" CACHE STRING "NNUE ISA: SSE, AVX2, AVX512, AVX512VNNI (explicit CPU requirement)")
+set_property(CACHE MOMOKU_NNUE_ISA PROPERTY STRINGS SSE AVX2 AVX512 AVX512VNNI)
+if(NOT MOMOKU_NNUE_ISA MATCHES "^(SSE|AVX2|AVX512|AVX512VNNI)$")
+    message(FATAL_ERROR "Unsupported MOMOKU_NNUE_ISA")
 endif()
+add_subdirectory(third_party/lz4)
+add_subdirectory(third_party/simde)
+add_library(momoku_nnue STATIC
+    src/nnue.cpp
+    src/nnue_isa_check.cpp
+    src/nnue/network.cpp
+    src/nnue/nnue_accumulator.cpp
+    src/nnue/weight_stream.cpp
+    src/nnue/weights.cpp)
+if(MSVC)
+    target_compile_options(momoku_nnue PRIVATE /utf-8 /Zc:__cplusplus)
+endif()
+target_compile_definitions(momoku_nnue PRIVATE NOMINMAX USE_SSE)
+# SIMDe does not infer all MSVC ISA capabilities. Match upstream Rapfi's
+# native feature macros as well as its compiler target, avoiding emulation.
+if(MSVC)
+    target_compile_definitions(momoku_nnue PRIVATE __SSE3__ __SSSE3__ __SSE4_1__)
+else()
+    target_compile_options(momoku_nnue PRIVATE -msse4.1)
+endif()
+if(MOMOKU_NNUE_ISA MATCHES "^(AVX2|AVX512|AVX512VNNI)$")
+    target_compile_definitions(momoku_nnue PRIVATE USE_AVX2)
+    if(MSVC)
+        target_compile_definitions(momoku_nnue PRIVATE __AVX__ __AVX2__ __FMA__)
+        if(MOMOKU_NNUE_ISA STREQUAL "AVX2")
+            target_compile_options(momoku_nnue PRIVATE /arch:AVX2)
+        endif()
+    else()
+        target_compile_options(momoku_nnue PRIVATE -mavx2 -mfma)
+    endif()
+endif()
+if(MOMOKU_NNUE_ISA MATCHES "^AVX512")
+    target_compile_definitions(momoku_nnue PRIVATE USE_AVX512)
+    if(MSVC)
+        target_compile_options(momoku_nnue PRIVATE /arch:AVX512)
+        target_compile_definitions(momoku_nnue PRIVATE __AVX512F__ __AVX512DQ__ __AVX512BW__)
+    else()
+        target_compile_options(momoku_nnue PRIVATE -mavx512f -mavx512dq -mavx512bw)
+    endif()
+endif()
+if(MOMOKU_NNUE_ISA STREQUAL "AVX512VNNI")
+    target_compile_definitions(momoku_nnue PRIVATE USE_VNNI)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        target_compile_definitions(momoku_nnue PRIVATE __AVX512VNNI__ __AVX512VL__)
+    elseif(MSVC)
+        target_compile_options(momoku_nnue PRIVATE /clang:-mavx512vnni /clang:-mavx512vl)
+    else()
+        target_compile_options(momoku_nnue PRIVATE -mavx512vnni -mavx512vl)
+    endif()
+endif()
+target_link_libraries(momoku_nnue PRIVATE lz4 simde Threads::Threads)
+if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(momoku_nnue PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(momoku_nnue PRIVATE -fsanitize=address,undefined)
+endif()
+target_link_libraries(momoku_core PUBLIC momoku_nnue)
+set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
+if(NOT "${MOMOKU_NNUE_TEST_WEIGHT}" STREQUAL "" AND
+   (NOT EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}" OR IS_DIRECTORY "${MOMOKU_NNUE_TEST_WEIGHT}"))
+    message(FATAL_ERROR "MOMOKU_NNUE_TEST_WEIGHT must name an existing file: '${MOMOKU_NNUE_TEST_WEIGHT}'")
+endif()
+if(BUILD_TESTING)
+    add_executable(momoku_weight_stream_tests tests/weight_stream_tests.cpp src/nnue/weight_stream.cpp)
+    target_include_directories(momoku_weight_stream_tests PRIVATE src)
+    target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
+    add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
+endif()
+if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
+    add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
+endif()
+# Each build tree owns its outputs, including different compilers and native/IPO
+# settings with the same NNUE ISA. Consumers use engine-path-<Config>.txt.
+set_target_properties(momoku PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<LOWER_CASE:$<CONFIG>>"
+    OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_nnue_release"
+    OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_nnue_debug")
 
 if(BUILD_TESTING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(protocol_driver "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_replies.py")
         set(protocol_weight_args)
-        if(MOMOKU_RAPFI_NNUE AND MOMOKU_NNUE_TEST_WEIGHT)
+        if(EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
             list(APPEND protocol_weight_args "${MOMOKU_NNUE_TEST_WEIGHT}")
         endif()
         add_test(NAME momoku.protocol.replies COMMAND "${Python3_EXECUTABLE}"
