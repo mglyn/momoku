@@ -262,6 +262,8 @@ class MatchIntegrityTests(unittest.TestCase):
                 ("", "disabled"),
                 ("MOMOKU_RAPFI_NNUE:BOOL=ON\nMOMOKU_NNUE_ISA:STRING=AVX2\n", "AVX2"),
                 ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
+                ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=native\n"
+                 "MOMOKU_NNUE_RESOLVED_ISA:INTERNAL=AVX512VNNI\n", "AVX512VNNI"),
                 ("MOMOKU_RAPFI_NNUE:BOOL=OFF\nMOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\n"
                  "MOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
             ]

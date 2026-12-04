@@ -2232,7 +2232,7 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
                       if revision != "unknown" else None,
         "configuration": configuration,
         "build_settings": {**toolchain, **settings},
-        "engine_isa": cache["MOMOKU_NNUE_ISA"] if has_nnue else "disabled",
+        "engine_isa": cache.get("MOMOKU_NNUE_RESOLVED_ISA", cache.get("MOMOKU_NNUE_ISA")) if has_nnue else "disabled",
         "nnue_static_link": cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON",
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
         "nnue_sha256": sha256_file(weight) if has_nnue and weight else None,

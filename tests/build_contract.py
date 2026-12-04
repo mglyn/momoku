@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -76,6 +78,36 @@ def main():
         for name in ("momoku.nnue.search", "momoku.protocol.replies"):
             assert fixture.as_posix() in tests[name]["command"], f"{name} lost its explicit fixture"
         print("PASS: empty, missing, directory and existing weight paths handled explicitly", flush=True)
+
+        native = root / "native-isa"
+        configure("linux-native", native)
+        cache = (native / "CMakeCache.txt").read_text()
+        assert "MOMOKU_NNUE_ISA:STRING=native" in cache
+        selected = next(line.split("=", 1)[1] for line in cache.splitlines()
+                        if line.startswith("MOMOKU_NNUE_RESOLVED_ISA:INTERNAL="))
+        assert selected in {"SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"}
+        configure("linux-native", native, "-DMOMOKU_NNUE_ISA=SSE")
+        assert "MOMOKU_NNUE_RESOLVED_ISA:INTERNAL=SSE" in (native / "CMakeCache.txt").read_text()
+        configure("linux-native", native)  # The preset must reselect, not cache the explicit override.
+        assert f"MOMOKU_NNUE_RESOLVED_ISA:INTERNAL={selected}" in (native / "CMakeCache.txt").read_text()
+        cross = root / "cross"
+        output = configure("linux-native", cross, "-DCMAKE_SYSTEM_NAME=Linux", success=False)
+        assert "native NNUE cannot select a cross-compilation target" in output
+        configure("linux-native", cross, "-DCMAKE_SYSTEM_NAME=Linux", "-DMOMOKU_NNUE_ISA=SSE")
+        print("PASS: native selection, explicit override, reselection and cross-compilation guard", flush=True)
+
+        # Exercise fallback with a compiler that accepts SSE but rejects newer
+        # target flags, regardless of the compiler installed on this CI runner.
+        compiler = shutil.which(env.get("CXX", "c++"))
+        assert compiler, "C++ compiler not found"
+        wrapper = root / "sse-only-cxx"
+        wrapper.write_text('#!/bin/sh\nfor arg do\n case "$arg" in -mavx*) exit 1;; esac\ndone\n'
+                           f'exec {shlex.quote(compiler)} "$@"\n')
+        wrapper.chmod(0o755)
+        fallback = root / "fallback"
+        configure("linux-native", fallback, f"-DCMAKE_CXX_COMPILER={wrapper}")
+        assert "MOMOKU_NNUE_RESOLVED_ISA:INTERNAL=SSE" in (fallback / "CMakeCache.txt").read_text()
+        print("PASS: unsupported compiler targets fall back to SSE", flush=True)
 
 
 if __name__ == "__main__":
