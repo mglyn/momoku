@@ -14,41 +14,65 @@
 #include <stdexcept>
 
 #ifdef MOMOKU_RAPFI_NNUE
-#include "rapfi_bridge.h"
+#include "nnue/nnue_accumulator.h"
+#include <cmath>
 
 namespace {
 
-using Handle = std::unique_ptr<void, decltype(&momoku_nnue_destroy)>;
+using Momoku::NNUE::Accumulator;
+using Momoku::NNUE::loadNetwork;
+using Momoku::NNUE::Weight;
+
+// Each perspective remembers the position it last evaluated. On a search
+// branch, rewind to the common prefix and transform just the new stones.
+struct Evaluator {
+	std::shared_ptr<const Weight> weight;
+	Accumulator accumulators[2];
+	int moves[2][225];
+	int lengths[2]{};
+
+	explicit Evaluator(const char* path)
+		: weight(loadNetwork(path)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
+
+	Accumulator& sync(const int* target, int count) {
+		int side = count & 1;
+		auto& acc = accumulators[side];
+		int common = 0;
+		while (common < std::min(count, lengths[side]) && moves[side][common] == target[common])
+			++common;
+		for (int ply = lengths[side]; ply > common; --ply)
+			acc.undo();
+		for (int ply = common; ply < count; ++ply) {
+			int cell = target[ply];
+			acc.move(*weight, (ply & 1) ^ side, cell % 15, cell / 15);
+			moves[side][ply] = cell;
+		}
+		lengths[side] = count;
+		return acc;
+	}
+};
 
 std::mutex loadMutex;
-Handle anchor(nullptr, momoku_nnue_destroy);
+std::unique_ptr<Evaluator> anchor;
 std::string weightPath;
 std::atomic<size_t> generation{0};
 std::atomic<bool> active{false};
 
-Handle createHandle(const std::string& path) {
-	char error[1024]{};
-	Handle handle(momoku_nnue_create(path.c_str(), error, sizeof(error)), momoku_nnue_destroy);
-	if (!handle)
-		throw std::runtime_error(error);
-	return handle;
-}
-
-void* threadEvaluator() {
-	thread_local Handle handle(nullptr, momoku_nnue_destroy);
+Evaluator& threadEvaluator() {
+	thread_local std::unique_ptr<Evaluator> evaluator;
 	thread_local size_t loadedGeneration = 0;
 
 	const size_t currentGen = generation.load(std::memory_order_acquire);
-	if (loadedGeneration != currentGen || !handle) {
+	if (loadedGeneration != currentGen || !evaluator) {
 		std::string localPath;
 		{
 			std::lock_guard<std::mutex> lock(loadMutex);
 			localPath = weightPath;
 		}
-		handle = createHandle(localPath);
+		evaluator = std::make_unique<Evaluator>(localPath.c_str());
 		loadedGeneration = currentGen;
 	}
-	return handle.get();
+	return *evaluator;
 }
 
 int extractMoves(const Position& pos, int* outMoves) {
@@ -71,13 +95,11 @@ bool Nnue::enabled() {
 #endif
 }
 
+#ifndef MOMOKU_RAPFI_NNUE
 const char* Nnue::isa() {
-#ifdef MOMOKU_RAPFI_NNUE
-	return momoku_nnue_isa();
-#else
 	return "disabled";
-#endif
 }
+#endif
 
 bool Nnue::load(const std::string& path, std::string& error) {
 #ifdef MOMOKU_RAPFI_NNUE
@@ -88,7 +110,7 @@ bool Nnue::load(const std::string& path, std::string& error) {
 			weightPath.clear();
 			active.store(false, std::memory_order_release);
 		} else {
-			auto next = createHandle(path);
+			auto next = std::make_unique<Evaluator>(path.c_str());
 			anchor = std::move(next);
 			weightPath = path;
 			active.store(true, std::memory_order_release);
@@ -107,14 +129,31 @@ bool Nnue::load(const std::string& path, std::string& error) {
 #endif
 }
 
-int Nnue::evaluate(const Position& pos) {
+int Nnue::evaluate(const Position& pos, float* wdl) {
 #ifdef MOMOKU_RAPFI_NNUE
 	int moves[MAX_MOVE];
 	const int count = extractMoves(pos, moves);
-	const int raw = momoku_nnue_value(threadEvaluator(), moves, count);
+	auto& evaluator = threadEvaluator();
+	auto [win, loss, draw] = evaluator.sync(moves, count).evaluateValue(*evaluator.weight);
+	const float peak = std::max({win, loss, draw});
+	win = std::exp(win - peak);
+	loss = std::exp(loss - peak);
+	draw = std::exp(draw - peak);
+	const float scale = 1.0f / (win + loss + draw);
+	win *= scale;
+	loss *= scale;
+	draw *= scale;
+	if (wdl) {
+		wdl[0] = win;
+		wdl[1] = draw;
+		wdl[2] = loss;
+	}
+	const float rate = (win - loss + 1.0f) * 0.5f;
+	const int raw = static_cast<int>(std::clamp(200.0f * std::log(rate / (1.0f - rate)), -6000.0f, 6000.0f));
 	return std::clamp(raw, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
 #else
 	(void)pos;
+	(void)wdl;
 	throw std::runtime_error("NNUE is disabled");
 #endif
 }
@@ -128,7 +167,8 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 	int candIndices[MAX_MOVE];
 	for (int i = 0; i < count; ++i)
 		candIndices[i] = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
-	momoku_nnue_policy(threadEvaluator(), moves, moveCount, candIndices, count, outScores);
+	auto& evaluator = threadEvaluator();
+	evaluator.sync(moves, moveCount).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
 	return true;
 #else
 	(void)pos;
