@@ -182,6 +182,11 @@ class MatchIntegrityTests(unittest.TestCase):
             for arm in ("base", "cand"):
                 row[arm]["nnue_info"] = "yes (AVX512 F/BW/DQ native (VNNI off))"
         self.assertEqual(check(), [])
+        static_cand = dict(vr, nnue_static_link=True, engine_bridge_sha256=None)
+        static_ab = dict(ab, cand_bridge_sha256=None)
+        self.assertEqual(check(report=static_ab, cand=static_cand), [])
+        self.assertTrue(check(report=static_ab, cand=dict(static_cand, nnue_static_link=False)))
+        self.assertTrue(check(report=ab, cand=static_cand))
         for arm in ("base", "cand"):
             rows[1][arm]["nnue_info"] = "no (AVX512 F/BW/DQ native (VNNI off))"
             self.assertTrue(check())

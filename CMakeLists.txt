@@ -145,6 +145,7 @@ set_target_properties(momoku PROPERTIES
 
 # Keep ISA-specific inference kernels in their own compilation target.
 option(MOMOKU_RAPFI_NNUE "Build Rapfi Mix9SVQ value/policy evaluator" OFF)
+set(MOMOKU_NNUE_STATIC_LINK ${MOMOKU_RAPFI_NNUE} CACHE INTERNAL "NNUE is linked into the executable")
 if(MOMOKU_RAPFI_NNUE)
     enable_language(C)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -155,7 +156,7 @@ if(MOMOKU_RAPFI_NNUE)
     endif()
     add_subdirectory(third_party/lz4)
     add_subdirectory(third_party/simde)
-    add_library(momoku_rapfi SHARED
+    add_library(momoku_rapfi STATIC
         src/rapfi_bridge.cpp
         src/nnue_isa_check.cpp
         src/nnue/network.cpp
@@ -165,7 +166,7 @@ if(MOMOKU_RAPFI_NNUE)
     if(MSVC)
         target_compile_options(momoku_rapfi PRIVATE /utf-8 /Zc:__cplusplus)
     endif()
-    target_compile_definitions(momoku_rapfi PRIVATE MOMOKU_RAPFI_EXPORT NOMINMAX USE_SSE)
+    target_compile_definitions(momoku_rapfi PRIVATE NOMINMAX USE_SSE)
     # SIMDe does not infer all MSVC ISA capabilities. Match upstream Rapfi's
     # native feature macros as well as its compiler target, avoiding emulation.
     if(MSVC)
@@ -230,17 +231,6 @@ if(MOMOKU_RAPFI_NNUE)
             RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/release"
             RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/debug")
     endif()
-    if(UNIX AND NOT APPLE)
-        set_target_properties(momoku PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
-        if(BUILD_TESTING)
-            set_target_properties(momoku_position_tests momoku_search_tests PROPERTIES BUILD_RPATH "$ORIGIN")
-        endif()
-        if(MOMOKU_BUILD_BENCH)
-            set_target_properties(momoku_bench PROPERTIES BUILD_RPATH "$ORIGIN")
-        endif()
-    endif()
-    add_custom_command(TARGET momoku POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_FILE:momoku_rapfi> $<TARGET_FILE_DIR:momoku>)
 endif()
 
 if(BUILD_TESTING)
