@@ -209,6 +209,11 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(check(comparison=["AVX512", isa]), [])
             self.assertTrue(check(comparison=["AVX512", "AVX512VNNI"]))
 
+    def test_vnni_isa_comparison_cli(self):
+        for isa in ("AVX2VNNI", "AVX2VNNIINT8"):
+            args = mt.build_parser().parse_args(["pr-check", "--isa-comparison", "AVX2", isa])
+            self.assertEqual(args.isa_comparison, ["AVX2", isa])
+
     def test_build_record_uses_full_configuring_cmake_version(self):
         preset = "debug"
         (self.root / "CMakePresets.json").write_text(json.dumps({
