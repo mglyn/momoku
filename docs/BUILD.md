@@ -58,8 +58,15 @@ Windows 预设静态链接 GCC 运行库，生成原生 exe，无需 WSL 或额�
 AVX2 为 +2.69%、SSE4.1 为 −1.36%，后两组波动较大，不能宣称所有 ISA 都更快。
 完整条件和逐对数据见[编译器对比报告](benchmarks/windows-mingw.md)。
 
-Windows CI 验证 GCC Release、native 和 Debug，并编译 AVX-VNNI-INT8 版本；
-后者不在缺少指令集的机器上运行。CI 不下载 NNUE 权重，本机完整验证需使用已有权重：
+常规 CI 自动验证 Linux GCC/Clang、Sanitizer 和 Windows GCC Release、native、Debug。
+NNUE 专项检查由 PR 的 `NNUE` 标签触发，配置在 `.github/workflows/nnue.yml`：
+
+- 添加标签后运行 Linux AVX2、AVX2VNNI、AVX2VNNIINT8、AVX512、AVX512VNNI 矩阵，以及 Windows INT8 编译检查。
+- 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的专项检查并跳过新检查。
+- 没有标签的 PR 和合入后的 push 不运行专项检查。
+- Linux 仅在 runner 支持对应指令集时实际运行 SIMD 测试，否则明确记录 SKIPPED；Windows INT8 仅编译。
+
+CI 不下载 NNUE 权重，本机完整验证需使用已有权重：
 
 ```powershell
 python scripts/momoku_tune.py verify --preset native --nnue C:/path/to/mix9svqfreestyle_bsmix.bin.lz4

@@ -40,12 +40,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ($imports -match 'DLL Name:.*(libgcc|libstdc\+\+|libwinpthread|libatomic)') { throw 'Executable requires a MinGW runtime DLL' }
           }
-      - name: Compile AVX-VNNI-INT8 without executing unsupported instructions
-        run: |
-          cmake --preset native -B build/cmake/mingw-int8 -DMOMOKU_NNUE_ISA=AVX2VNNIINT8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build/cmake/mingw-int8 --target momoku momoku_nnue_simd_tests --parallel 2
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-mingw-sse41
