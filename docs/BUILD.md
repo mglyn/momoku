@@ -19,7 +19,37 @@ cmake --build --preset linux-asan-build -j
 ctest --test-dir build/cmake/linux-asan --output-on-failure
 ```
 
-### Windows（MSVC 2022）
+### Windows 本机高性能构建（MinGW-w64 GCC）
+
+推荐使用 MinGW-w64 GCC + Ninja。安装 CMake、Ninja 和
+[MinGW-w64 GCC 15.2](https://github.com/niXman/mingw-builds-binaries/releases/tag/15.2.0-rt_v13-rev0)，
+将工具的 `bin` 目录加入 `PATH`。本机验证和 CI 使用 `x86_64 / win32 / seh / ucrt` 版本。
+
+```powershell
+g++ --version
+cmake --preset mingw-native
+cmake --build --preset mingw-native-build --parallel 4
+ctest --test-dir build/cmake/mingw-native --output-on-failure
+& (Get-Content build/cmake/mingw-native/engine-path-Release.txt).Trim()
+```
+
+`mingw-native` 自动选择本机 NNUE 指令集，开启 LTO，静态链接 GCC 运行库，
+生成原生 Windows exe，无需 WSL 或额外的 MinGW DLL。它仅适合本机或指令集兼容的机器。
+固定 ISA 使用 `mingw-avx2`（AVX2/FMA）或 `mingw-release`（SSE4.1），
+构建预设分别为 `mingw-avx2-build` / `mingw-release-build`。
+
+本机 Windows 对比中，同一源码、相同 AVX512VNNI 下，GCC 比 MSVC 的配对 NPS 中位数高 **34.22%**。
+AVX2 和 SSE4.1 未显示稳定优势，因此原有 MSVC 便携发布流程继续保留。
+完整条件、波动范围和逐对数据见[编译器对比报告](benchmarks/windows-mingw.md)。
+
+CI 在 Windows 上验证 MinGW 的 SSE4.1 和自动选择构建，并编译 AVX-VNNI-INT8 版本；
+后者不在缺少指令集的机器上运行。CI 不下载 NNUE 权重，本机完整验证需使用已有权重：
+
+```powershell
+python scripts/momoku_tune.py verify --preset mingw-native --nnue C:/path/to/mix9svqfreestyle_bsmix.bin.lz4
+```
+
+### Windows 兼容性与便携发布（MSVC 2022）
 
 ```powershell
 # Rapfi Mix9SVQ NNUE (AVX2 + LTO)
@@ -66,7 +96,7 @@ ctest --test-dir build/cmake/linux-nnue-avx2vnniint8 --parallel 1 --output-on-fa
 
 ### 本机自动选择架构
 
-本机使用推荐 `linux-native`（GCC/Clang + Ninja）或 `native`（Windows MSVC）预设：
+本机使用推荐 `linux-native`（Linux GCC/Clang + Ninja）或 `mingw-native`（Windows MinGW-w64 GCC）预设：
 
 ```bash
 cmake --preset linux-native
@@ -75,9 +105,9 @@ ctest --test-dir build/cmake/linux-native --output-on-failure
 "$(cat build/cmake/linux-native/engine-path-Release.txt)"
 ```
 
-Windows 对应 `cmake --preset native`、`cmake --build --preset native-build`，
-测试使用 `ctest --test-dir build/cmake/native -C Release --output-on-failure`。
-MinGW GCC 也可使用 Ninja 的 `linux-native` 预设。
+Windows 对应 `cmake --preset mingw-native`、`cmake --build --preset mingw-native-build`，
+测试使用 `ctest --test-dir build/cmake/mingw-native --output-on-failure`。
+MSVC 的自动选择入口仍为 `native` / `native-build`，CTest 需加 `-C Release`。
 
 采用 [Stockfish 的构建时架构选择方式](https://github.com/official-stockfish/Stockfish/blob/master/scripts/get_native_properties.sh)：
 按优先表选择 CPU、操作系统和编译器共同支持的第一个档位：

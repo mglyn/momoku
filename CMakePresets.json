@@ -2,6 +2,55 @@
     "version": 8,
     "configurePresets": [
         {
+            "name": "mingw-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXE_LINKER_FLAGS": "-static",
+                "MOMOKU_ENABLE_IPO": "ON",
+                "MOMOKU_ENABLE_NATIVE": "OFF"
+            }
+        },
+        {
+            "name": "mingw-native",
+            "displayName": "Local native NNUE - MinGW-w64 GCC",
+            "description": "Recommended Windows local performance build; selects this CPU's NNUE ISA.",
+            "inherits": "mingw-base",
+            "binaryDir": "${sourceDir}/build/cmake/mingw-native",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "native",
+                "MOMOKU_BUILD_LABEL": "mingw-native-lto"
+            }
+        },
+        {
+            "name": "mingw-release",
+            "displayName": "Release SSE4.1 - MinGW-w64 GCC",
+            "inherits": "mingw-base",
+            "binaryDir": "${sourceDir}/build/cmake/mingw-release",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "SSE",
+                "MOMOKU_BUILD_LABEL": "mingw-portable-lto"
+            }
+        },
+        {
+            "name": "mingw-avx2",
+            "displayName": "Release AVX2 - MinGW-w64 GCC",
+            "inherits": "mingw-base",
+            "binaryDir": "${sourceDir}/build/cmake/mingw-avx2",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "AVX2",
+                "MOMOKU_BUILD_LABEL": "mingw-avx2-lto"
+            }
+        },
+        {
             "name": "vs2022-x64",
             "hidden": true,
             "generator": "Visual Studio 17 2022",
@@ -225,6 +274,18 @@
         }
     ],
     "buildPresets": [
+        {
+            "name": "mingw-native-build",
+            "configurePreset": "mingw-native"
+        },
+        {
+            "name": "mingw-release-build",
+            "configurePreset": "mingw-release"
+        },
+        {
+            "name": "mingw-avx2-build",
+            "configurePreset": "mingw-avx2"
+        },
         {
             "name": "debug-build",
             "displayName": "Build Debug",
