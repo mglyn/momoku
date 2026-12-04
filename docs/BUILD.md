@@ -64,6 +64,43 @@ ctest --test-dir build/cmake/linux-nnue-avx2vnniint8 --parallel 1 --output-on-fa
 跨指令集的性能 PR 检查需显式传入 `--isa-comparison AVX2 AVX2VNNIINT8`。
 固定节点数/搜索签名应一致；速度提升对应的 Elo 变化要另外用相同计时规则的换色对弈测量。
 
+### 本机自动选择架构
+
+本机使用推荐 `linux-native`（GCC/Clang + Ninja）或 `native`（Windows MSVC）预设：
+
+```bash
+cmake --preset linux-native
+cmake --build --preset linux-native-build --parallel 4
+ctest --test-dir build/cmake/linux-native --output-on-failure
+"$(cat build/cmake/linux-native/engine-path-Release.txt)"
+```
+
+Windows 对应 `cmake --preset native`、`cmake --build --preset native-build`，
+测试使用 `ctest --test-dir build/cmake/native -C Release --output-on-failure`。
+MinGW GCC 也可使用 Ninja 的 `linux-native` 预设。
+
+采用 [Stockfish 的构建时架构选择方式](https://github.com/official-stockfish/Stockfish/blob/master/scripts/get_native_properties.sh)：
+按优先表选择 CPU、操作系统和编译器共同支持的第一个档位：
+
+`AVX512VNNI → AVX512 → AVX2VNNIINT8 → AVX2VNNI → AVX2 → SSE`
+
+表位于 `cmake/NNUEArchitectures.cmake`，统一维护各档位的 CPU 要求、内核宏和编译选项。
+配置时的 CPUID 小程序检查 XCR0，确保操作系统支持对应寄存器状态；编译器探测实际编译 SIMD 定义，
+不支持某档位时向下选择。此顺序沿用 Stockfish 对现有档位的优先关系，并插入本项目的 INT8 档位；
+不是启动时测速，也不保证每台机器上绝对最快。
+MSVC/clang-cl 的 `/arch:AVX512` 同时启用 CD、VL，因此这两类编译器的 AVX512 档位还要求这些特性。
+
+裸 CMake 新构建目录默认 `MOMOKU_NNUE_ISA=native`。已有 `release` / `linux-release` 等固定预设
+继续显式选择 SSE4.1，适合按声明的 CPU 要求分发。自动构建仅适用于本机或具有相同指令支持的机器，
+不生成多架构通用二进制。运行期间没有新增 ISA 分派开销。
+`MOMOKU_ENABLE_NATIVE` 仍独立控制搜索核心的编译优化；选择 NNUE 的 `native` 不会自动打开它。
+Windows benchmark 预设开启此选项时，只有探测到所需 AVX2/FMA 支持才为核心添加 `/arch:AVX2`；
+低档 CPU 使用核心的默认指令集。
+
+手动覆盖使用 `-DMOMOKU_NNUE_ISA=AVX2` 等已有档位，交叉编译必须显式指定。
+配置输出显示请求与实际档位；`CMakeCache.txt` 中 `MOMOKU_NNUE_ISA` 保留请求，
+`MOMOKU_NNUE_RESOLVED_ISA` 记录实际选择，验证脚本和带权重 CTest 使用实际档位。
+
 ## 启动引擎
 
 在仓库根目录运行编译出的引擎。例如，Linux 的 AVX2 Release 构建可用以下命令启动。输入 `uci` 并回车，引擎会列出支持的选项并返回 `uciok`。

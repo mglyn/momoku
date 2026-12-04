@@ -8,7 +8,8 @@
             "toolset": "host=x64",
             "architecture": "x64",
             "cacheVariables": {
-                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}"
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}",
+                "MOMOKU_NNUE_ISA": "SSE"
             }
         },
         {
@@ -42,13 +43,14 @@
         },
         {
             "name": "bench-native",
-            "displayName": "Benchmark - MSVC 2022 native AVX2 (x64)",
+            "displayName": "Benchmark - MSVC 2022 native ISA (x64)",
             "description": "Local-only benchmark build for the current CPU; never a distributable artifact.",
             "inherits": "bench",
             "binaryDir": "${sourceDir}/build/cmake/bench-native",
             "cacheVariables": {
                 "MOMOKU_ENABLE_NATIVE": "ON",
-                "MOMOKU_BUILD_LABEL": "native-avx2-lto"
+                "MOMOKU_BUILD_LABEL": "native-lto",
+                "MOMOKU_NNUE_ISA": "native"
             }
         },
         {
@@ -66,13 +68,14 @@
         },
         {
             "name": "bench-native-no-lto",
-            "displayName": "Benchmark - MSVC 2022 native AVX2 without LTO (x64)",
+            "displayName": "Benchmark - MSVC 2022 native ISA without LTO (x64)",
             "description": "Comparison-only native benchmark with interprocedural optimization disabled.",
             "inherits": "bench-no-lto",
             "binaryDir": "${sourceDir}/build/cmake/bench-native-no-lto",
             "cacheVariables": {
                 "MOMOKU_ENABLE_NATIVE": "ON",
-                "MOMOKU_BUILD_LABEL": "native-avx2-no-lto"
+                "MOMOKU_BUILD_LABEL": "native-no-lto",
+                "MOMOKU_NNUE_ISA": "native"
             }
         },
         {
@@ -92,7 +95,8 @@
             "hidden": true,
             "generator": "Ninja",
             "cacheVariables": {
-                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}"
+                "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}",
+                "MOMOKU_NNUE_ISA": "SSE"
             }
         },
         {
@@ -196,6 +200,28 @@
                 "MOMOKU_NNUE_ISA": "AVX2VNNIINT8",
                 "MOMOKU_BUILD_LABEL": "linux-nnue-avx2vnniint8-lto"
             }
+        },
+        {
+            "name": "linux-native",
+            "displayName": "Local native NNUE (GCC/Clang)",
+            "description": "Select an NNUE architecture for this CPU/OS and compiler at configure time.",
+            "inherits": "linux-release",
+            "binaryDir": "${sourceDir}/build/cmake/linux-native",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "native",
+                "MOMOKU_BUILD_LABEL": "linux-native-lto"
+            }
+        },
+        {
+            "name": "native",
+            "displayName": "Local native NNUE (MSVC)",
+            "description": "Select an NNUE architecture for this CPU/OS and compiler at configure time.",
+            "inherits": "release",
+            "binaryDir": "${sourceDir}/build/cmake/native",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "native",
+                "MOMOKU_BUILD_LABEL": "native-lto"
+            }
         }
     ],
     "buildPresets": [
@@ -282,6 +308,15 @@
         {
             "name": "linux-nnue-avx2vnniint8-build",
             "configurePreset": "linux-nnue-avx2vnniint8"
+        },
+        {
+            "name": "linux-native-build",
+            "configurePreset": "linux-native"
+        },
+        {
+            "name": "native-build",
+            "configurePreset": "native",
+            "configuration": "Release"
         }
     ]
 }

@@ -50,7 +50,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang-format
       - name: Verify C++ formatting
         run: |
-          clang-format --dry-run --Werror src/*.cpp src/*.h tests/*.cpp bench/*.cpp
+          clang-format --dry-run --Werror src/*.cpp src/*.h tests/*.cpp bench/*.cpp cmake/*.cpp
 
   linux-build-test:
     name: Linux (${{ matrix.compiler }})
@@ -72,9 +72,19 @@ jobs:
           cmake --build --preset linux-release-build -j "$(nproc)"
       - name: Run CTest
         run: ctest --test-dir build/cmake/linux-release --output-on-failure
+      - name: Verify native architecture selection
+        env:
+          CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
+          CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
+        run: python3 scripts/momoku_tune.py verify --preset linux-native --jobs 2 --output /tmp/native-verify.json
       - name: Check isolated build outputs and explicit weight paths
         if: matrix.compiler == 'gcc'
         run: python3 tests/build_contract.py --jobs 4
+      - name: Compile CPU probe for MinGW (GNU-style Windows target)
+        if: matrix.compiler == 'gcc'
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
+          x86_64-w64-mingw32-g++-posix -std=c++20 -D_M_X64=100 -fsyntax-only cmake/cpu_features.cpp
       - name: Protocol Smoke & Deterministic Bench
         run: |
           BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"
@@ -171,6 +181,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $record = Get-Content -Raw "$env:RUNNER_TEMP/base.json" | ConvertFrom-Json
           if ($record.git_commit -ne $env:BASE_SHA -or $record.configuration -ne 'Release' -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'MSVC') { throw "Wrong baseline build record" }
+      - name: Verify native architecture selection
+        run: |
+          python scripts/momoku_tune.py verify --preset native --jobs 2 --output "$env:RUNNER_TEMP/native.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Debug with an existing Release binary
         run: |
           python scripts/momoku_tune.py verify --preset debug --jobs 4 --output "$env:RUNNER_TEMP/candidate.json"

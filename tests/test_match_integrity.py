@@ -262,6 +262,10 @@ class MatchIntegrityTests(unittest.TestCase):
                 ("", "disabled"),
                 ("MOMOKU_RAPFI_NNUE:BOOL=ON\nMOMOKU_NNUE_ISA:STRING=AVX2\n", "AVX2"),
                 ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
+                ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=native\n"
+                 "MOMOKU_NNUE_RESOLVED_ISA:INTERNAL=AVX512VNNI\n", "AVX512VNNI"),
+                ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=AVX2\n"
+                 "MOMOKU_NNUE_RESOLVED_ISA:INTERNAL=AVX512VNNI\n", "AVX2"),
                 ("MOMOKU_RAPFI_NNUE:BOOL=OFF\nMOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\n"
                  "MOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
             ]
@@ -270,6 +274,43 @@ class MatchIntegrityTests(unittest.TestCase):
                     cache.write_text(header + config)
                     record = mt.build_record(self.root, preset, binary, None)
                     self.assertEqual(record["engine_isa"], expected)
+
+            for resolved in ("", "native", "disabled"):
+                cache.write_text(header + "MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\n"
+                                 "MOMOKU_NNUE_ISA:STRING=native\n"
+                                 f"MOMOKU_NNUE_RESOLVED_ISA:INTERNAL={resolved}\n")
+                with self.assertRaisesRegex(ValueError, "no valid resolved ISA"):
+                    mt.build_record(self.root, preset, binary, None)
+
+    def test_verify_cross_checks_actual_engine_isa(self):
+        for isa, token in mt.NNUE_ISA_NAMES.items():
+            for enabled in (False, True):
+                with self.subTest(isa=isa, enabled=enabled):
+                    mt.verify_bench_identity({"engine_isa": isa},
+                                             {"nnue_info": f"{'yes' if enabled else 'no'} ({token} native)"},
+                                             enabled=enabled)
+        for info in ("yes (AVX2VNNIINT8 native)", "yes (AVX2/FMA native)",
+                     "no (AVX2VNNI native)", "", "yes (native)"):
+            with self.assertRaisesRegex(ValueError, "differs from build record"):
+                mt.verify_bench_identity({"engine_isa": "AVX2VNNI"}, {"nnue_info": info}, enabled=True)
+
+        output = self.root / "verify.json"
+        args = mt.build_parser().parse_args(["verify", "--worktree", str(self.root),
+                                            "--preset", "linux-release", "--skip-format", "--output", str(output)])
+        with contextlib.ExitStack() as stack:
+            for name in ("find_cmake", "find_ctest", "run_build_tests", "run_protocol_smoke"):
+                stack.enter_context(patch.object(mt, name))
+            stack.enter_context(patch.object(mt, "find_default_nnue", return_value=None))
+            stack.enter_context(patch.object(mt.subprocess, "run"))
+            stack.enter_context(patch.object(mt, "build_configuration", return_value="Release"))
+            stack.enter_context(patch.object(mt, "built_engine_path", return_value=self.root / "engine"))
+            stack.enter_context(patch.object(mt, "build_record", return_value={"engine_isa": "AVX512VNNI"}))
+            stack.enter_context(patch.object(mt, "run_builtin_bench_once",
+                                            return_value={"nnue_info": "no (AVX2/FMA native (VNNI off))"}))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            with self.assertRaisesRegex(ValueError, "differs from build record"):
+                mt.cmd_verify(args)
+        self.assertFalse(output.exists(), "verify must not publish a passing mismatched report")
 
     def test_multi_config_tests_and_binary_follow_build_preset(self):
         preset = "debug"
