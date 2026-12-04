@@ -17,6 +17,9 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "search.h"
+
+#include <array>
+#include <cmath>
 #include "engine.h"
 #include "nnue.h"
 #include "threads.h"
@@ -47,17 +50,34 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 	return VALUE_ZERO;
 }
 
-static int staticEval(const Position& pos, const SearchParams& params) {
-	if (Nnue::enabled())
-		return std::clamp(int(Nnue::evaluate(pos) * params.nnueValueScale / 100), -VALUE_MATE_IN_MAX_PLY + 1,
-						  VALUE_MATE_IN_MAX_PLY - 1);
-	Piece us = pos.side_to_move();
-	const StateInfo& st = pos.st();
-	const int evalP1 = (st.valueP1 + pos.prevst().valueP1) / 2;
+// Freestyle margin curve from Rapfi. Momoku's NNUE score uses a 200-point
+// logistic scale, so the signed win/loss rate is tanh(score / 400).
+static int classicalMargin(int score) {
+	static const auto margins = [] {
+		std::array<int, 6001> table{};
+		for (size_t i = 0; i < table.size(); ++i) {
+			const double x = 1.22 * std::tanh(double(i) / 400.0);
+			table[i] = int(351.0 * std::exp(-std::pow(x * x, 3.04)));
+		}
+		return table;
+	}();
+	return margins[std::abs(score)];
+}
 
-	if (evalP1 == 0)
-		return 1;
-	return us == P1 ? evalP1 : -evalP1;
+static int staticEval(const Position& pos, const SearchParams& params,
+					  Value alpha = -VALUE_INFINITE, Value beta = VALUE_INFINITE) {
+	const int evalP1 = (pos.st().valueP1 + pos.prevst().valueP1) / 2;
+	const int classical = evalP1 == 0 ? 1 : pos.side_to_move() == P1 ? evalP1 : -evalP1;
+	if (!Nnue::enabled())
+		return classical;
+
+	const int estimate = std::clamp(classical, -6000, 6000);
+	const int margin = classicalMargin(estimate);
+	if (estimate < alpha - margin || estimate > beta + margin)
+		return estimate;
+
+	return std::clamp(int(Nnue::evaluate(pos) * params.nnueValueScale / 100), -VALUE_MATE_IN_MAX_PLY + 1,
+					  VALUE_MATE_IN_MAX_PLY - 1);
 }
 
 static constexpr int statBonus(Depth d, const SearchParams& params) {
@@ -482,12 +502,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 			goto moves_loop;
 	} else if (ttHit) {
 		// Never assume anything about values stored in TT
-		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
+		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params, alpha, beta);
 		// ttValue can be used as a better position evaluation
 		if (is_valid(ttData.value) && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
 			eval = ttData.value;
 	} else {
-		ss->staticEval = eval = staticEval(pos, params);
+		ss->staticEval = eval = staticEval(pos, params, alpha, beta);
 		// Static evaluation is saved as it was before adjustment by correction history
 		ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE, eval, tt.generation());
 	}
@@ -798,7 +818,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 	// max ply
 	if (ss->ply >= MAX_PLY)
-		return staticEval(pos, params);
+		return staticEval(pos, params, alpha, beta);
 
 	// mate distance pruning
 	alpha = std::max(mated_in(ss->ply), alpha);
@@ -830,13 +850,13 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	} else {
 		if (ttHit) {
 			// Never assume anything about values stored in TT
-			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
+			ss->staticEval = bestValue = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params, alpha, beta);
 
 			// ttValue can be used as a better position evaluation (~7 Elo)
 			if (is_valid(ttData.value) && (ttData.bound & (ttData.value > bestValue ? BOUND_LOWER : BOUND_UPPER)))
 				bestValue = ttData.value;
 		} else {
-			ss->staticEval = bestValue = staticEval(pos, params);
+			ss->staticEval = bestValue = staticEval(pos, params, alpha, beta);
 		}
 
 		// Stand pat. Return immediately if static value is at least beta
