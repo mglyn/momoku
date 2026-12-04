@@ -198,6 +198,9 @@ class Worker {
 	int selDepth;
 
 	SearchParams params;
+#ifdef MOMOKU_RAPFI_NNUE
+	std::unique_ptr<Nnue::Evaluator> evaluator;
+#endif
 	Position rootPos;
 	std::vector<RootMove> rootMoves;
 	Depth rootDepth, completedDepth;
@@ -221,6 +224,8 @@ class Worker {
 
   public:
 	Worker(SharedState&, std::unique_ptr<ISearchManager>, size_t);
+	~Worker();
+	void set_position(const Position& position);
 
 	// Called at instantiation to initialize reductions tables.
 	// Reset histories, usually before a new game.

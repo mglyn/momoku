@@ -100,6 +100,12 @@ void Accumulator::initIndexTable()
 }
 Accumulator::Accumulator(const Weight &w)
 {
+    clear(w);
+}
+
+void Accumulator::clear(const Weight &w)
+{
+    currentVersion = 0;
     for (int i = 0; i < boardSize; ++i)
         groupIndex[i] = i / 5;
     versionChangeNumTable[0] = {cells, outerCells};

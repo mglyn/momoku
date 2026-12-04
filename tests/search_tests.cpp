@@ -9,7 +9,7 @@
 #include "move.h"
 #include "nnue.h"
 #ifdef MOMOKU_RAPFI_NNUE
-#include "nnue/move_cache.h"
+#include "nnue/evaluator.h"
 #include <future>
 #include <tuple>
 #endif
@@ -43,6 +43,11 @@ class EngineTestAccess {
 			for (Square move : moves)
 				position.make_move(move);
 
+#ifdef MOMOKU_RAPFI_NNUE
+			std::unique_ptr<Nnue::Evaluator> evaluator;
+			Nnue::refreshEvaluator(evaluator);
+			position.bindEvaluator(evaluator.get());
+#endif
 			constexpr int STACK_PREFIX = 7;
 			constexpr int STACK_SUFFIX = 2;
 			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
@@ -107,23 +112,23 @@ void test_nnue_branch_and_sparse_policy(const char* path) {
 }
 void test_nnue_move_cache(const char* path) {
 	Nnue::MoveCache cache;
-	cache.valid = true;
 	const Square center(7, 7);
 	cache.record(center, P1, false);
 	cache.record(center, P1, true);
-	check(cache.count[P1] == 0 && cache.count[P2] == 0, "move/undo was not cancelled");
+	check(cache.pending[P1].size() == 0 && cache.pending[P2].size() == 0, "move/undo was not cancelled");
 	cache.record(center, P1, false);
-	cache.count[P1] = 0; // P1 evaluated, P2 still has a pending move.
+	cache.pending[P1].clear(); // P1 evaluated, P2 still has a pending move.
 	cache.record(center, P1, true);
-	check(cache.count[P1] == 1 && cache.count[P2] == 0, "perspective queues were not independent");
+	check(cache.pending[P1].size() == 1 && cache.pending[P2].size() == 0, "perspective queues were not independent");
 	cache.record(center, P1, false);
-	check(cache.count[P1] == 0 && cache.count[P2] == 1, "undo/replay was not cancelled");
-	cache.count[P1] = cache.count[P2] = 0;
+	check(cache.pending[P1].size() == 0 && cache.pending[P2].size() == 1, "undo/replay was not cancelled");
+	cache.pending[P1].clear();
+	cache.pending[P2].clear();
 	for (int ply = 224; ply >= 0; --ply)
 		cache.record(Square(ply % 15, ply / 15), static_cast<Piece>(ply & 1), true);
 	for (int ply = 0; ply < 225; ++ply)
 		cache.record(Square((ply + 1) % 15, ply / 15), static_cast<Piece>(ply & 1), false);
-	check(cache.count[P1] == 450 && cache.count[P2] == 450, "full branch transition overflowed");
+	check(cache.pending[P1].size() == 450 && cache.pending[P2].size() == 450, "full branch transition overflowed");
 
 	std::string error;
 	check(Nnue::load(path, error), error);
@@ -141,7 +146,7 @@ void test_nnue_move_cache(const char* path) {
 			std::array<float, 4> policy;
 			const int value = Nnue::evaluate(fresh, wdl.data());
 			Nnue::evaluatePolicy(fresh, candidates.data(), candidates.size(), policy.data());
-			check(Nnue::evaluate(tracked) == value, "another thread borrowed the active move cache");
+			check(Nnue::evaluate(tracked) == value, "sequential read from another thread changed the evaluation");
 			return std::make_tuple(value, wdl, policy);
 		});
 		auto [value, wdl, policy] = future.get();
@@ -149,7 +154,9 @@ void test_nnue_move_cache(const char* path) {
 			  "queued NNUE differs from independent full replay");
 	};
 	{
-		Nnue::SearchSession session(tracked);
+		std::unique_ptr<Nnue::Evaluator> evaluator;
+		Nnue::refreshEvaluator(evaluator);
+		tracked.bindEvaluator(evaluator.get());
 		verify();
 		for (const auto& moves :
 			 std::vector<std::vector<int>>{{0}, {0, 224, 112, 1}, {0, 224, 111}, {14, 210}, {}, {14}}) {
@@ -174,18 +181,58 @@ void test_nnue_move_cache(const char* path) {
 		other.make_move(Square(8, 8));
 		tracked = other;
 		verify();
-		(void)Nnue::evaluate(other); // Evaluating another board must invalidate pending state.
+		Position copy(tracked);
+		check(!copy.nnueEvaluator(), "position copy borrowed another board's evaluator");
+		std::unique_ptr<Nnue::Evaluator> otherEvaluator;
+		Nnue::refreshEvaluator(otherEvaluator);
+		other.bindEvaluator(otherEvaluator.get());
+		other.make_move(Square(9, 8));
+		(void)Nnue::evaluate(other); // Another board must not affect this evaluator.
+		verify();
+		other.undo();
+		other.bindEvaluator(nullptr);
+		// Leave many updates pending between evaluations, including at board
+		// edges and with different flush schedules for the two perspectives.
+		uint32_t random = 0x19A20;
+		for (int step = 0; step < 600; ++step) {
+			random = random * 1664525U + 1013904223U;
+			if (tracked.cntMove() && (tracked.full() || (random % 4 == 0)))
+				tracked.undo();
+			else {
+				int cell = (random >> 8) % MAX_MOVE;
+				while (tracked[Square(cell % 15, cell / 15)] != Empty)
+					cell = (cell + 1) % MAX_MOVE;
+				tracked.make_move(Square(cell % 15, cell / 15));
+			}
+			if (step % 7 == 0)
+				(void)Nnue::evaluate(tracked);
+			if (step % 19 == 0)
+				verify();
+		}
 		verify();
 		check(Nnue::load(path, error), error);
+		tracked.bindEvaluator(nullptr);
+		Nnue::refreshEvaluator(evaluator);
+		tracked.bindEvaluator(evaluator.get());
 		verify();
 		check(Nnue::load("default", error), error);
+		tracked.bindEvaluator(nullptr);
+		Nnue::refreshEvaluator(evaluator);
+		check(!evaluator, "disabled evaluator was retained");
 		check(Nnue::load(path, error), error);
+		tracked.bindEvaluator(nullptr);
+		Nnue::refreshEvaluator(evaluator);
+		tracked.bindEvaluator(evaluator.get());
 		verify();
+		tracked.bindEvaluator(nullptr);
 	}
 	verify();
 	{
-		Nnue::SearchSession session(tracked);
+		std::unique_ptr<Nnue::Evaluator> evaluator;
+		Nnue::refreshEvaluator(evaluator);
+		tracked.bindEvaluator(evaluator.get());
 		verify();
+		tracked.bindEvaluator(nullptr);
 	}
 }
 

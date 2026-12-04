@@ -67,6 +67,7 @@ static_assert(offsetof(ValueSumType, group) % 64 == 0);
 class Accumulator {
   public:
 	explicit Accumulator(const Weight& w);
+	void clear(const Weight& w);
 	void move(const Weight& w, int pieceColor, int x, int y);
 	void undo() {
 		assert(currentVersion > 0);

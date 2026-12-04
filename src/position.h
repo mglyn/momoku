@@ -31,8 +31,6 @@
 class PositionTestAccess;
 #ifdef MOMOKU_RAPFI_NNUE
 namespace Nnue {
-struct MoveCache;
-class SearchSession;
 class Evaluator;
 } // namespace Nnue
 #endif
@@ -91,9 +89,7 @@ struct StateInfo {
 
 class Position {
 #ifdef MOMOKU_RAPFI_NNUE
-	friend class Nnue::SearchSession;
-	friend class Nnue::Evaluator;
-	Nnue::MoveCache* nnueMoves = nullptr;
+	Nnue::Evaluator* evaluator = nullptr;
 #endif
 	friend class PositionTestAccess;
 
@@ -118,6 +114,13 @@ class Position {
 	StateInfo* _st;
 
   public:
+#ifdef MOMOKU_RAPFI_NNUE
+	// Copies are unbound. Assignment preserves and resynchronizes this board's evaluator.
+	void bindEvaluator(Nnue::Evaluator* next);
+	Nnue::Evaluator* nnueEvaluator() const {
+		return evaluator;
+	}
+#endif
 	Position(int gameSize = RULE_BOARD_SIZE);
 	Position(const Position&);
 	Position& operator=(const Position&);

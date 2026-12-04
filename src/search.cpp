@@ -20,7 +20,7 @@
 #include "engine.h"
 #include "nnue.h"
 #ifdef MOMOKU_RAPFI_NNUE
-#include "nnue/move_cache.h"
+#include "nnue/evaluator.h"
 #endif
 #include "threads.h"
 #include "tt.h"
@@ -92,6 +92,19 @@ Worker::Worker(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, siz
 	  threadIdx(threadId), manager(std::move(sm)), options(sharedState.options), threads(sharedState.threads),
 	  tt(sharedState.tt) {
 	clear();
+}
+
+Worker::~Worker() = default;
+
+void Worker::set_position(const Position& position) {
+#ifdef MOMOKU_RAPFI_NNUE
+	rootPos.bindEvaluator(nullptr);
+	Nnue::refreshEvaluator(evaluator);
+#endif
+	rootPos = position;
+#ifdef MOMOKU_RAPFI_NNUE
+	rootPos.bindEvaluator(evaluator.get());
+#endif
 }
 
 void Worker::start_searching() {
@@ -170,9 +183,6 @@ Depth Worker::pick_next_depth(int lastDepth) {
 // repeatedly with increasing depth until the allocated thinking time has been
 // consumed, the user stops the search, or the maximum search depth is reached.
 void Worker::iterative_deepening() {
-#ifdef MOMOKU_RAPFI_NNUE
-	Nnue::SearchSession nnueSession(rootPos);
-#endif
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
