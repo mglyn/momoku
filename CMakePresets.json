@@ -180,6 +180,26 @@
                 "BUILD_TESTING": "ON",
                 "MOMOKU_BUILD_LABEL": "linux-asan-ubsan"
             }
+        },
+        {
+            "name": "linux-nnue-avx2vnni",
+            "displayName": "NNUE AVX2VNNI (Ninja + GCC/Clang + LTO)",
+            "inherits": "linux-nnue-avx2",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx2vnni",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "AVX2VNNI",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-avx2vnni-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-avx2vnniint8",
+            "displayName": "NNUE AVX2VNNIINT8 (Ninja + GCC/Clang + LTO)",
+            "inherits": "linux-nnue-avx2",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx2vnniint8",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "AVX2VNNIINT8",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-avx2vnniint8-lto"
+            }
         }
     ],
     "buildPresets": [
@@ -258,6 +278,14 @@
             "name": "linux-asan-build",
             "displayName": "Build Linux ASan+UBSan",
             "configurePreset": "linux-asan"
+        },
+        {
+            "name": "linux-nnue-avx2vnni-build",
+            "configurePreset": "linux-nnue-avx2vnni"
+        },
+        {
+            "name": "linux-nnue-avx2vnniint8-build",
+            "configurePreset": "linux-nnue-avx2vnniint8"
         }
     ]
 }

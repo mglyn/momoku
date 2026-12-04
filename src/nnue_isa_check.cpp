@@ -30,9 +30,25 @@ const char* Nnue::isa() {
 #if !defined(SIMDE_X86_AVX2_NATIVE) || !defined(SIMDE_X86_FMA_NATIVE)
 #error "AVX2 NNUE requires native SIMDe AVX2/FMA"
 #endif
+#if defined(USE_VNNI_INT8)
+#if !defined(__AVXVNNIINT8__) || !defined(__AVXVNNI__)
+#error "AVX2VNNIINT8 NNUE requires native AVX-VNNI and AVX-VNNI-INT8"
+#endif
+const char* Nnue::isa() {
+	return "AVX2VNNIINT8 AVX2/FMA/AVX-VNNI/AVX-VNNI-INT8 native";
+}
+#elif defined(USE_VNNI)
+#if !defined(__AVXVNNI__)
+#error "AVX2VNNI NNUE requires native AVX-VNNI"
+#endif
+const char* Nnue::isa() {
+	return "AVX2VNNI AVX2/FMA/AVX-VNNI native";
+}
+#else
 const char* Nnue::isa() {
 	return "AVX2/FMA native (VNNI off)";
 }
+#endif
 #else
 #if !defined(SIMDE_X86_SSSE3_NATIVE) || !defined(SIMDE_X86_SSE4_1_NATIVE)
 #error "SSE NNUE requires native SIMDe SSSE3/SSE4.1"
