@@ -904,6 +904,9 @@ namespace detail {
         /// Compute 4-element dot product of [i8x16] and [i8x16] then accumulate into [i32x4].
         static FORCE_INLINE void dot4_i8i8_accum(R &acc, R a, R b)
         {
+#if defined(USE_VNNI_INT8)
+            acc = _mm_dpbssd_epi32(acc, a, b);
+#else
             const R highest_bit = simde_mm_set1_epi8(0x80);
 
             R msb  = simde_mm_and_si128(a, highest_bit);
@@ -931,6 +934,7 @@ namespace detail {
             // Place value of the MSB was negative
             R product0 = simde_mm_sub_epi32(low7, msb);
             acc        = simde_mm_add_epi32(acc, product0);
+#endif
         }
     };
 
@@ -965,6 +969,9 @@ namespace detail {
         /// Compute 4-element dot product of [i8x32] and [i8x32] then accumulate into [i32x8].
         static FORCE_INLINE void dot4_i8i8_accum(R &acc, R a, R b)
         {
+#if defined(USE_VNNI_INT8)
+            acc = _mm256_dpbssd_epi32(acc, a, b);
+#else
             const R highest_bit = simde_mm256_set1_epi8(0x80);
 
             R msb  = simde_mm256_and_si256(a, highest_bit);
@@ -992,6 +999,7 @@ namespace detail {
             // Place value of the MSB was negative
             R product0 = simde_mm256_sub_epi32(low7, msb);
             acc        = simde_mm256_add_epi32(acc, product0);
+#endif
         }
     };
 

@@ -2561,7 +2561,7 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         derived = summarize_bench_pairs(ab.get("samples"))
     except (KeyError, TypeError, ValueError) as exc:
         return errors + [f"insufficient bench evidence: {exc}"]
-    isa_names = {"AVX2": "AVX2/FMA", "AVX512": "AVX512", "AVX512VNNI": "AVX512VNNI",
+    isa_names = {"AVX2VNNI": "AVX2VNNI", "AVX2VNNIINT8": "AVX2VNNIINT8", "AVX2": "AVX2/FMA", "AVX512": "AVX512", "AVX512VNNI": "AVX512VNNI",
                  "SSE": "SSE4.1", "disabled": "disabled"}
     for side, record, commit in (("base", base, base_commit), ("cand", cand, cand_commit)):
         if not record:
@@ -2857,7 +2857,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--allow-openings", action="store_true")
     pp.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
     pp.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
-                    choices=("SSE", "AVX2", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
+                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
     pp.set_defaults(func=cmd_pr_check)
 
     pmb = sub.add_parser("make-private-book", help="Generate maintainer-only private blind-test opening book outside repo")
@@ -2904,7 +2904,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--output", default=None)
     pr.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
     pr.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
-                    choices=("SSE", "AVX2", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
+                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
     pr.add_argument("--verify-report", type=Path, help="Candidate verification record for prebuilt binaries")
     pr.set_defaults(func=cmd_review_pr)
 
