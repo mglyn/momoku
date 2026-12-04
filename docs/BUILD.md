@@ -35,12 +35,16 @@ cmake --build --preset release-build
 
 `MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），编译期校验原生 SIMDe 宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
 
+权重测试路径也可通过 `-DMOMOKU_NNUE_TEST_WEIGHT=/path/to/weight` 指定。留空允许无权重构建；显式指定不存在的路径或目录会在配置阶段报错。重新配置已有构建目录时，可传 `-DMOMOKU_NNUE_TEST_WEIGHT=` 清除缓存中的权重路径。
+
+每个构建目录独占其 `bin/<configuration>/` 产物，避免不同预设、编译器或 native/LTO 设置互相覆盖。脚本应读取该目录的 `engine-path-Release.txt`（Debug 对应 `engine-path-Debug.txt`）定位引擎；旧的 `build/nnue/` 产物不会更新，不应再用于发布或测试。
+
 ## 启动引擎
 
 在仓库根目录运行编译出的引擎。例如，Linux 的 AVX2 Release 构建可用以下命令启动。输入 `uci` 并回车，引擎会列出支持的选项并返回 `uciok`。
 
 ```bash
-./build/nnue/AVX2/release/momok_0.0.9_nnue_release
+"$(cat build/cmake/linux-nnue-avx2/engine-path-Release.txt)"
 ```
 
 加载 NNUE 权重、摆局和搜索的命令见[引擎协议](PROTOCOL.md)。

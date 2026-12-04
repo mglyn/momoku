@@ -781,18 +781,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     summary["checks"]["ctest"] = "PASS"
     engine_bin = built_engine_path(worktree, preset, configuration)
     summary.update(build_record(worktree, preset, engine_bin, nnue))
-    use_nnue = summary["engine_isa"] != "disabled" and nnue is not None
-    summary["nnue"] = str(nnue) if use_nnue else None
+    weight = verification_weight(summary, nnue)
+    summary["nnue"] = str(weight) if weight else None
 
     print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
-    run_protocol_smoke(engine_bin, nnue if use_nnue else None)
+    run_protocol_smoke(engine_bin, weight)
     summary["checks"]["protocol_smoke"] = "PASS"
 
     print(f"[verify] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
     bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None)
     summary["bench_classical"] = bench_classical
-    if use_nnue:
-        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=nnue)
+    if weight is not None:
+        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight)
         summary["bench_nnue"] = bench_nnue
 
     # 5. Optional ASan + UBSan check on Linux
@@ -2201,6 +2201,11 @@ def run_build_tests(ctest: str, worktree: Path, preset: str, configuration: str)
                    cwd=worktree, check=True)
 
 
+def verification_weight(record: dict[str, Any], weight: Path | None) -> Path | None:
+    """Use the configured engine capability, including historical classical builds."""
+    return weight if record["engine_isa"] != "disabled" else None
+
+
 def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None) -> dict[str, Any]:
     build = worktree / "build" / "cmake" / preset
     configuration = build_configuration(worktree, preset)
@@ -2303,7 +2308,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     if not args.pr and not args.cand_ref and not (args.base_bin and args.cand_bin):
         raise ValueError("Provide --pr <NUM>, --cand-ref <REF>, or both --base-bin and --cand-bin")
 
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
+    nnue = None if args.no_nnue else (Path(args.nnue).resolve() if args.nnue else find_default_nnue())
+    if nnue is not None and not nnue.is_file():
+        raise FileNotFoundError(f"NNUE weight: {nnue}")
     private_book = Path(args.openings).resolve() if args.openings else find_private_openings()
     book_used = private_book if private_book else DEFAULT_LTC_OPENINGS
     book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
@@ -2379,11 +2386,16 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=nnue)
             print(f"[review-pr] Building & testing candidate ({preset})...", flush=True)
             cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=nnue)
-            run_protocol_smoke(cand_bin, nnue if "nnue" in preset else None)
+            base_record = build_record(base_wt, preset, base_bin, nnue)
+            cand_record = build_record(cand_wt, preset, cand_bin, nnue)
+            base_weight = verification_weight(base_record, nnue)
+            cand_weight = verification_weight(cand_record, nnue)
+            if base_weight != cand_weight:
+                raise ValueError("NNUE capability differs between base and candidate; use --no-nnue "
+                                 "for a classical comparison or select a preset supporting NNUE on both")
+            nnue = cand_weight
+            run_protocol_smoke(cand_bin, cand_weight)
             ctest_status = "PASS (ctest + protocol_smoke)"
-            weight = nnue if not args.no_nnue and "nnue" in preset else None
-            base_record = build_record(base_wt, preset, base_bin, weight)
-            cand_record = build_record(cand_wt, preset, cand_bin, weight)
 
         # Paired A/B bench
         ab_json = out_dir / "bench_ab.json"

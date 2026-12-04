@@ -261,6 +261,67 @@ class MatchIntegrityTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             mt.built_engine_path(self.root, preset)
 
+    def test_review_release_uses_actual_capabilities_for_smoke_and_bench(self):
+        weight = self.root / "network.bin"
+        weight.write_bytes(b"local test fixture")
+        sha = "ab" * 20
+        for base_isa, cand_isa, classical in [("SSE", "SSE", False), ("disabled", "disabled", False),
+                                              ("disabled", "SSE", False), ("disabled", "SSE", True)]:
+            with self.subTest(base=base_isa, cand=cand_isa, classical=classical):
+                out = self.root / f"review-{base_isa}-{cand_isa}-{classical}"
+                args = self.parser.parse_args(["review-pr", "--base-ref", sha, "--cand-ref", sha,
+                                               "--preset", "linux-release", "--nnue", str(weight),
+                                               "--bench-rounds", "2", "--output", str(out),
+                                               *(["--no-nnue"] if classical else [])])
+
+                def fake_build(tree, preset, jobs, run_tests, nnue):
+                    isa = base_isa if tree.name == "base" else cand_isa
+                    build = tree / "build" / "cmake" / preset
+                    info = build / "CMakeFiles" / "3.31.6" / "CMakeCXXCompiler.cmake"
+                    info.parent.mkdir(parents=True)
+                    info.write_text('set(CMAKE_CXX_COMPILER_ID "GNU")\nset(CMAKE_CXX_COMPILER_VERSION "13.3")\n')
+                    (tree / "CMakePresets.json").write_text(json.dumps({"buildPresets": [
+                        {"name": f"{preset}-build", "configuration": "Release"}]}))
+                    (build / "CMakeCache.txt").write_text(
+                        "MOMOKU_VERIFY_CMAKE_VERSION:INTERNAL=3.31.6\n" +
+                        ("MOMOKU_RAPFI_NNUE:BOOL=OFF\n" if isa == "disabled" else
+                         "MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=SSE\n"))
+                    binary = tree / "engine"
+                    binary.write_bytes(b"same engine fixture")
+                    return binary
+
+                def fake_bench(binary, **kwargs):
+                    isa = base_isa if binary.parent.name == "base" else cand_isa
+                    expected_weight = weight if isa != "disabled" and not classical else None
+                    self.assertEqual(kwargs["nnue"], expected_weight)
+                    mode = "yes" if expected_weight else "no"
+                    return {"nodes": 100, "nps": 1000, "signature": "0x123", "time_ms": 100,
+                            "nnue_info": f"{mode} ({'SSE4.1 native' if isa == 'SSE' else 'disabled'})"}
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(mt, "_build_worktree", side_effect=fake_build))
+                    smoke = stack.enter_context(patch.object(mt, "run_protocol_smoke"))
+                    bench = stack.enter_context(patch.object(mt, "run_builtin_bench_once", side_effect=fake_bench))
+                    stack.enter_context(patch.object(mt, "find_private_openings", return_value=None))
+                    stack.enter_context(patch.object(mt, "git_rev_short", return_value=sha[:7]))
+                    stack.enter_context(patch.object(mt.subprocess, "check_output",
+                                                    side_effect=lambda cmd, **kw: "" if "diff" in cmd else sha))
+                    stack.enter_context(patch.object(mt.subprocess, "run"))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    if base_isa != cand_isa and not classical:
+                        with self.assertRaisesRegex(ValueError, "NNUE capability differs.*--no-nnue"):
+                            mt.cmd_review_pr(args)
+                        bench.assert_not_called()
+                        smoke.assert_not_called()
+                    else:
+                        self.assertEqual(mt.cmd_review_pr(args), 0)
+                        self.assertEqual(smoke.call_args.args[1],
+                                         weight if cand_isa != "disabled" and not classical else None)
+                        report = json.loads((out / "review.json").read_text())
+                        self.assertNotIn("weights differ", report["reason"])
+                        self.assertEqual(report["bench_ab"]["nnue_sha256"],
+                                         mt.sha256_file(weight) if base_isa != "disabled" and not classical else None)
+
     def test_only_legacy_simplify_can_use_250ms(self):
         cfg = mt.PRESETS["simplify"]
         report = {**cfg, "preset": "simplify", "mode": "movetime", "tc": None, "base_supports_game_clock": False,

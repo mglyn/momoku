@@ -9,17 +9,17 @@
 python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/verify.json
 
 # 2. Stockfish 风格确定性 bench（固定深度输出总节点数与签名）
-python3 scripts/momoku_tune.py bench --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+python3 scripts/momoku_tune.py bench --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 
 # 3. 成对交替 A/B 测速（纯性能优化 [perf] 必须保证 bench 签名一致且 NPS 为正）
-python3 scripts/momoku_tune.py bench-ab --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+python3 scripts/momoku_tune.py bench-ab --base /tmp/base_bin --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 
 # 4. SPSA 自动参数调优（支持 pruning / ordering / aspiration / nnue 分类或任意参数子集，仅用 STC 集）
-python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
+python3 scripts/momoku_tune.py spsa --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
 
 # 5. 两阶段 Pentanomial SPRT 对局验证（与 Stockfish Fishtest 对齐的棋钟：STC 10+0.1 -> 严格留出 LTC 60+0.6，按本机 NPS 自动缩放时控）
-python3 scripts/momoku_tune.py match --preset stc --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/stc
-python3 scripts/momoku_tune.py match --preset ltc --base /tmp/base_bin --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --output /tmp/ltc
+python3 scripts/momoku_tune.py match --preset stc --base /tmp/base_bin --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --output /tmp/stc
+python3 scripts/momoku_tune.py match --preset ltc --base /tmp/base_bin --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --output /tmp/ltc
 
 # 5b. 独立审计（逐局按原始落子重新裁判、重算 Pentanomial/LLR/Elo、校验种子开局排程与停止规则，固定节点模式下抽样用同一哈希二进制重下对局）
 python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
