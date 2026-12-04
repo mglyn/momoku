@@ -11,16 +11,16 @@ All cross-platform verification, benchmarking, Pentanomial SPRT matching, SPSA t
 python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/verify.json
 
 # 2. Deterministic Stockfish-style bench signature (fixed depth 12)
-python3 scripts/momoku_tune.py bench --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+python3 scripts/momoku_tune.py bench --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 
 # 3. Paired alternating A/B speed test (for [perf] patches)
-python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/bench_ab.json
+python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/bench_ab.json
 
 # 4. Stage 1 STC Pentanomial SPRT [0, +20] on stc_tune_256.json, fishtest clock 10+0.1 (auto-scaled by NPS)
-python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/stc
+python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/stc
 
 # 5. Stage 2 LTC Pentanomial SPRT [0, +15] on HELD-OUT ltc_validate_256.json, fishtest clock 60+0.6
-python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
+python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
 
 # 5b. Independent audit of a match directory: re-judges every game from raw moves, re-derives the
 #     pentanomial/LLR/Elo, checks the seeded opening schedule & stopping rule, and (fixed-node only)
@@ -30,13 +30,13 @@ python3 scripts/momoku_tune.py verify-games --dir /tmp/stc --replay 16
 #     15x15 replay of every game (opt in to a separate live renderer with --live-report).
 
 # 6. SPSA parameter tuning (always on STC book, NEVER on LTC book)
-python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
+python3 scripts/momoku_tune.py spsa --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
 
 # 7. Check PR guardrails & generate Stockfish-style PR description
 python3 scripts/momoku_tune.py pr-check --base-ref origin/master --verify-report /tmp/verify.json --stc-report /tmp/stc/report.json --ltc-report /tmp/ltc/report.json --output /tmp/pr_body.md
 ```
 
-Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passing `--nnue` repeatedly. On Windows, use `--preset nnue-avx2` (or `release` for classical).
+Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passing `--nnue` repeatedly. On Windows, use `--preset nnue-avx2` (or `release` for SSE4.1). All presets include NNUE; classical evaluation is selected at runtime by leaving weights unloaded or setting `NNUEFile` to `<internal>`.
 
 ## What You Can Optimize
 
@@ -78,7 +78,7 @@ only report once every required SPRT has **reached a bound**.
    git fetch origin && git worktree add /tmp/momoku-base origin/master
    (cd /tmp/momoku-base && cmake --preset linux-nnue-avx2 && cmake --build --preset linux-nnue-avx2-build -j)
    ```
-   Build the candidate from the branch the same way (`build/nnue/AVX2/release/momok_*_nnue_release`).
+   Build the candidate from the branch the same way (`build/cmake/linux-nnue-avx2/bin/release/momok_*_nnue_release`).
 2. **Classify the change with the bench signature** (`bench --depth 12` with NNUE, base vs cand):
    - identical signature -> *no functional change*: run `bench-ab --rounds 9`; a `[perf]` PR needs a median
      NPS gain >= +1.5%. If the change also touched protocol / time handling, add step 4's `simplify` gate.

@@ -13,7 +13,6 @@
 #include <mutex>
 #include <stdexcept>
 
-#ifdef MOMOKU_RAPFI_NNUE
 #include "nnue/nnue_accumulator.h"
 #include <cmath>
 
@@ -85,24 +84,12 @@ int extractMoves(const Position& pos, int* outMoves) {
 }
 
 } // namespace
-#endif
 
 bool Nnue::enabled() {
-#ifdef MOMOKU_RAPFI_NNUE
 	return active.load(std::memory_order_acquire);
-#else
-	return false;
-#endif
 }
-
-#ifndef MOMOKU_RAPFI_NNUE
-const char* Nnue::isa() {
-	return "disabled";
-}
-#endif
 
 bool Nnue::load(const std::string& path, std::string& error) {
-#ifdef MOMOKU_RAPFI_NNUE
 	try {
 		std::lock_guard<std::mutex> lock(loadMutex);
 		if (path == "<internal>" || path == "default") {
@@ -122,15 +109,9 @@ bool Nnue::load(const std::string& path, std::string& error) {
 		error = e.what();
 		return false;
 	}
-#else
-	(void)path;
-	error = "Rebuild with MOMOKU_RAPFI_NNUE=ON to load Rapfi weights";
-	return false;
-#endif
 }
 
 int Nnue::evaluate(const Position& pos, float* wdl) {
-#ifdef MOMOKU_RAPFI_NNUE
 	int moves[MAX_MOVE];
 	const int count = extractMoves(pos, moves);
 	auto& evaluator = threadEvaluator();
@@ -151,15 +132,9 @@ int Nnue::evaluate(const Position& pos, float* wdl) {
 	const float rate = (win - loss + 1.0f) * 0.5f;
 	const int raw = static_cast<int>(std::clamp(200.0f * std::log(rate / (1.0f - rate)), -6000.0f, 6000.0f));
 	return std::clamp(raw, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
-#else
-	(void)pos;
-	(void)wdl;
-	throw std::runtime_error("NNUE is disabled");
-#endif
 }
 
 bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int count, float* outScores) {
-#ifdef MOMOKU_RAPFI_NNUE
 	if (!enabled() || count <= 0)
 		return false;
 	int moves[MAX_MOVE];
@@ -170,11 +145,4 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 	auto& evaluator = threadEvaluator();
 	evaluator.sync(moves, moveCount).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
 	return true;
-#else
-	(void)pos;
-	(void)candidates;
-	(void)count;
-	(void)outScores;
-	return false;
-#endif
 }

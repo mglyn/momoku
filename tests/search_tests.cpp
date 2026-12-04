@@ -8,12 +8,10 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
-#ifdef MOMOKU_RAPFI_NNUE
-#include <future>
-#include <tuple>
-#endif
 #include "time_management.h"
 #include "tt.h"
+#include <future>
+#include <tuple>
 
 #include <algorithm>
 #include <array>
@@ -71,7 +69,6 @@ void check(bool condition, std::string_view message) {
 		throw std::runtime_error(std::string(message));
 }
 
-#ifdef MOMOKU_RAPFI_NNUE
 void test_nnue_branch_and_sparse_policy(const char* path) {
 	std::string error;
 	check(Nnue::load(path, error), error);
@@ -104,7 +101,6 @@ void test_nnue_branch_and_sparse_policy(const char* path) {
 		}
 	}
 }
-#endif
 
 std::string square_name(Square square) {
 	return std::to_string(square.x()) + ',' + std::to_string(square.y());
@@ -612,6 +608,31 @@ void test_clock_time_management_budget() {
 	check(tm.optimum() == 0 && tm.maximum() == 0, "movetime searches must not use clock management");
 }
 
+constexpr bool matches_nnue_isa(std::string_view expected, std::string_view actual) {
+	if (expected == "AVX2")
+		expected = "AVX2/FMA";
+	else if (expected == "SSE")
+		expected = "SSE4.1";
+	return !expected.empty() && actual.substr(0, actual.find_first_of(" \t\r\n")) == expected;
+}
+
+void test_nnue_isa_identity() {
+	constexpr std::array<std::string_view, 6> configured{"SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"};
+	constexpr std::array<std::string_view, 6> reported{"SSE4.1", "AVX2/FMA", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"};
+	for (size_t expected = 0; expected < configured.size(); ++expected) {
+		for (size_t actual = 0; actual < reported.size(); ++actual) {
+			const bool same = expected == actual;
+			check(matches_nnue_isa(configured[expected], reported[actual]) == same, "NNUE ISA identities must match exactly");
+			check(matches_nnue_isa(configured[expected], std::string(reported[actual]) + " static") == same,
+			      "NNUE ISA metadata must not change the first-token comparison");
+		}
+	}
+	check(matches_nnue_isa("AVX2/FMA", "AVX2/FMA\tstatic"), "normalized ISA names must match");
+	check(!matches_nnue_isa("AVX2", "AVX2/FMA-extra"), "ISA suffixes must not match");
+	check(!matches_nnue_isa("AVX2", ""), "missing ISA must not match");
+	check(!matches_nnue_isa("", ""), "empty ISA must not match");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -622,6 +643,7 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 
 int main(int argc, char** argv) {
 	try {
+		run_test("nnue_isa_identity", test_nnue_isa_identity);
 		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
 		run_test("transposition_table_probe_and_cluster", test_transposition_table_probe_and_cluster);
@@ -641,12 +663,10 @@ int main(int argc, char** argv) {
 		if (argc > 1) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
-#ifdef MOMOKU_RAPFI_NNUE
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
-#endif
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
-				check(std::string_view(Nnue::isa()).starts_with(argv[2]), "NNUE kernel does not match configured ISA");
+				check(matches_nnue_isa(argv[2], Nnue::isa()), "NNUE kernel does not match configured ISA");
 			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
 				harness.configure("NNUEPruning", profile);
 				for (size_t scale : {size_t(100), size_t(192)}) {

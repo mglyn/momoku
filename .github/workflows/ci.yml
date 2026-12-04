@@ -65,29 +65,66 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Configure & Build Release
         env:
+          CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
           CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
         run: |
           cmake --preset linux-release
           cmake --build --preset linux-release-build -j "$(nproc)"
       - name: Run CTest
         run: ctest --test-dir build/cmake/linux-release --output-on-failure
+      - name: Check isolated build outputs and explicit weight paths
+        if: matrix.compiler == 'gcc'
+        run: python3 tests/build_contract.py --jobs 4
       - name: Protocol Smoke & Deterministic Bench
         run: |
-          BIN="$(ls build/release/momok_*_alpha_release | head -n 1)"
+          BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"
           python3 scripts/momoku_tune.py bench --engine "$BIN" --depth 10
           python3 -c "from pathlib import Path; import scripts.momoku_tune as m; m.run_protocol_smoke(Path('$BIN'))"
 
   linux-nnue-build:
-    name: Linux NNUE AVX2 (compile only)
-    runs-on: ubuntu-latest
+    name: Linux NNUE (${{ matrix.isa }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        isa: [avx2, avx2vnni, avx2vnniint8]
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      NNUE_PRESET: linux-nnue-${{ matrix.isa }}
+      NNUE_ISA: ${{ matrix.isa }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
-      - name: Build NNUE engine
+      - name: Install Ninja and GCC 14
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-14
+      - name: Compile NNUE engine and native SIMD regression tests
         run: |
-          cmake --preset linux-nnue-avx2 -DBUILD_TESTING=OFF
-          cmake --build --preset linux-nnue-avx2-build --target momoku --parallel
+          cmake --preset "$NNUE_PRESET" -DBUILD_TESTING=ON
+          cmake --build --preset "$NNUE_PRESET-build" --target momoku momoku_nnue_simd_tests --parallel 2
+      - name: Run SIMD tests when the runner supports the selected ISA
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+
+          required = {"avx2", "fma"}
+          isa = os.environ["NNUE_ISA"]
+          if isa in {"avx2vnni", "avx2vnniint8"}:
+              required.add("avx_vnni")
+          if isa == "avx2vnniint8":
+              required.add("avx_vnni_int8")
+          cpus = [set(line.split(":", 1)[1].split())
+                  for line in Path("/proc/cpuinfo").read_text().splitlines()
+                  if line.startswith("flags")]
+          if cpus and all(required <= flags for flags in cpus):
+              subprocess.run(["ctest", "--test-dir", "build/cmake/" + os.environ["NNUE_PRESET"],
+                              "-R", r"^momoku\.nnue\.simd$", "--parallel", "1",
+                              "--output-on-failure"], check=True)
+          else:
+              print(f"::notice::{isa} compiled; native execution skipped: runner lacks {sorted(required)}")
+          PY
 
   linux-sanitizers:
     name: Linux ASan + UBSan

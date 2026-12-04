@@ -20,8 +20,8 @@
         },
         {
             "name": "release",
-            "displayName": "Release - MSVC 2022 portable (x64)",
-            "description": "Canonical distributable release build.",
+            "displayName": "Release - MSVC 2022 SSE4.1 (x64)",
+            "description": "Canonical distributable release build with SSE4.1 NNUE kernels.",
             "inherits": "vs2022-x64",
             "binaryDir": "${sourceDir}/build/cmake/release",
             "cacheVariables": {
@@ -31,7 +31,7 @@
         },
         {
             "name": "bench",
-            "displayName": "Benchmark - MSVC 2022 portable (x64)",
+            "displayName": "Benchmark - MSVC 2022 SSE4.1 (x64)",
             "description": "Canonical local benchmark build; matches the portable release toolchain.",
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/bench",
@@ -82,7 +82,6 @@
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/nnue-avx2",
             "cacheVariables": {
-                "MOMOKU_RAPFI_NNUE": "ON",
                 "MOMOKU_NNUE_ISA": "AVX2",
                 "MOMOKU_BUILD_BENCH": "ON",
                 "MOMOKU_BUILD_LABEL": "nnue-avx2-lto"
@@ -111,7 +110,7 @@
         {
             "name": "linux-release",
             "displayName": "Linux Release (Ninja + LTO)",
-            "description": "Linux portable classical release build with tests and bench.",
+            "description": "Linux SSE4.1 NNUE release build with tests and bench.",
             "inherits": "linux-base",
             "binaryDir": "${sourceDir}/build/cmake/linux-release",
             "cacheVariables": {
@@ -129,7 +128,6 @@
             "inherits": "linux-release",
             "binaryDir": "${sourceDir}/build/cmake/linux-nnue-sse",
             "cacheVariables": {
-                "MOMOKU_RAPFI_NNUE": "ON",
                 "MOMOKU_NNUE_ISA": "SSE",
                 "MOMOKU_BUILD_LABEL": "linux-nnue-sse-lto"
             }
@@ -141,7 +139,6 @@
             "inherits": "linux-release",
             "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx2",
             "cacheVariables": {
-                "MOMOKU_RAPFI_NNUE": "ON",
                 "MOMOKU_NNUE_ISA": "AVX2",
                 "MOMOKU_BUILD_LABEL": "linux-nnue-avx2-lto"
             }
@@ -153,7 +150,6 @@
             "inherits": "linux-release",
             "binaryDir": "${sourceDir}/build/cmake/linux-nnue-avx512",
             "cacheVariables": {
-                "MOMOKU_RAPFI_NNUE": "ON",
                 "MOMOKU_NNUE_ISA": "AVX512",
                 "MOMOKU_BUILD_LABEL": "linux-nnue-avx512-lto"
             }
