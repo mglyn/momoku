@@ -19,6 +19,9 @@
 #include "search.h"
 #include "engine.h"
 #include "nnue.h"
+#ifdef MOMOKU_RAPFI_NNUE
+#include "nnue/move_cache.h"
+#endif
 #include "threads.h"
 #include "tt.h"
 
@@ -167,6 +170,9 @@ Depth Worker::pick_next_depth(int lastDepth) {
 // repeatedly with increasing depth until the allocated thinking time has been
 // consumed, the user stops the search, or the maximum search depth is reached.
 void Worker::iterative_deepening() {
+#ifdef MOMOKU_RAPFI_NNUE
+	Nnue::SearchSession nnueSession(rootPos);
+#endif
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 

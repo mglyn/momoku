@@ -29,6 +29,13 @@
 #include "eval.h"
 
 class PositionTestAccess;
+#ifdef MOMOKU_RAPFI_NNUE
+namespace Nnue {
+struct MoveCache;
+class SearchSession;
+class Evaluator;
+} // namespace Nnue
+#endif
 
 struct Range {
 	int x1 = 32, y1 = 32, x2 = -1, y2 = -1;
@@ -83,6 +90,11 @@ struct StateInfo {
 };
 
 class Position {
+#ifdef MOMOKU_RAPFI_NNUE
+	friend class Nnue::SearchSession;
+	friend class Nnue::Evaluator;
+	Nnue::MoveCache* nnueMoves = nullptr;
+#endif
 	friend class PositionTestAccess;
 
 	int _gameSize;

@@ -17,6 +17,10 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "position.h"
+#ifdef MOMOKU_RAPFI_NNUE
+#include "nnue/move_cache.h"
+#endif
+
 #include "misc.h"
 
 #include <cstring>
@@ -200,6 +204,10 @@ Position& Position::operator=(const Position& cpos) {
 	if (this == &cpos)
 		return *this;
 
+#ifdef MOMOKU_RAPFI_NNUE
+	if (nnueMoves)
+		nnueMoves->valid = false;
+#endif
 	if (_gameSize != cpos._gameSize) {
 		delete[] moveRestore;
 		delete[] _st;
@@ -265,6 +273,10 @@ void Position::make_move(Square sq) {
 	MoveRestore& restore = moveRestore[_cntMove];
 	int restoreIndex = 0;
 
+#ifdef MOMOKU_RAPFI_NNUE
+	if (nnueMoves)
+		nnueMoves->record(sq, _side_to_move, false);
+#endif
 	_cntMove++;
 
 	StateInfo& st = _st[_cntMove];
@@ -359,6 +371,10 @@ void Position::undo() {
 	content[sq] = Empty;
 	xor2Bits(static_cast<PieceCode>(_side_to_move + 1), sq);
 
+#ifdef MOMOKU_RAPFI_NNUE
+	if (nnueMoves)
+		nnueMoves->record(sq, _side_to_move, true);
+#endif
 	_cntMove--;
 
 	const MoveRestore& restore = moveRestore[_cntMove];

@@ -9,6 +9,7 @@
 #include "move.h"
 #include "nnue.h"
 #ifdef MOMOKU_RAPFI_NNUE
+#include "nnue/move_cache.h"
 #include <future>
 #include <tuple>
 #endif
@@ -104,6 +105,89 @@ void test_nnue_branch_and_sparse_policy(const char* path) {
 		}
 	}
 }
+void test_nnue_move_cache(const char* path) {
+	Nnue::MoveCache cache;
+	cache.valid = true;
+	const Square center(7, 7);
+	cache.record(center, P1, false);
+	cache.record(center, P1, true);
+	check(cache.count[P1] == 0 && cache.count[P2] == 0, "move/undo was not cancelled");
+	cache.record(center, P1, false);
+	cache.count[P1] = 0; // P1 evaluated, P2 still has a pending move.
+	cache.record(center, P1, true);
+	check(cache.count[P1] == 1 && cache.count[P2] == 0, "perspective queues were not independent");
+	cache.record(center, P1, false);
+	check(cache.count[P1] == 0 && cache.count[P2] == 1, "undo/replay was not cancelled");
+	cache.count[P1] = cache.count[P2] = 0;
+	for (int ply = 224; ply >= 0; --ply)
+		cache.record(Square(ply % 15, ply / 15), static_cast<Piece>(ply & 1), true);
+	for (int ply = 0; ply < 225; ++ply)
+		cache.record(Square((ply + 1) % 15, ply / 15), static_cast<Piece>(ply & 1), false);
+	check(cache.count[P1] == 450 && cache.count[P2] == 450, "full branch transition overflowed");
+
+	std::string error;
+	check(Nnue::load(path, error), error);
+	Position tracked;
+	auto verify = [&] {
+		std::array<float, 3> actualWdl;
+		std::array<float, 4> actualPolicy;
+		const std::array<Square, 4> candidates{Square(13, 14), Square(8, 0), Square(0, 1), Square(8, 0)};
+		check(Nnue::evaluatePolicy(tracked, candidates.data(), candidates.size(), actualPolicy.data()),
+			  "queued policy disabled");
+		const int actualValue = Nnue::evaluate(tracked, actualWdl.data());
+		auto future = std::async(std::launch::async, [&] {
+			Position fresh(tracked);
+			std::array<float, 3> wdl;
+			std::array<float, 4> policy;
+			const int value = Nnue::evaluate(fresh, wdl.data());
+			Nnue::evaluatePolicy(fresh, candidates.data(), candidates.size(), policy.data());
+			return std::make_tuple(value, wdl, policy);
+		});
+		auto [value, wdl, policy] = future.get();
+		check(actualValue == value && actualWdl == wdl && actualPolicy == policy,
+			  "queued NNUE differs from independent full replay");
+	};
+	{
+		Nnue::SearchSession session(tracked);
+		verify();
+		for (const auto& moves :
+			 std::vector<std::vector<int>>{{0}, {0, 224, 112, 1}, {0, 224, 111}, {14, 210}, {}, {14}}) {
+			int common = 0;
+			while (common < tracked.cntMove() && common < int(moves.size()) &&
+				   tracked.moveAt(common) == Square(moves[common] % 15, moves[common] / 15))
+				++common;
+			while (tracked.cntMove() > common)
+				tracked.undo();
+			for (int ply = common; ply < int(moves.size()); ++ply)
+				tracked.make_move(Square(moves[ply] % 15, moves[ply] / 15));
+			verify();
+			if (tracked.cntMove()) {
+				Square last = tracked.moveAt(tracked.cntMove() - 1);
+				tracked.undo();
+				tracked.make_move(last);
+				verify();
+			}
+		}
+		Position other;
+		other.make_move(center);
+		other.make_move(Square(8, 8));
+		tracked = other;
+		verify();
+		(void)Nnue::evaluate(other); // Evaluating another board must invalidate pending state.
+		verify();
+		check(Nnue::load(path, error), error);
+		verify();
+		check(Nnue::load("default", error), error);
+		check(Nnue::load(path, error), error);
+		verify();
+	}
+	verify();
+	{
+		Nnue::SearchSession session(tracked);
+		verify();
+	}
+}
+
 #endif
 
 std::string square_name(Square square) {
@@ -643,6 +727,7 @@ int main(int argc, char** argv) {
 			check(Nnue::load(argv[1], error), error);
 #ifdef MOMOKU_RAPFI_NNUE
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
+			run_test("nnue_move_cache", [&] { test_nnue_move_cache(argv[1]); });
 #endif
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)

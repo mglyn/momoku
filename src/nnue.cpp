@@ -14,10 +14,14 @@
 #include <stdexcept>
 
 #ifdef MOMOKU_RAPFI_NNUE
+#include "nnue/move_cache.h"
 #include "nnue/nnue_accumulator.h"
 #include <cmath>
 
+namespace Nnue {
 namespace {
+thread_local MoveCache* activeCache = nullptr;
+} // namespace
 
 using Momoku::NNUE::Accumulator;
 using Momoku::NNUE::loadNetwork;
@@ -25,7 +29,8 @@ using Momoku::NNUE::Weight;
 
 // Each perspective remembers the position it last evaluated. On a search
 // branch, rewind to the common prefix and transform just the new stones.
-struct Evaluator {
+class Evaluator {
+  public:
 	std::shared_ptr<const Weight> weight;
 	Accumulator accumulators[2];
 	int moves[2][225];
@@ -34,6 +39,60 @@ struct Evaluator {
 	explicit Evaluator(const char* path)
 		: weight(loadNetwork(path)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
 
+	Accumulator& sync(const Position& pos) {
+		const Piece side = pos.side_to_move();
+		if (auto* cache = pos.nnueMoves) {
+			if (!cache->valid) {
+				// Reconcile once when a search begins, or after a position
+				// assignment / an evaluation of another board on this thread.
+				for (Piece perspective : {P1, P2}) {
+					cache->count[perspective] = 0;
+					int common = 0;
+					while (common < std::min(pos.cntMove(), lengths[perspective])) {
+						const Square sq = pos.moveAt(common);
+						if (moves[perspective][common] != sq.y() * RULE_BOARD_SIZE + sq.x())
+							break;
+						++common;
+					}
+					for (int ply = lengths[perspective]; ply > common; --ply) {
+						const int cell = moves[perspective][ply - 1];
+						const Square sq(cell % RULE_BOARD_SIZE, cell / RULE_BOARD_SIZE);
+						cache->enqueue(perspective,
+									   {static_cast<uint16_t>(sq._sq), static_cast<uint8_t>((ply - 1) & 1), true});
+					}
+					for (int ply = common; ply < pos.cntMove(); ++ply)
+						cache->enqueue(perspective, {static_cast<uint16_t>(pos.moveAt(ply)._sq),
+													 static_cast<uint8_t>(ply & 1), false});
+				}
+				cache->valid = true;
+			}
+			auto& acc = accumulators[side];
+			for (int i = 0; i < cache->count[side]; ++i) {
+				const auto change = cache->pending[side][i];
+				if (change.undo) {
+					acc.undo();
+					--lengths[side];
+				} else {
+					const Square sq(change.square);
+					acc.move(*weight, change.color ^ side, sq.x(), sq.y());
+					moves[side][lengths[side]++] = sq.y() * RULE_BOARD_SIZE + sq.x();
+				}
+			}
+			cache->count[side] = 0;
+			return acc;
+		}
+		if (activeCache)
+			activeCache->valid = false;
+		int target[MAX_MOVE];
+		const int count = pos.cntMove();
+		for (int i = 0; i < count; ++i) {
+			const Square sq = pos.moveAt(i);
+			target[i] = sq.y() * RULE_BOARD_SIZE + sq.x();
+		}
+		return sync(target, count);
+	}
+
+  private:
 	Accumulator& sync(const int* target, int count) {
 		int side = count & 1;
 		auto& acc = accumulators[side];
@@ -52,6 +111,7 @@ struct Evaluator {
 	}
 };
 
+namespace {
 std::mutex loadMutex;
 std::unique_ptr<Evaluator> anchor;
 std::string weightPath;
@@ -70,21 +130,30 @@ Evaluator& threadEvaluator() {
 			localPath = weightPath;
 		}
 		evaluator = std::make_unique<Evaluator>(localPath.c_str());
+		if (activeCache)
+			activeCache->valid = false;
 		loadedGeneration = currentGen;
 	}
 	return *evaluator;
 }
 
-int extractMoves(const Position& pos, int* outMoves) {
-	const int count = pos.cntMove();
-	for (int i = 0; i < count; ++i) {
-		const Square sq = pos.moveAt(i);
-		outMoves[i] = sq.y() * RULE_BOARD_SIZE + sq.x();
+} // namespace
+
+SearchSession::SearchSession(Position& pos) : position(pos) {
+	assert(!activeCache && !position.nnueMoves);
+	if (enabled()) {
+		activeCache = &cache;
+		position.nnueMoves = &cache;
 	}
-	return count;
 }
 
-} // namespace
+SearchSession::~SearchSession() {
+	position.nnueMoves = nullptr;
+	if (activeCache == &cache)
+		activeCache = nullptr;
+}
+
+} // namespace Nnue
 #endif
 
 bool Nnue::enabled() {
@@ -131,10 +200,8 @@ bool Nnue::load(const std::string& path, std::string& error) {
 
 int Nnue::evaluate(const Position& pos, float* wdl) {
 #ifdef MOMOKU_RAPFI_NNUE
-	int moves[MAX_MOVE];
-	const int count = extractMoves(pos, moves);
 	auto& evaluator = threadEvaluator();
-	auto [win, loss, draw] = evaluator.sync(moves, count).evaluateValue(*evaluator.weight);
+	auto [win, loss, draw] = evaluator.sync(pos).evaluateValue(*evaluator.weight);
 	const float peak = std::max({win, loss, draw});
 	win = std::exp(win - peak);
 	loss = std::exp(loss - peak);
@@ -162,13 +229,11 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 #ifdef MOMOKU_RAPFI_NNUE
 	if (!enabled() || count <= 0)
 		return false;
-	int moves[MAX_MOVE];
-	const int moveCount = extractMoves(pos, moves);
 	int candIndices[MAX_MOVE];
 	for (int i = 0; i < count; ++i)
 		candIndices[i] = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
 	auto& evaluator = threadEvaluator();
-	evaluator.sync(moves, moveCount).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
+	evaluator.sync(pos).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
 	return true;
 #else
 	(void)pos;
