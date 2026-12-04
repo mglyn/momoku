@@ -16,7 +16,7 @@ namespace Nnue {
 bool load(const std::string& path, std::string& error);
 bool enabled();
 const char* isa();
-int evaluate(const Position& position);
+int evaluate(const Position& position, float* wdl = nullptr);
 // Evaluates Rapfi NNUE policy logits for the given candidate squares (outScores
 // receives raw float logits, one per candidate). Returns false if NNUE is off.
 bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores);

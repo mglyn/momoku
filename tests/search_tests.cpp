@@ -9,8 +9,8 @@
 #include "move.h"
 #include "nnue.h"
 #ifdef MOMOKU_RAPFI_NNUE
-#include "rapfi_bridge.h"
-#include <memory>
+#include <future>
+#include <tuple>
 #endif
 #include "time_management.h"
 #include "tt.h"
@@ -73,32 +73,35 @@ void check(bool condition, std::string_view message) {
 
 #ifdef MOMOKU_RAPFI_NNUE
 void test_nnue_branch_and_sparse_policy(const char* path) {
-	auto create = [&] {
-		char error[256]{};
-		std::unique_ptr<void, decltype(&momoku_nnue_destroy)> handle(momoku_nnue_create(path, error, sizeof(error)),
-																	 momoku_nnue_destroy);
-		check(bool(handle), error);
-		return handle;
-	};
-	auto incremental = create();
+	std::string error;
+	check(Nnue::load(path, error), error);
 	const std::vector<std::vector<int>> branches{{}, {0}, {0, 224, 112, 1}, {0, 224, 111}, {14, 210}, {}, {14}};
-	const std::array<int, 4> candidates{223, 8, 15, 8};
-	std::array<int, 225> cells;
+	const std::array<Square, 4> candidates{Square(13, 14), Square(8, 0), Square(0, 1), Square(8, 0)};
+	std::array<Square, 225> cells;
 	for (int i = 0; i < 225; ++i)
-		cells[i] = i;
+		cells[i] = Square(i % 15, i / 15);
 	for (const auto& moves : branches) {
-		int ply = static_cast<int>(moves.size());
-		auto fresh = create();
-		std::array<float, 225> dense;
+		Position position(RULE_BOARD_SIZE);
+		for (int cell : moves)
+			position.make_move(cells[cell]);
 		std::array<float, 4> sparse;
-		std::array<float, 3> actualWdl, expectedWdl;
-		momoku_nnue_policy(incremental.get(), moves.data(), ply, candidates.data(), candidates.size(), sparse.data());
-		int actual = momoku_nnue_probe(incremental.get(), moves.data(), ply, actualWdl.data());
-		int expected = momoku_nnue_probe(fresh.get(), moves.data(), ply, expectedWdl.data());
-		check(actual == expected && actualWdl == expectedWdl, "incremental NNUE differs from fresh replay");
-		momoku_nnue_policy(fresh.get(), moves.data(), ply, cells.data(), cells.size(), dense.data());
-		for (size_t i = 0; i < candidates.size(); ++i)
-			check(sparse[i] == dense[candidates[i]], "sparse NNUE policy score or order differs");
+		std::array<float, 3> actualWdl;
+		Nnue::evaluatePolicy(position, candidates.data(), candidates.size(), sparse.data());
+		int actual = Nnue::evaluate(position, actualWdl.data());
+		// A fresh thread owns a fresh evaluator, providing an independent full replay.
+		auto expected = std::async(std::launch::async, [&] {
+							std::array<float, 225> dense;
+							std::array<float, 3> wdl;
+							int value = Nnue::evaluate(position, wdl.data());
+							Nnue::evaluatePolicy(position, cells.data(), cells.size(), dense.data());
+							return std::make_tuple(value, wdl, dense);
+						}).get();
+		check(actual == std::get<0>(expected) && actualWdl == std::get<1>(expected),
+			  "incremental NNUE differs from fresh replay");
+		for (size_t i = 0; i < candidates.size(); ++i) {
+			int cell = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
+			check(sparse[i] == std::get<2>(expected)[cell], "sparse NNUE policy score or order differs");
+		}
 	}
 }
 #endif
