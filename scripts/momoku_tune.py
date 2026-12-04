@@ -2431,7 +2431,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 min_pairs=args.min_pairs,
                 openings=str(book_used),
                 nnue=str(nnue) if (nnue and not args.no_nnue) else None,
-                no_nnue=args.no_nnue,
+                # Preserve the resolved mode: a legacy classical build may have
+                # discarded an environment weight even without --no-nnue.
+                no_nnue=nnue is None,
                 hash_mb=args.hash_mb,
                 workers=args.workers,
                 watchdog=120.0,
@@ -2596,7 +2598,10 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         if isa_comparison is not None:
             if weight is None or isa_comparison != isas or isas[0] == isas[1]:
                 errors.append("declared ISA comparison differs from verified NNUE builds")
-        elif isas[0] != isas[1]:
+        # A historical classical-only build can be compared with an unloaded
+        # NNUE build. Every sample still has to match its own verified ISA and
+        # the classical mode above; compiler/settings checks remain unchanged.
+        elif isas[0] != isas[1] and not (weight is None and "disabled" in isas):
             errors.append("different ISA builds require --isa-comparison BASE_ISA CAND_ISA")
     for key, value in derived.items():
         if ab.get(key) != value:
