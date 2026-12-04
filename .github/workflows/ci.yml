@@ -72,6 +72,9 @@ jobs:
           cmake --build --preset linux-release-build -j "$(nproc)"
       - name: Run CTest
         run: ctest --test-dir build/cmake/linux-release --output-on-failure
+      - name: Check isolated build outputs and explicit weight paths
+        if: matrix.compiler == 'gcc'
+        run: python3 tests/build_contract.py --jobs 4
       - name: Protocol Smoke & Deterministic Bench
         run: |
           BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"

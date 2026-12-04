@@ -21,8 +21,8 @@
   ```bash
   # 交替成对测速（要求 non_functional_identical == true 且中位 NPS 增益 >= +1.5%）
   python3 scripts/momoku_tune.py bench-ab \
-    --base /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
-    --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+    --base /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
+    --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
     --rounds 9 --depth 14 --output /tmp/bench_ab.json
   ```
 
@@ -50,7 +50,7 @@
 **自动化参数调优（SPSA，仅限 STC 开局库）**：
 ```bash
 python3 scripts/momoku_tune.py spsa \
-  --engine /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+  --engine /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --category pruning \
   --mode nodes --nodes 12000 \
   --iterations 40 --pairs-per-iter 12 \
@@ -137,8 +137,8 @@ git fetch origin && git worktree add /tmp/momoku-base origin/master
 
 # 1. 快速消融初筛（STC 库，5+0.05 棋钟，48 并发约 40–60 秒）
 python3 scripts/momoku_tune.py match --preset quick --mode clock --no-tc-scaling \
-  --base /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
-  --cand /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+  --base /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
+  --cand /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --cand-opt NNUEPolicyWeight=250 --cand-opt NNUEPolicyMinDepth=8 \
   --max-pairs 64 --workers 48 --output /tmp/exp/quick
 
@@ -147,14 +147,14 @@ python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /
 
 # 3. Stage 1：正式 STC 棋钟 SPRT（10+0.1，自动按 NPS 缩放，跑到触界）
 python3 scripts/momoku_tune.py match --preset stc \
-  --base /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
-  --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+  --base /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
+  --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --workers 48 --output /tmp/exp/stc
 
 # 4. Stage 2：留出 LTC 棋钟 SPRT（60+0.6，严格留出集，跑到触界）
 python3 scripts/momoku_tune.py match --preset ltc \
-  --base /tmp/momoku-base/build/nnue/AVX2/release/momok_0.0.9_nnue_release \
-  --cand build/nnue/AVX2/release/momok_0.0.9_nnue_release \
+  --base /tmp/momoku-base/build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
+  --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --workers 48 --output /tmp/exp/ltc
 
 # 5. 检查审计与交互式报告（浏览器打开 report.html 查看 LLR/Elo 曲线与 WW/LL 棋谱回放）

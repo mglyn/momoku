@@ -133,8 +133,6 @@ if(MOMOKU_BUILD_BENCH)
     target_link_libraries(momoku_bench PRIVATE momoku_core)
 endif()
 
-# Keep distributable engine artifacts outside generator-specific CMake trees.
-set(MOMOKU_ARTIFACT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build")
 # Keep ISA-specific inference kernels in their own compilation target.
 set(MOMOKU_NNUE_STATIC_LINK ON CACHE INTERNAL "NNUE is linked into every executable")
 enable_language(C)
@@ -201,6 +199,10 @@ if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 target_link_libraries(momoku_core PUBLIC momoku_nnue)
 set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
+if(NOT "${MOMOKU_NNUE_TEST_WEIGHT}" STREQUAL "" AND
+   (NOT EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}" OR IS_DIRECTORY "${MOMOKU_NNUE_TEST_WEIGHT}"))
+    message(FATAL_ERROR "MOMOKU_NNUE_TEST_WEIGHT must name an existing file: '${MOMOKU_NNUE_TEST_WEIGHT}'")
+endif()
 if(BUILD_TESTING)
     add_executable(momoku_weight_stream_tests tests/weight_stream_tests.cpp src/nnue/weight_stream.cpp)
     target_include_directories(momoku_weight_stream_tests PRIVATE src)
@@ -210,16 +212,12 @@ endif()
 if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
     add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_ISA}")
 endif()
+# Each build tree owns its outputs, including different compilers and native/IPO
+# settings with the same NNUE ISA. Consumers use engine-path-<Config>.txt.
 set_target_properties(momoku PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/release"
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/debug"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<LOWER_CASE:$<CONFIG>>"
     OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_nnue_release"
     OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_nnue_debug")
-if(NOT MOMOKU_NNUE_ISA STREQUAL "SSE")
-    set_target_properties(momoku PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/release"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/debug")
-endif()
 
 if(BUILD_TESTING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
