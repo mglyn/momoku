@@ -36,7 +36,7 @@ python3 scripts/momoku_tune.py spsa --engine build/nnue/AVX2/release/momok_0.0.9
 python3 scripts/momoku_tune.py pr-check --base-ref origin/master --verify-report /tmp/verify.json --stc-report /tmp/stc/report.json --ltc-report /tmp/ltc/report.json --output /tmp/pr_body.md
 ```
 
-Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passing `--nnue` repeatedly. On Windows, use `--preset nnue-avx2` (or `release` for classical).
+Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passing `--nnue` repeatedly. On Windows, use `--preset nnue-avx2` (or `release` for SSE4.1). All presets include NNUE; classical evaluation is selected at runtime by leaving weights unloaded or setting `NNUEFile` to `<internal>`.
 
 ## What You Can Optimize
 

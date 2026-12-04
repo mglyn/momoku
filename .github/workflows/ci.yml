@@ -73,7 +73,7 @@ jobs:
         run: ctest --test-dir build/cmake/linux-release --output-on-failure
       - name: Protocol Smoke & Deterministic Bench
         run: |
-          BIN="$(ls build/release/momok_*_alpha_release | head -n 1)"
+          BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"
           python3 scripts/momoku_tune.py bench --engine "$BIN" --depth 10
           python3 -c "from pathlib import Path; import scripts.momoku_tune as m; m.run_protocol_smoke(Path('$BIN'))"
 

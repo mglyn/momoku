@@ -225,6 +225,22 @@ class MatchIntegrityTests(unittest.TestCase):
                     record = mt.build_record(self.root, preset, binary, None)
                     self.assertEqual(record["build_settings"]["CMAKE_CXX_COMPILER_ID"], expected)
 
+            # Default/debug presets now contain NNUE too. Record the actual
+            # target configuration, including when an old OFF cache entry remains.
+            header = cache.read_text()
+            configurations = [
+                ("", "disabled"),
+                ("MOMOKU_RAPFI_NNUE:BOOL=ON\nMOMOKU_NNUE_ISA:STRING=AVX2\n", "AVX2"),
+                ("MOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\nMOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
+                ("MOMOKU_RAPFI_NNUE:BOOL=OFF\nMOMOKU_NNUE_STATIC_LINK:INTERNAL=ON\n"
+                 "MOMOKU_NNUE_ISA:STRING=SSE\n", "SSE"),
+            ]
+            for config, expected in configurations:
+                with self.subTest(config=config):
+                    cache.write_text(header + config)
+                    record = mt.build_record(self.root, preset, binary, None)
+                    self.assertEqual(record["engine_isa"], expected)
+
     def test_multi_config_tests_and_binary_follow_build_preset(self):
         preset = "debug"
         (self.root/"CMakePresets.json").write_text(json.dumps({"buildPresets": [
