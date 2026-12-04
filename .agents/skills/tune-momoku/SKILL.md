@@ -19,12 +19,12 @@ Use this skill whenever asked to tune parameters (pruning thresholds, move order
 
 ## Step 1: Freeze Baseline Binary & Signature
 
-Build the unmodified baseline and copy its binary + shared library to `/tmp/momoku-base/` so `base` and `cand` can be compared fairly even after you edit `src/`:
+Build the unmodified baseline and copy its binary to `/tmp/momoku-base/` so `base` and `cand` can be compared fairly even after you edit `src/`:
 
 ```bash
 python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --output /tmp/momoku-base/verify.json
 mkdir -p /tmp/momoku-base
-cp build/nnue/AVX2/release/momok_*_nnue_release build/nnue/AVX2/release/libmomoku_rapfi.so /tmp/momoku-base/
+cp build/nnue/AVX2/release/momok_*_nnue_release /tmp/momoku-base/
 ```
 Record the baseline binary path (`/tmp/momoku-base/momok_0.0.9_nnue_release`) and its exact `bench_nnue` node count and signature.
 

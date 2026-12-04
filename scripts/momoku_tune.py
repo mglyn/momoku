@@ -2218,6 +2218,7 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
         "configuration": configuration,
         "build_settings": {**toolchain, **settings},
         "engine_isa": cache["MOMOKU_NNUE_ISA"] if cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1") else "disabled",
+        "nnue_static_link": cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON",
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
         "nnue_sha256": sha256_file(weight) if weight else None,
     }
@@ -2552,7 +2553,8 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         bridge = record.get("engine_bridge_sha256")
         isa = record.get("engine_isa")
         if (f"{side}_bridge_sha256" not in ab or "engine_bridge_sha256" not in record
-                or ab[f"{side}_bridge_sha256"] != bridge or (isa != "disabled" and not re.fullmatch(hash_pattern, str(bridge)))):
+                or ab[f"{side}_bridge_sha256"] != bridge or (isa != "disabled" and not (bridge is None and record.get("nnue_static_link") is True)
+                    and not re.fullmatch(hash_pattern, str(bridge)))):
             errors.append(f"missing or mismatched {side} bridge provenance")
         if "nnue_sha256" not in record or weight != record["nnue_sha256"]:
             errors.append(f"{side} verification and benchmark weights differ")

@@ -17,6 +17,7 @@
  */
 
 #include "nnue_accumulator.h"
+#include "../common.h"
 #include "layers/linear.h"
 #include "layers/activation.h"
 
@@ -152,7 +153,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
     return {layer3i32[0] * scale, layer3i32[1] * scale, layer3i32[2] * scale};
 }
 
-void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int count, float *scores) const
+void Accumulator::evaluatePolicy(const Weight &w, const Square *candidates, int count, float *scores) const
 {
     const auto &valueSum = valueSumTable[currentVersion];
     const auto &bucket   = w.buckets[0];
@@ -190,8 +191,7 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
 
     const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
     for (int i = 0; i < count; ++i) {
-        const int cell = candidates[i];
-        const int outerIdx = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
+        const int outerIdx = (candidates[i].y() + 1) * outerBoardSize + candidates[i].x() + 1;
         // Get mapConv index of current version at this point
         int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
 

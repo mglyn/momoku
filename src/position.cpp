@@ -200,6 +200,9 @@ Position& Position::operator=(const Position& cpos) {
 	if (this == &cpos)
 		return *this;
 
+#ifdef MOMOKU_RAPFI_NNUE
+	nnuePrefix[P1] = nnuePrefix[P2] = 0;
+#endif
 	if (_gameSize != cpos._gameSize) {
 		delete[] moveRestore;
 		delete[] _st;
@@ -360,6 +363,10 @@ void Position::undo() {
 	xor2Bits(static_cast<PieceCode>(_side_to_move + 1), sq);
 
 	_cntMove--;
+#ifdef MOMOKU_RAPFI_NNUE
+	for (int& prefix : nnuePrefix)
+		prefix = std::min(prefix, _cntMove);
+#endif
 
 	const MoveRestore& restore = moveRestore[_cntMove];
 	for (int i = 0; i < count; ++i) {

@@ -23,6 +23,8 @@
 
 #include <array>
 
+struct Square;
+
 namespace Momoku::NNUE {
 /// Power3[i] = 3^i, used to compose base-3 line-shape codes.
 inline constexpr auto Power3 = []() {
@@ -73,7 +75,7 @@ class Accumulator {
 		--currentVersion;
 	}
 	std::tuple<float, float, float> evaluateValue(const Weight& w) const;
-	void evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores) const;
+	void evaluatePolicy(const Weight& w, const Square* candidates, int count, float* scores) const;
 
   private:
 	static constexpr int boardSize = 15;

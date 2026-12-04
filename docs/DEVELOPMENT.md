@@ -4,7 +4,7 @@
 
 - `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、候选点、单线模式及增量统计。
 - `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
-- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：线程级 NNUE 求值器、共享库接口与原生 SIMD 校验。
+- `src/nnue.*` / `src/nnue_isa_check.cpp`：局面增量 NNUE 求值器与原生 SIMD 校验。
 - `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` 读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
 - `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
 - `src/move.*`：强制手（含精确 T4H3 防守）、候选点生成、历史/反手/Policy/NNUE Policy 排序。

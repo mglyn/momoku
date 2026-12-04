@@ -54,7 +54,7 @@ Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passin
    - Killer moves / Continuation History / Gravity history tuning
    - Threat-aware extensions (single-reply / forcing threat extensions) & refined VCF/qsearch
    - MovePicker candidate maintenance or staged tactical/quiet generation
-4. **Pure Speed / NPS Optimizations** (`src/position.cpp`, `src/move.cpp`, `src/tt.cpp`, `src/rapfi_bridge.cpp`):
+4. **Pure Speed / NPS Optimizations** (`src/position.cpp`, `src/move.cpp`, `src/tt.cpp`, `src/nnue.cpp`):
    - Must keep `bench` node count and signature strictly identical (`No functional change`).
 
 ## Stockfish-Style Verification Gates (Mandatory for PRs)

@@ -27,6 +27,8 @@
 #include <queue>
 
 #include "eval.h"
+#include "nnue.h"
+#include "nnue.h"
 
 class PositionTestAccess;
 
@@ -85,11 +87,18 @@ struct StateInfo {
 class Position {
 	friend class PositionTestAccess;
 
+#ifdef MOMOKU_RAPFI_NNUE
+	friend class Nnue::Evaluator;
+	mutable std::unique_ptr<Nnue::Evaluator, Nnue::EvaluatorDeleter> nnueEvaluator;
+	// The existing move journal queues forward moves. Undo invalidates only its suffix.
+	mutable int nnuePrefix[SIDE_NUM]{};
+#endif
+
 	int _gameSize;
 	int _cntMove;
 	Piece _side_to_move;
 
-	uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
+	uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 浣庝綅->楂樹綅
 	uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
 	uint64_t codeMain[2 * BOARD_LENGTH - 1] = {}; // x = y
 	uint64_t codeVice[2 * BOARD_LENGTH - 1] = {}; // x = -y

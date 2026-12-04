@@ -13,7 +13,7 @@
 **目标**：在不改变搜索树结果（`bench` 节点数与签名完全一致，即 **NFC / No Functional Change**）的前提下提升每秒搜索节点数（NPS），让同等时间下搜得更深。
 
 - **核心热路径文件**：
-  - [src/rapfi_bridge.cpp](../src/rapfi_bridge.cpp) / [src/nnue.cpp](../src/nnue.cpp)：NNUE 占总耗时约 70%–80%。已落地 PR #1（移除冗余 `Board::move/undo`，实测 `+7.7%` NPS）。后续可探索：增量 `beforeMove/afterUndo` 直接挂钩 `Position::make_move/undo`（省去每次 `extractMoves` + `syncMoves` 线性扫描）。
+- [src/nnue.cpp](../src/nnue.cpp) 使用当前搜索局面的落子记录增量同步两个视角的累加器。
   - [src/position.cpp](../src/position.cpp)：落子/悔棋四方向单线棋型更新与候选点维护。
   - [src/move.cpp](../src/move.cpp)：`MovePicker` 延迟生成与增量选点（避免在早期就对全部候选点排序）。
   - [src/tt.cpp](../src/tt.cpp)：置换表探测与写回对齐（注意已验证子表预取在 `bench/experiments.md` 中无效，不要重复踩坑）。
@@ -172,7 +172,7 @@ python3 scripts/momoku_tune.py pr-check --base-ref origin/master \
 
 ## 三、完整实战案例：启用高层 NNUE Policy 选点排序
 
-1. **提出假设**：Momoku 已在 `src/rapfi_bridge.cpp` 实现了 Mix9SVQ `evaluatePolicy`，但默认关闭（`NNUEPolicyWeight = 0, NNUEPolicyMinDepth = 4`）。低深度（`depth >= 4`）启用会拖累 NPS，但若将阈值提高到高层子树（`depth >= 8`），只需极少量 Policy 调用即可大幅改善前几层的着法排序。
+1. **提出假设**：Momoku 已在 `src/nnue.cpp` 实现了 Mix9SVQ `evaluatePolicy`，但默认关闭（`NNUEPolicyWeight = 0, NNUEPolicyMinDepth = 4`）。低深度（`depth >= 4`）启用会拖累 NPS，但若将阈值提高到高层子树（`depth >= 8`），只需极少量 Policy 调用即可大幅改善前几层的着法排序。
 2. **快速消融（新 STC 库，`clock 5+0.05`，64 对上限）**：
    - `d=10, w=150`：`H1_ACCEPTED`，`+105.3 ± 57.4 Elo`，`ptnml [2, 2, 27, 4, 16]`
    - `d=8, w=120`：`H1_ACCEPTED`，`+81.9 ± 50.0 Elo`，`ptnml [2, 2, 32, 5, 13]`
