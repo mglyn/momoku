@@ -65,6 +65,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang
       - name: Configure & Build Release
         env:
+          CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
           CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
         run: |
           cmake --preset linux-release
