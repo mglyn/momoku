@@ -32,6 +32,6 @@ else {
 
 Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset $preset -BuildPreset "$preset-build" -Target 'momoku_bench'
 
-$benchExecutable = Join-Path $projectRoot "build\cmake\$preset\Release\momoku_bench.exe"
+$benchExecutable = (Get-Content -Raw (Join-Path $projectRoot "build\cmake\$preset\bench-path-Release.txt")).Trim()
 & $benchExecutable --samples $Samples --scale $Scale --search-time-ms $SearchTimeMs --cpu $Cpu
 exit $LASTEXITCODE

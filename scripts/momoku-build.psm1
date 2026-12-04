@@ -6,22 +6,7 @@ function Find-MomokuCMake {
         return $fromPath.Source
     }
 
-    $relativePath = 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-    $vswherePaths = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'),
-        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe')
-    ) | Where-Object { Test-Path -LiteralPath $_ }
-    foreach ($vswhere in $vswherePaths) {
-        $installationPath = (& $vswhere -latest -products * -property installationPath).Trim()
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($installationPath)) {
-            $candidate = Join-Path $installationPath $relativePath
-            if (Test-Path -LiteralPath $candidate) {
-                return $candidate
-            }
-        }
-    }
-
-    throw 'CMake was not found. Install CMake or the Visual Studio C++ workload.'
+    throw 'CMake was not found. Add CMake, Ninja and MinGW-w64 GCC to PATH.'
 }
 
 function Find-MomokuCTest {

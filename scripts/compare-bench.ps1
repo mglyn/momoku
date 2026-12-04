@@ -58,8 +58,8 @@ if ($BaselinePreset -eq $CandidatePreset) {
 Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset $BaselinePreset -BuildPreset "$BaselinePreset-build" -Target 'momoku_bench'
 Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset $CandidatePreset -BuildPreset "$CandidatePreset-build" -Target 'momoku_bench'
 
-$baselineExecutable = Join-Path $projectRoot "build\cmake\$BaselinePreset\Release\momoku_bench.exe"
-$candidateExecutable = Join-Path $projectRoot "build\cmake\$CandidatePreset\Release\momoku_bench.exe"
+$baselineExecutable = (Get-Content -Raw (Join-Path $projectRoot "build\cmake\$BaselinePreset\bench-path-Release.txt")).Trim()
+$candidateExecutable = (Get-Content -Raw (Join-Path $projectRoot "build\cmake\$CandidatePreset\bench-path-Release.txt")).Trim()
 foreach ($executable in @($baselineExecutable, $candidateExecutable)) {
     if (-not (Test-Path -LiteralPath $executable)) {
         throw "Benchmark executable was not produced: $executable"

@@ -80,11 +80,6 @@ jobs:
       - name: Check isolated build outputs and explicit weight paths
         if: matrix.compiler == 'gcc'
         run: python3 tests/build_contract.py --jobs 4
-      - name: Compile CPU probe for MinGW (GNU-style Windows target)
-        if: matrix.compiler == 'gcc'
-        run: |
-          sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
-          x86_64-w64-mingw32-g++-posix -std=c++20 -D_M_X64=100 -fsyntax-only cmake/cpu_features.cpp
       - name: Protocol Smoke & Deterministic Bench
         run: |
           BIN="$(cat build/cmake/linux-release/engine-path-Release.txt)"
@@ -148,46 +143,3 @@ jobs:
           cmake --preset linux-asan
           cmake --build --preset linux-asan-build -j "$(nproc)"
           ctest --test-dir build/cmake/linux-asan --output-on-failure
-
-  windows-msvc:
-    name: Windows MSVC Release
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - name: Select Visual Studio 2022 bundled CMake
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $install = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-          if (!$install) { throw "VS 2022 CMake component missing" }
-          $bin = Join-Path $install 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
-          & "$bin\cmake.exe" --version
-          $bin >> $env:GITHUB_PATH
-      - name: Verify the candidate with bundled CMake
-        run: |
-          python scripts/momoku_tune.py verify --preset release --jobs 4 --output "$env:RUNNER_TEMP/candidate-release.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $record = Get-Content -Raw "$env:RUNNER_TEMP/candidate-release.json" | ConvertFrom-Json
-          if ($record.git_commit -ne (git rev-parse HEAD) -or $record.configuration -ne 'Release' -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'MSVC') { throw "Wrong candidate build record" }
-      - name: Verify the PR baseline with bundled CMake
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          git worktree add --detach "$env:RUNNER_TEMP/momoku-base" $env:BASE_SHA
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/momoku_tune.py verify --worktree "$env:RUNNER_TEMP/momoku-base" --preset release --jobs 4 --output "$env:RUNNER_TEMP/base.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $record = Get-Content -Raw "$env:RUNNER_TEMP/base.json" | ConvertFrom-Json
-          if ($record.git_commit -ne $env:BASE_SHA -or $record.configuration -ne 'Release' -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'MSVC') { throw "Wrong baseline build record" }
-      - name: Verify native architecture selection
-        run: |
-          python scripts/momoku_tune.py verify --preset native --jobs 2 --output "$env:RUNNER_TEMP/native.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify Debug with an existing Release binary
-        run: |
-          python scripts/momoku_tune.py verify --preset debug --jobs 4 --output "$env:RUNNER_TEMP/candidate.json"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $record = Get-Content -Raw "$env:RUNNER_TEMP/candidate.json" | ConvertFrom-Json
-          if ($record.configuration -ne 'Debug' -or (Split-Path (Split-Path $record.engine_binary) -Leaf) -ne 'debug' -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'MSVC') { throw "Wrong Debug build record" }

@@ -25,28 +25,24 @@ jobs:
           & 7z x $archive "-o$env:RUNNER_TEMP/momoku-toolchain" -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "$env:RUNNER_TEMP/momoku-toolchain/mingw64/bin" >> $env:GITHUB_PATH
-      - name: Select CMake and Ninja
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
-          $install = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-          if (!$install) { throw 'VS 2022 CMake component missing' }
-          "$install/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin" >> $env:GITHUB_PATH
-          "$install/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja" >> $env:GITHUB_PATH
-      - name: Verify portable and native builds
+      - name: Install CMake and Ninja
+        run: python -m pip install cmake==3.31.6 ninja==1.13.0
+      - name: Verify Release, native and Debug builds
         run: |
           g++ --version
-          foreach ($preset in @('mingw-release', 'mingw-native')) {
+          foreach ($preset in @('release', 'native', 'debug')) {
             python scripts/momoku_tune.py verify --preset $preset --jobs 2 --output "$env:RUNNER_TEMP/$preset.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $record = Get-Content -Raw "$env:RUNNER_TEMP/$preset.json" | ConvertFrom-Json
-            if ($record.git_commit -ne (git rev-parse HEAD) -or $record.configuration -ne 'Release' -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'GNU') { throw 'Wrong MinGW build record' }
+            $configuration = if ($preset -eq 'debug') { 'Debug' } else { 'Release' }
+            if ($record.git_commit -ne (git rev-parse HEAD) -or $record.configuration -ne $configuration -or $record.build_settings.CMAKE_CXX_COMPILER_ID -ne 'GNU') { throw 'Wrong MinGW build record' }
             $imports = & objdump -p $record.engine_binary
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ($imports -match 'DLL Name:.*(libgcc|libstdc\+\+|libwinpthread|libatomic)') { throw 'Executable requires a MinGW runtime DLL' }
           }
       - name: Compile AVX-VNNI-INT8 without executing unsupported instructions
         run: |
-          cmake --preset mingw-native -B build/cmake/mingw-int8 -DMOMOKU_NNUE_ISA=AVX2VNNIINT8
+          cmake --preset native -B build/cmake/mingw-int8 -DMOMOKU_NNUE_ISA=AVX2VNNIINT8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build/cmake/mingw-int8 --target momoku momoku_nnue_simd_tests --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -54,6 +50,7 @@ jobs:
         with:
           name: windows-mingw-sse41
           path: |
-            build/cmake/mingw-release/bin/release/*.exe
-            ${{ runner.temp }}/mingw-release.json
-            ${{ runner.temp }}/mingw-native.json
+            build/cmake/release/bin/release/*.exe
+            ${{ runner.temp }}/release.json
+            ${{ runner.temp }}/native.json
+            ${{ runner.temp }}/debug.json
