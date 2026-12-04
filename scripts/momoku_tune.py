@@ -2225,7 +2225,7 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
     build = worktree / "build" / "cmake" / preset
     configuration = build_configuration(worktree, preset)
     cache = dict(re.findall(r"^([A-Za-z_0-9]+):[A-Z_]+=(.*)$", (build / "CMakeCache.txt").read_text(encoding="utf-8"), re.M))
-    # The compiler identification is generator-independent, including MSVC multi-config builds.
+    # The compiler identification is generator-independent, including Ninja Multi-Config builds.
     version = cache["MOMOKU_VERIFY_CMAKE_VERSION"]
     compiler = (build / "CMakeFiles" / version / "CMakeCXXCompiler.cmake").read_text(encoding="utf-8")
     toolchain = dict(re.findall(r'^set\((CMAKE_CXX_COMPILER_(?:ID|VERSION|ARCHITECTURE_ID)) "([^"]*)"\)', compiler, re.M))

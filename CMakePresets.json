@@ -2,28 +2,39 @@
     "version": 8,
     "configurePresets": [
         {
-            "name": "vs2022-x64",
+            "name": "windows-gcc",
             "hidden": true,
-            "generator": "Visual Studio 17 2022",
-            "toolset": "host=x64",
-            "architecture": "x64",
+            "generator": "Ninja",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
             "cacheVariables": {
+                "CMAKE_C_COMPILER": "gcc",
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXE_LINKER_FLAGS": "-static",
                 "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install/${presetName}",
-                "MOMOKU_NNUE_ISA": "SSE"
+                "MOMOKU_NNUE_ISA": "SSE",
+                "MOMOKU_ENABLE_NATIVE": "OFF"
             }
         },
         {
             "name": "debug",
-            "displayName": "Debug - MSVC 2022 (x64)",
+            "displayName": "Debug - MinGW-w64 GCC (x64)",
             "description": "Canonical debug build and regression-test toolchain.",
-            "inherits": "vs2022-x64",
-            "binaryDir": "${sourceDir}/build/cmake/debug"
+            "inherits": "windows-gcc",
+            "binaryDir": "${sourceDir}/build/cmake/debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
         },
         {
             "name": "release",
-            "displayName": "Release - MSVC 2022 SSE4.1 (x64)",
+            "displayName": "Release - MinGW-w64 GCC SSE4.1 (x64)",
             "description": "Canonical distributable release build with SSE4.1 NNUE kernels.",
-            "inherits": "vs2022-x64",
+            "inherits": "windows-gcc",
             "binaryDir": "${sourceDir}/build/cmake/release",
             "cacheVariables": {
                 "MOMOKU_ENABLE_IPO": "ON",
@@ -32,7 +43,7 @@
         },
         {
             "name": "bench",
-            "displayName": "Benchmark - MSVC 2022 SSE4.1 (x64)",
+            "displayName": "Benchmark - MinGW-w64 GCC SSE4.1 (x64)",
             "description": "Canonical local benchmark build; matches the portable release toolchain.",
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/bench",
@@ -43,7 +54,7 @@
         },
         {
             "name": "bench-native",
-            "displayName": "Benchmark - MSVC 2022 native ISA (x64)",
+            "displayName": "Benchmark - MinGW-w64 GCC native ISA (x64)",
             "description": "Local-only benchmark build for the current CPU; never a distributable artifact.",
             "inherits": "bench",
             "binaryDir": "${sourceDir}/build/cmake/bench-native",
@@ -55,7 +66,7 @@
         },
         {
             "name": "bench-no-lto",
-            "displayName": "Benchmark - MSVC 2022 portable without LTO (x64)",
+            "displayName": "Benchmark - MinGW-w64 GCC portable without LTO (x64)",
             "description": "Comparison-only benchmark with interprocedural optimization disabled.",
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/bench-no-lto",
@@ -68,7 +79,7 @@
         },
         {
             "name": "bench-native-no-lto",
-            "displayName": "Benchmark - MSVC 2022 native ISA without LTO (x64)",
+            "displayName": "Benchmark - MinGW-w64 GCC native ISA without LTO (x64)",
             "description": "Comparison-only native benchmark with interprocedural optimization disabled.",
             "inherits": "bench-no-lto",
             "binaryDir": "${sourceDir}/build/cmake/bench-native-no-lto",
@@ -80,7 +91,7 @@
         },
         {
             "name": "nnue-avx2",
-            "displayName": "NNUE AVX2 - MSVC 2022 (x64)",
+            "displayName": "NNUE AVX2 - MinGW-w64 GCC (x64)",
             "description": "Windows Rapfi Mix9SVQ NNUE AVX2 release build.",
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/nnue-avx2",
@@ -214,8 +225,8 @@
         },
         {
             "name": "native",
-            "displayName": "Local native NNUE (MSVC)",
-            "description": "Select an NNUE architecture for this CPU/OS and compiler at configure time.",
+            "displayName": "Local native NNUE (MinGW-w64 GCC)",
+            "description": "Recommended Windows local build; select NNUE ISA for this CPU with MinGW-w64 GCC.",
             "inherits": "release",
             "binaryDir": "${sourceDir}/build/cmake/native",
             "cacheVariables": {
@@ -228,44 +239,37 @@
         {
             "name": "debug-build",
             "displayName": "Build Debug",
-            "configurePreset": "debug",
-            "configuration": "Debug"
+            "configurePreset": "debug"
         },
         {
             "name": "release-build",
             "displayName": "Build Release",
-            "configurePreset": "release",
-            "configuration": "Release"
+            "configurePreset": "release"
         },
         {
             "name": "bench-build",
             "displayName": "Build portable benchmark",
-            "configurePreset": "bench",
-            "configuration": "Release"
+            "configurePreset": "bench"
         },
         {
             "name": "bench-native-build",
             "displayName": "Build native benchmark",
-            "configurePreset": "bench-native",
-            "configuration": "Release"
+            "configurePreset": "bench-native"
         },
         {
             "name": "bench-no-lto-build",
             "displayName": "Build non-LTO benchmark",
-            "configurePreset": "bench-no-lto",
-            "configuration": "Release"
+            "configurePreset": "bench-no-lto"
         },
         {
             "name": "bench-native-no-lto-build",
             "displayName": "Build native non-LTO benchmark",
-            "configurePreset": "bench-native-no-lto",
-            "configuration": "Release"
+            "configurePreset": "bench-native-no-lto"
         },
         {
             "name": "nnue-avx2-build",
             "displayName": "Build Windows NNUE AVX2",
-            "configurePreset": "nnue-avx2",
-            "configuration": "Release"
+            "configurePreset": "nnue-avx2"
         },
         {
             "name": "linux-debug-build",
@@ -315,8 +319,7 @@
         },
         {
             "name": "native-build",
-            "configurePreset": "native",
-            "configuration": "Release"
+            "configurePreset": "native"
         }
     ]
 }

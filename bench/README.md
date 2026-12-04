@@ -2,7 +2,7 @@
 
 `momoku_bench` is a local, single-thread performance baseline. It is not a
 cross-machine CI gate: compare NPS only on the same machine, power plan,
-compiler, and flags. The canonical benchmark uses the same MSVC/CMake toolchain
+compiler, and flags. The canonical benchmark uses the same MinGW-w64 GCC/CMake toolchain
 as the distributable Release engine.
 
 The suite is deterministic and uses a fixed 15×15 no-forbidden-move fixture.
@@ -26,10 +26,10 @@ cd momoku
 
 Useful options are `-Samples`, `-Scale`, `-SearchTimeMs` (default 1000), and
 `-Native`.
-The default build is the portable MSVC LTO release. `-Native` enables
-`/arch:AVX2` for this Ryzen host only; it must not be used to compare against a
-portable release build. `-NoLto` is a comparison-only build without MSVC's
-interprocedural optimization. `-Cpu` defaults to logical CPU 2, keeping local
+The default build is the portable GCC LTO release. `-Native` enables
+`-march=native` for the search core and automatic NNUE ISA selection; compare it
+only against a build with the same settings. `-NoLto` disables interprocedural
+optimization. `-Cpu` defaults to logical CPU 2, keeping local
 measurements on the same core. The variants are separate CMake build trees, so
 compare only equal labels printed by the benchmark.
 
@@ -54,5 +54,7 @@ record the compiler version, flags, CPU, and power mode alongside any baseline
 result.
 
 `baseline_v1.md` preserves the previous fixed-node measurement; `baseline_v2.md`
-preserves the former GCC-only result. The current canonical baseline is
-`baseline_v3.md`.
+preserves an earlier GCC result. `baseline_v3.md` records the historical MSVC
+measurements. Rebuild the baseline with the current GCC toolchain before making
+a performance comparison; compiler comparison results are in
+[the Windows report](../docs/benchmarks/windows-mingw.md).

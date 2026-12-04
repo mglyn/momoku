@@ -82,7 +82,7 @@ struct LimitsType {
 	size_t nodes;
 	int depth;
 
-	// Init explicitly due to broken value-initialization of non POD in MSVC
+	// Initialize every counter explicitly.
 	LimitsType() {
 		startTime = time[P1] = time[P2] = inc[P1] = inc[P2] = movetime = TimePoint(0);
 		nodes = 0;

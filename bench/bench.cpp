@@ -402,8 +402,6 @@ int main(int argc, char* argv[]) {
 	std::cout << "compiler: clang " << __clang_version__ << '\n';
 #elif defined(__GNUC__)
 	std::cout << "compiler: gcc " << __VERSION__ << '\n';
-#elif defined(_MSC_VER)
-	std::cout << "compiler: msvc " << _MSC_VER << '\n';
 #endif
 	std::cout << "build: " << MOMOKU_BUILD_LABEL << '\n';
 	std::cout << "config: cpu=" << config.cpu << " threads=1 hash=16MiB samples=" << config.samples

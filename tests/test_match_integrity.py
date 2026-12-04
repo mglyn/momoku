@@ -239,15 +239,15 @@ class MatchIntegrityTests(unittest.TestCase):
         build.mkdir(parents=True)
         cache = build / "CMakeCache.txt"
         # Model an upgraded build tree: both valid compiler files exist.
-        # The numerically identical Kitware version must not supply the VS build's identity.
-        for version, compiler in [("3.31.6", "GNU"), ("3.31.6-msvc6", "MSVC")]:
+        # A vendor suffix must not be confused with the numerically identical upstream version.
+        for version, compiler in [("3.31.6", "GNU"), ("3.31.6-custom", "Clang")]:
             info = build / "CMakeFiles" / version / "CMakeCXXCompiler.cmake"
             info.parent.mkdir(parents=True)
             info.write_text(f'set(CMAKE_CXX_COMPILER_ID "{compiler}")\nset(CMAKE_CXX_COMPILER_VERSION "1.2")\n')
         binary = self.root / "momoku"
         binary.touch()
         with patch.object(mt, "git_rev_short", return_value="unknown"):
-            for version, expected in [("3.31.6-msvc6", "MSVC"), ("3.31.6", "GNU")]:
+            for version, expected in [("3.31.6-custom", "Clang"), ("3.31.6", "GNU")]:
                 with self.subTest(version=version):
                     cache.write_text("CMAKE_CACHE_MAJOR_VERSION:INTERNAL=3\nCMAKE_CACHE_MINOR_VERSION:INTERNAL=31\n"
                                      "CMAKE_CACHE_PATCH_VERSION:INTERNAL=6\n"

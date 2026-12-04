@@ -14,6 +14,13 @@ endif()
 
 project(momoku VERSION "${MOMOKU_VERSION}" LANGUAGES CXX)
 
+if(WIN32 AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "Windows builds require MinGW-w64 GCC. Use the Ninja presets in CMakePresets.json.")
+endif()
+if(WIN32 AND (NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8))
+    message(FATAL_ERROR "Windows builds require a 64-bit MinGW-w64 GCC target. Put the x86_64 toolchain on PATH and reconfigure with --fresh.")
+endif()
+
 include(CTest)
 include(CheckIPOSupported)
 include(cmake/NNUEArchitectures.cmake)
@@ -70,16 +77,8 @@ target_compile_definitions(momoku_core PUBLIC
     "MOMOKU_BUILD_LABEL=\"${MOMOKU_BUILD_LABEL}\""
 )
 
-if(MSVC)
-    target_compile_options(momoku_core PRIVATE /permissive- /Zc:__cplusplus)
-endif()
-
 if(MOMOKU_ENABLE_NATIVE)
-    if(MSVC)
-        momoku_host_features(core_features)
-        momoku_msvc_core_options("${core_features}" core_options)
-        target_compile_options(momoku_core PRIVATE ${core_options})
-    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(momoku_core PRIVATE -march=native)
     else()
         message(WARNING "MOMOKU_ENABLE_NATIVE is not implemented for ${CMAKE_CXX_COMPILER_ID}")
@@ -132,6 +131,7 @@ if(MOMOKU_BUILD_BENCH)
         bench/bench.cpp
     )
     target_link_libraries(momoku_bench PRIVATE momoku_core)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/bench-path-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:momoku_bench>\n")
 endif()
 
 # Keep ISA-specific inference kernels in their own compilation target.
@@ -158,13 +158,7 @@ add_library(momoku_nnue STATIC
     src/nnue/nnue_accumulator.cpp
     src/nnue/weight_stream.cpp
     src/nnue/weights.cpp)
-if(MSVC)
-    target_compile_options(momoku_nnue PRIVATE /utf-8 /Zc:__cplusplus)
-endif()
 momoku_isa_options("${MOMOKU_NNUE_RESOLVED_ISA}" nnue_options nnue_definitions)
-if(nnue_options STREQUAL "UNSUPPORTED")
-    message(FATAL_ERROR "${MOMOKU_NNUE_RESOLVED_ISA} requires GCC or Clang with GNU-style command-line options")
-endif()
 target_compile_options(momoku_nnue PRIVATE ${nnue_options})
 target_compile_definitions(momoku_nnue PRIVATE ${nnue_definitions})
 

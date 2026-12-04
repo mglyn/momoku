@@ -23,11 +23,7 @@
 
 #include <simde/x86/avx2.h>
 #include <simde/x86/fma.h>
-#ifdef _MSC_VER
-#define FORCE_INLINE __forceinline
-#else
 #define FORCE_INLINE inline __attribute__((always_inline))
-#endif
 
 #include <tuple>
 #include <type_traits>
