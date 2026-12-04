@@ -198,9 +198,7 @@ class Worker {
 	int selDepth;
 
 	SearchParams params;
-#ifdef MOMOKU_RAPFI_NNUE
 	std::unique_ptr<Nnue::Evaluator> evaluator;
-#endif
 	Position rootPos;
 	std::vector<RootMove> rootMoves;
 	Depth rootDepth, completedDepth;

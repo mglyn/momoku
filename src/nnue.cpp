@@ -13,7 +13,6 @@
 #include <mutex>
 #include <stdexcept>
 
-#ifdef MOMOKU_RAPFI_NNUE
 #include "nnue/evaluator.h"
 #include "nnue/nnue_accumulator.h"
 #include <cmath>
@@ -65,24 +64,12 @@ void refreshEvaluator(std::unique_ptr<Evaluator>& evaluator) {
 }
 
 } // namespace Nnue
-#endif
 
 bool Nnue::enabled() {
-#ifdef MOMOKU_RAPFI_NNUE
 	return active.load(std::memory_order_acquire);
-#else
-	return false;
-#endif
 }
-
-#ifndef MOMOKU_RAPFI_NNUE
-const char* Nnue::isa() {
-	return "disabled";
-}
-#endif
 
 bool Nnue::load(const std::string& path, std::string& error) {
-#ifdef MOMOKU_RAPFI_NNUE
 	try {
 		std::lock_guard<std::mutex> lock(loadMutex);
 		if (path == "<internal>" || path == "default") {
@@ -98,14 +85,8 @@ bool Nnue::load(const std::string& path, std::string& error) {
 		error = e.what();
 		return false;
 	}
-#else
-	(void)path;
-	error = "Rebuild with MOMOKU_RAPFI_NNUE=ON to load Rapfi weights";
-	return false;
-#endif
 }
 
-#ifdef MOMOKU_RAPFI_NNUE
 int Nnue::Evaluator::evaluate(Piece side, float* wdl) {
 	auto [win, loss, draw] = flushMoveCache(side).evaluateValue(*weight);
 	const float peak = std::max({win, loss, draw});
@@ -145,22 +126,14 @@ std::unique_ptr<Nnue::Evaluator> standaloneEvaluator(const Position& pos) {
 	return evaluator;
 }
 } // namespace
-#endif
 
 int Nnue::evaluate(const Position& pos, float* wdl) {
-#ifdef MOMOKU_RAPFI_NNUE
 	if (auto* evaluator = pos.nnueEvaluator())
 		return evaluator->evaluate(pos.side_to_move(), wdl);
 	return standaloneEvaluator(pos)->evaluate(pos.side_to_move(), wdl);
-#else
-	(void)pos;
-	(void)wdl;
-	throw std::runtime_error("NNUE is disabled");
-#endif
 }
 
 bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int count, float* outScores) {
-#ifdef MOMOKU_RAPFI_NNUE
 	if (!enabled() || count <= 0)
 		return false;
 	if (auto* evaluator = pos.nnueEvaluator())
@@ -168,11 +141,4 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 	else
 		standaloneEvaluator(pos)->evaluatePolicy(pos.side_to_move(), candidates, count, outScores);
 	return true;
-#else
-	(void)pos;
-	(void)candidates;
-	(void)count;
-	(void)outScores;
-	return false;
-#endif
 }

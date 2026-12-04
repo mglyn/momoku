@@ -29,11 +29,9 @@
 #include "eval.h"
 
 class PositionTestAccess;
-#ifdef MOMOKU_RAPFI_NNUE
 namespace Nnue {
 class Evaluator;
 } // namespace Nnue
-#endif
 
 struct Range {
 	int x1 = 32, y1 = 32, x2 = -1, y2 = -1;
@@ -88,9 +86,7 @@ struct StateInfo {
 };
 
 class Position {
-#ifdef MOMOKU_RAPFI_NNUE
 	Nnue::Evaluator* evaluator = nullptr;
-#endif
 	friend class PositionTestAccess;
 
 	int _gameSize;
@@ -114,13 +110,11 @@ class Position {
 	StateInfo* _st;
 
   public:
-#ifdef MOMOKU_RAPFI_NNUE
 	// Copies are unbound. Assignment preserves and resynchronizes this board's evaluator.
 	void bindEvaluator(Nnue::Evaluator* next);
 	Nnue::Evaluator* nnueEvaluator() const {
 		return evaluator;
 	}
-#endif
 	Position(int gameSize = RULE_BOARD_SIZE);
 	Position(const Position&);
 	Position& operator=(const Position&);

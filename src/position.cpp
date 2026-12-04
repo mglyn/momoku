@@ -17,9 +17,7 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "position.h"
-#ifdef MOMOKU_RAPFI_NNUE
 #include "nnue/evaluator.h"
-#endif
 
 #include "misc.h"
 
@@ -226,20 +224,16 @@ Position& Position::operator=(const Position& cpos) {
 	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
 	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
 
-#ifdef MOMOKU_RAPFI_NNUE
 	if (evaluator)
 		evaluator->syncWithBoard(*this);
-#endif
 	return *this;
 }
 
-#ifdef MOMOKU_RAPFI_NNUE
 void Position::bindEvaluator(Nnue::Evaluator* next) {
 	evaluator = next;
 	if (evaluator)
 		evaluator->syncWithBoard(*this);
 }
-#endif
 
 constexpr static int imax(int a, int b) {
 	int diff = a - b;
@@ -281,10 +275,8 @@ void Position::make_move(Square sq) {
 	MoveRestore& restore = moveRestore[_cntMove];
 	int restoreIndex = 0;
 
-#ifdef MOMOKU_RAPFI_NNUE
 	if (evaluator)
 		evaluator->beforeMove(_side_to_move, sq);
-#endif
 	_cntMove++;
 
 	StateInfo& st = _st[_cntMove];
@@ -379,10 +371,8 @@ void Position::undo() {
 	content[sq] = Empty;
 	xor2Bits(static_cast<PieceCode>(_side_to_move + 1), sq);
 
-#ifdef MOMOKU_RAPFI_NNUE
 	if (evaluator)
 		evaluator->afterUndo(_side_to_move, sq);
-#endif
 	_cntMove--;
 
 	const MoveRestore& restore = moveRestore[_cntMove];

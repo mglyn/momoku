@@ -8,13 +8,12 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
-#ifdef MOMOKU_RAPFI_NNUE
 #include "nnue/evaluator.h"
-#include <future>
-#include <tuple>
-#endif
+#include "nnue/move_cache.h"
 #include "time_management.h"
 #include "tt.h"
+#include <future>
+#include <tuple>
 
 #include <algorithm>
 #include <array>
@@ -43,11 +42,9 @@ class EngineTestAccess {
 			for (Square move : moves)
 				position.make_move(move);
 
-#ifdef MOMOKU_RAPFI_NNUE
 			std::unique_ptr<Nnue::Evaluator> evaluator;
 			Nnue::refreshEvaluator(evaluator);
 			position.bindEvaluator(evaluator.get());
-#endif
 			constexpr int STACK_PREFIX = 7;
 			constexpr int STACK_SUFFIX = 2;
 			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
@@ -77,7 +74,6 @@ void check(bool condition, std::string_view message) {
 		throw std::runtime_error(std::string(message));
 }
 
-#ifdef MOMOKU_RAPFI_NNUE
 void test_nnue_branch_and_sparse_policy(const char* path) {
 	std::string error;
 	check(Nnue::load(path, error), error);
@@ -238,8 +234,6 @@ void test_nnue_move_cache(const char* path) {
 		tracked.bindEvaluator(nullptr);
 	}
 }
-
-#endif
 
 std::string square_name(Square square) {
 	return std::to_string(square.x()) + ',' + std::to_string(square.y());
@@ -776,10 +770,8 @@ int main(int argc, char** argv) {
 		if (argc > 1) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
-#ifdef MOMOKU_RAPFI_NNUE
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
 			run_test("nnue_move_cache", [&] { test_nnue_move_cache(argv[1]); });
-#endif
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
 				check(std::string_view(Nnue::isa()).starts_with(argv[2]), "NNUE kernel does not match configured ISA");

@@ -231,7 +231,7 @@ if(MOMOKU_RAPFI_NNUE)
             RUNTIME_OUTPUT_DIRECTORY_DEBUG "${MOMOKU_ARTIFACT_DIRECTORY}/nnue/${MOMOKU_NNUE_ISA}/debug")
     endif()
 else()
-    target_sources(momoku_core PRIVATE src/nnue.cpp)
+    target_sources(momoku_core PRIVATE src/nnue/disabled.cpp)
 endif()
 
 if(BUILD_TESTING)

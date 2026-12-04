@@ -19,9 +19,7 @@
 #include "search.h"
 #include "engine.h"
 #include "nnue.h"
-#ifdef MOMOKU_RAPFI_NNUE
 #include "nnue/evaluator.h"
-#endif
 #include "threads.h"
 #include "tt.h"
 
@@ -97,14 +95,10 @@ Worker::Worker(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, siz
 Worker::~Worker() = default;
 
 void Worker::set_position(const Position& position) {
-#ifdef MOMOKU_RAPFI_NNUE
 	rootPos.bindEvaluator(nullptr);
 	Nnue::refreshEvaluator(evaluator);
-#endif
 	rootPos = position;
-#ifdef MOMOKU_RAPFI_NNUE
 	rootPos.bindEvaluator(evaluator.get());
-#endif
 }
 
 void Worker::start_searching() {
