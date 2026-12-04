@@ -27,8 +27,8 @@ try {
     Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset 'release' -BuildPreset 'release-build'
     Invoke-MomokuCMake -ProjectRoot $projectRoot -ConfigurePreset 'debug' -BuildPreset 'debug-build'
 
-    $releaseBinary = Join-Path $projectRoot "build\release\momok_${nextVersion}_alpha_release.exe"
-    $debugBinary = Join-Path $projectRoot "build\debug\momok_${nextVersion}_alpha_debug.exe"
+    $releaseBinary = (Get-Content -Raw (Join-Path $projectRoot 'build\cmake\release\engine-path-Release.txt')).Trim()
+    $debugBinary = (Get-Content -Raw (Join-Path $projectRoot 'build\cmake\debug\engine-path-Debug.txt')).Trim()
     if (-not (Test-Path -LiteralPath $releaseBinary)) {
         throw "Release artifact was not produced: $releaseBinary"
     }

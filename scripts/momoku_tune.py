@@ -7,7 +7,7 @@
 """Momoku cross-platform verification, Stockfish-style Pentanomial SPRT, SPSA tuner, and PR helper.
 
 Zero external dependencies (Python 3.10+ standard library only).
-Supports both classical and Rapfi Mix9SVQ NNUE builds on Linux, macOS, and Windows.
+Supports classical and Rapfi Mix9SVQ NNUE evaluation on Linux, macOS, and Windows.
 """
 
 from __future__ import annotations
@@ -729,7 +729,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         else:
             preset = "linux-nnue-avx2" if nnue else "linux-release"
 
-    if "nnue" in preset and (nnue is None or not nnue.is_file()):
+    if ("nnue" in preset or args.nnue) and (nnue is None or not nnue.is_file()):
         print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
         return 1
 
@@ -738,7 +738,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
         "preset": preset,
-        "nnue": str(nnue) if nnue and "nnue" in preset else None,
+        "nnue": None,
         "checks": {},
     }
 
@@ -765,8 +765,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # 2. Configure & build target preset
     print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
     cfg_cmd = [cmake, "--preset", preset, "-C", str(VERIFY_CMAKE_INIT)]
-    if "nnue" in preset and nnue is not None:
+    if nnue is not None:
         cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    if "nnue" in preset:
         rapfi_root = REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi"
         if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
             cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
@@ -779,23 +780,28 @@ def cmd_verify(args: argparse.Namespace) -> int:
     run_build_tests(ctest, worktree, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
     engine_bin = built_engine_path(worktree, preset, configuration)
-    summary.update(build_record(worktree, preset, engine_bin, nnue if "nnue" in preset else None))
+    summary.update(build_record(worktree, preset, engine_bin, nnue))
+    use_nnue = summary["engine_isa"] != "disabled" and nnue is not None
+    summary["nnue"] = str(nnue) if use_nnue else None
 
     print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
-    run_protocol_smoke(engine_bin, nnue if "nnue" in preset else None)
+    run_protocol_smoke(engine_bin, nnue if use_nnue else None)
     summary["checks"]["protocol_smoke"] = "PASS"
 
     print(f"[verify] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
     bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None)
     summary["bench_classical"] = bench_classical
-    if "nnue" in preset and nnue is not None:
+    if use_nnue:
         bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=nnue)
         summary["bench_nnue"] = bench_nnue
 
     # 5. Optional ASan + UBSan check on Linux
     if args.asan and platform.system() == "Linux":
         print("[verify] Running ASan + UBSan suite (linux-asan)...", flush=True)
-        subprocess.run([cmake, "--preset", "linux-asan"], cwd=worktree, check=True)
+        asan_cfg = [cmake, "--preset", "linux-asan"]
+        if nnue is not None:
+            asan_cfg.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+        subprocess.run(asan_cfg, cwd=worktree, check=True)
         subprocess.run([cmake, "--build", "--preset", "linux-asan-build", "-j", str(args.jobs)], cwd=worktree, check=True)
         subprocess.run(
             [ctest, "--test-dir", str(worktree / "build" / "cmake" / "linux-asan"), "--output-on-failure"],
@@ -2167,8 +2173,8 @@ def _build_worktree(worktree: Path, preset: str, jobs: int, run_tests: bool, nnu
         # Older comparison revisions still build the external Rapfi sources.
         if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
             cfg_cmd.append(f"-DRAPFI_ROOT={rapfi_root}")
-        if nnue is not None:
-            cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    if nnue is not None:
+        cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
     subprocess.run(cfg_cmd, cwd=worktree, check=True)
     subprocess.run([cmake, "--build", "--preset", f"{preset}-build", "-j", str(jobs)], cwd=worktree, check=True)
     configuration = build_configuration(worktree, preset)
@@ -2211,16 +2217,20 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
         *(f"{name}_{configuration.upper()}" for name in ("CMAKE_CXX_FLAGS", "CMAKE_EXE_LINKER_FLAGS", "CMAKE_SHARED_LINKER_FLAGS")),
     )}
     revision = git_rev_short(worktree)
+    # Current builds always link NNUE. The old optional flag is read only for
+    # provenance of historical baselines that predate static NNUE linking.
+    has_nnue = (cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON"
+                or cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1"))
     return {
         "git_rev": revision,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
                       if revision != "unknown" else None,
         "configuration": configuration,
         "build_settings": {**toolchain, **settings},
-        "engine_isa": cache["MOMOKU_NNUE_ISA"] if cache.get("MOMOKU_RAPFI_NNUE", "").upper() in ("ON", "TRUE", "YES", "Y", "1") else "disabled",
+        "engine_isa": cache["MOMOKU_NNUE_ISA"] if has_nnue else "disabled",
         "nnue_static_link": cache.get("MOMOKU_NNUE_STATIC_LINK") == "ON",
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
-        "nnue_sha256": sha256_file(weight) if weight else None,
+        "nnue_sha256": sha256_file(weight) if has_nnue and weight else None,
     }
 
 

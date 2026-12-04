@@ -6,14 +6,11 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($EnginePath)) {
-    $releaseDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\release'
-    $engine = Get-ChildItem -LiteralPath $releaseDirectory -Filter 'momok_*_alpha_release.exe' -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTimeUtc -Descending |
-        Select-Object -First 1
-    if ($null -eq $engine) {
-        throw "No release engine found in: $releaseDirectory"
+    $marker = Join-Path (Split-Path -Parent $PSScriptRoot) 'build\cmake\release\engine-path-Release.txt'
+    if (-not (Test-Path -LiteralPath $marker)) {
+        throw "Configure and build the release preset first: $marker"
     }
-    $EnginePath = $engine.FullName
+    $EnginePath = (Get-Content -Raw -LiteralPath $marker).Trim()
 }
 
 if (-not (Test-Path $EnginePath)) {
