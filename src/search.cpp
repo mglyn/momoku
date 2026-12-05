@@ -22,6 +22,8 @@
 #include "threads.h"
 #include "tt.h"
 
+#include <cmath>
+
 static constexpr int checkMate(const Stack* ss, const Position& pos) {
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
@@ -62,6 +64,20 @@ static int staticEval(const Position& pos, const SearchParams& params) {
 
 static constexpr int statBonus(Depth d, const SearchParams& params) {
 	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
+}
+
+Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
+							const SearchParams& params) {
+	if (!applyPolicyLmr)
+		return baseReduction;
+	const float scaledScore =
+		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
+	const float rPly = std::clamp(params.policyLmrBias * 0.01f - params.policyLmrScale * 0.01f * scaledScore, 0.0f,
+								  params.policyLmrMax * 0.01f);
+	Depth policyReduction = static_cast<Depth>(std::lround(2.0f * rPly));
+	if (ttPv)
+		policyReduction = std::max(0, policyReduction - 2);
+	return baseReduction + policyReduction;
 }
 
 // Adjusts a mate from "plies to mate from the root" to
@@ -600,11 +616,16 @@ moves_loop:
 		uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
 
 		if (!PvNode || moveCount > 1) {
-			// Probe late quiet alternatives one ply shallower at unthreatened cut nodes.
-			// A move that raises alpha must still pass the full-depth null window.
-			const bool reduce = cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4;
-			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth - (reduce ? 2 : 0), true);
-			if (reduce && value > alpha && !threads.stop.load(std::memory_order_relaxed))
+			// Probe late alternatives at reduced depth; a move that raises alpha must still pass
+			// the full-depth null window.
+			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
+			const bool applyPolicyLmr =
+				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+			const Depth reduction =
+				compute_lmr_reduction(baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv, params);
+			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
+			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, true);
+			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed))
 				value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth, true);
 		}
 

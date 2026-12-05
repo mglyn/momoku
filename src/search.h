@@ -238,4 +238,7 @@ class Worker {
 	CounterMoveHistory counterMoveHistory;
 };
 
+Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
+							const SearchParams& params);
+
 #endif

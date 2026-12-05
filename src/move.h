@@ -48,9 +48,12 @@ class MovePicker {
 
 	Square ttMove;
 	int stage;
+	bool hasPolicy;
+	int16_t curScore;
 	ExtMove moves[MAX_MOVE];
 	ExtMove *cur, *end;
 
+	bool shouldUseNnuePolicy() const;
 	void genMove();
 	void extraScore();
 	void genVCFMove();
@@ -60,6 +63,12 @@ class MovePicker {
 			   const SearchParams* params = nullptr, Depth depth = 0);
 
 	Square nextMove();
+	bool hasPolicyScore() const {
+		return hasPolicy;
+	}
+	int curMoveScore() const {
+		return curScore;
+	}
 };
 
 std::vector<Square> genRootMove(const Position& pos);

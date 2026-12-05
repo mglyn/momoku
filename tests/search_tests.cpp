@@ -636,6 +636,26 @@ void test_nnue_isa_identity() {
 	check(!matches_nnue_isa("", ""), "empty ISA must not match");
 }
 
+void test_policy_lmr_contracts() {
+	SearchParams params;
+
+	// Base cut-node LMR (2) must not be cancelled by ttPv when policy LMR is 0.
+	check(compute_lmr_reduction(2, true, 300, true, params) == 2,
+		  "ttPv cancelled base LMR when high-policy move had zero policy reduction");
+	SearchParams noPolicyLmr = params;
+	noPolicyLmr.policyLmrMax = 0;
+	check(compute_lmr_reduction(2, true, -200, true, noPolicyLmr) == 2, "ttPv cancelled base LMR when PolicyLmrMax=0");
+
+	// Policy LMR applies ttPv protection (-2) only to the policy component.
+	const Depth unguarded = compute_lmr_reduction(0, true, 64, false, params);
+	check(unguarded == 4, "unexpected policy LMR value for score=64");
+	check(compute_lmr_reduction(0, true, 64, true, params) == 2, "ttPv did not reduce positive policy LMR by 2");
+	check(compute_lmr_reduction(2, true, 64, true, params) == 4,
+		  "ttPv should preserve base LMR while reducing policy LMR");
+	check(compute_lmr_reduction(2, false, -200, true, params) == 2,
+		  "disabled policy LMR should return base reduction unchanged");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -662,6 +682,7 @@ int main(int argc, char** argv) {
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
+		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 
 		if (argc > 1) {
 			std::string error;
@@ -691,11 +712,15 @@ int main(int argc, char** argv) {
 				}
 				harness.configure(parameter, 100);
 			}
-			// Verify optional NNUE policy move ordering integration.
+			// Verify optional NNUE policy move ordering integration and Policy LMR ablation switch.
 			harness.configure("NNUEPolicyWeight", 64);
 			harness.configure("NNUEPolicyMinDepth", 2);
 			test_strict_node_budget(harness);
 			test_forced_threat_classes(harness);
+			harness.configure("PolicyLmrMax", 0);
+			test_strict_node_budget(harness);
+			test_forced_threat_classes(harness);
+			harness.configure("PolicyLmrMax", 518);
 			harness.configure("NNUEPolicyWeight", 0);
 			harness.configure("NNUEPolicyMinDepth", 4);
 			// Verify multithreaded NNUE evaluator isolation.

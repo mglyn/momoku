@@ -174,12 +174,21 @@ inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchPar
 
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
 					   Square ttMove, const SearchParams* params, Depth depth)
-	: pos(pos), mainHistory(mh), counterMoveHistory(ch), params(params), searchDepth(depth), ttMove(ttMove), cur(moves),
-	  end(moves) {
+	: pos(pos), mainHistory(mh), counterMoveHistory(ch), params(params), searchDepth(depth), ttMove(ttMove),
+	  hasPolicy(false), curScore(0), cur(moves), end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
 	stage += !ttValid;
+}
+
+bool MovePicker::shouldUseNnuePolicy() const {
+	if (!params || params->nnuePolicyWeight <= 0 || searchDepth < params->nnuePolicyMinDepth || !Nnue::enabled() ||
+		pos.cntMove() == 0)
+		return false;
+	const Piece us = pos.side_to_move(), op = ~us;
+	const StateInfo& st = pos.st();
+	return !st.cntT[T5][us] && !st.cntT[T5][op] && !st.cntT[TH4][us];
 }
 
 Square MovePicker::nextMove() {
@@ -207,6 +216,7 @@ Square MovePicker::nextMove() {
 
 		if (cur < end) {
 			std::swap(*std::max_element(cur, end, cmp), *cur);
+			curScore = cur->val;
 			return (*cur++).sq;
 		}
 		/*if (cur < end)
@@ -289,30 +299,31 @@ void MovePicker::genMove() {
 	}
 
 	else if (st.cntT[TH4][op]) {
+		const bool useNnue = shouldUseNnuePolicy();
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j);
 					(pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
-					int score = scorePolicy(pos, us, sq, params);
-					*end++ = ExtMove(sq, score);
+					*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
 				}
 			}
 		}
 	}
 
 	else if (st.cntT[T4H3][op]) {
+		const bool useNnue = shouldUseNnuePolicy();
 		collectT4H3Defence(pos, [&](Square square) {
 			if (square != ttMove)
-				*end++ = ExtMove(square, scorePolicy(pos, us, square, params));
+				*end++ = useNnue ? ExtMove(square) : ExtMove(square, scorePolicy(pos, us, square, params));
 		});
 	}
 
 	else {
+		const bool useNnue = shouldUseNnuePolicy();
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty && sq != ttMove) {
-					int score = scorePolicy(pos, us, sq, params);
-					*end++ = ExtMove(sq, score);
+					*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
 				}
 			}
 		}
@@ -370,20 +381,19 @@ void MovePicker::extraScore() {
 
 	const int count = int(end - cur);
 	float nnueLogits[MAX_MOVE];
-	const bool useNnuePolicy = params && params->nnuePolicyWeight > 0 && searchDepth >= params->nnuePolicyMinDepth &&
-							   count > 1 && Nnue::enabled() && !st.cntT[T5][us] && !st.cntT[T5][op] &&
-							   !st.cntT[TH4][us];
-	bool hasNnuePolicy = false;
+	const bool useNnuePolicy = count > 0 && shouldUseNnuePolicy();
+	hasPolicy = false;
 	if (useNnuePolicy) {
 		Square cands[MAX_MOVE];
 		for (int i = 0; i < count; ++i)
 			cands[i] = cur[i].sq;
-		hasNnuePolicy = Nnue::evaluatePolicy(pos, cands, count, nnueLogits);
+		hasPolicy = Nnue::evaluatePolicy(pos, cands, count, nnueLogits);
 	}
 
 	for (int i = 0; i < count; ++i) {
 		ExtMove* m = cur + i;
-		int score = m->val;
+		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight))
+							  : (useNnuePolicy ? scorePolicy(pos, us, m->sq, params) : int(m->val));
 
 		if (mainHistory) {
 			if (pos.type(us, m->sq) >= TH3)
@@ -394,9 +404,6 @@ void MovePicker::extraScore() {
 
 		if (allowCounter && counterEntry.first == m->sq && counterEntry.second <= pos.type(us, m->sq))
 			score += cmBonus;
-
-		if (hasNnuePolicy)
-			score += static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight));
 
 		m->val = static_cast<int16_t>(std::clamp(score, -30000, 30000));
 	}
