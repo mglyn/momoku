@@ -52,9 +52,6 @@ struct SearchParams {
 	int historyBonusBias = 130;
 	int nnuePolicyWeight = 32;
 	int nnuePolicyMinDepth = 1;
-	int policyPrune = 1;
-	int policyPruneBias = 372;
-	int policyPruneScale = 24;
 	int policyLmrBias = 253;
 	int policyLmrScale = 360;
 	int policyLmrMax = 518;
@@ -116,14 +113,11 @@ inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
 	{"HistoryBonusLin", 105, 0, 400, 15, &SearchParams::historyBonusLin, "ordering"},
 }};
 
-// Additional ordering and policy-pruning parameters kept alongside for completeness.
-inline constexpr std::array<TuneParamDesc, 14> EXTRA_TUNE_PARAM_DESCS{{
+// Additional ordering and policy-LMR parameters kept alongside for completeness.
+inline constexpr std::array<TuneParamDesc, 11> EXTRA_TUNE_PARAM_DESCS{{
 	{"HistoryBonusBias", 130, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
 	{"NNUEPolicyWeight", 32, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
 	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
-	{"PolicyPrune", 1, 0, 1, 1, &SearchParams::policyPrune, "pruning"},
-	{"PolicyPruneBias", 372, 0, 1000, 20, &SearchParams::policyPruneBias, "pruning"},
-	{"PolicyPruneScale", 24, 0, 120, 4, &SearchParams::policyPruneScale, "pruning"},
 	{"PolicyLmrBias", 253, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
 	{"PolicyLmrScale", 360, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
 	{"PolicyLmrMax", 518, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},

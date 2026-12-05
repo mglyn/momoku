@@ -66,14 +66,6 @@ static constexpr int statBonus(Depth d, const SearchParams& params) {
 	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
 }
 
-int policy_pruning_score(Depth depth, const SearchParams& params) {
-	return (params.policyPruneBias - params.policyPruneScale * depth) * params.nnuePolicyWeight / 32;
-}
-
-bool should_policy_prune(bool hasPolicy, int moveScore, Depth depth, const SearchParams& params) {
-	return hasPolicy && params.policyPrune != 0 && moveScore < policy_pruning_score(depth, params);
-}
-
 Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
 							const SearchParams& params) {
 	if (!applyPolicyLmr)
@@ -606,11 +598,6 @@ moves_loop:
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
 			if (trivialMove && depth <= params.trivialPruneDepth)
 				continue;
-
-			// Policy-based pruning: MovePicker yields moves in descending score order, so all remaining
-			// moves also fall below the threshold.
-			if (should_policy_prune(mp.hasPolicyScore(), mp.curMoveScore(), depth, params))
-				break;
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
