@@ -144,7 +144,8 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	// the supplied position. Start our clock before doing that setup work.
 	const TimePoint startTime = now();
 
-	Position pos(gameSize);
+	// The evaluator is fixed for this search; NNUE never consumes the classical sum.
+	Position pos(gameSize, !Nnue::enabled());
 	for (auto& sq : seq) {
 		pos.make_move(sq);
 	}

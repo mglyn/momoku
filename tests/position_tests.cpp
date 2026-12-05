@@ -734,6 +734,85 @@ void run_round_trip(uint32_t seed, int moveCount) {
 	}
 }
 
+void check_eval_modes(const Position& classical, const Position& skipped, std::string_view context) {
+	auto expected = PositionTestAccess::snapshot(classical);
+	const auto actual = PositionTestAccess::snapshot(skipped);
+	check(actual.state.valueP1 == 0, "disabled classical evaluation was updated");
+	// Only the unused global sum may differ. All search-visible state must match.
+	expected.state.valueP1 = 0;
+	check_snapshot_equal(actual, expected, context);
+	check(genRootMove(classical) == genRootMove(skipped), "disabling classical evaluation changed root moves");
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+		for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+			const Square square(x, y);
+			if (classical[square] != Empty)
+				continue;
+			for (Piece side : {P1, P2})
+				check(classical.policyScore(side, square) == skipped.policyScore(side, square),
+					  "disabling classical evaluation changed policy scores");
+		}
+}
+
+void check_eval_mode_copies(const Position& classical, const Position& skipped, Square move) {
+	Position classicalCopy(classical);
+	Position skippedCopy(skipped);
+	// Assign over the opposite mode, including its existing state history.
+	Position classicalAssigned(skipped);
+	Position skippedAssigned(classical);
+	classicalAssigned = classical;
+	skippedAssigned = skipped;
+	for (Position* position : {&classicalCopy, &skippedCopy, &classicalAssigned, &skippedAssigned})
+		position->make_move(move);
+	check_eval_modes(classicalCopy, skippedCopy, "copy constructor, continued move");
+	check_eval_modes(classicalAssigned, skippedAssigned, "assignment, continued move");
+	check_snapshot_equal(PositionTestAccess::snapshot(classicalAssigned), PositionTestAccess::snapshot(classicalCopy),
+						 "classical assignment mode");
+	for (Position* position : {&classicalCopy, &skippedCopy, &classicalAssigned, &skippedAssigned})
+		position->undo();
+	check_snapshot_equal(PositionTestAccess::snapshot(classicalAssigned), PositionTestAccess::snapshot(classical),
+						 "classical assignment undo");
+	check_snapshot_equal(PositionTestAccess::snapshot(skippedAssigned), PositionTestAccess::snapshot(skipped),
+						 "skipped assignment undo");
+}
+
+void test_optional_classical_eval() {
+	Position classical;
+	Position skipped(RULE_BOARD_SIZE, false);
+	ReferenceBoard board;
+	std::mt19937 rng(0xC0FFEEU);
+	std::vector<PositionSnapshot> snapshots{PositionTestAccess::snapshot(skipped)};
+	check_eval_modes(classical, skipped, "empty board");
+	bool sawNonzeroEval = false;
+	for (int ply = 0; ply < RULE_BOARD_SIZE * RULE_BOARD_SIZE; ++ply) {
+		const auto legal = board.empty_squares();
+		const Square move = legal[std::uniform_int_distribution<size_t>(0, legal.size() - 1)(rng)];
+		if (ply % 32 == 0)
+			check_eval_mode_copies(classical, skipped, move);
+		classical.make_move(move);
+		skipped.make_move(move);
+		board.play(move);
+		sawNonzeroEval |= classical.st().valueP1 != 0;
+		check_eval_modes(classical, skipped, "paired make_move");
+		snapshots.push_back(PositionTestAccess::snapshot(skipped));
+	}
+	check(sawNonzeroEval, "fixture never distinguished the evaluation modes");
+	for (int ply = RULE_BOARD_SIZE * RULE_BOARD_SIZE; ply > 0; --ply) {
+		classical.undo();
+		skipped.undo();
+		board.undo();
+		check_eval_modes(classical, skipped, "paired undo");
+		check_snapshot_equal(PositionTestAccess::snapshot(skipped), snapshots[ply - 1], "skipped round trip");
+		// Reuse a state slot for a different branch before continuing the unwind.
+		const auto legal = board.empty_squares();
+		const Square branch = legal[std::uniform_int_distribution<size_t>(0, legal.size() - 1)(rng)];
+		classical.make_move(branch);
+		skipped.make_move(branch);
+		check_eval_modes(classical, skipped, "alternate branch");
+		classical.undo();
+		skipped.undo();
+	}
+}
+
 std::set<int> move_set(const std::vector<Square>& moves) {
 	std::set<int> result;
 	for (Square move : moves)
@@ -975,6 +1054,7 @@ int main() {
 		run_test("position_round_trip_seed_1", [] { run_round_trip(0xC0FFEEU, 225); });
 		run_test("position_round_trip_seed_2", [] { run_round_trip(0xA11CEU, 160); });
 		run_test("position_round_trip_seed_3", [] { run_round_trip(0x5EEDU, 96); });
+		run_test("optional_classical_eval", test_optional_classical_eval);
 		run_test("opponent_t4h3_defence_generation", test_opponent_t4h3_defence_generation);
 		run_test("single_t5_cache_contract_and_fallback", test_single_t5_cache_contract_and_fallback);
 		run_test("multiple_t5_cache_fallback", test_multiple_t5_cache_fallback);
