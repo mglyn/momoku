@@ -25,13 +25,6 @@ uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
 namespace {
 
-inline void removeEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2) {
-	st.valueP1 -= Eval::emptyPointWeight(p1.index());
-	st.cntT[p1.type()][P1]--;
-	st.valueP1 += Eval::emptyPointWeight(p2.index());
-	st.cntT[p2.type()][P2]--;
-}
-
 inline void addEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2) {
 	st.valueP1 += Eval::emptyPointWeight(p1.index());
 	st.cntT[p1.type()][P1]++;
@@ -39,18 +32,14 @@ inline void addEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2)
 	st.cntT[p2.type()][P2]++;
 }
 
-inline void replaceEmptyPoint(StateInfo& st, Eval::CombEntry oldP1, Eval::CombEntry oldP2, Eval::CombEntry newP1,
-							  Eval::CombEntry newP2) {
-	st.valueP1 += Eval::emptyPointWeight(newP1.index()) - Eval::emptyPointWeight(oldP1.index()) +
-				  Eval::emptyPointWeight(oldP2.index()) - Eval::emptyPointWeight(newP2.index());
-
-	if (oldP1.type() != newP1.type()) {
-		st.cntT[oldP1.type()][P1]--;
-		st.cntT[newP1.type()][P1]++;
+inline void replaceThreats(StateInfo& st, FType oldP1, FType oldP2, FType newP1, FType newP2) {
+	if (oldP1 != newP1) {
+		st.cntT[oldP1][P1]--;
+		st.cntT[newP1][P1]++;
 	}
-	if (oldP2.type() != newP2.type()) {
-		st.cntT[oldP2.type()][P2]--;
-		st.cntT[newP2.type()][P2]++;
+	if (oldP2 != newP2) {
+		st.cntT[oldP2][P2]--;
+		st.cntT[newP2][P2]++;
 	}
 }
 
@@ -127,7 +116,7 @@ uint64_t Position::lineCode(Square sq, int direction) const {
 }
 
 // set empty board
-Position::Position(int gameSize) {
+Position::Position(int gameSize, bool maintainClassicalEval) : maintainClassicalEval_(maintainClassicalEval) {
 	assert(gameSize == RULE_BOARD_SIZE);
 	(void)gameSize;
 	_gameSize = RULE_BOARD_SIZE;
@@ -180,6 +169,7 @@ Position::Position(const Position& cpos) {
 	_gameSize = cpos._gameSize;
 	_cntMove = cpos._cntMove;
 	_side_to_move = cpos._side_to_move;
+	maintainClassicalEval_ = cpos.maintainClassicalEval_;
 
 	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
 	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
@@ -210,6 +200,7 @@ Position& Position::operator=(const Position& cpos) {
 
 	_cntMove = cpos._cntMove;
 	_side_to_move = cpos._side_to_move;
+	maintainClassicalEval_ = cpos.maintainClassicalEval_;
 
 	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
 	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
@@ -250,6 +241,13 @@ constexpr static void updateRange(Range& rg, const Range& _rg, Square sq, int le
 }
 
 void Position::make_move(Square sq) {
+	if (maintainClassicalEval_)
+		make_move_impl<true>(sq);
+	else
+		make_move_impl<false>(sq);
+}
+
+template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	assert(_cntMove < _gameSize * _gameSize);
 	assert(!notin(sq));
 	assert(content[sq] == Empty);
@@ -257,7 +255,8 @@ void Position::make_move(Square sq) {
 	const StateInfo& previous = _st[_cntMove];
 	StateInfo& next = _st[_cntMove + 1];
 	std::memcpy(next.cntT, previous.cntT, sizeof(next.cntT));
-	next.valueP1 = previous.valueP1;
+	if constexpr (MaintainClassicalEval)
+		next.valueP1 = previous.valueP1;
 	next.T5Square = previous.T5Square;
 	next.key = previous.key ^ Zobrist[_side_to_move][sq];
 	updateRange(next.range, previous.range, sq, _gameSize);
@@ -273,8 +272,13 @@ void Position::make_move(Square sq) {
 	content[sq] = _side_to_move;
 	or2Bits(static_cast<PieceCode>(_side_to_move + 1), sq);
 
-	const auto placedPair = units[sq].combPair();
-	removeEmptyPoint(st, placedPair[P1], placedPair[P2]);
+	if constexpr (MaintainClassicalEval) {
+		const auto placedPair = units[sq].combPair();
+		st.valueP1 -= Eval::emptyPointWeight(placedPair[P1].index());
+		st.valueP1 += Eval::emptyPointWeight(placedPair[P2].index());
+	}
+	st.cntT[type(P1, sq)][P1]--;
+	st.cntT[type(P2, sq)][P2]--;
 
 	constexpr int d = Eval::HALF_LINE_LEN;
 	int x = sq.abx(), y = sq.aby();
@@ -300,8 +304,8 @@ void Position::make_move(Square sq) {
 			_cand[npos]++;
 
 			// COMB_TABLE is direction-order independent. Put the changed line
-			// last so old and new combinations are two reads from the same row;
-			// the board never stores either combined index.
+			// last so both combinations share a row in classical mode. NNUE mode
+			// only needs the new combination; the old threat types are cached.
 			const int d1 = (i + 1) & 3;
 			const int d2 = (i + 2) & 3;
 			const int d3 = (i + 3) & 3;
@@ -317,12 +321,17 @@ void Position::make_move(Square sq) {
 			const Eval::CombEntry* rowP1 = Eval::combineRow(v.line[d1][P1], v.line[d2][P1], v.line[d3][P1]);
 			const Eval::CombEntry* rowP2 = Eval::combineRow(v.line[d1][P2], v.line[d2][P2], v.line[d3][P2]);
 
-			const Eval::CombEntry oldP1 = rowP1[oldLine[P1]];
-			const Eval::CombEntry oldP2 = rowP2[oldLine[P2]];
 			v.line[i] = newLine;
 			const Eval::CombEntry newP1 = rowP1[newLine[P1]];
 			const Eval::CombEntry newP2 = rowP2[newLine[P2]];
-			replaceEmptyPoint(st, oldP1, oldP2, newP1, newP2);
+			if constexpr (MaintainClassicalEval) {
+				const Eval::CombEntry oldP1 = rowP1[oldLine[P1]];
+				const Eval::CombEntry oldP2 = rowP2[oldLine[P2]];
+				st.valueP1 += Eval::emptyPointWeight(newP1.index()) - Eval::emptyPointWeight(oldP1.index()) +
+							  Eval::emptyPointWeight(oldP2.index()) - Eval::emptyPointWeight(newP2.index());
+			}
+			replaceThreats(st, static_cast<FType>(v.typePair & 0xF), static_cast<FType>(v.typePair >> 4), newP1.type(),
+						   newP2.type());
 			const uint8_t newTypePair = packTypes(newP1.type(), newP2.type());
 			if (newTypePair != v.typePair)
 				v.typePair = newTypePair;

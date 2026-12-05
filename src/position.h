@@ -72,6 +72,7 @@ struct StateInfo {
 
 	// Copied when making a move //////////////////
 	uint8_t cntT[FTYPE_NUM][SIDE_NUM] = {};
+	// Valid only for positions that maintain classical evaluation.
 	int32_t valueP1 = 0;
 	Square T5Square;
 
@@ -88,6 +89,7 @@ class Position {
 	int _gameSize;
 	int _cntMove;
 	Piece _side_to_move;
+	bool maintainClassicalEval_;
 
 	uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
 	uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
@@ -105,8 +107,10 @@ class Position {
 
 	StateInfo* _st;
 
+	template <bool MaintainClassicalEval> void make_move_impl(Square sq);
+
   public:
-	Position(int gameSize = RULE_BOARD_SIZE);
+	Position(int gameSize = RULE_BOARD_SIZE, bool maintainClassicalEval = true);
 	Position(const Position&);
 	Position& operator=(const Position&);
 	~Position() {
