@@ -66,16 +66,26 @@ static constexpr int statBonus(Depth d, const SearchParams& params) {
 	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
 }
 
-static inline int policyPruningScore(Depth depth, const SearchParams& params) {
+int policy_pruning_score(Depth depth, const SearchParams& params) {
 	return (params.policyPruneBias - params.policyPruneScale * depth) * params.nnuePolicyWeight / 32;
 }
 
-static inline Depth policyLmrReduction(int moveScore, const SearchParams& params) {
+bool should_policy_prune(bool hasPolicy, int moveScore, Depth depth, const SearchParams& params) {
+	return hasPolicy && params.policyPrune != 0 && moveScore < policy_pruning_score(depth, params);
+}
+
+Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
+							const SearchParams& params) {
+	if (!applyPolicyLmr)
+		return baseReduction;
 	const float scaledScore =
 		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
 	const float rPly = std::clamp(params.policyLmrBias * 0.01f - params.policyLmrScale * 0.01f * scaledScore, 0.0f,
 								  params.policyLmrMax * 0.01f);
-	return static_cast<Depth>(std::lround(2.0f * rPly));
+	Depth policyReduction = static_cast<Depth>(std::lround(2.0f * rPly));
+	if (ttPv)
+		policyReduction = std::max(0, policyReduction - 2);
+	return baseReduction + policyReduction;
 }
 
 // Adjusts a mate from "plies to mate from the root" to
@@ -599,7 +609,7 @@ moves_loop:
 
 			// Policy-based pruning: MovePicker yields moves in descending score order, so all remaining
 			// moves also fall below the threshold.
-			if (mp.hasPolicyScore() && mp.curMoveScore() < policyPruningScore(depth, params))
+			if (should_policy_prune(mp.hasPolicyScore(), mp.curMoveScore(), depth, params))
 				break;
 		}
 
@@ -621,12 +631,11 @@ moves_loop:
 		if (!PvNode || moveCount > 1) {
 			// Probe late alternatives at reduced depth; a move that raises alpha must still pass
 			// the full-depth null window.
-			int reduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
-			if (mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1) {
-				reduction += policyLmrReduction(mp.curMoveScore(), params);
-				if (ss->ttPv)
-					reduction = std::max(0, reduction - 2);
-			}
+			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
+			const bool applyPolicyLmr =
+				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+			const Depth reduction =
+				compute_lmr_reduction(baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, true);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed))

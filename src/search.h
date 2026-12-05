@@ -238,4 +238,9 @@ class Worker {
 	CounterMoveHistory counterMoveHistory;
 };
 
+int policy_pruning_score(Depth depth, const SearchParams& params);
+bool should_policy_prune(bool hasPolicy, int moveScore, Depth depth, const SearchParams& params);
+Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
+							const SearchParams& params);
+
 #endif
