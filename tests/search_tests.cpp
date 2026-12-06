@@ -819,7 +819,8 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 		check(wideMoves.size() > narrowMoves.size() && wideMoves.count(Square(1, 3)._sq) &&
 				  !narrowMoves.count(Square(1, 3)._sq),
 			  "Swap1 history prefixes must produce distinct wide vs narrow candidate sets");
-		check(posWide.key() != posNarrow.key(), "positions with different Swap1 candidate sets must not share a TT key");
+		check(posWide.key() != posNarrow.key(),
+			  "positions with different Swap1 candidate sets must not share a TT key");
 
 		// Warm TT continuity within the same Swap1 game must still match across plies.
 		Position posIncremental(RULE_BOARD_SIZE);
