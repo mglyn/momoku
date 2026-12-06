@@ -47,6 +47,7 @@ struct Stack {
 	Square* pv = nullptr;
 	Value staticEval;
 	bool ttPv;
+	Square excludedMove = Square::NONE;
 	FType moveFT[2];
 };
 
@@ -240,5 +241,13 @@ class Worker {
 
 Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
 							const SearchParams& params);
+
+struct SingularDecision {
+	Depth extension = 0;
+	bool multiCut = false;
+};
+
+SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
+										   bool pvNode, bool allowDoubleExt);
 
 #endif
