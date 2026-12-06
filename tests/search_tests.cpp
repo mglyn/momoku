@@ -8,6 +8,7 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
+#include "opening.h"
 #include "time_management.h"
 #include "tt.h"
 #include <future>
@@ -57,6 +58,97 @@ class EngineTestAccess {
 		});
 		engine.threads.wait_on_thread(0);
 		return result;
+	}
+
+	static bool tt_hits(Engine& engine, Key key) {
+		auto [hit, data, writer] = engine.tt.probe(key);
+		(void)data;
+		(void)writer;
+		return hit;
+	}
+
+	static void write_tt(Engine& engine, Key key, Value value, Bound bound, int depth, Square move) {
+		auto [hit, data, writer] = engine.tt.probe(key);
+		(void)hit;
+		(void)data;
+		writer.write(key, value, true, bound, depth, move, value, engine.tt.generation());
+	}
+
+	static std::pair<Square, bool> run_swap1_zero_node_stop(Engine& engine, const std::vector<Square>& moves) {
+		engine.search_clear();
+		Square best = Square::NONE;
+		bool swapped = false;
+		engine.threads.run_on_thread(0, [&] {
+			Position pos(RULE_BOARD_SIZE, !Nnue::enabled());
+			for (Square sq : moves)
+				pos.make_move(sq);
+			Opening::expandSwap1Candidates(pos, moves);
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->limits = LimitsType{};
+			worker->limits.swap1 = true;
+			worker->limits.swapable = true;
+			worker->params = SearchParams{};
+			worker->nodes = worker->bestMoveChanges = 0;
+			worker->qnodes = 0;
+			worker->rootDepth = worker->completedDepth = 0;
+			worker->completedRootScore = VALUE_NONE;
+			worker->rootMoves.clear();
+			for (Square m : genRootMove(pos))
+				worker->rootMoves.emplace_back(m);
+			worker->rootPos = pos;
+
+			// Simulate an immediate `stop` arriving before iteration 1 searches any node.
+			engine.threads.stop = true;
+			engine.threads.abortedSearch = true;
+			worker->start_searching();
+
+			if (!worker->rootMoves.empty() && !worker->rootMoves.front().pv.empty()) {
+				best = worker->rootMoves.front().pv.front();
+				swapped = worker->rootMoves.front().swap;
+			}
+		});
+		engine.threads.wait_on_thread(0);
+		return {best, swapped};
+	}
+
+	static bool run_swap1_aborted_aspiration_fallback(Engine& engine, const std::vector<Square>& moves,
+													  Depth completedDepth, Value completedScore, Value abortedScore) {
+		engine.search_clear();
+		bool swapped = false;
+		engine.threads.run_on_thread(0, [&] {
+			Position pos(RULE_BOARD_SIZE, !Nnue::enabled());
+			for (Square sq : moves)
+				pos.make_move(sq);
+			Opening::expandSwap1Candidates(pos, moves);
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->limits = LimitsType{};
+			worker->limits.swap1 = true;
+			worker->limits.swapable = true;
+			worker->params = SearchParams{};
+			worker->nodes = worker->bestMoveChanges = 0;
+			worker->qnodes = 0;
+			worker->rootDepth = completedDepth + 1;
+			worker->completedDepth = completedDepth;
+			worker->completedRootScore = completedScore;
+			worker->rootMoves.clear();
+			for (Square m : genRootMove(pos))
+				worker->rootMoves.emplace_back(m);
+			worker->rootMoves.front().score = abortedScore;
+			worker->rootMoves.front().uciScore = abortedScore;
+			worker->rootMoves.front().scoreUpperbound = abortedScore < completedScore;
+			worker->rootMoves.front().scoreLowerbound = abortedScore > completedScore;
+			worker->rootPos = pos;
+
+			// Pre-stop so iterative_deepening() does not overwrite the simulated aborted state.
+			engine.threads.stop = true;
+			engine.threads.abortedSearch = true;
+			worker->start_searching();
+			swapped = worker->rootMoves.front().swap;
+		});
+		engine.threads.wait_on_thread(0);
+		return swapped;
 	}
 };
 
@@ -236,6 +328,7 @@ void test_transposition_table_probe_and_cluster() {
 struct SearchResult {
 	bool gotBestmove = false;
 	bool noMoves = false;
+	bool swap = false;
 	Square bestMove = Square::NONE;
 	Value score = VALUE_NONE;
 	Value noMoveScore = VALUE_NONE;
@@ -273,6 +366,7 @@ class SearchHarness {
 			result.gotBestmove = true;
 			if (!rootMoves.empty() && !rootMoves.front().pv.empty()) {
 				result.bestMove = rootMoves.front().pv.front();
+				result.swap = rootMoves.front().swap;
 				result.score = rootMoves.front().uciScore;
 				result.pv = rootMoves.front().pv;
 			}
@@ -292,6 +386,10 @@ class SearchHarness {
 
 	Value qsearch(const std::vector<Square>& moves, Value alpha, Value beta) {
 		return EngineTestAccess::qsearch(engine, moves, alpha, beta);
+	}
+
+	Engine& raw_engine() {
+		return engine;
 	}
 
 	SearchResult run(const std::vector<Square>& moves, std::size_t nodeLimit, bool clearBeforeSearch) {
@@ -656,6 +754,153 @@ void test_policy_lmr_contracts() {
 		  "disabled policy LMR should return base reduction unchanged");
 }
 
+void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwapEval) {
+	// 1. Balance opening point and border candidate expansion contracts.
+	check(Opening::swap1BalanceMove(RULE_BOARD_SIZE) == Square(7, 1),
+		  "Swap1 opening on 15x15 must return balance point (7, 1)");
+	check(Opening::swap1BalanceMove(11) == Square(5, 5), "small boards must fall back to center");
+
+	{
+		Position pos(RULE_BOARD_SIZE);
+		pos.make_move(Square(0, 0));
+		const auto before = move_set(genRootMove(pos));
+		check(!before.count(Square(4, 4)._sq), "default CAND_RANGE should not emit (4, 4) from corner (0, 0)");
+		check(!before.count(Square(7, 7)._sq), "default CAND_RANGE should not emit center (7, 7) from corner (0, 0)");
+		Opening::expandSwap1Candidates(pos, {Square(0, 0)});
+		const auto after = move_set(genRootMove(pos));
+		check(after.count(Square(4, 4)._sq), "Swap1 border expansion must emit distance-4 reply (4, 4) from (0, 0)");
+		check(after.count(Square(7, 7)._sq), "Swap1 border expansion must emit center (7, 7) from (0, 0)");
+		const uint64_t keyBefore = pos.key();
+		pos.make_move(Square(7, 7));
+		pos.undo();
+		check(pos.key() == keyBefore && pos.cand(Square(7, 7)), "make/undo must preserve expanded root candidates");
+	}
+
+	// 1b. P1 unit contracts: uncompleted / -VALUE_INFINITE scores must never trigger swap,
+	//     and aborted aspiration bounds must fall back to the last completed iteration score.
+	{
+		Position pos(RULE_BOARD_SIZE);
+		pos.make_move(Square(0, 0));
+		check(!Opening::shouldSwap1(pos, 0, -VALUE_INFINITE), "0-depth -VALUE_INFINITE must not trigger swap");
+		check(!Opening::shouldSwap1(pos, 0, -250), "uncompleted iteration must not trigger swap");
+		check(!Opening::shouldSwap1(pos, 1, VALUE_NONE), "VALUE_NONE must not trigger swap");
+		check(!Opening::shouldSwap1(pos, 1, -VALUE_INFINITE), "-VALUE_INFINITE must not trigger swap");
+		check(Opening::shouldSwap1(pos, 1, -1), "completed negative score at ply 1 must trigger swap");
+		check(!Opening::shouldSwap1(pos, 1, 0), "zero score at ply 1 must not trigger swap");
+
+		const auto [zeroMove, zeroSwapped] =
+			EngineTestAccess::run_swap1_zero_node_stop(harness.raw_engine(), {Square(0, 0)});
+		check(zeroMove.is_ok() && zeroMove != Square(0, 0) && !zeroSwapped,
+			  "zero-node immediate stop under Swap1 must return a legal move and never swap");
+
+		const bool failLowSwap =
+			EngineTestAccess::run_swap1_aborted_aspiration_fallback(harness.raw_engine(), {Square(0, 0)}, 4, 320, -150);
+		check(!failLowSwap, "aborted fail-low aspiration re-search must keep positive completed score and not swap");
+		const bool failHighSwap =
+			EngineTestAccess::run_swap1_aborted_aspiration_fallback(harness.raw_engine(), {Square(7, 7)}, 4, -320, 150);
+		check(failHighSwap, "aborted fail-high aspiration re-search must keep negative completed score and swap");
+	}
+
+	// 1c. P2 TT key isolation across different Swap1 candidate expansion areas in the same engine.
+	{
+		const std::vector<Square> wideHist{Square(0, 0), Square(7, 7), Square(4, 4)};
+		const std::vector<Square> narrowHist{Square(4, 4), Square(7, 7), Square(0, 0)};
+
+		Position posWide(RULE_BOARD_SIZE);
+		play(posWide, wideHist);
+		Opening::expandSwap1Candidates(posWide, wideHist);
+
+		Position posNarrow(RULE_BOARD_SIZE);
+		play(posNarrow, narrowHist);
+		Opening::expandSwap1Candidates(posNarrow, narrowHist);
+
+		const auto wideMoves = move_set(genRootMove(posWide));
+		const auto narrowMoves = move_set(genRootMove(posNarrow));
+		check(wideMoves.size() > narrowMoves.size() && wideMoves.count(Square(1, 3)._sq) &&
+				  !narrowMoves.count(Square(1, 3)._sq),
+			  "Swap1 history prefixes must produce distinct wide vs narrow candidate sets");
+		check(posWide.key() != posNarrow.key(),
+			  "positions with different Swap1 candidate sets must not share a TT key");
+
+		// Warm TT continuity within the same Swap1 game must still match across plies.
+		Position posIncremental(RULE_BOARD_SIZE);
+		posIncremental.make_move(Square(0, 0));
+		Opening::expandSwap1Candidates(posIncremental, {Square(0, 0)});
+		posIncremental.make_move(Square(7, 7));
+		posIncremental.make_move(Square(4, 4));
+		check(posIncremental.key() == posWide.key(),
+			  "incremental play in the same Swap1 opening must preserve warm TT keys");
+
+		// Child positions reached by the same move must stay isolated in TT too.
+		Position childWide(posWide);
+		childWide.make_move(Square(7, 8));
+		Position childNarrow(posNarrow);
+		childNarrow.make_move(Square(7, 8));
+		check(childWide.key() != childNarrow.key(),
+			  "descendants with different Swap1 candidate sets must stay isolated in TT");
+
+		// End-to-end same-engine TT isolation without clearing between histories.
+		harness.clear();
+		harness.configure("swap1", 1);
+		harness.configure("swapable", 0);
+		EngineTestAccess::write_tt(harness.raw_engine(), posNarrow.key(), -999, BOUND_EXACT, 30, Square(7, 8));
+		check(EngineTestAccess::tt_hits(harness.raw_engine(), posNarrow.key()),
+			  "narrow-history TT entry should be present");
+		check(!EngineTestAccess::tt_hits(harness.raw_engine(), posWide.key()),
+			  "wide-history probe must not hit narrow-history TT entry");
+		const SearchResult wideRes = harness.run(wideHist, 600, false);
+		check_legal_bestmove(wideHist, wideRes, "swap1_tt_switch_wide");
+		const SearchResult narrowRes = harness.run(narrowHist, 600, false);
+		check_legal_bestmove(narrowHist, narrowRes, "swap1_tt_switch_narrow");
+	}
+
+	// 2. Default Freestyle opening (Swap1=0) stays center (7, 7).
+	harness.configure("swap1", 0);
+	harness.configure("swapable", 0);
+	const SearchResult freeOpen = harness.run({}, 100, true);
+	check(freeOpen.gotBestmove && !freeOpen.swap && freeOpen.bestMove == Square(7, 7),
+		  "default opening with Swap1 disabled must stay (7, 7)");
+
+	// 3. Swap1 opening (Swap1=1) plays balance point (7, 1) immediately.
+	harness.configure("swap1", 1);
+	const SearchResult swapOpen = harness.run({}, 100, true);
+	check(swapOpen.gotBestmove && !swapOpen.swap && swapOpen.bestMove == Square(7, 1),
+		  "Swap1 opening on empty board must play (7, 1)");
+
+	// 4. ply == 1 with swapable=0 (e.g. Black Turn 2 after opponent swapped) must NEVER swap.
+	harness.configure("swapable", 0);
+	const SearchResult noSwapReply = harness.run({Square(7, 7)}, 800, true);
+	check_legal_bestmove({Square(7, 7)}, noSwapReply, "swap1_non_swapable_reply");
+	check(!noSwapReply.swap, "engine must not swap when swapable=0");
+
+	// 5. ply >= 2 even with swapable=1 must NEVER swap.
+	harness.configure("swapable", 1);
+	const SearchResult ply2Reply = harness.run({Square(7, 7), Square(8, 8)}, 800, true);
+	check_legal_bestmove({Square(7, 7), Square(8, 8)}, ply2Reply, "swap1_ply2_no_swap");
+	check(!ply2Reply.swap, "Swap1 must only allow swapping at ply == 1");
+
+	// 6. ply == 1 with swapable=1: decision matches sign of searched score.
+	const SearchResult centerSwap = harness.run({Square(7, 7)}, 1500, true);
+	check_legal_bestmove({Square(7, 7)}, centerSwap, "swap1_center_probe");
+	check(centerSwap.swap == (centerSwap.score < 0), "Swap1 decision must match (bestValue < 0) at ply == 1");
+
+	// 1-node search aborts before completing iteration 1 and must never swap.
+	const SearchResult oneNodeCorner = harness.run({Square(0, 0)}, 1, true);
+	check_legal_bestmove({Square(0, 0)}, oneNodeCorner, "swap1_one_node_no_swap");
+	check(!oneNodeCorner.swap, "aborted 1-node search without completed iteration must not swap");
+
+	if (expectNnueSwapEval) {
+		check(centerSwap.swap, "NNUE Swap1 must swap against strong center opening (7, 7)");
+		const SearchResult cornerReply = harness.run({Square(0, 0)}, 2500, true);
+		check_legal_bestmove({Square(0, 0)}, cornerReply, "swap1_corner_refutation");
+		check(!cornerReply.swap && cornerReply.score > 0,
+			  "NNUE Swap1 with border candidate expansion must refute corner (0, 0) instead of swapping");
+	}
+
+	harness.configure("swapable", 0);
+	harness.configure("swap1", 0);
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -683,6 +928,7 @@ int main(int argc, char** argv) {
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
+		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
 			std::string error;
@@ -723,8 +969,9 @@ int main(int argc, char** argv) {
 			harness.configure("PolicyLmrMax", 479);
 			harness.configure("NNUEPolicyWeight", 0);
 			harness.configure("NNUEPolicyMinDepth", 4);
-			// Verify multithreaded NNUE evaluator isolation.
+			// Verify multithreaded NNUE evaluator isolation and Swap1 NNUE swap decisions.
 			test_multithread_search_smoke(harness);
+			run_test("swap1_opening_and_decision_nnue", [&] { test_swap1_opening_and_decision(harness, true); });
 			check(Nnue::load("default", error), error);
 		}
 	} catch (const std::exception& error) {

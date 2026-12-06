@@ -211,6 +211,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->nodes = thread->worker->bestMoveChanges = 0;
 			thread->worker->qnodes = 0;
 			thread->worker->rootDepth = thread->worker->completedDepth = 0;
+			thread->worker->completedRootScore = VALUE_NONE;
 			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
 			thread->worker->rootPos = pos;
 		});

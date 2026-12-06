@@ -147,7 +147,20 @@ bool parse_setoption(const std::string& line, std::string& name, std::string& va
 	return !name.empty();
 }
 
-bool set_option(Engine& engine, int& boardSize, const std::string& name, const std::string& value, std::string& error) {
+std::optional<bool> parse_bool(std::string_view text) {
+	std::string lowered;
+	lowered.reserve(text.size());
+	for (unsigned char c : text)
+		lowered.push_back(static_cast<char>(std::tolower(c)));
+	if (lowered == "true" || lowered == "1" || lowered == "on")
+		return true;
+	if (lowered == "false" || lowered == "0" || lowered == "off")
+		return false;
+	return std::nullopt;
+}
+
+bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std::string& name, const std::string& value,
+				std::string& error) {
 	if (const TuneParamDesc* tune = findTuneParam(name)) {
 		auto parsed = parse_integer<int64_t>(value);
 		if (!parsed || *parsed < tune->minValue || *parsed > tune->maxValue) {
@@ -189,6 +202,23 @@ bool set_option(Engine& engine, int& boardSize, const std::string& name, const s
 		boardSize = *size;
 		return true;
 	}
+	if (name == "Swap1") {
+		auto flag = parse_bool(value);
+		if (!flag) {
+			error = "Swap1 must be true/false or 1/0";
+			return false;
+		}
+		return engine.set_options("swap1", *flag ? 1 : 0);
+	}
+	if (name == "Swapable") {
+		auto flag = parse_bool(value);
+		if (!flag) {
+			error = "Swapable must be true/false or 1/0";
+			return false;
+		}
+		swapableOption = *flag;
+		return engine.set_options("swapable", *flag ? 1 : 0);
+	}
 	if (name == "EvalFile" || name == "PolicyFile") {
 		const Eval::WeightTableKind kind =
 			name == "EvalFile" ? Eval::WeightTableKind::EmptyPoint : Eval::WeightTableKind::Policy;
@@ -205,6 +235,7 @@ struct GoLimits {
 	// Sudden-death clock in ms. Black (first player) is P1, White is P2.
 	std::optional<TimePoint> time[2];
 	std::optional<TimePoint> inc[2];
+	bool swapable = false;
 };
 
 std::optional<TimePoint>* clock_field(GoLimits& limits, const std::string& token) {
@@ -226,6 +257,10 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 	while (input >> token) {
 		if (token == "infinite") {
 			limits.moveTime = TimePoint(0);
+			continue;
+		}
+		if (token == "swapable") {
+			limits.swapable = true;
 			continue;
 		}
 		std::optional<TimePoint>* clock = clock_field(limits, token);
@@ -288,6 +323,8 @@ void print_uci_options(const Engine& engine) {
 			  << "option name MultiPV type spin default " << options["MultiPV"] << " min 1 max " << MAX_MULTIPV << '\n'
 			  << "option name BoardSize type spin default 15 min " << MIN_BOARD_SIZE << " max " << MAX_BOARD_SIZE
 			  << '\n'
+			  << "option name Swap1 type check default false" << '\n'
+			  << "option name Swapable type check default false" << '\n'
 			  << "option name NNUEFile type string default <internal>" << '\n'
 			  << "option name EvalFile type string default <internal>" << '\n'
 			  << "option name PolicyFile type string default <internal>" << '\n';
@@ -460,6 +497,7 @@ int main(int argc, char** argv) {
 	Engine engine;
 
 	int boardSize = 15;
+	bool swapableOption = false;
 	std::vector<Square> moves;
 
 	engine.set_on_update_no_moves([](const InfoShort& info) {
@@ -487,6 +525,8 @@ int main(int argc, char** argv) {
 		out << "info nodes " << engine.nodes_searched() << '\n';
 		if (rootMoves.empty() || rootMoves.front().pv.empty()) {
 			out << "bestmove none";
+		} else if (rootMoves.front().swap) {
+			out << "bestmove swap";
 		} else {
 			out << "bestmove " << format_move(rootMoves.front().pv.front());
 		}
@@ -538,7 +578,7 @@ int main(int argc, char** argv) {
 			std::string error;
 			if (!parse_setoption(line, name, value))
 				info_string("invalid option: " + line);
-			else if (!set_option(engine, boardSize, name, value, error))
+			else if (!set_option(engine, boardSize, swapableOption, name, value, error))
 				info_string(error.empty() ? "invalid option: " + line : error);
 		} else if (command_with_arguments(line, "position")) {
 			std::vector<Square> parsedMoves;
@@ -562,6 +602,7 @@ int main(int argc, char** argv) {
 			engine.set_options("clock_p2", limits.time[P2].value_or(0));
 			engine.set_options("inc_p1", limits.inc[P1].value_or(0));
 			engine.set_options("inc_p2", limits.inc[P2].value_or(0));
+			engine.set_options("swapable", (swapableOption || limits.swapable) ? 1 : 0);
 			engine.go(boardSize, moves);
 		} else if (line == "stop") {
 			engine.stop();
