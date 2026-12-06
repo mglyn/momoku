@@ -377,3 +377,27 @@ void Position::undo() {
 		_cand[previous.square]--;
 	}
 }
+
+void Position::expand_candidate(Square center, int radius) {
+	if (radius < 0 || notin(center))
+		return;
+
+	const int x1 = std::max(0, center.x() - radius);
+	const int y1 = std::max(0, center.y() - radius);
+	const int x2 = std::min(_gameSize - 1, center.x() + radius);
+	const int y2 = std::min(_gameSize - 1, center.y() + radius);
+
+	StateInfo& st = _st[_cntMove];
+	st.range.x1 = std::min(st.range.x1, x1);
+	st.range.y1 = std::min(st.range.y1, y1);
+	st.range.x2 = std::max(st.range.x2, x2);
+	st.range.y2 = std::max(st.range.y2, y2);
+
+	for (int x = x1; x <= x2; ++x) {
+		for (int y = y1; y <= y2; ++y) {
+			Square sq(x, y);
+			if (content[sq] == Empty && _cand[sq] == 0)
+				_cand[sq] = 1;
+		}
+	}
+}

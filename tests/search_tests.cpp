@@ -8,6 +8,7 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
+#include "opening.h"
 #include "time_management.h"
 #include "tt.h"
 #include <future>
@@ -236,6 +237,7 @@ void test_transposition_table_probe_and_cluster() {
 struct SearchResult {
 	bool gotBestmove = false;
 	bool noMoves = false;
+	bool swap = false;
 	Square bestMove = Square::NONE;
 	Value score = VALUE_NONE;
 	Value noMoveScore = VALUE_NONE;
@@ -273,6 +275,7 @@ class SearchHarness {
 			result.gotBestmove = true;
 			if (!rootMoves.empty() && !rootMoves.front().pv.empty()) {
 				result.bestMove = rootMoves.front().pv.front();
+				result.swap = rootMoves.front().swap;
 				result.score = rootMoves.front().uciScore;
 				result.pv = rootMoves.front().pv;
 			}
@@ -656,6 +659,72 @@ void test_policy_lmr_contracts() {
 		  "disabled policy LMR should return base reduction unchanged");
 }
 
+void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwapEval) {
+	// 1. Balance opening point and border candidate expansion contracts.
+	check(Opening::swap1BalanceMove(RULE_BOARD_SIZE) == Square(7, 1),
+		  "Swap1 opening on 15x15 must return balance point (7, 1)");
+	check(Opening::swap1BalanceMove(11) == Square(5, 5), "small boards must fall back to center");
+
+	{
+		Position pos(RULE_BOARD_SIZE);
+		pos.make_move(Square(0, 0));
+		const auto before = move_set(genRootMove(pos));
+		check(!before.count(Square(4, 4)._sq), "default CAND_RANGE should not emit (4, 4) from corner (0, 0)");
+		check(!before.count(Square(7, 7)._sq), "default CAND_RANGE should not emit center (7, 7) from corner (0, 0)");
+		Opening::expandSwap1Candidates(pos, {Square(0, 0)});
+		const auto after = move_set(genRootMove(pos));
+		check(after.count(Square(4, 4)._sq), "Swap1 border expansion must emit distance-4 reply (4, 4) from (0, 0)");
+		check(after.count(Square(7, 7)._sq), "Swap1 border expansion must emit center (7, 7) from (0, 0)");
+		const uint64_t keyBefore = pos.key();
+		pos.make_move(Square(7, 7));
+		pos.undo();
+		check(pos.key() == keyBefore && pos.cand(Square(7, 7)),
+			  "make/undo must preserve expanded root candidates");
+	}
+
+	// 2. Default Freestyle opening (Swap1=0) stays center (7, 7).
+	harness.configure("swap1", 0);
+	harness.configure("swapable", 0);
+	const SearchResult freeOpen = harness.run({}, 100, true);
+	check(freeOpen.gotBestmove && !freeOpen.swap && freeOpen.bestMove == Square(7, 7),
+		  "default opening with Swap1 disabled must stay (7, 7)");
+
+	// 3. Swap1 opening (Swap1=1) plays balance point (7, 1) immediately.
+	harness.configure("swap1", 1);
+	const SearchResult swapOpen = harness.run({}, 100, true);
+	check(swapOpen.gotBestmove && !swapOpen.swap && swapOpen.bestMove == Square(7, 1),
+		  "Swap1 opening on empty board must play (7, 1)");
+
+	// 4. ply == 1 with swapable=0 (e.g. Black Turn 2 after opponent swapped) must NEVER swap.
+	harness.configure("swapable", 0);
+	const SearchResult noSwapReply = harness.run({Square(7, 7)}, 800, true);
+	check_legal_bestmove({Square(7, 7)}, noSwapReply, "swap1_non_swapable_reply");
+	check(!noSwapReply.swap, "engine must not swap when swapable=0");
+
+	// 5. ply >= 2 even with swapable=1 must NEVER swap.
+	harness.configure("swapable", 1);
+	const SearchResult ply2Reply = harness.run({Square(7, 7), Square(8, 8)}, 800, true);
+	check_legal_bestmove({Square(7, 7), Square(8, 8)}, ply2Reply, "swap1_ply2_no_swap");
+	check(!ply2Reply.swap, "Swap1 must only allow swapping at ply == 1");
+
+	// 6. ply == 1 with swapable=1: decision matches sign of searched score.
+	const SearchResult centerSwap = harness.run({Square(7, 7)}, 1500, true);
+	check_legal_bestmove({Square(7, 7)}, centerSwap, "swap1_center_probe");
+	check(centerSwap.swap == (centerSwap.score < 0),
+		  "Swap1 decision must match (bestValue < 0) at ply == 1");
+
+	if (expectNnueSwapEval) {
+		check(centerSwap.swap, "NNUE Swap1 must swap against strong center opening (7, 7)");
+		const SearchResult cornerReply = harness.run({Square(0, 0)}, 2500, true);
+		check_legal_bestmove({Square(0, 0)}, cornerReply, "swap1_corner_refutation");
+		check(!cornerReply.swap && cornerReply.score > 0,
+			  "NNUE Swap1 with border candidate expansion must refute corner (0, 0) instead of swapping");
+	}
+
+	harness.configure("swapable", 0);
+	harness.configure("swap1", 0);
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -683,6 +752,7 @@ int main(int argc, char** argv) {
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
+		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
 			std::string error;
@@ -723,8 +793,9 @@ int main(int argc, char** argv) {
 			harness.configure("PolicyLmrMax", 479);
 			harness.configure("NNUEPolicyWeight", 0);
 			harness.configure("NNUEPolicyMinDepth", 4);
-			// Verify multithreaded NNUE evaluator isolation.
+			// Verify multithreaded NNUE evaluator isolation and Swap1 NNUE swap decisions.
 			test_multithread_search_smoke(harness);
+			run_test("swap1_opening_and_decision_nnue", [&] { test_swap1_opening_and_decision(harness, true); });
 			check(Nnue::load("default", error), error);
 		}
 	} catch (const std::exception& error) {

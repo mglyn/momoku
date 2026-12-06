@@ -182,6 +182,7 @@ class Position {
 	}
 	void make_move(Square sq);
 	void undo();
+	void expand_candidate(Square center, int radius);
 
 	void DBG();
 };
