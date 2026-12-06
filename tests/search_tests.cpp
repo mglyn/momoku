@@ -640,7 +640,7 @@ void test_policy_lmr_contracts() {
 	SearchParams params;
 
 	// Base cut-node LMR (2) must not be cancelled by ttPv when policy LMR is 0.
-	check(compute_lmr_reduction(2, true, 300, true, params) == 2,
+	check(compute_lmr_reduction(2, true, 500, true, params) == 2,
 		  "ttPv cancelled base LMR when high-policy move had zero policy reduction");
 	SearchParams noPolicyLmr = params;
 	noPolicyLmr.policyLmrMax = 0;
@@ -648,9 +648,9 @@ void test_policy_lmr_contracts() {
 
 	// Policy LMR applies ttPv protection (-2) only to the policy component.
 	const Depth unguarded = compute_lmr_reduction(0, true, 64, false, params);
-	check(unguarded == 4, "unexpected policy LMR value for score=64");
-	check(compute_lmr_reduction(0, true, 64, true, params) == 2, "ttPv did not reduce positive policy LMR by 2");
-	check(compute_lmr_reduction(2, true, 64, true, params) == 4,
+	check(unguarded == 7, "unexpected policy LMR value for score=64");
+	check(compute_lmr_reduction(0, true, 64, true, params) == 5, "ttPv did not reduce positive policy LMR by 2");
+	check(compute_lmr_reduction(2, true, 64, true, params) == 7,
 		  "ttPv should preserve base LMR while reducing policy LMR");
 	check(compute_lmr_reduction(2, false, -200, true, params) == 2,
 		  "disabled policy LMR should return base reduction unchanged");
@@ -720,7 +720,7 @@ int main(int argc, char** argv) {
 			harness.configure("PolicyLmrMax", 0);
 			test_strict_node_budget(harness);
 			test_forced_threat_classes(harness);
-			harness.configure("PolicyLmrMax", 518);
+			harness.configure("PolicyLmrMax", 479);
 			harness.configure("NNUEPolicyWeight", 0);
 			harness.configure("NNUEPolicyMinDepth", 4);
 			// Verify multithreaded NNUE evaluator isolation.
