@@ -57,6 +57,20 @@ def check(engine, weight=None):
             reply_no_swap = receive(b"bestmove ").strip()
             if reply_no_swap in (b"bestmove none", b"bestmove swap"):
                 raise AssertionError(f"unexpected reply without swapable: {reply_no_swap!r}")
+            send("position startpos moves 0,0")
+            send("go infinite swapable")
+            send("stop")
+            reply_zero = receive(b"bestmove ").strip()
+            if reply_zero in (b"bestmove none", b"bestmove swap"):
+                raise AssertionError(f"immediate stop on 0,0 must not swap: {reply_zero!r}")
+            send("position startpos moves 0,0 7,7 4,4")
+            send("go nodes 600")
+            if receive(b"bestmove ").strip() in (b"bestmove none", b"bestmove swap"):
+                raise AssertionError("wide Swap1 history returned invalid reply")
+            send("position startpos moves 4,4 7,7 0,0")
+            send("go nodes 600")
+            if receive(b"bestmove ").strip() in (b"bestmove none", b"bestmove swap"):
+                raise AssertionError("narrow Swap1 history returned invalid reply")
             if weight:
                 send("position startpos moves 7,7")
                 send("go nodes 1500 swapable")

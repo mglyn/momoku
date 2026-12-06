@@ -20,13 +20,16 @@
 
 #include "position.h"
 
+#include <algorithm>
+#include <bitset>
 #include <vector>
 
 // Swap1 opening rule helpers modeled on Rapfi's Opening module:
 //   - ply 0: play the canonical 15x15 Freestyle Swap1 equilibrium square (c, 1) = (7, 1).
-//   - ply 1: expand border/corner root candidates so White can refute edge openings
-//            (e.g. (0, 0)) instead of being trapped inside CAND_RANGE = 2.
-//   - ply 1 (when swapable): swap if White's best searched evaluation is negative.
+//   - ply 1+: expand border/corner root candidates so White can refute edge openings
+//             (e.g. (0, 0)) instead of being trapped inside CAND_RANGE = 2, and mix the
+//             canonical expanded-area hash into the root Zobrist key to isolate TT entries.
+//   - ply 1 (when swapable): swap only if at least one full iteration completed with score < 0.
 namespace Opening {
 
 constexpr bool isNearBorder(int boardSize, Square sq, int dist) {
@@ -43,23 +46,39 @@ inline Square swap1BalanceMove(int boardSize) {
 	return Square(c, c);
 }
 
-inline bool shouldSwap1(const Position& pos, Value bestValue) {
-	return pos.cntMove() == 1 && is_valid(bestValue) && bestValue < VALUE_ZERO;
+inline bool shouldSwap1(const Position& pos, Depth completedDepth, Value completedRootScore) {
+	return pos.cntMove() == 1 && completedDepth >= 1 && is_valid(completedRootScore) &&
+		   completedRootScore > -VALUE_INFINITE && completedRootScore < VALUE_ZERO;
+}
+
+inline void markExpansionBox(std::bitset<BOARD_SIZE>& mask, int boardSize, Square center, int radius) {
+	if (radius < 0)
+		return;
+	const int x1 = std::max(0, center.x() - radius);
+	const int y1 = std::max(0, center.y() - radius);
+	const int x2 = std::min(boardSize - 1, center.x() + radius);
+	const int y2 = std::min(boardSize - 1, center.y() + radius);
+	for (int x = x1; x <= x2; ++x) {
+		for (int y = y1; y <= y2; ++y)
+			mask.set(Square(x, y)._sq);
+	}
 }
 
 inline void expandSwap1Candidates(Position& pos, const std::vector<Square>& seq) {
 	const int boardSize = pos.gameSize();
 	const Square center(boardSize / 2, boardSize / 2);
+	std::bitset<BOARD_SIZE> mask;
 	for (Square sq : seq) {
 		if (isNearBorder(boardSize, sq, 0)) {
-			pos.expand_candidate(sq, 4);
-			pos.expand_candidate(center, 1);
+			markExpansionBox(mask, boardSize, sq, 4);
+			markExpansionBox(mask, boardSize, center, 1);
 		} else if (isNearBorder(boardSize, sq, 2)) {
-			pos.expand_candidate(sq, 3);
+			markExpansionBox(mask, boardSize, sq, 3);
 		} else {
 			break;
 		}
 	}
+	pos.apply_candidate_expansion(mask);
 }
 
 } // namespace Opening

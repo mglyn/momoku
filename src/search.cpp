@@ -168,12 +168,7 @@ void Worker::start_searching() {
 		main_manager()->pv(*bestThread, threads, tt, bestThread->completedDepth);
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
-		const RootMove& best = bestThread->rootMoves[0];
-		const bool incompleteBound = threads.abortedSearch && (best.scoreLowerbound || best.scoreUpperbound) &&
-									 best.previousScore != -VALUE_INFINITE;
-		const Value decisionScore =
-			(incompleteBound || best.score == -VALUE_INFINITE) ? best.previousScore : best.score;
-		if (Opening::shouldSwap1(rootPos, decisionScore))
+		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth, bestThread->completedRootScore))
 			bestThread->rootMoves[0].swap = true;
 	}
 
@@ -337,8 +332,11 @@ void Worker::iterative_deepening() {
 				break;
 		}
 
-		if (!threads.stop)
+		if (!threads.stop) {
 			completedDepth = rootDepth;
+			if (!rootMoves.empty())
+				completedRootScore = rootMoves[0].score;
+		}
 
 		// We make sure not to pick an unproven mated-in score,
 		// in case this thread prematurely stopped search (aborted-search).
