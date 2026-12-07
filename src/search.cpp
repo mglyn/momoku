@@ -124,6 +124,18 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 	return {0, false};
 }
 
+int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
+					   const SearchParams& params) {
+	const int futBase = params.futilityQuad * depth * depth + params.futilityBase;
+	const int futMul = nnuePruning == 1 ? 2 : 1;
+	int futMargin = futBase * futMul * futilityScale / 100;
+	if (improving)
+		futMargin = futMargin * 3 / 4;
+	if (hasTtMove)
+		futMargin += 40;
+	return futMargin;
+}
+
 // Adjusts a mate from "plies to mate from the root" to
 // "plies to mate from the current position". Standard scores are unchanged.
 // The function is called before storing a value in the transposition table.
@@ -600,16 +612,17 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		}
 	}
 
-	// Step 7. Futility pruning: child node
-	// The depth condition is important for mate finding.
+	// Step 7. Reverse futility pruning (static null move pruning)
+	// Allow pruning even when a TT move exists, tightening the margin when improving
+	// and adding a safety buffer when a TT move is present.
 	{
+		const bool improving = !opT && ss->staticEval > (ss - 2)->staticEval;
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
-		const int futBase = params.futilityQuad * depth * depth + params.futilityBase;
-		const int futMul = nnuePruning == 1 ? 2 : 1;
-		const int futMargin = futBase * futMul * futilityScale / 100;
-		if (nnuePruning != 2 && (nnuePruning == 0 || (!opT && !PvNode)) && !ss->ttPv && depth < maxFutDepth &&
-			!is_loss(beta) && !is_win(eval) && eval - futMargin >= beta && (!ttData.move)) {
-			return eval;
+		const int futMargin =
+			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
+		if (nnuePruning != 2 && !PvNode && !opT && !ss->ttPv && depth < maxFutDepth && !is_loss(beta) &&
+			!is_win(eval) && eval - futMargin >= beta) {
+			return (eval + beta) / 2;
 		}
 	}
 
