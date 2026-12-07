@@ -48,11 +48,68 @@ starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<Ou
     simd::dot2<OutSize, 128>(dotsum, up1, up2);
 
     alignas(Alignment) int32_t outputi32[OutSize];
-    simd::linear<OutSize, OutSize, true>(outputi32,
-                                         dotsum,
-                                         w.value_corner_down.weight,
-                                         w.value_corner_down.bias);
+    simd::linear<OutSize, OutSize, true, true, false, false, Alignment, IT, int32_t, int8_t,
+                 simd::UsePrebiasedSignedVnni>(outputi32,
+                                               dotsum,
+                                               w.value_corner_down.weight,
+                                               w.value_corner_down.bias);
     simd::crelu<OutSize, 128>(output, outputi32);
+}
+
+template <int OutSize, int InSize>
+inline void starBlock4(int8_t *out0,
+                       int8_t *out1,
+                       int8_t *out2,
+                       int8_t *out3,
+                       int8_t *in0,
+                       int8_t *in1,
+                       int8_t *in2,
+                       int8_t *in3,
+                       const StarBlockWeight<OutSize, InSize> &w)
+{
+    if constexpr (IT == simd::AVX512) {
+        alignas(Alignment) int32_t upi32[2][OutSize * 2];
+        alignas(Alignment) int8_t  up1[4][OutSize * 2];
+        alignas(Alignment) int8_t  up2[4][OutSize * 2];
+
+        int32_t *const upOut[2] = {upi32[0], upi32[1]};
+        const int8_t *const inA[2] = {in0, in1};
+        const int8_t *const inB[2] = {in2, in3};
+
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up1.weight, w.value_corner_up1.bias);
+        simd::crelu<OutSize * 2, 128>(up1[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128>(up1[1], upi32[1]);
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up1.weight, w.value_corner_up1.bias);
+        simd::crelu<OutSize * 2, 128>(up1[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128>(up1[3], upi32[1]);
+
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up2.weight, w.value_corner_up2.bias);
+        simd::crelu<OutSize * 2, 128, true>(up2[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true>(up2[1], upi32[1]);
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up2.weight, w.value_corner_up2.bias);
+        simd::crelu<OutSize * 2, 128, true>(up2[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true>(up2[3], upi32[1]);
+
+        alignas(Alignment) int8_t dotsum[4][OutSize];
+        for (int k = 0; k < 4; ++k)
+            simd::dot2<OutSize, 128>(dotsum[k], up1[k], up2[k]);
+
+        alignas(Alignment) int32_t outputi32[4][OutSize];
+        int32_t *const downOut[4] = {outputi32[0], outputi32[1], outputi32[2], outputi32[3]};
+        const int8_t *const downIn[4] = {dotsum[0], dotsum[1], dotsum[2], dotsum[3]};
+        simd::linearBatch<4, OutSize, OutSize, true, true, false, false, simd::UsePrebiasedSignedVnni>(
+            downOut, downIn, w.value_corner_down.weight, w.value_corner_down.bias);
+
+        simd::crelu<OutSize, 128>(out0, outputi32[0]);
+        simd::crelu<OutSize, 128>(out1, outputi32[1]);
+        simd::crelu<OutSize, 128>(out2, outputi32[2]);
+        simd::crelu<OutSize, 128>(out3, outputi32[3]);
+    } else {
+        starBlock<OutSize, InSize>(out0, in0, w);
+        starBlock<OutSize, InSize>(out1, in1, w);
+        starBlock<OutSize, InSize>(out2, in2, w);
+        starBlock<OutSize, InSize>(out3, in3, w);
+    }
 }
 
 }  // namespace
@@ -75,15 +132,13 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
     // group linear layer
     alignas(Alignment) int8_t group1[ValueSumType::NGroup][ValueSumType::NGroup][ValueDim];
 
-    starBlock<ValueDim, FeatureDim>(group1[0][0], group0[0][0], bucket.value_corner);
-    starBlock<ValueDim, FeatureDim>(group1[0][2], group0[0][2], bucket.value_corner);
-    starBlock<ValueDim, FeatureDim>(group1[2][0], group0[2][0], bucket.value_corner);
-    starBlock<ValueDim, FeatureDim>(group1[2][2], group0[2][2], bucket.value_corner);
+    starBlock4<ValueDim, FeatureDim>(group1[0][0], group1[0][2], group1[2][0], group1[2][2],
+                                     group0[0][0], group0[0][2], group0[2][0], group0[2][2],
+                                     bucket.value_corner);
 
-    starBlock<ValueDim, FeatureDim>(group1[0][1], group0[0][1], bucket.value_edge);
-    starBlock<ValueDim, FeatureDim>(group1[1][0], group0[1][0], bucket.value_edge);
-    starBlock<ValueDim, FeatureDim>(group1[1][2], group0[1][2], bucket.value_edge);
-    starBlock<ValueDim, FeatureDim>(group1[2][1], group0[2][1], bucket.value_edge);
+    starBlock4<ValueDim, FeatureDim>(group1[0][1], group1[1][0], group1[1][2], group1[2][1],
+                                     group0[0][1], group0[1][0], group0[1][2], group0[2][1],
+                                     bucket.value_edge);
 
     starBlock<ValueDim, FeatureDim>(group1[1][1], group0[1][1], bucket.value_center);
 
@@ -113,18 +168,15 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
     }
 
     // quadrant linear layer
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim,
-                                  group2[0][0],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 1 * ValueDim,
-                                  group2[0][1],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 2 * ValueDim,
-                                  group2[1][0],
-                                  bucket.value_quad);
-    starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 3 * ValueDim,
-                                  group2[1][1],
-                                  bucket.value_quad);
+    starBlock4<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim,
+                                   layer0 + FeatureDim + 1 * ValueDim,
+                                   layer0 + FeatureDim + 2 * ValueDim,
+                                   layer0 + FeatureDim + 3 * ValueDim,
+                                   group2[0][0],
+                                   group2[0][1],
+                                   group2[1][0],
+                                   group2[1][1],
+                                   bucket.value_quad);
 
     // linear 1
     alignas(Alignment) int32_t layer1i32[ValueDim];
@@ -189,35 +241,54 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
     }
 
     const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
-    for (int i = 0; i < count; ++i) {
-        const int cell = candidates[i];
-        const int outerIdx = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
-        // Get mapConv index of current version at this point
-        int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+    typedef Batch<PolicyPWConvDim, float> PWConvB;
+    F32Op::R outputWReg[PWConvB::NumBatch];
+    for (int b = 0; b < PWConvB::NumBatch; b++)
+        outputWReg[b] = F32LSAlign16::load(bucket.policy_output_weight + b * PWConvB::RegWidth);
 
-        // Compute dynamic point-wise policy conv
-        static_assert(PolicyDim <= FeatDWConvDim,
-                      "Assume PolicyDim <= FeatDWConvDim in evaluatePolicy()!");
+    auto scorePolicyOutput = [&](const int32_t *policyLayer1i32) -> float {
+        auto policyAccum = F32Op::setzero();
+        for (int b = 0; b < PWConvB::NumBatch; b++) {
+            auto featI32 = I32LS::load(policyLayer1i32 + b * PWConvB::RegWidth);
+            featI32      = I32Op::max(featI32, I32Op::setzero());
+            auto featF32 = Convert<int32_t, float>::convert1(featI32);
+            policyAccum  = F32Op::fmadd(featF32, outputWReg[b], policyAccum);
+        }
+        return F32Op::reduceadd(policyAccum) + bucket.policy_output_bias;
+    };
+
+    static_assert(PolicyDim <= FeatDWConvDim,
+                  "Assume PolicyDim <= FeatDWConvDim in evaluatePolicy()!");
+    int i = 0;
+    if constexpr (IT == simd::AVX512 || IT == simd::AVX2) {
+        alignas(Alignment) int32_t policyLayer1i32[4][PolicyPWConvDim];
+        int32_t *const             batchOut[4] = {
+            policyLayer1i32[0], policyLayer1i32[1], policyLayer1i32[2], policyLayer1i32[3]};
+        for (; i + 3 < count; i += 4) {
+            const int16_t *batchIn[4];
+            for (int k = 0; k < 4; ++k) {
+                const int cell       = candidates[i + k];
+                const int outerIdx   = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
+                const int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+                batchIn[k]           = mapConv[mapConvIdx].data();
+            }
+            simd::linearBatch16<4, PolicyPWConvDim, PolicyDim, true, true, false>(
+                batchOut, batchIn, pwconvWeighti16, pwconvBiasi32);
+            for (int k = 0; k < 4; ++k)
+                scores[i + k] = scorePolicyOutput(policyLayer1i32[k]);
+        }
+    }
+    for (; i < count; ++i) {
+        const int cell       = candidates[i];
+        const int outerIdx   = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
+        const int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+
         alignas(Alignment) int32_t policyLayer1i32[PolicyPWConvDim];
         simd::linear<PolicyPWConvDim, PolicyDim, false, true, true>(policyLayer1i32,
                                                                     mapConv[mapConvIdx].data(),
                                                                     pwconvWeighti16,
                                                                     pwconvBiasi32);
-
-        // Apply relu, convert to float and accumulate all channels of pwconv feature
-        typedef Batch<PolicyPWConvDim, float> PWConvB;
-        auto                                  policyAccum = F32Op::setzero();
-        for (int i = 0; i < PWConvB::NumBatch; i++) {
-            auto featI32 = I32LS::load(policyLayer1i32 + i * PWConvB::RegWidth);
-            featI32      = I32Op::max(featI32, I32Op::setzero());
-            auto featF32 = Convert<int32_t, float>::convert1(featI32);
-            auto outputW =
-                F32LSAlign16::load(bucket.policy_output_weight + i * PWConvB::RegWidth);
-            policyAccum  = F32Op::fmadd(featF32, outputW, policyAccum);
-        }
-
-        float policy           = F32Op::reduceadd(policyAccum) + bucket.policy_output_bias;
-        scores[i] = policy;
+        scores[i] = scorePolicyOutput(policyLayer1i32);
     }
 }
 

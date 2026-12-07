@@ -878,6 +878,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return simde_mm_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return simde_mm_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return simde_mm_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return simde_mm_xor_si128(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return simde_mm_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return simde_mm_maddubs_epi16(a, b); }
 
@@ -943,6 +944,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return simde_mm256_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return simde_mm256_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return simde_mm256_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return simde_mm256_xor_si256(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return simde_mm256_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return simde_mm256_maddubs_epi16(a, b); }
 
@@ -1009,6 +1011,7 @@ namespace detail {
         static FORCE_INLINE R sub(R a, R b) { return _mm512_sub_epi8(a, b); }
         static FORCE_INLINE R min(R a, R b) { return _mm512_min_epi8(a, b); }
         static FORCE_INLINE R max(R a, R b) { return _mm512_max_epi8(a, b); }
+        static FORCE_INLINE R bitxor(R a, R b) { return _mm512_xor_si512(a, b); }
         static FORCE_INLINE R avg(R a, R b) { return _mm512_avg_epu8(a, b); }
         static FORCE_INLINE R dot2_u7i8(R a, R b) { return _mm512_maddubs_epi16(a, b); }
 
@@ -1033,8 +1036,9 @@ namespace detail {
             R low7 = _mm512_andnot_si512(highest_bit, a);
 
     #if defined(USE_VNNI)
-            msb  = _mm512_dpbusd_epi32(_mm512_setzero_si512(), msb, b);  // 0 or 128
-            low7 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), low7, b);
+            acc = _mm512_dpbusd_epi32(acc, low7, b);
+            msb = _mm512_dpbusd_epi32(_mm512_setzero_si512(), msb, b);  // 0 or 128
+            acc = _mm512_sub_epi32(acc, msb);
     #else
             // Multiply a * b in two parts and accumulate neighbouring outputs into int16 values
             msb  = _mm512_maddubs_epi16(msb, b);  // 0 or 128
@@ -1044,11 +1048,11 @@ namespace detail {
             const R one = _mm512_set1_epi16(1);
             low7        = _mm512_madd_epi16(low7, one);
             msb         = _mm512_madd_epi16(msb, one);
-    #endif
 
             // Place value of the MSB was negative
             R product0 = _mm512_sub_epi32(low7, msb);
             acc        = _mm512_add_epi32(acc, product0);
+    #endif
         }
     };
 #endif
@@ -1233,6 +1237,18 @@ namespace detail {
             return simde_mm_slli_epi16(a, i);
         }
         static FORCE_INLINE R dot2(R a, R b) { return simde_mm_madd_epi16(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+    #if !defined(USE_AVX512)
+            acc = _mm_dpwssd_avx_epi32(acc, a, b);
+    #else
+            acc = _mm_dpwssd_epi32(acc, a, b);
+    #endif
+#else
+            acc = simde_mm_add_epi32(acc, simde_mm_madd_epi16(a, b));
+#endif
+        }
     };
 
     template <>
@@ -1257,6 +1273,18 @@ namespace detail {
             return simde_mm256_slli_epi16(a, i);
         }
         static FORCE_INLINE R       dot2(R a, R b) { return simde_mm256_madd_epi16(a, b); }
+        static FORCE_INLINE void    dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+    #if !defined(USE_AVX512)
+            acc = _mm256_dpwssd_avx_epi32(acc, a, b);
+    #else
+            acc = _mm256_dpwssd_epi32(acc, a, b);
+    #endif
+#else
+            acc = simde_mm256_add_epi32(acc, simde_mm256_madd_epi16(a, b));
+#endif
+        }
         static FORCE_INLINE int32_t reduceadd(R a)
         {
             a          = simde_mm256_madd_epi16(a, set1(1));
@@ -1294,6 +1322,14 @@ namespace detail {
             return _mm512_slli_epi16(a, i);
         }
         static FORCE_INLINE R dot2(R a, R b) { return _mm512_madd_epi16(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+#if defined(USE_VNNI)
+            acc = _mm512_dpwssd_epi32(acc, a, b);
+#else
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(a, b));
+#endif
+        }
     };
 #endif
 
@@ -1338,6 +1374,10 @@ namespace detail {
             int32x4_t high = vmull_high_s16(a, b);
             return vpaddq_s32(low, high);
         }
+        static FORCE_INLINE void dot2_accum(int32x4_t &acc, R a, R b)
+        {
+            acc = vaddq_s32(acc, dot2(a, b));
+        }
     };
 #endif
 
@@ -1369,6 +1409,10 @@ namespace detail {
             return wasm_i16x8_shl(a, i);
         }
         static FORCE_INLINE R dot2(R a, R b) { return wasm_i32x4_dot_i16x8(a, b); }
+        static FORCE_INLINE void dot2_accum(R &acc, R a, R b)
+        {
+            acc = wasm_i32x4_add(acc, dot2(a, b));
+        }
     };
 #endif
 

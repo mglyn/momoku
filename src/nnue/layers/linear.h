@@ -28,6 +28,15 @@
 /// strategy consumes at inference time.
 namespace Momoku::NNUE::simd {
 
+// On VNNI targets without signed-signed dpbs, signed int8 linear layers can
+// shift input by +128 (XOR 0x80) and subtract 128 * row_sum(weight) from bias
+// at load time so inference executes a single exact vpdpbusd instruction.
+#if defined(USE_VNNI) && !defined(USE_VNNI_INT8)
+inline constexpr bool UsePrebiasedSignedVnni = true;
+#else
+inline constexpr bool UsePrebiasedSignedVnni = false;
+#endif
+
 namespace detail {
 
     // ------------------------------------------------------------------------
@@ -59,7 +68,7 @@ namespace detail {
         static constexpr int NumChunks = InSize / ChunkSize;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=4");
 
-        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU>
+        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
         {
@@ -71,33 +80,109 @@ namespace detail {
             const auto input32 = reinterpret_cast<const int32_t *>(input);
 
             typedef VecBatch<OutSize, int32_t, I> OutB;
-            typename I32Op::R                     acc[OutB::NumBatch];
+            constexpr int MaxAccRegs = (I == AVX512) ? 16 : 8;
+            [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
+
+            auto runTile = [&](int j0, auto tileTag) {
+                constexpr int     TileN = decltype(tileTag)::value;
+                typename I32Op::R acc[TileN];
+                for (int t = 0; t < TileN; t++) {
+                    if constexpr (Bias)
+                        acc[t] = I32LS::load(bias + (j0 + t) * OutB::RegWidth);
+                    else
+                        acc[t] = I32Op::setzero();
+                }
+
+                for (int i = 0; i < NumChunks; i++) {
+                    auto in0 = typename I8Op::R(I32Op::set1(input32[i]));  // Broadcast input value
+                    auto w0 =
+                        reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
+                    if constexpr (PreReLU)
+                        in0 = I8Op::max(in0, I8Op::setzero());
+                    if constexpr (SignedInput && Prebiased)
+                        in0 = I8Op::bitxor(in0, signFlip);
+
+                    for (int t = 0; t < TileN; t++) {
+                        if constexpr (SignedInput && !Prebiased)
+                            I8Op::dot4_i8i8_accum(acc[t], in0, I8LS::load(&w0[j0 + t]));
+                        else
+                            I8Op::dot4_u7i8_accum(acc[t], in0, I8LS::load(&w0[j0 + t]));
+                    }
+                }
+
+                for (int t = 0; t < TileN; t++) {
+                    if constexpr (PostReLU)
+                        acc[t] = I32Op::max(acc[t], I32Op::setzero());
+                    I32LS::store(output + (j0 + t) * OutB::RegWidth, acc[t]);
+                }
+            };
+
+            if constexpr (OutB::NumBatch <= MaxAccRegs) {
+                runTile(0, std::integral_constant<int, OutB::NumBatch>{});
+            } else {
+                constexpr int FullTiles = OutB::NumBatch / MaxAccRegs;
+                constexpr int Tail      = OutB::NumBatch % MaxAccRegs;
+                for (int tile = 0; tile < FullTiles; ++tile)
+                    runTile(tile * MaxAccRegs, std::integral_constant<int, MaxAccRegs>{});
+                if constexpr (Tail > 0)
+                    runTile(FullTiles * MaxAccRegs, std::integral_constant<int, Tail>{});
+            }
+        }
+
+        template <int BatchN, bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
+        static void forwardBatch(int32_t *const (&outputs)[BatchN],
+                                 const int8_t *const (&inputs)[BatchN],
+                                 const int8_t  *weight,
+                                 const int32_t *bias)
+        {
+            typedef detail::VecLoadStore<int8_t, Alignment, I>  I8LS;
+            typedef detail::VecLoadStore<int32_t, Alignment, I> I32LS;
+            typedef detail::VecOp<int8_t, I>                    I8Op;
+            typedef detail::VecOp<int32_t, I>                   I32Op;
+
+            typedef VecBatch<OutSize, int32_t, I> OutB;
+            typename I32Op::R                     acc[BatchN][OutB::NumBatch];
             for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (Bias)
-                    acc[j] = I32LS::load(bias + j * OutB::RegWidth);
-                else
-                    acc[j] = I32Op::setzero();
+                auto b0 = Bias ? I32LS::load(bias + j * OutB::RegWidth) : I32Op::setzero();
+                for (int k = 0; k < BatchN; k++)
+                    acc[k][j] = b0;
             }
 
+            const int32_t *in32[BatchN];
+            for (int k = 0; k < BatchN; k++)
+                in32[k] = reinterpret_cast<const int32_t *>(inputs[k]);
+
+            [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
             for (int i = 0; i < NumChunks; i++) {
-                auto in0 = typename I8Op::R(I32Op::set1(input32[i]));  // Broadcast input value
+                typename I8Op::R inVec[BatchN];
+                for (int k = 0; k < BatchN; k++) {
+                    auto v = typename I8Op::R(I32Op::set1(in32[k][i]));
+                    if constexpr (PreReLU)
+                        v = I8Op::max(v, I8Op::setzero());
+                    if constexpr (SignedInput && Prebiased)
+                        v = I8Op::bitxor(v, signFlip);
+                    inVec[k] = v;
+                }
                 auto w0 =
                     reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
-                if constexpr (PreReLU)
-                    in0 = I8Op::max(in0, I8Op::setzero());
 
                 for (int j = 0; j < OutB::NumBatch; j++) {
-                    if constexpr (SignedInput)
-                        I8Op::dot4_i8i8_accum(acc[j], in0, I8LS::load(&w0[j]));
-                    else
-                        I8Op::dot4_u7i8_accum(acc[j], in0, I8LS::load(&w0[j]));
+                    auto wj = I8LS::load(&w0[j]);
+                    for (int k = 0; k < BatchN; k++) {
+                        if constexpr (SignedInput && !Prebiased)
+                            I8Op::dot4_i8i8_accum(acc[k][j], inVec[k], wj);
+                        else
+                            I8Op::dot4_u7i8_accum(acc[k][j], inVec[k], wj);
+                    }
                 }
             }
 
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                if constexpr (PostReLU)
-                    acc[j] = I32Op::max(acc[j], I32Op::setzero());
-                I32LS::store(output + j * OutB::RegWidth, acc[j]);
+            for (int k = 0; k < BatchN; k++) {
+                for (int j = 0; j < OutB::NumBatch; j++) {
+                    if constexpr (PostReLU)
+                        acc[k][j] = I32Op::max(acc[k][j], I32Op::setzero());
+                    I32LS::store(outputs[k] + j * OutB::RegWidth, acc[k][j]);
+                }
             }
         }
     };
@@ -113,7 +198,7 @@ namespace detail {
                          && (OutSize >= 4 && OutSize % 4 == 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra == 0)>>
     {
-        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU>
+        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
         {
@@ -191,7 +276,7 @@ namespace detail {
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra > 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumBatch == 0)>>
     {
-        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU>
+        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
         {
@@ -204,10 +289,10 @@ namespace detail {
                        int8_t,
                        std::min(Alignment, 32),
                        getInstTypeOfWidth(simd::NativeInstType, 256)>::
-                    template forward<SignedInput, Bias, PreReLU, PostReLU>(output,
-                                                                           input,
-                                                                           weight,
-                                                                           bias);
+                    template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output,
+                                                                                      input,
+                                                                                      weight,
+                                                                                      bias);
             }
             else if constexpr (!detail::VecBatch<InSize,
                                                  int8_t,
@@ -218,10 +303,10 @@ namespace detail {
                        int8_t,
                        std::min(Alignment, 16),
                        getInstTypeOfWidth(simd::NativeInstType, 128)>::
-                    template forward<SignedInput, Bias, PreReLU, PostReLU>(output,
-                                                                           input,
-                                                                           weight,
-                                                                           bias);
+                    template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output,
+                                                                                      input,
+                                                                                      weight,
+                                                                                      bias);
             }
             else {
                 static_assert(always_false_v<std::integral_constant<int, OutSize>,
@@ -246,7 +331,7 @@ namespace detail {
         static constexpr int NumChunks = InSize / ChunkSize;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=2");
 
-        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU>
+        template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int16_t *input, const int16_t *weight, const int32_t *bias)
         {
@@ -274,13 +359,63 @@ namespace detail {
                     in0 = I16Op::max(in0, I16Op::setzero());
 
                 for (int j = 0; j < OutB::NumBatch; j++)
-                    acc[j] = I32Op::add(acc[j], I16Op::dot2(in0, I16LS::load(&w0[j])));
+                    I16Op::dot2_accum(acc[j], in0, I16LS::load(&w0[j]));
             }
 
             for (int j = 0; j < OutB::NumBatch; j++) {
                 if constexpr (PostReLU)
                     acc[j] = I32Op::max(acc[j], I32Op::setzero());
                 I32LS::store(output + j * OutB::RegWidth, acc[j]);
+            }
+        }
+
+        template <int BatchN, bool Bias, bool PreReLU, bool PostReLU>
+        static void forwardBatch(int32_t *const (&outputs)[BatchN],
+                                 const int16_t *const (&inputs)[BatchN],
+                                 const int16_t *weight,
+                                 const int32_t *bias)
+        {
+            typedef detail::VecLoadStore<int16_t, Alignment, I> I16LS;
+            typedef detail::VecLoadStore<int32_t, Alignment, I> I32LS;
+            typedef detail::VecOp<int16_t, I>                   I16Op;
+            typedef detail::VecOp<int32_t, I>                   I32Op;
+
+            typedef VecBatch<OutSize, int32_t, I> OutB;
+            typename I32Op::R                     acc[BatchN][OutB::NumBatch];
+            for (int j = 0; j < OutB::NumBatch; j++) {
+                auto b0 = Bias ? I32LS::load(bias + j * OutB::RegWidth) : I32Op::setzero();
+                for (int k = 0; k < BatchN; k++)
+                    acc[k][j] = b0;
+            }
+
+            const int32_t *in32[BatchN];
+            for (int k = 0; k < BatchN; k++)
+                in32[k] = reinterpret_cast<const int32_t *>(inputs[k]);
+
+            for (int i = 0; i < NumChunks; i++) {
+                typename I16Op::R inVec[BatchN];
+                for (int k = 0; k < BatchN; k++) {
+                    auto v = typename I16Op::R(I32Op::set1(in32[k][i]));
+                    if constexpr (PreReLU)
+                        v = I16Op::max(v, I16Op::setzero());
+                    inVec[k] = v;
+                }
+                auto w0 =
+                    reinterpret_cast<const typename I16Op::R *>(weight + i * OutSize * ChunkSize);
+
+                for (int j = 0; j < OutB::NumBatch; j++) {
+                    auto wj = I16LS::load(&w0[j]);
+                    for (int k = 0; k < BatchN; k++)
+                        I16Op::dot2_accum(acc[k][j], inVec[k], wj);
+                }
+            }
+
+            for (int k = 0; k < BatchN; k++) {
+                for (int j = 0; j < OutB::NumBatch; j++) {
+                    if constexpr (PostReLU)
+                        acc[k][j] = I32Op::max(acc[k][j], I32Op::setzero());
+                    I32LS::store(outputs[k] + j * OutB::RegWidth, acc[k][j]);
+                }
             }
         }
     };
@@ -378,6 +513,25 @@ void preprocessDynamicWeightLinear(WeightType *weight, BiasType *bias)
     }
 }
 
+/// Preprocess a signed-input int8 linear layer, folding the +128 input bias
+/// offset into bias[] when UsePrebiasedSignedVnni is enabled.
+template <int             OutSize,
+          int             InSize,
+          int             Alignment = NativeAlignment,
+          InstructionType Inst      = NativeInstType>
+void preprocessLinearSigned(int8_t weight[OutSize * InSize], int32_t bias[OutSize])
+{
+    if constexpr (UsePrebiasedSignedVnni) {
+        for (int o = 0; o < OutSize; ++o) {
+            int32_t rowSum = 0;
+            for (int k = 0; k < InSize; ++k)
+                rowSum += static_cast<int32_t>(weight[o * InSize + k]);
+            bias[o] -= 128 * rowSum;
+        }
+    }
+    preprocessLinear<OutSize, InSize, Alignment, Inst, int8_t>(weight);
+}
+
 /// Apply int8/int16 linear layer with int32 accumulation.
 template <int             OutSize,
           int             InSize,
@@ -388,7 +542,8 @@ template <int             OutSize,
           int             Alignment   = NativeAlignment,
           InstructionType Inst        = NativeInstType,
           typename AccType            = int32_t,
-          typename InputType          = int8_t>
+          typename InputType          = int8_t,
+          bool            Prebiased   = false>
 FORCE_INLINE AccType *linear(AccType         *output,
                              const InputType *input,
                              const InputType  weight[OutSize * InSize],
@@ -405,9 +560,48 @@ FORCE_INLINE AccType *linear(AccType         *output,
         assert(isPtrAligned<Alignment>(bias));
 
     typedef detail::Affine<OutSize, InSize, InputType, Alignment, Inst> Affine;
-    Affine::template forward<SignedInput, Bias, PreReLU, PostReLU>(output, input, weight, bias);
+    Affine::template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output, input, weight, bias);
 
     return output + OutSize;
+}
+
+/// Apply a shared-weight int8 linear layer to BatchN inputs simultaneously.
+template <int             BatchN,
+          int             OutSize,
+          int             InSize,
+          bool            SignedInput = false,
+          bool            Bias        = true,
+          bool            PreReLU     = false,
+          bool            PostReLU    = false,
+          bool            Prebiased   = false,
+          int             Alignment   = NativeAlignment,
+          InstructionType Inst        = NativeInstType>
+FORCE_INLINE void linearBatch(int32_t *const (&outputs)[BatchN],
+                              const int8_t *const (&inputs)[BatchN],
+                              const int8_t  weight[OutSize * InSize],
+                              const int32_t bias[OutSize])
+{
+    typedef detail::Affine<OutSize, InSize, int8_t, Alignment, Inst> Affine;
+    Affine::template forwardBatch<BatchN, SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
+        outputs, inputs, weight, bias);
+}
+
+/// Apply a shared-weight int16 linear layer to BatchN inputs simultaneously.
+template <int             BatchN,
+          int             OutSize,
+          int             InSize,
+          bool            Bias      = true,
+          bool            PreReLU   = false,
+          bool            PostReLU  = false,
+          int             Alignment = NativeAlignment,
+          InstructionType Inst      = NativeInstType>
+FORCE_INLINE void linearBatch16(int32_t *const (&outputs)[BatchN],
+                                const int16_t *const (&inputs)[BatchN],
+                                const int16_t weight[OutSize * InSize],
+                                const int32_t bias[OutSize])
+{
+    typedef detail::Affine<OutSize, InSize, int16_t, Alignment, Inst> Affine;
+    Affine::template forwardBatch<BatchN, Bias, PreReLU, PostReLU>(outputs, inputs, weight, bias);
 }
 
 }  // namespace Momoku::NNUE::simd

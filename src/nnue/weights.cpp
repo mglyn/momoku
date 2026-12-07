@@ -33,7 +33,7 @@ namespace {
 template <int OutSize, int InSize> void preprocess(StarBlockWeight<OutSize, InSize>& b) {
 	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
 	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
-	simd::preprocessLinear<OutSize, OutSize>(b.value_corner_down.weight);
+	simd::preprocessLinearSigned<OutSize, OutSize>(b.value_corner_down.weight, b.value_corner_down.bias);
 }
 
 void preprocess(Weight& w) {
