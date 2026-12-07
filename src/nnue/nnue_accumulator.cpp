@@ -129,13 +129,13 @@ Accumulator::Accumulator(const Weight &w)
     std::iota(versionInnerIndexTable, versionInnerIndexTable + cells, 0);
     std::iota(versionOuterIndexTable, versionOuterIndexTable + outerCells, 0);
     initIndexTable();
+    std::memset(deltaConv, 0, sizeof(deltaConv));
 
     // Init mapConv to bias
     for (int i = 0; i < outerBoardSize * outerBoardSize; i++)
         simd::copy<FeatDWConvDim>(mapConv[i].data(), w.feature_dwconv_bias);
     // Init valueSum to zeros
     auto &valueSum = valueSumTable[0];
-    simd::zero<FeatureDim>(valueSum.global.data());
     for (int i = 0; i < ValueSumType::NGroup; i++)
         for (int j = 0; j < ValueSumType::NGroup; j++)
             simd::zero<FeatureDim>(valueSum.group[i][j].data());
@@ -196,7 +196,6 @@ Accumulator::Accumulator(const Weight &w)
                         I32LS::store(vSumPtr, vSum0);
                         I32LS::store(vSumPtr + VSumB::RegWidth, vSum1);
                     };
-                addToAccumulator(valueSum.global);
                 addToAccumulator(valueSum.group[groupIndex[y]][groupIndex[x]]);
             }
         }
@@ -220,7 +219,6 @@ Accumulator::Accumulator(const Weight &w)
                         I32LS::store(vSumPtr, vSum0);
                         I32LS::store(vSumPtr + VSumB::RegWidth, vSum1);
                     };
-                addToAccumulator(valueSum.global);
                 addToAccumulator(valueSum.group[groupIndex[y]][groupIndex[x]]);
             }
         }
@@ -250,17 +248,16 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
     typedef Batch<FeatDWConvDim, int16_t> ConvB;
     typedef Batch<FeatureDim, int32_t>    VSumB;
 
-    // Accumulate 3x3 depthwise-conv deltas in an L1-resident 13x13 stack buffer
-    // indexed by (outerY - by0) * 13 + (outerX - bx0). Every touched cell (including
-    // outer border padding) is guaranteed to fall in [0..12] x [0..12].
+    // Touched interior bounding box in outer coordinates [1..boardSize].
+    // Persistent deltaConv[outerCells] stays zero on all interior cells [1..boardSize]^2 between
+    // moves because commit visits every reachable interior cell and clears it on read; outer
+    // border padding (row/col 0 and boardSize+1) is write-only and never read.
     const int bx0 = x - 5;
     const int by0 = y - 5;
     const int x0  = std::max(bx0, 1);
     const int y0  = std::max(by0, 1);
     const int x1  = std::min(x + 7, boardSize);
     const int y1  = std::min(y + 7, boardSize);
-    alignas(64) std::array<int16_t, FeatDWConvDim> deltaConv[13 * 13];
-    std::memset(deltaConv, 0, sizeof(deltaConv));
 
     struct OnePointChange
     {
@@ -342,13 +339,11 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
         c.newCodebookIdx  = w.mapping_index[c.mappingIdx][rayShapes[i].newShape];
     }
 
-    // Init value sum accumulator. Only per-group sums are accumulated here; the global sum is the
-    // invariant total of the 9 groups and is computed from them once at the end of the move.
-    I32Op::R vSumGroup[ValueSumType::NGroup][ValueSumType::NGroup][VSumB::NumBatch];
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++)
-            for (int b = 0; b < VSumB::NumBatch; b++)
-                vSumGroup[i][j][b] = I32Op::setzero();
+    // Copy previous ply's 9 group value sums into the next version so ray and conv updates can
+    // accumulate directly without maintaining a 2.3 KB stack mirror or a final merge pass.
+    auto &valueSumOld = valueSumTable[currentVersion];
+    auto &valueSumNew = valueSumTable[currentVersion + 1];
+    std::memcpy(&valueSumNew, &valueSumOld, sizeof(ValueSumType));
 
     // On 512-bit SIMD (ConvB::NumBatch == 1), all 9 depthwise conv weights fit in registers.
     [[maybe_unused]] I16Op::R convWReg[9];
@@ -363,8 +358,8 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
             oldFeats[b] = I16Op::slli<2>(oldFeats[b]);  // mul 4
             newFeats[b] = I16Op::slli<2>(newFeats[b]);  // mul 4
         }
-        const int localBase = (cy - by0) * 13 + (cx - bx0);
-        for (int dy = 0, rowOff = localBase; dy <= 2; dy++, rowOff += 13) {
+        const int outerBase = cy * outerBoardSize + cx;
+        for (int dy = 0, rowOff = outerBase; dy <= 2; dy++, rowOff += outerBoardSize) {
             for (int dx = 0; dx <= 2; dx++) {
                 const int wIdx    = 8 - dy * 3 - dx;
                 auto     *convPtr = deltaConv[rowOff + dx].data();
@@ -387,14 +382,15 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
             }
         }
 
-        // Update valueSum
-        auto &vGroup = vSumGroup[groupIndex[cy]][groupIndex[cx]];
+        // Update upper (non-dwconv) channels of valueSumNew directly
+        auto *vGroup = valueSumNew.group[groupIndex[cy]][groupIndex[cx]].data();
         for (int b = ConvB::NumBatch; b < FeatB::NumBatch; b++) {
             auto deltaF             = I16Op::sub(newFeats[b], oldFeats[b]);
             auto [deltaF0, deltaF1] = Convert<int16_t, int32_t>::convert(deltaF);
-            const int offset        = 2 * b;
-            vGroup[offset + 0]      = I32Op::add(vGroup[offset + 0], deltaF0);
-            vGroup[offset + 1]      = I32Op::add(vGroup[offset + 1], deltaF1);
+            const int off0          = (2 * b + 0) * VSumB::RegWidth;
+            const int off1          = (2 * b + 1) * VSumB::RegWidth;
+            I32LS::store(vGroup + off0, I32Op::add(I32LS::load(vGroup + off0), deltaF0));
+            I32LS::store(vGroup + off1, I32Op::add(I32LS::load(vGroup + off1), deltaF1));
         }
     };
 
@@ -455,67 +451,84 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
         accumulateConvAndValue(c.x, c.y, oldFeats, newFeats);
     }
 
-    // Commit touched mapConv cells once and accumulate their ReLU delta into vSumGroup
-    int            newMapConvIdx = changeNum.outer;
-    const int      lxMin         = x0 - bx0;
-    const int      lxMax         = x1 - bx0;
-    const uint16_t xValidMask    = static_cast<uint16_t>(((1u << (lxMax - lxMin + 1)) - 1u) << lxMin);
-    for (int yi = y0, outerIdxBase = y0 * outerBoardSize; yi <= y1;
-         yi++, outerIdxBase += outerBoardSize) {
-        const int      i          = groupIndex[yi - 1];
-        const int      ly         = yi - by0;
-        const int      deltaRow   = ly * 13;
-        uint16_t       rowMask    = static_cast<uint16_t>(TouchedConvMask[ly] & xValidMask);
-        while (rowMask) {
-            const int lx            = std::countr_zero(rowMask);
-            rowMask                 = static_cast<uint16_t>(rowMask & (rowMask - 1));
-            const int xi            = bx0 + lx;
-            const int j             = groupIndex[xi - 1];
-            const int outerIdx      = xi + outerIdxBase;
-            const int oldMapConvIdx = versionOuterIndexTable[outerVersionIdxBasePrev + outerIdx];
-            versionOuterIndexTable[outerVersionIdxBase + outerIdx] = newMapConvIdx;
-            for (int b = 0; b < ConvB::NumBatch; b++) {
-                auto oldConvF   = I16LS::load(mapConv[oldMapConvIdx].data() + b * ConvB::RegWidth);
-                auto deltaConvF = I16LS::load(deltaConv[deltaRow + lx].data() + b * ConvB::RegWidth);
-                auto newConvF   = I16Op::add(oldConvF, deltaConvF);
-                I16LS::store(mapConv[newMapConvIdx].data() + b * ConvB::RegWidth, newConvF);
-                oldConvF      = I16Op::max(oldConvF, I16Op::setzero());  // relu
-                newConvF      = I16Op::max(newConvF, I16Op::setzero());  // relu
-                auto deltaF   = I16Op::sub(newConvF, oldConvF);
-                auto [v0, v1] = Convert<int16_t, int32_t>::convert(deltaF);
+    // Commit touched mapConv cells grouped by 5x5 value-sum block so each group's lower-32
+    // int32 accumulators stay live in registers across the entire block instead of spilling to a
+    // 2.3 KB stack array.
+    int      newMapConvIdx = changeNum.outer;
+    uint16_t groupXMask[ValueSumType::NGroup];
+    for (int gj = 0; gj < ValueSumType::NGroup; gj++) {
+        const int gx0 = std::max(x0, gj * 5 + 1);
+        const int gx1 = std::min(x1, gj * 5 + 5);
+        if (gx0 <= gx1) {
+            const int lo   = gx0 - bx0;
+            const int cnt  = gx1 - gx0 + 1;
+            groupXMask[gj] = static_cast<uint16_t>(((1u << cnt) - 1u) << lo);
+        } else {
+            groupXMask[gj] = 0;
+        }
+    }
 
-                const int offset            = 2 * b;
-                vSumGroup[i][j][offset + 0] = I32Op::add(vSumGroup[i][j][offset + 0], v0);
-                vSumGroup[i][j][offset + 1] = I32Op::add(vSumGroup[i][j][offset + 1], v1);
+    for (int gi = 0; gi < ValueSumType::NGroup; gi++) {
+        const int ry0 = std::max(y0, gi * 5 + 1);
+        const int ry1 = std::min(y1, gi * 5 + 5);
+        if (ry0 > ry1)
+            continue;
+        for (int gj = 0; gj < ValueSumType::NGroup; gj++) {
+            const uint16_t gxMask = groupXMask[gj];
+            if (!gxMask)
+                continue;
+
+            uint16_t anyMask = 0;
+            for (int yi = ry0; yi <= ry1; yi++)
+                anyMask = static_cast<uint16_t>(anyMask | (TouchedConvMask[yi - by0] & gxMask));
+            if (!anyMask)
+                continue;
+
+            auto    *vGroup = valueSumNew.group[gi][gj].data();
+            I32Op::R acc[ConvB::NumBatch * 2];
+            for (int b = 0; b < ConvB::NumBatch; b++) {
+                acc[2 * b + 0] = I32LS::load(vGroup + (2 * b + 0) * VSumB::RegWidth);
+                acc[2 * b + 1] = I32LS::load(vGroup + (2 * b + 1) * VSumB::RegWidth);
             }
-            newMapConvIdx++;
+
+            const auto zero16 = I16Op::setzero();
+            for (int yi = ry0, outerIdxBase = ry0 * outerBoardSize; yi <= ry1;
+                 yi++, outerIdxBase += outerBoardSize) {
+                uint16_t subMask = static_cast<uint16_t>(TouchedConvMask[yi - by0] & gxMask);
+                while (subMask) {
+                    const int lx            = std::countr_zero(subMask);
+                    subMask                 = static_cast<uint16_t>(subMask & (subMask - 1));
+                    const int outerIdx      = bx0 + lx + outerIdxBase;
+                    const int oldMapConvIdx = versionOuterIndexTable[outerVersionIdxBasePrev + outerIdx];
+                    versionOuterIndexTable[outerVersionIdxBase + outerIdx] = newMapConvIdx;
+                    for (int b = 0; b < ConvB::NumBatch; b++) {
+                        const int off        = b * ConvB::RegWidth;
+                        auto      oldConvF   = I16LS::load(mapConv[oldMapConvIdx].data() + off);
+                        auto      deltaConvF = I16LS::load(deltaConv[outerIdx].data() + off);
+                        I16LS::store(deltaConv[outerIdx].data() + off, zero16);
+                        auto newConvF = I16Op::add(oldConvF, deltaConvF);
+                        I16LS::store(mapConv[newMapConvIdx].data() + off, newConvF);
+                        oldConvF       = I16Op::max(oldConvF, zero16);  // relu
+                        newConvF       = I16Op::max(newConvF, zero16);  // relu
+                        auto deltaF    = I16Op::sub(newConvF, oldConvF);
+                        auto [v0, v1]  = Convert<int16_t, int32_t>::convert(deltaF);
+                        acc[2 * b + 0] = I32Op::add(acc[2 * b + 0], v0);
+                        acc[2 * b + 1] = I32Op::add(acc[2 * b + 1], v1);
+                    }
+                    newMapConvIdx++;
+                }
+            }
+
+            for (int b = 0; b < ConvB::NumBatch; b++) {
+                I32LS::store(vGroup + (2 * b + 0) * VSumB::RegWidth, acc[2 * b + 0]);
+                I32LS::store(vGroup + (2 * b + 1) * VSumB::RegWidth, acc[2 * b + 1]);
+            }
         }
     }
 
     // Move to next version
     currentVersion++;
     versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
-
-    // Store value sum: first the per-group sums, then set the global sum to their total. The global
-    // sum is the invariant sum of the 9 groups, so deriving it here once is bit-identical to (and
-    // cheaper than) propagating a separate global accumulator per changed cell above.
-    auto &valueSumOld = valueSumTable[currentVersion - 1];
-    auto &valueSumNew = valueSumTable[currentVersion];
-    for (int i = 0; i < ValueSumType::NGroup; i++)
-        for (int j = 0; j < ValueSumType::NGroup; j++)
-            for (int b = 0; b < VSumB::NumBatch; b++) {
-                auto vOld = I32LS::load(valueSumOld.group[i][j].data() + b * VSumB::RegWidth);
-                auto vNew = I32Op::add(vOld, vSumGroup[i][j][b]);
-                I32LS::store(valueSumNew.group[i][j].data() + b * VSumB::RegWidth, vNew);
-            }
-    for (int b = 0; b < VSumB::NumBatch; b++) {
-        auto acc = I32Op::setzero();
-        for (int i = 0; i < ValueSumType::NGroup; i++)
-            for (int j = 0; j < ValueSumType::NGroup; j++)
-                acc = I32Op::add(acc,
-                                 I32LS::load(valueSumNew.group[i][j].data() + b * VSumB::RegWidth));
-        I32LS::store(valueSumNew.global.data() + b * VSumB::RegWidth, acc);
-    }
 }
 
 

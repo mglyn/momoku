@@ -107,6 +107,24 @@ inline void starBlock4(int8_t *out0,
     }
 }
 
+inline void sumValueGroups(int32_t global[FeatureDim], const ValueSumType &valueSum)
+{
+    typedef Batch<FeatureDim, int32_t> VSumB;
+    for (int b = 0; b < VSumB::NumBatch; b++) {
+        const int off = b * VSumB::RegWidth;
+        auto      acc = I32LS::load(valueSum.group[0][0].data() + off);
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[0][1].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[0][2].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[1][0].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[1][1].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[1][2].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[2][0].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[2][1].data() + off));
+        acc           = I32Op::add(acc, I32LS::load(valueSum.group[2][2].data() + off));
+        I32LS::store(global + off, acc);
+    }
+}
+
 }  // namespace
 
 std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) const
@@ -115,9 +133,11 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
     const auto &bucket   = w.buckets[0];
 
     // convert value sum from int32 to int8
-    // global feature sum
+    // global feature sum (derived from the 9 group sums, which are read below)
+    alignas(Alignment) int32_t globalSum[FeatureDim];
+    sumValueGroups(globalSum, valueSum);
     alignas(Alignment) int8_t layer0[FeatureDim + ValueDim * 4];
-    simd::crelu<FeatureDim, 256, true>(layer0, valueSum.global.data());
+    simd::crelu<FeatureDim, 256, true>(layer0, globalSum);
     // group feature sum
     alignas(Alignment) int8_t group0[ValueSumType::NGroup][ValueSumType::NGroup][FeatureDim];
     for (int i = 0; i < ValueSumType::NGroup; i++)
@@ -204,8 +224,10 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
     const auto &valueSum = valueSumTable[currentVersion];
     const auto &bucket   = w.buckets[0];
 
+    alignas(Alignment) int32_t globalSum[FeatureDim];
+    sumValueGroups(globalSum, valueSum);
     alignas(Alignment) int8_t layer0[FeatureDim];
-    simd::crelu<FeatureDim, 256, true>(layer0, valueSum.global.data());
+    simd::crelu<FeatureDim, 256, true>(layer0, globalSum);
 
     // policy pwconv weight layer
     alignas(Alignment) int32_t layer1i32[PolicyDim * 2];
