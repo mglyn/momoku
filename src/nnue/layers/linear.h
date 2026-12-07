@@ -97,14 +97,15 @@ namespace detail {
             constexpr int MaxAccRegs = (I == AVX512) ? 16 : 8;
             [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
 
+            typedef detail::LinearAcc<I> AccOp;
             auto runTile = [&](int j0, auto tileTag) {
                 constexpr int     TileN = decltype(tileTag)::value;
-                typename I32Op::R acc[TileN];
+                typename AccOp::R acc[TileN];
                 for (int t = 0; t < TileN; t++) {
                     if constexpr (Bias)
-                        acc[t] = I32LS::load(bias + (j0 + t) * OutB::RegWidth);
+                        acc[t] = AccOp::fromI32(I32LS::load(bias + (j0 + t) * OutB::RegWidth));
                     else
-                        acc[t] = I32Op::setzero();
+                        acc[t] = AccOp::fromI32(I32Op::setzero());
                 }
 
                 for (int i = 0; i < NumChunks; i++) {
@@ -120,16 +121,17 @@ namespace detail {
                     for (int t = 0; t < TileN; t++) {
                         auto wt = I8LS::load(wBase + (j0 + t) * (OutB::RegWidth * ChunkSize));
                         if constexpr (SignedInput && !Prebiased)
-                            I8Op::dot4_i8i8_accum(acc[t], in0, wt);
+                            AccOp::dot4_i8i8(acc[t], in0, wt);
                         else
-                            I8Op::dot4_u7i8_accum(acc[t], in0, wt);
+                            AccOp::dot4_u7i8(acc[t], in0, wt);
                     }
                 }
 
                 for (int t = 0; t < TileN; t++) {
+                    auto out = AccOp::toI32(acc[t]);
                     if constexpr (PostReLU)
-                        acc[t] = I32Op::max(acc[t], I32Op::setzero());
-                    I32LS::store(output + (j0 + t) * OutB::RegWidth, acc[t]);
+                        out = I32Op::max(out, I32Op::setzero());
+                    I32LS::store(output + (j0 + t) * OutB::RegWidth, out);
                 }
             };
 
@@ -161,11 +163,13 @@ namespace detail {
             constexpr int TileJ      = (MaxAccRegs / BatchN) > 0 ? (MaxAccRegs / BatchN) : 1;
             [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
 
+            typedef detail::LinearAcc<I> AccOp;
             auto runTile = [&](int j0, auto tileTag) {
                 constexpr int     TileN = decltype(tileTag)::value;
-                typename I32Op::R acc[BatchN][TileN];
+                typename AccOp::R acc[BatchN][TileN];
                 for (int t = 0; t < TileN; t++) {
-                    auto b0 = Bias ? I32LS::load(bias + (j0 + t) * OutB::RegWidth) : I32Op::setzero();
+                    auto b0 = AccOp::fromI32(
+                        Bias ? I32LS::load(bias + (j0 + t) * OutB::RegWidth) : I32Op::setzero());
                     for (int k = 0; k < BatchN; k++)
                         acc[k][t] = b0;
                 }
@@ -188,18 +192,19 @@ namespace detail {
                         auto wj = I8LS::load(wBase + (j0 + t) * (OutB::RegWidth * ChunkSize));
                         for (int k = 0; k < BatchN; k++) {
                             if constexpr (SignedInput && !Prebiased)
-                                I8Op::dot4_i8i8_accum(acc[k][t], inVec[k], wj);
+                                AccOp::dot4_i8i8(acc[k][t], inVec[k], wj);
                             else
-                                I8Op::dot4_u7i8_accum(acc[k][t], inVec[k], wj);
+                                AccOp::dot4_u7i8(acc[k][t], inVec[k], wj);
                         }
                     }
                 }
 
                 for (int k = 0; k < BatchN; k++) {
                     for (int t = 0; t < TileN; t++) {
+                        auto out = AccOp::toI32(acc[k][t]);
                         if constexpr (PostReLU)
-                            acc[k][t] = I32Op::max(acc[k][t], I32Op::setzero());
-                        I32LS::store(outputs[k] + (j0 + t) * OutB::RegWidth, acc[k][t]);
+                            out = I32Op::max(out, I32Op::setzero());
+                        I32LS::store(outputs[k] + (j0 + t) * OutB::RegWidth, out);
                     }
                 }
             };
@@ -398,9 +403,11 @@ namespace detail {
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
             typedef VecBatch<OutSize, int32_t, I> OutB;
-            typename I32Op::R                     acc[BatchN][OutB::NumBatch];
+            typedef detail::LinearAcc<I>          AccOp;
+            typename AccOp::R                     acc[BatchN][OutB::NumBatch];
             for (int j = 0; j < OutB::NumBatch; j++) {
-                auto b0 = Bias ? I32LS::load(bias + j * OutB::RegWidth) : I32Op::setzero();
+                auto b0 = AccOp::fromI32(
+                    Bias ? I32LS::load(bias + j * OutB::RegWidth) : I32Op::setzero());
                 for (int k = 0; k < BatchN; k++)
                     acc[k][j] = b0;
             }
@@ -420,15 +427,16 @@ namespace detail {
                 for (int j = 0; j < OutB::NumBatch; j++) {
                     auto wj = I16LS::load(wBase + j * (OutB::RegWidth * ChunkSize));
                     for (int k = 0; k < BatchN; k++)
-                        I16Op::dot2_accum(acc[k][j], inVec[k], wj);
+                        AccOp::dot2_i16(acc[k][j], inVec[k], wj);
                 }
             }
 
             for (int k = 0; k < BatchN; k++) {
                 for (int j = 0; j < OutB::NumBatch; j++) {
+                    auto out = AccOp::toI32(acc[k][j]);
                     if constexpr (PostReLU)
-                        acc[k][j] = I32Op::max(acc[k][j], I32Op::setzero());
-                    I32LS::store(outputs[k] + j * OutB::RegWidth, acc[k][j]);
+                        out = I32Op::max(out, I32Op::setzero());
+                    I32LS::store(outputs[k] + j * OutB::RegWidth, out);
                 }
             }
         }
