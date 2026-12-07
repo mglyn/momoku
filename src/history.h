@@ -65,4 +65,19 @@ using MainHistory = std::array<std::array<std::array<StatsEntry<int16_t, 10000>,
 /// It is indexed by color of the previous move, previous move's position and current move's type.
 using CounterMoveHistory = std::array<std::array<std::pair<Square, FType>, MAX_MOVE>, SIDE_NUM>;
 
+/// CorrectionHistory tracks per-side static evaluation residuals (search value minus raw static eval)
+/// indexed by coarse structural/continuation hashes, using fixed-point grain 64 (1 cp = 64 units,
+/// clamped to +/-8192 = +/-128 cp per table).
+constexpr int CORR_HIST_SIZE = 16384;
+constexpr int CORR_HIST_GRAIN = 64;
+constexpr int CORR_HIST_LIMIT = 8192;
+using CorrectionHistory = std::array<std::array<int16_t, CORR_HIST_SIZE>, SIDE_NUM>;
+
+inline void update_correction_entry(int16_t& entry, int diff, Depth depth) {
+	const int weight = std::min<int>(depth * depth + 2 * depth + 1, 128);
+	const int scaledDiff = std::clamp(diff * CORR_HIST_GRAIN, -CORR_HIST_LIMIT, CORR_HIST_LIMIT);
+	const int updated = (int(entry) * (256 - weight) + scaledDiff * weight) / 256;
+	entry = static_cast<int16_t>(std::clamp(updated, -CORR_HIST_LIMIT, CORR_HIST_LIMIT));
+}
+
 #endif

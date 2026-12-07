@@ -243,10 +243,16 @@ class Worker {
 
 	MainHistory mainHistory;
 	CounterMoveHistory counterMoveHistory;
+	CorrectionHistory contCorrHistory;
+	CorrectionHistory threatCorrHistory;
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params);
+
+uint32_t correction_cont_key(const Position& pos);
+uint32_t correction_threat_key(const Position& pos);
+Value adjust_eval_with_correction(Value rawEval, int contCorr, int threatCorr);
 
 struct SingularDecision {
 	Depth extension = 0;

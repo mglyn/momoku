@@ -930,6 +930,46 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 	harness.configure("swap1", 0);
 }
 
+void test_correction_history_contracts() {
+	Position emptyPos(RULE_BOARD_SIZE);
+	check(correction_cont_key(emptyPos) < CORR_HIST_SIZE, "empty-board cont correction key out of bounds");
+	check(correction_threat_key(emptyPos) < CORR_HIST_SIZE, "empty-board threat correction key out of bounds");
+
+	emptyPos.make_move(Square(7, 7));
+	check(correction_cont_key(emptyPos) < CORR_HIST_SIZE, "1-ply cont correction key out of bounds");
+	emptyPos.make_move(Square(8, 8));
+	check(correction_cont_key(emptyPos) < CORR_HIST_SIZE, "2-ply cont correction key out of bounds");
+	check(correction_threat_key(emptyPos) < CORR_HIST_SIZE, "2-ply threat correction key out of bounds");
+
+	int16_t shallowEntry = 0;
+	int16_t deepEntry = 0;
+	update_correction_entry(shallowEntry, 100, 2);
+	update_correction_entry(deepEntry, 100, 10);
+	check(shallowEntry > 0 && deepEntry > shallowEntry, "deeper search must update correction entry faster");
+
+	for (int i = 0; i < 64; ++i)
+		update_correction_entry(deepEntry, 5000, 12);
+	check(deepEntry <= CORR_HIST_LIMIT && deepEntry >= CORR_HIST_LIMIT - 64,
+		  "repeated large positive residuals must saturate cleanly near CORR_HIST_LIMIT");
+
+	int16_t negEntry = 0;
+	for (int i = 0; i < 64; ++i)
+		update_correction_entry(negEntry, -5000, 12);
+	check(negEntry >= -CORR_HIST_LIMIT && negEntry <= -CORR_HIST_LIMIT + 64,
+		  "repeated large negative residuals must saturate cleanly near -CORR_HIST_LIMIT");
+
+	check(adjust_eval_with_correction(VALUE_NONE, 4096, 4096) == VALUE_NONE, "correction must not alter VALUE_NONE");
+	check(adjust_eval_with_correction(mate_in(5), -4096, -4096) == mate_in(5),
+		  "correction must not alter winning mate scores");
+	check(adjust_eval_with_correction(mated_in(5), 4096, 4096) == mated_in(5),
+		  "correction must not alter losing mate scores");
+	check(adjust_eval_with_correction(100, 6400, 6400) == 200,
+		  "average grain-64 correction of +6400 must add exactly +100 cp");
+	check(adjust_eval_with_correction(VALUE_MATE_IN_MAX_PLY - 10, CORR_HIST_LIMIT, CORR_HIST_LIMIT) ==
+			  VALUE_MATE_IN_MAX_PLY - 1,
+		  "corrected evaluation must stay strictly below VALUE_MATE_IN_MAX_PLY");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -957,6 +997,7 @@ int main(int argc, char** argv) {
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
+		run_test("correction_history_contracts", test_correction_history_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {

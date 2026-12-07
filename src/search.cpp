@@ -124,6 +124,38 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 	return {0, false};
 }
 
+uint32_t correction_cont_key(const Position& pos) {
+	const uint32_t lastIdx = pos.st().move != Square::NONE ? uint32_t(pos.st().move.moveIndex()) : 225u;
+	const uint32_t prevIdx =
+		pos.cntMove() >= 2 && pos.prevst().move != Square::NONE ? uint32_t(pos.prevst().move.moveIndex()) : 225u;
+	uint32_t h = (prevIdx * 257u) ^ (lastIdx * 65537u);
+	h ^= h >> 16;
+	return h & (CORR_HIST_SIZE - 1);
+}
+
+uint32_t correction_threat_key(const Position& pos) {
+	const StateInfo& st = pos.st();
+	const Piece us = pos.side_to_move(), op = ~us;
+	const uint32_t lastIdx = st.move != Square::NONE ? uint32_t(st.move.moveIndex()) : 225u;
+	const uint32_t sig =
+		(uint32_t(std::min<int>(st.cntT[TH3][us], 3)) << 0) | (uint32_t(std::min<int>(st.cntT[TH3][op], 3)) << 2) |
+		(uint32_t(std::min<int>(st.cntT[T4][us], 3)) << 4) | (uint32_t(std::min<int>(st.cntT[T4][op], 3)) << 6) |
+		(uint32_t(std::min<int>(st.cntT[TDH3][us] + st.cntT[T4H3][us], 1)) << 8) |
+		(uint32_t(std::min<int>(st.cntT[TDH3][op] + st.cntT[T4H3][op], 1)) << 9) |
+		(uint32_t(std::min<int>(pos.cntMove() >> 3, 15)) << 10);
+	uint32_t h = (sig * 2654435761u) ^ (lastIdx * 2246822519u);
+	h ^= h >> 16;
+	return h & (CORR_HIST_SIZE - 1);
+}
+
+Value adjust_eval_with_correction(Value rawEval, int contCorr, int threatCorr) {
+	if (!is_valid(rawEval) || is_decisive(rawEval))
+		return rawEval;
+	// Average the two grain-64 tables -> correction in [-128, +128] cp.
+	const int corr = (contCorr + threatCorr) / (2 * CORR_HIST_GRAIN);
+	return std::clamp<Value>(rawEval + corr, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+}
+
 // Adjusts a mate from "plies to mate from the root" to
 // "plies to mate from the current position". Standard scores are unchanged.
 // The function is called before storing a value in the transposition table.
@@ -437,6 +469,10 @@ void Worker::clear() {
 			j = {Square::NONE, TNone};
 		}
 	}
+	for (auto& sideTable : contCorrHistory)
+		sideTable.fill(0);
+	for (auto& sideTable : threatCorrHistory)
+		sideTable.fill(0);
 }
 
 // template............
@@ -460,9 +496,11 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	Key posKey;
 	Square move, bestMove;
 	const Square excludedMove = ss->excludedMove;
+	const Value originalAlpha = alpha;
 	Depth newDepth;
-	Value bestValue, value, eval; // maxValue, probCutBeta;
+	Value bestValue, value, eval, rawStaticEval = VALUE_NONE; // maxValue, probCutBeta;
 	int opT5, opT;
+	uint32_t contKey = 0, threatKey = 0;
 
 	// Step 1. Initialize node
 	Worker* thisThread = this;
@@ -573,16 +611,26 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		ss->staticEval = eval = -(ss - 1)->staticEval;
 		if (opT5)
 			goto moves_loop;
-	} else if (ttHit) {
-		// Never assume anything about values stored in TT
-		ss->staticEval = eval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
-		// ttValue can be used as a better position evaluation
-		if (is_valid(ttData.value) && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
-			eval = ttData.value;
 	} else {
-		ss->staticEval = eval = staticEval(pos, params);
-		// Static evaluation is saved as it was before adjustment by correction history
-		ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE, eval, tt.generation());
+		contKey = correction_cont_key(pos);
+		threatKey = correction_threat_key(pos);
+		const int contCorr = contCorrHistory[us][contKey];
+		const int threatCorr = threatCorrHistory[us][threatKey];
+
+		if (ttHit) {
+			// Never assume anything about values stored in TT
+			rawStaticEval = is_valid(ttData.eval) ? ttData.eval : staticEval(pos, params);
+			ss->staticEval = eval = adjust_eval_with_correction(rawStaticEval, contCorr, threatCorr);
+			// ttValue can be used as a better position evaluation
+			if (is_valid(ttData.value) && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
+				eval = ttData.value;
+		} else {
+			rawStaticEval = staticEval(pos, params);
+			// Static evaluation is saved as it was before adjustment by correction history
+			ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE, rawStaticEval,
+						   tt.generation());
+			ss->staticEval = eval = adjust_eval_with_correction(rawStaticEval, contCorr, threatCorr);
+		}
 	}
 
 	// Step 6. Razoring
@@ -874,12 +922,26 @@ moves_loop:
 
 	// Write gathered information in transposition table. Note that the
 	// static evaluation is saved as it was before correction history.
-	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx))
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
-					   bestValue >= beta	? BOUND_LOWER
-					   : PvNode && bestMove ? BOUND_EXACT
-											: BOUND_UPPER,
-					   depth, bestMove, ss->staticEval, tt.generation());
+	const Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx)) {
+		const Value ttStaticEval = is_valid(rawStaticEval) ? rawStaticEval : ss->staticEval;
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttStaticEval,
+					   tt.generation());
+
+		// Update static evaluation correction history on non-forcing, non-decisive nodes
+		// when the search bound agrees with the residual direction.
+		if (!opT && is_valid(rawStaticEval) && !is_decisive(bestValue) &&
+			!(bestMove.is_ok() && pos.type(us, bestMove) >= T4)) {
+			const bool boundMatches =
+				(bound == BOUND_EXACT) || (bound == BOUND_LOWER && bestValue > ss->staticEval) ||
+				(bound == BOUND_UPPER && bestValue <= originalAlpha && bestValue < ss->staticEval);
+			if (boundMatches) {
+				const int diff = bestValue - rawStaticEval;
+				update_correction_entry(contCorrHistory[us][contKey], diff, depth);
+				update_correction_entry(threatCorrHistory[us][threatKey], diff, depth);
+			}
+		}
+	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
 
