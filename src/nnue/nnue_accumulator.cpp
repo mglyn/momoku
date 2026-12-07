@@ -300,11 +300,14 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
         uint32_t newShape;
     } rayShapes[4 * 10];
 
-    for (int dir = 0; dir < 4; dir++) {
-        const int mappingIdx = dir / 2;  // 0,1 -> 0; 2,3 -> 1
-        for (int dist = -5; dist <= 5; dist++) {
-            if (dist == 0)
-                continue;
+    // Interleave the four ray directions by distance so consecutive updates
+    // reduce overlapping 3x3 deltaConv patches and valueSum groups, breaking
+    // back-to-back store-to-load forwarding chains along each ray.
+    for (int dist = -5; dist <= 5; dist++) {
+        if (dist == 0)
+            continue;
+        for (int dir = 0; dir < 4; dir++) {
+            const int mappingIdx = dir / 2;  // 0,1 -> 0; 2,3 -> 1
 
             const int xi = x + dist * DX[dir];
             const int yi = y + dist * DY[dir];
@@ -343,7 +346,13 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
     // accumulate directly without maintaining a 2.3 KB stack mirror or a final merge pass.
     auto &valueSumOld = valueSumTable[currentVersion];
     auto &valueSumNew = valueSumTable[currentVersion + 1];
-    std::memcpy(&valueSumNew, &valueSumOld, sizeof(ValueSumType));
+    for (int gi = 0; gi < ValueSumType::NGroup; gi++)
+        for (int gj = 0; gj < ValueSumType::NGroup; gj++)
+            for (int b = 0; b < VSumB::NumBatch; b++) {
+                const int off = b * VSumB::RegWidth;
+                I32LS::store(valueSumNew.group[gi][gj].data() + off,
+                             I32LS::load(valueSumOld.group[gi][gj].data() + off));
+            }
 
     // On 512-bit SIMD (ConvB::NumBatch == 1), all 9 depthwise conv weights fit in registers.
     [[maybe_unused]] I16Op::R convWReg[9];
