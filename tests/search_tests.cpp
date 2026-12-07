@@ -952,6 +952,19 @@ void test_lmr_research_depth_contracts() {
 	check(compute_lmr_research_depth(10, mate_in(5), 0) == 10, "decisive mate value must keep nominal newDepth");
 }
 
+void test_tt_cutoff_contracts() {
+	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
+		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
+	check(can_tt_cutoff(false, 8, 8, 50, 100, BOUND_UPPER),
+		  "non-PV exact-depth fail-low TT entry (ttValue < beta) must cut off");
+	check(can_tt_cutoff(false, 10, 8, 100, 100, BOUND_EXACT), "deeper exact TT entry must cut off");
+	check(!can_tt_cutoff(true, 10, 8, 150, 100, BOUND_LOWER), "PV node must never take early TT cutoff");
+	check(!can_tt_cutoff(false, 7, 8, 150, 100, BOUND_LOWER), "shallower TT entry must not cut off");
+	check(!can_tt_cutoff(false, 8, 8, 150, 100, BOUND_UPPER), "mismatched upper bound must not cut off above beta");
+	check(!can_tt_cutoff(false, 8, 8, 50, 100, BOUND_LOWER), "mismatched lower bound must not cut off below beta");
+	check(!can_tt_cutoff(false, 8, 8, VALUE_NONE, 100, BOUND_EXACT), "invalid TT value must not cut off");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -981,6 +994,7 @@ int main(int argc, char** argv) {
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
+		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
