@@ -937,6 +937,31 @@ void test_correction_history_contracts() {
 
 	emptyPos.make_move(Square(7, 7));
 	check(correction_cont_key(emptyPos) < CORR_HIST_SIZE, "1-ply cont correction key out of bounds");
+	std::set<uint32_t> secondMoveKeys;
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x) {
+		for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+			if (x == 7 && y == 7)
+				continue;
+			emptyPos.make_move(Square(x, y));
+			const uint32_t k = correction_cont_key(emptyPos);
+			check(k < CORR_HIST_SIZE, "2-ply cont correction key out of bounds");
+			secondMoveKeys.insert(k);
+			emptyPos.undo();
+		}
+	}
+	check(secondMoveKeys.size() >= 200, "2-ply cont correction key must distinguish different second moves");
+
+	std::set<uint32_t> firstMoveKeys;
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x) {
+		if (x == 7)
+			continue;
+		Position p(RULE_BOARD_SIZE);
+		p.make_move(Square(x, 7));
+		p.make_move(Square(7, 7));
+		firstMoveKeys.insert(correction_cont_key(p));
+	}
+	check(firstMoveKeys.size() >= 12, "2-ply cont correction key must distinguish different first moves");
+
 	emptyPos.make_move(Square(8, 8));
 	check(correction_cont_key(emptyPos) < CORR_HIST_SIZE, "2-ply cont correction key out of bounds");
 	check(correction_threat_key(emptyPos) < CORR_HIST_SIZE, "2-ply threat correction key out of bounds");

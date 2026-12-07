@@ -128,7 +128,9 @@ uint32_t correction_cont_key(const Position& pos) {
 	const uint32_t lastIdx = pos.st().move != Square::NONE ? uint32_t(pos.st().move.moveIndex()) : 225u;
 	const uint32_t prevIdx =
 		pos.cntMove() >= 2 && pos.prevst().move != Square::NONE ? uint32_t(pos.prevst().move.moveIndex()) : 225u;
-	uint32_t h = (prevIdx * 257u) ^ (lastIdx * 65537u);
+	uint32_t h = (prevIdx << 8) | lastIdx;
+	h = (h ^ (h >> 16)) * 0x45d9f3bu;
+	h = (h ^ (h >> 16)) * 0x45d9f3bu;
 	h ^= h >> 16;
 	return h & (CORR_HIST_SIZE - 1);
 }
@@ -921,11 +923,11 @@ moves_loop:
 		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
 
 	// Write gathered information in transposition table. Note that the
-	// static evaluation is saved as it was before correction history.
+	// static evaluation is saved as it was before correction history (VALUE_NONE
+	// when opT skipped computing a raw static evaluation for this position).
 	const Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx)) {
-		const Value ttStaticEval = is_valid(rawStaticEval) ? rawStaticEval : ss->staticEval;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttStaticEval,
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, rawStaticEval,
 					   tt.generation());
 
 		// Update static evaluation correction history on non-forcing, non-decisive nodes
