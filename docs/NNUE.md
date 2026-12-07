@@ -74,7 +74,7 @@ NNUE 运行时包含两类大块内存：
   - 切换 `NNUEHugePages` 时直接基于内存中已加载的权重克隆新分配，不重新读取磁盘路径，避免文件移动/删除导致运行中断；
   - 释放大页内存前执行 `madvise(..., MADV_NOHUGEPAGE)`，避免 glibc 复用 VMA 时残留大页标记，保证先设 `NNUEFile` 再设 `Threads=16` 与反序设置具有一致的低 RSS；
   - ASan 构建下自动禁用 `madvise` 大页路径，Windows / macOS 下该选项安全生效但无 `madvise` 调用。
-- 宿主机复现或启用大页前，请确认 `/sys/kernel/mm/transparent_hugepage/enabled` 的输出包含字面量 **`[madvise]`**（方括号标出当前生效策略，例如 `always [madvise] never`；即使系统当前选中 `[never]`，输出文本中依然会出现无方括号的 `madvise`）。
+- 复现上表的 RSS 数据前，请确认 `/sys/kernel/mm/transparent_hugepage/enabled` 的输出包含字面量 **`[madvise]`**（方括号标出当前生效策略，例如 `always [madvise] never`；即使系统当前选中 `[never]`，输出文本中依然会出现无方括号的 `madvise`）。
 
 ---
 
