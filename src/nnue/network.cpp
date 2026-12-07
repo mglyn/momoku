@@ -99,6 +99,43 @@ inline void starBlock4(int8_t *out0,
         simd::crelu<OutSize, 128>(out1, outputi32[1]);
         simd::crelu<OutSize, 128>(out2, outputi32[2]);
         simd::crelu<OutSize, 128>(out3, outputi32[3]);
+    } else if constexpr (IT == simd::AVX2) {
+        alignas(Alignment) int32_t upi32[2][OutSize * 2];
+        alignas(Alignment) int8_t  up1[4][OutSize * 2];
+        alignas(Alignment) int8_t  up2[4][OutSize * 2];
+
+        int32_t *const      upOut[2] = {upi32[0], upi32[1]};
+        const int8_t *const inA[2]   = {in0, in1};
+        const int8_t *const inB[2]   = {in2, in3};
+
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up1.weight,
+                                                  w.value_corner_up1.bias);
+        simd::crelu<OutSize * 2, 128>(up1[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128>(up1[1], upi32[1]);
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up1.weight,
+                                                  w.value_corner_up1.bias);
+        simd::crelu<OutSize * 2, 128>(up1[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128>(up1[3], upi32[1]);
+
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up2.weight,
+                                                  w.value_corner_up2.bias);
+        simd::crelu<OutSize * 2, 128, true>(up2[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true>(up2[1], upi32[1]);
+        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up2.weight,
+                                                  w.value_corner_up2.bias);
+        simd::crelu<OutSize * 2, 128, true>(up2[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true>(up2[3], upi32[1]);
+
+        int8_t *const outs[4] = {out0, out1, out2, out3};
+        for (int k = 0; k < 4; ++k) {
+            alignas(Alignment) int8_t  dotsum[OutSize];
+            alignas(Alignment) int32_t outputi32[OutSize];
+            simd::dot2<OutSize, 128>(dotsum, up1[k], up2[k]);
+            simd::linear<OutSize, OutSize, true, true, false, false, Alignment, IT, int32_t, int8_t,
+                         simd::UsePrebiasedSignedVnni>(outputi32, dotsum, w.value_corner_down.weight,
+                                                       w.value_corner_down.bias);
+            simd::crelu<OutSize, 128>(outs[k], outputi32);
+        }
     } else {
         starBlock<OutSize, InSize>(out0, in0, w);
         starBlock<OutSize, InSize>(out1, in1, w);
