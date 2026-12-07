@@ -746,8 +746,8 @@ moves_loop:
 		uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
 
 		if (!PvNode || moveCount > 1) {
-			// Probe late alternatives at reduced depth; a move that raises alpha must still pass
-			// the full-depth null window.
+			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
+			// re-search depth from the margin over bestValue and re-search only if deeper.
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
