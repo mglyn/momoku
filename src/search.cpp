@@ -19,6 +19,7 @@
 #include "search.h"
 #include "engine.h"
 #include "nnue.h"
+#include "opening.h"
 #include "threads.h"
 #include "tt.h"
 
@@ -146,6 +147,18 @@ void Worker::start_searching() {
 	main_manager()->tm.init(limits, rootPos.side_to_move(), params);
 	tt.new_search();
 
+	if (rootPos.cntMove() == 0 && limits.swap1) {
+		const Square openingMove = Opening::swap1BalanceMove(rootPos.gameSize());
+		rootMoves.assign(1, RootMove(openingMove));
+		RootMove& opening = rootMoves.front();
+		opening.score = opening.previousScore = opening.averageScore = opening.uciScore = VALUE_ZERO;
+		main_manager()->bestPreviousScore = VALUE_ZERO;
+		main_manager()->bestPreviousAverageScore = VALUE_ZERO;
+		main_manager()->updates.onUpdateFull({1, VALUE_ZERO, 1, 1, {}, 0, 0, 0, opening.pv});
+		main_manager()->updates.onBestmove(rootMoves);
+		return;
+	}
+
 	if (rootMoves.empty()) {
 		rootMoves.emplace_back(Square::NONE);
 		// A full board is a draw, not a failed tactical search.  Keep the
@@ -181,6 +194,11 @@ void Worker::start_searching() {
 	// Send again PV info if we have a new best thread
 	if (bestThread != this)
 		main_manager()->pv(*bestThread, threads, tt, bestThread->completedDepth);
+
+	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
+		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth, bestThread->completedRootScore))
+			bestThread->rootMoves[0].swap = true;
+	}
 
 	main_manager()->updates.onBestmove(bestThread->rootMoves);
 }
@@ -342,8 +360,11 @@ void Worker::iterative_deepening() {
 				break;
 		}
 
-		if (!threads.stop)
+		if (!threads.stop) {
 			completedDepth = rootDepth;
+			if (!rootMoves.empty())
+				completedRootScore = rootMoves[0].score;
+		}
 
 		// We make sure not to pick an unproven mated-in score,
 		// in case this thread prematurely stopped search (aborted-search).

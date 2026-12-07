@@ -377,3 +377,37 @@ void Position::undo() {
 		_cand[previous.square]--;
 	}
 }
+
+void Position::apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask) {
+	if (mask.none())
+		return;
+
+	StateInfo& st = _st[_cntMove];
+	Key expansionKey = 0;
+
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (!mask.test(sq._sq))
+				continue;
+
+			st.range.x1 = std::min(st.range.x1, x);
+			st.range.y1 = std::min(st.range.y1, y);
+			st.range.x2 = std::max(st.range.x2, x);
+			st.range.y2 = std::max(st.range.y2, y);
+
+			if (content[sq] == Empty && _cand[sq] == 0)
+				_cand[sq] = 1;
+
+			// Mix a deterministic per-cell hash of the canonical expanded region
+			// into the root Zobrist key. All descendants inherit it via make_move
+			// at zero per-node cost, isolating TT entries across different candidate sets.
+			uint64_t z = static_cast<uint64_t>(x * RULE_BOARD_SIZE + y + 1) * 0x9e3779b97f4a7c15ULL;
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+			z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+			expansionKey ^= z ^ (z >> 31);
+		}
+	}
+
+	st.key ^= expansionKey;
+}

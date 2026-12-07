@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -182,6 +183,7 @@ class Position {
 	}
 	void make_move(Square sq);
 	void undo();
+	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);
 
 	void DBG();
 };
