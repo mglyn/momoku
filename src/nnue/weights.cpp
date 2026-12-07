@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace Momoku::NNUE {
@@ -62,7 +63,7 @@ constexpr size_t PayloadBytes = PackedBytes + sizeof(Weight::mapping_index) + si
 using Header = std::array<uint32_t, 5>;
 constexpr size_t MaxDescription = 1 << 20;
 
-std::shared_ptr<const Weight> readNetwork(const char* path) {
+std::shared_ptr<const Weight> readNetwork(const char* path, bool useHugePages) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file)
 		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
@@ -78,7 +79,7 @@ std::shared_ptr<const Weight> readNetwork(const char* path) {
 		throw std::runtime_error("Invalid Mix9SVQ payload size");
 
 	// Keep the large allocation separate so weak cache entries cannot retain it.
-	auto w = std::shared_ptr<Weight>(new Weight);
+	auto w = makeLargeSharedIf<Weight>(useHugePages);
 	auto p = reinterpret_cast<const unsigned char*>(data.data() + sizeof(header) + description);
 	// Four signed 10-bit codes occupy five little-endian bytes.
 	for (auto& book : w->codebook)
@@ -102,15 +103,16 @@ std::shared_ptr<const Weight> readNetwork(const char* path) {
 }
 } // namespace
 
-std::shared_ptr<const Weight> loadNetwork(const char* path) {
+std::shared_ptr<const Weight> loadNetwork(const char* path, bool useHugePages) {
 	static std::mutex mutex;
-	static std::map<std::string, std::weak_ptr<const Weight>> cache;
+	static std::map<std::pair<std::string, bool>, std::weak_ptr<const Weight>> cache;
 	std::lock_guard lock(mutex);
 	std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
-	if (auto existing = cache[path].lock())
+	const auto key = std::make_pair(std::string(path), useHugePages);
+	if (auto existing = cache[key].lock())
 		return existing;
-	auto weight = readNetwork(path);
-	cache[path] = weight;
+	auto weight = readNetwork(path, useHugePages);
+	cache[key] = weight;
 	return weight;
 }
 } // namespace Momoku::NNUE

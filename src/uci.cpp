@@ -159,6 +159,20 @@ std::optional<bool> parse_bool(std::string_view text) {
 	return std::nullopt;
 }
 
+std::optional<Nnue::HugePageMode> parse_huge_page_mode(std::string_view text) {
+	std::string lowered;
+	lowered.reserve(text.size());
+	for (unsigned char c : text)
+		lowered.push_back(static_cast<char>(std::tolower(c)));
+	if (lowered == "auto")
+		return Nnue::HugePageMode::Auto;
+	if (lowered == "on" || lowered == "true" || lowered == "1")
+		return Nnue::HugePageMode::On;
+	if (lowered == "off" || lowered == "false" || lowered == "0")
+		return Nnue::HugePageMode::Off;
+	return std::nullopt;
+}
+
 bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std::string& name, const std::string& value,
 				std::string& error) {
 	if (const TuneParamDesc* tune = findTuneParam(name)) {
@@ -177,6 +191,15 @@ bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std:
 			return false;
 		}
 		return engine.load_nnue(value, error);
+	}
+	if (name == "NNUEHugePages") {
+		auto mode = parse_huge_page_mode(value);
+		if (!mode) {
+			error = "NNUEHugePages must be auto, on/true, or off/false";
+			return false;
+		}
+		engine.set_nnue_huge_pages(*mode);
+		return true;
 	}
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
@@ -326,6 +349,7 @@ void print_uci_options(const Engine& engine) {
 			  << "option name Swap1 type check default false" << '\n'
 			  << "option name Swapable type check default false" << '\n'
 			  << "option name NNUEFile type string default <internal>" << '\n'
+			  << "option name NNUEHugePages type combo default auto var auto var on var off" << '\n'
 			  << "option name EvalFile type string default <internal>" << '\n'
 			  << "option name PolicyFile type string default <internal>" << '\n';
 	forEachTuneParam([](const TuneParamDesc& desc) {
@@ -357,6 +381,16 @@ void print_tune_params_json(const Engine& engine) {
 // that immediately detects any functional change in search, pruning, ordering, or eval.
 int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
 					  const std::string& nnuePath) {
+	struct ThreadCountGuard {
+		size_t previous;
+		explicit ThreadCountGuard(size_t prev) : previous(prev) {}
+		~ThreadCountGuard() {
+			Nnue::setThreadCount(previous);
+		}
+	};
+	const ThreadCountGuard restoreThreads((inheritedOptions && inheritedOptions->count("Threads"))
+											  ? static_cast<size_t>((*inheritedOptions)["Threads"])
+											  : Nnue::threadCount());
 	Engine benchEngine(16ULL * MEBIBYTE);
 	if (inheritedOptions) {
 		forEachTuneParam([&](const TuneParamDesc& desc) {

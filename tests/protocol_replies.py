@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Drive the engine through its real pipes; every search must emit exactly one reply."""
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,9 +36,26 @@ def check(engine, weight=None):
             send("isready")
             receive(b"readyok")
             if weight:
+                send("setoption name NNUEHugePages value off")
+                send("isready")
+                receive(b"readyok")
                 send("setoption name NNUEFile value " + weight)
                 send("isready")
                 receive(b"readyok", setting_weight=True)
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go nodes 200")
+                if receive(b"bestmove ").strip() == b"bestmove none":
+                    raise AssertionError("no move with NNUEHugePages=off")
+                send("setoption name NNUEHugePages value on")
+                send("isready")
+                receive(b"readyok")
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go nodes 200")
+                if receive(b"bestmove ").strip() == b"bestmove none":
+                    raise AssertionError("no move with NNUEHugePages=on")
+                send("setoption name NNUEHugePages value auto")
+                send("isready")
+                receive(b"readyok")
             for _ in range(80):
                 send("position startpos moves 7,7 8,8 6,7")
                 send("go movetime 80")
@@ -105,6 +123,129 @@ def check(engine, weight=None):
                 proc.kill()
 
 
+
+def _read_linux_thp_kb(pid):
+    if sys.platform != "linux":
+        return None
+    try:
+        enabled = Path("/sys/kernel/mm/transparent_hugepage/enabled").read_text()
+    except OSError:
+        return None
+    if "[madvise]" not in enabled:
+        return None
+    try:
+        for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+            if line.startswith("AnonHugePages:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def check_hugepages_regressions(engine, weight):
+    # Regression 1: toggling NNUEHugePages after moving/removing the weight file on disk
+    # must reallocate from the in-memory weights instead of reopening the path and aborting.
+    with tempfile.TemporaryDirectory() as directory:
+        copied = Path(directory) / "moved-weight.lz4"
+        shutil.copyfile(weight, copied)
+        with subprocess.Popen([engine], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as proc:
+            def send(command):
+                proc.stdin.write((command + "\n").encode())
+
+            def receive(prefix):
+                for line in iter(proc.stdout.readline, b""):
+                    if line.startswith(prefix):
+                        return line
+                raise AssertionError(f"EOF waiting for {prefix!r}")
+
+            try:
+                send("uci")
+                receive(b"uciok")
+                send("setoption name Hash value 16")
+                send("setoption name Threads value 1")
+                send("setoption name NNUEFile value " + str(copied))
+                send("isready")
+                receive(b"readyok")
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go depth 6")
+                baseline_move = receive(b"bestmove ").strip()
+                if baseline_move == b"bestmove none":
+                    raise AssertionError("no move before removing weight file")
+
+                copied.unlink()
+                for mode in ("off", "on", "auto"):
+                    send("setoption name NNUEHugePages value " + mode)
+                    send("isready")
+                    receive(b"readyok")
+                    send("position startpos moves 7,7 8,8 6,7")
+                    send("go depth 6")
+                    move = receive(b"bestmove ").strip()
+                    if move != baseline_move:
+                        raise AssertionError(
+                            f"move mismatch after deleting weight and setting NNUEHugePages={mode}: "
+                            f"{move!r} != {baseline_move!r}"
+                        )
+                send("quit")
+                if proc.wait() != 0:
+                    raise AssertionError(f"engine exit {proc.returncode} after moved-weight toggle")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    # Regression 2: a failed interactive `bench` must restore the parent engine's thread count
+    # so Threads=16 under NNUEHugePages=auto does not fall back to single-thread evaluator THP.
+    with tempfile.TemporaryDirectory() as directory:
+        missing = Path(directory) / "missing-bench.lz4"
+        with subprocess.Popen(
+            [engine],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        ) as proc:
+            def send(command):
+                proc.stdin.write((command + "\n").encode())
+
+            def receive(prefix):
+                for line in iter(proc.stdout.readline, b""):
+                    if line.startswith(prefix):
+                        return line
+                raise AssertionError(f"EOF waiting for {prefix!r}")
+
+            try:
+                send("uci")
+                receive(b"uciok")
+                send("setoption name Hash value 16")
+                send("setoption name Threads value 16")
+                send("setoption name NNUEHugePages value auto")
+                send("setoption name NNUEFile value " + weight)
+                send("isready")
+                receive(b"readyok")
+
+                send(f"bench 1 {missing}")
+                send("isready")
+                receive(b"readyok")
+
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go depth 10")
+                if receive(b"bestmove ").strip() == b"bestmove none":
+                    raise AssertionError("no move after failed interactive bench")
+
+                thp_kb = _read_linux_thp_kb(proc.pid)
+                if thp_kb is not None and thp_kb > 80 * 1024:
+                    raise AssertionError(
+                        f"failed bench leaked single-thread evaluator THP into 16-thread engine: "
+                        f"AnonHugePages={thp_kb / 1024:.1f} MiB"
+                    )
+
+                send("quit")
+                if proc.wait() != 0:
+                    raise AssertionError(f"engine exit {proc.returncode} after failed interactive bench")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -116,3 +257,5 @@ if __name__ == "__main__":
                 raise AssertionError("engine accepted a missing weight")
     else:
         check(*sys.argv[1:])
+        if len(sys.argv) >= 3 and sys.argv[2]:
+            check_hugepages_regressions(sys.argv[1], sys.argv[2])

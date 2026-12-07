@@ -19,6 +19,7 @@
 #ifndef ENGINE
 #define ENGINE
 
+#include "nnue.h"
 #include "position.h"
 #include "search.h"
 #include "threads.h"
@@ -102,6 +103,7 @@ class Engine {
 	bool set_options(std::string option, size_t value);
 	bool load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error);
 	bool load_nnue(const std::filesystem::path& path, std::string& error);
+	void set_nnue_huge_pages(Nnue::HugePageMode mode);
 
 	const Options& get_options() const;
 

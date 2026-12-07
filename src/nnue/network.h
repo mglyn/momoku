@@ -20,9 +20,103 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <new>
+#include <utility>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace Momoku::NNUE {
+
+namespace detail {
+#if defined(__SANITIZE_ADDRESS__)
+inline constexpr bool HasAsan = true;
+#elif defined(__has_feature)
+inline constexpr bool HasAsan = __has_feature(address_sanitizer);
+#else
+inline constexpr bool HasAsan = false;
+#endif
+
+inline constexpr size_t HugePageSize = 2 * 1024 * 1024;
+
+inline size_t roundUpHugePage(size_t bytes) {
+	return ((bytes + HugePageSize - 1) / HugePageSize) * HugePageSize;
+}
+
+inline void* allocLargePages(size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+	if constexpr (!HasAsan) {
+		const size_t rounded = roundUpHugePage(bytes);
+		void* mem = nullptr;
+		if (posix_memalign(&mem, HugePageSize, rounded) == 0 && mem) {
+			(void)madvise(mem, rounded, MADV_HUGEPAGE);
+			return mem;
+		}
+	}
+#else
+	(void)bytes;
+#endif
+	return nullptr;
+}
+
+inline void freeLargePages(void* ptr, size_t bytes) noexcept {
+	if (!ptr)
+		return;
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+	if constexpr (!HasAsan) {
+		(void)madvise(ptr, roundUpHugePage(bytes), MADV_NOHUGEPAGE);
+	}
+#else
+	(void)bytes;
+#endif
+	std::free(ptr);
+}
+} // namespace detail
+
+template <typename T> struct LargePageDeleter {
+	bool huge = false;
+	void operator()(T* ptr) const noexcept {
+		if (!ptr)
+			return;
+		if (huge) {
+			ptr->~T();
+			detail::freeLargePages(ptr, sizeof(T));
+		} else {
+			delete ptr;
+		}
+	}
+};
+
+template <typename T, typename... Args>
+std::unique_ptr<T, LargePageDeleter<T>> makeLargeUniqueIf(bool useHugePages, Args&&... args) {
+	if (useHugePages) {
+		if (void* mem = detail::allocLargePages(sizeof(T))) {
+			try {
+				return std::unique_ptr<T, LargePageDeleter<T>>(new (mem) T(std::forward<Args>(args)...),
+															   LargePageDeleter<T>{true});
+			} catch (...) {
+				detail::freeLargePages(mem, sizeof(T));
+				throw;
+			}
+		}
+	}
+	return std::unique_ptr<T, LargePageDeleter<T>>(new T(std::forward<Args>(args)...), LargePageDeleter<T>{false});
+}
+
+template <typename T, typename... Args> std::unique_ptr<T, LargePageDeleter<T>> makeLargeUnique(Args&&... args) {
+	return makeLargeUniqueIf<T>(true, std::forward<Args>(args)...);
+}
+
+template <typename T, typename... Args> std::shared_ptr<T> makeLargeSharedIf(bool useHugePages, Args&&... args) {
+	return std::shared_ptr<T>(makeLargeUniqueIf<T>(useHugePages, std::forward<Args>(args)...));
+}
+
+template <typename T, typename... Args> std::shared_ptr<T> makeLargeShared(Args&&... args) {
+	return makeLargeSharedIf<T>(true, std::forward<Args>(args)...);
+}
 
 inline constexpr int ShapeNum = 442503;
 /// Weights of one fully-connected layer (int8 weights + int32 biases).
@@ -86,6 +180,6 @@ static_assert(offsetof(Weight::HeadBucket, value_l1) % 64 == 0);
 static_assert(offsetof(Weight::HeadBucket, policy_output_weight) % 16 == 0);
 static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
 
-std::shared_ptr<const Weight> loadNetwork(const char* path);
+std::shared_ptr<const Weight> loadNetwork(const char* path, bool useHugePages = true);
 
 } // namespace Momoku::NNUE
