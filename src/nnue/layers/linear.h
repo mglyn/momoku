@@ -64,8 +64,9 @@ namespace detail {
         I,
         std::enable_if_t<(OutSize > 1 && VecBatch<OutSize, int32_t, I, true>::NumExtra == 0)>>
     {
-        static constexpr int ChunkSize = 4;
-        static constexpr int NumChunks = InSize / ChunkSize;
+        static constexpr int  ChunkSize               = 4;
+        static constexpr int  NumChunks               = InSize / ChunkSize;
+        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=4");
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
@@ -198,6 +199,8 @@ namespace detail {
                          && (OutSize >= 4 && OutSize % 4 == 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra == 0)>>
     {
+        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
+
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
@@ -212,6 +215,7 @@ namespace detail {
             typedef detail::VecOp<int32_t, I128>                   I32Op128;
 
             constexpr int OutNumBatches = OutSize / 4;
+            [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
             for (int i = 0; i < OutNumBatches; i++) {
                 // Prepare weight offsets. One offset for one row of weights.
                 // This is a simple index into a 2d array.
@@ -233,13 +237,15 @@ namespace detail {
                     auto in = I8LS::load(input + j * B::RegWidth);
                     if constexpr (PreReLU)
                         in = I8Op::max(in, I32Op::setzero());
+                    if constexpr (SignedInput && Prebiased)
+                        in = I8Op::bitxor(in, signFlip);
 
                     // Processes a 4Lx1 chunk of int8 and produces a Lx1 chunk of int32.
                     const auto w0 = I8LS::load(weight + offset0 + j * B::RegWidth);
                     const auto w1 = I8LS::load(weight + offset1 + j * B::RegWidth);
                     const auto w2 = I8LS::load(weight + offset2 + j * B::RegWidth);
                     const auto w3 = I8LS::load(weight + offset3 + j * B::RegWidth);
-                    if constexpr (SignedInput) {
+                    if constexpr (SignedInput && !Prebiased) {
                         I8Op::dot4_i8i8_accum(sum0, in, w0);
                         I8Op::dot4_i8i8_accum(sum1, in, w1);
                         I8Op::dot4_i8i8_accum(sum2, in, w2);
@@ -276,6 +282,8 @@ namespace detail {
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra > 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumBatch == 0)>>
     {
+        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
+
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
@@ -327,8 +335,9 @@ namespace detail {
         I,
         std::enable_if_t<(OutSize > 1 && VecBatch<OutSize, int32_t, I, true>::NumExtra == 0)>>
     {
-        static constexpr int ChunkSize = 2;
-        static constexpr int NumChunks = InSize / ChunkSize;
+        static constexpr int  ChunkSize               = 2;
+        static constexpr int  NumChunks               = InSize / ChunkSize;
+        static constexpr bool SupportsPrebiasedSigned = false;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=2");
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
@@ -514,19 +523,22 @@ void preprocessDynamicWeightLinear(WeightType *weight, BiasType *bias)
 }
 
 /// Preprocess a signed-input int8 linear layer, folding the +128 input bias
-/// offset into bias[] when UsePrebiasedSignedVnni is enabled.
+/// offset into bias[] in wrapping uint32 arithmetic when supported by the
+/// matching Affine specialization.
 template <int             OutSize,
           int             InSize,
           int             Alignment = NativeAlignment,
           InstructionType Inst      = NativeInstType>
 void preprocessLinearSigned(int8_t weight[OutSize * InSize], int32_t bias[OutSize])
 {
-    if constexpr (UsePrebiasedSignedVnni) {
+    typedef detail::Affine<OutSize, InSize, int8_t, Alignment, Inst> Affine;
+    if constexpr (Affine::SupportsPrebiasedSigned) {
         for (int o = 0; o < OutSize; ++o) {
-            int32_t rowSum = 0;
+            uint32_t rowSum = 0;
             for (int k = 0; k < InSize; ++k)
-                rowSum += static_cast<int32_t>(weight[o * InSize + k]);
-            bias[o] -= 128 * rowSum;
+                rowSum += static_cast<uint32_t>(static_cast<int32_t>(weight[o * InSize + k]));
+            const uint32_t offset = rowSum * 128u;
+            bias[o] = static_cast<int32_t>(static_cast<uint32_t>(bias[o]) - offset);
         }
     }
     preprocessLinear<OutSize, InSize, Alignment, Inst, int8_t>(weight);
@@ -560,6 +572,8 @@ FORCE_INLINE AccType *linear(AccType         *output,
         assert(isPtrAligned<Alignment>(bias));
 
     typedef detail::Affine<OutSize, InSize, InputType, Alignment, Inst> Affine;
+    static_assert(!Prebiased || (SignedInput && Bias && Affine::SupportsPrebiasedSigned),
+                  "Prebiased signed linear requires SignedInput, Bias, and a prebias-capable Affine specialization");
     Affine::template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output, input, weight, bias);
 
     return output + OutSize;
@@ -582,6 +596,8 @@ FORCE_INLINE void linearBatch(int32_t *const (&outputs)[BatchN],
                               const int32_t bias[OutSize])
 {
     typedef detail::Affine<OutSize, InSize, int8_t, Alignment, Inst> Affine;
+    static_assert(!Prebiased || (SignedInput && Bias && Affine::SupportsPrebiasedSigned),
+                  "Prebiased signed linearBatch requires SignedInput, Bias, and a prebias-capable Affine specialization");
     Affine::template forwardBatch<BatchN, SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
         outputs, inputs, weight, bias);
 }
