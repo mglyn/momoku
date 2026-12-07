@@ -83,6 +83,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 	// A single thread is the deterministic baseline for correctness tests and
 	// bench signatures. Users can still opt into parallel search through UCI.
 	options["Threads"] = 1;
+	Nnue::setThreadCount(options["Threads"]);
 
 	threads.set({options, threads, tt}, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
@@ -103,8 +104,10 @@ bool Engine::set_options(std::string option, size_t value) {
 		threads.wait_for_search_finished();
 		options[option] = value;
 
-		if (option == "Threads")
+		if (option == "Threads") {
+			Nnue::setThreadCount(value);
 			threads.set({options, threads, tt}, updateContext);
+		}
 		if (option == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
 		}
@@ -119,6 +122,11 @@ bool Engine::load_nnue(const std::filesystem::path& path, std::string& error) {
 		return false;
 	search_clear();
 	return true;
+}
+
+void Engine::set_nnue_huge_pages(Nnue::HugePageMode mode) {
+	wait_for_search_finished();
+	Nnue::setHugePages(mode);
 }
 
 bool Engine::load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error) {

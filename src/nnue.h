@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 class Position;
@@ -13,7 +14,17 @@ struct Square;
 
 namespace Nnue {
 
+enum class HugePageMode {
+	Auto,
+	On,
+	Off,
+};
+
 bool load(const std::string& path, std::string& error);
+void setHugePages(HugePageMode mode);
+HugePageMode hugePages();
+void setThreadCount(size_t threads);
+size_t threadCount();
 bool enabled();
 const char* isa();
 int evaluate(const Position& position, float* wdl = nullptr);

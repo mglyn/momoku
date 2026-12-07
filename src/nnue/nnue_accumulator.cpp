@@ -297,6 +297,12 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
     }
     versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx] = centerNewIdx;
 
+    struct RayShape
+    {
+        uint32_t oldShape;
+        uint32_t newShape;
+    } rayShapes[4 * 10];
+
     for (int dir = 0; dir < 4; dir++) {
         const int mappingIdx = dir / 2;  // 0,1 -> 0; 2,3 -> 1
         for (int dist = -5; dist <= 5; dist++) {
@@ -317,25 +323,23 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
             const uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + 5];
             assert(newShape < ShapeNum);
 
-            const uint16_t oldCb = w.mapping_index[mappingIdx][oldShape];
-            const uint16_t newCb = w.mapping_index[mappingIdx][newShape];
+            _mm_prefetch(reinterpret_cast<const char *>(&w.mapping_index[mappingIdx][oldShape]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(&w.mapping_index[mappingIdx][newShape]), _MM_HINT_T0);
+
             versionInnerIndexTable[innerVersionIdxBase + innerIdx] = newMapIdx;
-
-            if (oldCb == newCb) {
-                simd::copy<FeatureDim>(mapSum[newMapIdx].data(), mapSum[oldIdx].data());
-                newMapIdx++;
-                continue;
-            }
-
-            OnePointChange &c = changeTable[changeCount++];
-            c.x               = xi;
-            c.y               = yi;
-            c.mappingIdx      = mappingIdx;
-            c.oldMapIdx       = oldIdx;
-            c.newMapIdx       = newMapIdx++;
-            c.oldCodebookIdx  = oldCb;
-            c.newCodebookIdx  = newCb;
+            rayShapes[changeCount]                                 = {oldShape, newShape};
+            OnePointChange &c                                      = changeTable[changeCount++];
+            c.x                                                    = xi;
+            c.y                                                    = yi;
+            c.mappingIdx                                           = mappingIdx;
+            c.oldMapIdx                                            = oldIdx;
+            c.newMapIdx                                            = newMapIdx++;
         }
+    }
+    for (int i = 0; i < changeCount; i++) {
+        OnePointChange &c = changeTable[i];
+        c.oldCodebookIdx  = w.mapping_index[c.mappingIdx][rayShapes[i].oldShape];
+        c.newCodebookIdx  = w.mapping_index[c.mappingIdx][rayShapes[i].newShape];
     }
 
     // Init value sum accumulator. Only per-group sums are accumulated here; the global sum is the

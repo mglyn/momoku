@@ -19,7 +19,10 @@
 namespace {
 
 using Momoku::NNUE::Accumulator;
+using Momoku::NNUE::LargePageDeleter;
 using Momoku::NNUE::loadNetwork;
+using Momoku::NNUE::makeLargeSharedIf;
+using Momoku::NNUE::makeLargeUniqueIf;
 using Momoku::NNUE::Weight;
 
 // Each perspective remembers the position it last evaluated. On a search
@@ -30,8 +33,8 @@ struct Evaluator {
 	Square moves[2][MAX_MOVE];
 	int lengths[2]{};
 
-	explicit Evaluator(const char* path)
-		: weight(loadNetwork(path)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
+	explicit Evaluator(std::shared_ptr<const Weight> w)
+		: weight(std::move(w)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
 
 	Accumulator& sync(const Position& pos) {
 		const int count = pos.cntMove();
@@ -54,23 +57,37 @@ struct Evaluator {
 };
 
 std::mutex loadMutex;
-std::unique_ptr<Evaluator> anchor;
-std::string weightPath;
+std::shared_ptr<const Weight> activeWeight;
+Nnue::HugePageMode hugePageMode = Nnue::HugePageMode::Auto;
+size_t configuredThreads = 1;
 std::atomic<size_t> generation{0};
 std::atomic<bool> active{false};
 
+bool useWeightHugePagesFor(Nnue::HugePageMode mode) {
+	return mode != Nnue::HugePageMode::Off;
+}
+
+bool useEvaluatorHugePagesFor(Nnue::HugePageMode mode, size_t threads) {
+	return mode == Nnue::HugePageMode::On || (mode == Nnue::HugePageMode::Auto && threads <= 1);
+}
+
 Evaluator& threadEvaluator() {
-	thread_local std::unique_ptr<Evaluator> evaluator;
+	thread_local std::unique_ptr<Evaluator, LargePageDeleter<Evaluator>> evaluator;
 	thread_local size_t loadedGeneration = 0;
 
 	const size_t currentGen = generation.load(std::memory_order_acquire);
 	if (loadedGeneration != currentGen || !evaluator) {
-		std::string localPath;
+		std::shared_ptr<const Weight> localWeight;
+		bool useEvalHp = false;
 		{
 			std::lock_guard<std::mutex> lock(loadMutex);
-			localPath = weightPath;
+			if (!activeWeight)
+				throw std::runtime_error("NNUE weights are not loaded");
+			localWeight = activeWeight;
+			useEvalHp = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
 		}
-		evaluator = std::make_unique<Evaluator>(localPath.c_str());
+		evaluator.reset();
+		evaluator = makeLargeUniqueIf<Evaluator>(useEvalHp, std::move(localWeight));
 		loadedGeneration = currentGen;
 	}
 	return *evaluator;
@@ -82,17 +99,51 @@ bool Nnue::enabled() {
 	return active.load(std::memory_order_acquire);
 }
 
+void Nnue::setHugePages(HugePageMode mode) {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	const bool prevWeight = useWeightHugePagesFor(hugePageMode);
+	const bool prevEval = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
+	const bool nextWeight = useWeightHugePagesFor(mode);
+	const bool nextEval = useEvaluatorHugePagesFor(mode, configuredThreads);
+	if (activeWeight && prevWeight != nextWeight) {
+		// Clone from the in-memory weight so moving/removing the file on disk
+		// cannot fail or abort a running engine when changing allocation mode.
+		activeWeight = makeLargeSharedIf<Weight>(nextWeight, *activeWeight);
+	}
+	hugePageMode = mode;
+	if (activeWeight && (prevWeight != nextWeight || prevEval != nextEval))
+		generation.fetch_add(1, std::memory_order_release);
+}
+
+Nnue::HugePageMode Nnue::hugePages() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	return hugePageMode;
+}
+
+void Nnue::setThreadCount(size_t threads) {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	const size_t nextThreads = std::max<size_t>(1, threads);
+	const bool prevEval = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
+	const bool nextEval = useEvaluatorHugePagesFor(hugePageMode, nextThreads);
+	configuredThreads = nextThreads;
+	if (activeWeight && prevEval != nextEval)
+		generation.fetch_add(1, std::memory_order_release);
+}
+
+size_t Nnue::threadCount() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	return configuredThreads;
+}
+
 bool Nnue::load(const std::string& path, std::string& error) {
 	try {
 		std::lock_guard<std::mutex> lock(loadMutex);
 		if (path == "<internal>" || path == "default") {
-			anchor.reset();
-			weightPath.clear();
+			activeWeight.reset();
 			active.store(false, std::memory_order_release);
 		} else {
-			auto next = std::make_unique<Evaluator>(path.c_str());
-			anchor = std::move(next);
-			weightPath = path;
+			auto weight = loadNetwork(path.c_str(), useWeightHugePagesFor(hugePageMode));
+			activeWeight = std::move(weight);
 			active.store(true, std::memory_order_release);
 		}
 		generation.fetch_add(1, std::memory_order_release);
