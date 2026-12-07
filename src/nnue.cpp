@@ -27,24 +27,26 @@ using Momoku::NNUE::Weight;
 struct Evaluator {
 	std::shared_ptr<const Weight> weight;
 	Accumulator accumulators[2];
-	int moves[2][225];
+	Square moves[2][MAX_MOVE];
 	int lengths[2]{};
 
 	explicit Evaluator(const char* path)
 		: weight(loadNetwork(path)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
 
-	Accumulator& sync(const int* target, int count) {
-		int side = count & 1;
+	Accumulator& sync(const Position& pos) {
+		const int count = pos.cntMove();
+		const int side = count & 1;
 		auto& acc = accumulators[side];
+		const int limit = std::min(count, lengths[side]);
 		int common = 0;
-		while (common < std::min(count, lengths[side]) && moves[side][common] == target[common])
+		while (common < limit && moves[side][common] == pos.moveAt(common))
 			++common;
 		for (int ply = lengths[side]; ply > common; --ply)
 			acc.undo();
 		for (int ply = common; ply < count; ++ply) {
-			int cell = target[ply];
-			acc.move(*weight, (ply & 1) ^ side, cell % 15, cell / 15);
-			moves[side][ply] = cell;
+			const Square sq = pos.moveAt(ply);
+			acc.move(*weight, (ply & 1) ^ side, sq.x(), sq.y());
+			moves[side][ply] = sq;
 		}
 		lengths[side] = count;
 		return acc;
@@ -72,15 +74,6 @@ Evaluator& threadEvaluator() {
 		loadedGeneration = currentGen;
 	}
 	return *evaluator;
-}
-
-int extractMoves(const Position& pos, int* outMoves) {
-	const int count = pos.cntMove();
-	for (int i = 0; i < count; ++i) {
-		const Square sq = pos.moveAt(i);
-		outMoves[i] = sq.y() * RULE_BOARD_SIZE + sq.x();
-	}
-	return count;
 }
 
 } // namespace
@@ -112,10 +105,8 @@ bool Nnue::load(const std::string& path, std::string& error) {
 }
 
 int Nnue::evaluate(const Position& pos, float* wdl) {
-	int moves[MAX_MOVE];
-	const int count = extractMoves(pos, moves);
 	auto& evaluator = threadEvaluator();
-	auto [win, loss, draw] = evaluator.sync(moves, count).evaluateValue(*evaluator.weight);
+	auto [win, loss, draw] = evaluator.sync(pos).evaluateValue(*evaluator.weight);
 	const float peak = std::max({win, loss, draw});
 	win = std::exp(win - peak);
 	loss = std::exp(loss - peak);
@@ -137,12 +128,10 @@ int Nnue::evaluate(const Position& pos, float* wdl) {
 bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int count, float* outScores) {
 	if (!enabled() || count <= 0)
 		return false;
-	int moves[MAX_MOVE];
-	const int moveCount = extractMoves(pos, moves);
 	int candIndices[MAX_MOVE];
 	for (int i = 0; i < count; ++i)
 		candIndices[i] = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
 	auto& evaluator = threadEvaluator();
-	evaluator.sync(moves, moveCount).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
+	evaluator.sync(pos).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
 	return true;
 }
