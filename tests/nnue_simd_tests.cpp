@@ -91,22 +91,20 @@ template <int OutSize, int InSize> void test_signed_linear_prebiased() {
 	}
 }
 
-void test_signed_linear_batch_prebiased() {
-	constexpr int OutSize = 64;
-	constexpr int InSize = 64;
+template <int BatchN, int OutSize, int InSize> void test_signed_linear_batch_shape() {
 	alignas(64) int8_t rawWeight[OutSize * InSize];
 	alignas(64) int8_t procWeight[OutSize * InSize];
 	alignas(64) int32_t rawBias[OutSize];
 	alignas(64) int32_t procBias[OutSize];
-	alignas(64) int8_t inputs[4][InSize];
-	alignas(64) int32_t outputs[4][OutSize];
+	alignas(64) int8_t inputs[BatchN][InSize];
+	alignas(64) int32_t outputs[BatchN][OutSize];
 
 	for (int o = 0; o < OutSize; ++o) {
 		rawBias[o] = (o % 2 == 0) ? INT32_MIN : INT32_MAX;
 		for (int k = 0; k < InSize; ++k)
 			rawWeight[o * InSize + k] = static_cast<int8_t>((o * 37 + k * 19) % 256 - 128);
 	}
-	for (int b = 0; b < 4; ++b)
+	for (int b = 0; b < BatchN; ++b)
 		for (int k = 0; k < InSize; ++k)
 			inputs[b][k] = (b == 0) ? int8_t(0) : static_cast<int8_t>((b * 83 + k * 23) % 256 - 128);
 
@@ -114,12 +112,16 @@ void test_signed_linear_batch_prebiased() {
 	std::memcpy(procBias, rawBias, sizeof(rawBias));
 	simd::preprocessLinearSigned<OutSize, InSize>(procWeight, procBias);
 
-	int32_t* const outPtrs[4] = {outputs[0], outputs[1], outputs[2], outputs[3]};
-	const int8_t* const inPtrs[4] = {inputs[0], inputs[1], inputs[2], inputs[3]};
-	simd::linearBatch<4, OutSize, InSize, true, true, false, false, simd::UsePrebiasedSignedVnni>(outPtrs, inPtrs,
-																								  procWeight, procBias);
+	int32_t* outPtrs[BatchN];
+	const int8_t* inPtrs[BatchN];
+	for (int b = 0; b < BatchN; ++b) {
+		outPtrs[b] = outputs[b];
+		inPtrs[b] = inputs[b];
+	}
+	simd::linearBatch<BatchN, OutSize, InSize, true, true, false, false, simd::UsePrebiasedSigned<>>(
+		outPtrs, inPtrs, procWeight, procBias);
 
-	for (int b = 0; b < 4; ++b) {
+	for (int b = 0; b < BatchN; ++b) {
 		for (int o = 0; o < OutSize; ++o) {
 			uint32_t expected = static_cast<uint32_t>(rawBias[o]);
 			for (int k = 0; k < InSize; ++k) {
@@ -131,6 +133,111 @@ void test_signed_linear_batch_prebiased() {
 				throw std::runtime_error("Prebiased signed linearBatch mismatch");
 		}
 	}
+}
+
+void test_unaligned_linear_batch() {
+	constexpr int OutSize = 16;
+	constexpr int InSize = 32;
+
+	// int8 linearBatch with Alignment=1 and input buffers offset by 1 byte.
+	{
+		alignas(64) int8_t rawWeight[OutSize * InSize];
+		alignas(64) int8_t procWeight[OutSize * InSize];
+		alignas(64) int32_t rawBias[OutSize];
+		alignas(64) int32_t procBias[OutSize];
+		alignas(64) int8_t inStorage[2][InSize + 4]{};
+		alignas(64) int32_t outputs[2][OutSize];
+
+		for (int o = 0; o < OutSize; ++o) {
+			rawBias[o] = o * 77 - 500;
+			for (int k = 0; k < InSize; ++k)
+				rawWeight[o * InSize + k] = static_cast<int8_t>((o * 23 + k * 13) % 256 - 128);
+		}
+		for (int b = 0; b < 2; ++b)
+			for (int k = 0; k < InSize; ++k)
+				inStorage[b][1 + k] = static_cast<int8_t>((b * 59 + k * 29) % 256 - 128);
+
+		std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
+		std::memcpy(procBias, rawBias, sizeof(rawBias));
+		simd::preprocessLinearSigned<OutSize, InSize, 1>(procWeight, procBias);
+
+		int32_t* const outPtrs[2] = {outputs[0], outputs[1]};
+		const int8_t* const inPtrs[2] = {inStorage[0] + 1, inStorage[1] + 1};
+		simd::linearBatch<2, OutSize, InSize, true, true, false, false, simd::UsePrebiasedSigned<>, 1>(
+			outPtrs, inPtrs, procWeight, procBias);
+
+		for (int b = 0; b < 2; ++b) {
+			for (int o = 0; o < OutSize; ++o) {
+				uint32_t expected = static_cast<uint32_t>(rawBias[o]);
+				for (int k = 0; k < InSize; ++k)
+					expected += static_cast<uint32_t>(static_cast<int32_t>(inPtrs[b][k]) *
+													  static_cast<int32_t>(rawWeight[o * InSize + k]));
+				if (outputs[b][o] != static_cast<int32_t>(expected))
+					throw std::runtime_error("Unaligned int8 linearBatch mismatch");
+			}
+		}
+	}
+
+	// int16 linearBatch16 with Alignment=2 and input buffers offset by 1 int16_t.
+	{
+		alignas(64) int16_t rawWeight[OutSize * InSize];
+		alignas(64) int16_t procWeight[OutSize * InSize];
+		alignas(64) int32_t bias[OutSize];
+		alignas(64) int16_t inStorage[2][InSize + 4]{};
+		alignas(64) int32_t outputs[2][OutSize];
+
+		for (int o = 0; o < OutSize; ++o) {
+			bias[o] = o * 313 - 1000;
+			for (int k = 0; k < InSize; ++k)
+				rawWeight[o * InSize + k] = static_cast<int16_t>((o * 41 + k * 17) % 512 - 256);
+		}
+		for (int b = 0; b < 2; ++b)
+			for (int k = 0; k < InSize; ++k)
+				inStorage[b][1 + k] = static_cast<int16_t>((b * 71 + k * 37) % 512 - 256);
+
+		std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
+		simd::preprocessLinear<OutSize, InSize, 2, simd::NativeInstType, int16_t>(procWeight);
+
+		int32_t* const outPtrs[2] = {outputs[0], outputs[1]};
+		const int16_t* const inPtrs[2] = {inStorage[0] + 1, inStorage[1] + 1};
+		simd::linearBatch16<2, OutSize, InSize, true, true, false, 2>(outPtrs, inPtrs, procWeight, bias);
+
+		for (int b = 0; b < 2; ++b) {
+			for (int o = 0; o < OutSize; ++o) {
+				int32_t expected = bias[o];
+				for (int k = 0; k < InSize; ++k) {
+					const int32_t v = inPtrs[b][k] > 0 ? int32_t(inPtrs[b][k]) : 0;
+					expected += v * int32_t(rawWeight[o * InSize + k]);
+				}
+				if (outputs[b][o] != expected)
+					throw std::runtime_error("Unaligned int16 linearBatch16 mismatch");
+			}
+		}
+	}
+}
+
+void test_scalar_signed_linear() {
+	static_assert(!simd::UsePrebiasedSigned<simd::SCALAR>, "SCALAR kernel must not enable VNNI prebiasing");
+	constexpr int OutSize = 4;
+	constexpr int InSize = 16;
+	alignas(16) int8_t weight[OutSize * InSize]{};
+	alignas(16) int32_t bias[OutSize]{};
+	alignas(16) int8_t input[InSize]{};
+	alignas(16) int32_t output[OutSize]{};
+
+	weight[0] = 1;
+	simd::preprocessLinearSigned<OutSize, InSize, 16, simd::SCALAR>(weight, bias);
+	simd::linear<OutSize, InSize, true, true, false, false, 16, simd::SCALAR, int32_t, int8_t,
+				 simd::UsePrebiasedSigned<simd::SCALAR>>(output, input, weight, bias);
+	for (int o = 0; o < OutSize; ++o) {
+		if (output[o] != 0)
+			throw std::runtime_error("SCALAR signed linear zero-input mismatch");
+	}
+	input[0] = 5;
+	simd::linear<OutSize, InSize, true, true, false, false, 16, simd::SCALAR, int32_t, int8_t,
+				 simd::UsePrebiasedSigned<simd::SCALAR>>(output, input, weight, bias);
+	if (output[0] != 5 || output[1] != 0 || output[2] != 0 || output[3] != 0)
+		throw std::runtime_error("SCALAR signed linear active-input mismatch");
 }
 
 template <simd::InstructionType Inst> void test_dot_products() {
@@ -195,7 +302,13 @@ int main() {
 		test_signed_linear_prebiased<4, 32>();
 		test_signed_linear_prebiased<8, 32>();
 		test_signed_linear_prebiased<4, 16>();
-		test_signed_linear_batch_prebiased();
+		test_signed_linear_batch_shape<4, 64, 64>();
+		test_signed_linear_batch_shape<2, 4, 64>();
+		test_signed_linear_batch_shape<2, 4, 32>();
+		test_signed_linear_batch_shape<2, 8, 32>();
+		test_signed_linear_batch_shape<2, 4, 16>();
+		test_unaligned_linear_batch();
+		test_scalar_signed_linear();
 		std::cout << "NNUE SIMD dot products and prebiased linear layers match scalar arithmetic\n";
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';

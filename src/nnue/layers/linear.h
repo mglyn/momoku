@@ -37,6 +37,14 @@ inline constexpr bool UsePrebiasedSignedVnni = true;
 inline constexpr bool UsePrebiasedSignedVnni = false;
 #endif
 
+constexpr bool supportsPrebiasedSignedFor(InstructionType inst)
+{
+    return UsePrebiasedSignedVnni && (inst == SSE || inst == AVX2 || inst == AVX512);
+}
+
+template <InstructionType Inst = NativeInstType>
+inline constexpr bool UsePrebiasedSigned = supportsPrebiasedSignedFor(Inst);
+
 namespace detail {
 
     // ------------------------------------------------------------------------
@@ -66,7 +74,8 @@ namespace detail {
     {
         static constexpr int  ChunkSize               = 4;
         static constexpr int  NumChunks               = InSize / ChunkSize;
-        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
+        static constexpr bool SupportsPrebiasedSigned = supportsPrebiasedSignedFor(I);
+        static constexpr bool HasBatch                = true;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=4");
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
@@ -77,8 +86,6 @@ namespace detail {
             typedef detail::VecLoadStore<int32_t, Alignment, I> I32LS;
             typedef detail::VecOp<int8_t, I>                    I8Op;
             typedef detail::VecOp<int32_t, I>                   I32Op;
-
-            const auto input32 = reinterpret_cast<const int32_t *>(input);
 
             typedef VecBatch<OutSize, int32_t, I> OutB;
             constexpr int MaxAccRegs = (I == AVX512) ? 16 : 8;
@@ -95,19 +102,21 @@ namespace detail {
                 }
 
                 for (int i = 0; i < NumChunks; i++) {
-                    auto in0 = typename I8Op::R(I32Op::set1(input32[i]));  // Broadcast input value
-                    auto w0 =
-                        reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
+                    int32_t packed;
+                    std::memcpy(&packed, input + i * ChunkSize, sizeof(packed));
+                    auto        in0   = typename I8Op::R(I32Op::set1(packed));  // Broadcast input value
+                    const auto *wBase = weight + i * OutSize * ChunkSize;
                     if constexpr (PreReLU)
                         in0 = I8Op::max(in0, I8Op::setzero());
                     if constexpr (SignedInput && Prebiased)
                         in0 = I8Op::bitxor(in0, signFlip);
 
                     for (int t = 0; t < TileN; t++) {
+                        auto wt = I8LS::load(wBase + (j0 + t) * (OutB::RegWidth * ChunkSize));
                         if constexpr (SignedInput && !Prebiased)
-                            I8Op::dot4_i8i8_accum(acc[t], in0, I8LS::load(&w0[j0 + t]));
+                            I8Op::dot4_i8i8_accum(acc[t], in0, wt);
                         else
-                            I8Op::dot4_u7i8_accum(acc[t], in0, I8LS::load(&w0[j0 + t]));
+                            I8Op::dot4_u7i8_accum(acc[t], in0, wt);
                     }
                 }
 
@@ -149,26 +158,23 @@ namespace detail {
                     acc[k][j] = b0;
             }
 
-            const int32_t *in32[BatchN];
-            for (int k = 0; k < BatchN; k++)
-                in32[k] = reinterpret_cast<const int32_t *>(inputs[k]);
-
             [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
             for (int i = 0; i < NumChunks; i++) {
                 typename I8Op::R inVec[BatchN];
                 for (int k = 0; k < BatchN; k++) {
-                    auto v = typename I8Op::R(I32Op::set1(in32[k][i]));
+                    int32_t packed;
+                    std::memcpy(&packed, inputs[k] + i * ChunkSize, sizeof(packed));
+                    auto v = typename I8Op::R(I32Op::set1(packed));
                     if constexpr (PreReLU)
                         v = I8Op::max(v, I8Op::setzero());
                     if constexpr (SignedInput && Prebiased)
                         v = I8Op::bitxor(v, signFlip);
                     inVec[k] = v;
                 }
-                auto w0 =
-                    reinterpret_cast<const typename I8Op::R *>(weight + i * OutSize * ChunkSize);
+                const auto *wBase = weight + i * OutSize * ChunkSize;
 
                 for (int j = 0; j < OutB::NumBatch; j++) {
-                    auto wj = I8LS::load(&w0[j]);
+                    auto wj = I8LS::load(wBase + j * (OutB::RegWidth * ChunkSize));
                     for (int k = 0; k < BatchN; k++) {
                         if constexpr (SignedInput && !Prebiased)
                             I8Op::dot4_i8i8_accum(acc[k][j], inVec[k], wj);
@@ -199,7 +205,8 @@ namespace detail {
                          && (OutSize >= 4 && OutSize % 4 == 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra == 0)>>
     {
-        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
+        static constexpr bool SupportsPrebiasedSigned = supportsPrebiasedSignedFor(I);
+        static constexpr bool HasBatch                = false;
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
@@ -316,6 +323,7 @@ namespace detail {
         static constexpr int  ChunkSize               = 2;
         static constexpr int  NumChunks               = InSize / ChunkSize;
         static constexpr bool SupportsPrebiasedSigned = false;
+        static constexpr bool HasBatch                = true;
         static_assert(InSize % ChunkSize == 0, "InSize must be a multiple of ChunkSize=2");
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
@@ -327,8 +335,6 @@ namespace detail {
             typedef detail::VecOp<int16_t, I>                   I16Op;
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
-            const auto input32 = reinterpret_cast<const int32_t *>(input);
-
             typedef VecBatch<OutSize, int32_t, I> OutB;
             typename I32Op::R                     acc[OutB::NumBatch];
             for (int j = 0; j < OutB::NumBatch; j++) {
@@ -339,14 +345,15 @@ namespace detail {
             }
 
             for (int i = 0; i < NumChunks; i++) {
-                auto in0 = typename I16Op::R(I32Op::set1(input32[i]));  // Broadcast input value
-                auto w0 =
-                    reinterpret_cast<const typename I16Op::R *>(weight + i * OutSize * ChunkSize);
+                int32_t packed;
+                std::memcpy(&packed, input + i * ChunkSize, sizeof(packed));
+                auto        in0   = typename I16Op::R(I32Op::set1(packed));  // Broadcast input value
+                const auto *wBase = weight + i * OutSize * ChunkSize;
                 if constexpr (PreReLU)
                     in0 = I16Op::max(in0, I16Op::setzero());
 
                 for (int j = 0; j < OutB::NumBatch; j++)
-                    I16Op::dot2_accum(acc[j], in0, I16LS::load(&w0[j]));
+                    I16Op::dot2_accum(acc[j], in0, I16LS::load(wBase + j * (OutB::RegWidth * ChunkSize)));
             }
 
             for (int j = 0; j < OutB::NumBatch; j++) {
@@ -375,23 +382,20 @@ namespace detail {
                     acc[k][j] = b0;
             }
 
-            const int32_t *in32[BatchN];
-            for (int k = 0; k < BatchN; k++)
-                in32[k] = reinterpret_cast<const int32_t *>(inputs[k]);
-
             for (int i = 0; i < NumChunks; i++) {
                 typename I16Op::R inVec[BatchN];
                 for (int k = 0; k < BatchN; k++) {
-                    auto v = typename I16Op::R(I32Op::set1(in32[k][i]));
+                    int32_t packed;
+                    std::memcpy(&packed, inputs[k] + i * ChunkSize, sizeof(packed));
+                    auto v = typename I16Op::R(I32Op::set1(packed));
                     if constexpr (PreReLU)
                         v = I16Op::max(v, I16Op::setzero());
                     inVec[k] = v;
                 }
-                auto w0 =
-                    reinterpret_cast<const typename I16Op::R *>(weight + i * OutSize * ChunkSize);
+                const auto *wBase = weight + i * OutSize * ChunkSize;
 
                 for (int j = 0; j < OutB::NumBatch; j++) {
-                    auto wj = I16LS::load(&w0[j]);
+                    auto wj = I16LS::load(wBase + j * (OutB::RegWidth * ChunkSize));
                     for (int k = 0; k < BatchN; k++)
                         I16Op::dot2_accum(acc[k][j], inVec[k], wj);
                 }
@@ -563,7 +567,8 @@ FORCE_INLINE AccType *linear(AccType         *output,
     if constexpr (Bias)
         assert(isPtrAligned<Alignment>(bias));
 
-    typedef detail::Affine<OutSize, InSize, InputType, Alignment, Inst> Affine;
+    using Affine = typename detail::ResolveAffine<
+        detail::Affine<OutSize, InSize, InputType, Alignment, Inst>>::type;
     static_assert(!Prebiased || (SignedInput && Bias && Affine::SupportsPrebiasedSigned),
                   "Prebiased signed linear requires SignedInput, Bias, and a prebias-capable Affine specialization");
     Affine::template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output, input, weight, bias);
@@ -587,11 +592,19 @@ FORCE_INLINE void linearBatch(int32_t *const (&outputs)[BatchN],
                               const int8_t  weight[OutSize * InSize],
                               const int32_t bias[OutSize])
 {
-    typedef detail::Affine<OutSize, InSize, int8_t, Alignment, Inst> Affine;
+    using Affine = typename detail::ResolveAffine<
+        detail::Affine<OutSize, InSize, int8_t, Alignment, Inst>>::type;
+    static_assert(isAlignSizeOK(Alignment));
     static_assert(!Prebiased || (SignedInput && Bias && Affine::SupportsPrebiasedSigned),
                   "Prebiased signed linearBatch requires SignedInput, Bias, and a prebias-capable Affine specialization");
-    Affine::template forwardBatch<BatchN, SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
-        outputs, inputs, weight, bias);
+    if constexpr (Affine::HasBatch) {
+        Affine::template forwardBatch<BatchN, SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
+            outputs, inputs, weight, bias);
+    } else {
+        for (int k = 0; k < BatchN; ++k)
+            Affine::template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
+                outputs[k], inputs[k], weight, bias);
+    }
 }
 
 /// Apply a shared-weight int16 linear layer to BatchN inputs simultaneously.
@@ -608,8 +621,16 @@ FORCE_INLINE void linearBatch16(int32_t *const (&outputs)[BatchN],
                                 const int16_t weight[OutSize * InSize],
                                 const int32_t bias[OutSize])
 {
-    typedef detail::Affine<OutSize, InSize, int16_t, Alignment, Inst> Affine;
-    Affine::template forwardBatch<BatchN, Bias, PreReLU, PostReLU>(outputs, inputs, weight, bias);
+    using Affine = typename detail::ResolveAffine<
+        detail::Affine<OutSize, InSize, int16_t, Alignment, Inst>>::type;
+    static_assert(isAlignSizeOK(Alignment));
+    if constexpr (Affine::HasBatch) {
+        Affine::template forwardBatch<BatchN, Bias, PreReLU, PostReLU>(outputs, inputs, weight, bias);
+    } else {
+        for (int k = 0; k < BatchN; ++k)
+            Affine::template forward<false, Bias, PreReLU, PostReLU, false>(
+                outputs[k], inputs[k], weight, bias);
+    }
 }
 
 }  // namespace Momoku::NNUE::simd
