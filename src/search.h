@@ -256,4 +256,7 @@ struct SingularDecision {
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
 										   bool pvNode, bool allowDoubleExt);
 
+int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
+					   const SearchParams& params);
+
 #endif

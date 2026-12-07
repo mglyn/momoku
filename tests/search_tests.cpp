@@ -930,6 +930,17 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 	harness.configure("swap1", 0);
 }
 
+void test_rfp_margin_contracts() {
+	const SearchParams params{};
+	const int mNotImpNoTt = compute_rfp_margin(6, false, false, 0, 100, params);
+	const int mImpNoTt = compute_rfp_margin(6, true, false, 0, 100, params);
+	const int mImpWithTt = compute_rfp_margin(6, true, true, 0, 100, params);
+	const int mDeep = compute_rfp_margin(10, false, false, 0, 100, params);
+	check(mImpNoTt < mNotImpNoTt, "improving positions must have a tighter RFP margin");
+	check(mImpWithTt > mImpNoTt, "present TT move must add a safety buffer to RFP margin");
+	check(mDeep > mNotImpNoTt, "RFP margin must grow monotonically with depth");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -957,6 +968,7 @@ int main(int argc, char** argv) {
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
+		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
