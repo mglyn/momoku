@@ -135,6 +135,44 @@ template <int BatchN, int OutSize, int InSize> void test_signed_linear_batch_sha
 	}
 }
 
+template <int BatchN, int OutSize, int InSize> void test_unsigned_linear_batch_shape() {
+	alignas(64) int8_t rawWeight[OutSize * InSize];
+	alignas(64) int8_t procWeight[OutSize * InSize];
+	alignas(64) int32_t bias[OutSize];
+	alignas(64) int8_t inputs[BatchN][InSize];
+	alignas(64) int32_t outputs[BatchN][OutSize];
+
+	for (int o = 0; o < OutSize; ++o) {
+		bias[o] = o * 91 - 1234;
+		for (int k = 0; k < InSize; ++k)
+			rawWeight[o * InSize + k] = static_cast<int8_t>((o * 41 + k * 17) % 256 - 128);
+	}
+	for (int b = 0; b < BatchN; ++b)
+		for (int k = 0; k < InSize; ++k)
+			inputs[b][k] = static_cast<int8_t>((b * 53 + k * 29) & 127);
+
+	std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
+	simd::preprocessLinear<OutSize, InSize>(procWeight);
+
+	int32_t* outPtrs[BatchN];
+	const int8_t* inPtrs[BatchN];
+	for (int b = 0; b < BatchN; ++b) {
+		outPtrs[b] = outputs[b];
+		inPtrs[b] = inputs[b];
+	}
+	simd::linearBatch<BatchN, OutSize, InSize>(outPtrs, inPtrs, procWeight, bias);
+
+	for (int b = 0; b < BatchN; ++b) {
+		for (int o = 0; o < OutSize; ++o) {
+			int32_t expected = bias[o];
+			for (int k = 0; k < InSize; ++k)
+				expected += static_cast<int32_t>(inputs[b][k]) * static_cast<int32_t>(rawWeight[o * InSize + k]);
+			if (outputs[b][o] != expected)
+				throw std::runtime_error("Unsigned linearBatch mismatch");
+		}
+	}
+}
+
 void test_unaligned_linear_batch() {
 	constexpr int OutSize = 16;
 	constexpr int InSize = 32;
@@ -303,6 +341,13 @@ int main() {
 		test_signed_linear_prebiased<8, 32>();
 		test_signed_linear_prebiased<4, 16>();
 		test_signed_linear_batch_shape<4, 64, 64>();
+		test_signed_linear_batch_shape<4, 80, 64>();
+		test_signed_linear_batch_shape<4, 128, 64>();
+		test_signed_linear_batch_shape<4, 72, 64>();
+		test_unsigned_linear_batch_shape<4, 64, 64>();
+		test_unsigned_linear_batch_shape<4, 80, 64>();
+		test_unsigned_linear_batch_shape<4, 128, 64>();
+		test_unsigned_linear_batch_shape<4, 72, 64>();
 		test_signed_linear_batch_shape<2, 4, 64>();
 		test_signed_linear_batch_shape<2, 4, 32>();
 		test_signed_linear_batch_shape<2, 8, 32>();

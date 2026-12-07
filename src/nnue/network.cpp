@@ -67,36 +67,31 @@ inline void starBlock4(int8_t *out0,
                        int8_t *in3,
                        const StarBlockWeight<OutSize, InSize> &w)
 {
-    if constexpr (IT == simd::AVX512) {
-        alignas(Alignment) int32_t upi32[2][OutSize * 2];
+    if constexpr (IT == simd::AVX512 || (IT == simd::AVX2 && simd::HasVnni)) {
+        alignas(Alignment) int32_t upi32[4][OutSize * 2];
         alignas(Alignment) int8_t  up1[4][OutSize * 2];
         alignas(Alignment) int8_t  up2[4][OutSize * 2];
 
-        int32_t *const upOut[2] = {upi32[0], upi32[1]};
-        const int8_t *const inA[2] = {in0, in1};
-        const int8_t *const inB[2] = {in2, in3};
+        int32_t *const      upOut[4] = {upi32[0], upi32[1], upi32[2], upi32[3]};
+        const int8_t *const inAll[4] = {in0, in1, in2, in3};
 
-        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up1.weight, w.value_corner_up1.bias);
-        simd::crelu<OutSize * 2, 128>(up1[0], upi32[0]);
-        simd::crelu<OutSize * 2, 128>(up1[1], upi32[1]);
-        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up1.weight, w.value_corner_up1.bias);
-        simd::crelu<OutSize * 2, 128>(up1[2], upi32[0]);
-        simd::crelu<OutSize * 2, 128>(up1[3], upi32[1]);
+        simd::linearBatch<4, OutSize * 2, InSize>(upOut, inAll, w.value_corner_up1.weight,
+                                                  w.value_corner_up1.bias);
+        for (int k = 0; k < 4; ++k)
+            simd::crelu<OutSize * 2, 128>(up1[k], upi32[k]);
 
-        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up2.weight, w.value_corner_up2.bias);
-        simd::crelu<OutSize * 2, 128, true>(up2[0], upi32[0]);
-        simd::crelu<OutSize * 2, 128, true>(up2[1], upi32[1]);
-        simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up2.weight, w.value_corner_up2.bias);
-        simd::crelu<OutSize * 2, 128, true>(up2[2], upi32[0]);
-        simd::crelu<OutSize * 2, 128, true>(up2[3], upi32[1]);
+        simd::linearBatch<4, OutSize * 2, InSize>(upOut, inAll, w.value_corner_up2.weight,
+                                                  w.value_corner_up2.bias);
+        for (int k = 0; k < 4; ++k)
+            simd::crelu<OutSize * 2, 128, true>(up2[k], upi32[k]);
 
         alignas(Alignment) int8_t dotsum[4][OutSize];
         for (int k = 0; k < 4; ++k)
             simd::dot2<OutSize, 128>(dotsum[k], up1[k], up2[k]);
 
         alignas(Alignment) int32_t outputi32[4][OutSize];
-        int32_t *const downOut[4] = {outputi32[0], outputi32[1], outputi32[2], outputi32[3]};
-        const int8_t *const downIn[4] = {dotsum[0], dotsum[1], dotsum[2], dotsum[3]};
+        int32_t *const      downOut[4] = {outputi32[0], outputi32[1], outputi32[2], outputi32[3]};
+        const int8_t *const downIn[4]  = {dotsum[0], dotsum[1], dotsum[2], dotsum[3]};
         simd::linearBatch<4, OutSize, OutSize, true, true, false, false, simd::UsePrebiasedSignedVnni>(
             downOut, downIn, w.value_corner_down.weight, w.value_corner_down.bias);
 

@@ -31,6 +31,12 @@ namespace Momoku::NNUE::simd {
 // On VNNI targets without signed-signed dpbs, signed int8 linear layers can
 // shift input by +128 (XOR 0x80) and subtract 128 * row_sum(weight) from bias
 // at load time so inference executes a single exact vpdpbusd instruction.
+#if defined(USE_VNNI)
+inline constexpr bool HasVnni = true;
+#else
+inline constexpr bool HasVnni = false;
+#endif
+
 #if defined(USE_VNNI) && !defined(USE_VNNI_INT8)
 inline constexpr bool UsePrebiasedSignedVnni = true;
 #else
@@ -151,45 +157,62 @@ namespace detail {
             typedef detail::VecOp<int32_t, I>                   I32Op;
 
             typedef VecBatch<OutSize, int32_t, I> OutB;
-            typename I32Op::R                     acc[BatchN][OutB::NumBatch];
-            for (int j = 0; j < OutB::NumBatch; j++) {
-                auto b0 = Bias ? I32LS::load(bias + j * OutB::RegWidth) : I32Op::setzero();
-                for (int k = 0; k < BatchN; k++)
-                    acc[k][j] = b0;
-            }
-
+            constexpr int MaxAccRegs = (I == AVX512) ? 16 : 8;
+            constexpr int TileJ      = (MaxAccRegs / BatchN) > 0 ? (MaxAccRegs / BatchN) : 1;
             [[maybe_unused]] const auto signFlip = I8Op::set1(static_cast<int8_t>(0x80));
-            for (int i = 0; i < NumChunks; i++) {
-                typename I8Op::R inVec[BatchN];
-                for (int k = 0; k < BatchN; k++) {
-                    int32_t packed;
-                    std::memcpy(&packed, inputs[k] + i * ChunkSize, sizeof(packed));
-                    auto v = typename I8Op::R(I32Op::set1(packed));
-                    if constexpr (PreReLU)
-                        v = I8Op::max(v, I8Op::setzero());
-                    if constexpr (SignedInput && Prebiased)
-                        v = I8Op::bitxor(v, signFlip);
-                    inVec[k] = v;
-                }
-                const auto *wBase = weight + i * OutSize * ChunkSize;
 
-                for (int j = 0; j < OutB::NumBatch; j++) {
-                    auto wj = I8LS::load(wBase + j * (OutB::RegWidth * ChunkSize));
+            auto runTile = [&](int j0, auto tileTag) {
+                constexpr int     TileN = decltype(tileTag)::value;
+                typename I32Op::R acc[BatchN][TileN];
+                for (int t = 0; t < TileN; t++) {
+                    auto b0 = Bias ? I32LS::load(bias + (j0 + t) * OutB::RegWidth) : I32Op::setzero();
+                    for (int k = 0; k < BatchN; k++)
+                        acc[k][t] = b0;
+                }
+
+                for (int i = 0; i < NumChunks; i++) {
+                    typename I8Op::R inVec[BatchN];
                     for (int k = 0; k < BatchN; k++) {
-                        if constexpr (SignedInput && !Prebiased)
-                            I8Op::dot4_i8i8_accum(acc[k][j], inVec[k], wj);
-                        else
-                            I8Op::dot4_u7i8_accum(acc[k][j], inVec[k], wj);
+                        int32_t packed;
+                        std::memcpy(&packed, inputs[k] + i * ChunkSize, sizeof(packed));
+                        auto v = typename I8Op::R(I32Op::set1(packed));
+                        if constexpr (PreReLU)
+                            v = I8Op::max(v, I8Op::setzero());
+                        if constexpr (SignedInput && Prebiased)
+                            v = I8Op::bitxor(v, signFlip);
+                        inVec[k] = v;
+                    }
+                    const auto *wBase = weight + i * OutSize * ChunkSize;
+
+                    for (int t = 0; t < TileN; t++) {
+                        auto wj = I8LS::load(wBase + (j0 + t) * (OutB::RegWidth * ChunkSize));
+                        for (int k = 0; k < BatchN; k++) {
+                            if constexpr (SignedInput && !Prebiased)
+                                I8Op::dot4_i8i8_accum(acc[k][t], inVec[k], wj);
+                            else
+                                I8Op::dot4_u7i8_accum(acc[k][t], inVec[k], wj);
+                        }
                     }
                 }
-            }
 
-            for (int k = 0; k < BatchN; k++) {
-                for (int j = 0; j < OutB::NumBatch; j++) {
-                    if constexpr (PostReLU)
-                        acc[k][j] = I32Op::max(acc[k][j], I32Op::setzero());
-                    I32LS::store(outputs[k] + j * OutB::RegWidth, acc[k][j]);
+                for (int k = 0; k < BatchN; k++) {
+                    for (int t = 0; t < TileN; t++) {
+                        if constexpr (PostReLU)
+                            acc[k][t] = I32Op::max(acc[k][t], I32Op::setzero());
+                        I32LS::store(outputs[k] + (j0 + t) * OutB::RegWidth, acc[k][t]);
+                    }
                 }
+            };
+
+            if constexpr (OutB::NumBatch <= TileJ) {
+                runTile(0, std::integral_constant<int, OutB::NumBatch>{});
+            } else {
+                constexpr int FullTiles = OutB::NumBatch / TileJ;
+                constexpr int Tail      = OutB::NumBatch % TileJ;
+                for (int tile = 0; tile < FullTiles; ++tile)
+                    runTile(tile * TileJ, std::integral_constant<int, TileJ>{});
+                if constexpr (Tail > 0)
+                    runTile(FullTiles * TileJ, std::integral_constant<int, Tail>{});
             }
         }
     };
