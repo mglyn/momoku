@@ -1783,6 +1783,95 @@ namespace detail {
         }
     };
 
+    // On GCC, __m256i/__m512i use 64-bit vector modes (V4DI/V8DI) while x86 VNNI
+    // builtins operate in 32-bit mode (V8SI/V16SI). Holding loop-carried linear
+    // accumulators in the matching 32-bit vector mode eliminates V4DI<->V8SI and
+    // V8DI<->V16SI register-to-register copies and spills in register-dense dot loops.
+    template <InstructionType I>
+    struct LinearAcc
+    {
+        using I8R  = typename VecOp<int8_t, I>::R;
+        using I16R = typename VecOp<int16_t, I>::R;
+        using I32R = typename VecOp<int32_t, I>::R;
+        using R    = I32R;
+
+        static FORCE_INLINE R    fromI32(I32R v) { return v; }
+        static FORCE_INLINE I32R toI32(R v) { return v; }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+            VecOp<int8_t, I>::dot4_u7i8_accum(acc, a, b);
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+            VecOp<int8_t, I>::dot4_i8i8_accum(acc, a, b);
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+            VecOp<int16_t, I>::dot2_accum(acc, a, b);
+        }
+    };
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(USE_VNNI)
+    #if defined(USE_AVX2) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+    template <>
+    struct LinearAcc<AVX2>
+    {
+        using I8R  = __m256i;
+        using I16R = __m256i;
+        using I32R = __m256i;
+        using R    = int32_t __attribute__((vector_size(32)));
+
+        static FORCE_INLINE R    fromI32(I32R v) { return reinterpret_cast<R>(v); }
+        static FORCE_INLINE I32R toI32(R v) { return reinterpret_cast<I32R>(v); }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+            acc = __builtin_ia32_vpdpbusd_v8si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+        #if defined(USE_VNNI_INT8) && defined(__AVXVNNIINT8__)
+            acc = __builtin_ia32_vpdpbssd256(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        #else
+            I32R tmp = toI32(acc);
+            VecOp<int8_t, AVX2>::dot4_i8i8_accum(tmp, a, b);
+            acc = fromI32(tmp);
+        #endif
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+            acc = __builtin_ia32_vpdpwssd_v8si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        }
+    };
+    #endif
+    #if defined(USE_AVX512) && defined(__AVX512VNNI__)
+    template <>
+    struct LinearAcc<AVX512>
+    {
+        using I8R  = __m512i;
+        using I16R = __m512i;
+        using I32R = __m512i;
+        using R    = int32_t __attribute__((vector_size(64)));
+
+        static FORCE_INLINE R    fromI32(I32R v) { return reinterpret_cast<R>(v); }
+        static FORCE_INLINE I32R toI32(R v) { return reinterpret_cast<I32R>(v); }
+        static FORCE_INLINE void dot4_u7i8(R &acc, I8R a, I8R b)
+        {
+            acc = __builtin_ia32_vpdpbusd_v16si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        }
+        static FORCE_INLINE void dot4_i8i8(R &acc, I8R a, I8R b)
+        {
+            I32R tmp = toI32(acc);
+            VecOp<int8_t, AVX512>::dot4_i8i8_accum(tmp, a, b);
+            acc = fromI32(tmp);
+        }
+        static FORCE_INLINE void dot2_i16(R &acc, I16R a, I16R b)
+        {
+            acc = __builtin_ia32_vpdpwssd_v16si(acc, reinterpret_cast<R>(a), reinterpret_cast<R>(b));
+        }
+    };
+    #endif
+#endif
+
 }  // namespace detail
 
 }  // namespace Momoku::NNUE::simd
