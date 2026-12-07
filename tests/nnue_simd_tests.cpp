@@ -58,6 +58,16 @@ template <int OutSize, int InSize> void test_signed_linear_prebiased() {
 	std::memset(input, 0, sizeof(input));
 	verifyCase("all-one weights zero input");
 
+	// Case 2b: Single non-zero weight at weight[0][4] = 1 with zero input and zero bias
+	// (catches delegated 128-bit fallback missing ChunkSize weight scrambling).
+	std::memset(rawWeight, 0, sizeof(rawWeight));
+	std::memset(rawBias, 0, sizeof(rawBias));
+	std::memset(input, 0, sizeof(input));
+	rawWeight[4] = 1;
+	verifyCase("single weight[0][4]=1 zero input");
+	input[4] = 7;
+	verifyCase("single weight[0][4]=1 active input");
+
 	// Case 3: Extreme signed inputs and weights with boundary biases.
 	for (int o = 0; o < OutSize; ++o) {
 		rawBias[o] = (o % 3 == 0) ? INT32_MIN : (o % 3 == 1 ? INT32_MAX : -12345);
@@ -182,6 +192,9 @@ int main() {
 #endif
 		test_signed_linear_prebiased<64, 64>();
 		test_signed_linear_prebiased<4, 64>();
+		test_signed_linear_prebiased<4, 32>();
+		test_signed_linear_prebiased<8, 32>();
+		test_signed_linear_prebiased<4, 16>();
 		test_signed_linear_batch_prebiased();
 		std::cout << "NNUE SIMD dot products and prebiased linear layers match scalar arithmetic\n";
 	} catch (const std::exception& error) {

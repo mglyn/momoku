@@ -282,47 +282,25 @@ namespace detail {
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumExtra > 0)
                          && (detail::VecBatch<InSize, int8_t, I, true>::NumBatch == 0)>>
     {
-        static constexpr bool SupportsPrebiasedSigned = UsePrebiasedSignedVnni;
+        static constexpr InstructionType I256   = getInstTypeOfWidth(I, 256);
+        static constexpr InstructionType I128   = getInstTypeOfWidth(I, 128);
+        static constexpr bool            Use256 = !detail::VecBatch<InSize, int8_t, I256, true>::NumExtra;
+        static constexpr bool            Use128 = !Use256 && !detail::VecBatch<InSize, int8_t, I128, true>::NumExtra;
+        static_assert(Use256 || Use128, "No valid implementation for this affine parameter");
+
+        using DelegateAffine = std::conditional_t<
+            Use256,
+            Affine<OutSize, InSize, int8_t, std::min(Alignment, 32), I256>,
+            Affine<OutSize, InSize, int8_t, std::min(Alignment, 16), I128>>;
+
+        static constexpr bool SupportsPrebiasedSigned = DelegateAffine::SupportsPrebiasedSigned;
 
         template <bool SignedInput, bool Bias, bool PreReLU, bool PostReLU, bool Prebiased = false>
         static void
         forward(int32_t *output, const int8_t *input, const int8_t *weight, const int32_t *bias)
         {
-            if constexpr (!detail::VecBatch<InSize,
-                                            int8_t,
-                                            getInstTypeOfWidth(simd::NativeInstType, 256),
-                                            true>::NumExtra) {
-                Affine<OutSize,
-                       InSize,
-                       int8_t,
-                       std::min(Alignment, 32),
-                       getInstTypeOfWidth(simd::NativeInstType, 256)>::
-                    template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output,
-                                                                                      input,
-                                                                                      weight,
-                                                                                      bias);
-            }
-            else if constexpr (!detail::VecBatch<InSize,
-                                                 int8_t,
-                                                 getInstTypeOfWidth(simd::NativeInstType, 128),
-                                                 true>::NumExtra) {
-                Affine<OutSize,
-                       InSize,
-                       int8_t,
-                       std::min(Alignment, 16),
-                       getInstTypeOfWidth(simd::NativeInstType, 128)>::
-                    template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(output,
-                                                                                      input,
-                                                                                      weight,
-                                                                                      bias);
-            }
-            else {
-                static_assert(always_false_v<std::integral_constant<int, OutSize>,
-                                             std::integral_constant<int, InSize>,
-                                             std::integral_constant<int, Alignment>,
-                                             std::integral_constant<InstructionType, I>>,
-                              "No valid implementation for this affine parameter");
-            }
+            DelegateAffine::template forward<SignedInput, Bias, PreReLU, PostReLU, Prebiased>(
+                output, input, weight, bias);
         }
     };
 
@@ -437,6 +415,18 @@ namespace detail {
     struct HasChunkSize<T, std::void_t<decltype(T::ChunkSize)>> : std::true_type
     {};
 
+    template <class T, class = void>
+    struct ResolveAffine
+    {
+        using type = T;
+    };
+
+    template <class T>
+    struct ResolveAffine<T, std::void_t<typename T::DelegateAffine>>
+    {
+        using type = typename ResolveAffine<typename T::DelegateAffine>::type;
+    };
+
 }  // namespace detail
 
 /// Preprocess int8/int16 linear layer with int32 accumulation.
@@ -450,7 +440,8 @@ void preprocessLinear(InputType weight[OutSize * InSize])
     static_assert(std::is_same_v<InputType, int8_t> || std::is_same_v<InputType, int16_t>,
                   "Only int8_t or int16_t weight is supported");
 
-    typedef detail::Affine<OutSize, InSize, InputType, Alignment, Inst> Affine;
+    using Affine = typename detail::ResolveAffine<
+        detail::Affine<OutSize, InSize, InputType, Alignment, Inst>>::type;
     if constexpr (detail::HasChunkSize<Affine>::value) {
         constexpr int ChunkSize = Affine::ChunkSize;
 
@@ -481,8 +472,8 @@ template <int DynamicOutSize,
           typename BiasType         = int32_t>
 void preprocessDynamicWeightLinear(WeightType *weight, BiasType *bias)
 {
-    typedef detail::Affine<DynamicOutSize, DynamicInSize, DynamicWeightType, Alignment, Inst>
-        DynamicAffine;
+    using DynamicAffine = typename detail::ResolveAffine<
+        detail::Affine<DynamicOutSize, DynamicInSize, DynamicWeightType, Alignment, Inst>>::type;
     if constexpr (detail::HasChunkSize<DynamicAffine>::value) {
         typedef std::array<WeightType, HyperInSize> Row;
 
@@ -531,7 +522,8 @@ template <int             OutSize,
           InstructionType Inst      = NativeInstType>
 void preprocessLinearSigned(int8_t weight[OutSize * InSize], int32_t bias[OutSize])
 {
-    typedef detail::Affine<OutSize, InSize, int8_t, Alignment, Inst> Affine;
+    using Affine = typename detail::ResolveAffine<
+        detail::Affine<OutSize, InSize, int8_t, Alignment, Inst>>::type;
     if constexpr (Affine::SupportsPrebiasedSigned) {
         for (int o = 0; o < OutSize; ++o) {
             uint32_t rowSum = 0;
