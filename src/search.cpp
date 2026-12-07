@@ -145,6 +145,11 @@ int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePrun
 	return futMargin;
 }
 
+bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound) {
+	return !pvNode && ttDepth >= depth && is_valid(ttValue) &&
+		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
+}
+
 // Adjusts a mate from "plies to mate from the root" to
 // "plies to mate from the current position". Standard scores are unchanged.
 // The function is called before storing a value in the transposition table.
@@ -566,10 +571,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// to save indentation, we list the condition in all code between here and there.
 
 	// At non-PV nodes we check for an early TT cutoff
-	if (!PvNode && ttData.depth > depth - (ttData.value <= beta) &&
-		is_valid(ttData.value) // Can happen when !ttHit or when access race in probe()
-		&& (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)) &&
-		(cutNode == (ttData.value >= beta) || depth > 9)) {
+	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
 		// Update move heuristics for ttMove
 		// Validate ttMove first

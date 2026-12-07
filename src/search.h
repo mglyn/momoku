@@ -261,4 +261,6 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params);
 
+bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
+
 #endif
