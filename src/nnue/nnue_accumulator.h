@@ -54,12 +54,10 @@ using F32Op = simd::detail::VecOp<float, IT>;
 struct alignas(64) ValueSumType {
 	static constexpr int NGroup = 3;
 
-	std::array<int32_t, FeatureDim> global;
 	std::array<int32_t, FeatureDim> group[NGroup][NGroup];
 };
 
 // Make sure we have proper alignment for SIMD operations
-static_assert(offsetof(ValueSumType, global) % 64 == 0);
 static_assert(offsetof(ValueSumType, group) % 64 == 0);
 
 // Each version stores row indices. A move appends changed rows, so undo only
@@ -93,6 +91,7 @@ class Accumulator {
 	alignas(64) std::array<int16_t, FeatureDim> mapSum[7646];
 	alignas(64) std::array<int16_t, FeatDWConvDim> mapConv[23699];
 	ValueSumType valueSumTable[cells + 1];
+	alignas(64) std::array<int16_t, FeatDWConvDim> deltaConv[outerCells];
 
 	void initIndexTable();
 };
