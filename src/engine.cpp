@@ -18,6 +18,7 @@
 
 #include "engine.h"
 #include "nnue.h"
+#include "opening.h"
 #include "search_params.h"
 
 #include <algorithm>
@@ -75,6 +76,8 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["clock_p2"] = 0;
 	options["inc_p1"] = 0;
 	options["inc_p2"] = 0;
+	options["swap1"] = 0;
+	options["swapable"] = 0;
 	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = desc.defaultValue; });
 
 	// A single thread is the deterministic baseline for correctness tests and
@@ -158,7 +161,12 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	limits.time[P2] = options["clock_p2"];
 	limits.inc[P1] = options["inc_p1"];
 	limits.inc[P2] = options["inc_p2"];
+	limits.swap1 = options["swap1"] != 0;
+	limits.swapable = options["swapable"] != 0;
 	limits.startTime = startTime;
+
+	if ((limits.swap1 || limits.swapable) && !seq.empty())
+		Opening::expandSwap1Candidates(pos, seq);
 
 	threads.start_thinking(pos, limits);
 }

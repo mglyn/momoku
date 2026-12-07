@@ -63,6 +63,7 @@ struct RootMove {
 	Value uciScore = -VALUE_INFINITE;
 	bool scoreLowerbound = false;
 	bool scoreUpperbound = false;
+	bool swap = false;
 	int selDepth = 0;
 	std::vector<Square> pv;
 
@@ -82,12 +83,16 @@ struct LimitsType {
 	TimePoint time[2], inc[2], startTime, movetime;
 	size_t nodes;
 	int depth;
+	bool swap1;
+	bool swapable;
 
 	// Initialize every counter explicitly.
 	LimitsType() {
 		startTime = time[P1] = time[P2] = inc[P1] = inc[P2] = movetime = TimePoint(0);
 		nodes = 0;
 		depth = 0;
+		swap1 = false;
+		swapable = false;
 	}
 
 	bool use_time_management() const {
@@ -202,6 +207,7 @@ class Worker {
 	Position rootPos;
 	std::vector<RootMove> rootMoves;
 	Depth rootDepth, completedDepth;
+	Value completedRootScore = VALUE_NONE;
 	Value rootDelta;
 
 	size_t threadIdx;
