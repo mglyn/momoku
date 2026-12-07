@@ -768,6 +768,19 @@ void test_policy_lmr_contracts() {
 		  "non-improving position must increase LMR by 1 half-ply");
 	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, params) == unguarded - 2,
 		  "forcing threat move must reduce LMR by 2 half-plies");
+
+	// Singular extension / multi-cut / negative extension decision contracts.
+	const SingularDecision single = compute_singular_decision(80, 100, 120, 110, true, true);
+	check(single.extension == 2 && !single.multiCut, "PV singular move must extend by +2 half-plies");
+	const SingularDecision dbl = compute_singular_decision(40, 100, 120, 110, false, true);
+	check(dbl.extension == 4 && !dbl.multiCut, "deeply singular non-PV move must double-extend by +4 half-plies");
+	const SingularDecision mcut = compute_singular_decision(115, 115, 140, 110, false, true);
+	check(mcut.multiCut && mcut.extension == 0,
+		  "singularBeta >= beta with fail-high alternative must trigger multi-cut");
+	const SingularDecision neg = compute_singular_decision(105, 100, 120, 110, false, true);
+	check(neg.extension == -2 && !neg.multiCut, "non-singular fail-high TT move must apply negative extension");
+	const SingularDecision neutral = compute_singular_decision(105, 100, 105, 110, false, true);
+	check(neutral.extension == 0 && !neutral.multiCut, "non-singular move below beta must not extend or multi-cut");
 }
 
 void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwapEval) {

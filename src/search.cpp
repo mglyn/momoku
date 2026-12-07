@@ -109,6 +109,21 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	return baseReduction + policyReduction;
 }
 
+SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
+										   bool pvNode, bool allowDoubleExt) {
+	if (singularValue < singularBeta) {
+		Depth ext = 2;
+		if (!pvNode && allowDoubleExt && singularValue < singularBeta - 50)
+			ext = 4;
+		return {ext, false};
+	}
+	if (singularBeta >= beta)
+		return {0, true};
+	if (ttValue >= beta)
+		return {-2, false};
+	return {0, false};
+}
+
 // Adjusts a mate from "plies to mate from the root" to
 // "plies to mate from the current position". Standard scores are unchanged.
 // The function is called before storing a value in the transposition table.
@@ -255,6 +270,7 @@ void Worker::iterative_deepening() {
 	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
 		(ss + i)->pv = (ss + i)->pvStorage.data();
+		(ss + i)->excludedMove = Square::NONE;
 	}
 
 	size_t multiPV = size_t(options["MultiPV"]);
@@ -442,7 +458,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	;
 
 	Key posKey;
-	Square move, bestMove; // excludedMove;
+	Square move, bestMove;
+	const Square excludedMove = ss->excludedMove;
 	Depth newDepth;
 	Value bestValue, value, eval; // maxValue, probCutBeta;
 	int opT5, opT;
@@ -455,7 +472,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	bestValue = -VALUE_INFINITE;
 	// A null-window probe can return before visiting children. Never retain a
 	// previous sibling's PV in this reusable stack frame.
-	ss->pv[0] = Square::NONE;
+	if (excludedMove == Square::NONE)
+		ss->pv[0] = Square::NONE;
 
 	ValueList<Square, 32> threatsSearched;
 	ValueList<Square, 32> quietsSearched;
@@ -500,11 +518,27 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	bestMove = Square::NONE;
 
 	// Step 4. Transposition table lookup
+	const bool useNnue = Nnue::enabled();
+	const int nnuePruning = useNnue ? params.nnuePruning : 0;
+	const int razorScale = useNnue ? params.nnueRazorScale : 100;
+	const int futilityScale = useNnue ? params.nnueFutilityScale : 100;
+	const int moveCountScale = useNnue ? params.nnueMoveCountScale : 100;
+
 	posKey = pos.key();
 	auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
 	// Need further processing of the saved data
 	ttData.move = rootNode ? thisThread->rootMoves[thisThread->pvIdx].pv[0] : ttHit ? ttData.move : Square::NONE;
 	ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply) : VALUE_NONE;
+	if (excludedMove != Square::NONE) {
+		ttHit = false;
+		ttData.move = Square::NONE;
+		ttData.value = VALUE_NONE;
+		ttData.eval = VALUE_NONE;
+		ttData.depth = DEPTH_UNSEARCHED;
+		ttData.bound = BOUND_NONE;
+		eval = ss->staticEval;
+		goto moves_loop;
+	}
 	ss->ttPv = PvNode || (ttHit && ttData.is_pv);
 
 	// At this point, if excluded, skip straight to step 5, static eval. However,
@@ -532,12 +566,6 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 		return ttData.value;
 	}
-
-	const bool useNnue = Nnue::enabled();
-	const int nnuePruning = useNnue ? params.nnuePruning : 0;
-	const int razorScale = useNnue ? params.nnueRazorScale : 100;
-	const int futilityScale = useNnue ? params.nnueFutilityScale : 100;
-	const int moveCountScale = useNnue ? params.nnueMoveCountScale : 100;
 
 	// Step 5. Static evaluation of the position
 	if (opT) {
@@ -607,6 +635,9 @@ moves_loop:
 	// or a beta cutoff occurs.
 	while ((move = mp.nextMove()) != Square::NONE) {
 
+		if (move == excludedMove)
+			continue;
+
 		// At root obey the "searchmoves" option and skip moves not listed in Root Move List.
 		// In MultiPV mode we also skip PV moves that have been already searched.
 		if (rootNode && !std::count(thisThread->rootMoves.begin() + thisThread->pvIdx,
@@ -650,6 +681,34 @@ moves_loop:
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
+
+		// Step 14. Singular extensions & multi-cut pruning
+		if (!rootNode && depth >= 10 && move == ttData.move && excludedMove == Square::NONE && !opT5 && ttHit &&
+			is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER) &&
+			ttData.depth >= depth - 6 && ss->ply < thisThread->rootDepth * 2) {
+			const Value singularBeta = std::max<Value>(ttData.value - depth * 3 / 2, VALUE_MATED_IN_MAX_PLY + 1);
+			const Depth singularDepth = std::max<Depth>(1, (depth - 2) / 2);
+			const bool savedTtPv = ss->ttPv;
+			const FType savedFT0 = ss->moveFT[P1];
+			const FType savedFT1 = ss->moveFT[P2];
+
+			ss->excludedMove = move;
+			value = search(NonPV, pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
+			ss->excludedMove = Square::NONE;
+			ss->ttPv = savedTtPv;
+			ss->moveFT[P1] = savedFT0;
+			ss->moveFT[P2] = savedFT1;
+
+			if (threads.stop.load(std::memory_order_relaxed))
+				return VALUE_ZERO;
+
+			const SingularDecision decision = compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
+																		ss->ply < thisThread->rootDepth);
+			if (decision.multiCut)
+				return singularBeta;
+			if (decision.extension != 0)
+				newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
+		}
 
 		// Step 15. Make the move
 		if (limits.nodes) {
@@ -780,7 +839,7 @@ moves_loop:
 	// All legal moves have been searched and if there are no legal moves,
 	// it must be a mate.
 	if (!moveCount)
-		bestValue = mated_in(ss->ply);
+		bestValue = excludedMove != Square::NONE ? alpha : mated_in(ss->ply);
 
 	// If there is a move that produces search value greater than alpha,
 	// we update the stats of searched moves.
@@ -815,7 +874,7 @@ moves_loop:
 
 	// Write gathered information in transposition table. Note that the
 	// static evaluation is saved as it was before correction history.
-	if (!(rootNode && thisThread->pvIdx))
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx))
 		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
 					   bestValue >= beta	? BOUND_LOWER
 					   : PvNode && bestMove ? BOUND_EXACT
