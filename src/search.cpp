@@ -67,17 +67,45 @@ static constexpr int statBonus(Depth d, const SearchParams& params) {
 	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
 }
 
-Depth compute_lmr_reduction(Depth baseReduction, bool applyPolicyLmr, int moveScore, bool ttPv,
-							const SearchParams& params) {
-	if (!applyPolicyLmr)
+namespace {
+
+const std::array<float, 256>& lmr_log_table() {
+	static const std::array<float, 256> table = [] {
+		std::array<float, 256> t{};
+		for (int i = 1; i < 256; ++i)
+			t[i] = std::log(static_cast<float>(i));
+		return t;
+	}();
+	return table;
+}
+
+} // namespace
+
+Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
+	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
+	const auto& logTbl = lmr_log_table();
+	const float logD = std::max(0.0f, logTbl[std::clamp<int>(depth, 1, 255)] - 0.69314718f);
+	const float logM = logTbl[std::clamp(moveCount, 1, 255)];
+	const float r2d = 0.45f * logD * logM;
+
 	const float scaledScore =
 		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
-	const float rPly = std::clamp(params.policyLmrBias * 0.01f - params.policyLmrScale * 0.01f * scaledScore, 0.0f,
-								  params.policyLmrMax * 0.01f);
+	const float baseBias = params.policyLmrBias * 0.01f - 1.44f;
+	const float maxPly = params.policyLmrMax * 0.01f + 0.35f * r2d;
+	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
+
 	Depth policyReduction = static_cast<Depth>(std::lround(2.0f * rPly));
 	if (ttPv)
-		policyReduction = std::max(0, policyReduction - 2);
+		policyReduction -= 2;
+	if (cutNode)
+		policyReduction += 2;
+	if (!improving)
+		policyReduction += 1;
+	if (givesThreat)
+		policyReduction -= 2;
+	policyReduction = std::max<Depth>(0, policyReduction);
 	return baseReduction + policyReduction;
 }
 
@@ -701,8 +729,10 @@ moves_loop:
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+			const bool givesThreat = ss->moveFT[us] >= TH3;
 			const Depth reduction =
-				compute_lmr_reduction(baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv, params);
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
+									  cutNode, improving || opT, givesThreat, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, true);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed))

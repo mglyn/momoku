@@ -738,20 +738,36 @@ void test_policy_lmr_contracts() {
 	SearchParams params;
 
 	// Base cut-node LMR (2) must not be cancelled by ttPv when policy LMR is 0.
-	check(compute_lmr_reduction(2, true, 500, true, params) == 2,
+	check(compute_lmr_reduction(12, 6, 2, true, 500, true, false, true, false, params) == 2,
 		  "ttPv cancelled base LMR when high-policy move had zero policy reduction");
 	SearchParams noPolicyLmr = params;
 	noPolicyLmr.policyLmrMax = 0;
-	check(compute_lmr_reduction(2, true, -200, true, noPolicyLmr) == 2, "ttPv cancelled base LMR when PolicyLmrMax=0");
+	check(compute_lmr_reduction(12, 6, 2, true, -200, true, true, false, false, noPolicyLmr) == 2,
+		  "ttPv cancelled base LMR when PolicyLmrMax=0");
 
-	// Policy LMR applies ttPv protection (-2) only to the policy component.
-	const Depth unguarded = compute_lmr_reduction(0, true, 64, false, params);
-	check(unguarded == 7, "unexpected policy LMR value for score=64");
-	check(compute_lmr_reduction(0, true, 64, true, params) == 5, "ttPv did not reduce positive policy LMR by 2");
-	check(compute_lmr_reduction(2, true, 64, true, params) == 7,
+	// Anchor point (depth=12, moveCount=6): Policy LMR applies ttPv protection (-2) only to policy component.
+	const Depth unguarded = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, params);
+	check(unguarded == 7, "unexpected policy LMR value at anchor (depth=12, moveCount=6, score=64)");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, true, false, true, false, params) == 5,
+		  "ttPv did not reduce positive policy LMR by 2");
+	check(compute_lmr_reduction(12, 6, 2, true, 64, true, false, true, false, params) == 7,
 		  "ttPv should preserve base LMR while reducing policy LMR");
-	check(compute_lmr_reduction(2, false, -200, true, params) == 2,
+	check(compute_lmr_reduction(12, 6, 2, false, -200, true, true, false, false, params) == 2,
 		  "disabled policy LMR should return base reduction unchanged");
+
+	// 2D depth x moveCount monotonicity: shallow early moves reduce less, deep late moves reduce more.
+	const Depth shallowEarly = compute_lmr_reduction(4, 2, 0, true, 64, false, false, true, false, params);
+	const Depth deepLate = compute_lmr_reduction(20, 14, 0, true, 64, false, false, true, false, params);
+	check(shallowEarly < unguarded && unguarded < deepLate,
+		  "2D LMR must increase monotonically with depth and moveCount");
+
+	// Multi-factor adjustments: cutNode (+2), !improving (+1), givesThreat (-2).
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, params) == unguarded + 2,
+		  "cutNode must increase LMR by 2 half-plies");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, false, false, params) == unguarded + 1,
+		  "non-improving position must increase LMR by 1 half-ply");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, params) == unguarded - 2,
+		  "forcing threat move must reduce LMR by 2 half-plies");
 
 	// Singular extension / multi-cut / negative extension decision contracts.
 	const SingularDecision single = compute_singular_decision(80, 100, 120, 110, true, true);
