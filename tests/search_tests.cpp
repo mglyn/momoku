@@ -941,6 +941,17 @@ void test_rfp_margin_contracts() {
 	check(mDeep > mNotImpNoTt, "RFP margin must grow monotonically with depth");
 }
 
+void test_lmr_research_depth_contracts() {
+	check(compute_lmr_research_depth(10, 120, 40) == 12,
+		  "large LMR fail-high above bestValue + 45 + 2*newDepth must trigger deeper re-search");
+	check(compute_lmr_research_depth(10, 45, 40) == 8,
+		  "marginal LMR fail-high below bestValue + newDepth must trigger shallower re-search");
+	check(compute_lmr_research_depth(10, 80, 40) == 10, "moderate LMR fail-high must keep nominal newDepth");
+	check(compute_lmr_research_depth(10, 100, -VALUE_INFINITE) == 10,
+		  "uninitialized bestValue (-VALUE_INFINITE) must not trigger deeper/shallower shift");
+	check(compute_lmr_research_depth(10, mate_in(5), 0) == 10, "decisive mate value must keep nominal newDepth");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -969,6 +980,7 @@ int main(int argc, char** argv) {
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
+		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {

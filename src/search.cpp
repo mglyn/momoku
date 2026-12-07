@@ -109,6 +109,15 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	return baseReduction + policyReduction;
 }
 
+Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue) {
+	if (!is_valid(bestValue) || is_decisive(bestValue) || is_decisive(value))
+		return newDepth;
+	const bool doDeeper = value > bestValue + 45 + 2 * newDepth;
+	const bool doShallower = value < bestValue + newDepth;
+	const Depth researchDepth = newDepth + (doDeeper ? 2 : 0) - (doShallower ? 2 : 0);
+	return std::clamp<Depth>(researchDepth, 1, MAX_PLY - 1);
+}
+
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
 										   bool pvNode, bool allowDoubleExt) {
 	if (singularValue < singularBeta) {
@@ -748,8 +757,11 @@ moves_loop:
 									  cutNode, improving || opT, givesThreat, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, true);
-			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed))
-				value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, newDepth, true);
+			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed)) {
+				const Depth researchDepth = compute_lmr_research_depth(newDepth, value, bestValue);
+				if (researchDepth > lmrDepth)
+					value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, researchDepth, !cutNode);
+			}
 		}
 
 		if (PvNode && (moveCount == 1 || (value > alpha && (value < beta || rootNode)))) {
