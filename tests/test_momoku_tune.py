@@ -278,6 +278,19 @@ class TestMomokuTune(unittest.TestCase):
         self.assertIsNone(info["bound"])
         self.assertEqual(info["pv"], ["8,7", "8,6", "9,5"])
 
+    def test_multipv_draw_score_belongs_to_bestmove(self):
+        lines = [
+            "info depth 6 score cp 94 lowerbound nodes 80 pv 10,4 7,8",
+            "info depth 6 score cp 49 nodes 90 pv 8,5",
+            "info depth 6 score cp 6 nodes 95 pv 8,4",
+            "info nodes 100",
+        ]
+        played = mt.parse_search_info(lines + ["bestmove 10,4"])
+        self.assertEqual((played["score"], played["bound"], played["pv"], played["nodes"]),
+                         (94, "l", ["10,4", "7,8"], 100))
+        unknown = mt.parse_search_info(lines + ["bestmove 7,7"])
+        self.assertEqual((unknown["score"], unknown["pv"], unknown["nodes"]), (None, [], 100))
+
     def test_parse_tc_and_budget_label(self):
         self.assertEqual(mt.parse_tc("10+0.1"), (10000.0, 100.0))
         self.assertEqual(mt.parse_tc("60+0.6"), (60000.0, 600.0))

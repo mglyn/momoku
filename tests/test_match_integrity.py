@@ -23,7 +23,7 @@ def candidate_win(color):
             moves.append(f"{x},0" if side == color else f"{2*x},14")
             if x == 4 and side == color:
                 return {"end": "five", "winner": color, "opening_plies": 0, "plies": len(moves), "moves": moves,
-                        "search": [{"ms": 1, "nodes": 1, "pv": []} for _ in moves]}
+                        "search": [{"ms": 1, "nodes": 1, "score": None, "bound": None, "pv": []} for _ in moves]}
 
 
 def winning_pair(idx, opening, *unused):
@@ -456,6 +456,50 @@ class MatchIntegrityTests(unittest.TestCase):
             mt.cmd_spsa(args)
         verdict, _ = mt.evaluate_review_verdict([], None, {"sprt": {"status": "H1_ACCEPTED", "elo": 99, "llr": 5}})
         self.assertEqual(verdict, "BLOCKED_AUDIT_FAIL")
+
+    def test_opening_at_draw_cap_ends_before_first_search(self):
+        moves = ["3,7", "7,2", "4,7", "6,3", "5,7", "8,4", "6,7", "10,5"]
+        coords = [tuple(map(int, move.split(","))) for move in moves]
+        adj = dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=8, max_ply=8)
+        with patch.object(mt, "UciEngine") as engine:
+            game = mt.play_single_game(coords, self.root, self.root, {}, {}, "nodes", 32, 0, 1, draw_adj=adj)
+            self.assertFalse(any(call.args[0].startswith("go ") for call in engine.return_value.send.call_args_list))
+            with self.assertRaisesRegex(ValueError, "opening exceeds draw cap"):
+                mt.play_single_game(coords + [(0, 0)], self.root, self.root, {}, {}, "nodes", 32, 0, 1, draw_adj=adj)
+        self.assertEqual((game["end"], game["moves"], game["search"]), ("draw_adjudicated_ply", moves, []))
+        self.assertEqual(mt.rejudge_game(game, moves, adj), (None, []))
+
+        # The old runner allowed black to complete five one ply after the cap.
+        late_win = dict(game, end="five", winner="black", plies=9, moves=moves + ["2,7"],
+                        search=[{"score": 32000, "bound": None, "pv": ["2,7"]}])
+        self.assertTrue(any("continued" in p for p in mt.rejudge_game(late_win, moves, adj)[1]))
+        self.assertEqual(mt.rejudge_game(late_win, moves, dict(adj, max_ply=9)), ("black", []))
+
+    def test_draw_audit_rejects_incomplete_or_malformed_scores(self):
+        moves = ["0,0", "1,1"]
+        cfg = dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=2, consec_plies=2)
+        exact = {"score": 0, "bound": None}
+        game = dict(moves=moves, end="draw_adjudicated_score", winner=None, search=[exact, exact])
+        self.assertEqual(mt.rejudge_game(game, [], cfg), (None, []))
+        for bad in ({"score": 0}, {"bound": None}, dict(exact, score="0"), dict(exact, score=False),
+                    dict(exact, bound="exact"), dict(exact, pv=["2,2"])):
+            with self.subTest(entry=bad):
+                _, problems = mt.rejudge_game(dict(game, search=[exact, bad]), [], cfg)
+                self.assertTrue(any("ply 2:" in p for p in problems))
+
+        def bad_pair(idx, opening, *unused):
+            pair = winning_pair(idx, opening)
+            del pair["game_cand_black"]["search"][0]["bound"]
+            pair["game_cand_white"]["search"][0]["score"] = "0"
+            return pair
+
+        rc, out = self.match("bad-score", bad_pair, "--max-pairs", "2")
+        self.assertNotEqual(rc, 0)
+        audit = mt.audit_match_dir(out)
+        self.assertEqual(audit["status"], "FAIL")
+        detail = next(c["detail"] for c in audit["checks"] if c["name"] == "game_rejudge")
+        for color in ("black", "white"):
+            self.assertIn(f"pair 0 game_cand_{color}: ply 1:", detail)
 
     def test_draw_adjudication_score_ply_rejudge_and_gate_guardrails(self):
         # Generate a legal non-winning move sequence (alternating rows with gaps so no five forms).

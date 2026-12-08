@@ -910,23 +910,36 @@ def movetime_limit_s(movetime_ms: int) -> float:
 
 
 def parse_search_info(lines: list[str]) -> dict[str, Any]:
-    """Extracts the final search telemetry (depth/score/nodes/pv) from one `go` response."""
+    """Read the played move's final PV and the whole search's node count."""
     info: dict[str, Any] = {"depth": None, "seldepth": None, "score": None, "bound": None, "nodes": None, "pv": []}
+    reply = lines[-1].split() if lines else []
+    bestmove = reply[1] if len(reply) >= 2 and reply[0] == "bestmove" else None
     for ln in lines:
         if not ln.startswith("info ") or ln.startswith("info string "):
             continue
         ws = ln.split()
-        has_depth = "depth" in ws
+        if "nodes" in ws:
+            try:
+                info["nodes"] = int(ws[ws.index("nodes") + 1])
+            except (IndexError, ValueError):
+                pass
+        if "pv" not in ws:
+            continue
+        pv_start = ws.index("pv")
+        pv = ws[pv_start + 1 :]
+        if not pv or (bestmove is not None and pv[0] != bestmove):
+            continue
+        info.update(depth=None, seldepth=None, score=None, bound=None, pv=pv)
         i = 1
-        while i < len(ws):
+        while i < pv_start:
             key = ws[i]
-            if key in ("depth", "seldepth", "nodes") and i + 1 < len(ws):
+            if key in ("depth", "seldepth") and i + 1 < pv_start:
                 try:
                     info[key] = int(ws[i + 1])
                 except ValueError:
                     pass
                 i += 2
-            elif key == "score" and i + 2 < len(ws):
+            elif key == "score" and i + 2 < pv_start and ws[i + 1] in ("cp", "mate"):
                 try:
                     value = int(ws[i + 2])
                 except ValueError:
@@ -939,10 +952,6 @@ def parse_search_info(lines: list[str]) -> dict[str, Any]:
             elif key in ("lowerbound", "upperbound"):
                 info["bound"] = key[0]  # "l" | "u"
                 i += 1
-            elif key == "pv":
-                if has_depth:
-                    info["pv"] = ws[i + 1 :]
-                break
             else:
                 i += 1
     return info
@@ -971,6 +980,8 @@ def play_single_game(
     Every engine move is recorded with its search telemetry so the game can be replayed,
     audited (`verify-games`) and visualised (`report.html`) after the fact.
     """
+    if draw_adj is not None and len(opening_moves) > draw_adj["max_ply"]:
+        raise ValueError(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
     with ExitStack() as engines:
         black_eng = engines.enter_context(closing(UciEngine(black_bin, timeout=watchdog_s)))
         white_eng = engines.enter_context(closing(UciEngine(white_bin, timeout=watchdog_s)))
@@ -986,8 +997,7 @@ def play_single_game(
         moves = list(opening_moves)
         occupied = set(moves)
         winner: str | None = None
-        end_reason: str | None = None
-        draw_run = 0
+        draw_run, end_reason = step_draw_adjudication(len(moves), None, None, 0, draw_adj)
         search_log: list[dict[str, Any]] = []
         forfeit: dict[str, Any] | None = None
         base_ms, inc_ms = tc_ms if tc_ms else (0.0, 0.0)
@@ -995,7 +1005,7 @@ def play_single_game(
         if mode == "clock" and not tc_ms:
             raise ValueError("clock mode requires tc_ms=(base_ms, inc_ms)")
 
-        while len(moves) < 225:
+        while end_reason is None and len(moves) < 225:
             side = "black" if len(moves) % 2 == 0 else "white"
             eng = black_eng if side == "black" else white_eng
 
@@ -1062,10 +1072,7 @@ def play_single_game(
                 winner = side
                 end_reason = "five"
                 break
-            draw_run, adj_end = step_draw_adjudication(len(moves), info["score"], info["bound"], draw_run, draw_adj)
-            if adj_end is not None:
-                end_reason = adj_end
-                break
+            draw_run, end_reason = step_draw_adjudication(len(moves), info["score"], info["bound"], draw_run, draw_adj)
 
         if forfeit is not None:
             winner = "white" if forfeit["side"] == "black" else "black"
@@ -1551,20 +1558,35 @@ def rejudge_game(
     adj_trigger_ply: int | None = None
     adj_trigger_end: str | None = None
     if draw_adj is not None:
+        if len(opening_moves) > draw_adj["max_ply"]:
+            problems.append(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
+        draw_run, adj_trigger_end = step_draw_adjudication(len(opening_moves), None, None, 0, draw_adj)
+        if adj_trigger_end is not None:
+            adj_trigger_ply = len(opening_moves)
         search = game.get("search")
         engine_plies = len(raw) - len(opening_moves)
-        if search is None or len(search) != engine_plies:
-            if game.get("end") in DRAW_ADJUDICATION_ENDS:
-                problems.append("draw adjudication requires aligned search telemetry")
+        if not isinstance(search, list) or len(search) != engine_plies:
+            problems.append("draw adjudication requires aligned search telemetry")
         else:
-            draw_run = 0
             for idx, entry in enumerate(search):
                 total_plies = len(opening_moves) + idx + 1
+                if (not isinstance(entry, dict) or "score" not in entry
+                        or (entry["score"] is not None and type(entry["score"]) is not int)
+                        or "bound" not in entry or entry["bound"] not in (None, "u", "l")):
+                    problems.append(f"ply {total_plies}: invalid score or bound in search telemetry")
+                    break
+                pv = entry.get("pv")
+                if pv and (not isinstance(pv, list) or any(not isinstance(move, str) for move in pv)):
+                    problems.append(f"ply {total_plies}: invalid PV in search telemetry")
+                    break
+                if entry["score"] is not None and pv and pv[0] != raw[total_plies - 1]:
+                    problems.append(f"ply {total_plies}: scored PV does not start with the played move")
+                    break
                 # A five-in-a-row on the final move wins before draw adjudication is checked.
-                if winner is not None and total_plies == len(raw):
+                if adj_trigger_end is not None or (winner is not None and total_plies == len(raw)):
                     break
                 draw_run, trigger = step_draw_adjudication(
-                    total_plies, entry.get("score"), entry.get("bound"), draw_run, draw_adj
+                    total_plies, entry["score"], entry["bound"], draw_run, draw_adj
                 )
                 if trigger is not None:
                     adj_trigger_ply = total_plies
@@ -1577,6 +1599,8 @@ def rejudge_game(
         )
 
     if game.get("end") == "time_forfeit":
+        if adj_trigger_end is not None:
+            problems.append("time forfeit recorded after draw adjudication")
         to_move = "black" if len(raw) % 2 == 0 else "white"
         if winner is not None:
             problems.append("time forfeit recorded although the board already has five in a row")
@@ -1768,14 +1792,18 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
             pts.append(cand_points({"winner": winner}, cand_color))
             search = game.get("search")
-            if ordered and search is None:
-                budget_errors.append(f"pair {pr['pair_idx']} {key}: missing telemetry")
-            if search is not None:
+            if not isinstance(search, list):
+                if ordered or search is not None:
+                    budget_errors.append(f"pair {pr['pair_idx']} {key}: missing or invalid telemetry")
+            else:
                 telemetry_games += 1
                 if game.get("opening_plies") != len(pr["opening_moves"]) or len(search) != len(game["moves"]) - len(pr["opening_moves"]):
                     budget_errors.append(f"pair {pr['pair_idx']} {key}: telemetry not aligned with engine moves")
                 clk = {"black": float(tc_base), "white": float(tc_base)}
                 for k, s in enumerate(search):
+                    if not isinstance(s, dict):
+                        budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: invalid telemetry")
+                        continue
                     if ordered and (not isinstance(s.get("ms"), (int, float)) or not math.isfinite(s["ms"]) or s["ms"] < 0):
                         budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid elapsed time")
                         continue
@@ -1798,7 +1826,7 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             if game.get("end") == "time_forfeit":
                 ff = game.get("forfeit") or {}
                 forfeits.append(f"pair {pr['pair_idx']} {key}: {ff.get('side')} flagged ({ff.get('ms')} ms used, {ff.get('clock_before')} ms left)")
-                if clock_mode and search is not None:
+                if clock_mode and isinstance(search, list):
                     side = ff.get("side")
                     if side in clk and abs(float(ff.get("clock_before", -1)) - clk[side]) > 0.06 * (len(search) + 1) + 0.2:
                         budget_errors.append(f"pair {pr['pair_idx']} {key}: forfeit clock {ff.get('clock_before')} != replayed {clk[side]:.1f}")
@@ -1938,9 +1966,12 @@ def _compact_game(game: dict[str, Any], cand_black: bool) -> dict[str, Any]:
         "ff": game.get("forfeit"),
         "mv": [list(map(int, m.split(","))) for m in game["moves"]],
         "s": None
-        if search is None
+        if not isinstance(search, list) or not all(isinstance(s, dict) for s in search)
         else [
-            [s.get("depth"), s.get("seldepth"), s.get("score"), s.get("bound"), s.get("nodes"), s.get("ms"), " ".join(s.get("pv") or []), s.get("clock")]
+            [
+                s.get("depth"), s.get("seldepth"), s.get("score"), s.get("bound"), s.get("nodes"), s.get("ms"),
+                " ".join(map(str, s["pv"])) if isinstance(s.get("pv"), list) else "", s.get("clock"),
+            ]
             for s in search
         ],
     }
