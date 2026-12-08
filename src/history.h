@@ -65,4 +65,9 @@ using MainHistory = std::array<std::array<std::array<StatsEntry<int16_t, 10000>,
 /// It is indexed by color of the previous move, previous move's position and current move's type.
 using CounterMoveHistory = std::array<std::array<std::pair<Square, FType>, MAX_MOVE>, SIDE_NUM>;
 
+/// ContinuationHistory records 1-ply / 2-ply response statistics keyed by side to move,
+/// previous move index (0..224), and candidate move index (0..224).
+using ContinuationHistory =
+	std::array<std::array<std::array<StatsEntry<int16_t, 10000>, MAX_MOVE>, MAX_MOVE>, SIDE_NUM>;
+
 #endif

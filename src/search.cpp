@@ -547,6 +547,14 @@ void Worker::clear() {
 			j = {Square::NONE, TNone};
 		}
 	}
+	for (auto& sideTbl : cont1History)
+		for (auto& row : sideTbl)
+			for (auto& entry : row)
+				entry = 0;
+	for (auto& sideTbl : cont2History)
+		for (auto& row : sideTbl)
+			for (auto& entry : row)
+				entry = 0;
 }
 
 // template............
@@ -663,12 +671,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 			int bonus = statBonus(depth, params);
 
-			// Bonus for a quiet ttMove that fails high
-			if (ttData.value >= beta)
-				mainHistory[us][ttData.move][HIST_QUIET] << bonus;
-			// Penalty for a quiet ttMove that fails low
-			else
-				mainHistory[us][ttData.move][HIST_QUIET] << -bonus;
+			const int ttDelta = ttData.value >= beta ? bonus : -bonus;
+			mainHistory[us][ttData.move][HIST_QUIET] << ttDelta;
+			if (st.move != Square::NONE)
+				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
 		}
 
 		return ttData.value;
@@ -732,7 +740,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	}
 
 moves_loop:
-	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth);
+	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
+				  &cont2History);
 
 	value = bestValue;
 
@@ -958,20 +967,36 @@ moves_loop:
 
 		int bonus = statBonus(depth, params);
 
+		const int prev1Idx = st.move != Square::NONE ? st.move.moveIndex() : -1;
+		const int prev2Idx =
+			(pos.cntMove() >= 2 && pos.prevst().move != Square::NONE) ? pos.prevst().move.moveIndex() : -1;
+		auto updateCont = [&](Square sq, int delta) {
+			const int sqIdx = sq.moveIndex();
+			if (prev1Idx >= 0)
+				cont1History[us][prev1Idx][sqIdx] << delta;
+			if (prev2Idx >= 0)
+				cont2History[us][prev2Idx][sqIdx] << delta;
+		};
 		if (pos.type(us, bestMove) >= TH3) {
 
 			mainHistory[us][bestMove][HIST_THREAT] << bonus;
+			updateCont(bestMove, bonus);
 		} else if (!opT) {
 
 			mainHistory[us][bestMove][HIST_QUIET] << bonus;
+			updateCont(bestMove, bonus);
 			// Decrease stats for all the other played non-best quiet moves
-			for (Square sq : quietsSearched)
+			for (Square sq : quietsSearched) {
 				mainHistory[us][sq][HIST_QUIET] << -bonus;
+				updateCont(sq, -bonus);
+			}
 		}
 
 		// Decrease stats for all the other played non-best attack moves
-		for (Square sq : threatsSearched)
+		for (Square sq : threatsSearched) {
 			mainHistory[us][sq][HIST_THREAT] << -bonus;
+			updateCont(sq, -bonus);
+		}
 
 		// Update counter move history keyed by opponent's last move
 		if (Square lastMove = st.move; lastMove != Square::NONE)

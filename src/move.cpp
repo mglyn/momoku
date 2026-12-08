@@ -173,9 +173,10 @@ inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchPar
 } // namespace
 
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
-					   Square ttMove, const SearchParams* params, Depth depth)
-	: pos(pos), mainHistory(mh), counterMoveHistory(ch), params(params), searchDepth(depth), ttMove(ttMove),
-	  hasPolicy(false), curScore(0), cur(moves), end(moves) {
+					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
+					   const ContinuationHistory* c2)
+	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
+	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), cur(moves), end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -378,6 +379,11 @@ void MovePicker::extraScore() {
 	std::pair<Square, FType> counterEntry{Square::NONE, TNone};
 	if (allowCounter)
 		counterEntry = (*counterMoveHistory)[op][st.move.moveIndex()];
+	const auto* cont1Row =
+		(cont1History && st.move != Square::NONE) ? (*cont1History)[us][st.move.moveIndex()].data() : nullptr;
+	const Square prev2Move = pos.cntMove() >= 2 ? pos.prevst().move : Square::NONE;
+	const auto* cont2Row =
+		(cont2History && prev2Move != Square::NONE) ? (*cont2History)[us][prev2Move.moveIndex()].data() : nullptr;
 
 	const int count = int(end - cur);
 	float nnueLogits[MAX_MOVE];
@@ -395,12 +401,14 @@ void MovePicker::extraScore() {
 		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight))
 							  : (useNnuePolicy ? scorePolicy(pos, us, m->sq, params) : int(m->val));
 
-		if (mainHistory) {
-			if (pos.type(us, m->sq) >= TH3)
-				score += (*mainHistory)[us][m->sq][HIST_THREAT] / threatDiv;
-			else
-				score += (*mainHistory)[us][m->sq][HIST_QUIET] / quietDiv;
-		}
+		const bool isThreat = pos.type(us, m->sq) >= TH3;
+		const int hDiv = isThreat ? threatDiv : quietDiv;
+		if (mainHistory)
+			score += (*mainHistory)[us][m->sq][isThreat ? HIST_THREAT : HIST_QUIET] / hDiv;
+		if (cont1Row)
+			score += cont1Row[m->sq.moveIndex()] / hDiv;
+		if (cont2Row)
+			score += cont2Row[m->sq.moveIndex()] / hDiv;
 
 		if (allowCounter && counterEntry.first == m->sq && counterEntry.second <= pos.type(us, m->sq))
 			score += cmBonus;

@@ -246,6 +246,8 @@ class Worker {
 
 	MainHistory mainHistory;
 	CounterMoveHistory counterMoveHistory;
+	ContinuationHistory cont1History;
+	ContinuationHistory cont2History;
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
