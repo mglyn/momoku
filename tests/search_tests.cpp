@@ -1077,6 +1077,33 @@ void test_lmr_research_depth_contracts() {
 	check(compute_lmr_research_depth(10, mate_in(5), 0) == 10, "decisive mate value must keep nominal newDepth");
 }
 
+void test_continuation_history_ordering() {
+	Position pos(RULE_BOARD_SIZE);
+	const Square prev2(7, 7);
+	const Square prev1(7, 8);
+	play(pos, {prev2, prev1});
+
+	auto c1 = std::make_unique<ContinuationHistory>();
+	auto c2 = std::make_unique<ContinuationHistory>();
+	for (auto& sideTbl : *c1)
+		for (auto& row : sideTbl)
+			for (auto& e : row)
+				e = 0;
+	for (auto& sideTbl : *c2)
+		for (auto& row : sideTbl)
+			for (auto& e : row)
+				e = 0;
+
+	const Square target(5, 5);
+	(*c1)[P1][prev1.moveIndex()][target.moveIndex()] = 9000;
+	(*c2)[P1][prev2.moveIndex()][target.moveIndex()] = 9000;
+
+	SearchParams params{};
+	params.nnuePolicyWeight = 0;
+	MovePicker mp(P_main, pos, nullptr, nullptr, Square::NONE, &params, 6, c1.get(), c2.get());
+	check(mp.nextMove() == target, "1-ply and 2-ply continuation history must elevate the boosted quiet response");
+}
+
 void test_tt_cutoff_contracts() {
 	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
 		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
@@ -1120,6 +1147,7 @@ int main(int argc, char** argv) {
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
+		run_test("continuation_history_ordering", test_continuation_history_ordering);
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
