@@ -849,12 +849,12 @@ def normalize_draw_adjudication(raw: dict[str, Any] | None) -> dict[str, int] | 
         return None
     if not isinstance(raw, dict):
         raise ValueError("draw_adjudication must be a dict or None")
-    cfg = {
-        "min_ply": int(raw["min_ply"]),
-        "consec_plies": int(raw["consec_plies"]),
-        "max_cp": int(raw["max_cp"]),
-        "max_ply": int(raw["max_ply"]),
-    }
+    cfg = {}
+    for name in DEFAULT_DRAW_ADJUDICATION:
+        value = raw.get(name)
+        if type(value) is not int:
+            raise ValueError(f"draw_adjudication.{name} must be an integer")
+        cfg[name] = value
     if cfg["min_ply"] < 1 or cfg["consec_plies"] < 1 or cfg["max_cp"] < 0:
         raise ValueError(f"invalid draw adjudication parameters: {cfg}")
     if cfg["max_ply"] < cfg["min_ply"] or cfg["max_ply"] > 225:
@@ -1576,11 +1576,11 @@ def rejudge_game(
                     problems.append(f"ply {total_plies}: invalid score or bound in search telemetry")
                     break
                 pv = entry.get("pv")
-                if pv and (not isinstance(pv, list) or any(not isinstance(move, str) for move in pv)):
+                if pv is not None and (not isinstance(pv, list) or any(not isinstance(move, str) for move in pv)):
                     problems.append(f"ply {total_plies}: invalid PV in search telemetry")
                     break
-                if entry["score"] is not None and pv and pv[0] != raw[total_plies - 1]:
-                    problems.append(f"ply {total_plies}: scored PV does not start with the played move")
+                if entry["score"] is not None and (not pv or pv[0] != raw[total_plies - 1]):
+                    problems.append(f"ply {total_plies}: score requires a PV starting with the played move")
                     break
                 # A five-in-a-row on the final move wins before draw adjudication is checked.
                 if adj_trigger_end is not None or (winner is not None and total_plies == len(raw)):
@@ -1628,18 +1628,19 @@ def rejudge_game(
     return winner, problems
 
 
-def _replay_one(game: dict[str, Any], cand_black: bool, meta: dict[str, Any], watchdog: float) -> list[str]:
+def _replay_one(
+    game: dict[str, Any], cand_black: bool, meta: dict[str, Any], watchdog: float, draw_adj: dict[str, int] | None
+) -> tuple[list[str], str]:
     base_bin, cand_bin = Path(meta["base"]), Path(meta["cand"])
     opening = [tuple(map(int, m.split(","))) for m in game["moves"][: game["opening_plies"]]]
     black_bin, white_bin = (cand_bin, base_bin) if cand_black else (base_bin, cand_bin)
     black_opts, white_opts = (
         (meta["cand_options"], meta["base_options"]) if cand_black else (meta["base_options"], meta["cand_options"])
     )
-    draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
     fresh = play_single_game(
         opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog, draw_adj=draw_adj
     )
-    return fresh["moves"]
+    return fresh["moves"], fresh["end"]
 
 
 def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, watchdog: float = 120.0) -> dict[str, Any]:
@@ -1779,11 +1780,13 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     clock_mode = meta.get("mode") == "clock"
     tc_base, tc_inc = (meta.get("tc_ms") or [0.0, 0.0])
     limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
+    draw_config_error = None
     try:
         draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
     except (KeyError, TypeError, ValueError) as exc:
         draw_adj = None
-        game_errors.append(f"invalid draw_adjudication config: {exc}")
+        draw_config_error = f"invalid draw_adjudication config: {exc}"
+        game_errors.append(draw_config_error)
     for pr in pairs:
         pts: list[int] = []
         for key, cand_color in (("game_cand_black", "black"), ("game_cand_white", "white")):
@@ -1916,6 +1919,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         artifacts_ok = "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"} and not missing
         if not nodes_mode:
             add("determinism_replay", "skip", "only fixed-node matches are deterministic")
+        elif draw_config_error:
+            add("determinism_replay", "skip", draw_config_error)
         elif not artifacts_ok:
             add("determinism_replay", "skip", "binaries / weights / book not all present with matching sha256")
         else:
@@ -1923,18 +1928,26 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
             mismatches: list[str] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
-                futs = {pool.submit(_replay_one, g, cb, meta, watchdog): (pr, cb, g) for pr, cb, g in sample}
+                futs = {pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj): (pr, cb, g) for pr, cb, g in sample}
                 for fut in concurrent.futures.as_completed(futs):
                     pr, cb, g = futs[fut]
-                    fresh = fut.result()
+                    label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
+                    try:
+                        moves, end = fut.result()
+                    except Exception as exc:
+                        mismatches.append(f"{label}: replay failed: {exc}")
+                        continue
                     replayed += 1
-                    if fresh != g["moves"]:
-                        div = next((i for i, (a, b) in enumerate(zip(fresh, g["moves"])) if a != b), min(len(fresh), len(g["moves"])))
-                        mismatches.append(f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'} diverges at ply {div + 1}")
+                    if moves != g["moves"]:
+                        div = next((i for i, (a, b) in enumerate(zip(moves, g["moves"])) if a != b), min(len(moves), len(g["moves"])))
+                        mismatches.append(f"{label} diverges at ply {div + 1}")
+                    elif (ordered or draw_adj is not None or "end" in g) and end != g.get("end"):
+                        mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
             if mismatches:
-                add("determinism_replay", "fail", f"{len(mismatches)}/{replayed} games not reproduced: " + "; ".join(mismatches[:5]))
+                add("determinism_replay", "fail", f"{len(mismatches)}/{len(sample)} games not reproduced: " + "; ".join(mismatches[:5]))
             else:
-                add("determinism_replay", "pass", f"{replayed} randomly sampled games re-played by the hashed binaries: move-for-move identical")
+                add("determinism_replay", "pass",
+                    f"{replayed} sampled games reproduced with matching moves and recorded end reasons")
 
     failed = [c for c in checks if c["status"] == "fail"]
     passed = [c for c in checks if c["status"] == "pass"]
