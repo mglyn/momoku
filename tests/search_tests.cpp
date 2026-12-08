@@ -839,7 +839,12 @@ void test_nnue_isa_identity() {
 }
 
 void test_policy_lmr_contracts() {
+	// Pin explicit Policy LMR fixture parameters for exact anchor-point arithmetic checks.
 	SearchParams params;
+	params.nnuePolicyWeight = 32;
+	params.policyLmrBias = 390;
+	params.policyLmrScale = 257;
+	params.policyLmrMax = 479;
 
 	// Base cut-node LMR (2) must not be cancelled by ttPv when policy LMR is 0.
 	check(compute_lmr_reduction(12, 6, 2, true, 500, true, false, true, false, params) == 2,
@@ -872,6 +877,22 @@ void test_policy_lmr_contracts() {
 		  "non-improving position must increase LMR by 1 half-ply");
 	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, params) == unguarded - 2,
 		  "forcing threat move must reduce LMR by 2 half-plies");
+
+	// Verify the same monotonicity and multi-factor contracts hold under current default SearchParams.
+	const SearchParams defaults{};
+	const Depth defAnchor = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, defaults);
+	check(defAnchor >= 2, "default SearchParams must produce positive LMR at depth=12, moveCount=6");
+	check(compute_lmr_reduction(4, 2, 0, true, 64, false, false, true, false, defaults) < defAnchor &&
+			  defAnchor < compute_lmr_reduction(20, 14, 0, true, 64, false, false, true, false, defaults),
+		  "default SearchParams 2D LMR must increase monotonically with depth and moveCount");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, true, false, true, false, defaults) == defAnchor - 2,
+		  "default SearchParams ttPv must reduce policy LMR by 2 half-plies");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, defaults) == defAnchor + 2,
+		  "default SearchParams cutNode must increase LMR by 2 half-plies");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, false, false, defaults) == defAnchor + 1,
+		  "default SearchParams non-improving must increase LMR by 1 half-ply");
+	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, defaults) == defAnchor - 2,
+		  "default SearchParams giving threat must reduce LMR by 2 half-plies");
 
 	// Singular extension / multi-cut / negative extension decision contracts.
 	const SingularDecision single = compute_singular_decision(80, 100, 120, 110, true, true);
