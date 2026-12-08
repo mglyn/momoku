@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Copyright (C) 2024-2026 Momoku contributors
+//
+// This file is part of Momoku.
+//
+// Momoku is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// Momoku is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Momoku. If not, see <https://www.gnu.org/licenses/>.
+
+#ifndef DATABASE_H
+#define DATABASE_H
+
+#include "common.h"
+
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iosfwd>
+#include <map>
+#include <memory>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+class Position;
+
+namespace Database {
+
+/// YXDB rule identifier (binary-compatible with Yixin / Rapfi).
+enum class Rule : uint8_t {
+	FREESTYLE = 0,
+	STANDARD = 1,
+	RENJU = 2,
+	RULE_NB = 3,
+};
+
+/// One-byte node tag attached to a position record in YXDB.
+/// Note Yixin/Rapfi convention: WIN/LOSE labels describe the move that LED to this
+/// position (i.e., opponent of sideToMove), whereas `value` is from sideToMove's
+/// perspective.
+enum DBLabel : int8_t {
+	LABEL_NULL = 0,
+	LABEL_NONE = -1,
+	LABEL_FORCEMOVE = '!',
+	LABEL_WIN = 'w',
+	LABEL_LOSE = 'l',
+	LABEL_DRAW = 'd',
+	LABEL_BLOCKMOVE = 'x',
+};
+
+constexpr int DB_VALUE_MATE = 30000;
+constexpr int DB_VALUE_MATE_IN_MAX_PLY = 29500;
+constexpr int DB_MAX_BOARD_SIZE = 22;
+constexpr size_t DB_MAX_TEXT_BYTES = 65530;
+
+inline DBLabel normalize_label(DBLabel label) {
+	if (label == LABEL_NULL || label == LABEL_NONE)
+		return label;
+	return static_cast<DBLabel>(std::tolower(static_cast<unsigned char>(label)));
+}
+
+inline bool label_equals(DBLabel lhs, DBLabel rhs) {
+	return normalize_label(lhs) == normalize_label(rhs);
+}
+
+inline bool is_determined_label(DBLabel label) {
+	const DBLabel norm = normalize_label(label);
+	return norm == LABEL_WIN || norm == LABEL_LOSE || norm == LABEL_DRAW;
+}
+
+using DBValue = int16_t;
+using DBDepthBound = int16_t;
+
+enum DBRecordMask : uint8_t {
+	RECORD_MASK_NONE = 0x0,
+	RECORD_MASK_LABEL = 0x1,
+	RECORD_MASK_VALUE = 0x2,
+	RECORD_MASK_DEPTHBOUND = 0x4,
+	RECORD_MASK_TEXT = 0x8,
+	RECORD_MASK_LVDB = RECORD_MASK_LABEL | RECORD_MASK_VALUE | RECORD_MASK_DEPTHBOUND,
+	RECORD_MASK_ALL = RECORD_MASK_LVDB | RECORD_MASK_TEXT,
+};
+
+struct DBSearchRecord {
+	DBLabel label = LABEL_NULL;
+	DBValue value = 0;
+	DBDepthBound depthbound = 0;
+
+	int depth() const {
+		return int(depthbound) >> 2;
+	}
+	Bound bound() const {
+		return static_cast<Bound>(int(depthbound) & 0b11);
+	}
+	bool is_null() const {
+		return label == LABEL_NULL;
+	}
+};
+
+struct DBRecord {
+	DBLabel label = LABEL_NULL;
+	DBValue value = 0;
+	DBDepthBound depthbound = 0;
+	std::string text;
+
+	int depth() const {
+		return int(depthbound) >> 2;
+	}
+	Bound bound() const {
+		return static_cast<Bound>(int(depthbound) & 0b11);
+	}
+	DBDepthBound set_depth_bound(int fullPlyDepth, Bound b) {
+		const int clampedDepth = std::clamp(fullPlyDepth, 0, 8191);
+		depthbound = static_cast<int16_t>((clampedDepth << 2) | (static_cast<int>(b) & 0b11));
+		return depthbound;
+	}
+	bool is_null() const {
+		return label == LABEL_NULL;
+	}
+	void update(const DBRecord& rhs, DBRecordMask mask) {
+		if (mask & RECORD_MASK_LABEL)
+			label = rhs.label;
+		if (mask & RECORD_MASK_VALUE)
+			value = rhs.value;
+		if (mask & RECORD_MASK_DEPTHBOUND)
+			depthbound = rhs.depthbound;
+		if (mask & RECORD_MASK_TEXT) {
+			text = rhs.text;
+			if (label == LABEL_NULL && !text.empty())
+				label = LABEL_NONE;
+		}
+	}
+};
+
+/// Convert between Momoku search Value (VALUE_MATE=32000, root-relative mate distance)
+/// and YXDB DBValue (DB_VALUE_MATE=30000, node-relative mate distance).
+DBValue value_to_db(Value v, int ply);
+Value value_from_db(DBValue dbv, int ply);
+
+/// Convert between Momoku half-ply search Depth and YXDB full-ply depth.
+constexpr int depth_to_db_ply(Depth halfPlyDepth) {
+	return halfPlyDepth > 0 ? int(halfPlyDepth) / 2 : 0;
+}
+constexpr Depth db_ply_to_depth(int fullPlyDepth) {
+	return fullPlyDepth > 0 ? Depth(fullPlyDepth * 2) : Depth(0);
+}
+
+enum class OverwriteRule : uint8_t {
+	Disabled = 0,
+	Always = 1,
+	BetterLabel = 2,
+	BetterValue = 3,
+	BetterDepthBound = 4,
+	BetterValueDepthBound = 5,
+};
+
+bool check_overwrite(const DBRecord& oldRecord, const DBRecord& newRecord, OverwriteRule rule, int exactBias = 3,
+					 int depthBoundBias = 1);
+
+struct StonePos {
+	int8_t x = 0;
+	int8_t y = 0;
+
+	bool operator==(const StonePos& rhs) const {
+		return x == rhs.x && y == rhs.y;
+	}
+	bool operator<(const StonePos& rhs) const {
+		return x != rhs.x ? x < rhs.x : y < rhs.y;
+	}
+};
+
+/// Canonical D4-invariant position key binary-compatible with Yixin / Rapfi YXDB.
+struct DBKey {
+	Rule rule = Rule::FREESTYLE;
+	int8_t boardWidth = RULE_BOARD_SIZE;
+	int8_t boardHeight = RULE_BOARD_SIZE;
+	Piece sideToMove = P1;
+	uint16_t numBlackStones = 0;
+	uint16_t numWhiteStones = 0;
+	std::vector<StonePos> stones;
+
+	size_t num_stones() const {
+		return size_t(numBlackStones) + size_t(numWhiteStones);
+	}
+	bool operator<(const DBKey& rhs) const;
+	bool operator==(const DBKey& rhs) const;
+};
+
+/// Normalize `key` to its lexicographically smallest D4-symmetric representation.
+void to_smallest_key(DBKey& key);
+
+/// Construct a canonical D4-invariant DBKey from a Momoku Position.
+DBKey construct_key(const Position& pos, Rule rule = Rule::FREESTYLE);
+
+/// Build a canonical child DBKey by adding `sq` for `pos.side_to_move()` without mutating `pos`.
+DBKey construct_child_key(const DBKey& rawParent, Square sq);
+
+/// Construct a non-canonical raw key from `pos` (for fast batched child queries).
+DBKey construct_raw_key(const Position& pos, Rule rule = Rule::FREESTYLE);
+
+struct SearchConfig {
+	bool readonly = true;
+	int queryPly = 3;
+	int queryPvIterPerPly = 2;
+	int queryNonPvIterPerPly = 4;
+	int bookMinDepth = 0; // Min full-ply exact DB depth for instant root book move (0 = Rapfi search-driven mode)
+	int writePly = 2;
+	int writeMinDepth = 12; // Momoku half-ply (12 half-ply = 6 full ply)
+	int writeValueRange = 1500;
+	int mateWritePly = 4;
+	int mateWriteMinStep = 5;
+	bool mandatoryParentWrite = true;
+	OverwriteRule overwriteRule = OverwriteRule::BetterValueDepthBound;
+};
+
+/// Thread-safe Yixin/Rapfi-compatible `.db` (YXDB) storage supporting both raw and LZ4 frame formats.
+class YXDBStorage {
+	std::filesystem::path filePath;
+	bool compressedSave = true;
+	int numBackups = 1;
+	bool dirty = false;
+	std::atomic<uint16_t> maxStones{0};
+	std::atomic<uint64_t> version{0};
+	mutable std::shared_mutex mutex;
+	std::map<DBKey, DBRecord> recordsMap;
+
+	bool load_stream(std::istream& is, bool ignoreCorrupted, std::string& error);
+	bool save_stream(std::ostream& os, std::string& error) const;
+
+  public:
+	YXDBStorage() = default;
+
+	bool open(const std::filesystem::path& path, bool compress, int backups, bool ignoreCorrupted, std::string& error);
+	bool flush(std::string& error);
+
+	bool get(const DBKey& key, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
+	void set(const DBKey& key, const DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL);
+	bool save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule,
+						DBRecordMask mask = RECORD_MASK_LVDB);
+	bool del(const DBKey& key);
+
+	size_t size() const;
+	uint16_t max_stones() const {
+		return maxStones.load(std::memory_order_relaxed);
+	}
+	uint64_t storage_version() const {
+		return version.load(std::memory_order_acquire);
+	}
+	bool is_dirty() const;
+	bool is_compressed() const {
+		return compressedSave;
+	}
+	void set_compressed(bool compress) {
+		compressedSave = compress;
+	}
+	void set_backups(int backups) {
+		numBackups = std::max(0, backups);
+	}
+	const std::filesystem::path& path() const {
+		return filePath;
+	}
+};
+
+/// Per-worker thread-local cache wrapper over a shared YXDBStorage.
+class DBClient {
+	static constexpr size_t CACHE_SIZE = 32768;
+	struct CacheSlot {
+		Key zobrist = 0;
+		DBLabel label = LABEL_NULL;
+		uint8_t state = 0; // 0 = empty, 1 = miss, 2 = hit
+		DBValue value = 0;
+		DBDepthBound depthbound = 0;
+	};
+
+	YXDBStorage* storage = nullptr;
+	uint64_t cachedVersion = 0;
+	std::vector<CacheSlot> cache;
+
+  public:
+	explicit DBClient(YXDBStorage* s = nullptr) {
+		attach(s);
+	}
+
+	void attach(YXDBStorage* s) {
+		storage = s;
+		if (storage) {
+			if (cache.size() != CACHE_SIZE)
+				cache.assign(CACHE_SIZE, CacheSlot{});
+			else
+				clear_cache();
+			cachedVersion = storage->storage_version();
+		} else {
+			cache.clear();
+			cache.shrink_to_fit();
+			cachedVersion = 0;
+		}
+	}
+	YXDBStorage* get_storage() const {
+		return storage;
+	}
+	bool attached() const {
+		return storage != nullptr;
+	}
+	void clear_cache() {
+		for (auto& slot : cache)
+			slot.state = 0;
+	}
+
+	bool query(const Position& pos, DBRecord& out, Rule rule = Rule::FREESTYLE);
+	bool query_search(const Position& pos, DBSearchRecord& out, Rule rule = Rule::FREESTYLE);
+	std::vector<std::pair<Square, DBRecord>> query_children(const Position& pos, Rule rule = Rule::FREESTYLE,
+															DBRecordMask mask = RECORD_MASK_LVDB) const;
+	bool save(const Position& pos, const DBRecord& record, OverwriteRule owRule, Rule rule = Rule::FREESTYLE,
+			  DBRecordMask mask = RECORD_MASK_LVDB);
+};
+
+std::string format_label(DBLabel label);
+bool parse_label(std::string_view token, DBLabel& out);
+std::string format_bound(Bound bound);
+bool parse_bound(std::string_view token, Bound& out);
+
+} // namespace Database
+
+#endif // DATABASE_H

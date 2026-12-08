@@ -20,6 +20,7 @@
 #define SEARCH
 
 #include "common.h"
+#include "database.h"
 #include "history.h"
 #include "move.h"
 #include "position.h"
@@ -34,8 +35,17 @@
 enum NType { NonPV, PV, Root };
 
 class TranspositionTable;
+struct TTWriter;
 class ThreadPool;
 class Options;
+
+struct DBProbeState {
+	Database::DBSearchRecord record{};
+	Value value = VALUE_NONE;
+	Bound bound = BOUND_NONE;
+	Bound labelBound = BOUND_NONE;
+	bool hit = false;
+};
 
 constexpr int threadNum = 1;
 
@@ -48,6 +58,8 @@ struct Stack {
 	Value staticEval;
 	bool ttPv;
 	Square excludedMove = Square::NONE;
+	bool dbChildWritten = false;
+	int dbValueDepth = INT16_MIN;
 	FType moveFT[2];
 };
 
@@ -104,9 +116,11 @@ struct SharedState {
 	const Options& options;
 	ThreadPool& threads;
 	TranspositionTable& tt;
+	Database::YXDBStorage* db = nullptr;
 
-	SharedState(const Options& options, ThreadPool& threads, TranspositionTable& tt)
-		: options(options), threads(threads), tt(tt) {}
+	SharedState(const Options& options, ThreadPool& threads, TranspositionTable& tt,
+				Database::YXDBStorage* db = nullptr)
+		: options(options), threads(threads), tt(tt), db(db) {}
 };
 
 struct InfoShort {
@@ -185,6 +199,14 @@ class Worker {
 	// This is the main search function, for both PV and non-PV nodes
 	Value search(NType, Position&, Stack*, Value, Value, Depth, bool cutNode);
 
+	// Out-of-line database helpers so the hot search() frame stays small and trivial when no DB is attached.
+	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
+							 Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
+	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
+							 Bound bound, Square excludedMove, const DBProbeState& db);
+	void adjust_pv_database_value(Value alpha, Value beta, Depth depth, Square bestMove, Stack* ss,
+								  const DBProbeState& db, Value& bestValue, Bound& bound) const;
+
 	// This is the qsearch function, which is called by the main search
 	Value qsearch(NType, Position&, Stack*, Value, Value);
 
@@ -243,6 +265,8 @@ class Worker {
 
 	MainHistory mainHistory;
 	CounterMoveHistory counterMoveHistory;
+	Database::DBClient dbClient;
+	Database::SearchConfig dbConfig;
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,

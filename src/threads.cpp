@@ -164,6 +164,15 @@ void ThreadPool::clear() {
 	main_manager()->bestPreviousScore = VALUE_INFINITE;
 }
 
+void ThreadPool::set_database(Database::YXDBStorage* db) {
+	if (threads.empty())
+		return;
+	main_thread()->wait_for_search_finished();
+	wait_for_search_finished();
+	for (auto&& th : threads)
+		th->worker->dbClient.attach(db);
+}
+
 void ThreadPool::run_on_thread(size_t threadId, std::function<void()> f) {
 	assert(threads.size() > threadId);
 	threads[threadId]->run_custom_job(std::move(f));
@@ -197,6 +206,23 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 	if (rootMoves.empty())
 		for (const auto& m : legalmoves)
 			rootMoves.emplace_back(m);
+
+	// Synchronize root LABEL_BLOCKMOVE exclusions across all worker threads before dispatching.
+	if (Database::YXDBStorage* db = main_thread()->worker->dbClient.get_storage();
+		db != nullptr && !rootMoves.empty() && pos.cntMove() + 1 <= static_cast<int>(db->max_stones()) &&
+		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
+		const Database::DBKey rawParent = Database::construct_raw_key(pos);
+		std::vector<RootMove> filtered;
+		filtered.reserve(rootMoves.size());
+		for (const RootMove& rm : rootMoves) {
+			Database::DBRecord rec;
+			if (db->get(Database::construct_child_key(rawParent, rm.pv[0]), rec, Database::RECORD_MASK_LABEL) &&
+				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE)
+				continue;
+			filtered.push_back(rm);
+		}
+		rootMoves.swap(filtered);
+	}
 
 	SearchParams snapshotParams;
 	forEachTuneParam([&](const TuneParamDesc& desc) {

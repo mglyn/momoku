@@ -78,6 +78,13 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["inc_p2"] = 0;
 	options["swap1"] = 0;
 	options["swapable"] = 0;
+	options["DatabaseReadonly"] = 1;
+	options["DatabaseCompress"] = 1;
+	options["DatabaseQueryPly"] = 3;
+	options["DatabaseBookMinDepth"] = 0;
+	options["DatabaseWritePly"] = 2;
+	options["DatabaseWriteMinDepth"] = 12;
+	options["DatabaseBackups"] = 1;
 	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = desc.defaultValue; });
 
 	// A single thread is the deterministic baseline for correctness tests and
@@ -85,8 +92,16 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["Threads"] = 1;
 	Nnue::setThreadCount(options["Threads"]);
 
-	threads.set({options, threads, tt}, updateContext);
+	threads.set({options, threads, tt, database.get()}, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
+}
+
+Engine::~Engine() {
+	wait_for_search_finished();
+	if (database && database->is_dirty() && options["DatabaseReadonly"] == 0) {
+		std::string ignoredError;
+		database->flush(ignoredError);
+	}
 }
 
 bool Engine::set_options(std::string option, size_t value) {
@@ -106,10 +121,16 @@ bool Engine::set_options(std::string option, size_t value) {
 
 		if (option == "Threads") {
 			Nnue::setThreadCount(value);
-			threads.set({options, threads, tt}, updateContext);
+			threads.set({options, threads, tt, database.get()}, updateContext);
 		}
 		if (option == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
+		}
+		if (option == "DatabaseCompress" && database) {
+			database->set_compressed(value != 0);
+		}
+		if (option == "DatabaseBackups" && database) {
+			database->set_backups(static_cast<int>(value));
 		}
 		return true;
 	} else
@@ -127,6 +148,148 @@ bool Engine::load_nnue(const std::filesystem::path& path, std::string& error) {
 void Engine::set_nnue_huge_pages(Nnue::HugePageMode mode) {
 	wait_for_search_finished();
 	Nnue::setHugePages(mode);
+}
+
+bool Engine::load_database(const std::filesystem::path& path, std::string& error) {
+	wait_for_search_finished();
+	error.clear();
+
+	const std::string pathText = path.string();
+	if (pathText.empty() || pathText == "<none>" || pathText == "none")
+		return close_database(error);
+
+	auto normalizePath = [](const std::filesystem::path& p) {
+		std::error_code ec;
+		auto canon = std::filesystem::weakly_canonical(p, ec);
+		return ec ? p.lexically_normal() : canon;
+	};
+
+	const bool compress = options["DatabaseCompress"] != 0;
+	const int backups = static_cast<int>(options["DatabaseBackups"]);
+
+	// Reusing the exact same loaded database preserves uncommitted in-memory edits.
+	if (database && normalizePath(database->path()) == normalizePath(path)) {
+		database->set_compressed(compress);
+		database->set_backups(backups);
+		return true;
+	}
+
+	// Flush the current dirty database before switching; on failure, keep it intact for retry.
+	if (database && database->is_dirty() && options["DatabaseReadonly"] == 0) {
+		if (!database->flush(error))
+			return false;
+	}
+
+	auto next = std::make_unique<Database::YXDBStorage>();
+	if (!next->open(path, compress, backups, false, error))
+		return false;
+
+	database = std::move(next);
+	threads.set_database(database.get());
+	search_clear();
+	return true;
+}
+
+bool Engine::close_database(std::string& error) {
+	wait_for_search_finished();
+	error.clear();
+	if (database && database->is_dirty() && options["DatabaseReadonly"] == 0) {
+		if (!database->flush(error))
+			return false;
+	}
+	database.reset();
+	threads.set_database(nullptr);
+	search_clear();
+	return true;
+}
+
+bool Engine::save_database(std::string& error) {
+	wait_for_search_finished();
+	if (!database) {
+		error = "no database loaded";
+		return false;
+	}
+	return database->flush(error);
+}
+
+bool Engine::has_database() const {
+	return database != nullptr;
+}
+
+const Database::YXDBStorage* Engine::get_database() const {
+	return database.get();
+}
+
+bool Engine::db_query(int gameSize, const std::vector<Square>& seq, Database::DBRecord& out) const {
+	if (!database)
+		return false;
+	Position pos(gameSize, false);
+	for (Square sq : seq)
+		pos.make_move(sq);
+	const Database::DBKey key = Database::construct_key(pos);
+	return database->get(key, out, Database::RECORD_MASK_ALL);
+}
+
+std::vector<std::pair<Square, Database::DBRecord>> Engine::db_query_children(int gameSize,
+																			 const std::vector<Square>& seq) const {
+	std::vector<std::pair<Square, Database::DBRecord>> out;
+	if (!database)
+		return out;
+	Position pos(gameSize, false);
+	for (Square sq : seq)
+		pos.make_move(sq);
+	if (pos.cntMove() + 1 > static_cast<int>(database->max_stones()))
+		return out;
+	const Database::DBKey rawParent = Database::construct_raw_key(pos);
+	for (int x = 0; x < gameSize; ++x) {
+		for (int y = 0; y < gameSize; ++y) {
+			const Square sq(x, y);
+			if (pos[sq] != Empty)
+				continue;
+			const Database::DBKey childKey = Database::construct_child_key(rawParent, sq);
+			Database::DBRecord rec;
+			if (database->get(childKey, rec, Database::RECORD_MASK_ALL))
+				out.emplace_back(sq, std::move(rec));
+		}
+	}
+	return out;
+}
+
+bool Engine::db_put(int gameSize, const std::vector<Square>& seq, const Database::DBRecord& rec, std::string& error) {
+	wait_for_search_finished();
+	if (!database) {
+		error = "no database loaded";
+		return false;
+	}
+	if (rec.text.size() > Database::DB_MAX_TEXT_BYTES) {
+		error = "database comment exceeds maximum " + std::to_string(Database::DB_MAX_TEXT_BYTES) + " bytes";
+		return false;
+	}
+	Position pos(gameSize, false);
+	for (Square sq : seq)
+		pos.make_move(sq);
+	const Database::DBKey key = Database::construct_key(pos);
+	database->set(key, rec, Database::RECORD_MASK_ALL);
+	// Database cutoffs may already be cached in TT (and propagated to ancestors).
+	tt.clear();
+	return true;
+}
+
+bool Engine::db_del(int gameSize, const std::vector<Square>& seq, bool& existed, std::string& error) {
+	wait_for_search_finished();
+	existed = false;
+	if (!database) {
+		error = "no database loaded";
+		return false;
+	}
+	Position pos(gameSize, false);
+	for (Square sq : seq)
+		pos.make_move(sq);
+	const Database::DBKey key = Database::construct_key(pos);
+	existed = database->del(key);
+	if (existed)
+		tt.clear();
+	return true;
 }
 
 bool Engine::load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error) {
@@ -175,6 +338,28 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 
 	if ((limits.swap1 || limits.swapable) && !seq.empty())
 		Opening::expandSwap1Candidates(pos, seq);
+
+	// Expand root candidates to include any evaluated DB child outside the default local box
+	// (e.g. Swap1 far-corner refutations like (0,0) -> (4,4)) unless a forced 5-in-a-row exists.
+	if (database && !seq.empty() && pos.cntMove() + 1 <= static_cast<int>(database->max_stones()) &&
+		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
+		std::bitset<BOARD_SIZE> dbMask;
+		const Database::DBKey rawParent = Database::construct_raw_key(pos);
+		for (int x = 0; x < gameSize; ++x) {
+			for (int y = 0; y < gameSize; ++y) {
+				const Square sq(x, y);
+				if (pos[sq] != Empty || pos.cand(sq))
+					continue;
+				Database::DBRecord rec;
+				if (database->get(Database::construct_child_key(rawParent, sq), rec, Database::RECORD_MASK_LABEL)) {
+					const Database::DBLabel lbl = Database::normalize_label(rec.label);
+					if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
+						dbMask.set(sq._sq);
+				}
+			}
+		}
+		pos.apply_candidate_expansion(dbMask);
+	}
 
 	threads.start_thinking(pos, limits);
 }

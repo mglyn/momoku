@@ -247,6 +247,65 @@ bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std:
 			name == "EvalFile" ? Eval::WeightTableKind::EmptyPoint : Eval::WeightTableKind::Policy;
 		return engine.load_weight_table(kind, value, error);
 	}
+	if (name == "DatabaseFile") {
+		return engine.load_database(value, error);
+	}
+	if (name == "DatabaseReadonly") {
+		auto flag = parse_bool(value);
+		if (!flag) {
+			error = "DatabaseReadonly must be true/false or 1/0";
+			return false;
+		}
+		return engine.set_options("DatabaseReadonly", *flag ? 1 : 0);
+	}
+	if (name == "DatabaseCompress") {
+		auto flag = parse_bool(value);
+		if (!flag) {
+			error = "DatabaseCompress must be true/false or 1/0";
+			return false;
+		}
+		return engine.set_options("DatabaseCompress", *flag ? 1 : 0);
+	}
+	if (name == "DatabaseQueryPly") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 32) {
+			error = "DatabaseQueryPly must be in [0, 32]";
+			return false;
+		}
+		return engine.set_options("DatabaseQueryPly", *v);
+	}
+	if (name == "DatabaseBookMinDepth") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 64) {
+			error = "DatabaseBookMinDepth must be in [0, 64]";
+			return false;
+		}
+		return engine.set_options("DatabaseBookMinDepth", *v);
+	}
+	if (name == "DatabaseWritePly") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 16) {
+			error = "DatabaseWritePly must be in [0, 16]";
+			return false;
+		}
+		return engine.set_options("DatabaseWritePly", *v);
+	}
+	if (name == "DatabaseWriteMinDepth") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v < 2 || *v > 60) {
+			error = "DatabaseWriteMinDepth must be in [2, 60]";
+			return false;
+		}
+		return engine.set_options("DatabaseWriteMinDepth", *v);
+	}
+	if (name == "DatabaseBackups") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 5) {
+			error = "DatabaseBackups must be in [0, 5]";
+			return false;
+		}
+		return engine.set_options("DatabaseBackups", *v);
+	}
 	error = "unsupported option or invalid value: " + name + "=" + value;
 	return false;
 }
@@ -351,7 +410,20 @@ void print_uci_options(const Engine& engine) {
 			  << "option name NNUEFile type string default <internal>" << '\n'
 			  << "option name NNUEHugePages type combo default auto var auto var on var off" << '\n'
 			  << "option name EvalFile type string default <internal>" << '\n'
-			  << "option name PolicyFile type string default <internal>" << '\n';
+			  << "option name PolicyFile type string default <internal>" << '\n'
+			  << "option name DatabaseFile type string default <none>" << '\n'
+			  << "option name DatabaseReadonly type check default true" << '\n'
+			  << "option name DatabaseCompress type check default true" << '\n'
+			  << "option name DatabaseQueryPly type spin default " << options["DatabaseQueryPly"] << " min 0 max 32"
+			  << '\n'
+			  << "option name DatabaseBookMinDepth type spin default " << options["DatabaseBookMinDepth"]
+			  << " min 0 max 64" << '\n'
+			  << "option name DatabaseWritePly type spin default " << options["DatabaseWritePly"] << " min 0 max 16"
+			  << '\n'
+			  << "option name DatabaseWriteMinDepth type spin default " << options["DatabaseWriteMinDepth"]
+			  << " min 2 max 60" << '\n'
+			  << "option name DatabaseBackups type spin default " << options["DatabaseBackups"] << " min 0 max 5"
+			  << '\n';
 	forEachTuneParam([](const TuneParamDesc& desc) {
 		std::cout << "option name " << desc.name << " type spin default " << desc.defaultValue << " min "
 				  << desc.minValue << " max " << desc.maxValue << '\n';
@@ -638,6 +710,141 @@ int main(int argc, char** argv) {
 			engine.set_options("inc_p2", limits.inc[P2].value_or(0));
 			engine.set_options("swapable", (swapableOption || limits.swapable) ? 1 : 0);
 			engine.go(boardSize, moves);
+		} else if (line == "dbinfo") {
+			if (!engine.has_database()) {
+				info_string("db unloaded");
+			} else {
+				const Database::YXDBStorage* db = engine.get_database();
+				const Options& opts = engine.get_options();
+				std::ostringstream out;
+				out << "db loaded " << db->path().string() << " records " << db->size() << " dirty "
+					<< (db->is_dirty() ? 1 : 0) << " readonly " << (opts["DatabaseReadonly"] != 0 ? 1 : 0)
+					<< " compress " << (db->is_compressed() ? 1 : 0);
+				info_string(out.str());
+			}
+		} else if (line == "dbquery") {
+			if (!engine.has_database()) {
+				info_string("db error no database loaded");
+			} else {
+				Database::DBRecord rec;
+				if (!engine.db_query(boardSize, moves, rec)) {
+					info_string("db miss");
+				} else {
+					std::ostringstream out;
+					out << "db hit label " << Database::format_label(rec.label) << " value " << int(rec.value)
+						<< " depth " << rec.depth() << " bound " << Database::format_bound(rec.bound());
+					if (!rec.text.empty())
+						out << " text " << rec.text;
+					info_string(out.str());
+				}
+			}
+		} else if (line == "dbchildren") {
+			if (!engine.has_database()) {
+				info_string("db error no database loaded");
+			} else {
+				const auto children = engine.db_query_children(boardSize, moves);
+				for (const auto& [sq, rec] : children) {
+					std::ostringstream out;
+					out << "dbchild " << format_move(sq) << " label " << Database::format_label(rec.label) << " value "
+						<< int(rec.value) << " depth " << rec.depth() << " bound "
+						<< Database::format_bound(rec.bound());
+					if (!rec.text.empty())
+						out << " text " << rec.text;
+					info_string(out.str());
+				}
+				info_string("dbchildren count " + std::to_string(children.size()));
+			}
+		} else if (command_with_arguments(line, "dbput")) {
+			std::istringstream input(line);
+			std::string cmd;
+			input >> cmd;
+			Database::DBRecord rec;
+			rec.label = Database::LABEL_NONE;
+			int fullPlyDepth = 0;
+			Bound bound = BOUND_EXACT;
+			bool hasLabel = false;
+			bool parseOk = true;
+			std::string tok;
+			while (input >> tok) {
+				if (tok == "label") {
+					std::string lv;
+					if (!(input >> lv) || !Database::parse_label(lv, rec.label)) {
+						info_string("db error invalid label");
+						parseOk = false;
+						break;
+					}
+					hasLabel = true;
+				} else if (tok == "value") {
+					std::string vv;
+					auto parsed = (input >> vv) ? parse_integer<int>(vv) : std::nullopt;
+					if (!parsed || *parsed < -Database::DB_VALUE_MATE || *parsed > Database::DB_VALUE_MATE) {
+						info_string("db error value must be in [-30000, 30000]");
+						parseOk = false;
+						break;
+					}
+					rec.value = static_cast<Database::DBValue>(*parsed);
+				} else if (tok == "depth") {
+					std::string dv;
+					auto parsed = (input >> dv) ? parse_integer<int>(dv) : std::nullopt;
+					if (!parsed || *parsed < 0 || *parsed > 8191) {
+						info_string("db error depth must be in [0, 8191]");
+						parseOk = false;
+						break;
+					}
+					fullPlyDepth = *parsed;
+				} else if (tok == "bound") {
+					std::string bv;
+					if (!(input >> bv) || !Database::parse_bound(bv, bound)) {
+						info_string("db error invalid bound");
+						parseOk = false;
+						break;
+					}
+				} else if (tok == "text") {
+					std::string rest;
+					std::getline(input, rest);
+					if (!rest.empty() && rest.front() == ' ')
+						rest.erase(rest.begin());
+					if (rest.size() > Database::DB_MAX_TEXT_BYTES) {
+						info_string("db error text exceeds maximum " + std::to_string(Database::DB_MAX_TEXT_BYTES) +
+									" bytes");
+						parseOk = false;
+						break;
+					}
+					rec.text = std::move(rest);
+					break;
+				} else {
+					info_string("db error unknown dbput token: " + tok);
+					parseOk = false;
+					break;
+				}
+			}
+			if (parseOk) {
+				if (!hasLabel) {
+					info_string("db error dbput requires label");
+				} else {
+					rec.set_depth_bound(fullPlyDepth, bound);
+					std::string error;
+					if (!engine.db_put(boardSize, moves, rec, error))
+						info_string("db error " + error);
+					else
+						info_string("db put ok records " + std::to_string(engine.get_database()->size()));
+				}
+			}
+		} else if (line == "dbdel") {
+			bool existed = false;
+			std::string error;
+			if (!engine.db_del(boardSize, moves, existed, error))
+				info_string("db error " + error);
+			else
+				info_string(std::string("db del ") + (existed ? "removed" : "miss") + " records " +
+							std::to_string(engine.get_database()->size()));
+		} else if (line == "dbsave") {
+			std::string error;
+			if (!engine.save_database(error))
+				info_string("db error " + error);
+			else
+				info_string("db saved " + engine.get_database()->path().string() + " records " +
+							std::to_string(engine.get_database()->size()));
 		} else if (line == "stop") {
 			engine.stop();
 			engine.wait_for_search_finished();
