@@ -187,7 +187,7 @@ const niceTicks = (lo, hi, n=5) => {
 /* ---------- per-game helpers ---------- */
 // Result of one game from the candidate's point of view: 'w' | 'd' | 'l'
 const candRes = g => g.w == null ? 'd' : ((g.w === 'b') === g.cb ? 'w' : 'l');
-const endTxt = g => g.e === 'time_forfeit' ? `${g.ff?.side === 'black' ? '黑' : '白'}方超时判负` : g.w ? `${g.w === 'b' ? '黑' : '白'}方五连胜` : '满盘和棋';
+const endTxt = g => g.e === 'time_forfeit' ? `${g.ff?.side === 'black' ? '黑' : '白'}方超时判负` : g.w ? `${g.w === 'b' ? '黑' : '白'}方五连胜` : g.e === 'draw_adjudicated_score' ? '评估判和' : g.e === 'draw_adjudicated_ply' ? '步数判和' : '满盘和棋';
 const clockTxt = ms => ms == null ? '' : `${(ms / 1000).toFixed(2)} s`;
 const RES_TXT = {w:'胜', d:'和', l:'负'};
 const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜 (${v})` : `必败 (${v})`) : `${v > 0 ? '+' : ''}${v}`;
@@ -261,7 +261,7 @@ function renderFilters() {
   $('filters').innerHTML = FILTERS.map(([k, t]) => `<button type="button" class="${filter === k ? 'on' : 'ghost'}" data-f="${k}">${t}</button>`).join('');
   $('filters').querySelectorAll('button').forEach(b => b.onclick = () => { filter = b.dataset.f; renderFilters(); renderTable(); });
 }
-const gameCell = g => { const r = candRes(g); return `<span class="res-${r}">${RES_TXT[r]}</span> <small>${g.mv.length} 手${g.e === 'time_forfeit' ? ' · <b class="res-l">超时</b>' : g.w ? '' : ' · 满盘'}</small>`; };
+const gameCell = g => { const r = candRes(g); const drawTag = g.e === 'draw_adjudicated_score' ? ' · 评和' : g.e === 'draw_adjudicated_ply' ? ' · 步和' : ' · 满盘'; return `<span class="res-${r}">${RES_TXT[r]}</span> <small>${g.mv.length} 手${g.e === 'time_forfeit' ? ' · <b class="res-l">超时</b>' : g.w ? '' : drawTag}</small>`; };
 function renderTable() {
   const rows = D.pairs.map((pr, i) => ({pr, i})).filter(({pr}) => filter === 'all' || (filter === 'draw' ? pr.g.some(g => g.w == null) : String(pr.bin) === filter));
   $('games-count').textContent = `${rows.length} / ${D.pairs.length} 对 · 点击行回放`;
