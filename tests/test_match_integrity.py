@@ -456,3 +456,142 @@ class MatchIntegrityTests(unittest.TestCase):
             mt.cmd_spsa(args)
         verdict, _ = mt.evaluate_review_verdict([], None, {"sprt": {"status": "H1_ACCEPTED", "elo": 99, "llr": 5}})
         self.assertEqual(verdict, "BLOCKED_AUDIT_FAIL")
+
+    def test_draw_adjudication_score_ply_rejudge_and_gate_guardrails(self):
+        # Generate a legal non-winning move sequence (alternating rows with gaps so no five forms).
+        def non_winning_moves(count):
+            coords = []
+            for r in range(0, 15, 2):
+                for c in range(15):
+                    # Pattern on each row: skip every 4th column per color to avoid 5-in-a-row.
+                    if c % 5 == 4:
+                        continue
+                    coords.append((c, r))
+                    if len(coords) >= count:
+                        return [f"{x},{y}" for x, y in coords]
+            raise AssertionError("not enough non-winning coordinates")
+
+        adj = {"min_ply": 12, "consec_plies": 4, "max_cp": 20, "max_ply": 20}
+
+        # 1. Valid score-adjudicated draw at ply 12 (bounded score resets streak, then 4 exact |score| <= 20).
+        moves12 = non_winning_moves(12)
+        search12 = [{"ms": 1, "nodes": 1, "score": 50, "bound": None, "pv": []} for _ in range(7)]
+        search12.append({"ms": 1, "nodes": 1, "score": 0, "bound": "u", "pv": []})  # bound must NOT count
+        search12.extend({"ms": 1, "nodes": 1, "score": s, "bound": None, "pv": []} for s in (20, -20, 0, 5))
+        game_score = {
+            "end": "draw_adjudicated_score",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 12,
+            "moves": moves12,
+            "search": search12,
+        }
+        w, probs = mt.rejudge_game(game_score, [], draw_adj=adj)
+        self.assertIsNone(w)
+        self.assertEqual(probs, [])
+
+        # Forging score-adjudicated draw with adjudication disabled must fail audit.
+        _, probs_off = mt.rejudge_game(game_score, [], draw_adj=None)
+        self.assertTrue(probs_off)
+
+        # Forging score-adjudicated draw when last score exceeds max_cp must fail audit.
+        forged_score = json.loads(json.dumps(game_score))
+        forged_score["search"][-1]["score"] = 25
+        _, probs_forged = mt.rejudge_game(forged_score, [], draw_adj=adj)
+        self.assertTrue(probs_forged)
+
+        # Continuing past the score trigger must fail audit.
+        moves14 = non_winning_moves(14)
+        continued = {
+            "end": "draw_adjudicated_score",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 14,
+            "moves": moves14,
+            "search": search12 + [{"ms": 1, "nodes": 1, "score": 0, "bound": None, "pv": []} for _ in range(2)],
+        }
+        _, probs_cont = mt.rejudge_game(continued, [], draw_adj=adj)
+        self.assertTrue(any("continued" in p for p in probs_cont))
+
+        # 2. Valid hard-cap ply draw at max_ply=20 when scores stay outside max_cp.
+        moves20 = non_winning_moves(20)
+        search20 = [{"ms": 1, "nodes": 1, "score": 45, "bound": None, "pv": []} for _ in range(20)]
+        game_ply = {
+            "end": "draw_adjudicated_ply",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 20,
+            "moves": moves20,
+            "search": search20,
+        }
+        w, probs = mt.rejudge_game(game_ply, [], draw_adj=adj)
+        self.assertIsNone(w)
+        self.assertEqual(probs, [])
+
+        # Mismatched end reason (claiming score instead of ply) must fail.
+        wrong_reason = dict(game_ply, end="draw_adjudicated_score")
+        _, probs_wrong = mt.rejudge_game(wrong_reason, [], draw_adj=adj)
+        self.assertTrue(probs_wrong)
+
+        # 3. Full cmd_match + audit_match_dir round-trip with adjudicated draws.
+        def draw_pair(idx, opening, *unused):
+            return {
+                "pair_idx": idx,
+                "opening_id": opening["id"],
+                "opening_moves": [],
+                "pair_bin": 2,
+                "cand_wins": 0,
+                "draws": 2,
+                "cand_losses": 0,
+                "game_cand_black": game_score,
+                "game_cand_white": game_ply,
+            }
+
+        rc, out = self.match(
+            "adj_draws",
+            draw_pair,
+            "--max-pairs",
+            "2",
+            "--draw-min-ply",
+            "12",
+            "--draw-consec-plies",
+            "4",
+            "--draw-max-cp",
+            "20",
+            "--draw-max-ply",
+            "20",
+        )
+        self.assertEqual(rc, 0)
+        rep = json.loads((out / "report.json").read_text())
+        self.assertEqual(rep["draw_adjudication"], adj)
+        self.assertEqual(mt.audit_match_dir(out)["status"], "PASS")
+
+        # 4. gate_configuration accepts None or DEFAULT_DRAW_ADJUDICATION and rejects custom thresholds.
+        preset = mt.PRESETS["stc"]
+        opts = {"Threads": 1, "Hash": 32}
+        base_rep = {
+            **preset,
+            "preset": "stc",
+            "mode": "clock",
+            "tc_ms": [10000, 100],
+            "workers": 4,
+            "hash_mb": 32,
+            "openings_sha256": mt.sha256_file(preset["openings"]),
+            "base_options": opts,
+            "cand_options": opts,
+            "reference_nps": mt.REFERENCE_NPS["classical"],
+            "nps_probe": {"median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 4},
+        }
+        self.assertEqual(mt.gate_configuration(base_rep, "stc", preset["openings"]), [])
+        self.assertEqual(
+            mt.gate_configuration({**base_rep, "draw_adjudication": None}, "stc", preset["openings"]), []
+        )
+        self.assertEqual(
+            mt.gate_configuration(
+                {**base_rep, "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION)}, "stc", preset["openings"]
+            ),
+            [],
+        )
+        self.assertTrue(
+            mt.gate_configuration({**base_rep, "draw_adjudication": adj}, "stc", preset["openings"])
+        )

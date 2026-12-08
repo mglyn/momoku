@@ -835,6 +835,74 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 MATE_SCORE_THRESHOLD = 30000  # |cp| at or above this is a proven win/loss (VALUE_MATE - ply)
 MOVETIME_SOFT_LIMIT_S = 2.0  # movetime overrun guard: max(2 s, 3 x movetime)
+DEFAULT_DRAW_ADJUDICATION: dict[str, int] = {
+    "min_ply": 80,      # earliest total ply where score-based draw adjudication may trigger
+    "consec_plies": 8,  # consecutive exact-bound engine plies with |score| <= max_cp
+    "max_cp": 20,       # maximum absolute centipawn score for score-based draw adjudication
+    "max_ply": 140,     # hard ply cap to avoid playing out dead 225-stone draws
+}
+DRAW_ADJUDICATION_ENDS = ("draw_adjudicated_score", "draw_adjudicated_ply")
+
+
+def normalize_draw_adjudication(raw: dict[str, Any] | None) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("draw_adjudication must be a dict or None")
+    cfg = {
+        "min_ply": int(raw["min_ply"]),
+        "consec_plies": int(raw["consec_plies"]),
+        "max_cp": int(raw["max_cp"]),
+        "max_ply": int(raw["max_ply"]),
+    }
+    if cfg["min_ply"] < 1 or cfg["consec_plies"] < 1 or cfg["max_cp"] < 0:
+        raise ValueError(f"invalid draw adjudication parameters: {cfg}")
+    if cfg["max_ply"] < cfg["min_ply"] or cfg["max_ply"] > 225:
+        raise ValueError(f"draw max_ply must satisfy min_ply <= max_ply <= 225: {cfg}")
+    return cfg
+
+
+def resolve_draw_adjudication(args: argparse.Namespace) -> dict[str, int] | None:
+    if getattr(args, "no_draw_adjudication", False):
+        return None
+    return normalize_draw_adjudication(
+        {
+            "min_ply": getattr(args, "draw_min_ply", DEFAULT_DRAW_ADJUDICATION["min_ply"]),
+            "consec_plies": getattr(args, "draw_consec_plies", DEFAULT_DRAW_ADJUDICATION["consec_plies"]),
+            "max_cp": getattr(args, "draw_max_cp", DEFAULT_DRAW_ADJUDICATION["max_cp"]),
+            "max_ply": getattr(args, "draw_max_ply", DEFAULT_DRAW_ADJUDICATION["max_ply"]),
+        }
+    )
+
+
+def format_draw_adjudication(draw_adj: dict[str, Any] | None) -> str:
+    if draw_adj is None:
+        return "disabled (play to 225 plies)"
+    return (
+        f"ply >= {draw_adj['min_ply']} & {draw_adj['consec_plies']} consec plies "
+        f"|score| <= {draw_adj['max_cp']} cp, hard cap {draw_adj['max_ply']} plies"
+    )
+
+
+def step_draw_adjudication(
+    total_plies: int,
+    score: int | None,
+    bound: str | None,
+    draw_run: int,
+    draw_adj: dict[str, int] | None,
+) -> tuple[int, str | None]:
+    """Updates consecutive draw-score streak and returns (new_run, end_reason_or_None)."""
+    if draw_adj is None or total_plies >= 225:
+        return 0, None
+    if score is not None and bound is None and abs(score) <= draw_adj["max_cp"]:
+        draw_run += 1
+    else:
+        draw_run = 0
+    if total_plies >= draw_adj["min_ply"] and draw_run >= draw_adj["consec_plies"]:
+        return draw_run, "draw_adjudicated_score"
+    if total_plies >= draw_adj["max_ply"]:
+        return draw_run, "draw_adjudicated_ply"
+    return draw_run, None
 
 
 def movetime_limit_s(movetime_ms: int) -> float:
@@ -891,6 +959,7 @@ def play_single_game(
     movetime_ms: int,
     watchdog_s: float,
     tc_ms: tuple[float, float] | None = None,
+    draw_adj: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Plays one 15x15 freestyle game with strict legality, timeout, and node-budget checks.
 
@@ -917,6 +986,8 @@ def play_single_game(
         moves = list(opening_moves)
         occupied = set(moves)
         winner: str | None = None
+        end_reason: str | None = None
+        draw_run = 0
         search_log: list[dict[str, Any]] = []
         forfeit: dict[str, Any] | None = None
         base_ms, inc_ms = tc_ms if tc_ms else (0.0, 0.0)
@@ -989,13 +1060,21 @@ def play_single_game(
             occupied.add(move)
             if is_freestyle_win(moves):
                 winner = side
+                end_reason = "five"
+                break
+            draw_run, adj_end = step_draw_adjudication(len(moves), info["score"], info["bound"], draw_run, draw_adj)
+            if adj_end is not None:
+                end_reason = adj_end
                 break
 
         if forfeit is not None:
             winner = "white" if forfeit["side"] == "black" else "black"
+            end_reason = "time_forfeit"
+        elif end_reason is None:
+            end_reason = "five" if winner else "board_full"
         return {
             "winner": winner,  # "black" | "white" | None (draw)
-            "end": "time_forfeit" if forfeit else ("five" if winner else "board_full"),
+            "end": end_reason,
             "forfeit": forfeit,
             "plies": len(moves),
             "opening_plies": len(opening_moves),
@@ -1023,9 +1102,10 @@ def play_opening_pair(
     movetime_ms: int,
     watchdog_s: float,
     tc_ms: tuple[float, float] | None = None,
+    draw_adj: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     coords = [tuple(map(int, m.split(","))) for m in opening["moves"]]
-    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms)
+    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms, draw_adj)
 
     # Alternate which color assignment runs first, keeping result keys stable.
     games = {}
@@ -1066,6 +1146,11 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
         f"- **Score**: `{s['score']*100:.2f}%` over **{s['games']} games** ({s['pairs']} pairs) — `W/D/L = {s['wins']}/{s['draws']}/{s['losses']}`",
         f"- **Pentanomial `[LL, LD, WL/DD, WD, WW]`**: `{p}`",
         f"- **Budget**: `{budget_label(report)}`, `Hash={report['hash_mb']}MiB`, `Threads=1`",
+        *(
+            [f"- **Draw adjudication**: `{format_draw_adjudication(report.get('draw_adjudication'))}`"]
+            if "draw_adjudication" in report
+            else []
+        ),
         f"- **Openings**: `{Path(report['openings']).name}` (`sha256:{report['openings_sha256'][:12]}`)",
         *(
             [
@@ -1093,6 +1178,9 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
         errors.append("incorrect preset, mode or clock")
     if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
         errors.append("incorrect SPRT hypotheses or bounds")
+    draw_adj = report.get("draw_adjudication")
+    if draw_adj is not None and draw_adj != DEFAULT_DRAW_ADJUDICATION:
+        errors.append("non-standard draw adjudication")
     if report["openings_sha256"] != sha256_file(book):
         errors.append("wrong opening book")
     opts = [report[key] for key in ("base_options", "cand_options")]
@@ -1206,6 +1294,7 @@ def cmd_match(args: argparse.Namespace) -> int:
             probe_clock_support(cand_bin, cand_opts)
 
     out_dir = Path(args.output).resolve() if args.output else None
+    draw_adj = resolve_draw_adjudication(args)
     meta: dict[str, Any] = {
         "schema": "momoku-sprt-match-v3",
         "git_rev": git_rev_short(),
@@ -1218,6 +1307,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         "tc_scale": round(tc_scale, 4),
         "reference_nps": reference_nps if mode == "clock" else None,
         "nps_probe": nps_probe,
+        "draw_adjudication": draw_adj,
         "hash_mb": args.hash_mb,
         "elo0": elo0,
         "elo1": elo1,
@@ -1286,7 +1376,8 @@ def cmd_match(args: argparse.Namespace) -> int:
             while pending or (not stopped and next_idx < len(openings)):
                 while not stopped and len(pending) < args.workers and next_idx < len(openings):
                     future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
-                                         base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms)
+                                         base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms,
+                                         draw_adj)
                     pending.append((next_idx, future))
                     next_idx += 1
                 idx, future = pending.popleft()
@@ -1418,7 +1509,11 @@ def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -
     return False
 
 
-def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | None, list[str]]:
+def rejudge_game(
+    game: dict[str, Any],
+    opening_moves: list[str],
+    draw_adj: dict[str, int] | None = None,
+) -> tuple[str | None, list[str]]:
     """Re-plays a recorded game from its raw move list and independently decides the result.
 
     Returns (winner, problems). The recorded `winner` field is never trusted.
@@ -1451,6 +1546,36 @@ def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | 
                 problems.append(f"ply {ply + 1}: five in a row but the game continued for {len(raw) - ply - 1} more plies")
             winner = "black" if color == 0 else "white"
             break
+
+    # Independently simulate draw adjudication from logged search telemetry when enabled.
+    adj_trigger_ply: int | None = None
+    adj_trigger_end: str | None = None
+    if draw_adj is not None:
+        search = game.get("search")
+        engine_plies = len(raw) - len(opening_moves)
+        if search is None or len(search) != engine_plies:
+            if game.get("end") in DRAW_ADJUDICATION_ENDS:
+                problems.append("draw adjudication requires aligned search telemetry")
+        else:
+            draw_run = 0
+            for idx, entry in enumerate(search):
+                total_plies = len(opening_moves) + idx + 1
+                # A five-in-a-row on the final move wins before draw adjudication is checked.
+                if winner is not None and total_plies == len(raw):
+                    break
+                draw_run, trigger = step_draw_adjudication(
+                    total_plies, entry.get("score"), entry.get("bound"), draw_run, draw_adj
+                )
+                if trigger is not None:
+                    adj_trigger_ply = total_plies
+                    adj_trigger_end = trigger
+                    break
+
+    if adj_trigger_ply is not None and adj_trigger_ply < len(raw):
+        problems.append(
+            f"ply {adj_trigger_ply}: draw adjudication ({adj_trigger_end}) triggered but game continued to ply {len(raw)}"
+        )
+
     if game.get("end") == "time_forfeit":
         to_move = "black" if len(raw) % 2 == 0 else "white"
         if winner is not None:
@@ -1458,6 +1583,16 @@ def rejudge_game(game: dict[str, Any], opening_moves: list[str]) -> tuple[str | 
         if (game.get("forfeit") or {}).get("side") != to_move:
             problems.append(f"time forfeit charged to {(game.get('forfeit') or {}).get('side')!r} but {to_move} was to move")
         winner = "white" if to_move == "black" else "black"
+    elif game.get("end") in DRAW_ADJUDICATION_ENDS:
+        if draw_adj is None:
+            problems.append(f"terminal reason {game['end']!r} recorded while draw adjudication is disabled")
+        elif winner is not None:
+            problems.append(f"draw adjudication {game['end']!r} recorded although the board has five in a row")
+        elif adj_trigger_ply != len(raw) or adj_trigger_end != game["end"]:
+            problems.append(
+                f"terminal reason {game['end']!r} at ply {len(raw)} does not match simulated trigger "
+                f"{adj_trigger_end!r} at ply {adj_trigger_ply}"
+            )
     elif winner is None and len(raw) != 225:
         problems.append(f"game stopped at ply {len(raw)} without five in a row on a non-full board")
     elif game.get("end") is not None and game["end"] != ("five" if winner else "board_full"):
@@ -1476,7 +1611,10 @@ def _replay_one(game: dict[str, Any], cand_black: bool, meta: dict[str, Any], wa
     black_opts, white_opts = (
         (meta["cand_options"], meta["base_options"]) if cand_black else (meta["base_options"], meta["cand_options"])
     )
-    fresh = play_single_game(opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog)
+    draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
+    fresh = play_single_game(
+        opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog, draw_adj=draw_adj
+    )
     return fresh["moves"]
 
 
@@ -1617,11 +1755,16 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     clock_mode = meta.get("mode") == "clock"
     tc_base, tc_inc = (meta.get("tc_ms") or [0.0, 0.0])
     limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
+    try:
+        draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
+    except (KeyError, TypeError, ValueError) as exc:
+        draw_adj = None
+        game_errors.append(f"invalid draw_adjudication config: {exc}")
     for pr in pairs:
         pts: list[int] = []
         for key, cand_color in (("game_cand_black", "black"), ("game_cand_white", "white")):
             game = pr[key]
-            winner, problems = rejudge_game(game, pr["opening_moves"])
+            winner, problems = rejudge_game(game, pr["opening_moves"], draw_adj=draw_adj)
             game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
             pts.append(cand_points({"winner": winner}, cand_color))
             search = game.get("search")
@@ -1979,6 +2122,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 minus_opts[name] = v_minus
 
             batch_openings = rng.sample(openings, k=min(args.pairs_per_iter, len(openings)))
+            draw_adj = resolve_draw_adjudication(args)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futs = [
                     pool.submit(
@@ -1993,6 +2137,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                         args.nodes,
                         args.movetime,
                         args.watchdog,
+                        None,
+                        draw_adj,
                     )
                     for idx, op in enumerate(batch_openings)
                 ]
@@ -2044,6 +2190,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
         "iterations": args.iterations,
         "pairs_per_iter": args.pairs_per_iter,
+        "draw_adjudication": resolve_draw_adjudication(args),
         "best_params": best_params,
         "validate_ltc_command": validate_cmd,
     }
@@ -2462,6 +2609,11 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 seed=args.seed,
                 base_opt=args.base_opt,
                 cand_opt=args.cand_opt,
+                no_draw_adjudication=getattr(args, "no_draw_adjudication", False),
+                draw_min_ply=getattr(args, "draw_min_ply", DEFAULT_DRAW_ADJUDICATION["min_ply"]),
+                draw_consec_plies=getattr(args, "draw_consec_plies", DEFAULT_DRAW_ADJUDICATION["consec_plies"]),
+                draw_max_cp=getattr(args, "draw_max_cp", DEFAULT_DRAW_ADJUDICATION["max_cp"]),
+                draw_max_ply=getattr(args, "draw_max_ply", DEFAULT_DRAW_ADJUDICATION["max_ply"]),
                 output=str(match_dir),
             )
             cmd_match(match_args)
@@ -2829,7 +2981,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory for games.jsonl, report.json, audit.json, pr_report.md and final interactive report.html",
     )
+    def add_draw_adjudication_args(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--no-draw-adjudication",
+            action="store_true",
+            help="Disable score+ply draw adjudication and play draws to a full 225-stone board",
+        )
+        parser.add_argument(
+            "--draw-min-ply",
+            type=int,
+            default=DEFAULT_DRAW_ADJUDICATION["min_ply"],
+            help=f"Earliest ply for score-based draw adjudication (default: {DEFAULT_DRAW_ADJUDICATION['min_ply']})",
+        )
+        parser.add_argument(
+            "--draw-consec-plies",
+            type=int,
+            default=DEFAULT_DRAW_ADJUDICATION["consec_plies"],
+            help=f"Consecutive exact-score plies within --draw-max-cp to adjudicate draw (default: {DEFAULT_DRAW_ADJUDICATION['consec_plies']})",
+        )
+        parser.add_argument(
+            "--draw-max-cp",
+            type=int,
+            default=DEFAULT_DRAW_ADJUDICATION["max_cp"],
+            help=f"Maximum |score| in cp for score-based draw adjudication (default: {DEFAULT_DRAW_ADJUDICATION['max_cp']})",
+        )
+        parser.add_argument(
+            "--draw-max-ply",
+            type=int,
+            default=DEFAULT_DRAW_ADJUDICATION["max_ply"],
+            help=f"Hard ply cap for draw adjudication (default: {DEFAULT_DRAW_ADJUDICATION['max_ply']})",
+        )
+
     pm.add_argument("--live-report", action="store_true", help="Refresh HTML in a separate process during play")
+    add_draw_adjudication_args(pm)
     pm.set_defaults(func=cmd_match)
 
     pvg = sub.add_parser("verify-games", help="Independently re-judge a match from raw games.jsonl and recompute SPRT")
@@ -2863,6 +3047,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--watchdog", type=float, default=120.0)
     ps.add_argument("--seed", type=int, default=20261130)
     ps.add_argument("--output", required=True)
+    add_draw_adjudication_args(ps)
     ps.set_defaults(func=cmd_spsa)
 
     pp = sub.add_parser("pr-check", help="Check PR guardrails and generate Stockfish-style PR body")
@@ -2927,6 +3112,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
                     choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
     pr.add_argument("--verify-report", type=Path, help="Candidate verification record for prebuilt binaries")
+    add_draw_adjudication_args(pr)
     pr.set_defaults(func=cmd_review_pr)
 
     return p
