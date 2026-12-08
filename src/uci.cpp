@@ -274,6 +274,14 @@ bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std:
 		}
 		return engine.set_options("DatabaseQueryPly", *v);
 	}
+	if (name == "DatabaseBookMinDepth") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 64) {
+			error = "DatabaseBookMinDepth must be in [0, 64]";
+			return false;
+		}
+		return engine.set_options("DatabaseBookMinDepth", *v);
+	}
 	if (name == "DatabaseWritePly") {
 		auto v = parse_integer<size_t>(value);
 		if (!v || *v > 16) {
@@ -408,6 +416,8 @@ void print_uci_options(const Engine& engine) {
 			  << "option name DatabaseCompress type check default true" << '\n'
 			  << "option name DatabaseQueryPly type spin default " << options["DatabaseQueryPly"] << " min 0 max 32"
 			  << '\n'
+			  << "option name DatabaseBookMinDepth type spin default " << options["DatabaseBookMinDepth"]
+			  << " min 0 max 64" << '\n'
 			  << "option name DatabaseWritePly type spin default " << options["DatabaseWritePly"] << " min 0 max 16"
 			  << '\n'
 			  << "option name DatabaseWriteMinDepth type spin default " << options["DatabaseWriteMinDepth"]
@@ -794,6 +804,12 @@ int main(int argc, char** argv) {
 					std::getline(input, rest);
 					if (!rest.empty() && rest.front() == ' ')
 						rest.erase(rest.begin());
+					if (rest.size() > Database::DB_MAX_TEXT_BYTES) {
+						info_string("db error text exceeds maximum " + std::to_string(Database::DB_MAX_TEXT_BYTES) +
+									" bytes");
+						parseOk = false;
+						break;
+					}
 					rec.text = std::move(rest);
 					break;
 				} else {

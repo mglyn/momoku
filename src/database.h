@@ -22,6 +22,7 @@
 #include "common.h"
 
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,7 @@ enum DBLabel : int8_t {
 constexpr int DB_VALUE_MATE = 30000;
 constexpr int DB_VALUE_MATE_IN_MAX_PLY = 29500;
 constexpr int DB_MAX_BOARD_SIZE = 22;
+constexpr size_t DB_MAX_TEXT_BYTES = 65530;
 
 inline DBLabel normalize_label(DBLabel label) {
 	if (label == LABEL_NULL || label == LABEL_NONE)
@@ -91,6 +93,22 @@ enum DBRecordMask : uint8_t {
 	RECORD_MASK_TEXT = 0x8,
 	RECORD_MASK_LVDB = RECORD_MASK_LABEL | RECORD_MASK_VALUE | RECORD_MASK_DEPTHBOUND,
 	RECORD_MASK_ALL = RECORD_MASK_LVDB | RECORD_MASK_TEXT,
+};
+
+struct DBSearchRecord {
+	DBLabel label = LABEL_NULL;
+	DBValue value = 0;
+	DBDepthBound depthbound = 0;
+
+	int depth() const {
+		return int(depthbound) >> 2;
+	}
+	Bound bound() const {
+		return static_cast<Bound>(int(depthbound) & 0b11);
+	}
+	bool is_null() const {
+		return label == LABEL_NULL;
+	}
 };
 
 struct DBRecord {
@@ -150,7 +168,7 @@ enum class OverwriteRule : uint8_t {
 	BetterValueDepthBound = 5,
 };
 
-bool check_overwrite(const DBRecord& oldRecord, const DBRecord& newRecord, OverwriteRule rule, int exactBias = 2,
+bool check_overwrite(const DBRecord& oldRecord, const DBRecord& newRecord, OverwriteRule rule, int exactBias = 3,
 					 int depthBoundBias = 1);
 
 struct StonePos {
@@ -197,8 +215,9 @@ DBKey construct_raw_key(const Position& pos, Rule rule = Rule::FREESTYLE);
 struct SearchConfig {
 	bool readonly = true;
 	int queryPly = 3;
-	int queryPvIterPerPly = 6;
-	int queryNonPvIterPerPly = 10;
+	int queryPvIterPerPly = 2;
+	int queryNonPvIterPerPly = 4;
+	int bookMinDepth = 0; // Min full-ply exact DB depth for instant root book move (0 = Rapfi search-driven mode)
 	int writePly = 2;
 	int writeMinDepth = 12; // Momoku half-ply (12 half-ply = 6 full ply)
 	int writeValueRange = 1500;
@@ -214,11 +233,13 @@ class YXDBStorage {
 	bool compressedSave = true;
 	int numBackups = 1;
 	bool dirty = false;
+	std::atomic<uint16_t> maxStones{0};
+	std::atomic<uint64_t> version{0};
 	mutable std::shared_mutex mutex;
 	std::map<DBKey, DBRecord> recordsMap;
 
 	bool load_stream(std::istream& is, bool ignoreCorrupted, std::string& error);
-	void save_stream(std::ostream& os) const;
+	bool save_stream(std::ostream& os, std::string& error) const;
 
   public:
 	YXDBStorage() = default;
@@ -233,6 +254,12 @@ class YXDBStorage {
 	bool del(const DBKey& key);
 
 	size_t size() const;
+	uint16_t max_stones() const {
+		return maxStones.load(std::memory_order_relaxed);
+	}
+	uint64_t storage_version() const {
+		return version.load(std::memory_order_acquire);
+	}
 	bool is_dirty() const;
 	bool is_compressed() const {
 		return compressedSave;
@@ -250,23 +277,37 @@ class YXDBStorage {
 
 /// Per-worker thread-local cache wrapper over a shared YXDBStorage.
 class DBClient {
-	static constexpr size_t CACHE_SIZE = 4096;
+	static constexpr size_t CACHE_SIZE = 32768;
 	struct CacheSlot {
 		Key zobrist = 0;
-		bool hit = false;
-		bool valid = false;
-		DBRecord record;
+		DBLabel label = LABEL_NULL;
+		uint8_t state = 0; // 0 = empty, 1 = miss, 2 = hit
+		DBValue value = 0;
+		DBDepthBound depthbound = 0;
 	};
 
 	YXDBStorage* storage = nullptr;
-	std::array<CacheSlot, CACHE_SIZE> cache{};
+	uint64_t cachedVersion = 0;
+	std::vector<CacheSlot> cache;
 
   public:
-	explicit DBClient(YXDBStorage* s = nullptr) : storage(s) {}
+	explicit DBClient(YXDBStorage* s = nullptr) {
+		attach(s);
+	}
 
 	void attach(YXDBStorage* s) {
 		storage = s;
-		clear_cache();
+		if (storage) {
+			if (cache.size() != CACHE_SIZE)
+				cache.assign(CACHE_SIZE, CacheSlot{});
+			else
+				clear_cache();
+			cachedVersion = storage->storage_version();
+		} else {
+			cache.clear();
+			cache.shrink_to_fit();
+			cachedVersion = 0;
+		}
 	}
 	YXDBStorage* get_storage() const {
 		return storage;
@@ -276,11 +317,13 @@ class DBClient {
 	}
 	void clear_cache() {
 		for (auto& slot : cache)
-			slot.valid = false;
+			slot.state = 0;
 	}
 
 	bool query(const Position& pos, DBRecord& out, Rule rule = Rule::FREESTYLE);
-	std::vector<std::pair<Square, DBRecord>> query_children(const Position& pos, Rule rule = Rule::FREESTYLE) const;
+	bool query_search(const Position& pos, DBSearchRecord& out, Rule rule = Rule::FREESTYLE);
+	std::vector<std::pair<Square, DBRecord>> query_children(const Position& pos, Rule rule = Rule::FREESTYLE,
+															DBRecordMask mask = RECORD_MASK_LVDB) const;
 	bool save(const Position& pos, const DBRecord& record, OverwriteRule owRule, Rule rule = Rule::FREESTYLE,
 			  DBRecordMask mask = RECORD_MASK_LVDB);
 };

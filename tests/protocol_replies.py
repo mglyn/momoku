@@ -271,17 +271,22 @@ def check_database_protocol(engine_path: str) -> None:
 
             send("uci")
             seen_db_opt = False
+            seen_book_opt = False
             while True:
                 line = proc.stdout.readline()
                 if not line:
                     raise AssertionError("EOF waiting for uciok")
                 if b"option name DatabaseFile" in line:
                     seen_db_opt = True
+                if b"option name DatabaseBookMinDepth" in line:
+                    seen_book_opt = True
                 if line.strip() == b"uciok":
                     break
-            if not seen_db_opt:
-                raise AssertionError("DatabaseFile option missing from uci output")
+            if not seen_db_opt or not seen_book_opt:
+                raise AssertionError("DatabaseFile or DatabaseBookMinDepth option missing from uci output")
 
+            send("setoption name DatabaseBookMinDepth value 16")
+            send("setoption name DatabaseBookMinDepth value 0")
             send(f"setoption name DatabaseFile value {db_path}")
             send("position startpos moves 7,7 8,8 2,2")
             send("dbput label ! value 77 depth 6 bound exact text forced test")
@@ -314,6 +319,26 @@ def check_database_protocol(engine_path: str) -> None:
             receive(b"info string db del removed")
             send("dbquery")
             receive(b"info string db miss")
+
+            bundled_db = Path(__file__).resolve().parents[1] / "data" / "freestyle15.db"
+            if bundled_db.is_file():
+                send("setoption name DatabaseReadonly value true")
+                send(f"setoption name DatabaseFile value {bundled_db}")
+                send("dbinfo")
+                info_line = receive(b"info string db loaded ")
+                if b"records " not in info_line:
+                    raise AssertionError(f"unexpected bundled dbinfo: {info_line!r}")
+                send("position startpos")
+                send("dbquery")
+                empty_hit = receive(b"info string db hit ")
+                if b"label none" not in empty_hit:
+                    raise AssertionError(f"bundled DB empty board must be label none: {empty_hit!r}")
+                send("position startpos moves 2,11")
+                send("dbquery")
+                receive(b"info string db hit ")
+                send("position startpos moves 7,7 7,6 8,6")
+                send("dbquery")
+                receive(b"info string db hit ")
 
             send("quit")
             if proc.wait() != 0:
