@@ -21,13 +21,12 @@
 #include "weight_stream.h"
 
 #include <array>
-#include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace Momoku::NNUE {
 namespace {
@@ -67,37 +66,45 @@ std::shared_ptr<const Weight> readNetwork(const char* path, bool useHugePages) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file)
 		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
-	auto data = decodeWeightFrames(file, sizeof(Header) + MaxDescription + PayloadBytes);
-	Header header;
-	if (data.size() < sizeof(header))
-		throw std::runtime_error("Missing NNUE weight header");
-	std::memcpy(header.data(), data.data(), sizeof(header));
+	WeightFrameReader reader(file, sizeof(Header) + MaxDescription + PayloadBytes);
+	Header header{};
+	reader.readExact(header.data(), sizeof(header));
 	const auto [magic, arch, rules, sizes, description] = header;
 	if (magic != 0xacd8cc6a || arch != ArchHash || !(rules & 1) || !(sizes & (1 << 14)))
 		throw std::runtime_error("Expected 15x15 freestyle Mix9SVQ weights");
-	if (description > MaxDescription || data.size() != sizeof(header) + description + PayloadBytes)
+	if (description > MaxDescription)
 		throw std::runtime_error("Invalid Mix9SVQ payload size");
+	reader.skip(description);
 
 	// Keep the large allocation separate so weak cache entries cannot retain it.
 	auto w = makeLargeSharedIf<Weight>(useHugePages);
-	auto p = reinterpret_cast<const unsigned char*>(data.data() + sizeof(header) + description);
 	// Four signed 10-bit codes occupy five little-endian bytes.
-	for (auto& book : w->codebook)
-		for (auto& row : book)
-			for (int i = 0; i < FeatureDim; i += 4, p += 5) {
-				uint64_t bits = uint64_t(p[0]) | uint64_t(p[1]) << 8 | uint64_t(p[2]) << 16 | uint64_t(p[3]) << 24 |
-								uint64_t(p[4]) << 32;
-				for (int j = 0; j < 4; ++j, bits >>= 10)
-					row[i + j] = int((bits & 1023) ^ 512) - 512;
+	static_assert(FeatureDim % 4 == 0);
+	constexpr size_t RowsPerBatch = 256;
+	constexpr size_t BookRows = std::extent_v<decltype(Weight::codebook), 1>;
+	static_assert(BookRows % RowsPerBatch == 0);
+	std::array<unsigned char, RowsPerBatch * FeatureDim / 4 * 5> packedBatch;
+	for (auto& book : w->codebook) {
+		for (size_t rowBase = 0; rowBase < BookRows; rowBase += RowsPerBatch) {
+			reader.readExact(packedBatch.data(), packedBatch.size());
+			const unsigned char* p = packedBatch.data();
+			for (size_t r = 0; r < RowsPerBatch; ++r) {
+				auto& row = book[rowBase + r];
+				for (int i = 0; i < FeatureDim; i += 4, p += 5) {
+					uint64_t bits = uint64_t(p[0]) | uint64_t(p[1]) << 8 | uint64_t(p[2]) << 16 | uint64_t(p[3]) << 24 |
+									uint64_t(p[4]) << 32;
+					for (int j = 0; j < 4; ++j, bits >>= 10)
+						row[i + j] = int((bits & 1023) ^ 512) - 512;
+				}
 			}
-	auto read = [&](auto& field) {
-		std::memcpy(&field, p, sizeof(field));
-		p += sizeof(field);
-	};
+		}
+	}
+	auto read = [&](auto& field) { reader.readExact(&field, sizeof(field)); };
 	read(w->mapping_index);
 	read(w->feature_dwconv_weight);
 	read(w->feature_dwconv_bias);
 	read(w->buckets);
+	reader.finish();
 	preprocess(*w);
 	return w;
 }
