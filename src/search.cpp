@@ -145,6 +145,32 @@ int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePrun
 	return futMargin;
 }
 
+PreviousSearchContext resolve_previous_search_context(const Position& currentPos,
+													  const std::vector<Square>& previousMoves, Piece previousSide,
+													  Value previousScore, Value previousAverageScore,
+													  double previousTimeReduction) {
+	if (previousSide != P1 && previousSide != P2)
+		return {};
+
+	const int prevCount = static_cast<int>(previousMoves.size());
+	const int curCount = currentPos.cntMove();
+	if (curCount < prevCount || curCount > prevCount + 2)
+		return {};
+
+	for (int i = 0; i < prevCount; ++i) {
+		if (currentPos.moveAt(i) != previousMoves[i])
+			return {};
+	}
+
+	if (currentPos.side_to_move() == previousSide)
+		return {previousScore, previousAverageScore, previousTimeReduction};
+
+	auto flipScore = [](Value v) -> Value {
+		return (v == VALUE_INFINITE || v == -VALUE_INFINITE) ? VALUE_INFINITE : -v;
+	};
+	return {flipScore(previousScore), flipScore(previousAverageScore), 1.0};
+}
+
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound) {
 	return !pvNode && ttDepth >= depth && is_valid(ttValue) &&
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
@@ -186,7 +212,23 @@ void Worker::start_searching() {
 	}
 
 	main_manager()->tm.init(limits, rootPos.side_to_move(), params, rootPos.cntMove());
+	{
+		const PreviousSearchContext prevCtx = resolve_previous_search_context(
+			rootPos, main_manager()->previousRootMoves, main_manager()->bestPreviousSide,
+			main_manager()->bestPreviousScore, main_manager()->bestPreviousAverageScore,
+			main_manager()->previousTimeReduction);
+		main_manager()->bestPreviousScore = prevCtx.previousScore;
+		main_manager()->bestPreviousAverageScore = prevCtx.previousAverageScore;
+		main_manager()->previousTimeReduction = prevCtx.previousTimeReduction;
+	}
 	tt.new_search();
+
+	auto recordRootContext = [&]() {
+		main_manager()->bestPreviousSide = rootPos.side_to_move();
+		main_manager()->previousRootMoves.resize(rootPos.cntMove());
+		for (int i = 0; i < rootPos.cntMove(); ++i)
+			main_manager()->previousRootMoves[i] = rootPos.moveAt(i);
+	};
 
 	if (rootPos.cntMove() == 0 && limits.swap1) {
 		const Square openingMove = Opening::swap1BalanceMove(rootPos.gameSize());
@@ -195,6 +237,8 @@ void Worker::start_searching() {
 		opening.score = opening.previousScore = opening.averageScore = opening.uciScore = VALUE_ZERO;
 		main_manager()->bestPreviousScore = VALUE_ZERO;
 		main_manager()->bestPreviousAverageScore = VALUE_ZERO;
+		main_manager()->previousTimeReduction = 1.0;
+		recordRootContext();
 		main_manager()->updates.onUpdateFull({1, VALUE_ZERO, 1, 1, {}, 0, 0, 0, opening.pv});
 		main_manager()->updates.onBestmove(rootMoves);
 		return;
@@ -231,6 +275,13 @@ void Worker::start_searching() {
 
 	main_manager()->bestPreviousScore = bestThread->rootMoves[0].score;
 	main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
+	if (rootMoves[0].pv[0] != Square::NONE) {
+		recordRootContext();
+	} else {
+		main_manager()->bestPreviousSide = Empty;
+		main_manager()->previousRootMoves.clear();
+		main_manager()->previousTimeReduction = 1.0;
+	}
 
 	// Send again PV info if we have a new best thread
 	if (bestThread != this)
@@ -433,10 +484,8 @@ void Worker::iterative_deepening() {
 			continue;
 
 		// Use part of the gained time from a previous stable move for the current move
-		for (auto&& th : threads) {
-			totBestMoveChanges += th->worker->bestMoveChanges;
-			th->worker->bestMoveChanges = 0;
-		}
+		for (auto&& th : threads)
+			totBestMoveChanges += th->worker->bestMoveChanges.exchange(0, std::memory_order_relaxed);
 
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
@@ -462,8 +511,8 @@ void Worker::iterative_deepening() {
 				const double avgChanges = totBestMoveChanges / double(threads.size());
 				const double instability = std::clamp(1.0 + 1.5 * avgChanges, 1.0, 2.5);
 				double effortScale = 1.0;
-				const uint64_t totNodes = threads.nodes_searched();
-				if (completedDepth >= 6 && totNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(totNodes) &&
+				const uint64_t mainNodes = nodes.load(std::memory_order_relaxed);
+				if (completedDepth >= 6 && mainNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(mainNodes) &&
 					stableDepth >= 4)
 					effortScale = 0.85;
 				// Center softTarget around 1.20x of the legacy 60% stop threshold (~72% of optimum)

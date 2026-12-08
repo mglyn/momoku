@@ -112,6 +112,20 @@ class EngineTestAccess {
 		return {best, swapped};
 	}
 
+	struct PreviousState {
+		Value score = VALUE_INFINITE;
+		Value avgScore = VALUE_INFINITE;
+		Piece side = Empty;
+		double timeReduction = 1.0;
+		std::vector<Square> moves;
+	};
+
+	static PreviousState previous_search_state(Engine& engine) {
+		const SearchManager* sm = engine.threads.main_manager();
+		return {sm->bestPreviousScore, sm->bestPreviousAverageScore, sm->bestPreviousSide, sm->previousTimeReduction,
+				sm->previousRootMoves};
+	}
+
 	static bool run_swap1_aborted_aspiration_fallback(Engine& engine, const std::vector<Square>& moves,
 													  Depth completedDepth, Value completedScore, Value abortedScore) {
 		engine.search_clear();
@@ -399,6 +413,29 @@ class SearchHarness {
 		check(engine.set_options("nodes_limit", nodeLimit), "failed to set test node limit");
 		engine.go(RULE_BOARD_SIZE, moves);
 		engine.wait_for_search_finished();
+
+		std::lock_guard lock(mutex);
+		SearchResult snapshot = result;
+		snapshot.nodes = engine.nodes_searched();
+		return snapshot;
+	}
+
+	SearchResult run_clock(const std::vector<Square>& moves, TimePoint btime, TimePoint wtime, TimePoint binc,
+						   TimePoint winc, bool clearBeforeSearch) {
+		if (clearBeforeSearch)
+			clear();
+		reset_result();
+		check(engine.set_options("nodes_limit", 0), "failed to clear test node limit");
+		check(engine.set_options("clock_p1", btime), "failed to set clock_p1");
+		check(engine.set_options("clock_p2", wtime), "failed to set clock_p2");
+		check(engine.set_options("inc_p1", binc), "failed to set inc_p1");
+		check(engine.set_options("inc_p2", winc), "failed to set inc_p2");
+		engine.go(RULE_BOARD_SIZE, moves);
+		engine.wait_for_search_finished();
+		check(engine.set_options("clock_p1", 0), "failed to reset clock_p1");
+		check(engine.set_options("clock_p2", 0), "failed to reset clock_p2");
+		check(engine.set_options("inc_p1", 0), "failed to reset inc_p1");
+		check(engine.set_options("inc_p2", 0), "failed to reset inc_p2");
 
 		std::lock_guard lock(mutex);
 		SearchResult snapshot = result;
@@ -718,6 +755,61 @@ void test_clock_time_management_budget() {
 	check(tm.optimum() == 0 && tm.maximum() == 0, "movetime searches must not use clock management");
 }
 
+void test_dynamic_time_management_continuity(SearchHarness& harness) {
+	// Unit contracts for resolve_previous_search_context().
+	const std::vector<Square> blackBase{Square(7, 7), Square(7, 8)};
+	Position whiteNext(RULE_BOARD_SIZE);
+	play(whiteNext, {Square(7, 7), Square(7, 8), Square(8, 9)});
+	const PreviousSearchContext flipped = resolve_previous_search_context(whiteNext, blackBase, P1, 145, 146, 1.30);
+	check(flipped.previousScore == -145 && flipped.previousAverageScore == -146 && flipped.previousTimeReduction == 1.0,
+		  "alternating-side continuation must flip previous score perspective and reset timeReduction");
+
+	Position blackNext(RULE_BOARD_SIZE);
+	play(blackNext, {Square(7, 7), Square(7, 8), Square(8, 9), Square(6, 7)});
+	const PreviousSearchContext sameSide = resolve_previous_search_context(blackNext, blackBase, P1, 145, 146, 1.30);
+	check(sameSide.previousScore == 145 && sameSide.previousAverageScore == 146 &&
+			  sameSide.previousTimeReduction == 1.30,
+		  "same-side +2 ply continuation must preserve previous scores and timeReduction");
+
+	Position unrelated(RULE_BOARD_SIZE);
+	play(unrelated, {Square(2, 2), Square(3, 3), Square(4, 4)});
+	const PreviousSearchContext resetUnrelated =
+		resolve_previous_search_context(unrelated, blackBase, P1, 145, 146, 1.30);
+	check(resetUnrelated.previousScore == VALUE_INFINITE && resetUnrelated.previousAverageScore == VALUE_INFINITE &&
+			  resetUnrelated.previousTimeReduction == 1.0,
+		  "unrelated position must reset previous search context");
+
+	Position jumped(RULE_BOARD_SIZE);
+	play(jumped, {Square(7, 7), Square(7, 8), Square(8, 9), Square(6, 7), Square(9, 8)});
+	const PreviousSearchContext resetJump = resolve_previous_search_context(jumped, blackBase, P1, 145, 146, 1.30);
+	check(resetJump.previousScore == VALUE_INFINITE && resetJump.previousAverageScore == VALUE_INFINITE &&
+			  resetJump.previousTimeReduction == 1.0,
+		  "jump of >2 plies must reset previous search context");
+
+	// End-to-end consecutive alternating-side clock `go` calls on a single engine process.
+	const SearchResult blackRes = harness.run_clock(blackBase, 400, 400, 10, 10, true);
+	check_legal_bestmove(blackBase, blackRes, "tm_continuity_black");
+	const auto stBlack = EngineTestAccess::previous_search_state(harness.raw_engine());
+	check(stBlack.side == P1 && stBlack.moves == blackBase,
+		  "first clock search must record Black side and root move history");
+
+	std::vector<Square> whiteHist = blackBase;
+	whiteHist.push_back(blackRes.bestMove);
+	const SearchResult whiteRes = harness.run_clock(whiteHist, 400, 400, 10, 10, false);
+	check_legal_bestmove(whiteHist, whiteRes, "tm_continuity_white");
+	const auto stWhite = EngineTestAccess::previous_search_state(harness.raw_engine());
+	check(stWhite.side == P2 && stWhite.moves == whiteHist,
+		  "alternating-side clock search must update recorded side to White and append played move");
+
+	// Unrelated position without clear() must cleanly replace prior context and return a legal move.
+	const std::vector<Square> otherPos{Square(2, 2), Square(3, 3)};
+	const SearchResult otherRes = harness.run_clock(otherPos, 400, 400, 10, 10, false);
+	check_legal_bestmove(otherPos, otherRes, "tm_continuity_unrelated");
+	const auto stOther = EngineTestAccess::previous_search_state(harness.raw_engine());
+	check(stOther.side == P1 && stOther.moves == otherPos,
+		  "unrelated position search must replace recorded root move history");
+}
+
 constexpr bool matches_nnue_isa(std::string_view expected, std::string_view actual) {
 	if (expected == "AVX2")
 		expected = "AVX2/FMA";
@@ -1003,6 +1095,7 @@ int main(int argc, char** argv) {
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
+		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);

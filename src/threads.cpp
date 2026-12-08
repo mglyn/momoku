@@ -162,7 +162,9 @@ void ThreadPool::clear() {
 
 	main_manager()->callsCnt = 0;
 	main_manager()->bestPreviousScore = VALUE_INFINITE;
+	main_manager()->bestPreviousSide = Empty;
 	main_manager()->previousTimeReduction = 1.0;
+	main_manager()->previousRootMoves.clear();
 }
 
 void ThreadPool::run_on_thread(size_t threadId, std::function<void()> f) {

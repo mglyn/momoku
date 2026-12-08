@@ -159,7 +159,9 @@ class SearchManager final : public ISearchManager {
 
 	Value bestPreviousScore;
 	Value bestPreviousAverageScore;
+	Piece bestPreviousSide = Empty;
 	double previousTimeReduction = 1.0;
+	std::vector<Square> previousRootMoves;
 
 	size_t id;
 
@@ -261,6 +263,17 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 
 int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params);
+
+struct PreviousSearchContext {
+	Value previousScore = VALUE_INFINITE;
+	Value previousAverageScore = VALUE_INFINITE;
+	double previousTimeReduction = 1.0;
+};
+
+PreviousSearchContext resolve_previous_search_context(const Position& currentPos,
+													  const std::vector<Square>& previousMoves, Piece previousSide,
+													  Value previousScore, Value previousAverageScore,
+													  double previousTimeReduction);
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
 
