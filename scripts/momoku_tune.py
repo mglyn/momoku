@@ -875,7 +875,11 @@ def resolve_draw_adjudication(args: argparse.Namespace) -> dict[str, int] | None
     )
 
 
-def format_draw_adjudication(draw_adj: dict[str, Any] | None) -> str:
+def format_draw_adjudication(raw: dict[str, Any] | None) -> str:
+    try:
+        draw_adj = normalize_draw_adjudication(raw)
+    except ValueError as exc:
+        return f"invalid ({exc})"
     if draw_adj is None:
         return "disabled (play to 225 plies)"
     return (
@@ -1176,6 +1180,26 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def load_match_openings(path: Path, draw_adj: dict[str, int] | None) -> list[dict[str, Any]]:
+    openings = json.loads(path.read_text(encoding="utf-8"))["openings"]
+    if not openings:
+        raise ValueError("opening book is empty")
+    for opening in openings:
+        plies = len(opening["moves"])
+        if draw_adj is not None and plies >= draw_adj["max_ply"]:
+            raise ValueError(f"opening {opening['id']} has {plies} plies and must be shorter "
+                             f"than the draw cap of {draw_adj['max_ply']}")
+        moves = []
+        for token in opening["moves"]:
+            x, y = map(int, token.split(","))
+            if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in moves:
+                raise ValueError(f"illegal opening {opening['id']}: {token}")
+            moves.append((x, y))
+            if is_freestyle_win(moves) or len(moves) == 225:
+                raise ValueError(f"terminal opening {opening['id']}")
+    return openings
+
+
 def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_base: Path | None = None) -> list[str]:
     """Check the actual clock and resources, including runs supplied to pr-check."""
     expected = PRESETS[preset]
@@ -1185,11 +1209,18 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
         errors.append("incorrect preset, mode or clock")
     if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
         errors.append("incorrect SPRT hypotheses or bounds")
-    draw_adj = report.get("draw_adjudication")
-    if draw_adj is not None and draw_adj != DEFAULT_DRAW_ADJUDICATION:
-        errors.append("non-standard draw adjudication")
-    if report["openings_sha256"] != sha256_file(book):
+    book_matches = report["openings_sha256"] == sha256_file(book)
+    if not book_matches:
         errors.append("wrong opening book")
+    try:
+        raw = report.get("draw_adjudication")
+        draw_adj = normalize_draw_adjudication(raw)
+        if raw is not None and raw != DEFAULT_DRAW_ADJUDICATION:
+            errors.append("non-standard draw adjudication")
+        if book_matches and draw_adj is not None:
+            load_match_openings(book, draw_adj)
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(str(exc))
     opts = [report[key] for key in ("base_options", "cand_options")]
     if any(str(o.get("Threads")) != "1" or str(o.get("Hash")) != str(report["hash_mb"]) for o in opts):
         errors.append("unequal or unsupported search resources")
@@ -1247,6 +1278,8 @@ def cmd_match(args: argparse.Namespace) -> int:
     watchdog = args.watchdog
     if not math.isfinite(watchdog) or watchdog <= 0:
         raise ValueError("watchdog must be finite and positive")
+    draw_adj = resolve_draw_adjudication(args)
+    openings = load_match_openings(openings_path, draw_adj)
     if mode == "clock":
         base_ms, inc_ms = parse_tc(tc_nominal)
         if not getattr(args, "no_tc_scaling", False):
@@ -1259,19 +1292,6 @@ def cmd_match(args: argparse.Namespace) -> int:
             raise ValueError("invalid scaled clock")
         watchdog = max(args.watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
 
-    book = json.loads(openings_path.read_text(encoding="utf-8"))
-    openings = list(book["openings"])
-    if not openings:
-        raise ValueError("opening book is empty")
-    for opening in openings:
-        moves = []
-        for token in opening["moves"]:
-            x, y = map(int, token.split(","))
-            if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in moves:
-                raise ValueError(f"illegal opening {opening['id']}: {token}")
-            moves.append((x, y))
-            if is_freestyle_win(moves) or len(moves) == 225:
-                raise ValueError(f"terminal opening {opening['id']}")
     rng = random.Random(args.seed)
     rng.shuffle(openings)
     if max_pairs > len(openings):
@@ -1301,7 +1321,6 @@ def cmd_match(args: argparse.Namespace) -> int:
             probe_clock_support(cand_bin, cand_opts)
 
     out_dir = Path(args.output).resolve() if args.output else None
-    draw_adj = resolve_draw_adjudication(args)
     meta: dict[str, Any] = {
         "schema": "momoku-sprt-match-v3",
         "git_rev": git_rev_short(),
@@ -1792,6 +1811,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         for key, cand_color in (("game_cand_black", "black"), ("game_cand_white", "white")):
             game = pr[key]
             winner, problems = rejudge_game(game, pr["opening_moves"], draw_adj=draw_adj)
+            if winner is None and len(game["moves"]) == len(pr["opening_moves"]):
+                problems.append("scored draw without an engine move after the opening")
             game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
             pts.append(cand_points({"winner": winner}, cand_color))
             search = game.get("search")
@@ -2094,14 +2115,14 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
     nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
     openings_path = Path(args.openings).resolve() if args.openings else DEFAULT_STC_OPENINGS
-    book = json.loads(openings_path.read_text(encoding="utf-8"))
-    openings = list(book["openings"])
+    draw_adj = resolve_draw_adjudication(args)
+    openings = load_match_openings(openings_path, draw_adj)
 
     for held_out in (DEFAULT_LTC_OPENINGS, find_private_openings()):
         if held_out:
             check_disjoint_openings(openings, held_out)
-    if not openings or min(args.iterations, args.pairs_per_iter, args.workers) < 1:
-        raise ValueError("SPSA requires openings, iterations, pairs and workers")
+    if min(args.iterations, args.pairs_per_iter, args.workers) < 1:
+        raise ValueError("SPSA requires positive iterations, pairs and workers")
     all_params = query_tuneparams(engine_bin)
     by_name = {p["name"]: p for p in all_params}
 
@@ -2166,7 +2187,6 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 minus_opts[name] = v_minus
 
             batch_openings = rng.sample(openings, k=min(args.pairs_per_iter, len(openings)))
-            draw_adj = resolve_draw_adjudication(args)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futs = [
                     pool.submit(
@@ -2234,7 +2254,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
         "iterations": args.iterations,
         "pairs_per_iter": args.pairs_per_iter,
-        "draw_adjudication": resolve_draw_adjudication(args),
+        "draw_adjudication": draw_adj,
         "best_params": best_params,
         "validate_ltc_command": validate_cmd,
     }
@@ -2922,8 +2942,9 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             else:
                 sections.append(f"- **Independent audit (`verify-games`)**: `{audit['status']}` — {audit['summary']}")
                 if audit["status"] != "PASS":
-                    failed = ", ".join(c["name"] for c in audit["checks"] if c["status"] == "fail")
-                    violations.append(f"{label}: games.jsonl audit FAILED ({failed}).")
+                    failed = [c for c in audit["checks"] if c["status"] == "fail"]
+                    sections.extend(f"  - `{c['name']}` — {c['detail']}" for c in failed)
+                    violations.append(f"{label}: games.jsonl audit FAILED ({', '.join(c['name'] for c in failed)}).")
             sections.append(
                 "- **Interactive report**: attach `report.html` from the match directory (LLR/Elo curves + replay of every game)."
             )

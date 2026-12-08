@@ -475,6 +475,58 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertTrue(any("continued" in p for p in mt.rejudge_game(late_win, moves, adj)[1]))
         self.assertEqual(mt.rejudge_game(late_win, moves, dict(adj, max_ply=9)), ("black", []))
 
+    def test_match_and_spsa_validate_entire_book_before_search(self):
+        moves = ["7,7", "8,8", "6,6"]
+        openings = [{"id": "short", "moves": moves[:1]}, {"id": "late", "moves": moves}]
+        self.book.write_text(json.dumps({"openings": openings}))
+        self.assertEqual(mt.load_match_openings(self.book, None), openings)
+        self.assertEqual(mt.load_match_openings(self.book, dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=1, max_ply=4)), openings)
+        for limit in (2, 3):
+            settings = ["--openings", str(self.book), "--no-nnue", "--draw-min-ply", "1", "--draw-max-ply", str(limit)]
+            for command in (["match", "--base", sys.executable, "--max-pairs", "1"],
+                            ["spsa", "--engine", sys.executable, "--output", str(self.root)]):
+                with self.subTest(limit=limit, command=command[0]), patch.object(mt, "measure_concurrent_nps") as nps, \
+                     patch.object(mt, "UciEngine") as engine:
+                    args = self.parser.parse_args(command + settings)
+                    with self.assertRaisesRegex(ValueError, f"opening late.*draw cap of {limit}"):
+                        args.func(args)
+                    nps.assert_not_called()
+                    engine.assert_not_called()
+
+    def test_match_audit_rejects_scored_draw_with_no_engine_moves(self):
+        opening = {"id": "at-cap", "moves": ["7,7", "8,8"]}
+        self.book.write_text(json.dumps({"openings": [opening]}))
+        args = self.parser.parse_args(["match", "--base", sys.executable, "--mode", "nodes", "--no-nnue",
+                                       "--openings", str(self.book), "--draw-min-ply", "1", "--draw-max-ply", "2",
+                                       "--max-pairs", "1", "--output", str(self.root / "archived")])
+        # Reproduce the old runner, which admitted this opening and logged two immediate draws.
+        with patch.object(mt, "load_match_openings", return_value=[opening]), patch.object(mt, "UciEngine"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_match(args), 1)
+        audit = mt.audit_match_dir(self.root / "archived")
+        self.assertEqual(audit["status"], "FAIL")
+        detail = next(c["detail"] for c in audit["checks"] if c["name"] == "game_rejudge")
+        for color in ("black", "white"):
+            self.assertIn(f"pair 0 game_cand_{color}: scored draw without an engine move", detail)
+
+    def test_pr_check_writes_report_for_invalid_draw_config(self):
+        invalid = dict(mt.DEFAULT_DRAW_ADJUDICATION)
+        del invalid["max_cp"]
+        with patch.object(mt, "resolve_draw_adjudication", return_value=invalid):
+            rc, out = self.match("broken-config", winning_pair, "--max-pairs", "1")
+        self.assertEqual(rc, 1)
+        output = self.root / "pr.md"
+        args = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(out / "report.json"),
+                                       "--output", str(output)])
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            self.assertEqual(mt.cmd_pr_check(args), 1)
+        self.assertIn("draw_adjudication.max_cp", stderr.getvalue())
+        markdown = output.read_text(encoding="utf-8")
+        self.assertIn("invalid (draw_adjudication.max_cp", markdown)
+        self.assertIn("invalid draw_adjudication config", markdown)
+        self.assertIn("`FAIL`", markdown)
+
     def test_draw_audit_rejects_incomplete_or_malformed_scores(self):
         moves = ["0,0", "1,1"]
         cfg = dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=2, consec_plies=2)
