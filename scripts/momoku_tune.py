@@ -1675,7 +1675,9 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         checks.append({"name": name, "status": status, "detail": detail})
 
     if ordered and final:
-        discrepancies = [key for key, value in initial.items() if meta.get(key) != value]
+        # Older v3 headers omitted draw_adjudication when play continued to a full board.
+        config_keys = initial.keys() | {"draw_adjudication"}
+        discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
         errors = list(meta["run_errors"])
         if not initial:
             errors.append("missing original match configuration")
@@ -1802,6 +1804,9 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     draw_config_error = None
     try:
         draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
+        if ordered and final:
+            # Re-judge and replay with the rules in force at the start of the match.
+            draw_adj = normalize_draw_adjudication(initial.get("draw_adjudication"))
     except (KeyError, TypeError, ValueError) as exc:
         draw_adj = None
         draw_config_error = f"invalid draw_adjudication config: {exc}"
@@ -2246,6 +2251,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     )
     if nnue and not args.no_nnue:
         validate_cmd += f" --nnue {nnue}"
+    if draw_adj is None:
+        validate_cmd += " --no-draw-adjudication"
 
     summary = {
         "schema": "momoku-spsa-v1",
