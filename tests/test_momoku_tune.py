@@ -112,8 +112,8 @@ class TestMomokuTune(unittest.TestCase):
         stc = json.loads(mt.DEFAULT_STC_OPENINGS.read_text(encoding="utf-8"))
         ltc = json.loads(mt.DEFAULT_LTC_OPENINGS.read_text(encoding="utf-8"))
 
-        self.assertEqual(stc["count"], 256)
-        self.assertEqual(ltc["count"], 256)
+        self.assertEqual(stc["count"], 2048)
+        self.assertEqual(ltc["count"], 1024)
         self.assertEqual(stc["count"], len(stc["openings"]))
         self.assertEqual(ltc["count"], len(ltc["openings"]))
 
@@ -128,6 +128,11 @@ class TestMomokuTune(unittest.TestCase):
                 self.assertEqual(len(coords), len(set(coords)))
                 for x, y in coords:
                     self.assertTrue(0 <= x < 15 and 0 <= y < 15)
+                ev = item["rapfi_eval"]
+                self.assertEqual(len(ev), 2)
+                self.assertLessEqual(abs(ev[0]), 60)
+                self.assertLessEqual(abs(ev[1]), 60)
+                self.assertLessEqual(abs(ev[0] - ev[1]), 45)
                 key = d4_canonical(coords)
                 self.assertNotIn(key, keys, f"Duplicate D4 opening in book: {item['id']}")
                 keys.add(key)
