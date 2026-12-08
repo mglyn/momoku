@@ -20,7 +20,7 @@ Candidate sources (all recorded per opening in the output books):
 Every candidate is re-verified with Rapfi Mix9SVQ at two node budgets and must stay inside the
 balance window at both, with limited drift. Openings are D4-deduplicated (colour-aware, move-order
 independent) and split into STC (tuning), LTC (held-out) and a private maintainer book with the
-same source mix in each.
+same source mix in each. Scores are reused only for matching verifier inputs and node budgets.
 """
 
 from __future__ import annotations
@@ -32,11 +32,20 @@ import json
 import queue
 import random
 import re
+import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "bench" / "openings" / "sources"
@@ -517,14 +526,50 @@ def write_book(path: Path, name: str, items: list[dict[str, Any]], description: 
     path.write_text(json.dumps(book, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
-DEFAULT_ENGINE_ID = "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread"
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def verification_matches(book_meta: dict[str, Any] | None, engine_id: str, nodes: list[int]) -> bool:
-    """Return True only when cached evaluations were produced by the same engine/weight and node budgets."""
-    if not isinstance(book_meta, dict):
-        return False
-    return book_meta.get("engine") == engine_id and book_meta.get("nodes") == nodes
+def verifier_identity(exe: Path, workdir: Path) -> dict[str, Any] | None:
+    """Identify the executable, external config and model files actually available to Rapfi."""
+    if tomllib is None:
+        return None
+    config = (workdir / "config.toml").read_bytes()
+    try:
+        model = tomllib.loads(config.decode("utf-8-sig")).get("model", {})
+    except ValueError:
+        return None  # Rapfi can still run, but its external dependencies cannot be identified.
+
+    names = [model.get("binary_file")]
+    for entry in model.get("evaluator", {}).get("weights", []):
+        names.extend(entry.get(key) for key in ("weight_file", "weight_file_black", "weight_file_white"))
+
+    # Rapfi checks its working/config directory before the executable directory.
+    # A missing optional weight may become available on a later run.
+    model_hashes = []
+    for name in sorted({name for name in names if name}):
+        path = workdir / name
+        if not path.exists():
+            path = exe.parent / name
+        model_hashes.append(file_sha256(path) if path.is_file() else None)
+    return {
+        "executable_sha256": file_sha256(exe),
+        "config_sha256": hashlib.sha256(config).hexdigest(),
+        "model_sha256": model_hashes,
+    }
+
+
+def verification_matches(book_meta: dict[str, Any] | None, verifier: dict[str, Any] | None, nodes: list[int]) -> bool:
+    return (
+        verifier is not None
+        and isinstance(book_meta, dict)
+        and book_meta.get("verifier") == verifier
+        and book_meta.get("nodes") == nodes
+    )
 
 
 def eval_passes(ev: list[int | None] | None, window: int, drift: int) -> bool:
@@ -563,19 +608,27 @@ def main() -> int:
     ap.add_argument("--private-out", type=Path, default=REPO.parent / "data" / "momoku-private" / "blind_review_256.json")
     ap.add_argument("--seed", type=int, default=20261208)
     args = ap.parse_args()
+    args.rapfi_dir = args.rapfi_dir.resolve()
+    executable = args.rapfi_dir / args.rapfi
+    if args.rapfi.parent == Path(".") or not executable.is_file():
+        executable = Path(shutil.which(str(args.rapfi)) or executable)
+    args.rapfi = executable.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
 
     cand_path = args.work / "candidates.json"
     ver_path = args.work / f"verified_{args.nodes1}_{args.nodes2}.json"
     expected_nodes = [args.nodes1, args.nodes2]
+    verifier = verifier_identity(args.rapfi, args.rapfi_dir)
+    if verifier is None:
+        print("[verify] Cannot fingerprint the TOML model configuration; scores will be recomputed.", flush=True)
+    ver_meta = {"engine": "Rapfi, 1 thread", "nodes": expected_nodes, "verifier": verifier}
 
     # Load any previously verified results for the exact same node budgets so reruns are incremental.
     cache: dict[tuple, list[int | None]] = {}
     if ver_path.exists():
         raw_ver = json.loads(ver_path.read_text(encoding="utf-8"))
-        entries = raw_ver.get("results", []) if isinstance(raw_ver, dict) else raw_ver
-        if not isinstance(raw_ver, dict) or verification_matches(raw_ver.get("verification"), DEFAULT_ENGINE_ID, expected_nodes):
-            for prev in entries:
+        if isinstance(raw_ver, dict) and verification_matches(raw_ver.get("verification"), verifier, expected_nodes):
+            for prev in raw_ver["results"]:
                 mv = [tuple(m) for m in prev["moves"]]
                 cache[canonical(mv)] = prev["eval"]
 
@@ -590,7 +643,7 @@ def main() -> int:
             if not fname.exists():
                 continue
             existing = json.loads(fname.read_text(encoding="utf-8"))
-            reuse_eval = verification_matches(existing.get("verification"), DEFAULT_ENGINE_ID, expected_nodes)
+            reuse_eval = verification_matches(existing.get("verification"), verifier, expected_nodes)
             for item in existing.get("openings", []):
                 mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
                 key = canonical(mv)
@@ -607,7 +660,7 @@ def main() -> int:
                     cache.setdefault(key, ev)
             print(
                 f"[preserve] {bname}: locked {len(preserved[bname])} existing memberships "
-                f"({'reusing matching evals' if reuse_eval else 're-verifying under new budget'})",
+                f"({'reusing matching evals' if reuse_eval else 're-verifying with current settings'})",
                 flush=True,
             )
 
@@ -657,7 +710,7 @@ def main() -> int:
     print(f"[dedup] {len(cands)} -> {len(unique)} unique candidates: "
           + ", ".join(f"{k}={sum(c['category'] == k for c in unique)}" for k in priority), flush=True)
 
-    # Only run Rapfi on candidates (and any preserved openings whose budget changed) not already in cache.
+    # Include preserved openings even when they are absent from the current candidate pool.
     need_verify = []
     need_verify_keys: set[tuple] = set()
     for c in [item for items in preserved.values() for item in items] + unique:
@@ -669,7 +722,7 @@ def main() -> int:
             need_verify_keys.add(key)
             need_verify.append(c)
     if need_verify:
-        print(f"[verify] {len(unique) - len(need_verify)} cached, verifying {len(need_verify)} new candidates...", flush=True)
+        print(f"[verify] Verifying {len(need_verify)} positions...", flush=True)
         pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers)
         try:
             fresh = verify(pool, need_verify, args.nodes1, args.nodes2, args.window, args.drift)
@@ -695,7 +748,8 @@ def main() -> int:
     for c in unique:
         ev = cache[canonical(c["moves"])]
         results.append({**c, "eval": ev, "ok": eval_passes(ev, args.window, args.drift)})
-    ver_meta = {"engine": DEFAULT_ENGINE_ID, "nodes": expected_nodes}
+    if verifier is not None and verifier_identity(args.rapfi, args.rapfi_dir) != verifier:
+        raise RuntimeError("Rapfi executable, configuration or model files changed during verification; rerun the build.")
     ver_path.write_text(json.dumps({"verification": ver_meta, "results": results}), encoding="utf-8")
     ok = [r for r in results if r["ok"]]
     print("[verify] accepted " + ", ".join(
@@ -711,8 +765,7 @@ def main() -> int:
                 "increase --opengen or --dadian-dots."
             )
     meta = {
-        "engine": DEFAULT_ENGINE_ID,
-        "nodes": [args.nodes1, args.nodes2],
+        **ver_meta,
         "window": args.window,
         "drift": args.drift,
         "rapfi_eval_perspective": "black",
@@ -723,7 +776,7 @@ def main() -> int:
     common = (
         "Balanced 15x15 freestyle openings from public sources (Gomocup tournament openings, Swap1 balance points, "
         "26 standard openings + balanced 5th-move dots, Rapfi deep-search set, stratified Rapfi opengen filler), each verified "
-        f"by Rapfi Mix9SVQ at {args.nodes1:,} and {args.nodes2:,} nodes within +/-{args.window} (drift <= {args.drift}). "
+        f"by Rapfi at {args.nodes1:,} and {args.nodes2:,} nodes within +/-{args.window} (drift <= {args.drift}). "
         "D4-deduplicated and disjoint across books."
     )
     if args.stc > 0:
