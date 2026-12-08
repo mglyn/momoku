@@ -314,22 +314,69 @@ def dadian_candidates(pool: RapfiPool, nodes: int, fourth_k: int, dots: int) -> 
     return [c for group in pool.run(expand, openings, "dadian") for c in group]
 
 
-def opengen_candidates(exe: Path, workdir: Path, count: int, threads: int, nodes: int) -> list[dict[str, Any]]:
-    out_file = workdir / "opengen.txt"
-    out_file.unlink(missing_ok=True)
-    cmd = [
-        str(exe), "--mode", "opengen", "--config", str(workdir / "config.toml"),
-        "-n", str(count), "-o", str(out_file), "--rule", "freestyle", "--boardsize", "15",
-        "--thread", str(threads), "--min-move", "3", "--max-move", "7",
-        "--balance1-node", str(nodes), "--balance2-node", str(nodes * 2), "-q",
+def opengen_candidates(
+    exe: Path, workdir: Path, count: int, workers: int, nodes: int, balance_window: int = 50
+) -> list[dict[str, Any]]:
+    if count <= 0:
+        return []
+    # Stratified ply bands so books cover early layout, midgame entry, and deep sharp positions.
+    bands = [
+        (3, 5, int(round(count * 0.35))),
+        (6, 8, int(round(count * 0.50))),
     ]
-    subprocess.run(cmd, cwd=workdir, check=True, capture_output=True, text=True)
-    out = []
-    for idx, line in enumerate(out_file.read_text(encoding="utf-8").splitlines(), 1):
-        coords = re.findall(r"([a-o])(\d{1,2})", line.strip())
-        moves = [(ord(c) - ord("a"), int(r) - 1) for c, r in coords]
-        if valid(moves):
-            out.append({"moves": moves, "category": "opengen", "source": f"rapfi-opengen#{idx}", "note": "Rapfi balanced random opening"})
+    bands.append((9, 10, max(0, count - sum(n for _, _, n in bands))))
+
+    # Split each band into independent 1-thread tasks so multi-core hosts scale linearly.
+    tasks: list[tuple[int, int, int, int]] = []
+    batch_id = 0
+    for min_m, max_m, band_count in bands:
+        if band_count <= 0:
+            continue
+        n_shards = max(1, min(workers, (band_count + 24) // 25))
+        base, rem = divmod(band_count, n_shards)
+        for s in range(n_shards):
+            n = base + (1 if s < rem else 0)
+            if n > 0:
+                batch_id += 1
+                tasks.append((batch_id, min_m, max_m, n))
+
+    def run_shard(task: tuple[int, int, int, int]) -> list[dict[str, Any]]:
+        bid, min_m, max_m, n = task
+        out_file = workdir / f"opengen_b{bid}_{min_m}_{max_m}.txt"
+        out_file.unlink(missing_ok=True)
+        cmd = [
+            str(exe), "--mode", "opengen", "--config", str(workdir / "config.toml"),
+            "-n", str(n), "-o", str(out_file), "--rule", "freestyle", "--boardsize", "15",
+            "--thread", "1", "--hashsize", "64", "--min-move", str(min_m), "--max-move", str(max_m),
+            "--balance1-node", str(nodes), "--balance2-node", str(nodes * 2),
+            "--balance-window", str(balance_window), "-q",
+        ]
+        subprocess.run(cmd, cwd=workdir, check=True, capture_output=True, text=True)
+        items = []
+        for idx, line in enumerate(out_file.read_text(encoding="utf-8").splitlines(), 1):
+            coords = re.findall(r"([a-o])(\d{1,2})", line.strip())
+            moves = [(ord(c) - ord("a"), int(r) - 1) for c, r in coords]
+            if valid(moves):
+                items.append(
+                    {
+                        "moves": moves,
+                        "category": "opengen",
+                        "source": f"rapfi-opengen-{min_m}to{max_m}#b{bid}-{idx}",
+                        "note": f"Rapfi balanced random opening ({min_m}-{max_m} ply)",
+                    }
+                )
+        out_file.unlink(missing_ok=True)
+        return items
+
+    t0 = time.monotonic()
+    out: list[dict[str, Any]] = []
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for res in ex.map(run_shard, tasks):
+            out.extend(res)
+            done += 1
+            if done % max(1, len(tasks) // 10) == 0 or done == len(tasks):
+                print(f"  [opengen] {done}/{len(tasks)} shards -> {len(out)} openings ({time.monotonic() - t0:.0f}s)", flush=True)
     return out
 
 
@@ -350,34 +397,103 @@ def verify(pool: RapfiPool, cands: list[dict[str, Any]], n1: int, n2: int, windo
     return pool.run(check, cands, "verify")
 
 
-def assemble(verified: list[dict[str, Any]], sizes: dict[str, int], seed: int) -> dict[str, list[dict[str, Any]]]:
+def _ply_band(moves: Moves) -> str:
+    n = len(moves)
+    if n <= 5:
+        return "short"
+    if n <= 8:
+        return "mid"
+    return "deep"
+
+
+def assemble(
+    verified: list[dict[str, Any]],
+    sizes: dict[str, int],
+    seed: int,
+    locked: dict[str, list[dict[str, Any]]] | None = None,
+    forbidden: dict[str, set[tuple]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     rng = random.Random(seed)
-    by_cat: dict[str, list[dict[str, Any]]] = {}
+    active = [name for name, sz in sizes.items() if sz > 0]
+    books: dict[str, list[dict[str, Any]]] = {name: [] for name in sizes}
+    used_keys: set[tuple] = set()
+    forbidden = forbidden or {}
+
+    if locked:
+        for name in active:
+            for item in locked.get(name, []):
+                if len(books[name]) >= sizes[name]:
+                    break
+                key = canonical(item["moves"])
+                if key not in used_keys:
+                    used_keys.add(key)
+                    books[name].append(item)
+
+    pool_by_stratum: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     for c in verified:
-        by_cat.setdefault(c["category"], []).append(c)
-    for lst in by_cat.values():
+        key = canonical(c["moves"])
+        if key in used_keys:
+            continue
+        # Exclude any key that was previously assigned to a specific book (prevents LTC->STC leakage).
+        if any(key in s for s in forbidden.values()):
+            continue
+        stratum = (c["category"], _ply_band(c["moves"]), 1 if c["eval"][1] >= 0 else -1)
+        pool_by_stratum.setdefault(stratum, []).append(c)
+
+    for lst in pool_by_stratum.values():
         lst.sort(key=lambda c: (abs(c["eval"][1]), c["source"]))
         rng.shuffle(lst)
-    books: dict[str, list[dict[str, Any]]] = {name: [] for name in sizes}
-    order = list(sizes)
-    # Curated categories are dealt round-robin so every book gets the same mix; opengen fills the rest.
-    for cat in ("gomocup", "dadian", "swap1", "rapfi29"):
-        for i, c in enumerate(by_cat.get(cat, [])):
-            books[order[i % len(order)]].append(c)
-    filler = by_cat.get("opengen", [])
-    for name in order:
-        books[name] = books[name][: sizes[name]]
-        while len(books[name]) < sizes[name] and filler:
-            books[name].append(filler.pop())
+
+    def deal_stratum(items: list[dict[str, Any]], count_fn) -> None:
+        # Equalize the final per-stratum share across books (accounting for locked items)
+        # while interleaving +e2 / -e2 so each book stays zero-centered.
+        stratum_counts = {n: sum(1 for x in books[n] if count_fn(x)) for n in active}
+        for c in items:
+            eligible = [n for n in active if len(books[n]) < sizes[n]]
+            if not eligible:
+                break
+            chosen = min(
+                eligible,
+                key=lambda n: (stratum_counts[n] / sizes[n], len(books[n]) / sizes[n], active.index(n)),
+            )
+            books[chosen].append(c)
+            stratum_counts[chosen] += 1
+
+    # Curated categories first: equalize final category share across STC/LTC.
+    for cat in ("gomocup", "swap1", "rapfi29", "dadian"):
+        strata = sorted(k for k in pool_by_stratum if k[0] == cat)
+        queues = [pool_by_stratum[k] for k in strata]
+        interleaved: list[dict[str, Any]] = []
+        while any(queues):
+            for q in queues:
+                if q:
+                    interleaved.append(q.pop())
+        deal_stratum(interleaved, lambda x, cat=cat: x["category"] == cat)
+
+    # Opengen filler: equalize each ply band's final share across STC/LTC (deep -> mid -> short
+    # so rarer deep/mid openings are balanced first, then short fills any remainder).
+    for band in ("deep", "mid", "short"):
+        strata = sorted(k for k in pool_by_stratum if k[0] == "opengen" and k[1] == band)
+        queues = [pool_by_stratum[k] for k in strata]
+        interleaved = []
+        while any(queues):
+            for q in queues:
+                if q:
+                    interleaved.append(q.pop())
+        deal_stratum(interleaved, lambda x, band=band: _ply_band(x["moves"]) == band)
+
+    for name in active:
+        rng.shuffle(books[name])
     return books
 
 
 def write_book(path: Path, name: str, items: list[dict[str, Any]], description: str, meta: dict[str, Any]) -> None:
+    width = 4 if len(items) >= 1000 else 3
     openings = []
     for i, c in enumerate(items, 1):
         openings.append(
             {
-                "id": f"{name}-{i:03d}-{c['category']}-{len(c['moves'])}ply",
+                "id": f"{name}-{i:0{width}d}-{c['category']}-{len(c['moves'])}ply",
                 "moves": [f"{x},{y}" for x, y in c["moves"]],
                 "category": c["category"],
                 "source": c["source"],
@@ -411,16 +527,18 @@ def main() -> int:
     ap.add_argument("--gen-nodes", type=int, default=1_000_000)
     ap.add_argument("--nodes1", type=int, default=1_000_000)
     ap.add_argument("--nodes2", type=int, default=4_000_000)
-    ap.add_argument("--window", type=int, default=75, help="Rapfi eval window (~46-54%% winrate in Mix9SVQ)")
-    ap.add_argument("--drift", type=int, default=50)
-    ap.add_argument("--dadian-fourth", type=int, default=4, help="Best 4th moves per standard 26 opening")
-    ap.add_argument("--dadian-dots", type=int, default=5, help="Balanced 5th-move dots per 4-ply position")
-    ap.add_argument("--opengen", type=int, default=1600)
-    ap.add_argument("--stc", type=int, default=256)
-    ap.add_argument("--ltc", type=int, default=256)
-    ap.add_argument("--private", type=int, default=256)
+    ap.add_argument("--window", type=int, default=60, help="Rapfi eval window (~47-53%% winrate in Mix9SVQ)")
+    ap.add_argument("--drift", type=int, default=45)
+    ap.add_argument("--dadian-fourth", type=int, default=8, help="Best 4th moves per standard 26 opening")
+    ap.add_argument("--dadian-dots", type=int, default=10, help="Balanced 5th-move dots per 4-ply position")
+    ap.add_argument("--opengen", type=int, default=6000)
+    ap.add_argument("--stc", type=int, default=2048)
+    ap.add_argument("--ltc", type=int, default=1024)
+    ap.add_argument("--private", type=int, default=0)
+    ap.add_argument("--preserve-existing", action="store_true", default=True, help="Keep passing existing STC/LTC openings in their original book to prevent leakage")
+    ap.add_argument("--no-preserve-existing", dest="preserve_existing", action="store_false")
     ap.add_argument("--private-out", type=Path, default=REPO.parent / "data" / "momoku-private" / "blind_review_256.json")
-    ap.add_argument("--seed", type=int, default=20261202)
+    ap.add_argument("--seed", type=int, default=20261208)
     args = ap.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
 
@@ -433,6 +551,43 @@ def main() -> int:
         for prev in json.loads(ver_path.read_text(encoding="utf-8")):
             mv = [tuple(m) for m in prev["moves"]]
             cache[canonical(mv)] = prev["eval"]
+
+    # Lock existing STC/LTC book memberships so historical LTC openings can never leak into STC.
+    out_dir = REPO / "bench" / "openings"
+    locked: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
+    forbidden: dict[str, set[tuple]] = {"stc": set(), "ltc": set(), "private": set()}
+    if args.preserve_existing:
+        for bname, fname in (("stc", out_dir / "stc_tune_256.json"), ("ltc", out_dir / "ltc_validate_256.json")):
+            if not fname.exists():
+                continue
+            existing = json.loads(fname.read_text(encoding="utf-8"))
+            for item in existing.get("openings", []):
+                mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                key = canonical(mv)
+                forbidden[bname].add(key)
+                ev = item.get("rapfi_eval")
+                if ev and len(ev) == 2 and ev[0] is not None and ev[1] is not None:
+                    cache.setdefault(key, ev)
+                    if (
+                        abs(ev[0]) <= args.window
+                        and abs(ev[1]) <= args.window
+                        and abs(ev[0] - ev[1]) <= args.drift
+                        and max(abs(ev[0]), abs(ev[1])) < MATE_THRESHOLD
+                    ):
+                        locked[bname].append(
+                            {
+                                "moves": mv,
+                                "category": item["category"],
+                                "source": item["source"],
+                                "eval": ev,
+                                "ok": True,
+                            }
+                        )
+        print(
+            f"[preserve] locked passing existing openings: stc={len(locked['stc'])}/{len(forbidden['stc'])}, "
+            f"ltc={len(locked['ltc'])}/{len(forbidden['ltc'])} (strictly non-leaking)",
+            flush=True,
+        )
 
     cands = gomocup_candidates(args.max_stones)
     cands += json_candidates("classic-balanced.json", "swap1")
@@ -460,8 +615,10 @@ def main() -> int:
         for c in og:
             c["moves"] = [tuple(m) for m in c["moves"]]
     else:
-        print(f"[sources] running Rapfi opengen x{args.opengen}...", flush=True)
-        og = opengen_candidates(args.rapfi, args.rapfi_dir, args.opengen, args.workers, args.gen_nodes)
+        print(f"[sources] running stratified Rapfi opengen x{args.opengen} across {args.workers} workers...", flush=True)
+        og = opengen_candidates(
+            args.rapfi, args.rapfi_dir, args.opengen, args.workers, args.gen_nodes, balance_window=min(50, args.window)
+        )
         opengen_cache.write_text(json.dumps(og), encoding="utf-8")
     cands += og
     cand_path.write_text(json.dumps(cands), encoding="utf-8")
@@ -512,9 +669,13 @@ def main() -> int:
 
     sizes = {"stc": args.stc, "ltc": args.ltc, "private": args.private}
     total_needed = sum(sizes.values())
-    if len(ok) < total_needed:
-        raise SystemExit(f"Only {len(ok)} verified openings (< {total_needed} needed); increase --opengen or --dadian-dots.")
-    books = assemble(ok, sizes, args.seed)
+    books = assemble(ok, sizes, args.seed, locked=locked, forbidden=forbidden)
+    for name, need in sizes.items():
+        if need > 0 and len(books[name]) < need:
+            raise SystemExit(
+                f"Only {len(books[name])} verified openings assembled for '{name}' (< {need} needed; total ok={len(ok)}); "
+                "increase --opengen or --dadian-dots."
+            )
     meta = {
         "engine": "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread",
         "nodes": [args.nodes1, args.nodes2],
@@ -523,21 +684,32 @@ def main() -> int:
         "rapfi_eval_perspective": "black",
         "builder": "scripts/openings/build_books.py",
         "seed": args.seed,
+        "preserve_existing": args.preserve_existing,
     }
     common = (
         "Balanced 15x15 freestyle openings from public sources (Gomocup tournament openings, Swap1 balance points, "
-        "26 standard openings + balanced 5th-move dots, Rapfi deep-search set, Rapfi opengen filler), each verified "
+        "26 standard openings + balanced 5th-move dots, Rapfi deep-search set, stratified Rapfi opengen filler), each verified "
         f"by Rapfi Mix9SVQ at {args.nodes1:,} and {args.nodes2:,} nodes within +/-{args.window} (drift <= {args.drift}). "
         "D4-deduplicated and disjoint across books."
     )
-    out_dir = REPO / "bench" / "openings"
-    write_book(out_dir / "stc_tune_256.json", "stc", books["stc"], "STC SPRT + SPSA tuning book. " + common, meta)
-    write_book(out_dir / "ltc_validate_256.json", "ltc", books["ltc"], "HELD-OUT LTC / simplify validation book (never tune on it). " + common, meta)
-    args.private_out.parent.mkdir(parents=True, exist_ok=True)
-    write_book(args.private_out, "private-blind", books["private"], "Maintainer-only blind review book (keep outside git). " + common, meta)
+    if args.stc > 0:
+        write_book(out_dir / "stc_tune_256.json", "stc", books["stc"], "STC SPRT + SPSA tuning book. " + common, meta)
+    if args.ltc > 0:
+        write_book(out_dir / "ltc_validate_256.json", "ltc", books["ltc"], "HELD-OUT LTC / simplify validation book (never tune on it). " + common, meta)
+    if args.private > 0:
+        args.private_out.parent.mkdir(parents=True, exist_ok=True)
+        write_book(args.private_out, "private-blind", books["private"], "Maintainer-only blind review book (keep outside git). " + common, meta)
     for name, items in books.items():
-        print(f"[book] {name}: {len(items)} openings " + json.dumps({k: sum(c['category'] == k for c in items) for k in priority}))
-    digest = hashlib.sha256(json.dumps([[c["moves"] for c in books[n]] for n in sizes]).encode()).hexdigest()[:12]
+        if not items:
+            continue
+        ev2 = [c["eval"][1] for c in items]
+        mean_ev = sum(ev2) / len(ev2)
+        ply_bands = {b: sum(_ply_band(c["moves"]) == b for c in items) for b in ("short", "mid", "deep")}
+        print(
+            f"[book] {name}: {len(items)} openings mean_e2={mean_ev:+.2f} ply={ply_bands} "
+            + json.dumps({k: sum(c['category'] == k for c in items) for k in priority})
+        )
+    digest = hashlib.sha256(json.dumps([[c["moves"] for c in books[n]] for n in sizes if books[n]]).encode()).hexdigest()[:12]
     print(f"[done] books written (content digest {digest})")
     return 0
 
