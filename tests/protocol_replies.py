@@ -246,6 +246,83 @@ def check_hugepages_regressions(engine, weight):
                     proc.kill()
 
 
+def check_database_protocol(engine_path: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        db_path = Path(directory) / "uci_test.db"
+        proc = subprocess.Popen(
+            [engine_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            def send(cmd: str) -> None:
+                proc.stdin.write((cmd + "\n").encode("ascii"))
+                proc.stdin.flush()
+
+            def receive(prefix: bytes) -> bytes:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise AssertionError(f"EOF waiting for {prefix!r}")
+                    if line.startswith(prefix):
+                        return line
+
+            send("uci")
+            seen_db_opt = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError("EOF waiting for uciok")
+                if b"option name DatabaseFile" in line:
+                    seen_db_opt = True
+                if line.strip() == b"uciok":
+                    break
+            if not seen_db_opt:
+                raise AssertionError("DatabaseFile option missing from uci output")
+
+            send(f"setoption name DatabaseFile value {db_path}")
+            send("position startpos moves 7,7 8,8 2,2")
+            send("dbput label ! value 77 depth 6 bound exact text forced test")
+            receive(b"info string db put ok")
+            send("dbquery")
+            hit = receive(b"info string db hit")
+            if b"label !" not in hit or b"value 77" not in hit or b"text forced test" not in hit:
+                raise AssertionError(f"unexpected dbquery reply: {hit!r}")
+
+            send("dbsave")
+            receive(b"info string db saved")
+            if not db_path.is_file():
+                raise AssertionError("dbsave did not create database file")
+
+            # Verify child query & root forced move playout from parent position.
+            send("position startpos moves 7,7 8,8")
+            send("dbchildren")
+            child = receive(b"info string dbchild ")
+            if b"2,2" not in child or b"label !" not in child:
+                raise AssertionError(f"unexpected dbchildren reply: {child!r}")
+            receive(b"info string dbchildren count 1")
+
+            send("go depth 4")
+            bm = receive(b"bestmove ").strip()
+            if bm != b"bestmove 2,2":
+                raise AssertionError(f"expected forced DB bestmove 2,2, got {bm!r}")
+
+            send("position startpos moves 7,7 8,8 2,2")
+            send("dbdel")
+            receive(b"info string db del removed")
+            send("dbquery")
+            receive(b"info string db miss")
+
+            send("quit")
+            if proc.wait() != 0:
+                raise AssertionError(f"engine exit {proc.returncode} in check_database_protocol")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -257,5 +334,6 @@ if __name__ == "__main__":
                 raise AssertionError("engine accepted a missing weight")
     else:
         check(*sys.argv[1:])
+        check_database_protocol(sys.argv[1])
         if len(sys.argv) >= 3 and sys.argv[2]:
             check_hugepages_regressions(sys.argv[1], sys.argv[2])

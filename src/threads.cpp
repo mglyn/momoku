@@ -164,6 +164,14 @@ void ThreadPool::clear() {
 	main_manager()->bestPreviousScore = VALUE_INFINITE;
 }
 
+void ThreadPool::set_database(Database::YXDBStorage* db) {
+	if (threads.empty())
+		return;
+	wait_for_search_finished();
+	for (auto&& th : threads)
+		th->worker->dbClient.attach(db);
+}
+
 void ThreadPool::run_on_thread(size_t threadId, std::function<void()> f) {
 	assert(threads.size() > threadId);
 	threads[threadId]->run_custom_job(std::move(f));

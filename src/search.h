@@ -20,6 +20,7 @@
 #define SEARCH
 
 #include "common.h"
+#include "database.h"
 #include "history.h"
 #include "move.h"
 #include "position.h"
@@ -48,6 +49,7 @@ struct Stack {
 	Value staticEval;
 	bool ttPv;
 	Square excludedMove = Square::NONE;
+	bool dbChildWritten = false;
 	FType moveFT[2];
 };
 
@@ -104,9 +106,11 @@ struct SharedState {
 	const Options& options;
 	ThreadPool& threads;
 	TranspositionTable& tt;
+	Database::YXDBStorage* db = nullptr;
 
-	SharedState(const Options& options, ThreadPool& threads, TranspositionTable& tt)
-		: options(options), threads(threads), tt(tt) {}
+	SharedState(const Options& options, ThreadPool& threads, TranspositionTable& tt,
+				Database::YXDBStorage* db = nullptr)
+		: options(options), threads(threads), tt(tt), db(db) {}
 };
 
 struct InfoShort {
@@ -243,6 +247,8 @@ class Worker {
 
 	MainHistory mainHistory;
 	CounterMoveHistory counterMoveHistory;
+	Database::DBClient dbClient;
+	Database::SearchConfig dbConfig;
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,

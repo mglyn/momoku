@@ -106,6 +106,7 @@ class ThreadPool {
 	size_t num_threads() const;
 	void clear();
 	void set(SharedState, const SearchManager::UpdateContext&);
+	void set_database(Database::YXDBStorage* db);
 
 	SearchManager* main_manager() const;
 	Thread* main_thread() const {

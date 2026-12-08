@@ -173,11 +173,19 @@ void updatePV(Square* pv, Square sq, Square* childPV) {
 Worker::Worker(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t threadId)
 	: // Unpack the SharedState struct into member variables
 	  threadIdx(threadId), manager(std::move(sm)), options(sharedState.options), threads(sharedState.threads),
-	  tt(sharedState.tt) {
+	  tt(sharedState.tt), dbClient(sharedState.db) {
 	clear();
 }
 
 void Worker::start_searching() {
+	auto refreshDbConfig = [&]() {
+		dbConfig.readonly = options["DatabaseReadonly"] != 0;
+		dbConfig.queryPly = static_cast<int>(options["DatabaseQueryPly"]);
+		dbConfig.writePly = static_cast<int>(options["DatabaseWritePly"]);
+		dbConfig.writeMinDepth = static_cast<int>(options["DatabaseWriteMinDepth"]);
+		dbClient.clear_cache();
+	};
+	refreshDbConfig();
 
 	// Non-main threads go directly to iterative_deepening()
 	if (!is_mainthread()) {
@@ -198,6 +206,61 @@ void Worker::start_searching() {
 		main_manager()->updates.onUpdateFull({1, VALUE_ZERO, 1, 1, {}, 0, 0, 0, opening.pv});
 		main_manager()->updates.onBestmove(rootMoves);
 		return;
+	}
+
+	Square dbWinMove = Square::NONE;
+	Value dbWinValue = -VALUE_INFINITE;
+	int dbWinDepth = 0;
+
+	if (dbClient.attached() && !rootMoves.empty()) {
+		const auto childRecords = dbClient.query_children(rootPos);
+		Square forceMove = Square::NONE;
+		Value forceValue = -VALUE_INFINITE;
+		std::vector<Square> blockedMoves;
+
+		for (const auto& [sq, rec] : childRecords) {
+			const Database::DBLabel lbl = Database::normalize_label(rec.label);
+			if (lbl == Database::LABEL_BLOCKMOVE) {
+				blockedMoves.push_back(sq);
+			} else if (lbl == Database::LABEL_FORCEMOVE) {
+				const Value v = Database::value_from_db(rec.value, 0);
+				if (forceMove == Square::NONE || v > forceValue) {
+					forceMove = sq;
+					forceValue = v;
+				}
+			} else if (lbl == Database::LABEL_WIN) {
+				// Child LABEL_WIN means the side that moved to reach the child (us) wins.
+				const Value childEval = Database::value_from_db(rec.value, 1);
+				const Value ourValue = std::max(-childEval, mate_in(MAX_PLY - 1));
+				if (dbWinMove == Square::NONE || ourValue > dbWinValue) {
+					dbWinMove = sq;
+					dbWinValue = ourValue;
+					dbWinDepth = std::max(1, Database::db_ply_to_depth(rec.depth()));
+				}
+			}
+		}
+
+		if (forceMove != Square::NONE && !limits.swapable) {
+			rootMoves.assign(1, RootMove(forceMove));
+			RootMove& forced = rootMoves.front();
+			forced.score = forced.previousScore = forced.averageScore = forced.uciScore = forceValue;
+			main_manager()->bestPreviousScore = forceValue;
+			main_manager()->bestPreviousAverageScore = forceValue;
+			main_manager()->updates.onUpdateFull({1, forceValue, 1, 1, {}, 0, 0, 0, forced.pv});
+			main_manager()->updates.onBestmove(rootMoves);
+			return;
+		}
+
+		if (!blockedMoves.empty()) {
+			std::vector<RootMove> filtered;
+			filtered.reserve(rootMoves.size());
+			for (const RootMove& rm : rootMoves) {
+				if (std::find(blockedMoves.begin(), blockedMoves.end(), rm.pv[0]) == blockedMoves.end())
+					filtered.push_back(rm);
+			}
+			if (!filtered.empty())
+				rootMoves.swap(filtered);
+		}
 	}
 
 	if (rootMoves.empty()) {
@@ -226,8 +289,24 @@ void Worker::start_searching() {
 
 	Worker* bestThread = this;
 
-	if (int(options["MultiPV"]) == 1 && rootMoves[0].pv[0] != Square::NONE)
+	if (int(options["MultiPV"]) == 1 && rootMoves[0].pv[0] != Square::NONE &&
+		(!dbClient.attached() || dbConfig.readonly))
 		bestThread = threads.get_best_thread()->worker.get();
+
+	if (dbWinMove != Square::NONE && !bestThread->rootMoves.empty() &&
+		bestThread->rootMoves[0].score < VALUE_MATE_IN_MAX_PLY) {
+		auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
+		if (it != bestThread->rootMoves.end()) {
+			it->score = it->uciScore = dbWinValue;
+			std::stable_sort(bestThread->rootMoves.begin(), bestThread->rootMoves.end());
+		} else {
+			RootMove winMove(dbWinMove);
+			winMove.score = winMove.previousScore = winMove.averageScore = winMove.uciScore = dbWinValue;
+			bestThread->rootMoves.insert(bestThread->rootMoves.begin(), std::move(winMove));
+		}
+		bestThread->completedDepth = std::max(bestThread->completedDepth, dbWinDepth);
+		bestThread->completedRootScore = dbWinValue;
+	}
 
 	main_manager()->bestPreviousScore = bestThread->rootMoves[0].score;
 	main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
@@ -496,6 +575,9 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + st.cntT[TH4][op];
 	bestValue = -VALUE_INFINITE;
+	ss->dbChildWritten = false;
+	bool dbHit = false;
+	Database::DBRecord dbRecord;
 	// A null-window probe can return before visiting children. Never retain a
 	// previous sibling's PV in this reusable stack frame.
 	if (excludedMove == Square::NONE)
@@ -588,6 +670,67 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		}
 
 		return ttData.value;
+	}
+
+	// Step 4b. Database lookup at shallow plies (no-op when no database is loaded)
+	if (dbClient.attached()) {
+		const int queryInc =
+			rootDepth / std::max(1, PvNode ? dbConfig.queryPvIterPerPly : dbConfig.queryNonPvIterPerPly);
+		const int maxQueryPly = dbConfig.queryPly + queryInc;
+		if (ss->ply <= maxQueryPly && dbClient.query(pos, dbRecord)) {
+			dbHit = true;
+			Value dbValue = Database::value_from_db(dbRecord.value, ss->ply);
+			Bound dbBound = dbRecord.bound();
+			Bound dbLabelBound = BOUND_NONE;
+			bool tryCut = true;
+
+			switch (Database::normalize_label(dbRecord.label)) {
+			case Database::LABEL_NULL:
+				tryCut = false;
+				break;
+			case Database::LABEL_BLOCKMOVE:
+				if (!rootNode)
+					return mate_in(ss->ply);
+				tryCut = false;
+				break;
+			case Database::LABEL_WIN: // Opponent (who played to reach this position) wins -> side-to-move loses
+				dbValue = std::min(dbValue, mated_in(MAX_PLY - 1));
+				if (dbBound != BOUND_EXACT)
+					dbBound = BOUND_UPPER;
+				dbLabelBound = BOUND_UPPER;
+				break;
+			case Database::LABEL_LOSE: // Opponent loses -> side-to-move wins
+				dbValue = std::max(dbValue, mate_in(MAX_PLY - 1));
+				if (dbBound != BOUND_EXACT)
+					dbBound = BOUND_LOWER;
+				dbLabelBound = BOUND_LOWER;
+				break;
+			case Database::LABEL_DRAW:
+				dbValue = VALUE_DRAW;
+				dbBound = BOUND_EXACT;
+				dbLabelBound = BOUND_EXACT;
+				break;
+			default:
+				break;
+			}
+
+			if (tryCut && !rootNode) {
+				const Depth dbDepth = Database::db_ply_to_depth(dbRecord.depth());
+				const bool dbCut =
+					dbDepth >= depth && (dbValue >= beta ? (dbBound & BOUND_LOWER) : (dbBound & BOUND_UPPER));
+				if ((!PvNode && dbCut) || (dbLabelBound == BOUND_LOWER && dbValue >= beta) ||
+					(dbLabelBound == BOUND_UPPER && dbValue <= alpha) || dbLabelBound == BOUND_EXACT) {
+					ttWriter.write(posKey, value_to_tt(dbValue, ss->ply), ss->ttPv, dbBound,
+								   dbLabelBound == BOUND_EXACT ? MAX_PLY - 1 : std::min<Depth>(dbDepth, MAX_PLY - 1),
+								   Square::NONE, VALUE_NONE, tt.generation());
+					return dbValue;
+				}
+				if (PvNode && (dbCut || dbLabelBound != BOUND_NONE)) {
+					alpha = -VALUE_INFINITE;
+					beta = VALUE_INFINITE;
+				}
+			}
+		}
 	}
 
 	// Step 5. Static evaluation of the position
@@ -901,12 +1044,54 @@ moves_loop:
 
 	// Write gathered information in transposition table. Note that the
 	// static evaluation is saved as it was before correction history.
+	const Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx))
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
-					   bestValue >= beta	? BOUND_LOWER
-					   : PvNode && bestMove ? BOUND_EXACT
-											: BOUND_UPPER,
-					   depth, bestMove, ss->staticEval, tt.generation());
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ss->staticEval,
+					   tt.generation());
+
+	// Record search result into attached writable database (no-op when disabled or readonly).
+	if (dbClient.attached() && !dbConfig.readonly && !threads.stop.load(std::memory_order_relaxed) &&
+		!(rootNode && thisThread->pvIdx)) {
+		if (excludedMove != Square::NONE) {
+			if (ss->dbChildWritten && !dbHit) {
+				Database::DBRecord nullRec{};
+				nullRec.label = Database::LABEL_NULL;
+				if (dbClient.save(pos, nullRec, dbConfig.overwriteRule) && ss->ply > 0 && dbConfig.mandatoryParentWrite)
+					(ss - 1)->dbChildWritten = true;
+			}
+		} else {
+			const bool exact = PvNode && bound == BOUND_EXACT;
+			const bool isWin = is_win(bestValue) && (bound & BOUND_LOWER);
+			const bool isLoss = is_loss(bestValue) && (bound & BOUND_UPPER);
+			bool shouldWrite = ss->dbChildWritten;
+
+			if (!shouldWrite && (isWin || isLoss)) {
+				const int mateStep = isWin ? std::max(0, VALUE_MATE - bestValue - ss->ply)
+										   : std::max(0, VALUE_MATE + bestValue - ss->ply);
+				if ((ss->ply <= dbConfig.mateWritePly && mateStep >= dbConfig.mateWriteMinStep) || dbHit)
+					shouldWrite = true;
+			} else if (!shouldWrite) {
+				if ((rootNode && depth >= dbConfig.writeMinDepth) ||
+					(ss->ply <= dbConfig.writePly && depth >= dbConfig.writeMinDepth &&
+					 std::abs(bestValue) <= dbConfig.writeValueRange &&
+					 (exact || bound == BOUND_UPPER || bound == BOUND_LOWER))) {
+					shouldWrite = true;
+				}
+			}
+
+			if (shouldWrite) {
+				Database::DBRecord newRec;
+				newRec.label = isWin													   ? Database::LABEL_LOSE
+							   : isLoss													   ? Database::LABEL_WIN
+							   : (dbHit && !Database::is_determined_label(dbRecord.label)) ? dbRecord.label
+																						   : Database::LABEL_NONE;
+				newRec.value = Database::value_to_db(bestValue, ss->ply);
+				newRec.set_depth_bound(Database::depth_to_db_ply(depth), bound);
+				if (dbClient.save(pos, newRec, dbConfig.overwriteRule) && ss->ply > 0 && dbConfig.mandatoryParentWrite)
+					(ss - 1)->dbChildWritten = true;
+			}
+		}
+	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
 
