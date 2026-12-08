@@ -576,6 +576,50 @@ class MatchIntegrityTests(unittest.TestCase):
                     self.assertEqual(replay["status"], "fail")
                     self.assertIn("logged end 'draw_adjudicated_score', replayed 'draw_adjudicated_ply'", replay["detail"])
 
+    def test_legacy_header_binds_draw_rules_for_rejudge_and_replay(self):
+        dump = json.dump
+
+        def write_old_header(meta, stream, **kwargs):
+            header = dict(meta)
+            del header["draw_adjudication"]
+            dump(header, stream, **kwargs)
+
+        with patch.object(mt.json, "dump", side_effect=write_old_header):
+            rc, out = self.match("legacy-header", winning_pair, "--max-pairs", "1", "--no-draw-adjudication")
+        self.assertEqual(rc, 0)
+        meta, pairs, final = mt.load_match_dir(out)
+        legacy = dict(meta)
+        del legacy["draw_adjudication"]
+        changed = dict(meta, draw_adjudication=dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=1, max_ply=1))
+        for report, status in ((legacy, "PASS"), (meta, "PASS"), (changed, "FAIL")):
+            with self.subTest(rule=report.get("draw_adjudication"), field_present="draw_adjudication" in report):
+                with patch.object(mt, "load_match_dir", return_value=(report, pairs, final)), \
+                     patch.object(mt, "_replay_one", side_effect=lambda game, *args: (game["moves"], game["end"])) as replay:
+                    audit = mt.audit_match_dir(out, replay=2)
+                self.assertEqual(audit["status"], status)
+                checks = {c["name"]: c for c in audit["checks"]}
+                self.assertEqual(checks["game_rejudge"]["status"], "pass")  # Both games legally continued past ply 1.
+                self.assertEqual(replay.call_count, 2)
+                self.assertTrue(all(call.args[-1] is None for call in replay.call_args_list))
+                if status == "FAIL":
+                    self.assertIn("draw_adjudication", checks["run_integrity"]["detail"])
+
+    def test_spsa_ltc_command_preserves_draw_opt_out(self):
+        param = dict(name="RazorBase", category="pruning", default=48, min=1, max=100, step=1)
+        out = self.root / "spsa"
+        for flags in ([], ["--no-draw-adjudication"]):
+            with self.subTest(flags=flags):
+                args = self.parser.parse_args(["spsa", "--engine", "test-engine", "--openings", str(self.book),
+                                               "--params", "RazorBase", "--workers", "1", "--iterations", "1",
+                                               "--pairs-per-iter", "1", "--no-nnue", "--output", str(out), *flags])
+                with patch.object(mt, "query_tuneparams", return_value=[param]), \
+                     patch.object(mt, "play_opening_pair", side_effect=winning_pair), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mt.cmd_spsa(args), 0)
+                summary = json.loads((out / "best_params.json").read_text())
+                command = summary["validate_ltc_command"]
+                self.assertEqual("--no-draw-adjudication" in command.split(), bool(flags))
+                self.assertEqual(summary["draw_adjudication"], mt.resolve_draw_adjudication(args))
+
     def test_invalid_draw_config_writes_failed_audit_without_replay(self):
         rc, out = self.match("invalid-draw-config", winning_pair, "--max-pairs", "1")
         self.assertEqual(rc, 0)
