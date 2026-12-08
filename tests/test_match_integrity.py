@@ -479,12 +479,13 @@ class MatchIntegrityTests(unittest.TestCase):
         moves = ["0,0", "1,1"]
         cfg = dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=2, consec_plies=2)
         exact = {"score": 0, "bound": None}
-        game = dict(moves=moves, end="draw_adjudicated_score", winner=None, search=[exact, exact])
+        search = [dict(exact, pv=[move]) for move in moves]
+        game = dict(moves=moves, end="draw_adjudicated_score", winner=None, search=search)
         self.assertEqual(mt.rejudge_game(game, [], cfg), (None, []))
-        for bad in ({"score": 0}, {"bound": None}, dict(exact, score="0"), dict(exact, score=False),
-                    dict(exact, bound="exact"), dict(exact, pv=["2,2"])):
+        for bad in ({"score": 0}, {"bound": None}, dict(search[1], score="0"), dict(search[1], score=False),
+                    dict(search[1], bound="exact"), exact, dict(exact, pv=[]), dict(exact, pv=["2,2"])):
             with self.subTest(entry=bad):
-                _, problems = mt.rejudge_game(dict(game, search=[exact, bad]), [], cfg)
+                _, problems = mt.rejudge_game(dict(game, search=[search[0], bad]), [], cfg)
                 self.assertTrue(any("ply 2:" in p for p in problems))
 
         def bad_pair(idx, opening, *unused):
@@ -500,6 +501,49 @@ class MatchIntegrityTests(unittest.TestCase):
         detail = next(c["detail"] for c in audit["checks"] if c["name"] == "game_rejudge")
         for color in ("black", "white"):
             self.assertIn(f"pair 0 game_cand_{color}: ply 1:", detail)
+
+    def test_replay_checks_draw_reason_when_moves_match(self):
+        move = "7,7"
+        recorded = dict(end="draw_adjudicated_score", winner=None, plies=1, opening_plies=0, moves=[move],
+                        search=[dict(score=0, bound=None, pv=[move], nodes=1, ms=1)])
+
+        def draw_pair(idx, opening, *unused):
+            return dict(pair_idx=idx, opening_id=opening["id"], opening_moves=[], pair_bin=2,
+                        cand_wins=0, draws=2, cand_losses=0, game_cand_black=recorded, game_cand_white=recorded)
+
+        rc, out = self.match("replay-draw", draw_pair, "--max-pairs", "1", "--draw-min-ply", "1",
+                             "--draw-max-ply", "1", "--draw-consec-plies", "1")
+        self.assertEqual(rc, 0)
+        for end, expected in (("draw_adjudicated_score", "PASS"), ("draw_adjudicated_ply", "FAIL")):
+            with self.subTest(end=end), patch.object(mt, "play_single_game", return_value=dict(recorded, end=end)):
+                audit = mt.audit_match_dir(out, replay=2)
+                self.assertEqual(audit["status"], expected, audit["checks"])
+                self.assertEqual(audit["games_replayed"], 2)
+                if expected == "FAIL":
+                    replay = next(c for c in audit["checks"] if c["name"] == "determinism_replay")
+                    self.assertEqual(replay["status"], "fail")
+                    self.assertIn("logged end 'draw_adjudicated_score', replayed 'draw_adjudicated_ply'", replay["detail"])
+
+    def test_invalid_draw_config_writes_failed_audit_without_replay(self):
+        rc, out = self.match("invalid-draw-config", winning_pair, "--max-pairs", "1")
+        self.assertEqual(rc, 0)
+        meta, pairs, final = mt.load_match_dir(out)
+        args = self.parser.parse_args(["verify-games", "--dir", str(out), "--replay", "2"])
+        missing = dict(meta["draw_adjudication"])
+        del missing["max_cp"]
+        for bad in (missing, dict(missing, max_cp=0.5), dict(missing, max_cp=True)):
+            with self.subTest(config=bad):
+                broken = dict(meta, draw_adjudication=bad)
+                with patch.object(mt, "load_match_dir", return_value=(broken, pairs, final)), \
+                     patch.object(mt, "_replay_one") as replay, contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mt.cmd_verify_games(args), 1)
+                    replay.assert_not_called()
+                audit = json.loads((out / "audit.json").read_text())
+                self.assertEqual(audit["status"], "FAIL")
+                self.assertEqual(audit["games_replayed"], 0)
+                checks = {c["name"]: c for c in audit["checks"]}
+                self.assertIn("max_cp", checks["game_rejudge"]["detail"])
+                self.assertEqual(checks["determinism_replay"]["status"], "skip")
 
     def test_draw_adjudication_score_ply_rejudge_and_gate_guardrails(self):
         # Generate a legal non-winning move sequence (alternating rows with gaps so no five forms).
@@ -519,9 +563,10 @@ class MatchIntegrityTests(unittest.TestCase):
 
         # 1. Valid score-adjudicated draw at ply 12 (bounded score resets streak, then 4 exact |score| <= 20).
         moves12 = non_winning_moves(12)
-        search12 = [{"ms": 1, "nodes": 1, "score": 50, "bound": None, "pv": []} for _ in range(7)]
-        search12.append({"ms": 1, "nodes": 1, "score": 0, "bound": "u", "pv": []})  # bound must NOT count
-        search12.extend({"ms": 1, "nodes": 1, "score": s, "bound": None, "pv": []} for s in (20, -20, 0, 5))
+        scores = [50] * 7 + [0, 20, -20, 0, 5]
+        search12 = [{"ms": 1, "nodes": 1, "score": score, "bound": None, "pv": [move]}
+                    for move, score in zip(moves12, scores)]
+        search12[7]["bound"] = "u"  # This score must not count.
         game_score = {
             "end": "draw_adjudicated_score",
             "winner": None,
@@ -552,14 +597,14 @@ class MatchIntegrityTests(unittest.TestCase):
             "opening_plies": 0,
             "plies": 14,
             "moves": moves14,
-            "search": search12 + [{"ms": 1, "nodes": 1, "score": 0, "bound": None, "pv": []} for _ in range(2)],
+            "search": search12 + [{"ms": 1, "nodes": 1, "score": 0, "bound": None, "pv": [move]} for move in moves14[12:]],
         }
         _, probs_cont = mt.rejudge_game(continued, [], draw_adj=adj)
         self.assertTrue(any("continued" in p for p in probs_cont))
 
         # 2. Valid hard-cap ply draw at max_ply=20 when scores stay outside max_cp.
         moves20 = non_winning_moves(20)
-        search20 = [{"ms": 1, "nodes": 1, "score": 45, "bound": None, "pv": []} for _ in range(20)]
+        search20 = [{"ms": 1, "nodes": 1, "score": 45, "bound": None, "pv": [move]} for move in moves20]
         game_ply = {
             "end": "draw_adjudicated_ply",
             "winner": None,
