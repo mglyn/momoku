@@ -33,7 +33,7 @@ class TimeManagement {
   public:
 	// Splits the remaining clock (`go btime/wtime/binc/winc`) into a soft per-move
 	// target (optimum) and a hard cap (maximum). No-op without a clock.
-	void init(const LimitsType& limits, Piece us, const SearchParams& params);
+	void init(const LimitsType& limits, Piece us, const SearchParams& params, int ply = 0);
 
 	TimePoint optimum() const;
 	TimePoint maximum() const;

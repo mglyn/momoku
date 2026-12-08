@@ -700,6 +700,18 @@ void test_clock_time_management_budget() {
 	tm.init(stc, P2, params);
 	check(tm.optimum() >= 200 && tm.optimum() <= 1'500, "10+0.1 should target a few hundred ms per move");
 
+	// Ply-aware phase scaling: early/midgame should invest more clock than late endgame
+	// while staying strictly bounded within [1, maximum()].
+	TimeManagement tmEarly, tmMid, tmLate;
+	tmEarly.init(stc, P2, params, 10);
+	tmMid.init(stc, P2, params, 52);
+	tmLate.init(stc, P2, params, 110);
+	check(tmEarly.optimum() > tmMid.optimum() && tmMid.optimum() > tmLate.optimum(),
+		  "ply-aware time management must invest more time in early/midgame than late endgame");
+	check(tmEarly.optimum() >= 1 && tmEarly.optimum() <= tmEarly.maximum() && tmLate.optimum() >= 1 &&
+			  tmLate.optimum() <= tmLate.maximum(),
+		  "ply-aware clock targets must stay within [1, maximum()]");
+
 	LimitsType noClock;
 	noClock.movetime = 500;
 	tm.init(noClock, P1, params);

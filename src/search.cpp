@@ -185,7 +185,7 @@ void Worker::start_searching() {
 		return;
 	}
 
-	main_manager()->tm.init(limits, rootPos.side_to_move(), params);
+	main_manager()->tm.init(limits, rootPos.side_to_move(), params, rootPos.cntMove());
 	tt.new_search();
 
 	if (rootPos.cntMove() == 0 && limits.swap1) {
@@ -279,6 +279,8 @@ void Worker::iterative_deepening() {
 	int alpha, beta;
 	int bestValue = -VALUE_INFINITE;
 	double totBestMoveChanges = 0;
+	int lastBestMoveDepth = 0;
+	double timeReduction = 1.0;
 	int delta;
 
 	// Allocate sentinels around the real search stack. Root search reads
@@ -424,6 +426,7 @@ void Worker::iterative_deepening() {
 		} else if (rootMoves[0].pv[0] != lastBestPV[0]) {
 			lastBestPV = rootMoves[0].pv;
 			lastBestScore = rootMoves[0].score;
+			lastBestMoveDepth = rootDepth;
 		}
 
 		if (!mainThread)
@@ -440,13 +443,45 @@ void Worker::iterative_deepening() {
 			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && completedDepth >= 1;
 			const bool provenWin =
 				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
-			const bool softTimeUp = limits.use_time_management() &&
-									elapsed_time() > main_manager()->tm.optimum() * params.timeIterStopPct / 100;
+			bool softTimeUp = false;
+			if (limits.use_time_management()) {
+				double fallingEval = 1.0;
+				const Value curScore = rootMoves[0].score;
+				if (mainThread->bestPreviousScore != VALUE_INFINITE && !is_decisive(curScore) &&
+					!is_decisive(mainThread->bestPreviousScore)) {
+					const double avgPrev = mainThread->bestPreviousAverageScore != VALUE_INFINITE
+											   ? double(mainThread->bestPreviousAverageScore)
+											   : double(mainThread->bestPreviousScore);
+					const double drop = 0.65 * (mainThread->bestPreviousScore - curScore) + 0.35 * (avgPrev - curScore);
+					fallingEval = std::clamp(1.0 + drop * 0.006, 0.55, 1.65);
+				}
+				const int stableDepth = std::max(0, rootDepth - lastBestMoveDepth);
+				timeReduction = 1.0 + 0.030 * std::min(stableDepth, 12);
+				const double reduction =
+					std::clamp(std::sqrt(std::max(1.0, mainThread->previousTimeReduction)) / timeReduction, 0.72, 1.35);
+				const double avgChanges = totBestMoveChanges / double(threads.size());
+				const double instability = std::clamp(1.0 + 1.5 * avgChanges, 1.0, 2.5);
+				double effortScale = 1.0;
+				const uint64_t totNodes = threads.nodes_searched();
+				if (completedDepth >= 6 && totNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(totNodes) &&
+					stableDepth >= 4)
+					effortScale = 0.85;
+				// Center softTarget around 1.20x of the legacy 60% stop threshold (~72% of optimum)
+				// so dynamic reallocation uses the full clock instead of leaving ~48% unused.
+				const double dynamicFactor = 1.20 * fallingEval * instability * reduction * effortScale;
+				const TimePoint softTarget =
+					std::clamp<TimePoint>(static_cast<TimePoint>(double(mainThread->tm.optimum()) *
+																 (params.timeIterStopPct / 100.0) * dynamicFactor),
+										  TimePoint(1), mainThread->tm.maximum());
+				softTimeUp = elapsed_time() > softTarget;
+			}
 			if (singleForcedMove || provenWin || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
 				(limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}
 	}
+	if (mainThread && limits.use_time_management())
+		mainThread->previousTimeReduction = timeReduction;
 }
 
 // Reset histories, usually before a new game
