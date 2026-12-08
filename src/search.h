@@ -159,6 +159,7 @@ class SearchManager final : public ISearchManager {
 
 	Value bestPreviousScore;
 	Value bestPreviousAverageScore;
+	double previousTimeReduction = 1.0;
 
 	size_t id;
 
