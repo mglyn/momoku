@@ -10,14 +10,17 @@ from __future__ import annotations
 import json
 import math
 import sys
+import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import momoku_tune as mt  # noqa: E402
+from openings import build_books as bb  # noqa: E402
 
 
 def d4_canonical(moves: list[tuple[int, int]], n: int = 15):
@@ -146,14 +149,90 @@ class TestMomokuTune(unittest.TestCase):
         )
 
     def test_build_books_reuses_evals_only_on_matching_verification_budget(self):
-        sys.path.insert(0, str(REPO_ROOT / "scripts" / "openings"))
-        import build_books as bb
+        verifier = {"executable_sha256": "a", "config_sha256": "b", "model_sha256": ["c"]}
+        nodes = [1_000_000, 4_000_000]
+        matching = {"verifier": verifier, "nodes": nodes}
+        self.assertTrue(bb.verification_matches(matching, verifier, nodes))
+        self.assertFalse(bb.verification_matches(matching, verifier, [2_000_000, 8_000_000]))
+        self.assertFalse(bb.verification_matches({"engine": "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread", "nodes": nodes}, verifier, nodes))
+        self.assertFalse(bb.verification_matches({"verifier": None, "nodes": nodes}, None, nodes))
 
-        matching = {"engine": bb.DEFAULT_ENGINE_ID, "nodes": [1_000_000, 4_000_000]}
-        self.assertTrue(bb.verification_matches(matching, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
-        self.assertFalse(bb.verification_matches(matching, bb.DEFAULT_ENGINE_ID, [2_000_000, 8_000_000]))
-        self.assertFalse(bb.verification_matches({"engine": "other", "nodes": [1_000_000, 4_000_000]}, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
-        self.assertFalse(bb.verification_matches(None, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
+    @unittest.skipIf(bb.tomllib is None, "TOML parser unavailable")
+    def test_build_books_invalidates_book_and_work_scores(self):
+        with tempfile.TemporaryDirectory() as dirname, ExitStack() as patches:
+            root = Path(dirname)
+            books, work, run = root / "bench/openings", root / "cache", root / "run"
+            books.mkdir(parents=True)
+            work.mkdir()
+            run.mkdir()
+            exe = root / "rapfi"
+            exe.write_bytes(b"engine A")
+            config = run / "config.toml"
+            config.write_text('[[model.evaluator.weights]]\nweight_file = "net"\n', encoding="utf-8")
+            weight = run / "net"
+            weight.write_bytes(b"weight A")
+            for name in ("dadian_f8_d10.json", "opengen_0.json"):
+                (work / name).write_text("[]", encoding="utf-8")
+            item = {"moves": [(7, 7)], "category": "gomocup", "source": "fixture"}
+            patches.enter_context(patch.object(bb, "REPO", root))
+            patches.enter_context(patch.object(bb, "gomocup_candidates", return_value=[item]))
+            patches.enter_context(patch.object(bb, "json_candidates", return_value=[]))
+            patches.enter_context(patch.object(bb, "swap1_scan_candidates", return_value=[]))
+            patches.enter_context(patch("builtins.print"))
+            pool = patches.enter_context(patch.object(bb, "RapfiPool"))
+            engine = Mock()
+            pool.return_value.run.side_effect = lambda fn, items, label: [fn(engine, c) for c in items]
+            argv = ["build_books.py", "--rapfi", str(exe), "--rapfi-dir", str(run), "--work", str(work),
+                    "--opengen", "0", "--stc", "1", "--ltc", "0"]
+            patches.enter_context(patch.object(sys, "argv", argv))
+            book = books / "stc_tune_256.json"
+            cache = work / "verified_1000000_4000000.json"
+
+            def build(score, calls):
+                engine.search.reset_mock()
+                engine.search.return_value = (score, (7, 7))
+                self.assertEqual(bb.main(), 0)
+                self.assertEqual(engine.search.call_count, calls)
+                return json.loads(book.read_text(encoding="utf-8"))["openings"][0]["rapfi_eval"]
+
+            self.assertEqual(build(11, 2), [11, 11])
+            self.assertEqual(build(99, 0), [11, 11])
+            weight.write_bytes(b"weight B")  # Both caches contain A.
+            self.assertEqual(build(22, 2), [22, 22])
+            cache.unlink()  # Exercise the preserved-book path alone.
+            config.write_text(config.read_text(encoding="utf-8") + "\n# config B\n", encoding="utf-8")
+            self.assertEqual(build(33, 2), [33, 33])
+            book.unlink()  # Exercise the work cache alone.
+            exe.write_bytes(b"engine B")
+            self.assertEqual(build(44, 2), [44, 44])
+            book.unlink()
+            cache.write_text(json.dumps(json.loads(cache.read_text(encoding="utf-8"))["results"]), encoding="utf-8")
+            self.assertEqual(build(55, 2), [55, 55])
+
+    @unittest.skipIf(bb.tomllib is None, "TOML parser unavailable")
+    def test_verifier_hashes_referenced_models_in_rapfi_lookup_order(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            run = root / "run"
+            run.mkdir()
+            exe = root / "rapfi"
+            exe.write_bytes(b"rapfi")
+            config = '[model]\nbinary_file="classic"\n[[model.evaluator.weights]]\n'
+            config += 'weight_file_black="black"\nweight_file_white="white"\n'
+            (run / "config.toml").write_text(config, encoding="utf-8")
+            models = [root / "black", root / "white", run / "classic"]
+            for path in models:
+                path.write_bytes(b"v1")
+            for path in models:
+                before = bb.verifier_identity(exe, run)
+                path.write_bytes(b"v2")
+                self.assertNotEqual(bb.verifier_identity(exe, run), before, path.name)
+            (run / "black").write_bytes(b"override")
+            before = bb.verifier_identity(exe, run)
+            (root / "black").write_bytes(b"unused")
+            self.assertEqual(bb.verifier_identity(exe, run), before)
+            (run / "black").unlink()
+            self.assertNotEqual(bb.verifier_identity(exe, run), before)
 
     def test_review_verdict_logic(self):
         v, _ = mt.evaluate_review_verdict(["VERSION modified"], None, None)
