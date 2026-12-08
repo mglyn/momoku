@@ -4,8 +4,8 @@ import contextlib
 import io
 import json
 import queue
-import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -646,8 +646,10 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertIn("draw adjudication is disabled", detail)
 
     def test_spsa_ltc_command_preserves_evaluator_with_discoverable_weights(self):
-        weight = self.root / "my weights.bin"
+        weight = self.root / "tuner's weights.bin"
         weight.touch()
+        argv_probe = self.root / "capture arguments.py"
+        argv_probe.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
         param = dict(name="RazorBase", category="pruning", default=48, min=1, max=100, step=1)
         out = self.root / "spsa"
         for flags, expected in ((["--no-nnue"], None), ([], str(weight))):
@@ -656,11 +658,16 @@ class MatchIntegrityTests(unittest.TestCase):
                                                "--params", "RazorBase", "--iterations", "1", "--pairs-per-iter", "1",
                                                "--output", str(out), *flags])
                 with patch.dict(mt.os.environ, MOMOKU_NNUE_WEIGHT=str(weight)), \
+                     patch.object(mt, "__file__", str(argv_probe)), \
                      patch.object(mt, "query_tuneparams", return_value=[param]), \
                      patch.object(mt, "play_opening_pair", side_effect=winning_pair), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(mt.cmd_spsa(args), 0)
                     summary = json.loads((out / "best_params.json").read_text())
-                    match = self.parser.parse_args(shlex.split(summary["validate_ltc_command"])[2:])
+                    command = summary["validate_ltc_command"]
+                    shell = (["powershell", "-NoProfile", "-Command", command + "\nexit $LASTEXITCODE"]
+                             if mt.os.name == "nt" else ["sh", "-c", command])
+                    words = json.loads(subprocess.check_output(shell, cwd=self.root, text=True))
+                    match = self.parser.parse_args(words)
                 self.assertEqual(summary["nnue"], expected)
                 self.assertEqual(match.nnue, expected)
                 self.assertEqual(match.no_nnue, expected is None)
