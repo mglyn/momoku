@@ -2254,8 +2254,11 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         return shlex.quote(str(path))
 
     opt_flags = " ".join(f"--cand-opt {k}={v}" for k, v in best_params.items())
+    interpreter = quote_path(Path(sys.executable))
+    if os.name == "nt":
+        interpreter = "& " + interpreter
     validate_cmd = (
-        f"python3 scripts/momoku_tune.py match --preset ltc --mode clock "
+        f"{interpreter} {quote_path(Path(__file__).resolve())} match --preset ltc --mode clock "
         f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)} {opt_flags}"
     )
     if nnue and not args.no_nnue:
