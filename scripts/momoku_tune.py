@@ -25,6 +25,7 @@ import platform
 import queue
 import random
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -1803,6 +1804,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
     draw_config_error = None
     try:
+        if not ordered and any(record.get("draw_adjudication") is not None for record in (initial, meta)):
+            raise ValueError("legacy match records do not support early draw adjudication")
         draw_adj = normalize_draw_adjudication(meta.get("draw_adjudication"))
         if ordered and final:
             # Re-judge and replay with the rules in force at the start of the match.
@@ -2244,13 +2247,21 @@ def cmd_spsa(args: argparse.Namespace) -> int:
             )
 
     best_params = {p["name"]: int(round(theta[p["name"]])) for p in tuned_defs}
+
+    def quote_path(path: Path) -> str:
+        if os.name == "nt":  # The generated command is pasted into PowerShell.
+            return "'" + str(path).replace("'", "''") + "'"
+        return shlex.quote(str(path))
+
     opt_flags = " ".join(f"--cand-opt {k}={v}" for k, v in best_params.items())
     validate_cmd = (
         f"python3 scripts/momoku_tune.py match --preset ltc --mode clock "
-        f"--base {engine_bin} --cand {engine_bin} {opt_flags}"
+        f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)} {opt_flags}"
     )
     if nnue and not args.no_nnue:
-        validate_cmd += f" --nnue {nnue}"
+        validate_cmd += f" --nnue {quote_path(nnue)}"
+    else:
+        validate_cmd += " --no-nnue"
     if draw_adj is None:
         validate_cmd += " --no-draw-adjudication"
 
