@@ -517,6 +517,29 @@ def write_book(path: Path, name: str, items: list[dict[str, Any]], description: 
     path.write_text(json.dumps(book, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+DEFAULT_ENGINE_ID = "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread"
+
+
+def verification_matches(book_meta: dict[str, Any] | None, engine_id: str, nodes: list[int]) -> bool:
+    """Return True only when cached evaluations were produced by the same engine/weight and node budgets."""
+    if not isinstance(book_meta, dict):
+        return False
+    return book_meta.get("engine") == engine_id and book_meta.get("nodes") == nodes
+
+
+def eval_passes(ev: list[int | None] | None, window: int, drift: int) -> bool:
+    return (
+        bool(ev)
+        and len(ev) == 2
+        and ev[0] is not None
+        and ev[1] is not None
+        and abs(ev[0]) <= window
+        and abs(ev[1]) <= window
+        and abs(ev[0] - ev[1]) <= drift
+        and max(abs(ev[0]), abs(ev[1])) < MATE_THRESHOLD
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rapfi", type=Path, default=DEFAULT_RAPFI)
@@ -543,51 +566,50 @@ def main() -> int:
     args.work.mkdir(parents=True, exist_ok=True)
 
     cand_path = args.work / "candidates.json"
-    ver_path = args.work / "verified.json"
+    ver_path = args.work / f"verified_{args.nodes1}_{args.nodes2}.json"
+    expected_nodes = [args.nodes1, args.nodes2]
 
-    # Load any previously verified results keyed by D4-canonical position so reruns are incremental.
+    # Load any previously verified results for the exact same node budgets so reruns are incremental.
     cache: dict[tuple, list[int | None]] = {}
     if ver_path.exists():
-        for prev in json.loads(ver_path.read_text(encoding="utf-8")):
-            mv = [tuple(m) for m in prev["moves"]]
-            cache[canonical(mv)] = prev["eval"]
+        raw_ver = json.loads(ver_path.read_text(encoding="utf-8"))
+        entries = raw_ver.get("results", []) if isinstance(raw_ver, dict) else raw_ver
+        if not isinstance(raw_ver, dict) or verification_matches(raw_ver.get("verification"), DEFAULT_ENGINE_ID, expected_nodes):
+            for prev in entries:
+                mv = [tuple(m) for m in prev["moves"]]
+                cache[canonical(mv)] = prev["eval"]
 
     # Lock existing STC/LTC book memberships so historical LTC openings can never leak into STC.
+    # Reuse stored rapfi_eval scores ONLY when the existing book's engine/weight and node budgets match;
+    # otherwise keep membership locked but re-evaluate under the newly requested budgets.
     out_dir = REPO / "bench" / "openings"
-    locked: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
+    preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
     forbidden: dict[str, set[tuple]] = {"stc": set(), "ltc": set(), "private": set()}
     if args.preserve_existing:
         for bname, fname in (("stc", out_dir / "stc_tune_256.json"), ("ltc", out_dir / "ltc_validate_256.json")):
             if not fname.exists():
                 continue
             existing = json.loads(fname.read_text(encoding="utf-8"))
+            reuse_eval = verification_matches(existing.get("verification"), DEFAULT_ENGINE_ID, expected_nodes)
             for item in existing.get("openings", []):
                 mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
                 key = canonical(mv)
                 forbidden[bname].add(key)
+                preserved[bname].append(
+                    {
+                        "moves": mv,
+                        "category": item["category"],
+                        "source": item["source"],
+                    }
+                )
                 ev = item.get("rapfi_eval")
-                if ev and len(ev) == 2 and ev[0] is not None and ev[1] is not None:
+                if reuse_eval and ev and len(ev) == 2 and ev[0] is not None and ev[1] is not None:
                     cache.setdefault(key, ev)
-                    if (
-                        abs(ev[0]) <= args.window
-                        and abs(ev[1]) <= args.window
-                        and abs(ev[0] - ev[1]) <= args.drift
-                        and max(abs(ev[0]), abs(ev[1])) < MATE_THRESHOLD
-                    ):
-                        locked[bname].append(
-                            {
-                                "moves": mv,
-                                "category": item["category"],
-                                "source": item["source"],
-                                "eval": ev,
-                                "ok": True,
-                            }
-                        )
-        print(
-            f"[preserve] locked passing existing openings: stc={len(locked['stc'])}/{len(forbidden['stc'])}, "
-            f"ltc={len(locked['ltc'])}/{len(forbidden['ltc'])} (strictly non-leaking)",
-            flush=True,
-        )
+            print(
+                f"[preserve] {bname}: locked {len(preserved[bname])} existing memberships "
+                f"({'reusing matching evals' if reuse_eval else 're-verifying under new budget'})",
+                flush=True,
+            )
 
     cands = gomocup_candidates(args.max_stones)
     cands += json_candidates("classic-balanced.json", "swap1")
@@ -635,11 +657,16 @@ def main() -> int:
     print(f"[dedup] {len(cands)} -> {len(unique)} unique candidates: "
           + ", ".join(f"{k}={sum(c['category'] == k for c in unique)}" for k in priority), flush=True)
 
-    # Only run Rapfi on candidates not already verified (or whose stage-1 eval now passes the wider window).
+    # Only run Rapfi on candidates (and any preserved openings whose budget changed) not already in cache.
     need_verify = []
-    for c in unique:
-        ev = cache.get(canonical(c["moves"]))
+    need_verify_keys: set[tuple] = set()
+    for c in [item for items in preserved.values() for item in items] + unique:
+        key = canonical(c["moves"])
+        if key in need_verify_keys:
+            continue
+        ev = cache.get(key)
         if ev is None or (ev[1] is None and abs(ev[0]) <= args.window + args.drift):
+            need_verify_keys.add(key)
             need_verify.append(c)
     if need_verify:
         print(f"[verify] {len(unique) - len(need_verify)} cached, verifying {len(need_verify)} new candidates...", flush=True)
@@ -651,18 +678,25 @@ def main() -> int:
         for r in fresh:
             cache[canonical(r["moves"])] = r["eval"]
 
+    locked: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
+    for bname, items in preserved.items():
+        for item in items:
+            ev = cache.get(canonical(item["moves"]))
+            if eval_passes(ev, args.window, args.drift):
+                locked[bname].append({**item, "eval": ev, "ok": True})
+    if args.preserve_existing:
+        print(
+            f"[preserve] locked passing existing openings: stc={len(locked['stc'])}/{len(forbidden['stc'])}, "
+            f"ltc={len(locked['ltc'])}/{len(forbidden['ltc'])} (strictly non-leaking)",
+            flush=True,
+        )
+
     results = []
     for c in unique:
         ev = cache[canonical(c["moves"])]
-        ok = (
-            ev[1] is not None
-            and abs(ev[0]) <= args.window
-            and abs(ev[1]) <= args.window
-            and abs(ev[0] - ev[1]) <= args.drift
-            and max(abs(ev[0]), abs(ev[1])) < MATE_THRESHOLD
-        )
-        results.append({**c, "eval": ev, "ok": ok})
-    ver_path.write_text(json.dumps(results), encoding="utf-8")
+        results.append({**c, "eval": ev, "ok": eval_passes(ev, args.window, args.drift)})
+    ver_meta = {"engine": DEFAULT_ENGINE_ID, "nodes": expected_nodes}
+    ver_path.write_text(json.dumps({"verification": ver_meta, "results": results}), encoding="utf-8")
     ok = [r for r in results if r["ok"]]
     print("[verify] accepted " + ", ".join(
         f"{k}={sum(r['category'] == k for r in ok)}/{sum(r['category'] == k for r in results)}" for k in priority), flush=True)
@@ -677,7 +711,7 @@ def main() -> int:
                 "increase --opengen or --dadian-dots."
             )
     meta = {
-        "engine": "Rapfi Mix9SVQ (mix9svqfreestyle_bsmix), 1 thread",
+        "engine": DEFAULT_ENGINE_ID,
         "nodes": [args.nodes1, args.nodes2],
         "window": args.window,
         "drift": args.drift,

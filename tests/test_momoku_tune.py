@@ -145,6 +145,16 @@ class TestMomokuTune(unittest.TestCase):
             f"STC and LTC books overlap on {len(stc_keys & ltc_keys)} D4-equivalent openings!",
         )
 
+    def test_build_books_reuses_evals_only_on_matching_verification_budget(self):
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "openings"))
+        import build_books as bb
+
+        matching = {"engine": bb.DEFAULT_ENGINE_ID, "nodes": [1_000_000, 4_000_000]}
+        self.assertTrue(bb.verification_matches(matching, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
+        self.assertFalse(bb.verification_matches(matching, bb.DEFAULT_ENGINE_ID, [2_000_000, 8_000_000]))
+        self.assertFalse(bb.verification_matches({"engine": "other", "nodes": [1_000_000, 4_000_000]}, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
+        self.assertFalse(bb.verification_matches(None, bb.DEFAULT_ENGINE_ID, [1_000_000, 4_000_000]))
+
     def test_review_verdict_logic(self):
         v, _ = mt.evaluate_review_verdict(["VERSION modified"], None, None)
         self.assertEqual(v, "BLOCKED_GUARDRAIL")
