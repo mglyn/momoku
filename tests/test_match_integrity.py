@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import queue
+import shlex
+import shutil
 import sys
 import tempfile
 import threading
@@ -619,6 +621,49 @@ class MatchIntegrityTests(unittest.TestCase):
                 command = summary["validate_ltc_command"]
                 self.assertEqual("--no-draw-adjudication" in command.split(), bool(flags))
                 self.assertEqual(summary["draw_adjudication"], mt.resolve_draw_adjudication(args))
+
+    def test_v2_cannot_enable_early_draws_in_the_final_report(self):
+        move = "7,7"
+        game = dict(end="draw_adjudicated_ply", winner=None, moves=[move], plies=1, opening_plies=0,
+                    search=[dict(score=None, bound=None, nodes=1, ms=1)])
+
+        def draw_pair(idx, opening, *unused):
+            return dict(pair_idx=idx, opening_id=opening["id"], opening_moves=[], pair_bin=2,
+                        cand_wins=0, draws=2, cand_losses=0, game_cand_black=game, game_cand_white=game)
+
+        rc, out = self.match("current", draw_pair, "--max-pairs", "1", "--draw-min-ply", "1", "--draw-max-ply", "1")
+        self.assertEqual(rc, 0)
+        report, pairs, final = mt.load_match_dir(out)
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        shutil.copyfile(out / "games.jsonl", legacy / "games.jsonl")
+        report = dict(report, schema="momoku-sprt-match-v2")
+        with patch.object(mt, "load_match_dir", return_value=(report, pairs, final)):
+            audit = mt.audit_match_dir(legacy)
+        self.assertEqual(audit["status"], "FAIL")
+        detail = next(c["detail"] for c in audit["checks"] if c["name"] == "game_rejudge")
+        self.assertIn("legacy", detail)
+        self.assertIn("draw adjudication is disabled", detail)
+
+    def test_spsa_ltc_command_preserves_evaluator_with_discoverable_weights(self):
+        weight = self.root / "my weights.bin"
+        weight.touch()
+        param = dict(name="RazorBase", category="pruning", default=48, min=1, max=100, step=1)
+        out = self.root / "spsa"
+        for flags, expected in ((["--no-nnue"], None), ([], str(weight))):
+            with self.subTest(flags=flags):
+                args = self.parser.parse_args(["spsa", "--engine", "test-engine", "--openings", str(self.book),
+                                               "--params", "RazorBase", "--iterations", "1", "--pairs-per-iter", "1",
+                                               "--output", str(out), *flags])
+                with patch.dict(mt.os.environ, MOMOKU_NNUE_WEIGHT=str(weight)), \
+                     patch.object(mt, "query_tuneparams", return_value=[param]), \
+                     patch.object(mt, "play_opening_pair", side_effect=winning_pair), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mt.cmd_spsa(args), 0)
+                    summary = json.loads((out / "best_params.json").read_text())
+                    match = self.parser.parse_args(shlex.split(summary["validate_ltc_command"])[2:])
+                self.assertEqual(summary["nnue"], expected)
+                self.assertEqual(match.nnue, expected)
+                self.assertEqual(match.no_nnue, expected is None)
 
     def test_invalid_draw_config_writes_failed_audit_without_replay(self):
         rc, out = self.match("invalid-draw-config", winning_pair, "--max-pairs", "1")
