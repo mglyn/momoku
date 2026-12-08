@@ -836,7 +836,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 MATE_SCORE_THRESHOLD = 30000  # |cp| at or above this is a proven win/loss (VALUE_MATE - ply)
 MOVETIME_SOFT_LIMIT_S = 2.0  # movetime overrun guard: max(2 s, 3 x movetime)
 DEFAULT_DRAW_ADJUDICATION: dict[str, int] = {
-    "min_ply": 80,      # earliest total ply where score-based draw adjudication may trigger
+    "min_ply": 100,     # earliest total ply where score-based draw adjudication may trigger
     "consec_plies": 8,  # consecutive exact-bound engine plies with |score| <= max_cp
     "max_cp": 20,       # maximum absolute centipawn score for score-based draw adjudication
     "max_ply": 140,     # hard ply cap to avoid playing out dead 225-stone draws
