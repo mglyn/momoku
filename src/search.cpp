@@ -851,7 +851,8 @@ moves_loop:
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
 									  cutNode, improving || opT, givesThreat, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
-			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, true);
+			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
+			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed)) {
 				const Depth researchDepth = compute_lmr_research_depth(newDepth, value, bestValue);
 				if (researchDepth > lmrDepth)
