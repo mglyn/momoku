@@ -33,7 +33,11 @@ python3 scripts/momoku_tune.py review-pr --pr <PR编号> --workers 16 --comment
 
 每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。正式比赛期间写逐局日志和配对进度，结束后生成全量回放。需要边下边看时，可给 `match` 加 `--live-report`，独立进程最多每 5 秒刷新一次；进程与引擎共享同一 CPU 配额。
 
-真实棋钟从裁判发送 `go` 计到其读管道线程观察到 `bestmove`。每步另记队列派发延迟 `dispatch_ms`。同一开局仍换色两盘，先后手顺序按配对编号交替；v3 按预排编号连续入样，首次满足最小样本数且触界时停止计分。对局默认启用可审计早判和（`ply >= 100` 且连续 8 步 `|score| <= 20 cp`，或达到 `140` 步硬上限，由 `verify-games` 逐局核验）。在途完成的额外配对保存在 `unscored.jsonl`，其中的故障也会使整场无效。超时或审计失败返回非零退出码。调查时保留原目录并核对 `audit.json`，复测使用新目录。旧版棋谱继续按原规则复审。
+真实棋钟从裁判发送 `go` 计到其读管道线程观察到 `bestmove`。每步另记队列派发延迟 `dispatch_ms`。同一开局仍换色两盘，先后手顺序按配对编号交替；v3 按预排编号连续入样，首次满足最小样本数且触界时停止计分。
+
+默认先检查本手是否五连获胜。若对局仍在进行，从第 100 手起，只要最近连续 8 手的实际着法都带有精确评分且 `|score| <= 20 cp`，即按评分判和。缺分、`upperbound`、`lowerbound` 或超出阈值都会清零连续计数。第 140 手是判和硬上限。`verify-games` 按开赛规则逐局核验。
+
+在途完成的额外配对保存在 `unscored.jsonl`，其中的故障也会使整场无效。超时或审计失败返回非零退出码。调查时保留原目录并核对 `audit.json`，复测使用新目录。旧版棋谱继续按原规则复审。
 
 仓库内置两份完全互斥（D4 对称去重）的冻结平衡开局库，均由 [scripts/openings/build_books.py](../scripts/openings/build_books.py) 从五类公开来源构建（Gomocup 2016–2025 官方开局、26 标准开局 + 第五手打点、Swap1 一手交换平衡点、Rapfi 深搜均势集 `rapfi-balanced-29-v1` 及 Rapfi `opengen` 均势补全），全部经 **Rapfi Mix9SVQ 100 万 + 400 万节点双档复核**（评分 `±60` 以内、漂移 `≤45`）后按相同配比分层切分：
 - `bench/openings/stc_tune_256.json`（**2,048 个开局**，文件名沿用旧称以保持兼容，仅用于 STC 初筛与 SPSA 调参）；
