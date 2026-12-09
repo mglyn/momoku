@@ -47,14 +47,13 @@ Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passin
    - `AspirationMinDepth`, `AspirationDeltaBase`, `AspirationDeltaDiv`
 2. **Move Ordering & Selection Weights**:
    - `PolicySelfWeight`, `PolicyOppWeight`, `HistoryThreatDiv`, `HistoryQuietDiv`, `CounterMoveBonus`, `HistoryBonusQuad`, `HistoryBonusLin`, `HistoryBonusBias`
-   - Rapfi Mix9SVQ NNUE policy ordering: `NNUEPolicyWeight`, `NNUEPolicyMinDepth`
+   - Rapfi Mix9SVQ NNUE policy ordering & Policy-LMR: `NNUEPolicyWeight`, `NNUEPolicyMinDepth`, `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax`
    - 3876-entry CombIndex tables via `PolicyFile` / `EvalFile` (`src/eval.cpp`)
 3. **New Search Optimizations & Pruning Mechanisms** (`src/search.cpp`, `src/move.cpp`, `src/history.h`, `src/tt.cpp`):
-   - Late Move Reductions (LMR) scaled by depth, moveCount, tactical class, and history score
-   - Killer moves / Continuation History / Gravity history tuning
-   - Threat-aware extensions (single-reply / forcing threat extensions) & refined VCF/qsearch
-   - MovePicker candidate maintenance or staged tactical/quiet generation
-4. **Pure Speed / NPS Optimizations** (`src/position.cpp`, `src/move.cpp`, `src/tt.cpp`, `src/rapfi_bridge.cpp`):
+   - Late Move Reductions (LMR) scaled by depth, moveCount, tactical class, and policy score
+   - Continuation History (`cont1History` / `cont2History`) & gravity history tuning
+   - Threat-aware extensions & bounded tactical search
+4. **Pure Speed / NPS Optimizations** (`src/position.cpp`, `src/move.cpp`, `src/tt.cpp`, `src/nnue.cpp`, `src/nnue/*`):
    - Must keep `bench` node count and signature strictly identical (`No functional change`).
 
 ## Stockfish-Style Verification Gates (Mandatory for PRs)
@@ -127,6 +126,6 @@ LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
   Supply `--base-verify-report /tmp/base-verify.json`, `--verify-report` and `--bench-ab-report` to `pr-check`. Both builds, weight digests, sampled NNUE modes and compiler settings must match the intended comparison.
   Declare an intentional NNUE ISA change with e.g. `--isa-comparison AVX512 AVX512VNNI`; this only relaxes ISA equality.
 - **Never hand-edit match artifacts** (`games.jsonl`, `report.json`, `audit.json`). Every match directory cited in a PR must pass `verify-games` (`pr-check` re-runs it and blocks on `FAIL`); attach the generated `report.html` so reviewers can inspect curves and replay games.
-- **Check `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., child TT prefetch, MovePicker/NodeType template explosion).
+- **Check `docs/ARCHITECTURE.md` and `bench/experiments.md` first** to avoid re-testing already rejected ideas (e.g., Correction History, NMP, ProbCut, FHR, Rapfi LMP/RFP/QVCF, 4-ply ContHist, child TT prefetch, MovePicker/NodeType template explosion).
 - When tuning parameters via `setoption`/SPSA, promote winning values into `src/search_params.h` defaults before running the final held-out LTC gate and opening the PR.
 - **Maintainer Authority**: PRs are reviewed and merged by repository maintainers (`.github/CODEOWNERS`) after independent verification (`scripts/momoku_tune.py review-pr`) on a private blind-test opening book. Never self-approve or bypass review gates.

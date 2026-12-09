@@ -87,8 +87,8 @@ NNUE 与搜索树的交互由 [src/search_params.h](../src/search_params.h) 统�
 | `NNUEValueScale` | NNUE Value Head 输出分值缩放比例（相对剪枝阈值与 Aspiration 窗口） |
 | `NNUEPruning` | `0` 默认 / `1` 保守放宽 / `2` 关闭 NNUE 下前向剪枝 |
 | `NNUERazorScale` / `NNUEFutilityScale` / `NNUEMoveCountScale` | NNUE 启用时的 Razoring、Futility 与 LMP 缩放系数 |
-| `NNUEPolicyWeight` | NNUE Policy Head 在 `MovePicker` 中的排序权重 |
-| `NNUEPolicyMinDepth` | 触发 NNUE Policy Head 的最低剩余深度（避免在叶节点高频调用拖累 NPS） |
+| `NNUEPolicyWeight` | NNUE Policy Head 在 `MovePicker` 中的排序权重（当前默认 `50`，同时驱动 Policy-LMR） |
+| `NNUEPolicyMinDepth` | 触发 NNUE Policy Head 的最低剩余深度（当前默认 `1` 全深度启用；实测提高至 `3` 会因浅层 LMP 失准损失 `-30.6 Elo`） |
 
 搜索层调参原则与 SPSA 流程见 [调优指南](TUNING_GUIDE.md)。
 
@@ -101,7 +101,8 @@ NNUE 与搜索树的交互由 [src/search_params.h](../src/search_params.h) 统�
 ```text
 src/nnue.h, src/nnue.cpp          # 线程级 Evaluator、双视角增量前缀同步、activeWeight 与大页策略
 src/nnue/network.h, network.cpp   # 权重结构、Value/Policy 前向、ISA 分级 starBlock4、LargePageDeleter
-src/nnue/weights.cpp              # LZ4 解压、权重读取、加载期转置与有符号偏置折叠、弱引用缓存
+src/nnue/weights.cpp              # 权重读取、加载期转置与有符号偏置折叠、弱引用缓存
+src/nnue/weight_stream.h/.cpp     # 流式 LZ4 帧解压（消除 ~13 MiB 加载峰值内存）
 src/nnue/nnue_accumulator.h/.cpp  # 四方向单线编码、增量 3×3 deltaConv、5×5 分组 commit 与 valueSum
 src/nnue/layers/isa.h             # 指令集特性标志与编译期 ISA 派发
 src/nnue/layers/vec.h             # 跨 ISA SIMDe 封装、LinearAcc 原生 32-bit 向量累加器、分块辅助
@@ -187,7 +188,7 @@ objdump -d -C ./build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release
 
 ### 2. 已实测排除的负优化方向（请勿重复尝试）
 
-以下方向均已在多 ISA 环境下实测验证为负收益或低于单 PR `+1.5%` 门槛，记录于此供后续优化参考（通用搜索层避坑记录见 [bench/experiments.md](../bench/experiments.md)）：
+以下方向均已在多 ISA 环境下实测验证为负收益或低于单 PR `+1.5%` 门槛，记录于此供后续优化参考（搜索层完整避坑清单见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [bench/experiments.md](../bench/experiments.md)）：
 
 - **NNZ 4 字节零块跳过（`value_l1`/`l2`/`policy_l2`）与 `oldCb == newCb` 射线跳过**：实测 Mix9SVQ 激活值中全零 4B 块仅占 5%–9.9%，且落子后单线编码命中 `oldCb == newCb` 比例为 0.0%，分支开销直接抵消计算节省。
 - **非 VNNI `AVX2` / `SSE4.1` 启用 4-way `starBlock4`**：受限于 16 个 XMM/YMM 寄存器与非 VNNI 乘加中间临时量，4-way 会触发严重栈溢出，实测 `AVX2 -4.68%`、`SSE4.1 -8.43%`（因此 `AVX2` 仅保留 2-way、`SSE4.1` 保持单路）。
