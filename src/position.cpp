@@ -25,6 +25,40 @@ uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
 namespace {
 
+// Per-square column bitmask for (LINE3 U KNIGHT): 4-direction rays of distance 1..3
+// plus the 8 knight offsets (+-1,+-2) / (+-2,+-1), bounded to [0..RULE_BOARD_SIZE-1].
+// Combined with StateInfo::range (Box(+-2)) in MovePicker::genMove(), this yields
+// (LINE3 U KNIGHT) cap Box(+-2), covering isolated opening knight moves while excluding
+// dead non-knight dist=4 and outer dist=3 squares.
+alignas(32) uint16_t S2L3_COL_MASK[RULE_BOARD_SIZE * RULE_BOARD_SIZE][16] = {};
+
+[[maybe_unused]] const bool S2L3_COL_MASK_INIT = [] {
+	static constexpr int rayDx[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+	static constexpr int rayDy[8] = {0, 0, 1, -1, 1, -1, -1, 1};
+	static constexpr int knightDx[8] = {1, 1, -1, -1, 2, 2, -2, -2};
+	static constexpr int knightDy[8] = {2, -2, 2, -2, 1, -1, 1, -1};
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x) {
+		for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+			uint16_t* mask = S2L3_COL_MASK[x * RULE_BOARD_SIZE + y];
+			for (int dir = 0; dir < 8; ++dir) {
+				for (int dist = 1; dist <= 3; ++dist) {
+					const int nx = x + rayDx[dir] * dist;
+					const int ny = y + rayDy[dir] * dist;
+					if (nx >= 0 && nx < RULE_BOARD_SIZE && ny >= 0 && ny < RULE_BOARD_SIZE)
+						mask[nx] |= static_cast<uint16_t>(1U << ny);
+				}
+			}
+			for (int k = 0; k < 8; ++k) {
+				const int nx = x + knightDx[k];
+				const int ny = y + knightDy[k];
+				if (nx >= 0 && nx < RULE_BOARD_SIZE && ny >= 0 && ny < RULE_BOARD_SIZE)
+					mask[nx] |= static_cast<uint16_t>(1U << ny);
+			}
+		}
+	}
+	return true;
+}();
+
 inline void addEmptyPoint(StateInfo& st, Eval::CombEntry p1, Eval::CombEntry p2) {
 	st.valueP1 += Eval::emptyPointWeight(p1.index());
 	st.cntT[p1.type()][P1]++;
@@ -177,7 +211,6 @@ Position::Position(const Position& cpos) {
 	std::memcpy(codeVice, cpos.codeVice, sizeof(codeVice));
 
 	std::memcpy(content, cpos.content, sizeof(content));
-	std::memcpy(_cand, cpos._cand, sizeof(_cand));
 	std::memcpy(units, cpos.units, sizeof(units));
 
 	moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
@@ -208,7 +241,6 @@ Position& Position::operator=(const Position& cpos) {
 	std::memcpy(codeVice, cpos.codeVice, sizeof(codeVice));
 
 	std::memcpy(content, cpos.content, sizeof(content));
-	std::memcpy(_cand, cpos._cand, sizeof(_cand));
 	std::memcpy(units, cpos.units, sizeof(units));
 	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
 	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
@@ -261,6 +293,13 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	next.key = previous.key ^ Zobrist[_side_to_move][sq];
 	updateRange(next.range, previous.range, sq, _gameSize);
 
+	const int sx = sq.x(), sy = sq.y();
+	std::memcpy(next.occCol, previous.occCol, sizeof(next.occCol));
+	next.occCol[sx] |= static_cast<uint16_t>(1U << sy);
+	const uint16_t* candMask = S2L3_COL_MASK[sx * RULE_BOARD_SIZE + sy];
+	for (int col = 0; col < 16; ++col)
+		next.candCol[col] = static_cast<uint16_t>((previous.candCol[col] | candMask[col]) & ~next.occCol[col]);
+
 	MoveRestore& restore = moveRestore[_cntMove];
 	int restoreIndex = 0;
 
@@ -300,8 +339,6 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 
 			Unit& v = units[npos];
 			restore[restoreIndex++] = v;
-
-			_cand[npos]++;
 
 			// COMB_TABLE is direction-order independent. Put the changed line
 			// last so both combinations share a row in classical mode. NNUE mode
@@ -374,7 +411,6 @@ void Position::undo() {
 	for (int i = 0; i < count; ++i) {
 		const Unit& previous = restore[i];
 		units[previous.square] = previous;
-		_cand[previous.square]--;
 	}
 }
 
@@ -396,8 +432,8 @@ void Position::apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask) {
 			st.range.x2 = std::max(st.range.x2, x);
 			st.range.y2 = std::max(st.range.y2, y);
 
-			if (content[sq] == Empty && _cand[sq] == 0)
-				_cand[sq] = 1;
+			if (content[sq] == Empty)
+				st.candCol[x] |= static_cast<uint16_t>(1U << y);
 
 			// Mix a deterministic per-cell hash of the canonical expanded region
 			// into the root Zobrist key. All descendants inherit it via make_move

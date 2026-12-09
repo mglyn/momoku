@@ -93,6 +93,10 @@ bool same_state(const StateInfo& lhs, const StateInfo& rhs) {
 			if (lhs.cntT[type][side] != rhs.cntT[type][side])
 				return false;
 
+	for (int col = 0; col < 16; ++col)
+		if (lhs.candCol[col] != rhs.candCol[col] || lhs.occCol[col] != rhs.occCol[col])
+			return false;
+
 	return lhs.valueP1 == rhs.valueP1 && lhs.T5Square == rhs.T5Square && lhs.move == rhs.move && lhs.key == rhs.key &&
 		   lhs.range.x1 == rhs.range.x1 && lhs.range.y1 == rhs.range.y1 && lhs.range.x2 == rhs.range.x2 &&
 		   lhs.range.y2 == rhs.range.y2;
@@ -113,7 +117,9 @@ class PositionTestAccess {
 		std::copy(std::begin(position.codeMain), std::end(position.codeMain), result.codeMain.begin());
 		std::copy(std::begin(position.codeVice), std::end(position.codeVice), result.codeVice.begin());
 		std::copy(std::begin(position.content), std::end(position.content), result.content.begin());
-		std::copy(std::begin(position._cand), std::end(position._cand), result.candidates.begin());
+		for (int x = 0; x < position._gameSize; ++x)
+			for (int y = 0; y < position._gameSize; ++y)
+				result.candidates[raw_index(Square(x, y))] = position.cand(Square(x, y)) ? 1 : 0;
 		std::copy(std::begin(position.units), std::end(position.units), result.units.begin());
 		for (int raw = 0; raw < BOARD_SIZE; ++raw)
 			result.typePairs[raw] = position.units[raw].typePair;
@@ -242,6 +248,8 @@ ReferenceDerived derive(const ReferenceBoard& board) {
 	}
 
 	constexpr std::array<std::array<int, 2>, 4> directions{{{{0, 1}}, {{1, 0}}, {{1, 1}}, {{-1, 1}}}};
+	constexpr std::array<std::array<int, 2>, 8> knightOffsets{
+		{{{1, 2}}, {{1, -2}}, {{-1, 2}}, {{-1, -2}}, {{2, 1}}, {{2, -1}}, {{-2, 1}}, {{-2, -1}}}};
 	for (int x = 0; x < board.size(); ++x) {
 		for (int y = 0; y < board.size(); ++y) {
 			const Piece piece = board.at(x, y);
@@ -249,14 +257,20 @@ ReferenceDerived derive(const ReferenceBoard& board) {
 				continue;
 
 			for (const auto& direction : directions) {
-				for (int offset = -4; offset <= 4; ++offset) {
+				for (int offset = -3; offset <= 3; ++offset) {
 					if (offset == 0)
 						continue;
 					const int targetX = x + offset * direction[0];
 					const int targetY = y + offset * direction[1];
 					if (board.at(targetX, targetY) == Empty)
-						++result.candidates[internal_index(targetX, targetY)];
+						result.candidates[internal_index(targetX, targetY)] = 1;
 				}
+			}
+			for (const auto& offset : knightOffsets) {
+				const int targetX = x + offset[0];
+				const int targetY = y + offset[1];
+				if (board.at(targetX, targetY) == Empty)
+					result.candidates[internal_index(targetX, targetY)] = 1;
 			}
 		}
 	}
@@ -1033,6 +1047,44 @@ void test_multiple_t5_cache_fallback() {
 		  "MovePicker fallback set differs from root generator when T5 cache is stale");
 }
 
+void test_knight_candidate_geometry() {
+	// 1. Diagonal 2-ply opening (7,7)-(8,8) gives Box(+-2) = [5..10]x[5..10]:
+	// isolated knight points (9,6) and (6,9) must be generated, inner dist=3
+	// square (10,7) inside Box(+-2) must be generated, while outer dist=3 squares
+	// outside Box(+-2) such as (4,7) and (11,8) must stay excluded.
+	Position pos;
+	ReferenceBoard board;
+	for (Square sq : {Square(7, 7), Square(8, 8)}) {
+		pos.make_move(sq);
+		board.play(sq);
+	}
+	validate_position(pos, board, "knight candidate geometry 2-ply");
+	validate_candidate_contract(pos, "knight candidate contract 2-ply");
+
+	const auto moves2 = move_set(genRootMove(pos));
+	check(moves2.contains(raw_index(Square(9, 6))), "isolated knight square (9,6) missing on (7,7)-(8,8)");
+	check(moves2.contains(raw_index(Square(6, 9))), "isolated knight square (6,9) missing on (7,7)-(8,8)");
+	check(moves2.contains(raw_index(Square(10, 7))), "inner dist=3 square (10,7) inside Box(+-2) missing");
+	check(!moves2.contains(raw_index(Square(4, 7))), "outer dist=3 square (4,7) outside Box(+-2) must be excluded");
+	check(!moves2.contains(raw_index(Square(11, 8))), "outer dist=3 square (11,8) outside Box(+-2) must be excluded");
+
+	// 2. Non-knight dist=4 square inside Box(+-2): stones at (7,7) and (3,11) give
+	// Box(+-2) = [1..9]x[5..13]; (7,11) is dist=4 from both and not knight-adjacent.
+	Position posSpread;
+	ReferenceBoard boardSpread;
+	for (Square sq : {Square(7, 7), Square(3, 11)}) {
+		posSpread.make_move(sq);
+		boardSpread.play(sq);
+	}
+	validate_position(posSpread, boardSpread, "knight candidate geometry spread");
+	validate_candidate_contract(posSpread, "knight candidate contract spread");
+	const auto movesSpread = move_set(genRootMove(posSpread));
+	check(!movesSpread.contains(raw_index(Square(7, 11))),
+		  "non-knight dist=4 square (7,11) must be excluded under (LINE3 U KNIGHT) cap Box(+-2)");
+	check(movesSpread.contains(raw_index(Square(7, 10))), "inner dist=3 square (7,10) must be included");
+	check(movesSpread.contains(raw_index(Square(8, 9))), "knight square (8,9) must be included");
+}
+
 void run_test(std::string_view name, void (*test)()) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1058,6 +1110,7 @@ int main() {
 		run_test("opponent_t4h3_defence_generation", test_opponent_t4h3_defence_generation);
 		run_test("single_t5_cache_contract_and_fallback", test_single_t5_cache_contract_and_fallback);
 		run_test("multiple_t5_cache_fallback", test_multiple_t5_cache_fallback);
+		run_test("knight_candidate_geometry", test_knight_candidate_geometry);
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;
