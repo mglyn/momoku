@@ -1162,13 +1162,15 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
             mc.http_json = orig_http_json  # type: ignore[assignment]
 
-        # Spooled fault MUST persist on disk AND remain in _active_tasks!
-        spool_files = list((work_dir_a / "pending_submits").glob("*.json"))
+        # Spooled fault MUST persist on disk inside server-scoped spool dir AND remain in _active_tasks!
+        spool_files = list(worker_a.pending_dir.glob("*.json"))
         self.assertEqual(len(spool_files), 1)
         with worker_a._state_lock:
             self.assertIn((jid, 0), worker_a._active_tasks)
 
-        # Expire pair 0's lease; worker B takes epoch 2 and finishes all 53 double-wins -> H1_ACCEPTED
+        # Expire pair 0's lease; worker B takes epoch 2 and finishes all 53 double-wins.
+        # Because worker A's expired epoch-1 lease is UNRECONCILED, Coordinator MUST NOT
+        # publish H1_ACCEPTED yet — it holds the job in 'draining' (provisional H1_ACCEPTED)!
         with self.store._tx():
             self.store.conn.execute(
                 "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
@@ -1204,17 +1206,18 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             for t in claimed_all
         ]
         r_b = self.store.submit_results("worker-B", jid, res_53)
-        self.assertEqual(r_b["job_status"], "H1_ACCEPTED")
+        self.assertEqual(r_b["job_status"], "draining")
+        self.assertEqual(self.store.get_job_detail(jid)["pending_decision"], "H1_ACCEPTED")
 
         # Forged worker C (never held a lease) CANNOT invalidate the job!
         r_forge = self.store.submit_results(
             "worker-C-forged", jid, [{"task_idx": 0, "lease_epoch": 1, "fault": "fake crash"}]
         )
         self.assertEqual(r_forge["rejected"], 1)
-        self.assertEqual(self.store.get_job_detail(jid)["status"], "H1_ACCEPTED")
+        self.assertEqual(self.store.get_job_detail(jid)["status"], "draining")
 
         # Worker A reconnects (even as a brand-new worker instance reading same work_dir!)
-        # and drains its persisted spool -> Coordinator retroactively invalidates the match!
+        # and drains its persisted spool -> Coordinator immediately marks the job INVALID!
         args_a_restart = mc.build_parser().parse_args(
             [
                 "worker",
@@ -1234,7 +1237,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         )
         worker_a2 = mc.ClusterWorker(args_a_restart)
         self.assertTrue(worker_a2._drain_pending_spool(retries=0))
-        self.assertEqual(list((work_dir_a / "pending_submits").glob("*.json")), [])
+        self.assertEqual(list(worker_a2.pending_dir.glob("*.json")), [])
         detail = self.store.get_job_detail(jid)
         self.assertEqual(detail["status"], "INVALID")
         self.assertIn("cand engine crashed rc=-11", detail["fault_reason"])
@@ -1315,6 +1318,335 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         # Single-slot worker claimed 2 pairs, but pair 1 MUST NOT enter play_opening_pair after cancel!
         self.assertEqual(played_pairs, [0])
         self.assertEqual(self.store.get_job_detail(jid)["status"], "CANCELLED")
+
+    def test_unreconciled_expired_lease_holds_draining_until_reconciled_or_timeout(self) -> None:
+        big_book = write_tiny_openings(self.tmp_path / "rec_book.json", 64)
+        for scenario in ("timeout", "clean_reconcile"):
+            created = self.store.create_sprt_job(
+                {
+                    "name": f"reconcile-{scenario}",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(big_book),
+                    "min_pairs": 20,
+                    "max_pairs": 53,
+                    "batch_size": 1,
+                    "lease_ttl_s": 30.0,
+                    "no_nnue": True,
+                }
+            )
+            jid = created["job_id"]
+            c_a = self.store.claim_tasks("worker-A", max_tasks=1, max_threads=1)
+            self.assertEqual(c_a["tasks"][0]["lease_epoch"], 1)
+
+            # Expire worker-A's lease during running -> moves to 'expired' in task_leases
+            with self.store._tx():
+                self.store.conn.execute(
+                    "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
+                    (time.time() - 5.0, jid),
+                )
+            claimed_b = []
+            while True:
+                cl = self.store.claim_tasks("worker-B", max_tasks=30, max_threads=30)
+                if not cl["job"] or cl["job"]["job_id"] != jid:
+                    break
+                claimed_b.extend(cl["tasks"])
+            self.assertEqual(len(claimed_b), 53)
+            r_b = self.store.submit_results(
+                "worker-B",
+                jid,
+                [make_git_result(t["task_idx"], t["lease_epoch"]) for t in claimed_b],
+            )
+            # NEVER publish H1_ACCEPTED while worker-A's expired epoch-1 lease is unreconciled!
+            self.assertEqual(r_b["job_status"], "draining")
+            self.assertEqual(self.store.get_job_detail(jid)["status"], "draining")
+            self.assertEqual(self.store.get_job_detail(jid)["pending_decision"], "H1_ACCEPTED")
+
+            if scenario == "timeout":
+                # Simulate worker-A staying offline past draining reconciliation timeout
+                with self.store._tx():
+                    self.store.conn.execute(
+                        "UPDATE jobs SET draining_since = ? WHERE job_id = ?",
+                        (time.time() - 60.0, jid),
+                    )
+                _ = self.store.get_overview()
+                detail = self.store.get_job_detail(jid)
+                self.assertEqual(detail["status"], "INVALID")
+                self.assertIn("unreconciled expired lease", detail["fault_reason"])
+            else:
+                # Worker-A returns a clean (fault-free) late result -> reconciles epoch 1 -> H1_ACCEPTED!
+                r_late = self.store.submit_results(
+                    "worker-A",
+                    jid,
+                    [make_git_result(0, 1, pair_bin=2, wins=0, draws=2, losses=0)],
+                )
+                self.assertEqual(r_late["accepted"], 0)
+                self.assertEqual(r_late["rejected"], 1)
+                self.assertEqual(r_late["job_status"], "H1_ACCEPTED")
+                self.assertEqual(self.store.get_job_detail(jid)["status"], "H1_ACCEPTED")
+
+    def test_nnue_pin_at_first_claim_and_409_conflict_requeues_cleanly(self) -> None:
+        w1 = self.tmp_path / "nnue_w1.bin.lz4"
+        w2 = self.tmp_path / "nnue_w2.bin.lz4"
+        w1.write_bytes(b"weight-one")
+        w2.write_bytes(b"weight-two")
+        w1_sha = mt.sha256_file(w1).lower()
+        w2_sha = mt.sha256_file(w2).lower()
+
+        # 1. Atomic pin on first claim prevents worker B (w2) from ever claiming a conflicting task!
+        j1 = self.store.create_sprt_job(
+            {
+                "name": "atomic-claim-pin",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 1,
+                "no_nnue": False,
+            }
+        )
+        jid1 = j1["job_id"]
+        cl_a = self.store.claim_tasks("wA", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w1_sha)
+        self.assertIsNotNone(cl_a["job"])
+        self.assertEqual(self.store.get_job_detail(jid1)["config"]["effective_nnue_sha256"], w1_sha)
+        cl_b = self.store.claim_tasks("wB", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w2_sha)
+        self.assertIsNone(cl_b["job"])
+        self.store.cancel_job(jid1)
+
+        # 2. Even if two workers somehow claimed before pin (e.g. legacy unfiltered claim),
+        #    submitting conflicting weight gets HTTP 409, requeues the task, and worker B
+        #    clears its spool & stops renewing instead of livelocking!
+        j2 = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "conflict-409-requeue",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "batch_size": 1,
+                "no_nnue": False,
+            },
+            token=self.token,
+        )
+        jid2 = j2["job_id"]
+        # Legacy unfiltered claims (no nnue_sha256 sent) so both A and B hold open leases
+        c_a = self.store.claim_tasks("wA-legacy", max_tasks=1, max_threads=1)
+        c_b = self.store.claim_tasks("wB-legacy", max_tasks=1, max_threads=1)
+        t_a, t_b = c_a["tasks"][0], c_b["tasks"][0]
+        # A submits first -> pins w1_sha
+        ok_a = self.store.submit_results(
+            "wA-legacy",
+            jid2,
+            [make_git_result(t_a["task_idx"], t_a["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=w1_sha, cand_nnue_mode="nnue", cand_nnue_sha256=w1_sha)],
+        )
+        self.assertEqual(ok_a["accepted"], 1)
+
+        # Worker B attempts to flush its spooled w2_sha result over HTTP -> gets 409, drops spool,
+        # clears _active_tasks, and Coordinator requeues task 1 back to 'pending' for A!
+        args_b = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "wB-legacy",
+                "--work-dir", str(self.tmp_path / "work_409"),
+                "--nnue", str(w2),
+                "--max-threads", "1",
+                "--slots", "1",
+            ]
+        )
+        worker_b = mc.ClusterWorker(args_b)
+        res_b = make_git_result(
+            t_b["task_idx"], t_b["lease_epoch"],
+            base_nnue_mode="nnue", base_nnue_sha256=w2_sha,
+            cand_nnue_mode="nnue", cand_nnue_sha256=w2_sha,
+        )
+        worker_b._save_pending_result(jid2, res_b)
+        self.assertTrue(worker_b._drain_pending_spool(retries=0))
+        self.assertEqual(list(worker_b.pending_dir.glob("*.json")), [])
+        with worker_b._state_lock:
+            self.assertEqual(len(worker_b._active_tasks), 0)
+            self.assertIn(jid2, worker_b._job_skip_until)
+
+        # Task 1 MUST now be 'pending' and immediately claimable by worker A!
+        cl_a2 = self.store.claim_tasks("wA-legacy", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w1_sha)
+        self.assertIsNotNone(cl_a2["job"])
+        self.assertEqual(cl_a2["tasks"][0]["task_idx"], t_b["task_idx"])
+
+    def test_explicit_nnue_override_claims_all_batches_and_probes_actual_weight(self) -> None:
+        w_default = self.tmp_path / "default_A.bin.lz4"
+        w_explicit = self.tmp_path / "explicit_B.bin.lz4"
+        w_default.write_bytes(b"default-weight-A")
+        w_explicit.write_bytes(b"explicit-weight-B")
+        sha_b = mt.sha256_file(w_explicit).lower()
+
+        dummy_bin = self.tmp_path / ("dummy_exp.exe" if sys.platform == "win32" else "dummy_exp")
+        dummy_bin.write_bytes(b"mock-explicit-nnue-engine")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        # Test BOTH preset nnue_sha256=sha_b AND omitted nnue_sha256 across 2 separate single-pair batches!
+        for preset_sha in (None, sha_b):
+            out = mc.http_json(
+                self.url,
+                "/api/jobs",
+                "POST",
+                {
+                    "kind": "sprt",
+                    "name": f"explicit-nnue-{preset_sha is not None}",
+                    "base_kind": "external",
+                    "base_ref": "base",
+                    "base_allowed_sha256": {my_plat: dummy_sha},
+                    "cand_kind": "external",
+                    "cand_ref": "cand",
+                    "cand_allowed_sha256": {my_plat: dummy_sha},
+                    "base_opts": {"NNUEFile": str(w_explicit)},
+                    "cand_opts": {"NNUEFile": str(w_explicit)},
+                    "nnue_sha256": preset_sha,
+                    "mode": "clock",
+                    "tc": "10+0.1",
+                    "openings": str(self.book),
+                    "min_pairs": 10,
+                    "max_pairs": 2,
+                    "batch_size": 1,
+                    "no_nnue": False,
+                    "no_tc_scaling": False,
+                },
+                token=self.token,
+            )
+            jid = out["job_id"]
+            args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", self.url,
+                    "--token", self.token,
+                    "--name", "node-default-A",
+                    "--work-dir", str(self.tmp_path / f"work_exp_{preset_sha is not None}"),
+                    "--nnue", str(w_default),
+                    "--local-bin", f"base={dummy_bin}",
+                    "--local-bin", f"cand={dummy_bin}",
+                    "--max-threads", "1",
+                    "--slots", "1",
+                    "--poll", "0.02",
+                    "--max-loops", "4",
+                ]
+            )
+            worker = mc.ClusterWorker(args)
+            probed_nnue_paths: list[Path | None] = []
+            played_nnue_files: list[tuple[str, str]] = []
+            orig_probe = mt.measure_concurrent_nps
+            orig_play = mt.play_opening_pair
+
+            def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 14) -> dict[str, object]:
+                probed_nnue_paths.append(nnue_path)
+                return {"median_nps": 400000, "nnue_info": "(AVX2)"}
+
+            def spy_play(**kwargs: object) -> dict[str, object]:
+                played_nnue_files.append((str(kwargs["base_opts"]["NNUEFile"]), str(kwargs["cand_opts"]["NNUEFile"])))  # type: ignore[index]
+                return {
+                    "pair_idx": kwargs["pair_idx"],
+                    "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
+                    "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
+                    "pair_bin": 2,
+                    "cand_wins": 0,
+                    "draws": 2,
+                    "cand_losses": 0,
+                    "game_cand_black": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+                    "game_cand_white": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+                }
+
+            mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
+            mt.play_opening_pair = spy_play  # type: ignore[assignment]
+            try:
+                worker.run()
+            finally:
+                mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+                mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+            detail = self.store.get_job_detail(jid)
+            self.assertEqual(detail["done_tasks"], 2)
+            self.assertEqual(detail["status"], "INCONCLUSIVE")
+            self.assertEqual(detail["config"]["effective_nnue_sha256"], sha_b)
+            # Clock probe MUST have received explicit weight B (NOT default weight A)!
+            self.assertEqual(len(probed_nnue_paths), 1)
+            self.assertEqual(probed_nnue_paths[0].resolve(), w_explicit.resolve())  # type: ignore[union-attr]
+            self.assertEqual(len(played_nnue_files), 2)
+            for bf, cf in played_nnue_files:
+                self.assertEqual(Path(bf).resolve(), w_explicit.resolve())
+                self.assertEqual(Path(cf).resolve(), w_explicit.resolve())
+
+    def test_pending_spool_isolated_per_coordinator_url(self) -> None:
+        shared_work_dir = self.tmp_path / "shared_work"
+        args_a = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-shared",
+                "--work-dir", str(shared_work_dir),
+                "--nnue", "<internal>",
+                "--max-threads", "1",
+                "--slots", "1",
+            ]
+        )
+        worker_a = mc.ClusterWorker(args_a)
+        worker_a._save_pending_result("job-only-on-A", {"task_idx": 0, "lease_epoch": 1, "fault": "crash on A"})
+        self.assertEqual(len(list(worker_a.pending_dir.glob("*.json"))), 1)
+
+        # Start a second Coordinator B on a different port, pointing a worker with the SAME --work-dir at B
+        store_b = mc.ClusterStore(self.tmp_path / "coord_b.db")
+        srv_b = mc.ClusterHTTPServer(("127.0.0.1", 0), store_b, self.token)
+        url_b = f"http://127.0.0.1:{srv_b.server_address[1]}"
+        t_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+        t_b.start()
+        try:
+            args_b = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", url_b,
+                    "--token", self.token,
+                    "--worker-id", "w-shared",
+                    "--work-dir", str(shared_work_dir),
+                    "--nnue", "<internal>",
+                    "--max-threads", "1",
+                    "--slots", "1",
+                ]
+            )
+            worker_b = mc.ClusterWorker(args_b)
+            self.assertNotEqual(worker_a.pending_dir, worker_b.pending_dir)
+
+            sent_urls: list[str] = []
+            orig_http = mc.http_json
+
+            def spy_http(
+                base_url: str, path: str, method: str = "GET", payload: dict[str, object] | None = None,
+                token: str | None = None, timeout: float = 30.0
+            ) -> dict[str, object]:
+                sent_urls.append(f"{base_url}{path}")
+                return orig_http(base_url, path, method, payload, token, timeout)
+
+            mc.http_json = spy_http  # type: ignore[assignment]
+            try:
+                self.assertTrue(worker_b._drain_pending_spool(retries=0))
+            finally:
+                mc.http_json = orig_http  # type: ignore[assignment]
+
+            # Switching --server to Coordinator B MUST NOT replay A's spooled fault to B!
+            self.assertEqual(sent_urls, [])
+            # And A's spool file remains safely intact for when worker reconnects to A!
+            self.assertEqual(len(list(worker_a.pending_dir.glob("*.json"))), 1)
+        finally:
+            srv_b.shutdown()
+            srv_b.server_close()
+            store_b.close()
 
 
 if __name__ == "__main__":
