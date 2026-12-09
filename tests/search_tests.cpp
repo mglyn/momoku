@@ -53,6 +53,8 @@ class EngineTestAccess {
 			Worker* worker = engine.threads.main_thread()->worker.get();
 			worker->qnodes = 0;
 			worker->params = SearchParams{};
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
 			result = worker->qsearch(PV, position, ss, alpha, beta);
 			testData[qn] = worker->qnodes;
 		});
@@ -91,8 +93,9 @@ class EngineTestAccess {
 			engine.threads.stop = false;
 			engine.threads.abortedSearch = false;
 
-			(void)worker->qsearch(NonPV, position, ss, 0, 1);
-			stopped = engine.threads.stop.load() && engine.threads.abortedSearch.load();
+			const Value value = worker->qsearch(NonPV, position, ss, 0, 1);
+			stopped = value == VALUE_ZERO && worker->qnodes == 1 && engine.threads.stop.load() &&
+					  engine.threads.abortedSearch.load();
 			engine.threads.stop = false;
 			engine.threads.abortedSearch = false;
 		});

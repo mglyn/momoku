@@ -1047,6 +1047,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	Worker* thisThread = this;
 	if (is_mainthread())
 		main_manager()->check_time(*thisThread);
+	if (threads.stop.load(std::memory_order_relaxed))
+		return VALUE_ZERO;
 	Piece us = pos.side_to_move(), op = ~us;
 	opT5 = st.cntT[T5][op];
 	bestValue = -VALUE_INFINITE;
