@@ -707,10 +707,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
 		const int razorMargin =
 			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
-		if (nnuePruning != 2 && (nnuePruning == 0 || !opT) && !PvNode && depth < maxRazorDepth &&
-			(!is_win(alpha) || !ttHit) && eval + razorMargin < alpha) {
+		if (nnuePruning != 2 && !opT && !PvNode && depth < maxRazorDepth && (!is_win(alpha) || !ttHit) &&
+			eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
-			if (nnuePruning == 0 || value <= alpha || threads.stop.load(std::memory_order_relaxed))
+			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
 		}
 	}
