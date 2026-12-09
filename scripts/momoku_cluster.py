@@ -335,6 +335,132 @@ def verify_reported_engine_identity(
     raise ValueError(f"{context}: unknown engine kind {engine_kind!r}")
 
 
+CLASSICAL_NNUE_VALUES = {"", "<internal>", "none", "off"}
+
+
+def _extract_nnue_file_option(opts: dict[str, Any] | None, context: str) -> tuple[bool, str | None, dict[str, str | int]]:
+    """Extract case-insensitive `NNUEFile` from `opts`, rejecting conflicting duplicates."""
+    clean: dict[str, str | int] = {}
+    found_vals: list[str] = []
+    for k, v in (opts or {}).items():
+        if str(k).strip().lower() == "nnuefile":
+            found_vals.append(str(v).strip())
+        else:
+            clean[str(k)] = v
+    if len(set(found_vals)) > 1:
+        raise ValueError(f"{context}: conflicting NNUEFile option values {found_vals!r}")
+    if found_vals:
+        return True, found_vals[0], clean
+    return False, None, clean
+
+
+def validate_nnue_opts_at_creation(opts: dict[str, Any] | None, use_nnue: bool, context: str) -> None:
+    """Reject option overrides that contradict the job's declared NNUE/classical mode at creation."""
+    has_override, raw_val, _ = _extract_nnue_file_option(opts, context)
+    if not has_override:
+        return
+    assert raw_val is not None
+    is_classical = raw_val.lower() in CLASSICAL_NNUE_VALUES
+    if use_nnue and is_classical:
+        raise ValueError(
+            f"{context}: NNUEFile={raw_val!r} disables NNUE on a use_nnue=True job (use --no-nnue for classical)"
+        )
+    if not use_nnue and not is_classical:
+        raise ValueError(
+            f"{context}: NNUEFile={raw_val!r} enables NNUE on a classical (--no-nnue) job"
+        )
+
+
+def resolve_effective_nnue_opts(
+    opts: dict[str, str | int],
+    *,
+    use_nnue: bool,
+    default_nnue_path: Path | None,
+    required_nnue_sha256: str | None,
+    context: str,
+) -> tuple[dict[str, str | int], str, str | None]:
+    """After merging all UCI options, determine canonical `NNUEFile`, effective mode, and SHA-256."""
+    has_override, raw_val, clean = _extract_nnue_file_option(opts, context)
+    if has_override:
+        assert raw_val is not None
+        final_val = raw_val
+    elif use_nnue:
+        if not default_nnue_path or not default_nnue_path.is_file():
+            raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
+        final_val = str(default_nnue_path)
+    else:
+        final_val = "<internal>"
+
+    if final_val.lower() in CLASSICAL_NNUE_VALUES:
+        eff_mode = "classical"
+        eff_sha: str | None = None
+        clean["NNUEFile"] = "<internal>"
+    else:
+        p = Path(final_val).expanduser().resolve()
+        if not p.is_file():
+            raise RuntimeError(f"{context}: effective NNUEFile does not exist: {p}")
+        eff_mode = "nnue"
+        eff_sha = mt.sha256_file(p).lower()
+        clean["NNUEFile"] = str(p)
+
+    if use_nnue:
+        if eff_mode != "nnue" or eff_sha is None:
+            raise RuntimeError(
+                f"{context}: job requires NNUE evaluation, but merged options resolved to classical ({final_val!r})"
+            )
+        if required_nnue_sha256 and eff_sha != required_nnue_sha256.lower():
+            raise RuntimeError(
+                f"{context}: effective NNUE sha256 {eff_sha} != required {required_nnue_sha256.lower()}"
+            )
+    else:
+        if eff_mode != "classical" or eff_sha is not None:
+            raise RuntimeError(
+                f"{context}: job requires classical evaluation, but merged options resolved to NNUE ({final_val!r})"
+            )
+    return clean, eff_mode, eff_sha
+
+
+def verify_reported_nnue_identity(
+    *,
+    use_nnue: bool,
+    required_sha256: str | None,
+    base_mode: Any,
+    base_sha256: Any,
+    cand_mode: Any,
+    cand_sha256: Any,
+    context: str,
+) -> str | None:
+    """Verify both sides' effective NNUE mode & digest against job policy; returns pinned NNUE sha256 if use_nnue."""
+    bm = str(base_mode or "").strip().lower()
+    cm = str(cand_mode or "").strip().lower()
+    bs = str(base_sha256).strip().lower() if base_sha256 is not None else None
+    cs = str(cand_sha256).strip().lower() if cand_sha256 is not None else None
+
+    if not use_nnue:
+        if bm != "classical" or cm != "classical" or bs is not None or cs is not None:
+            raise ValueError(
+                f"{context}: classical job requires base/cand classical with no NNUE digest, "
+                f"got base=({bm!r}, {bs!r}), cand=({cm!r}, {cs!r})"
+            )
+        return None
+
+    if bm != "nnue" or cm != "nnue":
+        raise ValueError(
+            f"{context}: NNUE job requires both sides in nnue mode, got base={bm!r}, cand={cm!r}"
+        )
+    if not bs or not SHA256_RE.fullmatch(bs) or not cs or not SHA256_RE.fullmatch(cs):
+        raise ValueError(
+            f"{context}: NNUE job requires valid 64-char SHA-256 for both sides, got base={bs!r}, cand={cs!r}"
+        )
+    if bs != cs:
+        raise ValueError(f"{context}: base NNUE sha256 {bs} != cand NNUE sha256 {cs}")
+    if required_sha256 and bs != required_sha256.lower():
+        raise ValueError(
+            f"{context}: reported NNUE sha256 {bs} != job required {required_sha256.lower()}"
+        )
+    return bs
+
+
 def is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
@@ -585,6 +711,15 @@ CREATE TABLE IF NOT EXISTS job_trajectory (
     elo_err95 REAL NOT NULL,
     PRIMARY KEY (job_id, prefix_pairs)
 );
+
+CREATE TABLE IF NOT EXISTS task_leases (
+    job_id TEXT NOT NULL,
+    task_idx INTEGER NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    worker_id TEXT NOT NULL,
+    issued_at REAL NOT NULL,
+    PRIMARY KEY (job_id, task_idx, lease_epoch)
+);
 """
 
 
@@ -610,6 +745,14 @@ class ClusterStore:
         if "lease_epoch" not in task_cols:
             self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
             self.conn.execute("UPDATE tasks SET lease_epoch = attempts WHERE lease_epoch = 0 AND attempts > 0")
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO task_leases (job_id, task_idx, lease_epoch, worker_id, issued_at)
+            SELECT job_id, task_idx, lease_epoch, lease_worker, COALESCE(completed_at, 0.0)
+            FROM tasks
+            WHERE lease_worker IS NOT NULL AND lease_epoch > 0
+            """
+        )
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -723,8 +866,20 @@ class ClusterStore:
         hash_mb = max(1, int(spec.get("hash_mb", 32)))
         seed = int(spec.get("seed", 42))
         batch_size = max(1, int(spec.get("batch_size", 2)))
+        use_nnue = not bool(spec.get("no_nnue", False))
+        nnue_sha256_raw = spec.get("nnue_sha256")
+        nnue_sha256: str | None = None
+        if nnue_sha256_raw is not None and str(nnue_sha256_raw).strip():
+            if not use_nnue:
+                raise ValueError("cannot specify nnue_sha256 on a classical (--no-nnue) job")
+            nnue_sha256 = str(nnue_sha256_raw).strip().lower()
+            if not SHA256_RE.fullmatch(nnue_sha256):
+                raise ValueError(f"invalid nnue_sha256: {nnue_sha256_raw!r}")
+
         base_opts = sanitize_and_validate_threads(spec.get("base_opts"), threads, "SPRT base_opts")
         cand_opts = sanitize_and_validate_threads(spec.get("cand_opts"), threads, "SPRT cand_opts")
+        validate_nnue_opts_at_creation(base_opts, use_nnue, "SPRT base_opts")
+        validate_nnue_opts_at_creation(cand_opts, use_nnue, "SPRT cand_opts")
 
         base_ref = str(spec["base_ref"]).strip()
         cand_ref = str(spec["cand_ref"]).strip()
@@ -772,8 +927,9 @@ class ClusterStore:
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             "threads": threads,
             "hash_mb": hash_mb,
-            "use_nnue": not bool(spec.get("no_nnue", False)),
-            "nnue_sha256": spec.get("nnue_sha256"),
+            "use_nnue": use_nnue,
+            "nnue_sha256": nnue_sha256,
+            "effective_nnue_sha256": nnue_sha256,
             "elo0": elo0,
             "elo1": elo1,
             "alpha": alpha,
@@ -835,12 +991,23 @@ class ClusterStore:
         if fmt not in ("round-robin", "gauntlet"):
             raise ValueError(f"unsupported tournament format: {fmt!r}")
 
+        use_nnue = not bool(spec.get("no_nnue", False))
+        nnue_sha256_raw = spec.get("nnue_sha256")
+        nnue_sha256: str | None = None
+        if nnue_sha256_raw is not None and str(nnue_sha256_raw).strip():
+            if not use_nnue:
+                raise ValueError("cannot specify nnue_sha256 on a classical (--no-nnue) job")
+            nnue_sha256 = str(nnue_sha256_raw).strip().lower()
+            if not SHA256_RE.fullmatch(nnue_sha256):
+                raise ValueError(f"invalid nnue_sha256: {nnue_sha256_raw!r}")
+
         participants: list[dict[str, Any]] = []
         for idx, p in enumerate(raw_participants):
             label = str(p["label"]).strip()
             ref = str(p["ref"]).strip()
             threads = max(1, int(p.get("threads", 1)))
             clean_opts = sanitize_and_validate_threads(p.get("opts"), threads, f"participant[{idx}] {label!r}")
+            validate_nnue_opts_at_creation(clean_opts, use_nnue, f"participant[{idx}] {label!r}")
             p_kind, p_commit, p_allowed_sha = normalize_engine_spec(
                 ref=ref,
                 commit=p.get("commit"),
@@ -898,8 +1065,9 @@ class ClusterStore:
             "movetime": int(spec.get("movetime", 250)),
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             "hash_mb": hash_mb,
-            "use_nnue": not bool(spec.get("no_nnue", False)),
-            "nnue_sha256": spec.get("nnue_sha256"),
+            "use_nnue": use_nnue,
+            "nnue_sha256": nnue_sha256,
+            "effective_nnue_sha256": nnue_sha256,
             "seed": seed,
             "batch_size": batch_size,
             "watchdog_s": float(spec.get("watchdog_s", 60.0)),
@@ -1013,10 +1181,56 @@ class ClusterStore:
             else:
                 self._finalize_draining_if_ready_locked(jid, now)
 
-    def claim_tasks(self, worker_id: str, max_tasks: int, max_threads: int) -> dict[str, Any]:
+    @staticmethod
+    def _worker_can_run_job(
+        job_kind: str,
+        cfg: dict[str, Any],
+        *,
+        worker_platform: str | None,
+        has_nnue: bool | None,
+        nnue_sha256: str | None,
+        local_bin_digests: dict[str, str] | None,
+    ) -> bool:
+        if cfg.get("use_nnue", True):
+            if has_nnue is False:
+                return False
+            req_sha = cfg.get("nnue_sha256") or cfg.get("effective_nnue_sha256")
+            if req_sha and (has_nnue is not None or nnue_sha256 is not None):
+                if (nnue_sha256 or "").strip().lower() != str(req_sha).strip().lower():
+                    return False
+
+        if local_bin_digests is not None:
+            engines: list[tuple[str, str, str, dict[str, list[str]] | None]] = []
+            if job_kind == "sprt":
+                engines.append((str(cfg.get("base_kind") or "git"), "base", str(cfg.get("base_ref") or ""), cfg.get("base_allowed_sha256")))
+                engines.append((str(cfg.get("cand_kind") or "git"), "cand", str(cfg.get("cand_ref") or ""), cfg.get("cand_allowed_sha256")))
+            else:
+                for p in cfg.get("participants") or []:
+                    engines.append((str(p.get("kind") or "git"), str(p["label"]), str(p["ref"]), p.get("allowed_sha256")))
+            for ekind, label, ref, allowed_sha in engines:
+                if ekind != "external":
+                    continue
+                digest = local_bin_digests.get(label) or local_bin_digests.get(ref)
+                if not digest or not is_allowed_external_sha256(allowed_sha, digest, worker_platform):
+                    return False
+        return True
+
+    def claim_tasks(
+        self,
+        worker_id: str,
+        max_tasks: int,
+        max_threads: int,
+        *,
+        worker_platform: str | None = None,
+        has_nnue: bool | None = None,
+        nnue_sha256: str | None = None,
+        local_bin_digests: dict[str, str] | None = None,
+        skip_job_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
         max_threads = max(1, int(max_threads))
+        skip_set = {str(x) for x in (skip_job_ids or [])}
 
         with self._tx():
             self._reclaim_expired_locked(now)
@@ -1031,7 +1245,18 @@ class ClusterStore:
 
             for job in job_rows:
                 jid = job["job_id"]
+                if jid in skip_set:
+                    continue
                 cfg = json.loads(job["config_json"])
+                if not self._worker_can_run_job(
+                    job["kind"],
+                    cfg,
+                    worker_platform=worker_platform,
+                    has_nnue=has_nnue,
+                    nnue_sha256=nnue_sha256,
+                    local_bin_digests=local_bin_digests,
+                ):
+                    continue
                 lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
                 req_threads = max(1, int(job["required_threads"]))
                 batch_size = max(1, int(cfg.get("batch_size", 2)))
@@ -1056,9 +1281,11 @@ class ClusterStore:
                     )
                 claimed_tasks = []
                 updates = []
+                lease_log = []
                 for r in rows:
                     next_epoch = int(r["lease_epoch"]) + 1
                     updates.append((worker_id, next_epoch, now + lease_ttl, jid, r["task_idx"]))
+                    lease_log.append((jid, r["task_idx"], next_epoch, worker_id, now))
                     claimed_tasks.append(
                         {
                             "task_idx": r["task_idx"],
@@ -1076,6 +1303,13 @@ class ClusterStore:
                     WHERE job_id=? AND task_idx=? AND state='pending'
                     """,
                     updates,
+                )
+                self.conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO task_leases (job_id, task_idx, lease_epoch, worker_id, issued_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    lease_log,
                 )
                 return {
                     "job": {
@@ -1185,8 +1419,6 @@ class ClusterStore:
             job = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not job:
                 raise KeyError(f"job not found: {job_id}")
-            if job["status"] not in ("running", "queued", "draining"):
-                return {"accepted": 0, "duplicates": 0, "rejected": len(validated), "job_status": job["status"]}
 
             cfg = json.loads(job["config_json"])
             wrow = self.conn.execute("SELECT platform, arch FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
@@ -1194,15 +1426,23 @@ class ClusterStore:
             matchup_by_id = (
                 {int(m["matchup_id"]): m for m in cfg.get("matchups", [])} if job["kind"] == "tournament" else {}
             )
+            use_nnue = bool(cfg.get("use_nnue", True))
+            pinned_nnue_sha: str | None = cfg.get("nnue_sha256") or cfg.get("effective_nnue_sha256")
+            newly_pinned_nnue_sha: str | None = None
 
-            # First pass: read task states & strictly verify engine identities BEFORE any DB writes!
-            to_apply: list[tuple[dict[str, Any], int, int]] = []
+            # First pass: inspect tasks, authorize late confirmed faults via `task_leases`,
+            # and strictly verify engine + effective NNUE identities BEFORE any DB writes!
+            to_apply: list[tuple[dict[str, Any], int, int, bool]] = []
+            late_faults: list[tuple[dict[str, Any], int, int]] = []
             duplicates = 0
             rejected = 0
+
+            job_active = job["status"] in ("running", "queued", "draining")
 
             for res in validated:
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
+                is_fault = (res.get("fault") is not None) or (res.get("forfeit") is not None)
                 trow = self.conn.execute(
                     "SELECT state, lease_worker, lease_epoch, matchup_id FROM tasks WHERE job_id=? AND task_idx=?",
                     (job_id, tidx),
@@ -1211,81 +1451,117 @@ class ClusterStore:
                     rejected += 1
                     continue
 
-                # Idempotent network retry for the exact same (worker_id, lease_epoch)
-                if (
+                is_current_lease = (
+                    trow["state"] == "leased"
+                    and trow["lease_worker"] == worker_id
+                    and int(trow["lease_epoch"]) == epoch
+                )
+                is_same_done = (
                     trow["state"] == "done"
                     and trow["lease_worker"] == worker_id
                     and int(trow["lease_epoch"]) == epoch
-                ):
+                )
+
+                if is_fault:
+                    # A genuine engine crash/forfeit from ANY historically issued lease on this job
+                    # MUST invalidate the match even if the task was later re-leased or the job finished!
+                    had_lease = is_current_lease or is_same_done
+                    if not had_lease:
+                        lrow = self.conn.execute(
+                            "SELECT 1 FROM task_leases WHERE job_id=? AND task_idx=? AND lease_epoch=? AND worker_id=?",
+                            (job_id, tidx, epoch, worker_id),
+                        ).fetchone()
+                        had_lease = lrow is not None
+                    if not had_lease:
+                        rejected += 1
+                        continue
+                    if job["status"] in ("INVALID", "CANCELLED"):
+                        duplicates += 1
+                        continue
+                    if is_current_lease and job_active:
+                        to_apply.append((res, tidx, epoch, True))
+                    else:
+                        late_faults.append((res, tidx, epoch))
+                    continue
+
+                # Non-fault result: idempotent retry for the exact same (worker_id, lease_epoch)
+                if is_same_done:
                     duplicates += 1
                     continue
 
-                # Fencing check: strictly accept ONLY the current active lease holder & epoch!
-                if (
-                    trow["state"] != "leased"
-                    or trow["lease_worker"] != worker_id
-                    or int(trow["lease_epoch"]) != epoch
-                ):
+                if not job_active or not is_current_lease:
                     rejected += 1
                     continue
 
-                if res.get("fault") is None:
-                    wplat = registered_platform or (
-                        str(res["worker_platform"]).strip() if res.get("worker_platform") else None
+                wplat = registered_platform or (
+                    str(res["worker_platform"]).strip() if res.get("worker_platform") else None
+                )
+                if job["kind"] == "sprt":
+                    verify_reported_engine_identity(
+                        engine_kind=str(cfg.get("base_kind") or "git"),
+                        pinned_commit=cfg.get("base_commit"),
+                        allowed_sha256=cfg.get("base_allowed_sha256"),
+                        label="base",
+                        reported_source=res.get("base_source"),
+                        reported_sha256=res.get("base_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} base",
                     )
-                    if job["kind"] == "sprt":
-                        verify_reported_engine_identity(
-                            engine_kind=str(cfg.get("base_kind") or "git"),
-                            pinned_commit=cfg.get("base_commit"),
-                            allowed_sha256=cfg.get("base_allowed_sha256"),
-                            label="base",
-                            reported_source=res.get("base_source"),
-                            reported_sha256=res.get("base_sha256"),
-                            worker_platform=wplat,
-                            context=f"task {tidx} base",
-                        )
-                        verify_reported_engine_identity(
-                            engine_kind=str(cfg.get("cand_kind") or "git"),
-                            pinned_commit=cfg.get("cand_commit"),
-                            allowed_sha256=cfg.get("cand_allowed_sha256"),
-                            label="cand",
-                            reported_source=res.get("cand_source"),
-                            reported_sha256=res.get("cand_sha256"),
-                            worker_platform=wplat,
-                            context=f"task {tidx} cand",
-                        )
-                    elif job["kind"] == "tournament":
-                        mid = int(trow["matchup_id"])
-                        m = matchup_by_id[mid]
-                        ps = cfg["participants"]
-                        p_base = ps[int(m["p2"])]
-                        p_cand = ps[int(m["p1"])]
-                        verify_reported_engine_identity(
-                            engine_kind=str(p_base.get("kind") or "git"),
-                            pinned_commit=p_base.get("commit"),
-                            allowed_sha256=p_base.get("allowed_sha256"),
-                            label=str(p_base["label"]),
-                            reported_source=res.get("base_source"),
-                            reported_sha256=res.get("base_sha256"),
-                            worker_platform=wplat,
-                            context=f"task {tidx} participant {p_base['label']!r}",
-                        )
-                        verify_reported_engine_identity(
-                            engine_kind=str(p_cand.get("kind") or "git"),
-                            pinned_commit=p_cand.get("commit"),
-                            allowed_sha256=p_cand.get("allowed_sha256"),
-                            label=str(p_cand["label"]),
-                            reported_source=res.get("cand_source"),
-                            reported_sha256=res.get("cand_sha256"),
-                            worker_platform=wplat,
-                            context=f"task {tidx} participant {p_cand['label']!r}",
-                        )
+                    verify_reported_engine_identity(
+                        engine_kind=str(cfg.get("cand_kind") or "git"),
+                        pinned_commit=cfg.get("cand_commit"),
+                        allowed_sha256=cfg.get("cand_allowed_sha256"),
+                        label="cand",
+                        reported_source=res.get("cand_source"),
+                        reported_sha256=res.get("cand_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} cand",
+                    )
+                elif job["kind"] == "tournament":
+                    mid = int(trow["matchup_id"])
+                    m = matchup_by_id[mid]
+                    ps = cfg["participants"]
+                    p_base = ps[int(m["p2"])]
+                    p_cand = ps[int(m["p1"])]
+                    verify_reported_engine_identity(
+                        engine_kind=str(p_base.get("kind") or "git"),
+                        pinned_commit=p_base.get("commit"),
+                        allowed_sha256=p_base.get("allowed_sha256"),
+                        label=str(p_base["label"]),
+                        reported_source=res.get("base_source"),
+                        reported_sha256=res.get("base_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} participant {p_base['label']!r}",
+                    )
+                    verify_reported_engine_identity(
+                        engine_kind=str(p_cand.get("kind") or "git"),
+                        pinned_commit=p_cand.get("commit"),
+                        allowed_sha256=p_cand.get("allowed_sha256"),
+                        label=str(p_cand["label"]),
+                        reported_source=res.get("cand_source"),
+                        reported_sha256=res.get("cand_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} participant {p_cand['label']!r}",
+                    )
 
-                to_apply.append((res, tidx, epoch))
+                eff_nnue = verify_reported_nnue_identity(
+                    use_nnue=use_nnue,
+                    required_sha256=pinned_nnue_sha,
+                    base_mode=res.get("base_nnue_mode"),
+                    base_sha256=res.get("base_nnue_sha256"),
+                    cand_mode=res.get("cand_nnue_mode"),
+                    cand_sha256=res.get("cand_nnue_sha256"),
+                    context=f"task {tidx} nnue",
+                )
+                if eff_nnue and pinned_nnue_sha is None:
+                    pinned_nnue_sha = eff_nnue
+                    newly_pinned_nnue_sha = eff_nnue
+
+                to_apply.append((res, tidx, epoch, False))
 
             accepted = 0
             fault_msg: str | None = None
-            for res, tidx, epoch in to_apply:
+            for res, tidx, epoch, _is_fault in to_apply:
                 if res.get("fault"):
                     fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}): {res['fault']}"
                 elif res.get("forfeit"):
@@ -1305,6 +1581,20 @@ class ClusterStore:
                     accepted += 1
                 else:
                     rejected += 1
+
+            for res, tidx, epoch in late_faults:
+                accepted += 1
+                if res.get("fault"):
+                    fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}, late): {res['fault']}"
+                elif res.get("forfeit"):
+                    fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}, late): time_forfeit {res['forfeit']}"
+
+            if newly_pinned_nnue_sha and accepted > 0 and not fault_msg:
+                cfg["effective_nnue_sha256"] = newly_pinned_nnue_sha
+                self.conn.execute(
+                    "UPDATE jobs SET config_json=? WHERE job_id=?",
+                    (json.dumps(cfg), job_id),
+                )
 
             if accepted > 0:
                 self.conn.execute(
@@ -1327,9 +1617,9 @@ class ClusterStore:
             elif job["kind"] == "sprt":
                 if job["status"] == "draining":
                     new_status = self._finalize_draining_if_ready_locked(job_id, now)
-                elif accepted > 0:
+                elif accepted > 0 and job_active:
                     new_status = self._advance_sprt_prefix_locked(job_id, cfg, json.loads(job["summary_json"]), now)
-            elif job["kind"] == "tournament" and accepted > 0:
+            elif job["kind"] == "tournament" and accepted > 0 and job_active:
                 new_status = self._recompute_tournament_locked(job_id, cfg, now)
 
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "job_status": new_status}
@@ -1777,6 +2067,14 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             got = auth[7:].strip()
             if hmac.compare_digest(got, expected):
                 return True
+        # Drain small unread POST bodies before closing so Windows/TCP clients
+        # reliably receive the 401 response instead of a socket RST (WinError 10053).
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if 0 < length <= 65536:
+                self.rfile.read(length)
+        except Exception:
+            pass
         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized: valid Bearer token required"})
         return False
 
@@ -1833,6 +2131,11 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     worker_id=str(payload["worker_id"]),
                     max_tasks=int(payload.get("max_tasks", 2)),
                     max_threads=int(payload.get("max_threads", 1)),
+                    worker_platform=payload.get("worker_platform"),
+                    has_nnue=payload.get("has_nnue"),
+                    nnue_sha256=payload.get("nnue_sha256"),
+                    local_bin_digests=payload.get("local_bin_digests"),
+                    skip_job_ids=payload.get("skip_job_ids"),
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
@@ -1917,14 +2220,7 @@ class WorkerEngineManager:
             ["cmake", "--build", "--preset", f"{self.preset}-build", "-j", str(self.build_jobs)],
             cwd=str(wt), check=True,
         )
-        path_file = wt / "build" / "cmake" / self.preset / "engine-path-Release.txt"
-        if path_file.is_file():
-            built = Path(path_file.read_text(encoding="utf-8").strip())
-            if not built.is_absolute():
-                built = (wt / built).resolve()
-        else:
-            built = mt.find_engine_binary(wt / "build" / "cmake" / self.preset)
-        return built
+        return mt.built_engine_path(wt, self.preset)
 
     def resolve(
         self,
@@ -2051,14 +2347,18 @@ class ClusterWorker:
         self.name = args.name or socket.gethostname()
         self.worker_id = args.worker_id or f"{self.name}-{hashlib.sha256(f'{self.name}-{os.getpid()}'.encode()).hexdigest()[:6]}"
         self.cpu_count = mt.available_cpus()
-        self.max_threads = args.max_threads or max(1, self.cpu_count // 2)
-        self.slots = args.slots or self.max_threads
+        self.max_threads = max(1, int(args.max_threads)) if args.max_threads else max(1, self.cpu_count // 2)
+        self.slots = max(1, int(args.slots)) if args.slots else self.max_threads
         self.lease_ttl_s = float(args.lease_ttl)
         self.poll_s = float(args.poll)
         self.no_tc_scaling = bool(args.no_tc_scaling)
-        self.nnue_path: Path | None = Path(args.nnue).resolve() if args.nnue else mt.find_default_nnue()
-        self.nnue_sha256 = mt.sha256_file(self.nnue_path) if self.nnue_path else None
+        if args.nnue is not None and str(args.nnue).strip().lower() in CLASSICAL_NNUE_VALUES:
+            self.nnue_path: Path | None = None
+        else:
+            self.nnue_path = Path(args.nnue).resolve() if args.nnue else mt.find_default_nnue()
+        self.nnue_sha256 = mt.sha256_file(self.nnue_path).lower() if (self.nnue_path and self.nnue_path.is_file()) else None
         self.local_bins: dict[str, Path] = {}
+        self.local_bin_digests: dict[str, str] = {}
         for spec in args.local_bin or []:
             if "=" not in spec:
                 raise ValueError(f"--local-bin expects KEY=PATH, got {spec!r}")
@@ -2066,13 +2366,20 @@ class ClusterWorker:
             p = Path(v.strip()).expanduser().resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"local binary not found: {p}")
-            self.local_bins[k.strip()] = p
+            key = k.strip()
+            self.local_bins[key] = p
+            self.local_bin_digests[key] = mt.sha256_file(p).lower()
+        self.work_dir = Path(args.work_dir).resolve()
+        self.pending_dir = self.work_dir / "pending_submits"
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        default_build_jobs = max(1, self.max_threads)
+        build_jobs = max(1, int(args.build_jobs)) if args.build_jobs is not None else default_build_jobs
         self.engine_mgr = WorkerEngineManager(
             repo_dir=Path(args.repo),
-            work_dir=Path(args.work_dir),
+            work_dir=self.work_dir,
             preset=args.preset,
             local_bins=self.local_bins,
-            build_jobs=args.build_jobs or self.cpu_count,
+            build_jobs=build_jobs,
             keep_builds=args.keep_builds,
         )
         self.isa = ""
@@ -2081,11 +2388,84 @@ class ClusterWorker:
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._cancel_jobs: set[str] = set()
+        self._job_skip_until: dict[str, float] = {}
+        self._job_skip_ttl_s = 120.0
         self._current_job_id: str | None = None
         self._busy_slots = 0
         # Active claimed tasks: map (job_id, task_idx) -> lease_epoch
         self._active_tasks: dict[tuple[str, int], int] = {}
+        # Keys persisted on disk awaiting coordinator acknowledgement: (job_id, task_idx, lease_epoch)
+        self._spooled_keys: set[tuple[str, int, int]] = set()
         self._max_loops = args.max_loops
+        self._reload_spool_index()
+
+    def _spool_path(self, jid: str, tidx: int, epoch: int) -> Path:
+        safe_jid = re.sub(r"[^A-Za-z0-9_.-]+", "_", jid)
+        return self.pending_dir / f"{safe_jid}__{tidx}__e{epoch}.json"
+
+    def _reload_spool_index(self) -> None:
+        if not self.pending_dir.is_dir():
+            return
+        for p in sorted(self.pending_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                jid = str(data["job_id"])
+                res = data["result"]
+                tidx = int(res["task_idx"])
+                epoch = int(res["lease_epoch"])
+            except Exception:
+                continue
+            with self._state_lock:
+                self._spooled_keys.add((jid, tidx, epoch))
+                self._active_tasks[(jid, tidx)] = epoch
+
+    def _save_pending_result(self, jid: str, res: dict[str, Any]) -> None:
+        tidx = int(res["task_idx"])
+        epoch = int(res["lease_epoch"])
+        dst = self._spool_path(jid, tidx, epoch)
+        tmp = dst.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"job_id": jid, "worker_id": self.worker_id, "result": res}), encoding="utf-8")
+        os.replace(tmp, dst)
+        with self._state_lock:
+            self._spooled_keys.add((jid, tidx, epoch))
+            self._active_tasks[(jid, tidx)] = epoch
+
+    def _delete_pending_result(self, jid: str, tidx: int, epoch: int) -> None:
+        dst = self._spool_path(jid, tidx, epoch)
+        try:
+            dst.unlink()
+        except FileNotFoundError:
+            pass
+        with self._state_lock:
+            self._spooled_keys.discard((jid, tidx, epoch))
+            if self._active_tasks.get((jid, tidx)) == epoch:
+                self._active_tasks.pop((jid, tidx), None)
+
+    def _drain_pending_spool(self, retries: int = 0) -> bool:
+        """Retransmit all durably spooled results until Coordinator acknowledges receipt."""
+        if not self.pending_dir.is_dir():
+            return True
+        by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for p in sorted(self.pending_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                jid = str(data["job_id"])
+                wid = str(data.get("worker_id") or self.worker_id)
+                res = data["result"]
+                tidx = int(res["task_idx"])
+                epoch = int(res["lease_epoch"])
+            except Exception:
+                continue
+            with self._state_lock:
+                self._spooled_keys.add((jid, tidx, epoch))
+                self._active_tasks[(jid, tidx)] = epoch
+            by_key.setdefault((jid, wid), []).append(res)
+
+        all_ok = True
+        for (jid, wid), batch in by_key.items():
+            if not self._flush_pending_submit(jid, batch, retries=retries, worker_id_override=wid):
+                all_ok = False
+        return all_ok
 
     def _probe_worker_nps(self, bin_path: Path, bin_sha: str, use_nnue: bool, load_concurrency: int) -> int:
         nnue_key = (self.nnue_sha256 or "none") if use_nnue else "classical"
@@ -2139,22 +2519,28 @@ class ClusterWorker:
         bin_a: Path,
         sha_a: str,
         src_a: str,
+        nnue_mode_a: str,
+        nnue_sha_a: str | None,
         bin_b: Path,
         sha_b: str,
         src_b: str,
+        nnue_mode_b: str,
+        nnue_sha_b: str | None,
         opts_a: dict[str, str | int],
         opts_b: dict[str, str | int],
         tc_ms: tuple[float, float] | None,
         tc_scale: float,
         worker_nps: int,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         jid = job["job_id"]
         tidx = int(task["task_idx"])
         epoch = int(task["lease_epoch"])
         cfg = job["config"]
-        t0 = time.monotonic()
         with self._state_lock:
+            if self._stop_event.is_set() or jid in self._cancel_jobs:
+                return None
             self._busy_slots += 1
+        t0 = time.monotonic()
         try:
             opening = {"id": task["opening_id"], "moves": task["opening_moves"]}
             mode = cfg["mode"]
@@ -2205,6 +2591,10 @@ class ClusterWorker:
                 "cand_sha256": sha_b,
                 "base_source": src_a,
                 "cand_source": src_b,
+                "base_nnue_mode": nnue_mode_a,
+                "base_nnue_sha256": nnue_sha_a,
+                "cand_nnue_mode": nnue_mode_b,
+                "cand_nnue_sha256": nnue_sha_b,
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
         except Exception as e:
@@ -2223,24 +2613,29 @@ class ClusterWorker:
                 # the lease until /api/tasks/submit confirms receipt!
 
     def _flush_pending_submit(
-        self, jid: str, pending_submit: list[dict[str, Any]], retries: int = 0
+        self,
+        jid: str,
+        pending_submit: list[dict[str, Any]],
+        retries: int = 0,
+        worker_id_override: str | None = None,
     ) -> bool:
         delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
+        submit_wid = worker_id_override or self.worker_id
         for attempt in range(retries + 1):
             try:
                 resp = http_json(
                     self.server_url,
                     "/api/tasks/submit",
                     "POST",
-                    {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
+                    {"worker_id": submit_wid, "job_id": jid, "results": pending_submit},
                     self.token,
                     timeout=30.0,
                 )
-                acked_tids = [int(r["task_idx"]) for r in pending_submit]
-                with self._state_lock:
-                    for tidx in acked_tids:
-                        self._active_tasks.pop((jid, tidx), None)
-                    if resp.get("job_status") not in ("running", "draining"):
+                acked = [(int(r["task_idx"]), int(r["lease_epoch"])) for r in pending_submit]
+                for tidx, epoch in acked:
+                    self._delete_pending_result(jid, tidx, epoch)
+                if resp.get("job_status") not in ("running", "draining"):
+                    with self._state_lock:
                         self._cancel_jobs.add(jid)
                 pending_submit.clear()
                 return True
@@ -2269,29 +2664,43 @@ class ClusterWorker:
 
         completed_tids: set[int] = set()
         pending_submit: list[dict[str, Any]] = []
+        setup_complete = False
         try:
             use_nnue = bool(cfg.get("use_nnue", True))
-            if use_nnue:
-                if not self.nnue_path or not self.nnue_path.is_file():
-                    raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
-                if cfg.get("nnue_sha256") and self.nnue_sha256 != cfg["nnue_sha256"]:
-                    raise RuntimeError(f"NNUE weight sha256 mismatch: worker={self.nnue_sha256} != job={cfg['nnue_sha256']}")
+            required_nnue_sha = cfg.get("nnue_sha256") or cfg.get("effective_nnue_sha256")
 
-            def build_common_opts(threads: int, extra: dict[str, Any] | None, ctx: str) -> dict[str, str | int]:
+            def build_common_opts(
+                threads: int, extra: dict[str, Any] | None, ctx: str
+            ) -> tuple[dict[str, str | int], str, str | None]:
                 clean_extra = sanitize_and_validate_threads(extra, threads, ctx)
-                opts: dict[str, str | int] = {"Threads": threads, "Hash": int(cfg.get("hash_mb", 32))}
-                if use_nnue and self.nnue_path:
-                    opts["NNUEFile"] = str(self.nnue_path)
-                opts.update(clean_extra)
-                return opts
+                merged: dict[str, str | int] = {"Threads": threads, "Hash": int(cfg.get("hash_mb", 32))}
+                merged.update(clean_extra)
+                return resolve_effective_nnue_opts(
+                    merged,
+                    use_nnue=use_nnue,
+                    default_nnue_path=self.nnue_path,
+                    required_nnue_sha256=required_nnue_sha,
+                    context=ctx,
+                )
 
-            resolved_matchups: dict[int, tuple[Path, str, str, Path, str, str, dict[str, str | int], dict[str, str | int]]] = {}
+            resolved_matchups: dict[
+                int,
+                tuple[
+                    Path, str, str, str, str | None,
+                    Path, str, str, str, str | None,
+                    dict[str, str | int], dict[str, str | int],
+                ],
+            ] = {}
             probe_bin: Path | None = None
             probe_sha = ""
             if job["kind"] == "sprt":
                 job_threads = max(1, int(cfg.get("threads", 1)))
-                base_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
-                cand_opts = build_common_opts(job_threads, cfg.get("cand_opts"), "cand_opts")
+                base_opts, base_nnm, base_nns = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
+                cand_opts, cand_nnm, cand_nns = build_common_opts(job_threads, cfg.get("cand_opts"), "cand_opts")
+                if use_nnue and base_nns != cand_nns:
+                    raise RuntimeError(
+                        f"base effective NNUE sha256 ({base_nns}) != cand effective NNUE sha256 ({cand_nns})"
+                    )
                 base_bin, base_sha, base_src = self.engine_mgr.resolve(
                     cfg["base_ref"],
                     cfg.get("base_commit"),
@@ -2306,11 +2715,23 @@ class ClusterWorker:
                     engine_kind=str(cfg.get("cand_kind") or "git"),
                     allowed_sha256=cfg.get("cand_allowed_sha256"),
                 )
-                resolved_matchups[0] = (base_bin, base_sha, base_src, cand_bin, cand_sha, cand_src, base_opts, cand_opts)
+                resolved_matchups[0] = (
+                    base_bin, base_sha, base_src, base_nnm, base_nns,
+                    cand_bin, cand_sha, cand_src, cand_nnm, cand_nns,
+                    base_opts, cand_opts,
+                )
                 probe_bin, probe_sha = base_bin, base_sha
             else:
                 ps = cfg["participants"]
                 job_threads = max(int(p.get("threads", 1)) for p in ps)
+                p_opts = [
+                    build_common_opts(int(p.get("threads", 1)), p.get("opts"), p["label"])
+                    for p in ps
+                ]
+                if use_nnue:
+                    eff_shas = {nns for _o, _m, nns in p_opts}
+                    if len(eff_shas) != 1:
+                        raise RuntimeError(f"participants resolved to conflicting NNUE digests: {eff_shas}")
                 p_bins = [
                     self.engine_mgr.resolve(
                         p["ref"],
@@ -2325,11 +2746,11 @@ class ClusterWorker:
                 for m in cfg["matchups"]:
                     mid = int(m["matchup_id"])
                     i, j = int(m["p1"]), int(m["p2"])
-                    opts_j = build_common_opts(int(ps[j].get("threads", 1)), ps[j].get("opts"), ps[j]["label"])
-                    opts_i = build_common_opts(int(ps[i].get("threads", 1)), ps[i].get("opts"), ps[i]["label"])
+                    opts_j, nnm_j, nns_j = p_opts[j]
+                    opts_i, nnm_i, nns_i = p_opts[i]
                     resolved_matchups[mid] = (
-                        p_bins[j][0], p_bins[j][1], p_bins[j][2],
-                        p_bins[i][0], p_bins[i][1], p_bins[i][2],
+                        p_bins[j][0], p_bins[j][1], p_bins[j][2], nnm_j, nns_j,
+                        p_bins[i][0], p_bins[i][1], p_bins[i][2], nnm_i, nns_i,
                         opts_j, opts_i,
                     )
 
@@ -2347,42 +2768,75 @@ class ClusterWorker:
                     tc_scale = ref_nps / max(1, worker_nps)
                 tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
-                futs: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
-                for t in tasks:
-                    with self._state_lock:
-                        if self._stop_event.is_set() or jid in self._cancel_jobs:
-                            break
-                    mid = int(t["matchup_id"])
-                    ba, sa, srca, bb, sb, srcb, oa, ob = resolved_matchups[mid]
-                    fut = pool.submit(
-                        self._play_one_task, job, t, ba, sa, srca, bb, sb, srcb, oa, ob, tc_ms, tc_scale, worker_nps
-                    )
-                    futs[fut] = int(t["task_idx"])
+            setup_complete = True
 
-                for fut in concurrent.futures.as_completed(futs):
-                    res = fut.result()
-                    completed_tids.add(int(res["task_idx"]))
-                    pending_submit.append(res)
-                    if len(pending_submit) >= 1:
-                        self._flush_pending_submit(jid, pending_submit, retries=0)
+            # Bounded sliding-window dispatch: only submit a pair when a slot is actually free
+            # so cancelling mid-batch NEVER launches queued unstarted games!
+            task_iter = iter(tasks)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
+                in_flight: dict[concurrent.futures.Future[dict[str, Any] | None], int] = {}
+
+                def fill_slots() -> None:
+                    while len(in_flight) < active_slots:
+                        with self._state_lock:
+                            if self._stop_event.is_set() or jid in self._cancel_jobs:
+                                return
+                        t = next(task_iter, None)
+                        if t is None:
+                            return
+                        mid = int(t["matchup_id"])
+                        ba, sa, srca, nnma, nnsa, bb, sb, srcb, nnmb, nnsb, oa, ob = resolved_matchups[mid]
+                        fut = pool.submit(
+                            self._play_one_task,
+                            job, t,
+                            ba, sa, srca, nnma, nnsa,
+                            bb, sb, srcb, nnmb, nnsb,
+                            oa, ob, tc_ms, tc_scale, worker_nps,
+                        )
+                        in_flight[fut] = int(t["task_idx"])
+
+                fill_slots()
+                while in_flight:
+                    done_futs, _ = concurrent.futures.wait(
+                        in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for fut in done_futs:
+                        in_flight.pop(fut)
+                        res = fut.result()
+                        if res is None:
+                            continue
+                        completed_tids.add(int(res["task_idx"]))
+                        # Persist durably to disk BEFORE attempting HTTP submit so crashes/disconnects
+                        # can NEVER lose a confirmed engine fault or completed pair!
+                        self._save_pending_result(jid, res)
+                        pending_submit.append(res)
+                        if len(pending_submit) >= 1:
+                            self._flush_pending_submit(jid, pending_submit, retries=0)
+                    fill_slots()
 
             if pending_submit:
                 delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
                 if not self._flush_pending_submit(jid, pending_submit, retries=len(delays)):
                     raise RuntimeError(
-                        f"failed to submit {len(pending_submit)} completed task(s) for {jid} after retries"
+                        f"failed to submit {len(pending_submit)} completed task(s) for {jid} after retries "
+                        "(persisted in pending_submits spool for retry)"
                     )
+        except Exception:
+            if not setup_complete and not completed_tids:
+                with self._state_lock:
+                    self._job_skip_until[jid] = time.monotonic() + self._job_skip_ttl_s
+            raise
         finally:
             with self._state_lock:
-                unstarted_leftover = [
-                    [tidx, ep]
-                    for (j, tidx), ep in list(self._active_tasks.items())
-                    if j == jid and tidx not in completed_tids
-                ]
-                for (j, tidx) in list(self._active_tasks.keys()):
-                    if j == jid:
-                        self._active_tasks.pop((j, tidx), None)
+                unstarted_leftover: list[list[int]] = []
+                for (j, tidx), ep in list(self._active_tasks.items()):
+                    if j != jid:
+                        continue
+                    if tidx in completed_tids or (j, tidx, ep) in self._spooled_keys:
+                        # Keep spooled/unconfirmed results in self._active_tasks for heartbeat renewal!
+                        continue
+                    unstarted_leftover.append([tidx, ep])
+                    self._active_tasks.pop((j, tidx), None)
                 self._current_job_id = None
             if unstarted_leftover:
                 try:
@@ -2409,6 +2863,15 @@ class ClusterWorker:
                 if self._max_loops is not None and loops >= self._max_loops:
                     break
                 loops += 1
+
+                # Always flush any durably spooled results before claiming new work!
+                self._drain_pending_spool(retries=0)
+
+                now_mono = time.monotonic()
+                with self._state_lock:
+                    self._job_skip_until = {j: u for j, u in self._job_skip_until.items() if u > now_mono}
+                    skip_ids = sorted(self._job_skip_until.keys())
+
                 try:
                     claim = http_json(
                         self.server_url,
@@ -2418,6 +2881,11 @@ class ClusterWorker:
                             "worker_id": self.worker_id,
                             "max_tasks": max(1, min(self.slots * 2, 32)),
                             "max_threads": self.max_threads,
+                            "worker_platform": f"{platform.system()}/{platform.machine()}",
+                            "has_nnue": bool(self.nnue_path and self.nnue_path.is_file()),
+                            "nnue_sha256": self.nnue_sha256,
+                            "local_bin_digests": self.local_bin_digests,
+                            "skip_job_ids": skip_ids,
                         },
                         self.token,
                         timeout=20.0,
@@ -2444,13 +2912,22 @@ class ClusterWorker:
                     self._stop_event.wait(self.poll_s)
         finally:
             self._stop_event.set()
-            try:
-                http_json(
-                    self.server_url, "/api/tasks/release", "POST",
-                    {"worker_id": self.worker_id}, self.token, timeout=10.0,
-                )
-            except Exception:
-                pass
+            self._drain_pending_spool(retries=0)
+            # Release ONLY unspooled tasks; NEVER release durably spooled unconfirmed results!
+            by_job_release: dict[str, list[list[int]]] = {}
+            with self._state_lock:
+                for (j, tidx), ep in list(self._active_tasks.items()):
+                    if (j, tidx, ep) not in self._spooled_keys:
+                        by_job_release.setdefault(j, []).append([tidx, ep])
+            for jid, items in by_job_release.items():
+                try:
+                    http_json(
+                        self.server_url, "/api/tasks/release", "POST",
+                        {"worker_id": self.worker_id, "job_id": jid, "task_indices": items},
+                        self.token, timeout=10.0,
+                    )
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
