@@ -29,7 +29,7 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
 .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-weight:700; font-size:.78rem; white-space:nowrap }
 .st-H1_ACCEPTED, .st-COMPLETED, .st-online { background:#14532d; color:#86efac }
 .st-INVALID, .st-H0_REJECTED, .st-FAILED, .st-offline { background:#5b1a1a; color:#fca5a5 }
-.st-INCONCLUSIVE, .st-CANCELLED, .st-queued, .st-stale { background:#4a3a10; color:#fcd34d }
+.st-INCONCLUSIVE, .st-CANCELLED, .st-queued, .st-stale, .st-draining { background:#4a3a10; color:#fcd34d }
 .st-running, .st-busy { background:#1e3a5f; color:#93c5fd }
 .tiles { display:flex; gap:12px; flex-wrap:wrap }
 .tile { background:#203248; border-radius:8px; padding:11px 13px; display:grid; gap:4px; min-width:148px; flex:1 }
@@ -157,7 +157,7 @@ const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmt = (v, d=2, sign=false) => v == null || Number.isNaN(Number(v)) ? '—' : (sign && Number(v) > 0 ? '+' : '') + Number(v).toFixed(d);
 const BIN = ['LL','LD','WL/DD','WD','WW'];
 const STATUS_CN = {
-  queued:'排队中', running:'进行中', H1_ACCEPTED:'通过 · H1', H0_REJECTED:'否决 · H0',
+  queued:'排队中', running:'进行中', draining:'排空在途 · 待终审', H1_ACCEPTED:'通过 · H1', H0_REJECTED:'否决 · H0',
   INCONCLUSIVE:'未决', INVALID:'无效 · 故障', COMPLETED:'已完成', CANCELLED:'已取消',
   online:'空闲在线', busy:'计算中', stale:'心跳超时', offline:'离线'
 };
@@ -242,7 +242,7 @@ function renderOverview(ov) {
     }
     jtb.innerHTML = ov.jobs.map(j => {
       const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
-      const canCancel = j.status === 'running' || j.status === 'queued';
+      const canCancel = j.status === 'running' || j.status === 'queued' || j.status === 'draining';
       const summaryText = j.kind === 'sprt'
         ? (j.sprt ? `Elo ${fmt(j.sprt.elo,1,true)}±${fmt(j.sprt.elo_err95,1)} · LLR ${fmt(j.sprt.llr,2,true)}` : '等待首对结果')
         : (j.leader ? `榜首 ${esc(j.leader.label)} (${fmt(j.leader.elo,1,true)})` : '等待结果');
