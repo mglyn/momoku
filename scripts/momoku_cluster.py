@@ -10,23 +10,28 @@ Lightweight Coordinator + Multi-platform Worker (Linux / Windows / macOS) using
 only the Python 3.9+ standard library (HTTP + SQLite WAL + live HTML dashboard).
 
 Key capabilities:
-- Distributed Pentanomial SPRT (ordered-prefix scoring, early stop, zero-fault rule)
-- Distributed Multi-Version Tournaments (Round-Robin / Gauntlet, Bradley-Terry Elo, N x N crosstable)
+- Distributed Pentanomial SPRT (incremental ordered-prefix scoring, drain-on-bound
+  fault accounting, lease-epoch fencing, zero-fault rule)
+- Distributed Multi-Version Tournaments (Round-Robin / Gauntlet, Bradley-Terry Elo,
+  N x N crosstable)
+- Immutable Git commit pinning at job creation
 - Heterogeneous CPU fairness via per-worker Fishtest/OpenBench single-core NPS scaling
-- Multi-thread job scheduling (`slots = max_threads // job_threads`)
-- Spot-VM fault tolerance via lease TTL expiration & automatic task requeue
-- Compact metric-only wire sync (no bulky per-move PV logs uploaded to the small coordinator)
+- Multi-thread job scheduling (`slots = max_threads // job_threads`) with strict option checks
+- Spot-VM fault tolerance via lease TTL renewal from claim time & automatic task requeue
+- Safe-by-default loopback binding (`127.0.0.1`), mandatory Bearer token on non-loopback hosts
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import concurrent.futures
 import dataclasses
 import hashlib
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import math
 import os
@@ -42,7 +47,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
@@ -59,6 +64,7 @@ DEFAULT_WORKER_STALE_S = 90.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
+FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def utc_now() -> float:
@@ -81,6 +87,16 @@ def default_worker_preset() -> str:
     return "linux-native"
 
 
+def is_loopback_host(host: str) -> bool:
+    h = host.strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
     out: dict[str, str | int] = {}
     for raw in items or []:
@@ -98,17 +114,110 @@ def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
     return out
 
 
+def sanitize_and_validate_threads(
+    opts: dict[str, Any] | None, expected_threads: int, context: str
+) -> dict[str, str | int]:
+    """Ensure no case-variant of `Threads` in extra UCI options conflicts with `expected_threads`."""
+    clean: dict[str, str | int] = {}
+    for k, v in (opts or {}).items():
+        if str(k).strip().lower() == "threads":
+            try:
+                parsed = int(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{context}: invalid Threads option value {v!r}") from exc
+            if parsed != expected_threads:
+                raise ValueError(
+                    f"{context}: option {k}={parsed} conflicts with declared threads={expected_threads}"
+                )
+            continue
+        clean[str(k)] = v
+    return clean
+
+
 def parse_participant_spec(spec: str) -> dict[str, Any]:
     """Parse 'label|git_ref[|k=v,k2=v2]' into a participant descriptor."""
     parts = [p.strip() for p in spec.split("|")]
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise ValueError(f"invalid participant {spec!r}; expected 'label|ref' or 'label|ref|Threads=4,Hash=64'")
     label, ref = parts[0], parts[1]
-    opts: dict[str, str | int] = {}
+    raw_opts: dict[str, str | int] = {}
     if len(parts) >= 3 and parts[2]:
-        opts = parse_kv_pairs([tok for tok in parts[2].split(",") if tok.strip()])
-    threads = max(1, int(opts.pop("Threads", 1)))
-    return {"label": label, "ref": ref, "threads": threads, "opts": opts}
+        raw_opts = parse_kv_pairs([tok for tok in parts[2].split(",") if tok.strip()])
+    threads_values: list[int] = []
+    clean_opts: dict[str, str | int] = {}
+    for k, v in raw_opts.items():
+        if k.lower() == "threads":
+            parsed = int(v)
+            if parsed < 1:
+                raise ValueError(f"participant {label!r}: Threads must be >= 1, got {parsed}")
+            threads_values.append(parsed)
+        else:
+            clean_opts[k] = v
+    if len(set(threads_values)) > 1:
+        raise ValueError(f"participant {label!r}: conflicting Threads values {threads_values}")
+    threads = threads_values[0] if threads_values else 1
+    return {"label": label, "ref": ref, "threads": threads, "opts": clean_opts}
+
+
+def resolve_git_commit(ref: str, repo_dir: Path | None = None) -> str | None:
+    """Resolve a git ref/branch/tag/SHA to a full 40-char commit hash if present in `repo_dir`."""
+    ref_s = ref.strip()
+    if FULL_COMMIT_RE.fullmatch(ref_s):
+        return ref_s.lower()
+    repo = (repo_dir or REPO_ROOT).resolve()
+    if not (repo / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref_s}^{{commit}}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        sha = proc.stdout.strip().lower()
+        if FULL_COMMIT_RE.fullmatch(sha):
+            return sha
+    return None
+
+
+def is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_task_result_record(res: Any) -> dict[str, Any]:
+    """Strictly validate one submitted pair result before any SQLite mutation."""
+    if not isinstance(res, dict):
+        raise ValueError("each submitted result must be a JSON object")
+    if not is_exact_int(res.get("task_idx")) or res["task_idx"] < 0:
+        raise ValueError(f"invalid task_idx: {res.get('task_idx')!r}")
+    if not is_exact_int(res.get("lease_epoch")) or res["lease_epoch"] < 1:
+        raise ValueError(f"task {res['task_idx']}: missing or invalid lease_epoch")
+
+    fault = res.get("fault")
+    if fault is not None:
+        if not isinstance(fault, str) or not fault.strip():
+            raise ValueError(f"task {res['task_idx']}: fault must be a non-empty string")
+        return res
+
+    for field in ("wins", "draws", "losses", "pair_bin"):
+        if field not in res or not is_exact_int(res[field]):
+            raise ValueError(f"task {res['task_idx']}: missing or non-integer field {field!r}")
+    wins = int(res["wins"])
+    draws = int(res["draws"])
+    losses = int(res["losses"])
+    pair_bin = int(res["pair_bin"])
+    if wins < 0 or draws < 0 or losses < 0:
+        raise ValueError(f"task {res['task_idx']}: negative W/D/L ({wins}/{draws}/{losses})")
+    if wins + draws + losses != 2:
+        raise ValueError(f"task {res['task_idx']}: W+D+L must equal 2, got {wins}+{draws}+{losses}")
+    expected_bin = 2 * wins + draws
+    if pair_bin != expected_bin:
+        raise ValueError(f"task {res['task_idx']}: pair_bin={pair_bin} != 2*wins+draws ({expected_bin})")
+    forfeit = res.get("forfeit")
+    if forfeit is not None and not isinstance(forfeit, (dict, str)):
+        raise ValueError(f"task {res['task_idx']}: invalid forfeit field")
+    return res
 
 
 def resolve_openings_file(spec: str) -> Path:
@@ -160,7 +269,6 @@ def compute_bradley_terry(
     draws = [0] * n
     losses = [0] * n
     games = [0] * n
-    # w_mat[i][j] = effective score of i against j (win=1, draw=0.5), n_mat[i][j] = total games
     w_mat = [[0.0] * n for _ in range(n)]
     n_mat = [[0.0] * n for _ in range(n)]
 
@@ -185,7 +293,6 @@ def compute_bradley_terry(
         n_mat[i][j] += g
         n_mat[j][i] += g
 
-    # Tiny symmetric virtual draw prior keeps strengths finite even with 100%/0% scores
     strength = [1.0] * n
     for _ in range(200):
         max_rel = 0.0
@@ -200,9 +307,7 @@ def compute_bradley_terry(
                 wij = w_mat[i][j] + TOURNAMENT_PRIOR
                 num += wij
                 den += nij / (strength[i] + strength[j])
-            val = num / max(den, 1e-12)
-            new_s[i] = val
-        # Geometric-mean normalize for numerical stability
+            new_s[i] = num / max(den, 1e-12)
         gmean = math.exp(sum(math.log(max(x, 1e-12)) for x in new_s) / n)
         new_s = [x / gmean for x in new_s]
         for i in range(n):
@@ -213,13 +318,11 @@ def compute_bradley_terry(
         if max_rel < 1e-9:
             break
 
-    # Convert log-strength to Elo, anchored to participant 0 = 0.0
     scale = 400.0 / math.log(10.0)
     log_s = [math.log(max(x, 1e-12)) for x in strength]
     anchor = log_s[0]
     elos = [(ls - anchor) * scale for ls in log_s]
 
-    # Approximate standard error via Fisher information diagonal in log-strength space
     err95: list[float] = []
     for i in range(n):
         info = 0.0
@@ -241,7 +344,8 @@ def compute_bradley_terry(
             {
                 "idx": i,
                 "label": p["label"],
-                "ref": p["ref"],
+                "ref": p.get("commit") or p["ref"],
+                "display_ref": p["ref"],
                 "threads": int(p.get("threads", 1)),
                 "opts": p.get("opts", {}),
                 "elo": round(elos[i], 2),
@@ -258,7 +362,7 @@ def compute_bradley_terry(
 
 
 # ---------------------------------------------------------------------------
-# Coordinator Persistent Store (SQLite WAL + RLock)
+# Coordinator Persistent Store (SQLite WAL + Explicit Atomic Transactions)
 # ---------------------------------------------------------------------------
 
 SCHEMA_SQL = """
@@ -295,7 +399,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at REAL,
     config_json TEXT NOT NULL,
     summary_json TEXT NOT NULL,
-    fault_reason TEXT
+    fault_reason TEXT,
+    pending_decision TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -307,6 +412,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     opening_moves_json TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending',
     lease_worker TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
     lease_expires_at REAL,
     attempts INTEGER NOT NULL DEFAULT 0,
     result_json TEXT,
@@ -329,15 +435,39 @@ CREATE TABLE IF NOT EXISTS job_trajectory (
 
 
 class ClusterStore:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, repo_dir: Path | None = None):
         self.db_path = db_path
+        self.repo_dir = (repo_dir or REPO_ROOT).resolve()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        # isolation_level=None puts sqlite3 in explicit transaction control so
+        # no read query can ever implicitly commit a partial write transaction.
+        self.conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SCHEMA_SQL)
-            self.conn.commit()
+            self._migrate_schema_locked()
+
+    def _migrate_schema_locked(self) -> None:
+        job_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "pending_decision" not in job_cols:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN pending_decision TEXT")
+        task_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "lease_epoch" not in task_cols:
+            self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute("UPDATE tasks SET lease_epoch = attempts WHERE lease_epoch = 0 AND attempts > 0")
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
 
     def close(self) -> None:
         with self._lock:
@@ -361,10 +491,10 @@ class ClusterStore:
         current_job_id = payload.get("current_job_id")
         last_nps = max(0, int(payload.get("last_nps", 0)))
         lease_ttl = max(30.0, float(payload.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
-        active_tasks = payload.get("active_tasks") or []  # list of [job_id, task_idx]
+        active_tasks = payload.get("active_tasks") or []  # [job_id, task_idx, lease_epoch]
         status = "busy" if busy_slots > 0 else "online"
 
-        with self._lock:
+        with self._tx():
             self.conn.execute(
                 """
                 INSERT INTO workers (worker_id, name, platform, arch, isa, cpu_count, max_threads,
@@ -387,28 +517,37 @@ class ClusterStore:
                 (wid, name, plat, arch, isa, cpu_count, max_threads, slots, busy_slots,
                  current_job_id, last_nps, now, status),
             )
-            # Renew leases on active tasks and collect jobs that are no longer running
             cancel_jobs: set[str] = set()
             checked_jobs: dict[str, str] = {}
             for item in active_tasks:
-                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
                     continue
                 jid, tidx = str(item[0]), int(item[1])
+                epoch = int(item[2]) if len(item) == 3 else None
                 if jid not in checked_jobs:
                     row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (jid,)).fetchone()
                     checked_jobs[jid] = row["status"] if row else "CANCELLED"
-                if checked_jobs[jid] != "running":
-                    cancel_jobs.add(jid)
+                st = checked_jobs[jid]
+                if st in ("running", "draining"):
+                    # Keep renewing active leases during both running and draining so in-flight games settle!
+                    if epoch is not None:
+                        self.conn.execute(
+                            "UPDATE tasks SET lease_expires_at=? "
+                            "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=? AND lease_epoch=?",
+                            (now + lease_ttl, jid, tidx, wid, epoch),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE tasks SET lease_expires_at=? "
+                            "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
+                            (now + lease_ttl, jid, tidx, wid),
+                        )
                 else:
-                    self.conn.execute(
-                        "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
-                        (now + lease_ttl, jid, tidx, wid),
-                    )
+                    cancel_jobs.add(jid)
             if current_job_id and str(current_job_id) not in checked_jobs:
                 row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (str(current_job_id),)).fetchone()
-                if not row or row["status"] != "running":
+                if not row or row["status"] not in ("running", "draining"):
                     cancel_jobs.add(str(current_job_id))
-            self.conn.commit()
         return {"ok": True, "server_time": now, "cancel_jobs": sorted(cancel_jobs)}
 
     # -- Job Creation --
@@ -430,6 +569,14 @@ class ClusterStore:
         hash_mb = max(1, int(spec.get("hash_mb", 32)))
         seed = int(spec.get("seed", 42))
         batch_size = max(1, int(spec.get("batch_size", 2)))
+        base_opts = sanitize_and_validate_threads(spec.get("base_opts"), threads, "SPRT base_opts")
+        cand_opts = sanitize_and_validate_threads(spec.get("cand_opts"), threads, "SPRT cand_opts")
+
+        base_ref = str(spec["base_ref"]).strip()
+        cand_ref = str(spec["cand_ref"]).strip()
+        base_commit = spec.get("base_commit") or resolve_git_commit(base_ref, self.repo_dir)
+        cand_commit = spec.get("cand_commit") or resolve_git_commit(cand_ref, self.repo_dir)
+
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec)
@@ -437,13 +584,15 @@ class ClusterStore:
         max_pairs = len(scheduled)
 
         job_id = str(spec.get("job_id") or make_job_id("sprt"))
-        name = str(spec.get("name") or f"{spec['cand_ref']} vs {spec['base_ref']} ({preset.upper()})")
+        name = str(spec.get("name") or f"{cand_ref} vs {base_ref} ({preset.upper()})")
         cfg = {
             "preset": preset,
-            "base_ref": str(spec["base_ref"]),
-            "cand_ref": str(spec["cand_ref"]),
-            "base_opts": dict(spec.get("base_opts") or {}),
-            "cand_opts": dict(spec.get("cand_opts") or {}),
+            "base_ref": base_ref,
+            "base_commit": base_commit,
+            "cand_ref": cand_ref,
+            "cand_commit": cand_commit,
+            "base_opts": base_opts,
+            "cand_opts": cand_opts,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
             "nodes": int(spec.get("nodes", 10000)),
@@ -468,10 +617,18 @@ class ClusterStore:
             "draw_adjudication": draw_adj,
         }
         empty_sprt = dataclasses.asdict(mt.compute_pentanomial_sprt([0, 0, 0, 0, 0], 0, 0, 0, elo0, elo1, alpha, beta))
-        summary = {"sprt": empty_sprt, "prefix_pairs": 0}
+        summary = {
+            "sprt": empty_sprt,
+            "prefix_pairs": 0,
+            "prefix_frozen": False,
+            "scored_pentanomial": [0, 0, 0, 0, 0],
+            "scored_wins": 0,
+            "scored_draws": 0,
+            "scored_losses": 0,
+        }
         now = utc_now()
 
-        with self._lock:
+        with self._tx():
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -487,16 +644,39 @@ class ClusterStore:
                 """,
                 [(job_id, idx, idx, op["id"], json.dumps(op["moves"])) for idx, op in enumerate(scheduled)],
             )
-            self.conn.commit()
-        return {"job_id": job_id, "name": name, "kind": "sprt", "total_tasks": max_pairs}
+        return {
+            "job_id": job_id,
+            "name": name,
+            "kind": "sprt",
+            "total_tasks": max_pairs,
+            "base_commit": base_commit,
+            "cand_commit": cand_commit,
+        }
 
     def create_tournament_job(self, spec: dict[str, Any]) -> dict[str, Any]:
-        participants = list(spec.get("participants") or [])
-        if len(participants) < 2:
+        raw_participants = list(spec.get("participants") or [])
+        if len(raw_participants) < 2:
             raise ValueError("tournament requires at least 2 participants")
         fmt = str(spec.get("format") or "round-robin").lower()
         if fmt not in ("round-robin", "gauntlet"):
             raise ValueError(f"unsupported tournament format: {fmt!r}")
+
+        participants: list[dict[str, Any]] = []
+        for idx, p in enumerate(raw_participants):
+            label = str(p["label"]).strip()
+            ref = str(p["ref"]).strip()
+            threads = max(1, int(p.get("threads", 1)))
+            clean_opts = sanitize_and_validate_threads(p.get("opts"), threads, f"participant[{idx}] {label!r}")
+            commit = p.get("commit") or resolve_git_commit(ref, self.repo_dir)
+            participants.append(
+                {
+                    "label": label,
+                    "ref": ref,
+                    "commit": commit,
+                    "threads": threads,
+                    "opts": clean_opts,
+                }
+            )
 
         mode = str(spec.get("mode") or "clock")
         tc = str(spec.get("tc") or "10+0.1")
@@ -512,7 +692,6 @@ class ClusterStore:
         scheduled = build_scheduled_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj)
         pairs_per_matchup = len(scheduled)
 
-        # Build matchup pairs (p1, p2)
         matchups: list[dict[str, Any]] = []
         if fmt == "gauntlet":
             for j in range(1, len(participants)):
@@ -522,7 +701,7 @@ class ClusterStore:
                 for j in range(i + 1, len(participants)):
                     matchups.append({"matchup_id": len(matchups), "p1": i, "p2": j})
 
-        req_threads = max(int(p.get("threads", 1)) for p in participants)
+        req_threads = max(int(p["threads"]) for p in participants)
         job_id = str(spec.get("job_id") or make_job_id("tour"))
         name = str(spec.get("name") or f"Tournament ({len(participants)} engines, {fmt})")
         cfg = {
@@ -547,7 +726,6 @@ class ClusterStore:
             "draw_adjudication": draw_adj,
         }
 
-        # Interleave tasks across matchups by pair_idx so every matchup progresses evenly!
         task_rows = []
         tidx = 0
         for p_idx in range(pairs_per_matchup):
@@ -579,7 +757,7 @@ class ClusterStore:
         summary = {"rankings": compute_bradley_terry(participants, empty_matchups), "matchups": empty_matchups}
         now = utc_now()
 
-        with self._lock:
+        with self._tx():
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -595,26 +773,55 @@ class ClusterStore:
                 """,
                 task_rows,
             )
-            self.conn.commit()
         return {"job_id": job_id, "name": name, "kind": "tournament", "total_tasks": len(task_rows)}
 
-    # -- Task Claim / Submit / Release / Cancel --
+    # -- Lease Reclamation & Draining Finalization --
+
+    def _finalize_draining_if_ready_locked(self, job_id: str, now: float) -> str:
+        row = self.conn.execute("SELECT status, pending_decision FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not row or row["status"] != "draining":
+            return row["status"] if row else "CANCELLED"
+        rem = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE job_id=? AND state='leased'", (job_id,)
+        ).fetchone()["c"]
+        if rem == 0:
+            final_st = row["pending_decision"] or "INCONCLUSIVE"
+            self.conn.execute(
+                "UPDATE jobs SET status=?, finished_at=? WHERE job_id=?",
+                (final_st, now, job_id),
+            )
+            return final_st
+        return "draining"
 
     def _reclaim_expired_locked(self, now: float) -> None:
+        # Expired leases on running jobs go back to 'pending' for re-dispatch.
         self.conn.execute(
-            "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
-            "WHERE state='leased' AND lease_expires_at < ?",
+            """
+            UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL
+            WHERE state='leased' AND lease_expires_at < ?
+              AND job_id IN (SELECT job_id FROM jobs WHERE status='running')
+            """,
             (now,),
         )
+        # Expired leases on draining jobs cannot be re-dispatched -> cancel & finalize if drained.
+        draining_jobs = [
+            r["job_id"] for r in self.conn.execute("SELECT job_id FROM jobs WHERE status='draining'").fetchall()
+        ]
+        for jid in draining_jobs:
+            self.conn.execute(
+                "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                "WHERE job_id=? AND state='leased' AND lease_expires_at < ?",
+                (jid, now),
+            )
+            self._finalize_draining_if_ready_locked(jid, now)
 
     def claim_tasks(self, worker_id: str, max_tasks: int, max_threads: int) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
         max_threads = max(1, int(max_threads))
 
-        with self._lock:
+        with self._tx():
             self._reclaim_expired_locked(now)
-            # Prefer already-running job, then highest-priority queued job that fits worker threads
             job_rows = self.conn.execute(
                 """
                 SELECT * FROM jobs
@@ -633,7 +840,7 @@ class ClusterStore:
                 effective_limit = max(1, min(max_tasks, (max_threads // req_threads) * batch_size))
                 rows = self.conn.execute(
                     """
-                    SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json
+                    SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, lease_epoch
                     FROM tasks
                     WHERE job_id=? AND state='pending'
                     ORDER BY task_idx ASC
@@ -649,16 +856,29 @@ class ClusterStore:
                         "UPDATE jobs SET status='running', started_at=COALESCE(started_at, ?) WHERE job_id=?",
                         (now, jid),
                     )
-                t_indices = [r["task_idx"] for r in rows]
+                claimed_tasks = []
+                updates = []
+                for r in rows:
+                    next_epoch = int(r["lease_epoch"]) + 1
+                    updates.append((worker_id, next_epoch, now + lease_ttl, jid, r["task_idx"]))
+                    claimed_tasks.append(
+                        {
+                            "task_idx": r["task_idx"],
+                            "lease_epoch": next_epoch,
+                            "matchup_id": r["matchup_id"],
+                            "pair_idx": r["pair_idx"],
+                            "opening_id": r["opening_id"],
+                            "opening_moves": json.loads(r["opening_moves_json"]),
+                        }
+                    )
                 self.conn.executemany(
                     """
                     UPDATE tasks
-                    SET state='leased', lease_worker=?, lease_expires_at=?, attempts=attempts+1
-                    WHERE job_id=? AND task_idx=?
+                    SET state='leased', lease_worker=?, lease_epoch=?, lease_expires_at=?, attempts=attempts+1
+                    WHERE job_id=? AND task_idx=? AND state='pending'
                     """,
-                    [(worker_id, now + lease_ttl, jid, tidx) for tidx in t_indices],
+                    updates,
                 )
-                self.conn.commit()
                 return {
                     "job": {
                         "job_id": jid,
@@ -666,53 +886,75 @@ class ClusterStore:
                         "kind": job["kind"],
                         "config": cfg,
                     },
-                    "tasks": [
-                        {
-                            "task_idx": r["task_idx"],
-                            "matchup_id": r["matchup_id"],
-                            "pair_idx": r["pair_idx"],
-                            "opening_id": r["opening_id"],
-                            "opening_moves": json.loads(r["opening_moves_json"]),
-                        }
-                        for r in rows
-                    ],
+                    "tasks": claimed_tasks,
                 }
-            self.conn.commit()
         return {"job": None, "tasks": []}
 
-    def release_tasks(self, worker_id: str, job_id: str | None = None, task_indices: list[int] | None = None) -> int:
-        with self._lock:
-            if job_id and task_indices:
-                cur = self.conn.executemany(
-                    "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
-                    "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
-                    [(job_id, int(t), worker_id) for t in task_indices],
-                )
-                count = cur.rowcount
-            elif job_id:
-                cur = self.conn.execute(
-                    "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
-                    "WHERE job_id=? AND state='leased' AND lease_worker=?",
-                    (job_id, worker_id),
-                )
-                count = cur.rowcount
+    def release_tasks(
+        self,
+        worker_id: str,
+        job_id: str | None = None,
+        task_indices: list[Any] | None = None,
+    ) -> int:
+        now = utc_now()
+        with self._tx():
+            affected_jobs: set[str] = set()
+            count = 0
+            if job_id:
+                jrow = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                target_state = "cancelled" if (jrow and jrow["status"] == "draining") else "pending"
+                if task_indices:
+                    for item in task_indices:
+                        if isinstance(item, (list, tuple)) and len(item) == 2:
+                            tidx, ep = int(item[0]), int(item[1])
+                            cur = self.conn.execute(
+                                "UPDATE tasks SET state=?, lease_worker=NULL, lease_expires_at=NULL "
+                                "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=? AND lease_epoch=?",
+                                (target_state, job_id, tidx, worker_id, ep),
+                            )
+                        else:
+                            cur = self.conn.execute(
+                                "UPDATE tasks SET state=?, lease_worker=NULL, lease_expires_at=NULL "
+                                "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
+                                (target_state, job_id, int(item), worker_id),
+                            )
+                        count += cur.rowcount
+                else:
+                    cur = self.conn.execute(
+                        "UPDATE tasks SET state=?, lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state='leased' AND lease_worker=?",
+                        (target_state, job_id, worker_id),
+                    )
+                    count += cur.rowcount
+                if jrow and jrow["status"] == "draining":
+                    affected_jobs.add(job_id)
             else:
-                cur = self.conn.execute(
-                    "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
-                    "WHERE state='leased' AND lease_worker=?",
-                    (worker_id,),
-                )
-                count = cur.rowcount
-            self.conn.commit()
+                jrows = self.conn.execute(
+                    "SELECT DISTINCT job_id FROM tasks WHERE state='leased' AND lease_worker=?", (worker_id,)
+                ).fetchall()
+                for jr in jrows:
+                    jid = jr["job_id"]
+                    st = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (jid,)).fetchone()
+                    target_state = "cancelled" if (st and st["status"] == "draining") else "pending"
+                    cur = self.conn.execute(
+                        "UPDATE tasks SET state=?, lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state='leased' AND lease_worker=?",
+                        (target_state, jid, worker_id),
+                    )
+                    count += cur.rowcount
+                    if st and st["status"] == "draining":
+                        affected_jobs.add(jid)
+            for jid in affected_jobs:
+                self._finalize_draining_if_ready_locked(jid, now)
         return count
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         now = utc_now()
-        with self._lock:
+        with self._tx():
             row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 raise KeyError(f"job not found: {job_id}")
-            if row["status"] in ("running", "queued"):
+            if row["status"] in ("running", "queued", "draining"):
                 self.conn.execute(
                     "UPDATE jobs SET status='CANCELLED', finished_at=? WHERE job_id=?",
                     (now, job_id),
@@ -722,44 +964,74 @@ class ClusterStore:
                     "WHERE job_id=? AND state IN ('pending', 'leased')",
                     (job_id,),
                 )
-                self.conn.commit()
                 return {"job_id": job_id, "status": "CANCELLED"}
             return {"job_id": job_id, "status": row["status"]}
 
     def submit_results(self, worker_id: str, job_id: str, results: list[dict[str, Any]]) -> dict[str, Any]:
+        # Validate the ENTIRE batch upfront before acquiring a write transaction.
+        validated = [validate_task_result_record(r) for r in results]
         now = utc_now()
-        with self._lock:
+
+        with self._tx():
             job = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not job:
                 raise KeyError(f"job not found: {job_id}")
-            if job["status"] not in ("running", "queued"):
-                return {"accepted": 0, "job_status": job["status"]}
+            if job["status"] not in ("running", "queued", "draining"):
+                return {"accepted": 0, "duplicates": 0, "rejected": len(validated), "job_status": job["status"]}
 
             accepted = 0
+            duplicates = 0
+            rejected = 0
             fault_msg: str | None = None
-            for res in results:
+
+            for res in validated:
                 tidx = int(res["task_idx"])
+                epoch = int(res["lease_epoch"])
                 trow = self.conn.execute(
-                    "SELECT state FROM tasks WHERE job_id=? AND task_idx=?", (job_id, tidx)
+                    "SELECT state, lease_worker, lease_epoch FROM tasks WHERE job_id=? AND task_idx=?",
+                    (job_id, tidx),
                 ).fetchone()
-                if not trow or trow["state"] == "done":
+                if not trow:
+                    rejected += 1
                     continue
+
+                # Idempotent network retry for the exact same (worker_id, lease_epoch)
+                if (
+                    trow["state"] == "done"
+                    and trow["lease_worker"] == worker_id
+                    and int(trow["lease_epoch"]) == epoch
+                ):
+                    duplicates += 1
+                    continue
+
+                # Fencing check: strictly accept ONLY the current active lease holder & epoch!
+                if (
+                    trow["state"] != "leased"
+                    or trow["lease_worker"] != worker_id
+                    or int(trow["lease_epoch"]) != epoch
+                ):
+                    rejected += 1
+                    continue
+
                 if res.get("fault"):
-                    fault_msg = f"pair {tidx} ({worker_id}): {res['fault']}"
+                    fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}): {res['fault']}"
                 elif res.get("forfeit"):
-                    fault_msg = f"pair {tidx} ({worker_id}): time_forfeit {res['forfeit']}"
+                    fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}): time_forfeit {res['forfeit']}"
 
                 stored = dict(res)
                 stored["worker_id"] = worker_id
-                self.conn.execute(
+                cur = self.conn.execute(
                     """
                     UPDATE tasks
-                    SET state='done', lease_worker=?, lease_expires_at=NULL, result_json=?, completed_at=?
-                    WHERE job_id=? AND task_idx=?
+                    SET state='done', lease_expires_at=NULL, result_json=?, completed_at=?
+                    WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=? AND lease_epoch=?
                     """,
-                    (worker_id, json.dumps(stored), now, job_id, tidx),
+                    (json.dumps(stored), now, job_id, tidx, worker_id, epoch),
                 )
-                accepted += 1
+                if cur.rowcount == 1:
+                    accepted += 1
+                else:
+                    rejected += 1
 
             if accepted > 0:
                 self.conn.execute(
@@ -781,35 +1053,41 @@ class ClusterStore:
                     (job_id,),
                 )
             elif job["kind"] == "sprt":
-                new_status = self._recompute_sprt_locked(job_id, cfg, now)
-            elif job["kind"] == "tournament":
+                if job["status"] == "draining":
+                    new_status = self._finalize_draining_if_ready_locked(job_id, now)
+                elif accepted > 0:
+                    new_status = self._advance_sprt_prefix_locked(job_id, cfg, json.loads(job["summary_json"]), now)
+            elif job["kind"] == "tournament" and accepted > 0:
                 new_status = self._recompute_tournament_locked(job_id, cfg, now)
 
-            self.conn.commit()
-        return {"accepted": accepted, "job_status": new_status}
+        return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "job_status": new_status}
 
-    def _recompute_sprt_locked(self, job_id: str, cfg: dict[str, Any], now: float) -> str:
-        # Ordered-prefix Pentanomial SPRT (0..prefix-1 contiguous)
+    def _advance_sprt_prefix_locked(
+        self, job_id: str, cfg: dict[str, Any], summary: dict[str, Any], now: float
+    ) -> str:
+        """Incrementally advance scored SPRT prefix from persisted state in O(newly_completed)."""
+        if summary.get("prefix_frozen"):
+            return self._finalize_draining_if_ready_locked(job_id, now)
+
+        prefix = int(summary.get("prefix_pairs", 0))
+        ptnml = list(summary.get("scored_pentanomial") or summary.get("sprt", {}).get("pentanomial") or [0, 0, 0, 0, 0])
+        wins = int(summary.get("scored_wins", summary.get("sprt", {}).get("wins", 0)))
+        draws = int(summary.get("scored_draws", summary.get("sprt", {}).get("draws", 0)))
+        losses = int(summary.get("scored_losses", summary.get("sprt", {}).get("losses", 0)))
+
+        min_pairs = int(cfg.get("min_pairs", 20))
+        max_pairs = int(cfg["max_pairs"])
         rows = self.conn.execute(
-            "SELECT task_idx, state, result_json FROM tasks WHERE job_id=? ORDER BY task_idx ASC",
-            (job_id,),
+            "SELECT task_idx, state, result_json FROM tasks WHERE job_id=? AND task_idx >= ? ORDER BY task_idx ASC",
+            (job_id, prefix),
         ).fetchall()
-        ptnml = [0, 0, 0, 0, 0]
-        wins = draws = losses = 0
-        prefix = 0
-        # Load existing max trajectory point so we append new prefix points incrementally
-        last_traj_row = self.conn.execute(
-            "SELECT MAX(prefix_pairs) AS m FROM job_trajectory WHERE job_id=?", (job_id,)
-        ).fetchone()
-        last_traj = int(last_traj_row["m"] or 0)
 
         new_traj: list[tuple[str, int, float, float, float]] = []
         decision: str | None = None
-        min_pairs = int(cfg.get("min_pairs", 20))
-        max_pairs = int(cfg["max_pairs"])
+        last_stats = None
 
         for r in rows:
-            if r["state"] != "done" or r["task_idx"] != prefix:
+            if r["state"] != "done" or int(r["task_idx"]) != prefix:
                 break
             res = json.loads(r["result_json"])
             pb = int(res["pair_bin"])
@@ -819,45 +1097,63 @@ class ClusterStore:
             losses += int(res["losses"])
             prefix += 1
 
-            stats = mt.compute_pentanomial_sprt(
+            last_stats = mt.compute_pentanomial_sprt(
                 ptnml, wins, draws, losses, cfg["elo0"], cfg["elo1"], cfg["alpha"], cfg["beta"]
             )
-            if prefix > last_traj:
-                new_traj.append((job_id, prefix, round(stats.llr, 4), round(stats.elo, 3), round(stats.elo_err95, 3)))
-            if prefix >= min_pairs and stats.status in ("H1_ACCEPTED", "H0_REJECTED"):
-                decision = stats.status
+            new_traj.append((job_id, prefix, round(last_stats.llr, 4), round(last_stats.elo, 3), round(last_stats.elo_err95, 3)))
+            if prefix >= min_pairs and last_stats.status in ("H1_ACCEPTED", "H0_REJECTED"):
+                decision = last_stats.status
                 break
 
-        if new_traj:
-            self.conn.executemany(
-                "INSERT OR REPLACE INTO job_trajectory (job_id, prefix_pairs, llr, elo, elo_err95) VALUES (?, ?, ?, ?, ?)",
-                new_traj,
-            )
+        if not new_traj:
+            return "running"
 
-        final_stats = mt.compute_pentanomial_sprt(
-            ptnml, wins, draws, losses, cfg["elo0"], cfg["elo1"], cfg["alpha"], cfg["beta"]
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO job_trajectory (job_id, prefix_pairs, llr, elo, elo_err95) VALUES (?, ?, ?, ?, ?)",
+            new_traj,
         )
+        assert last_stats is not None
         if decision is None and prefix >= max_pairs:
-            decision = final_stats.status if final_stats.status in ("H1_ACCEPTED", "H0_REJECTED") else "INCONCLUSIVE"
+            decision = last_stats.status if last_stats.status in ("H1_ACCEPTED", "H0_REJECTED") else "INCONCLUSIVE"
 
-        new_status = decision or "running"
-        summary = {"sprt": dataclasses.asdict(final_stats), "prefix_pairs": prefix}
-        if decision:
-            self.conn.execute(
-                "UPDATE jobs SET status=?, summary_json=?, finished_at=? WHERE job_id=?",
-                (new_status, json.dumps(summary), now, job_id),
-            )
+        new_summary = {
+            "sprt": dataclasses.asdict(last_stats),
+            "prefix_pairs": prefix,
+            "prefix_frozen": decision is not None,
+            "scored_pentanomial": ptnml,
+            "scored_wins": wins,
+            "scored_draws": draws,
+            "scored_losses": losses,
+        }
+
+        if decision is not None:
+            # Stop dispatching new tasks immediately, but drain already-leased in-flight
+            # tasks so any engine crash/forfeit still invalidates the match!
             self.conn.execute(
                 "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
-                "WHERE job_id=? AND state IN ('pending', 'leased')",
+                "WHERE job_id=? AND state='pending'",
                 (job_id,),
             )
-        else:
+            in_flight = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM tasks WHERE job_id=? AND state='leased'", (job_id,)
+            ).fetchone()["c"]
+            if in_flight > 0:
+                self.conn.execute(
+                    "UPDATE jobs SET status='draining', pending_decision=?, summary_json=? WHERE job_id=?",
+                    (decision, json.dumps(new_summary), job_id),
+                )
+                return "draining"
             self.conn.execute(
-                "UPDATE jobs SET status='running', summary_json=? WHERE job_id=?",
-                (json.dumps(summary), job_id),
+                "UPDATE jobs SET status=?, pending_decision=?, summary_json=?, finished_at=? WHERE job_id=?",
+                (decision, decision, json.dumps(new_summary), now, job_id),
             )
-        return new_status
+            return decision
+
+        self.conn.execute(
+            "UPDATE jobs SET status='running', summary_json=? WHERE job_id=?",
+            (json.dumps(new_summary), job_id),
+        )
+        return "running"
 
     def _recompute_tournament_locked(self, job_id: str, cfg: dict[str, Any], now: float) -> str:
         participants = cfg["participants"]
@@ -937,6 +1233,8 @@ class ClusterStore:
         by_w: dict[str, dict[str, Any]] = {}
         for r in rows:
             res = json.loads(r["result_json"])
+            if res.get("fault"):
+                continue
             wid = str(res.get("worker_id") or "unknown")
             b = by_w.setdefault(
                 wid,
@@ -987,9 +1285,8 @@ class ClusterStore:
 
     def get_overview(self) -> dict[str, Any]:
         now = utc_now()
-        with self._lock:
+        with self._tx():
             self._reclaim_expired_locked(now)
-            self.conn.commit()
             w_rows = self.conn.execute("SELECT * FROM workers ORDER BY last_seen DESC").fetchall()
             workers = []
             online_w = busy_slots = total_slots = total_threads = 0
@@ -1024,7 +1321,6 @@ class ClusterStore:
                     }
                 )
 
-            # Throughput over last 5 minutes
             recent_pairs = self.conn.execute(
                 "SELECT COUNT(*) AS c FROM tasks WHERE state='done' AND completed_at >= ?",
                 (now - 300.0,),
@@ -1033,7 +1329,6 @@ class ClusterStore:
                 "SELECT COUNT(*) AS c FROM tasks WHERE state='done'"
             ).fetchone()["c"]
 
-            # Task counts per job
             tc_rows = self.conn.execute(
                 "SELECT job_id, state, COUNT(*) AS c FROM tasks GROUP BY job_id, state"
             ).fetchall()
@@ -1052,7 +1347,7 @@ class ClusterStore:
                 done_t = cs.get("done", 0)
                 leased_t = cs.get("leased", 0)
                 total_t = sum(cs.values())
-                if j["status"] == "running":
+                if j["status"] in ("running", "draining"):
                     running_jobs += 1
                 elif j["status"] == "queued":
                     queued_jobs += 1
@@ -1100,7 +1395,9 @@ class ClusterStore:
         }
 
     def get_job_detail(self, job_id: str) -> dict[str, Any]:
-        with self._lock:
+        now = utc_now()
+        with self._tx():
+            self._reclaim_expired_locked(now)
             j = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not j:
                 raise KeyError(f"job not found: {job_id}")
@@ -1115,6 +1412,7 @@ class ClusterStore:
                 "name": j["name"],
                 "kind": j["kind"],
                 "status": j["status"],
+                "pending_decision": j["pending_decision"],
                 "fault_reason": j["fault_reason"],
                 "budget_label": format_budget_label(cfg),
                 "draw_label": mt.format_draw_adjudication(cfg.get("draw_adjudication")),
@@ -1132,7 +1430,6 @@ class ClusterStore:
                     "SELECT prefix_pairs, llr, elo, elo_err95 FROM job_trajectory WHERE job_id=? ORDER BY prefix_pairs ASC",
                     (job_id,),
                 ).fetchall()
-                # Downsample if huge (> 400 points) to keep UI payload tiny
                 traj = [[r["prefix_pairs"], r["llr"], r["elo"], r["elo_err95"]] for r in trows]
                 if len(traj) > 400:
                     step = max(1, len(traj) // 350)
@@ -1156,6 +1453,11 @@ class ClusterHTTPServer(ThreadingHTTPServer):
     def __init__(self, addr: tuple[str, int], store: ClusterStore, token: str | None):
         self.store = store
         self.token = token or ""
+        if not is_loopback_host(addr[0]) and not self.token:
+            raise ValueError(
+                f"Refusing to bind non-loopback host {addr[0]!r} without a Bearer token "
+                "(--token or MOMOKU_CLUSTER_TOKEN)"
+            )
         self.dashboard_html = DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         super().__init__(addr, ClusterRequestHandler)
 
@@ -1164,7 +1466,6 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
     server: ClusterHTTPServer  # type: ignore[assignment]
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        # Quiet normal polling logs unless DEBUG_CLUSTER=1
         if os.environ.get("DEBUG_CLUSTER") == "1":
             super().log_message(fmt, *args)
 
@@ -1306,7 +1607,7 @@ def http_json(
 # ---------------------------------------------------------------------------
 
 class WorkerEngineManager:
-    """Resolves git refs or local binaries into cached executables across Linux/Windows/macOS."""
+    """Resolves pinned git commits or local binaries into cached executables across Linux/Windows/macOS."""
 
     def __init__(
         self,
@@ -1327,39 +1628,51 @@ class WorkerEngineManager:
         self.build_jobs = max(1, build_jobs)
         self.keep_builds = keep_builds
         self._build_lock = threading.Lock()
-        self._resolved: dict[str, tuple[Path, str]] = {}
+        self._commit_cache: dict[str, tuple[Path, str]] = {}
 
-    def resolve(self, ref: str, label: str = "") -> tuple[Path, str]:
+    def resolve(self, ref: str, commit: str | None = None, label: str = "") -> tuple[Path, str, str]:
+        """Return (binary_path, sha256, source_descriptor). Never caches by mutable branch name."""
         with self._build_lock:
             if label and label in self.local_bins:
                 p = self.local_bins[label]
-                return p, mt.sha256_file(p)
+                return p, mt.sha256_file(p), f"local:{label}"
+            if commit and commit in self.local_bins:
+                p = self.local_bins[commit]
+                return p, mt.sha256_file(p), f"local:{commit[:12]}"
             if ref in self.local_bins:
                 p = self.local_bins[ref]
-                return p, mt.sha256_file(p)
+                return p, mt.sha256_file(p), f"local:{ref}"
             direct = Path(ref)
             if direct.is_file():
                 p = direct.resolve()
-                return p, mt.sha256_file(p)
-            if ref in self._resolved and self._resolved[ref][0].is_file():
-                return self._resolved[ref]
+                return p, mt.sha256_file(p), f"path:{p.name}"
 
-            # Resolve git ref to full commit hash
-            subprocess.run(
-                ["git", "-C", str(self.repo_dir), "fetch", "--all", "--prune"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-            sha = subprocess.check_output(
-                ["git", "-C", str(self.repo_dir), "rev-parse", f"{ref}^{{commit}}"],
-                text=True,
-            ).strip()
+            # Resolve exact immutable commit hash (prefer job-pinned commit!)
+            target_ref = commit or ref
+            sha = resolve_git_commit(target_ref, self.repo_dir)
+            if not sha:
+                subprocess.run(
+                    ["git", "-C", str(self.repo_dir), "fetch", "--all", "--prune"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                sha = subprocess.check_output(
+                    ["git", "-C", str(self.repo_dir), "rev-parse", "--verify", f"{target_ref}^{{commit}}"],
+                    text=True,
+                ).strip().lower()
+            if commit and sha != commit.lower():
+                raise RuntimeError(f"resolved commit {sha} does not match pinned commit {commit}")
+
+            if sha in self._commit_cache and self._commit_cache[sha][0].is_file():
+                p, h = self._commit_cache[sha]
+                return p, h, f"git:{sha}"
+
             ext = ".exe" if sys.platform == "win32" else ""
             safe_preset = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.preset)
-            cached = self.bin_cache_dir / f"momoku_{sha[:12]}_{safe_preset}{ext}"
+            cached = self.bin_cache_dir / f"momoku_{sha}_{safe_preset}{ext}"
             if cached.is_file():
                 h = mt.sha256_file(cached)
-                self._resolved[ref] = (cached, h)
-                return cached, h
+                self._commit_cache[sha] = (cached, h)
+                return cached, h, f"git:{sha}"
 
             wt = self.work_dir / f"wt_{sha[:12]}_{safe_preset}"
             if wt.exists():
@@ -1399,8 +1712,8 @@ class WorkerEngineManager:
                     shutil.rmtree(wt, ignore_errors=True)
 
             h = mt.sha256_file(cached)
-            self._resolved[ref] = (cached, h)
-            return cached, h
+            self._commit_cache[sha] = (cached, h)
+            return cached, h, f"git:{sha}"
 
 
 def summarize_game_telemetry(game: dict[str, Any]) -> tuple[float | None, int | None]:
@@ -1452,8 +1765,9 @@ class ClusterWorker:
         self._cancel_jobs: set[str] = set()
         self._current_job_id: str | None = None
         self._busy_slots = 0
-        self._active_tasks: set[tuple[str, int]] = set()
-        self._max_loops = args.max_loops  # None = run forever (used by tests)
+        # Active claimed tasks: map (job_id, task_idx) -> lease_epoch
+        self._active_tasks: dict[tuple[str, int], int] = {}
+        self._max_loops = args.max_loops
 
     def _probe_worker_nps(self, bin_path: Path, bin_sha: str, use_nnue: bool, load_concurrency: int) -> int:
         nnue_key = (self.nnue_sha256 or "none") if use_nnue else "classical"
@@ -1486,7 +1800,7 @@ class ClusterWorker:
                 "current_job_id": self._current_job_id,
                 "last_nps": self.last_nps,
                 "lease_ttl_s": self.lease_ttl_s,
-                "active_tasks": [[j, t] for j, t in sorted(self._active_tasks)],
+                "active_tasks": [[j, t, ep] for (j, t), ep in sorted(self._active_tasks.items())],
             }
         try:
             resp = http_json(self.server_url, "/api/workers/heartbeat", "POST", payload, self.token, timeout=15.0)
@@ -1506,8 +1820,10 @@ class ClusterWorker:
         task: dict[str, Any],
         bin_a: Path,
         sha_a: str,
+        src_a: str,
         bin_b: Path,
         sha_b: str,
+        src_b: str,
         opts_a: dict[str, str | int],
         opts_b: dict[str, str | int],
         tc_ms: tuple[float, float] | None,
@@ -1516,6 +1832,7 @@ class ClusterWorker:
     ) -> dict[str, Any]:
         jid = job["job_id"]
         tidx = int(task["task_idx"])
+        epoch = int(task["lease_epoch"])
         cfg = job["config"]
         t0 = time.monotonic()
         with self._state_lock:
@@ -1544,10 +1861,9 @@ class ClusterWorker:
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
             d2, n2 = summarize_game_telemetry(g2)
-            # In SPRT: bin_a=base, bin_b=cand -> pair["cand_wins"] is B's wins.
-            # In Tournament: bin_a=p2, bin_b=p1 -> pair["cand_wins"] is p1's wins (consistent!).
             return {
                 "task_idx": tidx,
+                "lease_epoch": epoch,
                 "pair_idx": int(task["pair_idx"]),
                 "matchup_id": int(task["matchup_id"]),
                 "opening_id": task["opening_id"],
@@ -1569,10 +1885,13 @@ class ClusterWorker:
                 "worker_nps": worker_nps,
                 "base_sha256": sha_a,
                 "cand_sha256": sha_b,
+                "base_source": src_a,
+                "cand_source": src_b,
             }
         except Exception as e:
             return {
                 "task_idx": tidx,
+                "lease_epoch": epoch,
                 "pair_idx": int(task["pair_idx"]),
                 "matchup_id": int(task["matchup_id"]),
                 "fault": str(e),
@@ -1581,132 +1900,129 @@ class ClusterWorker:
         finally:
             with self._state_lock:
                 self._busy_slots = max(0, self._busy_slots - 1)
-                self._active_tasks.discard((jid, tidx))
+                self._active_tasks.pop((jid, tidx), None)
 
     def _execute_batch(self, job: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
         jid = job["job_id"]
         cfg = job["config"]
-        use_nnue = bool(cfg.get("use_nnue", True))
-        if use_nnue:
-            if not self.nnue_path or not self.nnue_path.is_file():
-                raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
-            if cfg.get("nnue_sha256") and self.nnue_sha256 != cfg["nnue_sha256"]:
-                raise RuntimeError(f"NNUE weight sha256 mismatch: worker={self.nnue_sha256} != job={cfg['nnue_sha256']}")
 
-        # Determine required threads and active parallel slots for this job
-        if job["kind"] == "sprt":
-            job_threads = max(1, int(cfg.get("threads", 1)))
-        else:
-            job_threads = max(int(p.get("threads", 1)) for p in cfg["participants"])
-        active_slots = max(1, min(self.slots, self.max_threads // job_threads))
-        # Fishtest/OpenBench SMP calibration: single-thread NPS under full physical-core load
-        probe_concurrency = max(1, active_slots * job_threads)
-
-        # Resolve required binaries
-        def build_common_opts(threads: int, extra: dict[str, Any]) -> dict[str, str | int]:
-            opts: dict[str, str | int] = {"Threads": threads, "Hash": int(cfg.get("hash_mb", 32))}
-            if use_nnue and self.nnue_path:
-                opts["NNUEFile"] = str(self.nnue_path)
-            opts.update(extra or {})
-            return opts
-
-        resolved_matchups: dict[int, tuple[Path, str, Path, str, dict[str, str | int], dict[str, str | int]]] = {}
-        probe_bin: Path | None = None
-        probe_sha = ""
-        if job["kind"] == "sprt":
-            base_bin, base_sha = self.engine_mgr.resolve(cfg["base_ref"], "base")
-            cand_bin, cand_sha = self.engine_mgr.resolve(cfg["cand_ref"], "cand")
-            resolved_matchups[0] = (
-                base_bin, base_sha, cand_bin, cand_sha,
-                build_common_opts(job_threads, cfg.get("base_opts") or {}),
-                build_common_opts(job_threads, cfg.get("cand_opts") or {}),
-            )
-            probe_bin, probe_sha = base_bin, base_sha
-        else:
-            ps = cfg["participants"]
-            p_bins = [self.engine_mgr.resolve(p["ref"], p["label"]) for p in ps]
-            probe_bin, probe_sha = p_bins[0]
-            for m in cfg["matchups"]:
-                mid = int(m["matchup_id"])
-                i, j = int(m["p1"]), int(m["p2"])
-                # Pass p2 as base and p1 as cand so cand_wins == p1_wins!
-                resolved_matchups[mid] = (
-                    p_bins[j][0], p_bins[j][1],
-                    p_bins[i][0], p_bins[i][1],
-                    build_common_opts(int(ps[j].get("threads", 1)), ps[j].get("opts") or {}),
-                    build_common_opts(int(ps[i].get("threads", 1)), ps[i].get("opts") or {}),
-                )
-
-        # Compute worker-local TC scaling
-        tc_ms: tuple[float, float] | None = None
-        tc_scale = 1.0
-        worker_nps = 0
-        if cfg["mode"] == "clock":
-            base_ms, inc_ms = mt.parse_tc(cfg["tc"])
-            if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
-                worker_nps = self._probe_worker_nps(probe_bin, probe_sha, use_nnue, probe_concurrency)
-                ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
-                tc_scale = ref_nps / max(1, worker_nps)
-            tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
-
+        # Register active leases IMMEDIATELY after claim (before builds & NPS probe)
+        # so heartbeats keep renewing them during long first-time compilations!
         with self._state_lock:
             self._current_job_id = jid
             for t in tasks:
-                self._active_tasks.add((jid, int(t["task_idx"])))
+                self._active_tasks[(jid, int(t["task_idx"]))] = int(t["lease_epoch"])
         self._send_heartbeat()
 
-        pending_submit: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
-            futs: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
-            for t in tasks:
-                with self._state_lock:
-                    if self._stop_event.is_set() or jid in self._cancel_jobs:
-                        break
-                mid = int(t["matchup_id"])
-                ba, sa, bb, sb, oa, ob = resolved_matchups[mid]
-                fut = pool.submit(self._play_one_task, job, t, ba, sa, bb, sb, oa, ob, tc_ms, tc_scale, worker_nps)
-                futs[fut] = int(t["task_idx"])
+        try:
+            use_nnue = bool(cfg.get("use_nnue", True))
+            if use_nnue:
+                if not self.nnue_path or not self.nnue_path.is_file():
+                    raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
+                if cfg.get("nnue_sha256") and self.nnue_sha256 != cfg["nnue_sha256"]:
+                    raise RuntimeError(f"NNUE weight sha256 mismatch: worker={self.nnue_sha256} != job={cfg['nnue_sha256']}")
 
-            for fut in concurrent.futures.as_completed(futs):
-                res = fut.result()
-                pending_submit.append(res)
-                # Flush results every pair (or small chunk) so dashboard updates live!
-                if len(pending_submit) >= 1:
-                    try:
-                        resp = http_json(
-                            self.server_url, "/api/tasks/submit", "POST",
-                            {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
-                            self.token, timeout=30.0,
-                        )
-                        pending_submit = []
-                        if resp.get("job_status") != "running":
-                            with self._state_lock:
-                                self._cancel_jobs.add(jid)
-                    except Exception as e:
-                        print(f"[worker:{self.name}] submit failed (will retry): {e}", file=sys.stderr, flush=True)
+            def build_common_opts(threads: int, extra: dict[str, Any] | None, ctx: str) -> dict[str, str | int]:
+                clean_extra = sanitize_and_validate_threads(extra, threads, ctx)
+                opts: dict[str, str | int] = {"Threads": threads, "Hash": int(cfg.get("hash_mb", 32))}
+                if use_nnue and self.nnue_path:
+                    opts["NNUEFile"] = str(self.nnue_path)
+                opts.update(clean_extra)
+                return opts
 
-        if pending_submit:
-            http_json(
-                self.server_url, "/api/tasks/submit", "POST",
-                {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
-                self.token, timeout=30.0,
-            )
+            resolved_matchups: dict[int, tuple[Path, str, str, Path, str, str, dict[str, str | int], dict[str, str | int]]] = {}
+            probe_bin: Path | None = None
+            probe_sha = ""
+            if job["kind"] == "sprt":
+                job_threads = max(1, int(cfg.get("threads", 1)))
+                base_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
+                cand_opts = build_common_opts(job_threads, cfg.get("cand_opts"), "cand_opts")
+                base_bin, base_sha, base_src = self.engine_mgr.resolve(cfg["base_ref"], cfg.get("base_commit"), "base")
+                cand_bin, cand_sha, cand_src = self.engine_mgr.resolve(cfg["cand_ref"], cfg.get("cand_commit"), "cand")
+                resolved_matchups[0] = (base_bin, base_sha, base_src, cand_bin, cand_sha, cand_src, base_opts, cand_opts)
+                probe_bin, probe_sha = base_bin, base_sha
+            else:
+                ps = cfg["participants"]
+                job_threads = max(int(p.get("threads", 1)) for p in ps)
+                p_bins = [self.engine_mgr.resolve(p["ref"], p.get("commit"), p["label"]) for p in ps]
+                probe_bin, probe_sha, _ = p_bins[0]
+                for m in cfg["matchups"]:
+                    mid = int(m["matchup_id"])
+                    i, j = int(m["p1"]), int(m["p2"])
+                    opts_j = build_common_opts(int(ps[j].get("threads", 1)), ps[j].get("opts"), ps[j]["label"])
+                    opts_i = build_common_opts(int(ps[i].get("threads", 1)), ps[i].get("opts"), ps[i]["label"])
+                    resolved_matchups[mid] = (
+                        p_bins[j][0], p_bins[j][1], p_bins[j][2],
+                        p_bins[i][0], p_bins[i][1], p_bins[i][2],
+                        opts_j, opts_i,
+                    )
 
-        # Release any unstarted tasks if we stopped early
-        with self._state_lock:
-            leftover = [tidx for (j, tidx) in list(self._active_tasks) if j == jid]
-            for tidx in leftover:
-                self._active_tasks.discard((jid, tidx))
-            self._current_job_id = None
-        if leftover:
-            try:
+            active_slots = max(1, min(self.slots, self.max_threads // job_threads))
+            probe_concurrency = max(1, active_slots * job_threads)
+
+            tc_ms: tuple[float, float] | None = None
+            tc_scale = 1.0
+            worker_nps = 0
+            if cfg["mode"] == "clock":
+                base_ms, inc_ms = mt.parse_tc(cfg["tc"])
+                if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
+                    worker_nps = self._probe_worker_nps(probe_bin, probe_sha, use_nnue, probe_concurrency)
+                    ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
+                    tc_scale = ref_nps / max(1, worker_nps)
+                tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
+
+            pending_submit: list[dict[str, Any]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
+                futs: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
+                for t in tasks:
+                    with self._state_lock:
+                        if self._stop_event.is_set() or jid in self._cancel_jobs:
+                            break
+                    mid = int(t["matchup_id"])
+                    ba, sa, srca, bb, sb, srcb, oa, ob = resolved_matchups[mid]
+                    fut = pool.submit(
+                        self._play_one_task, job, t, ba, sa, srca, bb, sb, srcb, oa, ob, tc_ms, tc_scale, worker_nps
+                    )
+                    futs[fut] = int(t["task_idx"])
+
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
+                    pending_submit.append(res)
+                    if len(pending_submit) >= 1:
+                        try:
+                            resp = http_json(
+                                self.server_url, "/api/tasks/submit", "POST",
+                                {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
+                                self.token, timeout=30.0,
+                            )
+                            pending_submit = []
+                            if resp.get("job_status") not in ("running", "draining"):
+                                with self._state_lock:
+                                    self._cancel_jobs.add(jid)
+                        except Exception as e:
+                            print(f"[worker:{self.name}] submit failed (will retry): {e}", file=sys.stderr, flush=True)
+
+            if pending_submit:
                 http_json(
-                    self.server_url, "/api/tasks/release", "POST",
-                    {"worker_id": self.worker_id, "job_id": jid, "task_indices": leftover},
-                    self.token, timeout=10.0,
+                    self.server_url, "/api/tasks/submit", "POST",
+                    {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
+                    self.token, timeout=30.0,
                 )
-            except Exception:
-                pass
+        finally:
+            with self._state_lock:
+                leftover = [[tidx, ep] for (j, tidx), ep in list(self._active_tasks.items()) if j == jid]
+                for tidx, _ep in leftover:
+                    self._active_tasks.pop((jid, tidx), None)
+                self._current_job_id = None
+            if leftover:
+                try:
+                    http_json(
+                        self.server_url, "/api/tasks/release", "POST",
+                        {"worker_id": self.worker_id, "job_id": jid, "task_indices": leftover},
+                        self.token, timeout=10.0,
+                    )
+                except Exception:
+                    pass
 
     def run(self) -> None:
         self._send_heartbeat()
@@ -1755,14 +2071,6 @@ class ClusterWorker:
                     self._execute_batch(job, tasks)
                 except Exception as e:
                     print(f"[worker:{self.name}] batch error on {job['job_id']}: {e}", file=sys.stderr, flush=True)
-                    try:
-                        http_json(
-                            self.server_url, "/api/tasks/release", "POST",
-                            {"worker_id": self.worker_id, "job_id": job["job_id"]},
-                            self.token, timeout=10.0,
-                        )
-                    except Exception:
-                        pass
                     self._stop_event.wait(self.poll_s)
         finally:
             self._stop_event.set()
@@ -1780,12 +2088,16 @@ class ClusterWorker:
 # ---------------------------------------------------------------------------
 
 def cmd_server(args: argparse.Namespace) -> int:
-    store = ClusterStore(Path(args.db))
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    if not is_loopback_host(args.host) and not token:
+        raise SystemExit(
+            f"Refusing to listen on non-loopback host {args.host!r} without --token or MOMOKU_CLUSTER_TOKEN."
+        )
+    store = ClusterStore(Path(args.db), repo_dir=Path(args.repo))
     srv = ClusterHTTPServer((args.host, args.port), store, token)
     print(
         f"[cluster] Coordinator listening on http://{args.host}:{args.port} "
-        f"(db={args.db}, auth={'enabled' if token else 'DISABLED'})",
+        f"(db={args.db}, auth={'enabled' if token else 'loopback-only'})",
         flush=True,
     )
 
@@ -1806,6 +2118,11 @@ def cmd_server(args: argparse.Namespace) -> int:
 
 def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    repo_dir = Path(args.repo)
+    base_commit = resolve_git_commit(args.base_ref, repo_dir)
+    cand_commit = resolve_git_commit(args.cand_ref, repo_dir)
+    base_opts = sanitize_and_validate_threads(parse_kv_pairs(args.base_opt), args.threads, "--base-opt")
+    cand_opts = sanitize_and_validate_threads(parse_kv_pairs(args.cand_opt), args.threads, "--cand-opt")
     draw_adj = None if args.no_draw_adjudication else {
         "min_ply": args.draw_min_ply,
         "consec_plies": args.draw_consec_plies,
@@ -1817,9 +2134,11 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "name": args.name,
         "preset": args.preset,
         "base_ref": args.base_ref,
+        "base_commit": base_commit,
         "cand_ref": args.cand_ref,
-        "base_opts": parse_kv_pairs(args.base_opt),
-        "cand_opts": parse_kv_pairs(args.cand_opt),
+        "cand_commit": cand_commit,
+        "base_opts": base_opts,
+        "cand_opts": cand_opts,
         "mode": args.mode,
         "tc": args.tc,
         "nodes": args.nodes,
@@ -1850,7 +2169,12 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
 
 def cmd_submit_tournament(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
-    participants = [parse_participant_spec(s) for s in args.participant]
+    repo_dir = Path(args.repo)
+    participants = []
+    for s in args.participant:
+        p = parse_participant_spec(s)
+        p["commit"] = resolve_git_commit(p["ref"], repo_dir)
+        participants.append(p)
     draw_adj = None if args.no_draw_adjudication else {
         "min_ply": args.draw_min_ply,
         "consec_plies": args.draw_consec_plies,
@@ -1916,8 +2240,9 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def add_common_match_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--server", required=True, help="Coordinator URL, e.g. http://129.211.211.114:8765")
+    p.add_argument("--server", required=True, help="Coordinator URL, e.g. http://127.0.0.1:8765 or https://cluster.example.com")
     p.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
+    p.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository used to pin refs to full commits")
     p.add_argument("--name", default=None, help="Human-readable job name")
     p.add_argument("--mode", choices=("clock", "movetime", "nodes"), default="clock")
     p.add_argument("--tc", default=None, help="Nominal clock BASE+INC in seconds, e.g. 10+0.1 or 60+0.6")
@@ -1944,10 +2269,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_srv = sub.add_parser("server", help="Run Coordinator HTTP API + live web dashboard")
-    p_srv.add_argument("--host", default="0.0.0.0")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; non-loopback requires token)")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--db", default=str(REPO_ROOT / "build" / "cluster" / "cluster.db"))
-    p_srv.add_argument("--token", default=None, help="Bearer token for write/worker endpoints")
+    p_srv.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository used to pin submitted git refs")
+    p_srv.add_argument("--token", default=None, help="Bearer token for write/worker endpoints (required on non-loopback)")
     p_srv.set_defaults(func=cmd_server)
 
     p_sprt = sub.add_parser("submit-sprt", help="Submit a distributed Pentanomial SPRT job")
