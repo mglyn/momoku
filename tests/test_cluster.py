@@ -1291,7 +1291,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         spool_files = list(worker_a.pending_dir.glob("*.json"))
         self.assertEqual(len(spool_files), 1)
         with worker_a._state_lock:
-            self.assertIn((jid, 0), worker_a._active_tasks)
+            self.assertIn((jid, 0, 1), worker_a._active_tasks)
 
         # Expire pair 0's lease; worker B takes epoch 2 and finishes all 53 double-wins.
         # Because worker A's expired epoch-1 lease is UNRECONCILED, Coordinator MUST NOT
@@ -1743,6 +1743,480 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             srv_b.shutdown()
             srv_b.server_close()
             store_b.close()
+
+    def test_empty_exception_fault_malformed_sibling_and_spool_400_split(self) -> None:
+        dummy_bin = self.tmp_path / ("dummy_ef.exe" if sys.platform == "win32" else "dummy_ef")
+        dummy_bin.write_bytes(b"mock-empty-exc")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        # 1. Empty-message exception (`TimeoutError()`) in _play_one_task produces non-empty fault
+        #    and invalidates the job instead of triggering HTTP 400!
+        j1 = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "empty-exc-fault",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--work-dir", str(self.tmp_path / "work_ef"),
+                "--nnue", "<internal>",
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--no-tc-scaling",
+                "--max-loops", "1",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+        orig_play = mt.play_opening_pair
+
+        def empty_timeout_play(**kwargs: object) -> dict[str, object]:
+            raise TimeoutError()
+
+        mt.play_opening_pair = empty_timeout_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+        d1 = self.store.get_job_detail(j1)
+        self.assertEqual(d1["status"], "INVALID")
+        self.assertIn("TimeoutError", d1["fault_reason"])
+
+        # 2. Mixed batch with a malformed sibling (`fault: ""` / missing fields) AND a verified fault
+        #    MUST STILL invalidate the job immediately in PASS 1!
+        j2 = self.store.create_sprt_job(
+            {
+                "name": "malformed-sibling-with-fault",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 2,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        cl2 = self.store.claim_tasks("w-mix", max_tasks=2, max_threads=2)
+        t0, t1 = cl2["tasks"][0], cl2["tasks"][1]
+        r2 = self.store.submit_results(
+            "w-mix",
+            j2,
+            [
+                {"task_idx": t0["task_idx"], "lease_epoch": t0["lease_epoch"], "fault": ""},
+                {"task_idx": t1["task_idx"], "lease_epoch": t1["lease_epoch"], "fault": "real segfault"},
+            ],
+        )
+        self.assertEqual(r2["job_status"], "INVALID")
+        self.assertIn("real segfault", self.store.get_job_detail(j2)["fault_reason"])
+
+        # 3. _flush_pending_submit splits a multi-item batch on HTTP 400 so one bad spooled item
+        #    cannot head-of-line block a valid sibling result!
+        j3 = self.store.create_sprt_job(
+            {
+                "name": "spool-400-split",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 2,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        cl3 = self.store.claim_tasks("w-split", max_tasks=2, max_threads=2)
+        s0, s1 = cl3["tasks"][0], cl3["tasks"][1]
+        args_sp = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-split",
+                "--work-dir", str(self.tmp_path / "work_split"),
+                "--nnue", "<internal>",
+                "--max-threads", "1",
+                "--slots", "1",
+            ]
+        )
+        w_sp = mc.ClusterWorker(args_sp)
+        bad_item = {"task_idx": s0["task_idx"], "lease_epoch": s0["lease_epoch"], "fault": ""}
+        good_item = make_git_result(s1["task_idx"], s1["lease_epoch"])
+        w_sp._save_pending_result(j3, bad_item)
+        w_sp._save_pending_result(j3, good_item)
+        drained_all = w_sp._drain_pending_spool(retries=0)
+        self.assertFalse(drained_all)
+        # Good sibling landed and was removed from spool, while bad item stays isolated on disk!
+        self.assertEqual(self.store.get_job_detail(j3)["done_tasks"], 1)
+        remaining_files = [p.name for p in w_sp.pending_dir.glob("*.json")]
+        self.assertEqual(len(remaining_files), 1)
+        self.assertIn(f"__{s0['task_idx']}__e{s0['lease_epoch']}.json", remaining_files[0])
+
+    def test_heartbeat_renews_lease_with_jobs_authoritative_ttl(self) -> None:
+        j_long = self.store.create_sprt_job(
+            {
+                "name": "ltc-long-ttl",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "lease_ttl_s": 1800.0,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        j_short = self.store.create_sprt_job(
+            {
+                "name": "stc-short-ttl",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "lease_ttl_s": 60.0,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        cl_long = self.store.claim_tasks("w-ttl", max_tasks=1, max_threads=1)
+        cl_short = self.store.claim_tasks("w-ttl", max_tasks=1, max_threads=1, skip_job_ids=[j_long])
+        t_long = cl_long["tasks"][0]
+        t_short = cl_short["tasks"][0]
+
+        before = time.time()
+        # Worker advertises a mismatched lease_ttl_s=30.0 (or 900.0): Coordinator MUST use each job's TTL!
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-ttl",
+                "lease_ttl_s": 30.0,
+                "active_tasks": [
+                    [j_long, t_long["task_idx"], t_long["lease_epoch"]],
+                    [j_short, t_short["task_idx"], t_short["lease_epoch"]],
+                ],
+            }
+        )
+        exp_long = self.store.conn.execute(
+            "SELECT lease_expires_at FROM tasks WHERE job_id=? AND task_idx=?", (j_long, t_long["task_idx"])
+        ).fetchone()["lease_expires_at"]
+        exp_short = self.store.conn.execute(
+            "SELECT lease_expires_at FROM tasks WHERE job_id=? AND task_idx=?", (j_short, t_short["task_idx"])
+        ).fetchone()["lease_expires_at"]
+        self.assertGreater(exp_long - before, 1700.0)
+        self.assertLess(exp_short - before, 120.0)
+        self.assertGreater(exp_short - before, 45.0)
+
+    def test_worker_blocks_claim_when_spool_undrained_and_keeps_multi_epoch_tasks(self) -> None:
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-spool-gate",
+                "--work-dir", str(self.tmp_path / "work_gate"),
+                "--nnue", "<internal>",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--max-loops", "2",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+        # Seed two epochs for the same (job_id, task_idx) -> set tracks both independently!
+        worker._save_pending_result("job-ep", {"task_idx": 0, "lease_epoch": 1, "fault": "epoch1 crash"})
+        worker._save_pending_result("job-ep", {"task_idx": 0, "lease_epoch": 2, "fault": "epoch2 crash"})
+        with worker._state_lock:
+            self.assertIn(("job-ep", 0, 1), worker._active_tasks)
+            self.assertIn(("job-ep", 0, 2), worker._active_tasks)
+        worker._delete_pending_result("job-ep", 0, 2)
+        with worker._state_lock:
+            self.assertIn(("job-ep", 0, 1), worker._active_tasks)
+            self.assertNotIn(("job-ep", 0, 2), worker._active_tasks)
+
+        # While _drain_pending_spool fails, run() MUST NOT call /api/tasks/claim!
+        claim_calls: list[str] = []
+        orig_http = mc.http_json
+
+        def block_submit_http(
+            base_url: str, path: str, method: str = "GET", payload: dict[str, object] | None = None,
+            token: str | None = None, timeout: float = 30.0
+        ) -> dict[str, object]:
+            if path == "/api/tasks/submit":
+                raise RuntimeError("coordinator submit temporarily unavailable")
+            if path == "/api/tasks/claim":
+                claim_calls.append(path)
+            return orig_http(base_url, path, method, payload, token, timeout)
+
+        mc.http_json = block_submit_http  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+        self.assertEqual(claim_calls, [])
+
+    def test_parse_kv_and_participant_spec_edge_cases(self) -> None:
+        lead_zero_sha = "0" + "1" * 63
+        p = mc.parse_participant_spec(f"ext|bin|sha256={lead_zero_sha},sha256={SHA_B},Threads=2,Hash=64")
+        self.assertEqual(p["kind"], "external")
+        self.assertEqual(p["threads"], 2)
+        self.assertEqual(p["opts"], {"Hash": 64})
+        self.assertEqual(p["allowed_sha256"]["*"], [lead_zero_sha, SHA_B])
+
+        # Same-case conflicting Threads & duplicate keys MUST fail
+        with self.assertRaises(ValueError):
+            mc.parse_participant_spec(f"eng|{COMMIT_A}|Threads=1,Threads=4")
+        with self.assertRaises(ValueError):
+            mc.parse_participant_spec(f"eng|{COMMIT_A}|Threads=1|extra-segment")
+        with self.assertRaises(ValueError):
+            mc.parse_kv_pairs(["Threads=1", "Threads=4"])
+        with self.assertRaises(ValueError):
+            mc.parse_kv_pairs(["Hash=32", "hash=64"])
+
+    def test_job_validation_and_http_error_status_mapping(self) -> None:
+        # Invalid SPRT parameters
+        for bad_patch in (
+            {"alpha": 0.6, "beta": 0.6},
+            {"elo0": 10.0, "elo1": 10.0},
+            {"elo0": 20.0, "elo1": 0.0},
+            {"preset": "nonexistent"},
+            {"mode": "invalid_mode"},
+            {"threads": 0},
+            {"min_pairs": 0},
+            {"lease_ttl_s": 5.0},
+        ):
+            spec = {
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "no_nnue": True,
+            }
+            spec.update(bad_patch)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_patch}"):
+                self.store.create_sprt_job(spec)
+
+        # Duplicate / empty participant labels in tournament
+        with self.assertRaises(ValueError):
+            self.store.create_tournament_job(
+                {
+                    "participants": [
+                        {"label": "dup", "ref": COMMIT_A},
+                        {"label": "dup", "ref": COMMIT_B},
+                    ],
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "no_nnue": True,
+                }
+            )
+        with self.assertRaises(ValueError):
+            self.store.create_tournament_job(
+                {
+                    "participants": [
+                        {"label": "  ", "ref": COMMIT_A},
+                        {"label": "ok", "ref": COMMIT_B},
+                    ],
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "no_nnue": True,
+                }
+            )
+
+        # HTTP status code mapping: missing keys -> 400 (NOT 404), non-dict JSON -> 400,
+        # missing openings -> 400, duplicate job_id -> 409, unknown job -> 404!
+        with self.assertRaises(mc.HTTPClientError) as ctx_claim:
+            mc.http_json(self.url, "/api/tasks/claim", "POST", {}, token=self.token)
+        self.assertEqual(ctx_claim.exception.status_code, 400)
+
+        with self.assertRaises(mc.HTTPClientError) as ctx_list:
+            mc.http_json(self.url, "/api/jobs", "POST", [], token=self.token)  # type: ignore[arg-type]
+        self.assertEqual(ctx_list.exception.status_code, 400)
+
+        with self.assertRaises(mc.HTTPClientError) as ctx_openings:
+            mc.http_json(
+                self.url,
+                "/api/jobs",
+                "POST",
+                {
+                    "kind": "sprt",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(self.tmp_path / "does_not_exist.json"),
+                    "no_nnue": True,
+                },
+                token=self.token,
+            )
+        self.assertEqual(ctx_openings.exception.status_code, 400)
+
+        fixed_payload = {
+            "kind": "sprt",
+            "job_id": "dup-id-test",
+            "base_ref": COMMIT_A,
+            "cand_ref": COMMIT_B,
+            "mode": "movetime",
+            "openings": str(self.book),
+            "max_pairs": 2,
+            "no_nnue": True,
+        }
+        mc.http_json(self.url, "/api/jobs", "POST", fixed_payload, token=self.token)
+        with self.assertRaises(mc.HTTPClientError) as ctx_dup:
+            mc.http_json(self.url, "/api/jobs", "POST", fixed_payload, token=self.token)
+        self.assertEqual(ctx_dup.exception.status_code, 409)
+
+        with self.assertRaises(mc.HTTPClientError) as ctx_404:
+            mc.http_json(self.url, "/api/jobs/no-such-job/cancel", "POST", {}, token=self.token)
+        self.assertEqual(ctx_404.exception.status_code, 404)
+
+    def test_bare_git_repo_resolution_and_stale_worktree_prune(self) -> None:
+        src_repo = self.tmp_path / "src_repo"
+        src_repo.mkdir()
+        git_run(src_repo, "init")
+        git_run(src_repo, "config", "user.email", "test@example.com")
+        git_run(src_repo, "config", "user.name", "Test")
+        (src_repo / "a.txt").write_text("hello\n", encoding="utf-8")
+        git_run(src_repo, "add", "a.txt")
+        git_run(src_repo, "commit", "-m", "init")
+        sha = git_run(src_repo, "rev-parse", "HEAD").lower()
+
+        bare_repo = self.tmp_path / "bare_repo.git"
+        subprocess.check_call(
+            ["git", "clone", "--bare", str(src_repo), str(bare_repo)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Bare repo has no `.git` subdirectory yet MUST resolve commits cleanly!
+        self.assertEqual(mc.resolve_git_commit("HEAD", bare_repo, require_local_object=True), sha)
+
+        # Create a worktree and manually delete its directory to simulate a crashed/stale worktree
+        work_dir = self.tmp_path / "wt_prune_work"
+        mgr = mc.WorkerEngineManager(
+            repo_dir=src_repo, work_dir=work_dir, preset="native", local_bins={}, build_jobs=1
+        )
+        stale_wt = work_dir / f"wt_{sha[:12]}_native"
+        subprocess.check_call(
+            ["git", "-C", str(src_repo), "worktree", "add", "--detach", str(stale_wt), sha],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Remove directory directly without `git worktree remove` -> leaves stale git worktree metadata!
+        import shutil as _shutil
+        _shutil.rmtree(stale_wt)
+
+        def stub_build(wt: Path) -> Path:
+            out_bin = wt / ("eng.exe" if sys.platform == "win32" else "eng")
+            out_bin.write_bytes(b"ok-bin")
+            return out_bin
+
+        mgr._build_worktree = stub_build  # type: ignore[method-assign]
+        p, _, src = mgr.resolve(sha, commit=sha, label="base", engine_kind="git")
+        self.assertTrue(p.is_file())
+        self.assertEqual(src, f"git:{sha}")
+
+    def test_worker_missing_nnue_nps_probe_depth_preset_defaults_and_dashboard_html(self) -> None:
+        # 1. Explicit nonexistent --nnue MUST raise FileNotFoundError instead of silently continuing
+        bad_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--work-dir", str(self.tmp_path / "w_bad_nnue"),
+                "--nnue", str(self.tmp_path / "nonexistent_weight.bin.lz4"),
+            ]
+        )
+        with self.assertRaises(FileNotFoundError):
+            mc.ClusterWorker(bad_args)
+
+        # 2. _probe_worker_nps uses mt.NPS_PROBE_DEPTH (16), matching REFERENCE_NPS calibration
+        ok_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--work-dir", str(self.tmp_path / "w_probe_depth"),
+                "--nnue", "<internal>",
+            ]
+        )
+        w = mc.ClusterWorker(ok_args)
+        seen_depths: list[int] = []
+        orig_probe = mt.measure_concurrent_nps
+
+        def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 16) -> dict[str, object]:
+            seen_depths.append(depth)
+            return {"median_nps": 500000}
+
+        mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
+        try:
+            nps = w._probe_worker_nps(Path("dummy"), SHA_A, use_nnue=False, load_concurrency=2)
+        finally:
+            mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+        self.assertEqual(nps, 500000)
+        self.assertEqual(seen_depths, [mt.NPS_PROBE_DEPTH])
+
+        # 3. _flush_pending_submit breaks immediately after first failure when _stop_event is set
+        w._stop_event.set()
+        w._submit_retry_delays = (0.01, 0.01, 0.01)  # type: ignore[attr-defined]
+        attempts = 0
+        orig_http = mc.http_json
+
+        def fail_http(*a: object, **kw: object) -> dict[str, object]:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("down")
+
+        mc.http_json = fail_http  # type: ignore[assignment]
+        try:
+            ok = w._flush_pending_submit("j-stop", [{"task_idx": 0, "lease_epoch": 1, "fault": "x"}], retries=5)
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+
+        # 4. Preset defaults for --nodes / --movetime when omitted on CLI (LTC -> 60000 nodes / 400 ms)
+        cli_ltc = mc.build_parser().parse_args(
+            ["submit-sprt", "--server", self.url, "--preset", "ltc", "--base-ref", COMMIT_A, "--cand-ref", COMMIT_B, "--no-nnue"]
+        )
+        self.assertIsNone(cli_ltc.nodes)
+        self.assertIsNone(cli_ltc.movetime)
+        ltc_job = self.store.create_sprt_job(
+            {
+                "preset": "ltc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "nodes",
+                "nodes": cli_ltc.nodes,
+                "movetime": cli_ltc.movetime,
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "no_nnue": True,
+            }
+        )
+        ltc_cfg = self.store.get_job_detail(ltc_job["job_id"])["config"]
+        self.assertEqual(ltc_cfg["nodes"], mt.PRESETS["ltc"]["nodes"])
+        self.assertEqual(ltc_cfg["movetime"], mt.PRESETS["ltc"]["movetime"])
+
+        # 5. Dashboard HTML includes tournament fault banner, draining auto-select, and stale-job reset
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn('id="tour-fault"', html)
+        self.assertIn("sessionStorage.removeItem('momoku-cluster-job')", html)
+        self.assertIn("j.status === 'draining'", html)
 
 
 if __name__ == "__main__":
