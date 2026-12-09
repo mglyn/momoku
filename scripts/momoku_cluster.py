@@ -65,6 +65,7 @@ DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def utc_now() -> float:
@@ -134,8 +135,67 @@ def sanitize_and_validate_threads(
     return clean
 
 
+def normalize_allowed_sha256(raw: Any, context: str) -> dict[str, list[str]]:
+    """Normalize allowed SHA-256 digests for an explicit external binary into {platform_key: [sha256, ...]}."""
+    if raw is None:
+        raise ValueError(f"{context}: external engine requires non-empty allowed_sha256")
+    out: dict[str, list[str]] = {}
+
+    def add_digest(plat_key: str, digest: Any) -> None:
+        d = str(digest).strip().lower()
+        if not SHA256_RE.fullmatch(d):
+            raise ValueError(f"{context}: invalid SHA-256 digest {digest!r} for platform {plat_key!r}")
+        pk = plat_key.strip() or "*"
+        lst = out.setdefault(pk, [])
+        if d not in lst:
+            lst.append(d)
+
+    if isinstance(raw, str):
+        add_digest("*", raw)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            s = str(item).strip()
+            if "=" in s:
+                pk, d = s.split("=", 1)
+                add_digest(pk, d)
+            else:
+                add_digest("*", s)
+    elif isinstance(raw, dict):
+        for pk, val in raw.items():
+            if isinstance(val, (list, tuple, set)):
+                for d in val:
+                    add_digest(str(pk), d)
+            else:
+                add_digest(str(pk), val)
+    else:
+        raise ValueError(f"{context}: unsupported allowed_sha256 format {type(raw).__name__}")
+
+    if not out:
+        raise ValueError(f"{context}: external engine requires at least one allowed SHA-256 digest")
+    return out
+
+
+def is_allowed_external_sha256(
+    allowed_map: dict[str, list[str]] | None, actual_sha256: str, worker_platform: str | None = None
+) -> bool:
+    if not allowed_map or not SHA256_RE.fullmatch(actual_sha256):
+        return False
+    digest = actual_sha256.lower()
+    allowed: set[str] = set()
+    if "*" in allowed_map:
+        allowed.update(d.lower() for d in allowed_map["*"])
+    if worker_platform:
+        for pk, digests in allowed_map.items():
+            if pk.lower() == worker_platform.lower():
+                allowed.update(d.lower() for d in digests)
+    return digest in allowed
+
+
 def parse_participant_spec(spec: str) -> dict[str, Any]:
-    """Parse 'label|git_ref[|k=v,k2=v2]' into a participant descriptor."""
+    """Parse 'label|git_ref[|k=v,k2=v2]' into a participant descriptor.
+
+    For explicit external binaries, include `sha256=<64-hex>` or `sha256:<Platform/Arch>=<64-hex>`.
+    """
     parts = [p.strip() for p in spec.split("|")]
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise ValueError(f"invalid participant {spec!r}; expected 'label|ref' or 'label|ref|Threads=4,Hash=64'")
@@ -145,40 +205,134 @@ def parse_participant_spec(spec: str) -> dict[str, Any]:
         raw_opts = parse_kv_pairs([tok for tok in parts[2].split(",") if tok.strip()])
     threads_values: list[int] = []
     clean_opts: dict[str, str | int] = {}
+    ext_digests: dict[str, list[str]] = {}
     for k, v in raw_opts.items():
-        if k.lower() == "threads":
+        kl = k.lower()
+        if kl == "threads":
             parsed = int(v)
             if parsed < 1:
                 raise ValueError(f"participant {label!r}: Threads must be >= 1, got {parsed}")
             threads_values.append(parsed)
+        elif kl == "sha256" or kl.startswith("sha256:"):
+            pk = "*" if kl == "sha256" else k.split(":", 1)[1].strip()
+            ext_digests.setdefault(pk, []).append(str(v).strip())
         else:
             clean_opts[k] = v
     if len(set(threads_values)) > 1:
         raise ValueError(f"participant {label!r}: conflicting Threads values {threads_values}")
     threads = threads_values[0] if threads_values else 1
-    return {"label": label, "ref": ref, "threads": threads, "opts": clean_opts}
+    out: dict[str, Any] = {"label": label, "ref": ref, "threads": threads, "opts": clean_opts}
+    if ext_digests:
+        out["kind"] = "external"
+        out["allowed_sha256"] = normalize_allowed_sha256(ext_digests, f"participant {label!r}")
+    return out
 
 
-def resolve_git_commit(ref: str, repo_dir: Path | None = None) -> str | None:
-    """Resolve a git ref/branch/tag/SHA to a full 40-char commit hash if present in `repo_dir`."""
+def resolve_git_commit(
+    ref: str, repo_dir: Path | None = None, *, require_local_object: bool = True
+) -> str | None:
+    """Resolve a git ref/branch/tag/SHA to a full 40-char commit hash.
+
+    When `require_local_object=True` (default), verifies that the commit object
+    actually exists in `repo_dir` even when `ref` is already a 40-char hex SHA.
+    """
     ref_s = ref.strip()
-    if FULL_COMMIT_RE.fullmatch(ref_s):
-        return ref_s.lower()
-    repo = (repo_dir or REPO_ROOT).resolve()
-    if not (repo / ".git").exists():
+    if not ref_s:
         return None
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref_s}^{{commit}}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0:
-        sha = proc.stdout.strip().lower()
-        if FULL_COMMIT_RE.fullmatch(sha):
-            return sha
+    repo = (repo_dir or REPO_ROOT).resolve()
+    if (repo / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref_s}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip().lower()
+            if FULL_COMMIT_RE.fullmatch(sha):
+                return sha
+    if not require_local_object and FULL_COMMIT_RE.fullmatch(ref_s):
+        return ref_s.lower()
     return None
+
+
+def normalize_engine_spec(
+    *,
+    ref: str,
+    commit: str | None,
+    kind: str | None,
+    allowed_sha256: Any,
+    context: str,
+    repo_dir: Path,
+) -> tuple[str, str | None, dict[str, list[str]] | None]:
+    """Validate and pin either a `git` engine (mandatory 40-char commit) or `external` engine (mandatory SHA-256)."""
+    ref_s = str(ref).strip()
+    if not ref_s:
+        raise ValueError(f"{context}: engine ref is required")
+    eff_kind = str(kind).strip().lower() if kind is not None else ("external" if allowed_sha256 is not None else "git")
+    if eff_kind not in ("git", "external"):
+        raise ValueError(f"{context}: unsupported engine kind {eff_kind!r}; expected 'git' or 'external'")
+
+    if eff_kind == "external":
+        if commit:
+            raise ValueError(f"{context}: external engine cannot specify a git commit")
+        norm_sha = normalize_allowed_sha256(allowed_sha256, context)
+        return "external", None, norm_sha
+
+    if allowed_sha256 is not None:
+        raise ValueError(f"{context}: git engine cannot specify allowed_sha256 (set kind='external' for external binaries)")
+
+    if commit is not None and str(commit).strip():
+        c_str = str(commit).strip()
+        if not FULL_COMMIT_RE.fullmatch(c_str):
+            raise ValueError(f"{context}: pinned commit must be a 40-char hex SHA, got {c_str!r}")
+        return "git", c_str.lower(), None
+
+    resolved = resolve_git_commit(ref_s, repo_dir, require_local_object=True)
+    if resolved is None and FULL_COMMIT_RE.fullmatch(ref_s):
+        resolved = ref_s.lower()
+    if not resolved:
+        raise ValueError(
+            f"{context}: cannot resolve git ref {ref_s!r} to a 40-char commit SHA in {repo_dir}; "
+            "pass a valid git ref/40-char commit or declare an explicit external engine with allowed_sha256"
+        )
+    return "git", resolved, None
+
+
+def verify_reported_engine_identity(
+    *,
+    engine_kind: str,
+    pinned_commit: str | None,
+    allowed_sha256: dict[str, list[str]] | None,
+    label: str,
+    reported_source: Any,
+    reported_sha256: Any,
+    worker_platform: str | None,
+    context: str,
+) -> None:
+    """Verify that a worker's reported binary source & SHA-256 strictly match the job's pinned version."""
+    src = str(reported_source or "").strip()
+    sha = str(reported_sha256 or "").strip().lower()
+    if not SHA256_RE.fullmatch(sha):
+        raise ValueError(f"{context}: missing or invalid binary sha256 {reported_sha256!r}")
+    if engine_kind == "git":
+        if not pinned_commit or not FULL_COMMIT_RE.fullmatch(pinned_commit):
+            raise ValueError(f"{context}: git job missing pinned commit")
+        expected_src = f"git:{pinned_commit.lower()}"
+        if src != expected_src:
+            raise ValueError(f"{context}: reported source {src!r} does not match pinned {expected_src!r}")
+        return
+    if engine_kind == "external":
+        expected_src = f"external:{label}:{sha[:12]}"
+        if src != expected_src:
+            raise ValueError(f"{context}: reported source {src!r} does not match expected {expected_src!r}")
+        if not is_allowed_external_sha256(allowed_sha256, sha, worker_platform):
+            raise ValueError(
+                f"{context}: external binary sha256 {sha} is not allowed for platform {worker_platform!r}"
+            )
+        return
+    raise ValueError(f"{context}: unknown engine kind {engine_kind!r}")
 
 
 def is_exact_int(val: Any) -> bool:
@@ -563,8 +717,8 @@ class ClusterStore:
         elo1 = float(spec["elo1"]) if spec.get("elo1") is not None else float(preset_cfg["elo1"])
         alpha = float(spec.get("alpha", preset_cfg["alpha"]))
         beta = float(spec.get("beta", preset_cfg["beta"]))
-        max_pairs = int(spec.get("max_pairs") or preset_cfg["max_pairs"])
-        min_pairs = int(spec.get("min_pairs", 20))
+        max_pairs = max(1, int(spec.get("max_pairs") or preset_cfg["max_pairs"]))
+        min_pairs = max(1, int(spec.get("min_pairs", 20)))
         threads = max(1, int(spec.get("threads", 1)))
         hash_mb = max(1, int(spec.get("hash_mb", 32)))
         seed = int(spec.get("seed", 42))
@@ -574,8 +728,22 @@ class ClusterStore:
 
         base_ref = str(spec["base_ref"]).strip()
         cand_ref = str(spec["cand_ref"]).strip()
-        base_commit = spec.get("base_commit") or resolve_git_commit(base_ref, self.repo_dir)
-        cand_commit = spec.get("cand_commit") or resolve_git_commit(cand_ref, self.repo_dir)
+        base_kind, base_commit, base_allowed_sha = normalize_engine_spec(
+            ref=base_ref,
+            commit=spec.get("base_commit"),
+            kind=spec.get("base_kind"),
+            allowed_sha256=spec.get("base_allowed_sha256"),
+            context="SPRT base",
+            repo_dir=self.repo_dir,
+        )
+        cand_kind, cand_commit, cand_allowed_sha = normalize_engine_spec(
+            ref=cand_ref,
+            commit=spec.get("cand_commit"),
+            kind=spec.get("cand_kind"),
+            allowed_sha256=spec.get("cand_allowed_sha256"),
+            context="SPRT cand",
+            repo_dir=self.repo_dir,
+        )
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "simplify") else "stc"))
@@ -587,10 +755,14 @@ class ClusterStore:
         name = str(spec.get("name") or f"{cand_ref} vs {base_ref} ({preset.upper()})")
         cfg = {
             "preset": preset,
+            "base_kind": base_kind,
             "base_ref": base_ref,
             "base_commit": base_commit,
+            "base_allowed_sha256": base_allowed_sha,
+            "cand_kind": cand_kind,
             "cand_ref": cand_ref,
             "cand_commit": cand_commit,
+            "cand_allowed_sha256": cand_allowed_sha,
             "base_opts": base_opts,
             "cand_opts": cand_opts,
             "mode": mode,
@@ -649,7 +821,9 @@ class ClusterStore:
             "name": name,
             "kind": "sprt",
             "total_tasks": max_pairs,
+            "base_kind": base_kind,
             "base_commit": base_commit,
+            "cand_kind": cand_kind,
             "cand_commit": cand_commit,
         }
 
@@ -667,12 +841,21 @@ class ClusterStore:
             ref = str(p["ref"]).strip()
             threads = max(1, int(p.get("threads", 1)))
             clean_opts = sanitize_and_validate_threads(p.get("opts"), threads, f"participant[{idx}] {label!r}")
-            commit = p.get("commit") or resolve_git_commit(ref, self.repo_dir)
+            p_kind, p_commit, p_allowed_sha = normalize_engine_spec(
+                ref=ref,
+                commit=p.get("commit"),
+                kind=p.get("kind"),
+                allowed_sha256=p.get("allowed_sha256"),
+                context=f"participant[{idx}] {label!r}",
+                repo_dir=self.repo_dir,
+            )
             participants.append(
                 {
                     "label": label,
+                    "kind": p_kind,
                     "ref": ref,
-                    "commit": commit,
+                    "commit": p_commit,
+                    "allowed_sha256": p_allowed_sha,
                     "threads": threads,
                     "opts": clean_opts,
                 }
@@ -803,17 +986,32 @@ class ClusterStore:
             """,
             (now,),
         )
-        # Expired leases on draining jobs cannot be re-dispatched -> cancel & finalize if drained.
+        # Expired leases on draining jobs represent unverified in-flight tasks whose
+        # worker disconnected before confirming whether an engine crash/forfeit occurred.
+        # Fail closed: NEVER publish H1/H0 while an in-flight lease expired unverified!
         draining_jobs = [
             r["job_id"] for r in self.conn.execute("SELECT job_id FROM jobs WHERE status='draining'").fetchall()
         ]
         for jid in draining_jobs:
-            self.conn.execute(
-                "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
-                "WHERE job_id=? AND state='leased' AND lease_expires_at < ?",
+            expired_rows = self.conn.execute(
+                "SELECT task_idx, lease_worker FROM tasks WHERE job_id=? AND state='leased' AND lease_expires_at < ? "
+                "ORDER BY task_idx ASC",
                 (jid, now),
-            )
-            self._finalize_draining_if_ready_locked(jid, now)
+            ).fetchall()
+            if expired_rows:
+                expired_desc = ", ".join(f"{r['task_idx']}({r['lease_worker']})" for r in expired_rows[:8])
+                reason = f"in-flight draining lease expired unverified: tasks [{expired_desc}]"
+                self.conn.execute(
+                    "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                    (reason, now, jid),
+                )
+                self.conn.execute(
+                    "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                    "WHERE job_id=? AND state IN ('pending', 'leased')",
+                    (jid,),
+                )
+            else:
+                self._finalize_draining_if_ready_locked(jid, now)
 
     def claim_tasks(self, worker_id: str, max_tasks: int, max_threads: int) -> dict[str, Any]:
         now = utc_now()
@@ -926,7 +1124,7 @@ class ClusterStore:
                         (target_state, job_id, worker_id),
                     )
                     count += cur.rowcount
-                if jrow and jrow["status"] == "draining":
+                if jrow and jrow["status"] == "draining" and count > 0:
                     affected_jobs.add(job_id)
             else:
                 jrows = self.conn.execute(
@@ -942,10 +1140,21 @@ class ClusterStore:
                         (target_state, jid, worker_id),
                     )
                     count += cur.rowcount
-                    if st and st["status"] == "draining":
+                    if st and st["status"] == "draining" and cur.rowcount > 0:
                         affected_jobs.add(jid)
+            # Fail closed: an in-flight task released without a verified result during
+            # draining cannot confirm fault-free completion, so NEVER publish H1/H0!
             for jid in affected_jobs:
-                self._finalize_draining_if_ready_locked(jid, now)
+                reason = f"in-flight draining task released unverified by worker {worker_id}"
+                self.conn.execute(
+                    "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                    (reason, now, jid),
+                )
+                self.conn.execute(
+                    "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                    "WHERE job_id=? AND state IN ('pending', 'leased')",
+                    (jid,),
+                )
         return count
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
@@ -979,16 +1188,23 @@ class ClusterStore:
             if job["status"] not in ("running", "queued", "draining"):
                 return {"accepted": 0, "duplicates": 0, "rejected": len(validated), "job_status": job["status"]}
 
-            accepted = 0
+            cfg = json.loads(job["config_json"])
+            wrow = self.conn.execute("SELECT platform, arch FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+            registered_platform = f"{wrow['platform']}/{wrow['arch']}" if wrow else None
+            matchup_by_id = (
+                {int(m["matchup_id"]): m for m in cfg.get("matchups", [])} if job["kind"] == "tournament" else {}
+            )
+
+            # First pass: read task states & strictly verify engine identities BEFORE any DB writes!
+            to_apply: list[tuple[dict[str, Any], int, int]] = []
             duplicates = 0
             rejected = 0
-            fault_msg: str | None = None
 
             for res in validated:
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
                 trow = self.conn.execute(
-                    "SELECT state, lease_worker, lease_epoch FROM tasks WHERE job_id=? AND task_idx=?",
+                    "SELECT state, lease_worker, lease_epoch, matchup_id FROM tasks WHERE job_id=? AND task_idx=?",
                     (job_id, tidx),
                 ).fetchone()
                 if not trow:
@@ -1013,6 +1229,63 @@ class ClusterStore:
                     rejected += 1
                     continue
 
+                if res.get("fault") is None:
+                    wplat = registered_platform or (
+                        str(res["worker_platform"]).strip() if res.get("worker_platform") else None
+                    )
+                    if job["kind"] == "sprt":
+                        verify_reported_engine_identity(
+                            engine_kind=str(cfg.get("base_kind") or "git"),
+                            pinned_commit=cfg.get("base_commit"),
+                            allowed_sha256=cfg.get("base_allowed_sha256"),
+                            label="base",
+                            reported_source=res.get("base_source"),
+                            reported_sha256=res.get("base_sha256"),
+                            worker_platform=wplat,
+                            context=f"task {tidx} base",
+                        )
+                        verify_reported_engine_identity(
+                            engine_kind=str(cfg.get("cand_kind") or "git"),
+                            pinned_commit=cfg.get("cand_commit"),
+                            allowed_sha256=cfg.get("cand_allowed_sha256"),
+                            label="cand",
+                            reported_source=res.get("cand_source"),
+                            reported_sha256=res.get("cand_sha256"),
+                            worker_platform=wplat,
+                            context=f"task {tidx} cand",
+                        )
+                    elif job["kind"] == "tournament":
+                        mid = int(trow["matchup_id"])
+                        m = matchup_by_id[mid]
+                        ps = cfg["participants"]
+                        p_base = ps[int(m["p2"])]
+                        p_cand = ps[int(m["p1"])]
+                        verify_reported_engine_identity(
+                            engine_kind=str(p_base.get("kind") or "git"),
+                            pinned_commit=p_base.get("commit"),
+                            allowed_sha256=p_base.get("allowed_sha256"),
+                            label=str(p_base["label"]),
+                            reported_source=res.get("base_source"),
+                            reported_sha256=res.get("base_sha256"),
+                            worker_platform=wplat,
+                            context=f"task {tidx} participant {p_base['label']!r}",
+                        )
+                        verify_reported_engine_identity(
+                            engine_kind=str(p_cand.get("kind") or "git"),
+                            pinned_commit=p_cand.get("commit"),
+                            allowed_sha256=p_cand.get("allowed_sha256"),
+                            label=str(p_cand["label"]),
+                            reported_source=res.get("cand_source"),
+                            reported_sha256=res.get("cand_sha256"),
+                            worker_platform=wplat,
+                            context=f"task {tidx} participant {p_cand['label']!r}",
+                        )
+
+                to_apply.append((res, tidx, epoch))
+
+            accepted = 0
+            fault_msg: str | None = None
+            for res, tidx, epoch in to_apply:
                 if res.get("fault"):
                     fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}): {res['fault']}"
                 elif res.get("forfeit"):
@@ -1039,7 +1312,6 @@ class ClusterStore:
                     (accepted, now, worker_id),
                 )
 
-            cfg = json.loads(job["config_json"])
             new_status = job["status"]
             if fault_msg:
                 new_status = "INVALID"
@@ -1075,35 +1347,41 @@ class ClusterStore:
         draws = int(summary.get("scored_draws", summary.get("sprt", {}).get("draws", 0)))
         losses = int(summary.get("scored_losses", summary.get("sprt", {}).get("losses", 0)))
 
-        min_pairs = int(cfg.get("min_pairs", 20))
+        min_pairs = max(1, int(cfg.get("min_pairs", 20)))
         max_pairs = int(cfg["max_pairs"])
-        rows = self.conn.execute(
-            "SELECT task_idx, state, result_json FROM tasks WHERE job_id=? AND task_idx >= ? ORDER BY task_idx ASC",
-            (job_id, prefix),
-        ).fetchall()
-
         new_traj: list[tuple[str, int, float, float, float]] = []
         decision: str | None = None
         last_stats = None
 
-        for r in rows:
-            if r["state"] != "done" or int(r["task_idx"]) != prefix:
-                break
-            res = json.loads(r["result_json"])
-            pb = int(res["pair_bin"])
-            ptnml[pb] += 1
-            wins += int(res["wins"])
-            draws += int(res["draws"])
-            losses += int(res["losses"])
-            prefix += 1
+        # Stream lazily from the primary-key index (job_id, task_idx) and stop at
+        # the very first gap so each submission reads O(newly_completed) rows.
+        cur = self.conn.execute(
+            "SELECT task_idx, state, result_json FROM tasks WHERE job_id=? AND task_idx >= ? ORDER BY task_idx ASC",
+            (job_id, prefix),
+        )
+        try:
+            for r in cur:
+                if r["state"] != "done" or int(r["task_idx"]) != prefix:
+                    break
+                res = json.loads(r["result_json"])
+                pb = int(res["pair_bin"])
+                ptnml[pb] += 1
+                wins += int(res["wins"])
+                draws += int(res["draws"])
+                losses += int(res["losses"])
+                prefix += 1
 
-            last_stats = mt.compute_pentanomial_sprt(
-                ptnml, wins, draws, losses, cfg["elo0"], cfg["elo1"], cfg["alpha"], cfg["beta"]
-            )
-            new_traj.append((job_id, prefix, round(last_stats.llr, 4), round(last_stats.elo, 3), round(last_stats.elo_err95, 3)))
-            if prefix >= min_pairs and last_stats.status in ("H1_ACCEPTED", "H0_REJECTED"):
-                decision = last_stats.status
-                break
+                last_stats = mt.compute_pentanomial_sprt(
+                    ptnml, wins, draws, losses, cfg["elo0"], cfg["elo1"], cfg["alpha"], cfg["beta"]
+                )
+                new_traj.append(
+                    (job_id, prefix, round(last_stats.llr, 4), round(last_stats.elo, 3), round(last_stats.elo_err95, 3))
+                )
+                if prefix >= min_pairs and last_stats.status in ("H1_ACCEPTED", "H0_REJECTED"):
+                    decision = last_stats.status
+                    break
+        finally:
+            cur.close()
 
         if not new_traj:
             return "running"
@@ -1114,7 +1392,10 @@ class ClusterStore:
         )
         assert last_stats is not None
         if decision is None and prefix >= max_pairs:
-            decision = last_stats.status if last_stats.status in ("H1_ACCEPTED", "H0_REJECTED") else "INCONCLUSIVE"
+            if prefix >= min_pairs and last_stats.status in ("H1_ACCEPTED", "H0_REJECTED"):
+                decision = last_stats.status
+            else:
+                decision = "INCONCLUSIVE"
 
         new_summary = {
             "sprt": dataclasses.asdict(last_stats),
@@ -1630,41 +1911,89 @@ class WorkerEngineManager:
         self._build_lock = threading.Lock()
         self._commit_cache: dict[str, tuple[Path, str]] = {}
 
-    def resolve(self, ref: str, commit: str | None = None, label: str = "") -> tuple[Path, str, str]:
-        """Return (binary_path, sha256, source_descriptor). Never caches by mutable branch name."""
-        with self._build_lock:
-            if label and label in self.local_bins:
-                p = self.local_bins[label]
-                return p, mt.sha256_file(p), f"local:{label}"
-            if commit and commit in self.local_bins:
-                p = self.local_bins[commit]
-                return p, mt.sha256_file(p), f"local:{commit[:12]}"
-            if ref in self.local_bins:
-                p = self.local_bins[ref]
-                return p, mt.sha256_file(p), f"local:{ref}"
-            direct = Path(ref)
-            if direct.is_file():
-                p = direct.resolve()
-                return p, mt.sha256_file(p), f"path:{p.name}"
+    def _build_worktree(self, wt: Path) -> Path:
+        subprocess.run(["cmake", "--preset", self.preset], cwd=str(wt), check=True)
+        subprocess.run(
+            ["cmake", "--build", "--preset", f"{self.preset}-build", "-j", str(self.build_jobs)],
+            cwd=str(wt), check=True,
+        )
+        path_file = wt / "build" / "cmake" / self.preset / "engine-path-Release.txt"
+        if path_file.is_file():
+            built = Path(path_file.read_text(encoding="utf-8").strip())
+            if not built.is_absolute():
+                built = (wt / built).resolve()
+        else:
+            built = mt.find_engine_binary(wt / "build" / "cmake" / self.preset)
+        return built
 
-            # Resolve exact immutable commit hash (prefer job-pinned commit!)
-            target_ref = commit or ref
-            sha = resolve_git_commit(target_ref, self.repo_dir)
+    def resolve(
+        self,
+        ref: str,
+        commit: str | None = None,
+        label: str = "",
+        *,
+        engine_kind: str = "git",
+        allowed_sha256: dict[str, list[str]] | None = None,
+    ) -> tuple[Path, str, str]:
+        """Return (binary_path, sha256, source_descriptor).
+
+        Strictly separates `git` jobs (always built/cached by verified 40-char commit SHA,
+        ignoring generic `--local-bin` overrides) from explicit `external` jobs (verified
+        against platform-scoped `allowed_sha256` digests).
+        """
+        eff_kind = str(engine_kind or "git").strip().lower()
+        with self._build_lock:
+            if eff_kind == "external":
+                p: Path | None = None
+                if label and label in self.local_bins:
+                    p = self.local_bins[label]
+                elif ref in self.local_bins:
+                    p = self.local_bins[ref]
+                else:
+                    direct = Path(ref)
+                    if direct.is_file():
+                        p = direct.resolve()
+                if p is None or not p.is_file():
+                    raise RuntimeError(
+                        f"external engine {label or ref!r} not available; pass --local-bin {label or ref}=/path/to/bin"
+                    )
+                actual_sha = mt.sha256_file(p)
+                worker_plat = f"{platform.system()}/{platform.machine()}"
+                if not is_allowed_external_sha256(allowed_sha256, actual_sha, worker_plat):
+                    raise RuntimeError(
+                        f"external engine {label or ref!r} ({p}) sha256={actual_sha} is not allowed for {worker_plat}"
+                    )
+                tag = label or ref
+                return p, actual_sha, f"external:{tag}:{actual_sha[:12]}"
+
+            if eff_kind != "git":
+                raise RuntimeError(f"unsupported engine_kind {eff_kind!r}")
+
+            # Git-pinned engine: NEVER allow generic `--local-bin` overrides to hijack a commit!
+            target_ref = (commit or ref).strip()
+            sha = resolve_git_commit(target_ref, self.repo_dir, require_local_object=True)
             if not sha:
                 subprocess.run(
                     ["git", "-C", str(self.repo_dir), "fetch", "--all", "--prune"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
                 )
-                sha = subprocess.check_output(
-                    ["git", "-C", str(self.repo_dir), "rev-parse", "--verify", f"{target_ref}^{{commit}}"],
-                    text=True,
-                ).strip().lower()
+                sha = resolve_git_commit(target_ref, self.repo_dir, require_local_object=True)
+            if not sha and FULL_COMMIT_RE.fullmatch(target_ref):
+                subprocess.run(
+                    ["git", "-C", str(self.repo_dir), "fetch", "origin", target_ref],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                sha = resolve_git_commit(target_ref, self.repo_dir, require_local_object=True)
+            if not sha:
+                raise RuntimeError(
+                    f"git commit {target_ref!r} not found in {self.repo_dir} even after git fetch"
+                )
             if commit and sha != commit.lower():
                 raise RuntimeError(f"resolved commit {sha} does not match pinned commit {commit}")
 
             if sha in self._commit_cache and self._commit_cache[sha][0].is_file():
-                p, h = self._commit_cache[sha]
-                return p, h, f"git:{sha}"
+                p_cached, h_cached = self._commit_cache[sha]
+                return p_cached, h_cached, f"git:{sha}"
 
             ext = ".exe" if sys.platform == "win32" else ""
             safe_preset = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.preset)
@@ -1686,18 +2015,7 @@ class WorkerEngineManager:
                 check=True, stdout=subprocess.DEVNULL,
             )
             try:
-                subprocess.run(["cmake", "--preset", self.preset], cwd=str(wt), check=True)
-                subprocess.run(
-                    ["cmake", "--build", "--preset", f"{self.preset}-build", "-j", str(self.build_jobs)],
-                    cwd=str(wt), check=True,
-                )
-                path_file = wt / "build" / "cmake" / self.preset / "engine-path-Release.txt"
-                if path_file.is_file():
-                    built = Path(path_file.read_text(encoding="utf-8").strip())
-                    if not built.is_absolute():
-                        built = (wt / built).resolve()
-                else:
-                    built = mt.find_engine_binary(wt / "build" / "cmake" / self.preset)
+                built = self._build_worktree(wt)
                 if not built or not built.is_file():
                     raise RuntimeError(f"built engine binary not found in {wt} for preset {self.preset}")
                 tmp_dst = cached.with_suffix(cached.suffix + ".tmp")
@@ -1887,6 +2205,7 @@ class ClusterWorker:
                 "cand_sha256": sha_b,
                 "base_source": src_a,
                 "cand_source": src_b,
+                "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
         except Exception as e:
             return {
@@ -1900,7 +2219,41 @@ class ClusterWorker:
         finally:
             with self._state_lock:
                 self._busy_slots = max(0, self._busy_slots - 1)
-                self._active_tasks.pop((jid, tidx), None)
+                # Keep (jid, tidx) in self._active_tasks so heartbeats continue renewing
+                # the lease until /api/tasks/submit confirms receipt!
+
+    def _flush_pending_submit(
+        self, jid: str, pending_submit: list[dict[str, Any]], retries: int = 0
+    ) -> bool:
+        delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
+        for attempt in range(retries + 1):
+            try:
+                resp = http_json(
+                    self.server_url,
+                    "/api/tasks/submit",
+                    "POST",
+                    {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
+                    self.token,
+                    timeout=30.0,
+                )
+                acked_tids = [int(r["task_idx"]) for r in pending_submit]
+                with self._state_lock:
+                    for tidx in acked_tids:
+                        self._active_tasks.pop((jid, tidx), None)
+                    if resp.get("job_status") not in ("running", "draining"):
+                        self._cancel_jobs.add(jid)
+                pending_submit.clear()
+                return True
+            except Exception as e:
+                print(
+                    f"[worker:{self.name}] submit failed (attempt {attempt + 1}/{retries + 1}): {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if attempt < retries and not self._stop_event.is_set():
+                    delay = delays[min(attempt, len(delays) - 1)] if delays else 0.5
+                    self._stop_event.wait(delay)
+        return False
 
     def _execute_batch(self, job: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
         jid = job["job_id"]
@@ -1914,6 +2267,8 @@ class ClusterWorker:
                 self._active_tasks[(jid, int(t["task_idx"]))] = int(t["lease_epoch"])
         self._send_heartbeat()
 
+        completed_tids: set[int] = set()
+        pending_submit: list[dict[str, Any]] = []
         try:
             use_nnue = bool(cfg.get("use_nnue", True))
             if use_nnue:
@@ -1937,14 +2292,35 @@ class ClusterWorker:
                 job_threads = max(1, int(cfg.get("threads", 1)))
                 base_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
                 cand_opts = build_common_opts(job_threads, cfg.get("cand_opts"), "cand_opts")
-                base_bin, base_sha, base_src = self.engine_mgr.resolve(cfg["base_ref"], cfg.get("base_commit"), "base")
-                cand_bin, cand_sha, cand_src = self.engine_mgr.resolve(cfg["cand_ref"], cfg.get("cand_commit"), "cand")
+                base_bin, base_sha, base_src = self.engine_mgr.resolve(
+                    cfg["base_ref"],
+                    cfg.get("base_commit"),
+                    "base",
+                    engine_kind=str(cfg.get("base_kind") or "git"),
+                    allowed_sha256=cfg.get("base_allowed_sha256"),
+                )
+                cand_bin, cand_sha, cand_src = self.engine_mgr.resolve(
+                    cfg["cand_ref"],
+                    cfg.get("cand_commit"),
+                    "cand",
+                    engine_kind=str(cfg.get("cand_kind") or "git"),
+                    allowed_sha256=cfg.get("cand_allowed_sha256"),
+                )
                 resolved_matchups[0] = (base_bin, base_sha, base_src, cand_bin, cand_sha, cand_src, base_opts, cand_opts)
                 probe_bin, probe_sha = base_bin, base_sha
             else:
                 ps = cfg["participants"]
                 job_threads = max(int(p.get("threads", 1)) for p in ps)
-                p_bins = [self.engine_mgr.resolve(p["ref"], p.get("commit"), p["label"]) for p in ps]
+                p_bins = [
+                    self.engine_mgr.resolve(
+                        p["ref"],
+                        p.get("commit"),
+                        p["label"],
+                        engine_kind=str(p.get("kind") or "git"),
+                        allowed_sha256=p.get("allowed_sha256"),
+                    )
+                    for p in ps
+                ]
                 probe_bin, probe_sha, _ = p_bins[0]
                 for m in cfg["matchups"]:
                     mid = int(m["matchup_id"])
@@ -1971,7 +2347,6 @@ class ClusterWorker:
                     tc_scale = ref_nps / max(1, worker_nps)
                 tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
 
-            pending_submit: list[dict[str, Any]] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
                 futs: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
                 for t in tasks:
@@ -1987,38 +2362,33 @@ class ClusterWorker:
 
                 for fut in concurrent.futures.as_completed(futs):
                     res = fut.result()
+                    completed_tids.add(int(res["task_idx"]))
                     pending_submit.append(res)
                     if len(pending_submit) >= 1:
-                        try:
-                            resp = http_json(
-                                self.server_url, "/api/tasks/submit", "POST",
-                                {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
-                                self.token, timeout=30.0,
-                            )
-                            pending_submit = []
-                            if resp.get("job_status") not in ("running", "draining"):
-                                with self._state_lock:
-                                    self._cancel_jobs.add(jid)
-                        except Exception as e:
-                            print(f"[worker:{self.name}] submit failed (will retry): {e}", file=sys.stderr, flush=True)
+                        self._flush_pending_submit(jid, pending_submit, retries=0)
 
             if pending_submit:
-                http_json(
-                    self.server_url, "/api/tasks/submit", "POST",
-                    {"worker_id": self.worker_id, "job_id": jid, "results": pending_submit},
-                    self.token, timeout=30.0,
-                )
+                delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
+                if not self._flush_pending_submit(jid, pending_submit, retries=len(delays)):
+                    raise RuntimeError(
+                        f"failed to submit {len(pending_submit)} completed task(s) for {jid} after retries"
+                    )
         finally:
             with self._state_lock:
-                leftover = [[tidx, ep] for (j, tidx), ep in list(self._active_tasks.items()) if j == jid]
-                for tidx, _ep in leftover:
-                    self._active_tasks.pop((jid, tidx), None)
+                unstarted_leftover = [
+                    [tidx, ep]
+                    for (j, tidx), ep in list(self._active_tasks.items())
+                    if j == jid and tidx not in completed_tids
+                ]
+                for (j, tidx) in list(self._active_tasks.keys()):
+                    if j == jid:
+                        self._active_tasks.pop((j, tidx), None)
                 self._current_job_id = None
-            if leftover:
+            if unstarted_leftover:
                 try:
                     http_json(
                         self.server_url, "/api/tasks/release", "POST",
-                        {"worker_id": self.worker_id, "job_id": jid, "task_indices": leftover},
+                        {"worker_id": self.worker_id, "job_id": jid, "task_indices": unstarted_leftover},
                         self.token, timeout=10.0,
                     )
                 except Exception:
@@ -2119,8 +2489,24 @@ def cmd_server(args: argparse.Namespace) -> int:
 def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
-    base_commit = resolve_git_commit(args.base_ref, repo_dir)
-    cand_commit = resolve_git_commit(args.cand_ref, repo_dir)
+    base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
+    cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
+    base_kind, base_commit, base_allowed = normalize_engine_spec(
+        ref=args.base_ref,
+        commit=None,
+        kind="external" if base_allowed else "git",
+        allowed_sha256=base_allowed,
+        context="--base-ref",
+        repo_dir=repo_dir,
+    )
+    cand_kind, cand_commit, cand_allowed = normalize_engine_spec(
+        ref=args.cand_ref,
+        commit=None,
+        kind="external" if cand_allowed else "git",
+        allowed_sha256=cand_allowed,
+        context="--cand-ref",
+        repo_dir=repo_dir,
+    )
     base_opts = sanitize_and_validate_threads(parse_kv_pairs(args.base_opt), args.threads, "--base-opt")
     cand_opts = sanitize_and_validate_threads(parse_kv_pairs(args.cand_opt), args.threads, "--cand-opt")
     draw_adj = None if args.no_draw_adjudication else {
@@ -2133,10 +2519,14 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "kind": "sprt",
         "name": args.name,
         "preset": args.preset,
+        "base_kind": base_kind,
         "base_ref": args.base_ref,
         "base_commit": base_commit,
+        "base_allowed_sha256": base_allowed,
+        "cand_kind": cand_kind,
         "cand_ref": args.cand_ref,
         "cand_commit": cand_commit,
+        "cand_allowed_sha256": cand_allowed,
         "base_opts": base_opts,
         "cand_opts": cand_opts,
         "mode": args.mode,
@@ -2173,7 +2563,17 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     participants = []
     for s in args.participant:
         p = parse_participant_spec(s)
-        p["commit"] = resolve_git_commit(p["ref"], repo_dir)
+        p_kind, p_commit, p_allowed = normalize_engine_spec(
+            ref=p["ref"],
+            commit=p.get("commit"),
+            kind=p.get("kind"),
+            allowed_sha256=p.get("allowed_sha256"),
+            context=f"participant {p['label']!r}",
+            repo_dir=repo_dir,
+        )
+        p["kind"] = p_kind
+        p["commit"] = p_commit
+        p["allowed_sha256"] = p_allowed
         participants.append(p)
     draw_adj = None if args.no_draw_adjudication else {
         "min_ply": args.draw_min_ply,
@@ -2279,8 +2679,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprt = sub.add_parser("submit-sprt", help="Submit a distributed Pentanomial SPRT job")
     add_common_match_args(p_sprt)
     p_sprt.add_argument("--preset", choices=tuple(mt.PRESETS.keys()), default="stc")
-    p_sprt.add_argument("--base-ref", required=True, help="Git ref/commit/label for base engine")
-    p_sprt.add_argument("--cand-ref", required=True, help="Git ref/commit/label for candidate engine")
+    p_sprt.add_argument("--base-ref", required=True, help="Git ref/commit (or external label with --base-sha256)")
+    p_sprt.add_argument("--cand-ref", required=True, help="Git ref/commit (or external label with --cand-sha256)")
+    p_sprt.add_argument(
+        "--base-sha256",
+        action="append",
+        default=[],
+        help="Explicit external base binary digest '[Platform/Arch=]SHA256' (marks base as external)",
+    )
+    p_sprt.add_argument(
+        "--cand-sha256",
+        action="append",
+        default=[],
+        help="Explicit external cand binary digest '[Platform/Arch=]SHA256' (marks cand as external)",
+    )
     p_sprt.add_argument("--base-opt", action="append", default=[], help="Extra base UCI option KEY=VALUE")
     p_sprt.add_argument("--cand-opt", action="append", default=[], help="Extra cand UCI option KEY=VALUE")
     p_sprt.add_argument("--threads", type=int, default=1, help="Threads per engine (supports >1 for SMP testing)")

@@ -4,8 +4,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+import platform
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,39 +25,84 @@ if str(SCRIPTS_DIR) not in sys.path:
 import momoku_cluster as mc  # noqa: E402
 import momoku_tune as mt  # noqa: E402
 
+COMMIT_A = "a" * 40
+COMMIT_B = "b" * 40
+COMMIT_C = "c" * 40
+SHA_A = "1" * 64
+SHA_B = "2" * 64
+SHA_C = "3" * 64
+
 
 def write_tiny_openings(path: Path, count: int = 8) -> Path:
+    coords = [(x, y) for x in range(1, 14) for y in range(1, 14) if (x, y) != (7, 7)]
     openings = [
-        {"id": f"op_{i:02d}", "moves": ["7,7", f"{(i % 13) + 1},{((i // 13) % 13) + 1}"]}
+        {"id": f"op_{i:03d}", "moves": ["7,7", f"{coords[i % len(coords)][0]},{coords[i % len(coords)][1]}"]}
         for i in range(count)
     ]
     path.write_text(json.dumps({"openings": openings}), encoding="utf-8")
     return path
 
 
+def make_git_result(
+    task_idx: int,
+    lease_epoch: int,
+    *,
+    pair_bin: int = 4,
+    wins: int = 2,
+    draws: int = 0,
+    losses: int = 0,
+    base_commit: str = COMMIT_A,
+    cand_commit: str = COMMIT_B,
+    base_sha256: str = SHA_A,
+    cand_sha256: str = SHA_B,
+    matchup_id: int = 0,
+) -> dict[str, object]:
+    return {
+        "task_idx": task_idx,
+        "lease_epoch": lease_epoch,
+        "matchup_id": matchup_id,
+        "pair_bin": pair_bin,
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "base_source": f"git:{base_commit}",
+        "cand_source": f"git:{cand_commit}",
+        "base_sha256": base_sha256,
+        "cand_sha256": cand_sha256,
+    }
+
+
+def git_run(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), *args],
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+
+
 class ClusterUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
-        self.book = write_tiny_openings(self.tmp_path / "book.json", 64)
+        self.book = write_tiny_openings(self.tmp_path / "book.json", 128)
         self.store = mc.ClusterStore(self.tmp_path / "cluster.db")
 
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
 
-    def test_sprt_ordered_prefix_and_incremental_computation(self) -> None:
+    def test_sprt_ordered_prefix_incremental_and_cursor_streaming(self) -> None:
         created = self.store.create_sprt_job(
             {
-                "name": "prefix-inc-test",
+                "name": "prefix-inc-stream",
                 "preset": "stc",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "movetime": 50,
                 "openings": str(self.book),
-                "min_pairs": 30,
-                "max_pairs": 30,
+                "min_pairs": 120,
+                "max_pairs": 120,
                 "elo0": 0.0,
                 "elo1": 20.0,
                 "batch_size": 2,
@@ -71,8 +120,8 @@ class ClusterUnitTests(unittest.TestCase):
             "w2",
             jid,
             [
-                {"task_idx": 2, "lease_epoch": c2["tasks"][0]["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0},
-                {"task_idx": 3, "lease_epoch": c2["tasks"][1]["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0},
+                make_git_result(2, c2["tasks"][0]["lease_epoch"]),
+                make_git_result(3, c2["tasks"][1]["lease_epoch"]),
             ],
         )
         detail = self.store.get_job_detail(jid)
@@ -80,7 +129,8 @@ class ClusterUnitTests(unittest.TestCase):
         self.assertEqual(detail["prefix_pairs"], 0)
         self.assertEqual(detail["sprt"]["pairs"], 0)
 
-        # Count calls to compute_pentanomial_sprt while advancing 24 sequential pairs: must be O(N), not O(N^2)!
+        # Count BOTH SPRT calls AND materialized SQLite rows across sequential submissions
+        # on a 120-pair job: must be O(1) rows/pair, NOT 120+119+118+... = O(N^2)!
         orig_sprt = mt.compute_pentanomial_sprt
         call_count = 0
 
@@ -89,38 +139,84 @@ class ClusterUnitTests(unittest.TestCase):
             call_count += 1
             return orig_sprt(*args, **kwargs)  # type: ignore[arg-type]
 
+        orig_factory = self.store.conn.row_factory
+        prefix_rows_read = 0
+
+        def counting_factory(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> sqlite3.Row:
+            nonlocal prefix_rows_read
+            cols = [d[0] for d in cursor.description] if cursor.description else []
+            if cols == ["task_idx", "state", "result_json"]:
+                prefix_rows_read += 1
+            return sqlite3.Row(cursor, row)
+
         mt.compute_pentanomial_sprt = counting_sprt  # type: ignore[assignment]
+        self.store.conn.row_factory = counting_factory  # type: ignore[assignment]
         try:
+            # Closing gap 0..1 advances prefix by 4 (pairs 0, 1, 2, 3) + 1 gap row = 5 rows
             self.store.submit_results(
                 "w1",
                 jid,
                 [
-                    {"task_idx": 0, "lease_epoch": c1["tasks"][0]["lease_epoch"], "pair_bin": 2, "wins": 0, "draws": 2, "losses": 0},
-                    {"task_idx": 1, "lease_epoch": c1["tasks"][1]["lease_epoch"], "pair_bin": 2, "wins": 0, "draws": 2, "losses": 0},
+                    make_git_result(0, c1["tasks"][0]["lease_epoch"], pair_bin=2, wins=0, draws=2, losses=0),
+                    make_git_result(1, c1["tasks"][1]["lease_epoch"], pair_bin=2, wins=0, draws=2, losses=0),
                 ],
             )
+            # 20 more single-pair sequential submissions: each reads 1 done row + 1 gap row = 2 rows
             for _ in range(20):
                 cl = self.store.claim_tasks("w1", max_tasks=1, max_threads=1)
                 t = cl["tasks"][0]
                 self.store.submit_results(
                     "w1",
                     jid,
-                    [{"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_bin": 2, "wins": 0, "draws": 2, "losses": 0}],
+                    [make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=2, wins=0, draws=2, losses=0)],
                 )
         finally:
             mt.compute_pentanomial_sprt = orig_sprt  # type: ignore[assignment]
+            self.store.conn.row_factory = orig_factory
 
         detail = self.store.get_job_detail(jid)
         self.assertEqual(detail["prefix_pairs"], 24)
         self.assertEqual(len(detail["trajectory"]), 24)
-        self.assertEqual(call_count, 24)  # Exactly 1 SPRT call per newly scored prefix pair!
+        self.assertEqual(call_count, 24)
+        # 5 rows for first burst + 20 * 2 rows = 45 rows total (would be >2,000 with fetchall!)
+        self.assertEqual(prefix_rows_read, 45)
+
+    def test_max_pairs_cap_still_enforces_min_pairs(self) -> None:
+        # 53 double-wins cross STC upper LLR bound, but min_pairs=100 > max_pairs=53
+        # -> MUST conclude INCONCLUSIVE, never H1_ACCEPTED!
+        created = self.store.create_sprt_job(
+            {
+                "name": "min-pairs-cap",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "min_pairs": 100,
+                "max_pairs": 53,
+                "batch_size": 30,
+                "no_nnue": True,
+            }
+        )
+        jid = created["job_id"]
+        c1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
+        c2 = self.store.claim_tasks("w2", max_tasks=30, max_threads=2)
+        self.assertEqual(len(c1["tasks"]) + len(c2["tasks"]), 53)
+        self.store.submit_results(
+            "w1", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c1["tasks"]]
+        )
+        resp = self.store.submit_results(
+            "w2", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c2["tasks"]]
+        )
+        self.assertEqual(resp["job_status"], "INCONCLUSIVE")
+        self.assertEqual(self.store.get_job_detail(jid)["status"], "INCONCLUSIVE")
 
     def test_lease_epoch_fencing_and_idempotent_retry(self) -> None:
         created = self.store.create_sprt_job(
             {
                 "name": "epoch-fencing",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 4,
@@ -133,7 +229,6 @@ class ClusterUnitTests(unittest.TestCase):
         c_a = self.store.claim_tasks("worker-A", max_tasks=2, max_threads=2)
         self.assertEqual([t["lease_epoch"] for t in c_a["tasks"]], [1, 1])
 
-        # Expire A's lease and reassign to B (epoch advances to 2)
         with self.store._tx():
             self.store.conn.execute(
                 "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
@@ -147,37 +242,28 @@ class ClusterUnitTests(unittest.TestCase):
         r_stale = self.store.submit_results(
             "worker-A",
             jid,
-            [{"task_idx": 0, "lease_epoch": 1, "pair_bin": 0, "wins": 0, "draws": 0, "losses": 2}],
+            [make_git_result(0, 1, pair_bin=0, wins=0, draws=0, losses=2)],
         )
         self.assertEqual(r_stale["accepted"], 0)
         self.assertEqual(r_stale["rejected"], 1)
 
         # Valid submission from B (epoch 2) succeeds
-        r_ok = self.store.submit_results(
-            "worker-B",
-            jid,
-            [{"task_idx": 0, "lease_epoch": 2, "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0}],
-        )
+        r_ok = self.store.submit_results("worker-B", jid, [make_git_result(0, 2)])
         self.assertEqual(r_ok["accepted"], 1)
 
-        # Network retry from B with exact same epoch 2 is idempotent (duplicate, not error, no double count)
-        r_dup = self.store.submit_results(
-            "worker-B",
-            jid,
-            [{"task_idx": 0, "lease_epoch": 2, "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0}],
-        )
+        # Network retry from B with exact same epoch 2 is idempotent
+        r_dup = self.store.submit_results("worker-B", jid, [make_git_result(0, 2)])
         self.assertEqual(r_dup["accepted"], 0)
         self.assertEqual(r_dup["duplicates"], 1)
         self.assertEqual(self.store.get_job_detail(jid)["prefix_pairs"], 1)
 
     def test_sprt_drains_in_flight_tasks_and_catches_late_fault(self) -> None:
-        # Dispatch 54 pairs; first 53 double-wins cross STC H1, pair 54 still in-flight!
         created = self.store.create_sprt_job(
             {
                 "name": "drain-fault",
                 "preset": "stc",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "min_pairs": 20,
@@ -189,20 +275,14 @@ class ClusterUnitTests(unittest.TestCase):
         jid = created["job_id"]
         c1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
         c2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
-        all_54 = c1["tasks"] + c2["tasks"]
-        self.assertEqual(len(all_54), 54)
+        self.assertEqual(len(c1["tasks"]) + len(c2["tasks"]), 54)
 
-        # Submit pairs 0..52 (53 double wins) -> must enter 'draining', NOT finalize yet while pair 53 is in-flight!
-        res_53_w1 = [
-            {"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0}
-            for t in c1["tasks"]
-        ]
-        res_53_w2 = [
-            {"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0}
-            for t in c2["tasks"][:-1]
-        ]
-        self.store.submit_results("w1", jid, res_53_w1)
-        r_drain = self.store.submit_results("w2", jid, res_53_w2)
+        self.store.submit_results(
+            "w1", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c1["tasks"]]
+        )
+        r_drain = self.store.submit_results(
+            "w2", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c2["tasks"][:-1]]
+        )
         self.assertEqual(r_drain["job_status"], "draining")
         detail = self.store.get_job_detail(jid)
         self.assertEqual(detail["status"], "draining")
@@ -222,13 +302,16 @@ class ClusterUnitTests(unittest.TestCase):
         self.assertEqual(r_fault["job_status"], "INVALID")
         self.assertIn("engine exited", self.store.get_job_detail(jid)["fault_reason"])
 
-    def test_sprt_draining_finalizes_cleanly_when_in_flight_succeeds(self) -> None:
+    def test_sprt_draining_expired_lease_invalidates_instead_of_publishing_h1(self) -> None:
+        # 53 double-wins trigger draining while pair 53 is still leased by w2.
+        # If w2 disconnects and its lease expires, reading dashboard/overview MUST
+        # fail closed (INVALID), NEVER publish H1_ACCEPTED!
         created = self.store.create_sprt_job(
             {
-                "name": "drain-clean",
+                "name": "drain-expire-fail-closed",
                 "preset": "stc",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "min_pairs": 20,
@@ -241,14 +324,47 @@ class ClusterUnitTests(unittest.TestCase):
         c1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
         c2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
         self.store.submit_results(
-            "w1",
-            jid,
-            [{"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0} for t in c1["tasks"]],
+            "w1", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c1["tasks"]]
         )
         r_drain = self.store.submit_results(
-            "w2",
-            jid,
-            [{"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0} for t in c2["tasks"][:-1]],
+            "w2", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c2["tasks"][:-1]]
+        )
+        self.assertEqual(r_drain["job_status"], "draining")
+
+        # Simulate w2 going offline until lease expires
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
+                (time.time() - 5.0, jid),
+            )
+        _ = self.store.get_overview()
+        detail = self.store.get_job_detail(jid)
+        self.assertEqual(detail["status"], "INVALID")
+        self.assertIn("draining lease expired", detail["fault_reason"])
+
+    def test_sprt_draining_finalizes_cleanly_when_in_flight_succeeds(self) -> None:
+        created = self.store.create_sprt_job(
+            {
+                "name": "drain-clean",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "no_nnue": True,
+            }
+        )
+        jid = created["job_id"]
+        c1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
+        c2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
+        self.store.submit_results(
+            "w1", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c1["tasks"]]
+        )
+        r_drain = self.store.submit_results(
+            "w2", jid, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c2["tasks"][:-1]]
         )
         self.assertEqual(r_drain["job_status"], "draining")
         frozen_prefix = self.store.get_job_detail(jid)["prefix_pairs"]
@@ -257,18 +373,17 @@ class ClusterUnitTests(unittest.TestCase):
         r_done = self.store.submit_results(
             "w2",
             jid,
-            [{"task_idx": last_task["task_idx"], "lease_epoch": last_task["lease_epoch"], "pair_bin": 0, "wins": 0, "draws": 0, "losses": 2}],
+            [make_git_result(last_task["task_idx"], last_task["lease_epoch"], pair_bin=0, wins=0, draws=0, losses=2)],
         )
         self.assertEqual(r_done["job_status"], "H1_ACCEPTED")
-        # Frozen prefix must NOT be mutated by extra out-of-prefix in-flight pair
         self.assertEqual(self.store.get_job_detail(jid)["prefix_pairs"], frozen_prefix)
 
     def test_malformed_result_rejected_atomically_without_partial_commit(self) -> None:
         created = self.store.create_sprt_job(
             {
                 "name": "atomic-validation",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 4,
@@ -280,13 +395,13 @@ class ClusterUnitTests(unittest.TestCase):
         c = self.store.claim_tasks("w1", max_tasks=2, max_threads=2)
         t0, t1 = c["tasks"][0], c["tasks"][1]
 
-        # Batch has one valid item + one malformed item (missing 'draws') -> ENTIRE batch must fail & rollback!
+        # Batch has one valid item + one malformed item (missing 'draws') -> ENTIRE batch fails!
         with self.assertRaises(ValueError):
             self.store.submit_results(
                 "w1",
                 jid,
                 [
-                    {"task_idx": t0["task_idx"], "lease_epoch": t0["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0},
+                    make_git_result(t0["task_idx"], t0["lease_epoch"]),
                     {"task_idx": t1["task_idx"], "lease_epoch": t1["lease_epoch"], "pair_bin": 2, "wins": 1, "losses": 1},
                 ],
             )
@@ -295,7 +410,7 @@ class ClusterUnitTests(unittest.TestCase):
             self.store.submit_results(
                 "w1",
                 jid,
-                [{"task_idx": t0["task_idx"], "lease_epoch": t0["lease_epoch"], "pair_bin": 3, "wins": 2, "draws": 0, "losses": 0}],
+                [make_git_result(t0["task_idx"], t0["lease_epoch"], pair_bin=3, wins=2, draws=0, losses=0)],
             )
         # Reading overview must not commit partial state; both tasks remain 'leased' and retry succeeds!
         _ = self.store.get_overview()
@@ -304,36 +419,70 @@ class ClusterUnitTests(unittest.TestCase):
             "w1",
             jid,
             [
-                {"task_idx": t0["task_idx"], "lease_epoch": t0["lease_epoch"], "pair_bin": 4, "wins": 2, "draws": 0, "losses": 0},
-                {"task_idx": t1["task_idx"], "lease_epoch": t1["lease_epoch"], "pair_bin": 2, "wins": 0, "draws": 2, "losses": 0},
+                make_git_result(t0["task_idx"], t0["lease_epoch"]),
+                make_git_result(t1["task_idx"], t1["lease_epoch"], pair_bin=2, wins=0, draws=2, losses=0),
             ],
         )
         self.assertEqual(ok["accepted"], 2)
 
-    def test_commit_pinning_and_threads_option_validation(self) -> None:
-        # Real git ref HEAD must be pinned to a full 40-char commit SHA at job creation
+    def test_version_binding_rejects_unresolved_ref_hijack_and_mismatched_source(self) -> None:
+        # 1. Unresolvable git ref MUST be rejected at creation (never stored with commit=None)
+        with self.assertRaises(ValueError):
+            self.store.create_sprt_job(
+                {
+                    "name": "bad-ref",
+                    "base_ref": "nonexistent-branch-xyz-999",
+                    "cand_ref": "HEAD",
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "max_pairs": 2,
+                    "no_nnue": True,
+                }
+            )
+
+        # 2. Real git ref HEAD is pinned to 40-char commit SHA
         created = self.store.create_sprt_job(
             {
                 "name": "pin-head",
                 "base_ref": "HEAD",
-                "cand_ref": "HEAD",
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 2,
                 "no_nnue": True,
             }
         )
-        self.assertIsNotNone(created["base_commit"])
-        self.assertRegex(created["base_commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(created["base_commit"], created["cand_commit"])
+        head_sha = created["base_commit"]
+        self.assertRegex(head_sha, r"^[0-9a-f]{40}$")
+        jid = created["job_id"]
+        c = self.store.claim_tasks("w1", max_tasks=2, max_threads=2)
+        t0, t1 = c["tasks"][0], c["tasks"][1]
 
-        # Conflicting Threads in base_opts or cand_opts (any casing) must be rejected
+        # 3. Submitting results with wrong cand_source (git:COMMIT_A or local:cand) MUST fail atomically!
+        with self.assertRaises(ValueError):
+            self.store.submit_results(
+                "w1",
+                jid,
+                [
+                    make_git_result(t0["task_idx"], t0["lease_epoch"], base_commit=head_sha, cand_commit=COMMIT_B),
+                    make_git_result(t1["task_idx"], t1["lease_epoch"], base_commit=head_sha, cand_commit=COMMIT_A),
+                ],
+            )
+        self.assertEqual(self.store.get_job_detail(jid)["done_tasks"], 0)
+
+        with self.assertRaises(ValueError):
+            bad_local = make_git_result(t0["task_idx"], t0["lease_epoch"], base_commit=head_sha, cand_commit=COMMIT_B)
+            bad_local["cand_source"] = "local:cand"
+            self.store.submit_results("w1", jid, [bad_local])
+        self.assertEqual(self.store.get_job_detail(jid)["done_tasks"], 0)
+
+        # 4. Conflicting Threads in base_opts or cand_opts (any casing) must be rejected
         with self.assertRaises(ValueError):
             self.store.create_sprt_job(
                 {
                     "name": "bad-threads",
-                    "base_ref": "base",
-                    "cand_ref": "cand",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
                     "threads": 1,
                     "base_opts": {"Threads": 4},
                     "mode": "movetime",
@@ -346,8 +495,8 @@ class ClusterUnitTests(unittest.TestCase):
             self.store.create_sprt_job(
                 {
                     "name": "bad-threads-lower",
-                    "base_ref": "base",
-                    "cand_ref": "cand",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
                     "threads": 2,
                     "cand_opts": {"threads": 1},
                     "mode": "movetime",
@@ -357,12 +506,137 @@ class ClusterUnitTests(unittest.TestCase):
                 }
             )
 
+        # 5. Explicit external engine job binds platform-scoped allowed_sha256 on Coordinator
+        ext_job = self.store.create_sprt_job(
+            {
+                "name": "external-pinned",
+                "base_kind": "external",
+                "base_ref": "extA",
+                "base_allowed_sha256": {"Linux/x86_64": SHA_A},
+                "cand_kind": "external",
+                "cand_ref": "extB",
+                "cand_allowed_sha256": {"Linux/x86_64": SHA_B},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "no_nnue": True,
+            }
+        )
+        ejid = ext_job["job_id"]
+        self.store.upsert_worker_heartbeat({"worker_id": "w-win", "platform": "Windows", "arch": "AMD64"})
+        self.store.upsert_worker_heartbeat({"worker_id": "w-lin", "platform": "Linux", "arch": "x86_64"})
+        ce = self.store.claim_tasks("w-win", max_tasks=1, max_threads=2)
+        et = ce["tasks"][0]
+        # Wrong platform (Windows worker submitting Linux-only digest) -> rejected!
+        with self.assertRaises(ValueError):
+            self.store.submit_results(
+                "w-win",
+                ejid,
+                [{
+                    "task_idx": et["task_idx"],
+                    "lease_epoch": et["lease_epoch"],
+                    "pair_bin": 4,
+                    "wins": 2,
+                    "draws": 0,
+                    "losses": 0,
+                    "base_source": f"external:base:{SHA_A[:12]}",
+                    "cand_source": f"external:cand:{SHA_B[:12]}",
+                    "base_sha256": SHA_A,
+                    "cand_sha256": SHA_B,
+                }],
+            )
+        self.store.release_tasks("w-win", ejid)
+        ce2 = self.store.claim_tasks("w-lin", max_tasks=1, max_threads=2)
+        et2 = ce2["tasks"][0]
+        ok = self.store.submit_results(
+            "w-lin",
+            ejid,
+            [{
+                "task_idx": et2["task_idx"],
+                "lease_epoch": et2["lease_epoch"],
+                "pair_bin": 4,
+                "wins": 2,
+                "draws": 0,
+                "losses": 0,
+                "base_source": f"external:base:{SHA_A[:12]}",
+                "cand_source": f"external:cand:{SHA_B[:12]}",
+                "base_sha256": SHA_A,
+                "cand_sha256": SHA_B,
+            }],
+        )
+        self.assertEqual(ok["accepted"], 1)
+
+    def test_worker_git_fetch_missing_pinned_commit_and_blocks_local_bin_hijack(self) -> None:
+        # Reproduce exact scenario: worker cloned origin at commit A, then origin adds commit B.
+        # Worker has `--local-bin cand=...`, yet resolving Git-pinned commit B MUST ignore
+        # `--local-bin`, detect commit B is missing locally, run `git fetch`, and checkout B!
+        origin_repo = self.tmp_path / "origin_repo"
+        origin_repo.mkdir()
+        git_run(origin_repo, "init")
+        git_run(origin_repo, "config", "user.email", "test@example.com")
+        git_run(origin_repo, "config", "user.name", "Test")
+        (origin_repo / "ver.txt").write_text("commit-A\n", encoding="utf-8")
+        git_run(origin_repo, "add", "ver.txt")
+        git_run(origin_repo, "commit", "-m", "A")
+        sha_a = git_run(origin_repo, "rev-parse", "HEAD").lower()
+
+        worker_repo = self.tmp_path / "worker_repo"
+        subprocess.check_call(
+            ["git", "clone", str(origin_repo), str(worker_repo)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Add commit B to origin AFTER worker cloned!
+        (origin_repo / "ver.txt").write_text("commit-B\n", encoding="utf-8")
+        git_run(origin_repo, "add", "ver.txt")
+        git_run(origin_repo, "commit", "-m", "B")
+        sha_b = git_run(origin_repo, "rev-parse", "HEAD").lower()
+        self.assertNotEqual(sha_a, sha_b)
+        self.assertIsNone(mc.resolve_git_commit(sha_b, worker_repo, require_local_object=True))
+
+        hijack_bin = self.tmp_path / ("hijack.exe" if sys.platform == "win32" else "hijack")
+        hijack_bin.write_bytes(b"hijack-binary")
+
+        mgr = mc.WorkerEngineManager(
+            repo_dir=worker_repo,
+            work_dir=self.tmp_path / "worker_work",
+            preset="native",
+            local_bins={"cand": hijack_bin, "base": hijack_bin},
+            build_jobs=1,
+        )
+        built_worktree_heads: list[str] = []
+
+        def stub_build_worktree(wt: Path) -> Path:
+            built_worktree_heads.append(git_run(wt, "rev-parse", "HEAD").lower())
+            out_bin = wt / ("built_engine.exe" if sys.platform == "win32" else "built_engine")
+            out_bin.write_bytes(f"built-from-{built_worktree_heads[-1]}".encode("utf-8"))
+            return out_bin
+
+        mgr._build_worktree = stub_build_worktree  # type: ignore[method-assign]
+        path_b, digest_b, src_b = mgr.resolve(sha_b, commit=sha_b, label="cand", engine_kind="git")
+        self.assertEqual(src_b, f"git:{sha_b}")
+        self.assertEqual(built_worktree_heads, [sha_b])
+        self.assertNotEqual(path_b, hijack_bin)
+        self.assertEqual(digest_b, hashlib.sha256(f"built-from-{sha_b}".encode("utf-8")).hexdigest())
+
+        # Verify external mode enforces allowed_sha256 on worker side too
+        hijack_sha = mt.sha256_file(hijack_bin)
+        with self.assertRaises(RuntimeError):
+            mgr.resolve("cand", label="cand", engine_kind="external", allowed_sha256={"*": [SHA_A]})
+        p_ext, s_ext, src_ext = mgr.resolve(
+            "cand", label="cand", engine_kind="external", allowed_sha256={"*": [hijack_sha]}
+        )
+        self.assertEqual(p_ext, hijack_bin)
+        self.assertEqual(s_ext, hijack_sha)
+        self.assertEqual(src_ext, f"external:cand:{hijack_sha[:12]}")
+
     def test_multithread_job_filtering(self) -> None:
         self.store.create_sprt_job(
             {
                 "name": "smp-4t",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "clock",
                 "tc": "10+0.1",
                 "threads": 4,
@@ -380,9 +654,9 @@ class ClusterUnitTests(unittest.TestCase):
 
     def test_tournament_bradley_terry_and_crosstable(self) -> None:
         participants = [
-            mc.parse_participant_spec("v1-1T|ref1|Threads=1"),
-            mc.parse_participant_spec("v2-2T|ref2|Threads=2"),
-            mc.parse_participant_spec("v3-4T|ref3|Threads=4"),
+            mc.parse_participant_spec(f"v1-1T|{COMMIT_A}|Threads=1"),
+            mc.parse_participant_spec(f"v2-2T|{COMMIT_B}|Threads=2"),
+            mc.parse_participant_spec(f"v3-4T|{COMMIT_C}|Threads=4"),
         ]
         created = self.store.create_tournament_job(
             {
@@ -404,16 +678,28 @@ class ClusterUnitTests(unittest.TestCase):
         all_tasks = claim["tasks"] + claim2["tasks"]
         self.assertEqual(len(all_tasks), 6)
 
+        # Matchups: 0=(p1=v1,p2=v2), 1=(p1=v1,p2=v3), 2=(p1=v2,p2=v3)
+        # In play_opening_pair: base=p2, cand=p1
+        matchup_commits = {0: (COMMIT_B, COMMIT_A), 1: (COMMIT_C, COMMIT_A), 2: (COMMIT_C, COMMIT_B)}
         results = []
         for t in all_tasks:
             mid = t["matchup_id"]
+            b_commit, c_commit = matchup_commits[mid]
             if mid in (0, 1):
                 results.append(
-                    {"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "matchup_id": mid, "pair_bin": 0, "wins": 0, "draws": 0, "losses": 2}
+                    make_git_result(
+                        t["task_idx"], t["lease_epoch"],
+                        pair_bin=0, wins=0, draws=0, losses=2,
+                        base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
+                    )
                 )
             else:
                 results.append(
-                    {"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "matchup_id": mid, "pair_bin": 1, "wins": 0, "draws": 1, "losses": 1}
+                    make_git_result(
+                        t["task_idx"], t["lease_epoch"],
+                        pair_bin=1, wins=0, draws=1, losses=1,
+                        base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
+                    )
                 )
 
         resp = self.store.submit_results("w-4t", jid, results)
@@ -470,8 +756,8 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             {
                 "kind": "sprt",
                 "name": "auth-ok",
-                "base_ref": "base",
-                "cand_ref": "cand",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 4,
@@ -483,7 +769,12 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         can = mc.http_json(self.url, f"/api/jobs/{out['job_id']}/cancel", "POST", {}, token=self.token)
         self.assertEqual(can["status"], "CANCELLED")
 
-    def test_worker_registers_leases_before_build_and_completes_e2e(self) -> None:
+    def test_worker_keeps_leases_until_submit_confirmed_and_completes_e2e(self) -> None:
+        dummy_bin = self.tmp_path / ("dummy.exe" if sys.platform == "win32" else "dummy")
+        dummy_bin.write_bytes(b"mock-binary")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
         out = mc.http_json(
             self.url,
             "/api/jobs",
@@ -493,8 +784,8 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                 "name": "e2e-mini",
                 "format": "round-robin",
                 "participants": [
-                    {"label": "engA", "ref": "engA", "threads": 1, "opts": {}},
-                    {"label": "engB", "ref": "engB", "threads": 1, "opts": {}},
+                    {"label": "engA", "kind": "external", "ref": "engA", "allowed_sha256": {my_plat: dummy_sha}, "threads": 1, "opts": {}},
+                    {"label": "engB", "kind": "external", "ref": "engB", "allowed_sha256": {my_plat: dummy_sha}, "threads": 1, "opts": {}},
                 ],
                 "pairs_per_matchup": 2,
                 "mode": "movetime",
@@ -506,8 +797,6 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             token=self.token,
         )
         jid = out["job_id"]
-        dummy_bin = self.tmp_path / ("dummy.exe" if sys.platform == "win32" else "dummy")
-        dummy_bin.write_bytes(b"mock-binary")
 
         args = mc.build_parser().parse_args(
             [
@@ -526,13 +815,30 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             ]
         )
         worker = mc.ClusterWorker(args)
+        worker._submit_retry_delays = (0.02, 0.02, 0.02)  # type: ignore[attr-defined]
         seen_active_during_resolve: list[int] = []
+        seen_active_during_submit: list[int] = []
         orig_resolve = worker.engine_mgr.resolve
+        orig_http_json = mc.http_json
+        submit_calls = 0
 
-        def spy_resolve(ref: str, commit: str | None = None, label: str = "") -> tuple[Path, str, str]:
+        def spy_resolve(*r_args: object, **r_kwargs: object) -> tuple[Path, str, str]:
             with worker._state_lock:
                 seen_active_during_resolve.append(len(worker._active_tasks))
-            return orig_resolve(ref, commit, label)
+            return orig_resolve(*r_args, **r_kwargs)  # type: ignore[arg-type]
+
+        def flaky_http_json(
+            base_url: str, path: str, method: str = "GET", payload: dict[str, object] | None = None,
+            token: str | None = None, timeout: float = 30.0
+        ) -> dict[str, object]:
+            nonlocal submit_calls
+            if path == "/api/tasks/submit":
+                submit_calls += 1
+                with worker._state_lock:
+                    seen_active_during_submit.append(len(worker._active_tasks))
+                if submit_calls == 1:
+                    raise RuntimeError("simulated transient disconnect on first submit")
+            return orig_http_json(base_url, path, method, payload, token, timeout)
 
         worker.engine_mgr.resolve = spy_resolve  # type: ignore[method-assign]
         orig_play = mt.play_opening_pair
@@ -551,13 +857,19 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             }
 
         mt.play_opening_pair = fake_play_opening_pair  # type: ignore[assignment]
+        mc.http_json = flaky_http_json  # type: ignore[assignment]
         try:
             worker.run()
         finally:
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
+            mc.http_json = orig_http_json  # type: ignore[assignment]
 
-        # Leases MUST already be registered for heartbeat renewal during engine resolution/build!
+        # Leases MUST be active during resolve AND remain active during failed submit + retry!
         self.assertTrue(seen_active_during_resolve and all(n == 2 for n in seen_active_during_resolve))
+        self.assertTrue(len(seen_active_during_submit) >= 2 and all(n >= 1 for n in seen_active_during_submit))
+        with worker._state_lock:
+            self.assertEqual(len(worker._active_tasks), 0)
+
         detail = mc.http_json(self.url, f"/api/jobs/{jid}")
         self.assertEqual(detail["status"], "COMPLETED")
         self.assertEqual(detail["done_tasks"], 2)
