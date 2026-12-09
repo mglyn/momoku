@@ -1603,7 +1603,9 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
 
         self.assertEqual(played_count, 2)
         self.assertEqual(len(probed_paths), 1)
-        self.assertEqual(probed_paths[0].resolve(), w_good.resolve())  # type: ignore[union-attr]
+        self.assertEqual(probed_paths[0].resolve(), worker.nnue_path.resolve())  # type: ignore[union-attr]
+        self.assertEqual(probed_paths[0].parent.resolve(), worker.nnue_cache_dir.resolve())  # type: ignore[union-attr]
+        self.assertEqual(mt.sha256_file(probed_paths[0]).lower(), good_sha)  # type: ignore[arg-type]
         self.assertEqual(self.store.get_job_detail(jid)["status"], "INCONCLUSIVE")
 
     def test_legacy_flat_spool_warns_and_adopts_explicitly(self) -> None:
@@ -1832,8 +1834,8 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertEqual(r2["job_status"], "INVALID")
         self.assertIn("real segfault", self.store.get_job_detail(j2)["fault_reason"])
 
-        # 3. _flush_pending_submit splits a multi-item batch on HTTP 400 so one bad spooled item
-        #    cannot head-of-line block a valid sibling result!
+        # 3. _flush_pending_submit splits a multi-item batch on HTTP 400, reports the unsubmittable
+        #    lease fault fail-closed to the coordinator, and quarantines the bad file so the node unblocks!
         j3 = self.store.create_sprt_job(
             {
                 "name": "spool-400-split",
@@ -1866,12 +1868,14 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         w_sp._save_pending_result(j3, bad_item)
         w_sp._save_pending_result(j3, good_item)
         drained_all = w_sp._drain_pending_spool(retries=0)
-        self.assertFalse(drained_all)
-        # Good sibling landed and was removed from spool, while bad item stays isolated on disk!
-        self.assertEqual(self.store.get_job_detail(j3)["done_tasks"], 1)
-        remaining_files = [p.name for p in w_sp.pending_dir.glob("*.json")]
-        self.assertEqual(len(remaining_files), 1)
-        self.assertIn(f"__{s0['task_idx']}__e{s0['lease_epoch']}.json", remaining_files[0])
+        self.assertTrue(drained_all)
+        # Coordinator received explicit lease fault for s0 -> j3 is INVALID, pending_dir is empty,
+        # and the bad record is quarantined under rejected/ for audit!
+        self.assertEqual(self.store.get_job_detail(j3)["status"], "INVALID")
+        self.assertEqual(list(w_sp.pending_dir.glob("*.json")), [])
+        q_files = [p.name for p in w_sp.rejected_dir.glob("*.json")]
+        self.assertEqual(len(q_files), 1)
+        self.assertIn(f"__{s0['task_idx']}__e{s0['lease_epoch']}.json", q_files[0])
 
     def test_heartbeat_renews_lease_with_jobs_authoritative_ttl(self) -> None:
         j_long = self.store.create_sprt_job(
@@ -2217,6 +2221,466 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertIn('id="tour-fault"', html)
         self.assertIn("sessionStorage.removeItem('momoku-cluster-job')", html)
         self.assertIn("j.status === 'draining'", html)
+
+    def test_disk_full_spool_failure_still_reports_fault_and_never_releases_as_settled(self) -> None:
+        dummy_bin = self.tmp_path / ("dummy_df.exe" if sys.platform == "win32" else "dummy_df")
+        dummy_bin.write_bytes(b"mock-disk-full")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        # Scenario A: disk full on _save_pending_result, coordinator online -> fault is STILL reported!
+        j_online = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "disk-full-online",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+        args_a = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-df-online",
+                "--work-dir", str(self.tmp_path / "work_df_a"),
+                "--nnue", "<internal>",
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--no-tc-scaling",
+                "--max-loops", "1",
+            ]
+        )
+        w_a = mc.ClusterWorker(args_a)
+
+        def disk_full_save(jid: str, res: dict[str, object]) -> None:
+            raise OSError("No space left on device")
+
+        w_a._save_pending_result = disk_full_save  # type: ignore[method-assign]
+        orig_play = mt.play_opening_pair
+
+        def crashing_play(**kwargs: object) -> dict[str, object]:
+            raise RuntimeError("engine crashed rc=-11")
+
+        mt.play_opening_pair = crashing_play  # type: ignore[assignment]
+        try:
+            w_a.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+        d_online = self.store.get_job_detail(j_online)
+        self.assertEqual(d_online["status"], "INVALID")
+        self.assertIn("engine crashed rc=-11", d_online["fault_reason"])
+
+        # Scenario B: BOTH disk full AND coordinator submit offline -> worker exit MUST NOT
+        # release the faulted lease as unstarted/settled, so 53 later double-wins CANNOT publish H1!
+        big_book = write_tiny_openings(self.tmp_path / "df_book.json", 64)
+        j_offline = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "disk-full-offline",
+                "preset": "stc",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(big_book),
+                "min_pairs": 20,
+                "max_pairs": 53,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+        args_b = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-df-offline",
+                "--work-dir", str(self.tmp_path / "work_df_b"),
+                "--nnue", "<internal>",
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--no-tc-scaling",
+                "--max-loops", "1",
+            ]
+        )
+        w_b = mc.ClusterWorker(args_b)
+        w_b._submit_retry_delays = (0.01,)  # type: ignore[attr-defined]
+        w_b._save_pending_result = disk_full_save  # type: ignore[method-assign]
+        orig_http = mc.http_json
+
+        def offline_submit_http(
+            base_url: str, path: str, method: str = "GET", payload: dict[str, object] | None = None,
+            token: str | None = None, timeout: float = 30.0
+        ) -> dict[str, object]:
+            if path == "/api/tasks/submit":
+                raise RuntimeError("network outage during disk-full")
+            return orig_http(base_url, path, method, payload, token, timeout)
+
+        mt.play_opening_pair = crashing_play  # type: ignore[assignment]
+        mc.http_json = offline_submit_http  # type: ignore[assignment]
+        try:
+            w_b.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+            mc.http_json = orig_http  # type: ignore[assignment]
+
+        # Lease (j_offline, 0, 1) MUST NOT have been released/settled on worker shutdown!
+        l_state = self.store.conn.execute(
+            "SELECT state FROM task_leases WHERE job_id=? AND task_idx=0 AND lease_epoch=1",
+            (j_offline,),
+        ).fetchone()["state"]
+        self.assertEqual(l_state, "open")
+
+        # Expire epoch 1; another worker submits 53 double-wins -> MUST stay 'draining', NEVER H1_ACCEPTED!
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
+                (time.time() - 5.0, j_offline),
+            )
+        self.store.upsert_worker_heartbeat({"worker_id": "w-clean", "platform": platform.system(), "arch": platform.machine()})
+        claimed = []
+        while True:
+            cl = self.store.claim_tasks("w-clean", max_tasks=30, max_threads=30)
+            if not cl["job"] or cl["job"]["job_id"] != j_offline:
+                break
+            claimed.extend(cl["tasks"])
+        self.assertEqual(len(claimed), 53)
+        res_53 = [
+            {
+                "task_idx": t["task_idx"],
+                "lease_epoch": t["lease_epoch"],
+                "pair_bin": 4,
+                "wins": 2,
+                "draws": 0,
+                "losses": 0,
+                "base_source": f"external:base:{dummy_sha[:12]}",
+                "cand_source": f"external:cand:{dummy_sha[:12]}",
+                "base_sha256": dummy_sha,
+                "cand_sha256": dummy_sha,
+                "base_nnue_mode": "classical",
+                "base_nnue_sha256": None,
+                "cand_nnue_mode": "classical",
+                "cand_nnue_sha256": None,
+            }
+            for t in claimed
+        ]
+        r53 = self.store.submit_results("w-clean", j_offline, res_53)
+        self.assertEqual(r53["job_status"], "draining")
+
+    def test_replacing_local_nnue_after_worker_start_uses_isolated_verified_copy(self) -> None:
+        w_file = self.tmp_path / "live_weight.bin.lz4"
+        w_file.write_bytes(b"weight-A-original-bytes")
+        sha_a = mt.sha256_file(w_file).lower()
+
+        dummy_bin = self.tmp_path / ("dummy_nn.exe" if sys.platform == "win32" else "dummy_nn")
+        dummy_bin.write_bytes(b"mock-nnue-engine")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        jid = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "nnue-toctou-guard",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "nnue_sha256": sha_a,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(self.book),
+                "min_pairs": 10,
+                "max_pairs": 1,
+                "batch_size": 1,
+                "no_nnue": False,
+                "no_tc_scaling": False,
+            },
+            token=self.token,
+        )["job_id"]
+
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--work-dir", str(self.tmp_path / "work_toctou"),
+                "--nnue", str(w_file),
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--max-loops", "2",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+
+        # Overwrite the original --nnue path with DIFFERENT weight B AFTER worker startup!
+        w_file.write_bytes(b"weight-B-mutated-after-startup")
+        sha_b = mt.sha256_file(w_file).lower()
+        self.assertNotEqual(sha_a, sha_b)
+
+        seen_probe_digests: list[str] = []
+        seen_play_digests: list[tuple[str, str]] = []
+        seen_probe_paths: list[Path] = []
+        seen_play_paths: list[Path] = []
+        orig_probe = mt.measure_concurrent_nps
+        orig_play = mt.play_opening_pair
+
+        def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 16) -> dict[str, object]:
+            assert nnue_path is not None
+            seen_probe_paths.append(nnue_path.resolve())
+            seen_probe_digests.append(mt.sha256_file(nnue_path).lower())
+            return {"median_nps": 300000}
+
+        def spy_play(**kwargs: object) -> dict[str, object]:
+            b_opt = Path(str(kwargs["base_opts"]["NNUEFile"])).resolve()  # type: ignore[index]
+            c_opt = Path(str(kwargs["cand_opts"]["NNUEFile"])).resolve()  # type: ignore[index]
+            seen_play_paths.append(b_opt)
+            seen_play_digests.append((mt.sha256_file(b_opt).lower(), mt.sha256_file(c_opt).lower()))
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
+                "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
+                "pair_bin": 2,
+                "cand_wins": 0,
+                "draws": 2,
+                "cand_losses": 0,
+                "game_cand_black": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+                "game_cand_white": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+            }
+
+        mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
+        mt.play_opening_pair = spy_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # Probe, play (both sides), and reported digest MUST all use the isolated sha_a copy!
+        self.assertEqual(seen_probe_digests, [sha_a])
+        self.assertEqual(seen_play_digests, [(sha_a, sha_a)])
+        self.assertEqual(seen_probe_paths, seen_play_paths)
+        self.assertNotEqual(seen_play_paths[0], w_file.resolve())
+        self.assertEqual(self.store.get_job_detail(jid)["done_tasks"], 1)
+
+        # Even if someone tampers with the staged file itself, worker detects mismatch and refuses!
+        assert worker.nnue_path is not None
+        worker.nnue_path.write_bytes(b"tampered-staged-copy")
+        with self.assertRaises(RuntimeError):
+            worker._stage_verified_nnue(worker.nnue_path, expected_sha256=sha_a)
+
+    def test_permanently_rejected_legacy_spool_quarantines_and_unblocks_new_jobs(self) -> None:
+        dummy_bin = self.tmp_path / ("dummy_q.exe" if sys.platform == "win32" else "dummy_q")
+        dummy_bin.write_bytes(b"mock-quarantine")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        # 1. Create old job A, claim pair 0, then cancel job A while a legacy `fault=""` spool file remains
+        j_old = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "cancelled-old-job",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+        cl_old = self.store.claim_tasks("w-quarantine", max_tasks=1, max_threads=1)
+        ep_old = cl_old["tasks"][0]["lease_epoch"]
+        self.store.cancel_job(j_old)
+
+        # 2. Create brand-new unrelated queued job B
+        j_new = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "new-unrelated-job",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "min_pairs": 10,
+                "max_pairs": 1,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-quarantine",
+                "--work-dir", str(self.tmp_path / "work_quarantine"),
+                "--nnue", "<internal>",
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--no-tc-scaling",
+                "--max-loops", "3",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+        # Seed the legacy empty-fault record that triggers HTTP 400 on submit
+        worker._save_pending_result(j_old, {"task_idx": 0, "lease_epoch": ep_old, "fault": ""})
+
+        orig_play = mt.play_opening_pair
+
+        def clean_play(**kwargs: object) -> dict[str, object]:
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
+                "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
+                "pair_bin": 2,
+                "cand_wins": 0,
+                "draws": 2,
+                "cand_losses": 0,
+                "game_cand_black": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+                "game_cand_white": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+            }
+
+        mt.play_opening_pair = clean_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # Bad record moved to rejected/, active spool empty, and new unrelated job B ran & finished!
+        self.assertEqual(list(worker.pending_dir.glob("*.json")), [])
+        self.assertEqual(len(list(worker.rejected_dir.glob("*.json"))), 1)
+        self.assertEqual(self.store.get_job_detail(j_new)["done_tasks"], 1)
+        self.assertEqual(self.store.get_job_detail(j_new)["status"], "INCONCLUSIVE")
+
+    def test_legacy_c1b15db_nnue_migration_preserves_effective_sha256_and_invalidates_unpinned(self) -> None:
+        legacy_db = self.tmp_path / "legacy_c1b15db.db"
+        store_init = mc.ClusterStore(legacy_db)
+        now = time.time()
+        cfg_unpinned = {
+            "preset": "stc",
+            "base_kind": "git", "base_ref": COMMIT_A, "base_commit": COMMIT_A, "base_allowed_sha256": None,
+            "cand_kind": "git", "cand_ref": COMMIT_B, "cand_commit": COMMIT_B, "cand_allowed_sha256": None,
+            "base_opts": {}, "cand_opts": {}, "mode": "movetime", "tc": None, "nodes": 10000, "movetime": 50,
+            "no_tc_scaling": True, "threads": 1, "hash_mb": 32,
+            "use_nnue": True, "nnue_sha256": None,
+            "elo0": 0.0, "elo1": 20.0, "alpha": 0.05, "beta": 0.05,
+            "min_pairs": 20, "max_pairs": 2, "seed": 42, "batch_size": 1,
+            "watchdog_s": 60.0, "lease_ttl_s": 600.0,
+            "openings_name": "book.json", "openings_sha256": SHA_A, "draw_adjudication": None,
+        }
+        sum_with_eff = {
+            "sprt": {"pairs": 1, "games": 2, "wins": 2, "draws": 0, "losses": 0, "pentanomial": [0, 0, 0, 0, 1], "llr": 0.1, "elo": 50.0, "elo_err95": 100.0, "lower_bound": -2.94, "upper_bound": 2.94, "status": "RUNNING"},
+            "prefix_pairs": 1, "prefix_frozen": False,
+            "scored_pentanomial": [0, 0, 0, 0, 1], "scored_wins": 2, "scored_draws": 0, "scored_losses": 0,
+            "effective_nnue_sha256": SHA_A,
+        }
+        sum_no_eff = {
+            "sprt": {"pairs": 0, "games": 0, "wins": 0, "draws": 0, "losses": 0, "pentanomial": [0, 0, 0, 0, 0], "llr": 0.0, "elo": 0.0, "elo_err95": 0.0, "lower_bound": -2.94, "upper_bound": 2.94, "status": "RUNNING"},
+            "prefix_pairs": 0, "prefix_frozen": False,
+            "scored_pentanomial": [0, 0, 0, 0, 0], "scored_wins": 0, "scored_draws": 0, "scored_losses": 0,
+        }
+        with store_init._tx():
+            store_init.conn.execute(
+                "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, started_at, config_json, summary_json) "
+                "VALUES ('job-eff', 'legacy-with-eff', 'sprt', 'running', 0, 1, ?, ?, ?, ?)",
+                (now, now, json.dumps(cfg_unpinned), json.dumps(sum_with_eff)),
+            )
+            store_init.conn.execute(
+                "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state) "
+                "VALUES ('job-eff', 1, 0, 1, 'op_1', '[\"7,7\"]', 'pending')",
+            )
+            store_init.conn.execute(
+                "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, config_json, summary_json) "
+                "VALUES ('job-no-eff', 'legacy-unpinned', 'sprt', 'queued', 0, 1, ?, ?, ?)",
+                (now, json.dumps(cfg_unpinned), json.dumps(sum_no_eff)),
+            )
+            store_init.conn.execute(
+                "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state) "
+                "VALUES ('job-no-eff', 0, 0, 0, 'op_0', '[\"7,7\"]', 'pending')",
+            )
+        store_init.close()
+
+        # Re-open with upgraded ClusterStore -> migrates job-eff's nnue_sha256=SHA_A and marks job-no-eff INVALID!
+        upgraded = mc.ClusterStore(legacy_db)
+        try:
+            d_eff = upgraded.get_job_detail("job-eff")
+            self.assertEqual(d_eff["status"], "running")
+            self.assertEqual(d_eff["config"]["nnue_sha256"], SHA_A)
+            cl = upgraded.claim_tasks("w-eff", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=SHA_A)
+            self.assertIsNotNone(cl["job"])
+            self.assertEqual(cl["job"]["job_id"], "job-eff")
+            t1 = cl["tasks"][0]
+            r_ok = upgraded.submit_results(
+                "w-eff",
+                "job-eff",
+                [make_git_result(t1["task_idx"], t1["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=SHA_A, cand_nnue_mode="nnue", cand_nnue_sha256=SHA_A)],
+            )
+            self.assertEqual(r_ok["accepted"], 1)
+
+            d_no = upgraded.get_job_detail("job-no-eff")
+            self.assertEqual(d_no["status"], "INVALID")
+            self.assertIn("no pinned nnue_sha256", d_no["fault_reason"])
+        finally:
+            upgraded.close()
 
 
 if __name__ == "__main__":

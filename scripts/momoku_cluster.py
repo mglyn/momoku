@@ -826,6 +826,72 @@ class ClusterStore:
                 WHERE lease_worker IS NOT NULL AND lease_epoch > 0 AND state IN ('done', 'leased')
                 """
             )
+            # Preserve already-pinned NNUE digests from pre-26928dc databases (`summary_json.effective_nnue_sha256`
+            # or completed task results), and fail closed any active legacy NNUE job that still has no digest.
+            legacy_jobs = self.conn.execute(
+                "SELECT job_id, status, config_json, summary_json FROM jobs"
+            ).fetchall()
+            for jrow in legacy_jobs:
+                jid = jrow["job_id"]
+                try:
+                    jcfg = json.loads(jrow["config_json"])
+                except Exception:
+                    continue
+                if not bool(jcfg.get("use_nnue", True)):
+                    continue
+                cur_sha = (jcfg.get("nnue_sha256") or "").strip().lower()
+                if cur_sha and SHA256_RE.fullmatch(cur_sha):
+                    continue
+                migrated_sha: str | None = None
+                try:
+                    jsum = json.loads(jrow["summary_json"])
+                    eff = (jsum.get("effective_nnue_sha256") or "").strip().lower()
+                    if eff and SHA256_RE.fullmatch(eff):
+                        migrated_sha = eff
+                except Exception:
+                    pass
+                if not migrated_sha:
+                    done_rows = self.conn.execute(
+                        "SELECT result_json FROM tasks WHERE job_id=? AND state='done' AND result_json IS NOT NULL",
+                        (jid,),
+                    ).fetchall()
+                    seen_digests: set[str] = set()
+                    for dr in done_rows:
+                        try:
+                            rj = json.loads(dr["result_json"])
+                        except Exception:
+                            continue
+                        if rj.get("fault") or rj.get("forfeit"):
+                            continue
+                        b_sha = (rj.get("base_nnue_sha256") or "").strip().lower()
+                        c_sha = (rj.get("cand_nnue_sha256") or "").strip().lower()
+                        if b_sha and b_sha == c_sha and SHA256_RE.fullmatch(b_sha):
+                            seen_digests.add(b_sha)
+                        else:
+                            seen_digests.clear()
+                            break
+                    if len(seen_digests) == 1:
+                        migrated_sha = next(iter(seen_digests))
+                if migrated_sha:
+                    jcfg["nnue_sha256"] = migrated_sha
+                    self.conn.execute(
+                        "UPDATE jobs SET config_json=? WHERE job_id=?",
+                        (json.dumps(jcfg), jid),
+                    )
+                elif jrow["status"] in ("queued", "running", "draining"):
+                    reason = (
+                        "legacy NNUE job had no pinned nnue_sha256 before upgrade; "
+                        "re-submit with --nnue or --nnue-sha256"
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -2637,16 +2703,31 @@ class ClusterWorker:
         self.lease_ttl_s = float(args.lease_ttl)
         self.poll_s = float(args.poll)
         self.no_tc_scaling = bool(args.no_tc_scaling)
+        self.work_dir = Path(args.work_dir).resolve()
+        self.nnue_cache_dir = self.work_dir / "nnue_cache"
+        # Isolate pending submit spool per normalized coordinator URL so switching
+        # `--server` with the same `--work-dir` never replays results to another server!
+        self.pending_dir = self.work_dir / "pending_submits" / self.server_key
+        self.rejected_dir = self.pending_dir / "rejected"
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        self._source_nnue_path: Path | None = None
         if args.nnue is not None and str(args.nnue).strip().lower() in CLASSICAL_NNUE_VALUES:
             self.nnue_path: Path | None = None
+            self.nnue_sha256: str | None = None
         elif args.nnue:
             p_nnue = Path(args.nnue).expanduser().resolve()
             if not p_nnue.is_file():
                 raise FileNotFoundError(f"NNUE weight file not found: {p_nnue}")
-            self.nnue_path = p_nnue
+            self._source_nnue_path = p_nnue
+            self.nnue_path, self.nnue_sha256 = self._stage_verified_nnue(p_nnue)
         else:
-            self.nnue_path = mt.find_default_nnue()
-        self.nnue_sha256 = mt.sha256_file(self.nnue_path).lower() if (self.nnue_path and self.nnue_path.is_file()) else None
+            default_nnue = mt.find_default_nnue()
+            if default_nnue and default_nnue.is_file():
+                self._source_nnue_path = default_nnue
+                self.nnue_path, self.nnue_sha256 = self._stage_verified_nnue(default_nnue)
+            else:
+                self.nnue_path = None
+                self.nnue_sha256 = None
         self.local_bins: dict[str, Path] = {}
         self.local_bin_digests: dict[str, str] = {}
         for spec in args.local_bin or []:
@@ -2659,11 +2740,6 @@ class ClusterWorker:
             key = k.strip()
             self.local_bins[key] = p
             self.local_bin_digests[key] = mt.sha256_file(p).lower()
-        self.work_dir = Path(args.work_dir).resolve()
-        # Isolate pending submit spool per normalized coordinator URL so switching
-        # `--server` with the same `--work-dir` never replays results to another server!
-        self.pending_dir = self.work_dir / "pending_submits" / self.server_key
-        self.pending_dir.mkdir(parents=True, exist_ok=True)
         default_build_jobs = max(1, self.max_threads)
         build_jobs = max(1, int(args.build_jobs)) if args.build_jobs is not None else default_build_jobs
         self.engine_mgr = WorkerEngineManager(
@@ -2688,9 +2764,41 @@ class ClusterWorker:
         self._active_tasks: set[tuple[str, int, int]] = set()
         # Keys persisted on disk awaiting coordinator acknowledgement: (job_id, task_idx, lease_epoch)
         self._spooled_keys: set[tuple[str, int, int]] = set()
+        # In-memory unacknowledged results/faults (survives disk-full spool failures until server ack!)
+        self._unacked_results: dict[tuple[str, int, int], tuple[str, dict[str, Any]]] = {}
         self._max_loops = args.max_loops
         self._handle_legacy_flat_spool(adopt=bool(getattr(args, "adopt_legacy_spool", False)))
         self._reload_spool_index()
+
+    def _stage_verified_nnue(self, src_path: Path, expected_sha256: str | None = None) -> tuple[Path, str]:
+        """Stage a verified, digest-named immutable copy of `src_path` under `work_dir/nnue_cache/`."""
+        src = src_path.expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"NNUE weight file not found: {src}")
+        actual_sha = mt.sha256_file(src).lower()
+        if expected_sha256 and actual_sha != expected_sha256.lower():
+            raise RuntimeError(
+                f"NNUE weight sha256 mismatch for {src}: actual={actual_sha} != expected={expected_sha256.lower()}"
+            )
+        suffix = "".join(src.suffixes) or ".nnue"
+        self.nnue_cache_dir.mkdir(parents=True, exist_ok=True)
+        staged = self.nnue_cache_dir / f"{actual_sha}{suffix}"
+        if staged.is_file() and mt.sha256_file(staged).lower() == actual_sha:
+            return staged, actual_sha
+        tmp = self.nnue_cache_dir / f"{actual_sha}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            shutil.copyfile(src, tmp)
+            copied_sha = mt.sha256_file(tmp).lower()
+            if copied_sha != actual_sha:
+                raise RuntimeError(f"NNUE weight {src} changed during staging ({actual_sha} -> {copied_sha})")
+            os.replace(tmp, staged)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+        return staged, actual_sha
 
     def _handle_legacy_flat_spool(self, *, adopt: bool) -> None:
         """Detect pre-isolation flat `pending_submits/*.json` files; warn or adopt explicitly."""
@@ -2781,32 +2889,111 @@ class ClusterWorker:
         dst = self._spool_path(jid, tidx, epoch)
         try:
             dst.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
         with self._state_lock:
             self._spooled_keys.discard((jid, tidx, epoch))
+            self._unacked_results.pop((jid, tidx, epoch), None)
             self._active_tasks.discard((jid, tidx, epoch))
 
-    def _drain_pending_spool(self, retries: int = 0) -> bool:
-        """Retransmit all durably spooled results bound to this coordinator until acknowledged."""
-        if not self.pending_dir.is_dir():
-            return True
-        by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for p in sorted(self.pending_dir.glob("*.json")):
+    def _quarantine_rejected_result(
+        self,
+        jid: str,
+        submit_wid: str,
+        item: dict[str, Any],
+        status_code: int,
+        reason: str,
+        *,
+        src_path: Path | None = None,
+    ) -> None:
+        """Move a permanently rejected (HTTP 400/404) spool record into `pending_dir/rejected/`."""
+        tidx_raw = item.get("task_idx")
+        epoch_raw = item.get("lease_epoch")
+        tidx = int(tidx_raw) if is_exact_int(tidx_raw) else -1
+        epoch = int(epoch_raw) if is_exact_int(epoch_raw) else 0
+        spool_file = src_path or (self._spool_path(jid, tidx, epoch) if tidx >= 0 and epoch >= 1 else None)
+        try:
+            self.rejected_dir.mkdir(parents=True, exist_ok=True)
+            base_name = spool_file.name if spool_file is not None else f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', jid)}__bad.json"
+            q_dst = self.rejected_dir / base_name
+            tmp = q_dst.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "server_url": self.server_url_norm,
+                        "job_id": jid,
+                        "worker_id": submit_wid,
+                        "rejected_at": utc_iso(),
+                        "status_code": int(status_code),
+                        "error": reason,
+                        "result": item,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, q_dst)
+            print(
+                f"[worker:{self.name}] QUARANTINED permanently rejected record for {jid} "
+                f"(HTTP {status_code}) -> {q_dst}: {reason}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except OSError as exc:
+            print(
+                f"[worker:{self.name}] WARNING: failed to write quarantine record for {jid}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if spool_file is not None:
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if data.get("server_url") and data.get("server_url") != self.server_url_norm:
-                    continue
-                jid = str(data["job_id"])
-                wid = str(data.get("worker_id") or self.worker_id)
-                res = data["result"]
-                tidx = int(res["task_idx"])
-                epoch = int(res["lease_epoch"])
-            except Exception:
-                continue
+                spool_file.unlink()
+            except OSError:
+                pass
+        if tidx >= 0 and epoch >= 1:
             with self._state_lock:
-                self._spooled_keys.add((jid, tidx, epoch))
-                self._active_tasks.add((jid, tidx, epoch))
+                self._spooled_keys.discard((jid, tidx, epoch))
+                self._unacked_results.pop((jid, tidx, epoch), None)
+                self._active_tasks.discard((jid, tidx, epoch))
+
+    def _drain_pending_spool(self, retries: int = 0) -> bool:
+        """Retransmit all durably spooled and in-memory unacknowledged results bound to this coordinator."""
+        by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        seen_keys: set[tuple[str, int, int]] = set()
+        if self.pending_dir.is_dir():
+            for p in sorted(self.pending_dir.glob("*.json")):
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if data.get("server_url") and data.get("server_url") != self.server_url_norm:
+                        continue
+                    jid = str(data["job_id"])
+                    wid = str(data.get("worker_id") or self.worker_id)
+                    res = data["result"]
+                    if not isinstance(res, dict):
+                        raise ValueError("spooled result is not a JSON object")
+                    tidx = int(res["task_idx"])
+                    epoch = int(res["lease_epoch"])
+                except Exception as exc:
+                    self._quarantine_rejected_result(
+                        "corrupt-spool", self.worker_id, {"raw_file": p.name}, 400, f"corrupt spool JSON: {exc}", src_path=p
+                    )
+                    continue
+                key = (jid, tidx, epoch)
+                seen_keys.add(key)
+                with self._state_lock:
+                    self._spooled_keys.add(key)
+                    self._active_tasks.add(key)
+                by_key.setdefault((jid, wid), []).append(res)
+
+        with self._state_lock:
+            mem_items = list(self._unacked_results.items())
+        for key, (wid, res) in mem_items:
+            if key in seen_keys:
+                continue
+            jid, tidx, epoch = key
+            seen_keys.add(key)
+            with self._state_lock:
+                self._active_tasks.add(key)
             by_key.setdefault((jid, wid), []).append(res)
 
         all_ok = True
@@ -2815,12 +3002,23 @@ class ClusterWorker:
                 all_ok = False
         return all_ok
 
-    def _probe_worker_nps(self, bin_path: Path, bin_sha: str, use_nnue: bool, load_concurrency: int) -> int:
-        nnue_key = (self.nnue_sha256 or "none") if use_nnue else "classical"
+    def _probe_worker_nps(
+        self,
+        bin_path: Path,
+        bin_sha: str,
+        use_nnue: bool,
+        load_concurrency: int,
+        *,
+        nnue_path: Path | None = None,
+        nnue_sha256: str | None = None,
+    ) -> int:
+        eff_path = nnue_path if nnue_path is not None else self.nnue_path
+        eff_sha = nnue_sha256 if nnue_sha256 is not None else self.nnue_sha256
+        nnue_key = (eff_sha or "none") if use_nnue else "classical"
         key = (bin_sha, nnue_key, max(1, load_concurrency))
         if key in self._nps_cache:
             return self._nps_cache[key]
-        nnue_arg = self.nnue_path if use_nnue else None
+        nnue_arg = eff_path if use_nnue else None
         probe = mt.measure_concurrent_nps(
             bin_path, nnue_arg, concurrency=max(1, load_concurrency), depth=mt.NPS_PROBE_DEPTH
         )
@@ -2881,6 +3079,7 @@ class ClusterWorker:
         tc_ms: tuple[float, float] | None,
         tc_scale: float,
         worker_nps: int,
+        staged_nnue_path: Path | None = None,
     ) -> dict[str, Any] | None:
         jid = job["job_id"]
         tidx = int(task["task_idx"])
@@ -2911,6 +3110,12 @@ class ClusterWorker:
                 tc_ms=tc_ms,
                 draw_adj=cfg.get("draw_adjudication"),
             )
+            if staged_nnue_path is not None and nnue_sha_a:
+                post_sha = mt.sha256_file(staged_nnue_path).lower()
+                if post_sha != nnue_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged NNUE weight mutated during pair ({nnue_sha_a} -> {post_sha})"
+                    )
             g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
@@ -2999,8 +3204,8 @@ class ClusterWorker:
                     file=sys.stderr,
                     flush=True,
                 )
-                if e.status_code == 400:
-                    if len(pending_submit) > 1:
+                if e.status_code in (400, 404):
+                    if len(pending_submit) > 1 and e.status_code == 400:
                         # Isolate malformed items so one bad record never head-of-line blocks valid sibling faults/results!
                         remaining: list[dict[str, Any]] = []
                         for item in list(pending_submit):
@@ -3011,6 +3216,45 @@ class ClusterWorker:
                                 remaining.append(item)
                         pending_submit[:] = remaining
                         return len(pending_submit) == 0
+
+                    # Single permanently rejected record (or 404 deleted job):
+                    # First notify the coordinator with an explicit lease fault (for 400) so an active job
+                    # resolves its lease fail-closed immediately, then quarantine the bad file so unrelated
+                    # queued jobs on this worker are never head-of-line blocked forever!
+                    notified_ok = True
+                    if e.status_code == 400:
+                        for item in list(pending_submit):
+                            tidx_v = item.get("task_idx")
+                            ep_v = item.get("lease_epoch")
+                            if is_exact_int(tidx_v) and tidx_v >= 0 and is_exact_int(ep_v) and ep_v >= 1:
+                                err_snippet = (e.body or str(e)).strip()[:240]
+                                synth_fault = {
+                                    "task_idx": int(tidx_v),
+                                    "lease_epoch": int(ep_v),
+                                    "fault": f"unsubmittable spooled result (HTTP 400): {err_snippet}",
+                                }
+                                try:
+                                    resp_f = http_json(
+                                        self.server_url,
+                                        "/api/tasks/submit",
+                                        "POST",
+                                        {"worker_id": submit_wid, "job_id": jid, "results": [synth_fault]},
+                                        self.token,
+                                        timeout=15.0,
+                                    )
+                                    if resp_f.get("job_status") not in ("running", "draining"):
+                                        with self._state_lock:
+                                            self._cancel_jobs.add(jid)
+                                except HTTPClientError as fe:
+                                    if fe.status_code != 404:
+                                        notified_ok = False
+                                except Exception:
+                                    notified_ok = False
+                    if notified_ok:
+                        for item in list(pending_submit):
+                            self._quarantine_rejected_result(jid, submit_wid, item, e.status_code, e.body or str(e))
+                        pending_submit.clear()
+                        return True
                     break
                 if self._stop_event.is_set():
                     break
@@ -3050,6 +3294,7 @@ class ClusterWorker:
         try:
             use_nnue = bool(cfg.get("use_nnue", True))
             required_nnue_sha = (cfg.get("nnue_sha256") or "").strip().lower() or None
+            run_nnue_path: Path | None = None
             if use_nnue:
                 if not self.nnue_path or not self.nnue_path.is_file() or not self.nnue_sha256:
                     raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
@@ -3057,8 +3302,12 @@ class ClusterWorker:
                     raise RuntimeError(
                         f"NNUE weight sha256 mismatch: worker={self.nnue_sha256} != job={required_nnue_sha}"
                     )
+                # Always verify the digest-isolated staged copy right before probe & play (eliminates TOCTOU)
+                run_nnue_path, verified_sha = self._stage_verified_nnue(
+                    self.nnue_path, expected_sha256=required_nnue_sha
+                )
                 eff_nnue_mode = "nnue"
-                eff_nnue_sha: str | None = self.nnue_sha256
+                eff_nnue_sha: str | None = verified_sha
             else:
                 eff_nnue_mode = "classical"
                 eff_nnue_sha = None
@@ -3069,7 +3318,7 @@ class ClusterWorker:
                 opts: dict[str, str | int] = {
                     "Threads": threads,
                     "Hash": int(cfg.get("hash_mb", 32)),
-                    "NNUEFile": str(self.nnue_path) if (use_nnue and self.nnue_path) else "<internal>",
+                    "NNUEFile": str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>",
                 }
                 opts.update(clean_extra)
                 return opts
@@ -3144,7 +3393,14 @@ class ClusterWorker:
             if cfg["mode"] == "clock":
                 base_ms, inc_ms = mt.parse_tc(cfg["tc"])
                 if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
-                    worker_nps = self._probe_worker_nps(probe_bin, probe_sha, use_nnue, probe_concurrency)
+                    worker_nps = self._probe_worker_nps(
+                        probe_bin,
+                        probe_sha,
+                        use_nnue,
+                        probe_concurrency,
+                        nnue_path=run_nnue_path,
+                        nnue_sha256=eff_nnue_sha,
+                    )
                     ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
                     tc_scale = ref_nps / max(1, worker_nps)
                 tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
@@ -3173,6 +3429,7 @@ class ClusterWorker:
                             ba, sa, srca, nnma, nnsa,
                             bb, sb, srcb, nnmb, nnsb,
                             oa, ob, tc_ms, tc_scale, worker_nps,
+                            run_nnue_path if use_nnue else None,
                         )
                         in_flight[fut] = int(t["task_idx"])
 
@@ -3186,10 +3443,22 @@ class ClusterWorker:
                         res = fut.result()
                         if res is None:
                             continue
-                        completed_keys.add((jid, int(res["task_idx"]), int(res["lease_epoch"])))
-                        # Persist durably to disk BEFORE attempting HTTP submit so crashes/disconnects
-                        # can NEVER lose a confirmed engine fault or completed pair!
-                        self._save_pending_result(jid, res)
+                        key = (jid, int(res["task_idx"]), int(res["lease_epoch"]))
+                        completed_keys.add(key)
+                        # Retain completed result/fault in memory FIRST so even a disk-full spool failure
+                        # still attempts immediate coordinator reporting and NEVER releases the lease!
+                        with self._state_lock:
+                            self._unacked_results[key] = (self.worker_id, res)
+                            self._active_tasks.add(key)
+                        try:
+                            self._save_pending_result(jid, res)
+                        except OSError as e:
+                            print(
+                                f"[worker:{self.name}] WARNING: failed to spool {jid} pair {key[1]} to disk ({e}); "
+                                "retaining in memory and attempting direct coordinator submit",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         pending_submit.append(res)
                         if len(pending_submit) >= 1:
                             self._flush_pending_submit(jid, pending_submit, retries=0)
@@ -3200,7 +3469,7 @@ class ClusterWorker:
                 if not self._flush_pending_submit(jid, pending_submit, retries=len(delays)):
                     raise RuntimeError(
                         f"failed to submit {len(pending_submit)} completed task(s) for {jid} after retries "
-                        "(persisted in pending_submits spool for retry)"
+                        "(retained in spool/memory for retry)"
                     )
         except Exception:
             if not setup_complete and not completed_keys:
@@ -3212,8 +3481,8 @@ class ClusterWorker:
                 unstarted_leftover: list[list[int]] = []
                 for key in sorted(batch_keys):
                     j, tidx, ep = key
-                    if key in completed_keys or key in self._spooled_keys:
-                        # Keep spooled/unconfirmed results in self._active_tasks for heartbeat renewal!
+                    if key in completed_keys or key in self._spooled_keys or key in self._unacked_results:
+                        # Keep spooled/in-memory unconfirmed results in self._active_tasks for heartbeat renewal!
                         continue
                     unstarted_leftover.append([tidx, ep])
                     self._active_tasks.discard(key)
@@ -3295,11 +3564,11 @@ class ClusterWorker:
         finally:
             self._stop_event.set()
             self._drain_pending_spool(retries=0)
-            # Release ONLY unspooled tasks; NEVER release durably spooled unconfirmed results!
+            # Release ONLY truly unstarted tasks; NEVER release spooled or in-memory unconfirmed results!
             by_job_release: dict[str, list[list[int]]] = {}
             with self._state_lock:
                 for (j, tidx, ep) in list(self._active_tasks):
-                    if (j, tidx, ep) not in self._spooled_keys:
+                    if (j, tidx, ep) not in self._spooled_keys and (j, tidx, ep) not in self._unacked_results:
                         by_job_release.setdefault(j, []).append([tidx, ep])
             for jid, items in by_job_release.items():
                 try:
