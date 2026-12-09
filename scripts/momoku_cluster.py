@@ -114,8 +114,19 @@ class HTTPClientError(RuntimeError):
         self.body = body
 
 
-def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
-    out: dict[str, str | int] = {}
+class JobNotFoundError(KeyError):
+    """Raised when a referenced job_id does not exist in ClusterStore."""
+
+
+def _coerce_uci_value(v: str) -> str | int:
+    if re.fullmatch(r"-?\d+", v):
+        return int(v)
+    return v
+
+
+def parse_kv_list(items: list[str] | None) -> list[tuple[str, str]]:
+    """Parse KEY=VALUE items into raw (key, value) string pairs preserving duplicates."""
+    out: list[tuple[str, str]] = []
     for raw in items or []:
         if "=" not in raw:
             raise ValueError(f"invalid KEY=VALUE option: {raw!r}")
@@ -124,10 +135,22 @@ def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
         v = v.strip()
         if not k:
             raise ValueError(f"empty key in option: {raw!r}")
-        if re.fullmatch(r"-?\d+", v):
-            out[k] = int(v)
-        else:
-            out[k] = v
+        out.append((k, v))
+    return out
+
+
+def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
+    out: dict[str, str | int] = {}
+    seen_ci: dict[str, tuple[str, str]] = {}
+    for k, v in parse_kv_list(items):
+        kl = k.lower()
+        if kl in seen_ci:
+            prev_k, prev_v = seen_ci[kl]
+            raise ValueError(
+                f"duplicate option key {k!r}={v!r} (previously set as {prev_k!r}={prev_v!r})"
+            )
+        seen_ci[kl] = (k, v)
+        out[k] = _coerce_uci_value(v)
     return out
 
 
@@ -213,27 +236,39 @@ def parse_participant_spec(spec: str) -> dict[str, Any]:
     For explicit external binaries, include `sha256=<64-hex>` or `sha256:<Platform/Arch>=<64-hex>`.
     """
     parts = [p.strip() for p in spec.split("|")]
-    if len(parts) < 2 or not parts[0] or not parts[1]:
+    if len(parts) < 2 or len(parts) > 3 or not parts[0] or not parts[1]:
         raise ValueError(f"invalid participant {spec!r}; expected 'label|ref' or 'label|ref|Threads=4,Hash=64'")
     label, ref = parts[0], parts[1]
-    raw_opts: dict[str, str | int] = {}
-    if len(parts) >= 3 and parts[2]:
-        raw_opts = parse_kv_pairs([tok for tok in parts[2].split(",") if tok.strip()])
+    raw_pairs: list[tuple[str, str]] = []
+    if len(parts) == 3 and parts[2]:
+        raw_pairs = parse_kv_list([tok for tok in parts[2].split(",") if tok.strip()])
     threads_values: list[int] = []
     clean_opts: dict[str, str | int] = {}
+    seen_opt_ci: dict[str, tuple[str, str]] = {}
     ext_digests: dict[str, list[str]] = {}
-    for k, v in raw_opts.items():
+    for k, v in raw_pairs:
         kl = k.lower()
         if kl == "threads":
-            parsed = int(v)
+            try:
+                parsed = int(v)
+            except ValueError as exc:
+                raise ValueError(f"participant {label!r}: invalid Threads value {v!r}") from exc
             if parsed < 1:
                 raise ValueError(f"participant {label!r}: Threads must be >= 1, got {parsed}")
             threads_values.append(parsed)
         elif kl == "sha256" or kl.startswith("sha256:"):
             pk = "*" if kl == "sha256" else k.split(":", 1)[1].strip()
-            ext_digests.setdefault(pk, []).append(str(v).strip())
+            # Keep raw string so all-digit SHA-256 digests with leading zeroes are never coerced to int!
+            ext_digests.setdefault(pk, []).append(v)
         else:
-            clean_opts[k] = v
+            if kl in seen_opt_ci:
+                prev_k, prev_v = seen_opt_ci[kl]
+                raise ValueError(
+                    f"participant {label!r}: duplicate option {k!r}={v!r} "
+                    f"(previously set as {prev_k!r}={prev_v!r})"
+                )
+            seen_opt_ci[kl] = (k, v)
+            clean_opts[k] = _coerce_uci_value(v)
     if len(set(threads_values)) > 1:
         raise ValueError(f"participant {label!r}: conflicting Threads values {threads_values}")
     threads = threads_values[0] if threads_values else 1
@@ -256,7 +291,7 @@ def resolve_git_commit(
     if not ref_s:
         return None
     repo = (repo_dir or REPO_ROOT).resolve()
-    if (repo / ".git").exists():
+    if repo.is_dir():
         proc = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref_s}^{{commit}}"],
             stdout=subprocess.PIPE,
@@ -422,6 +457,30 @@ def verify_reported_nnue_identity(
         raise ValueError(
             f"{context}: reported NNUE sha256 {bs} != job pinned {required_sha256!r}"
         )
+
+
+def _require_positive_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a positive integer, got {val!r}")
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer, got {val!r}") from exc
+    if parsed < 1:
+        raise ValueError(f"{name} must be >= 1, got {parsed}")
+    return parsed
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {val!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return parsed
 
 
 def is_exact_int(val: Any) -> bool:
@@ -705,67 +764,68 @@ class ClusterStore:
 
     def _migrate_schema_locked(self) -> None:
         now = utc_now()
-        job_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "pending_decision" not in job_cols:
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN pending_decision TEXT")
-        if "draining_since" not in job_cols:
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN draining_since REAL")
-        # Backfill draining_since for any job already in 'draining' from an older DB schema
-        self.conn.execute(
-            "UPDATE jobs SET draining_since = COALESCE(started_at, created_at, ?) "
-            "WHERE status = 'draining' AND draining_since IS NULL",
-            (now,),
-        )
-        task_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tasks)").fetchall()}
-        if "lease_epoch" not in task_cols:
-            self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
-            self.conn.execute("UPDATE tasks SET lease_epoch = attempts WHERE lease_epoch = 0 AND attempts > 0")
-        lease_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(task_leases)").fetchall()}
-        if "state" not in lease_cols:
-            self.conn.execute("ALTER TABLE task_leases ADD COLUMN state TEXT NOT NULL DEFAULT 'open'")
-            self.conn.execute("ALTER TABLE task_leases ADD COLUMN settled_at REAL")
-            # Classify every existing lease row accurately against current `tasks` state & epoch:
-            # - matching done epoch -> 'settled'
-            # - matching leased epoch -> stays 'open'
-            # - older superseded epoch (or pending/cancelled task) -> 'expired' (unreconciled!)
+        with self._tx():
+            job_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "pending_decision" not in job_cols:
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN pending_decision TEXT")
+            if "draining_since" not in job_cols:
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN draining_since REAL")
+            # Backfill draining_since for any job already in 'draining' from an older DB schema
             self.conn.execute(
-                """
-                UPDATE task_leases
-                SET state='settled',
-                    settled_at=COALESCE(
-                        (SELECT t.completed_at FROM tasks t
-                         WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
-                           AND t.lease_epoch=task_leases.lease_epoch AND t.state='done'),
-                        issued_at
+                "UPDATE jobs SET draining_since = COALESCE(started_at, created_at, ?) "
+                "WHERE status = 'draining' AND draining_since IS NULL",
+                (now,),
+            )
+            task_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "lease_epoch" not in task_cols:
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
+                self.conn.execute("UPDATE tasks SET lease_epoch = attempts WHERE lease_epoch = 0 AND attempts > 0")
+            lease_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(task_leases)").fetchall()}
+            if "state" not in lease_cols:
+                self.conn.execute("ALTER TABLE task_leases ADD COLUMN state TEXT NOT NULL DEFAULT 'open'")
+                self.conn.execute("ALTER TABLE task_leases ADD COLUMN settled_at REAL")
+                # Classify every existing lease row accurately against current `tasks` state & epoch:
+                # - matching done epoch -> 'settled'
+                # - matching leased epoch -> stays 'open'
+                # - older superseded epoch (or pending/cancelled task) -> 'expired' (unreconciled!)
+                self.conn.execute(
+                    """
+                    UPDATE task_leases
+                    SET state='settled',
+                        settled_at=COALESCE(
+                            (SELECT t.completed_at FROM tasks t
+                             WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
+                               AND t.lease_epoch=task_leases.lease_epoch AND t.state='done'),
+                            issued_at
+                        )
+                    WHERE EXISTS (
+                        SELECT 1 FROM tasks t
+                        WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
+                          AND t.lease_epoch=task_leases.lease_epoch AND t.state='done'
                     )
-                WHERE EXISTS (
-                    SELECT 1 FROM tasks t
-                    WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
-                      AND t.lease_epoch=task_leases.lease_epoch AND t.state='done'
+                    """
                 )
-                """
-            )
+                self.conn.execute(
+                    """
+                    UPDATE task_leases
+                    SET state='expired'
+                    WHERE state='open' AND NOT EXISTS (
+                        SELECT 1 FROM tasks t
+                        WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
+                          AND t.lease_epoch=task_leases.lease_epoch AND t.state='leased'
+                    )
+                    """
+                )
             self.conn.execute(
                 """
-                UPDATE task_leases
-                SET state='expired'
-                WHERE state='open' AND NOT EXISTS (
-                    SELECT 1 FROM tasks t
-                    WHERE t.job_id=task_leases.job_id AND t.task_idx=task_leases.task_idx
-                      AND t.lease_epoch=task_leases.lease_epoch AND t.state='leased'
-                )
+                INSERT OR IGNORE INTO task_leases (job_id, task_idx, lease_epoch, worker_id, issued_at, state, settled_at)
+                SELECT job_id, task_idx, lease_epoch, lease_worker, COALESCE(completed_at, 0.0),
+                       CASE WHEN state='done' THEN 'settled' ELSE 'open' END,
+                       completed_at
+                FROM tasks
+                WHERE lease_worker IS NOT NULL AND lease_epoch > 0 AND state IN ('done', 'leased')
                 """
             )
-        self.conn.execute(
-            """
-            INSERT OR IGNORE INTO task_leases (job_id, task_idx, lease_epoch, worker_id, issued_at, state, settled_at)
-            SELECT job_id, task_idx, lease_epoch, lease_worker, COALESCE(completed_at, 0.0),
-                   CASE WHEN state='done' THEN 'settled' ELSE 'open' END,
-                   completed_at
-            FROM tasks
-            WHERE lease_worker IS NOT NULL AND lease_epoch > 0
-            """
-        )
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -828,29 +888,37 @@ class ClusterStore:
                  current_job_id, last_nps, now, status),
             )
             cancel_jobs: set[str] = set()
-            checked_jobs: dict[str, str] = {}
+            checked_jobs: dict[str, tuple[str, float]] = {}
             for item in active_tasks:
                 if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
                     continue
                 jid, tidx = str(item[0]), int(item[1])
                 epoch = int(item[2]) if len(item) == 3 else None
                 if jid not in checked_jobs:
-                    row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (jid,)).fetchone()
-                    checked_jobs[jid] = row["status"] if row else "CANCELLED"
-                st = checked_jobs[jid]
+                    row = self.conn.execute("SELECT status, config_json FROM jobs WHERE job_id=?", (jid,)).fetchone()
+                    if row:
+                        try:
+                            jcfg = json.loads(row["config_json"])
+                            jttl = max(30.0, float(jcfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
+                        except Exception:
+                            jttl = DEFAULT_LEASE_TTL_S
+                        checked_jobs[jid] = (row["status"], jttl)
+                    else:
+                        checked_jobs[jid] = ("CANCELLED", DEFAULT_LEASE_TTL_S)
+                st, job_ttl = checked_jobs[jid]
                 if st in ("running", "draining"):
-                    # Keep renewing active leases during both running and draining so in-flight games settle!
+                    # Keep renewing active leases during both running and draining using the job's authoritative TTL!
                     if epoch is not None:
                         self.conn.execute(
                             "UPDATE tasks SET lease_expires_at=? "
                             "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=? AND lease_epoch=?",
-                            (now + lease_ttl, jid, tidx, wid, epoch),
+                            (now + job_ttl, jid, tidx, wid, epoch),
                         )
                     else:
                         self.conn.execute(
                             "UPDATE tasks SET lease_expires_at=? "
                             "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
-                            (now + lease_ttl, jid, tidx, wid),
+                            (now + job_ttl, jid, tidx, wid),
                         )
                 else:
                     cancel_jobs.add(jid)
@@ -864,21 +932,43 @@ class ClusterStore:
 
     def create_sprt_job(self, spec: dict[str, Any]) -> dict[str, Any]:
         preset = str(spec.get("preset") or "stc")
-        preset_cfg = mt.PRESETS.get(preset, mt.PRESETS["stc"])
+        if preset not in mt.PRESETS:
+            raise ValueError(f"unsupported preset {preset!r}; expected one of {sorted(mt.PRESETS)}")
+        preset_cfg = mt.PRESETS[preset]
         mode = str(spec.get("mode") or "clock")
+        if mode not in ("clock", "movetime", "nodes"):
+            raise ValueError(f"unsupported mode {mode!r}; expected 'clock', 'movetime', or 'nodes'")
         tc = str(spec.get("tc") or preset_cfg["tc"])
         if mode == "clock":
             mt.parse_tc(tc)
-        elo0 = float(spec["elo0"]) if spec.get("elo0") is not None else float(preset_cfg["elo0"])
-        elo1 = float(spec["elo1"]) if spec.get("elo1") is not None else float(preset_cfg["elo1"])
-        alpha = float(spec.get("alpha", preset_cfg["alpha"]))
-        beta = float(spec.get("beta", preset_cfg["beta"]))
-        max_pairs = max(1, int(spec.get("max_pairs") or preset_cfg["max_pairs"]))
-        min_pairs = max(1, int(spec.get("min_pairs", 20)))
-        threads = max(1, int(spec.get("threads", 1)))
-        hash_mb = max(1, int(spec.get("hash_mb", 32)))
+        elo0 = _require_finite_float(preset_cfg["elo0"] if spec.get("elo0") is None else spec["elo0"], "elo0")
+        elo1 = _require_finite_float(preset_cfg["elo1"] if spec.get("elo1") is None else spec["elo1"], "elo1")
+        if elo0 >= elo1:
+            raise ValueError(f"SPRT requires elo0 < elo1, got elo0={elo0}, elo1={elo1}")
+        alpha = _require_finite_float(preset_cfg["alpha"] if spec.get("alpha") is None else spec["alpha"], "alpha")
+        beta = _require_finite_float(preset_cfg["beta"] if spec.get("beta") is None else spec["beta"], "beta")
+        if not (0.0 < alpha < 1.0) or not (0.0 < beta < 1.0) or (alpha + beta >= 1.0):
+            raise ValueError(f"SPRT requires 0 < alpha, beta < 1 and alpha + beta < 1, got alpha={alpha}, beta={beta}")
+        max_pairs = _require_positive_int(
+            preset_cfg["max_pairs"] if spec.get("max_pairs") is None else spec["max_pairs"], "max_pairs"
+        )
+        min_pairs = _require_positive_int(20 if spec.get("min_pairs") is None else spec["min_pairs"], "min_pairs")
+        threads = _require_positive_int(1 if spec.get("threads") is None else spec["threads"], "threads")
+        hash_mb = _require_positive_int(32 if spec.get("hash_mb") is None else spec["hash_mb"], "hash_mb")
         seed = int(spec.get("seed", 42))
-        batch_size = max(1, int(spec.get("batch_size", 2)))
+        batch_size = _require_positive_int(2 if spec.get("batch_size") is None else spec["batch_size"], "batch_size")
+        nodes = _require_positive_int(preset_cfg["nodes"] if spec.get("nodes") is None else spec["nodes"], "nodes")
+        movetime = _require_positive_int(
+            preset_cfg["movetime"] if spec.get("movetime") is None else spec["movetime"], "movetime"
+        )
+        watchdog_s = _require_finite_float(60.0 if spec.get("watchdog_s") is None else spec["watchdog_s"], "watchdog_s")
+        if watchdog_s <= 0.0:
+            raise ValueError(f"watchdog_s must be > 0, got {watchdog_s}")
+        lease_ttl_s = _require_finite_float(
+            DEFAULT_LEASE_TTL_S if spec.get("lease_ttl_s") is None else spec["lease_ttl_s"], "lease_ttl_s"
+        )
+        if lease_ttl_s < 30.0:
+            raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         use_nnue = not bool(spec.get("no_nnue", False))
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
@@ -928,8 +1018,8 @@ class ClusterStore:
             "cand_opts": cand_opts,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
-            "nodes": int(spec.get("nodes", 10000)),
-            "movetime": int(spec.get("movetime", 250)),
+            "nodes": nodes,
+            "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             "threads": threads,
             "hash_mb": hash_mb,
@@ -943,8 +1033,8 @@ class ClusterStore:
             "max_pairs": max_pairs,
             "seed": seed,
             "batch_size": batch_size,
-            "watchdog_s": float(spec.get("watchdog_s", 60.0)),
-            "lease_ttl_s": float(spec.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)),
+            "watchdog_s": watchdog_s,
+            "lease_ttl_s": lease_ttl_s,
             "openings_name": openings_path.name,
             "openings_sha256": mt.sha256_file(openings_path),
             "draw_adjudication": draw_adj,
@@ -989,9 +1079,9 @@ class ClusterStore:
         }
 
     def create_tournament_job(self, spec: dict[str, Any]) -> dict[str, Any]:
-        raw_participants = list(spec.get("participants") or [])
-        if len(raw_participants) < 2:
-            raise ValueError("tournament requires at least 2 participants")
+        raw_participants = spec.get("participants")
+        if not isinstance(raw_participants, list) or len(raw_participants) < 2:
+            raise ValueError("tournament requires a list of at least 2 participants")
         fmt = str(spec.get("format") or "round-robin").lower()
         if fmt not in ("round-robin", "gauntlet"):
             raise ValueError(f"unsupported tournament format: {fmt!r}")
@@ -1000,10 +1090,18 @@ class ClusterStore:
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
         participants: list[dict[str, Any]] = []
+        seen_labels: set[str] = set()
         for idx, p in enumerate(raw_participants):
+            if not isinstance(p, dict):
+                raise ValueError(f"participant[{idx}] must be a JSON object")
             label = str(p["label"]).strip()
+            if not label:
+                raise ValueError(f"participant[{idx}]: label must be non-empty")
+            if label in seen_labels:
+                raise ValueError(f"duplicate participant label: {label!r}")
+            seen_labels.add(label)
             ref = str(p["ref"]).strip()
-            threads = max(1, int(p.get("threads", 1)))
+            threads = _require_positive_int(1 if p.get("threads") is None else p["threads"], f"participant[{idx}] threads")
             clean_opts = sanitize_and_validate_threads(p.get("opts"), threads, f"participant[{idx}] {label!r}")
             reject_nnue_file_in_opts(clean_opts, f"participant[{idx}] {label!r}")
             p_kind, p_commit, p_allowed_sha = normalize_engine_spec(
@@ -1027,13 +1125,27 @@ class ClusterStore:
             )
 
         mode = str(spec.get("mode") or "clock")
+        if mode not in ("clock", "movetime", "nodes"):
+            raise ValueError(f"unsupported mode {mode!r}; expected 'clock', 'movetime', or 'nodes'")
         tc = str(spec.get("tc") or "10+0.1")
         if mode == "clock":
             mt.parse_tc(tc)
-        pairs_per_matchup = max(1, int(spec.get("pairs_per_matchup", 50)))
-        hash_mb = max(1, int(spec.get("hash_mb", 32)))
+        pairs_per_matchup = _require_positive_int(
+            50 if spec.get("pairs_per_matchup") is None else spec["pairs_per_matchup"], "pairs_per_matchup"
+        )
+        hash_mb = _require_positive_int(32 if spec.get("hash_mb") is None else spec["hash_mb"], "hash_mb")
         seed = int(spec.get("seed", 42))
-        batch_size = max(1, int(spec.get("batch_size", 2)))
+        batch_size = _require_positive_int(2 if spec.get("batch_size") is None else spec["batch_size"], "batch_size")
+        nodes = _require_positive_int(10000 if spec.get("nodes") is None else spec["nodes"], "nodes")
+        movetime = _require_positive_int(250 if spec.get("movetime") is None else spec["movetime"], "movetime")
+        watchdog_s = _require_finite_float(60.0 if spec.get("watchdog_s") is None else spec["watchdog_s"], "watchdog_s")
+        if watchdog_s <= 0.0:
+            raise ValueError(f"watchdog_s must be > 0, got {watchdog_s}")
+        lease_ttl_s = _require_finite_float(
+            DEFAULT_LEASE_TTL_S if spec.get("lease_ttl_s") is None else spec["lease_ttl_s"], "lease_ttl_s"
+        )
+        if lease_ttl_s < 30.0:
+            raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec)
@@ -1059,16 +1171,16 @@ class ClusterStore:
             "pairs_per_matchup": pairs_per_matchup,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
-            "nodes": int(spec.get("nodes", 10000)),
-            "movetime": int(spec.get("movetime", 250)),
+            "nodes": nodes,
+            "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             "hash_mb": hash_mb,
             "use_nnue": use_nnue,
             "nnue_sha256": nnue_sha256,
             "seed": seed,
             "batch_size": batch_size,
-            "watchdog_s": float(spec.get("watchdog_s", 60.0)),
-            "lease_ttl_s": float(spec.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)),
+            "watchdog_s": watchdog_s,
+            "lease_ttl_s": lease_ttl_s,
             "openings_name": openings_path.name,
             "openings_sha256": mt.sha256_file(openings_path),
             "draw_adjudication": draw_adj,
@@ -1467,7 +1579,7 @@ class ClusterStore:
         with self._tx():
             row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
-                raise KeyError(f"job not found: {job_id}")
+                raise JobNotFoundError(f"job not found: {job_id}")
             if row["status"] in ("running", "queued", "draining"):
                 self.conn.execute(
                     "UPDATE jobs SET status='CANCELLED', finished_at=? WHERE job_id=?",
@@ -1482,14 +1594,14 @@ class ClusterStore:
             return {"job_id": job_id, "status": row["status"]}
 
     def submit_results(self, worker_id: str, job_id: str, results: list[dict[str, Any]]) -> dict[str, Any]:
-        # Validate record shapes upfront before acquiring a write transaction.
-        validated = [validate_task_result_record(r) for r in results]
+        if not isinstance(results, list):
+            raise ValueError("results must be a list")
         now = utc_now()
 
         with self._tx():
             job = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not job:
-                raise KeyError(f"job not found: {job_id}")
+                raise JobNotFoundError(f"job not found: {job_id}")
 
             cfg = json.loads(job["config_json"])
             wrow = self.conn.execute("SELECT platform, arch FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
@@ -1501,22 +1613,35 @@ class ClusterStore:
             pinned_nnue_sha: str | None = cfg.get("nnue_sha256")
             job_active = job["status"] in ("running", "queued", "draining")
 
-            # PASS 1 — Faults & forfeits have ABSOLUTE PRIORITY: a verified engine crash
-            # or time forfeit from any historically issued lease MUST invalidate the job
-            # immediately and can NEVER be swallowed by any sibling non-fault validation error!
+            # PASS 1 — Faults & forfeits have ABSOLUTE PRIORITY: inspect raw records BEFORE
+            # strict non-fault schema validation so a malformed sibling record in the same
+            # batch can NEVER mask or discard a verified engine crash / time forfeit!
             accepted = 0
             duplicates = 0
             rejected = 0
             fault_msg: str | None = None
-            non_fault_items: list[dict[str, Any]] = []
+            non_fault_raw: list[Any] = []
 
-            for res in validated:
+            for raw_res in results:
+                has_valid_fault = (
+                    isinstance(raw_res, dict)
+                    and is_exact_int(raw_res.get("task_idx"))
+                    and raw_res["task_idx"] >= 0
+                    and is_exact_int(raw_res.get("lease_epoch"))
+                    and raw_res["lease_epoch"] >= 1
+                    and (
+                        (isinstance(raw_res.get("fault"), str) and bool(raw_res["fault"].strip()))
+                        or (isinstance(raw_res.get("forfeit"), str) and bool(raw_res["forfeit"].strip()))
+                        or (isinstance(raw_res.get("forfeit"), dict) and bool(raw_res["forfeit"]))
+                    )
+                )
+                if not has_valid_fault:
+                    non_fault_raw.append(raw_res)
+                    continue
+
+                res = raw_res
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
-                is_fault = (res.get("fault") is not None) or (res.get("forfeit") is not None)
-                if not is_fault:
-                    non_fault_items.append(res)
-                    continue
 
                 trow = self.conn.execute(
                     "SELECT state, lease_worker, lease_epoch FROM tasks WHERE job_id=? AND task_idx=?",
@@ -1569,7 +1694,7 @@ class ClusterStore:
                     tag = ", late"
                 accepted += 1
                 if fault_msg is None:
-                    if res.get("fault"):
+                    if isinstance(res.get("fault"), str) and res["fault"].strip():
                         fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}{tag}): {res['fault']}"
                     else:
                         fault_msg = f"pair {tidx} ({worker_id}, epoch={epoch}{tag}): time_forfeit {res['forfeit']}"
@@ -1591,9 +1716,12 @@ class ClusterStore:
                 return {
                     "accepted": accepted,
                     "duplicates": duplicates,
-                    "rejected": rejected + len(non_fault_items),
+                    "rejected": rejected + len(non_fault_raw),
                     "job_status": "INVALID",
                 }
+
+            # No verified fault/forfeit invalidated the job: strictly validate all remaining records atomically.
+            non_fault_items = [validate_task_result_record(r) for r in non_fault_raw]
 
             # PASS 2 — Non-fault results: verify ALL engine & pinned NNUE identities BEFORE writes!
             def verify_non_fault_identities(res: dict[str, Any], tidx: int, mid: int) -> None:
@@ -2105,7 +2233,7 @@ class ClusterStore:
             self._reclaim_expired_locked(now)
             j = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not j:
-                raise KeyError(f"job not found: {job_id}")
+                raise JobNotFoundError(f"job not found: {job_id}")
             cfg = json.loads(j["config_json"])
             sm = json.loads(j["summary_json"])
             cs_rows = self.conn.execute(
@@ -2213,11 +2341,23 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError(f"invalid Content-Length: {raw_len!r}") from exc
+        if length < 0:
+            raise ValueError(f"negative Content-Length: {length}")
         if length > 8 * 1024 * 1024:
             raise ValueError("payload too large")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid JSON payload: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"JSON payload must be an object, got {type(parsed).__name__}")
+        return parsed
 
     def do_GET(self) -> None:
         parsed = urlparse.urlparse(self.path)
@@ -2234,7 +2374,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.store.get_job_detail(jid))
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        except KeyError as e:
+        except JobNotFoundError as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
         except Exception as e:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
@@ -2273,10 +2413,13 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
+                raw_results = payload.get("results", [])
+                if not isinstance(raw_results, list):
+                    raise ValueError("results must be a JSON array")
                 out = self.server.store.submit_results(
                     worker_id=str(payload["worker_id"]),
                     job_id=str(payload["job_id"]),
-                    results=list(payload.get("results") or []),
+                    results=raw_results,
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/release":
@@ -2288,10 +2431,12 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"released": released})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        except KeyError as e:
+        except JobNotFoundError as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
-        except ValueError as e:
+        except (ValueError, KeyError, TypeError, FileNotFoundError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+        except sqlite3.IntegrityError as e:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
         except Exception as e:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
 
@@ -2441,6 +2586,10 @@ class WorkerEngineManager:
                 )
                 shutil.rmtree(wt, ignore_errors=True)
             subprocess.run(
+                ["git", "-C", str(self.repo_dir), "worktree", "prune"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            subprocess.run(
                 ["git", "-C", str(self.repo_dir), "worktree", "add", "--detach", str(wt), sha],
                 check=True, stdout=subprocess.DEVNULL,
             )
@@ -2490,8 +2639,13 @@ class ClusterWorker:
         self.no_tc_scaling = bool(args.no_tc_scaling)
         if args.nnue is not None and str(args.nnue).strip().lower() in CLASSICAL_NNUE_VALUES:
             self.nnue_path: Path | None = None
+        elif args.nnue:
+            p_nnue = Path(args.nnue).expanduser().resolve()
+            if not p_nnue.is_file():
+                raise FileNotFoundError(f"NNUE weight file not found: {p_nnue}")
+            self.nnue_path = p_nnue
         else:
-            self.nnue_path = Path(args.nnue).resolve() if args.nnue else mt.find_default_nnue()
+            self.nnue_path = mt.find_default_nnue()
         self.nnue_sha256 = mt.sha256_file(self.nnue_path).lower() if (self.nnue_path and self.nnue_path.is_file()) else None
         self.local_bins: dict[str, Path] = {}
         self.local_bin_digests: dict[str, str] = {}
@@ -2530,8 +2684,8 @@ class ClusterWorker:
         self._job_skip_ttl_s = 120.0
         self._current_job_id: str | None = None
         self._busy_slots = 0
-        # Active claimed tasks: map (job_id, task_idx) -> lease_epoch
-        self._active_tasks: dict[tuple[str, int], int] = {}
+        # Active claimed / unacknowledged leases: set of (job_id, task_idx, lease_epoch)
+        self._active_tasks: set[tuple[str, int, int]] = set()
         # Keys persisted on disk awaiting coordinator acknowledgement: (job_id, task_idx, lease_epoch)
         self._spooled_keys: set[tuple[str, int, int]] = set()
         self._max_loops = args.max_loops
@@ -2600,7 +2754,7 @@ class ClusterWorker:
                 continue
             with self._state_lock:
                 self._spooled_keys.add((jid, tidx, epoch))
-                self._active_tasks[(jid, tidx)] = epoch
+                self._active_tasks.add((jid, tidx, epoch))
 
     def _save_pending_result(self, jid: str, res: dict[str, Any]) -> None:
         tidx = int(res["task_idx"])
@@ -2621,7 +2775,7 @@ class ClusterWorker:
         os.replace(tmp, dst)
         with self._state_lock:
             self._spooled_keys.add((jid, tidx, epoch))
-            self._active_tasks[(jid, tidx)] = epoch
+            self._active_tasks.add((jid, tidx, epoch))
 
     def _delete_pending_result(self, jid: str, tidx: int, epoch: int) -> None:
         dst = self._spool_path(jid, tidx, epoch)
@@ -2631,8 +2785,7 @@ class ClusterWorker:
             pass
         with self._state_lock:
             self._spooled_keys.discard((jid, tidx, epoch))
-            if self._active_tasks.get((jid, tidx)) == epoch:
-                self._active_tasks.pop((jid, tidx), None)
+            self._active_tasks.discard((jid, tidx, epoch))
 
     def _drain_pending_spool(self, retries: int = 0) -> bool:
         """Retransmit all durably spooled results bound to this coordinator until acknowledged."""
@@ -2653,7 +2806,7 @@ class ClusterWorker:
                 continue
             with self._state_lock:
                 self._spooled_keys.add((jid, tidx, epoch))
-                self._active_tasks[(jid, tidx)] = epoch
+                self._active_tasks.add((jid, tidx, epoch))
             by_key.setdefault((jid, wid), []).append(res)
 
         all_ok = True
@@ -2668,7 +2821,9 @@ class ClusterWorker:
         if key in self._nps_cache:
             return self._nps_cache[key]
         nnue_arg = self.nnue_path if use_nnue else None
-        probe = mt.measure_concurrent_nps(bin_path, nnue_arg, concurrency=max(1, load_concurrency), depth=14)
+        probe = mt.measure_concurrent_nps(
+            bin_path, nnue_arg, concurrency=max(1, load_concurrency), depth=mt.NPS_PROBE_DEPTH
+        )
         median_nps = int(probe["median_nps"])
         self._nps_cache[key] = median_nps
         self.last_nps = median_nps
@@ -2693,7 +2848,7 @@ class ClusterWorker:
                 "current_job_id": self._current_job_id,
                 "last_nps": self.last_nps,
                 "lease_ttl_s": self.lease_ttl_s,
-                "active_tasks": [[j, t, ep] for (j, t), ep in sorted(self._active_tasks.items())],
+                "active_tasks": [[j, t, ep] for (j, t, ep) in sorted(self._active_tasks)],
             }
         try:
             resp = http_json(self.server_url, "/api/workers/heartbeat", "POST", payload, self.token, timeout=15.0)
@@ -2793,18 +2948,20 @@ class ClusterWorker:
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
         except Exception as e:
+            err_txt = str(e).strip()
+            fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
             return {
                 "task_idx": tidx,
                 "lease_epoch": epoch,
                 "pair_idx": int(task["pair_idx"]),
                 "matchup_id": int(task["matchup_id"]),
-                "fault": str(e),
+                "fault": fault_str,
                 "duration_s": round(time.monotonic() - t0, 3),
             }
         finally:
             with self._state_lock:
                 self._busy_slots = max(0, self._busy_slots - 1)
-                # Keep (jid, tidx) in self._active_tasks so heartbeats continue renewing
+                # Keep (jid, tidx, epoch) in self._active_tasks so heartbeats continue renewing
                 # the lease until /api/tasks/submit confirms receipt!
 
     def _flush_pending_submit(
@@ -2817,6 +2974,8 @@ class ClusterWorker:
         delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
         submit_wid = worker_id_override or self.worker_id
         for attempt in range(retries + 1):
+            if attempt > 0 and self._stop_event.is_set():
+                break
             try:
                 resp = http_json(
                     self.server_url,
@@ -2834,13 +2993,39 @@ class ClusterWorker:
                         self._cancel_jobs.add(jid)
                 pending_submit.clear()
                 return True
+            except HTTPClientError as e:
+                print(
+                    f"[worker:{self.name}] submit rejected (HTTP {e.status_code}, attempt {attempt + 1}/{retries + 1}): {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if e.status_code == 400:
+                    if len(pending_submit) > 1:
+                        # Isolate malformed items so one bad record never head-of-line blocks valid sibling faults/results!
+                        remaining: list[dict[str, Any]] = []
+                        for item in list(pending_submit):
+                            single = [item]
+                            if not self._flush_pending_submit(
+                                jid, single, retries=0, worker_id_override=worker_id_override
+                            ):
+                                remaining.append(item)
+                        pending_submit[:] = remaining
+                        return len(pending_submit) == 0
+                    break
+                if self._stop_event.is_set():
+                    break
+                if attempt < retries:
+                    delay = delays[min(attempt, len(delays) - 1)] if delays else 0.5
+                    self._stop_event.wait(delay)
             except Exception as e:
                 print(
                     f"[worker:{self.name}] submit failed (attempt {attempt + 1}/{retries + 1}): {e}",
                     file=sys.stderr,
                     flush=True,
                 )
-                if attempt < retries and not self._stop_event.is_set():
+                if self._stop_event.is_set():
+                    break
+                if attempt < retries:
                     delay = delays[min(attempt, len(delays) - 1)] if delays else 0.5
                     self._stop_event.wait(delay)
         return False
@@ -2848,16 +3033,18 @@ class ClusterWorker:
     def _execute_batch(self, job: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
         jid = job["job_id"]
         cfg = job["config"]
+        batch_keys: set[tuple[str, int, int]] = {
+            (jid, int(t["task_idx"]), int(t["lease_epoch"])) for t in tasks
+        }
 
         # Register active leases IMMEDIATELY after claim (before builds & NPS probe)
         # so heartbeats keep renewing them during long first-time compilations!
         with self._state_lock:
             self._current_job_id = jid
-            for t in tasks:
-                self._active_tasks[(jid, int(t["task_idx"]))] = int(t["lease_epoch"])
+            self._active_tasks.update(batch_keys)
         self._send_heartbeat()
 
-        completed_tids: set[int] = set()
+        completed_keys: set[tuple[str, int, int]] = set()
         pending_submit: list[dict[str, Any]] = []
         setup_complete = False
         try:
@@ -2999,7 +3186,7 @@ class ClusterWorker:
                         res = fut.result()
                         if res is None:
                             continue
-                        completed_tids.add(int(res["task_idx"]))
+                        completed_keys.add((jid, int(res["task_idx"]), int(res["lease_epoch"])))
                         # Persist durably to disk BEFORE attempting HTTP submit so crashes/disconnects
                         # can NEVER lose a confirmed engine fault or completed pair!
                         self._save_pending_result(jid, res)
@@ -3016,21 +3203,20 @@ class ClusterWorker:
                         "(persisted in pending_submits spool for retry)"
                     )
         except Exception:
-            if not setup_complete and not completed_tids:
+            if not setup_complete and not completed_keys:
                 with self._state_lock:
                     self._job_skip_until[jid] = time.monotonic() + self._job_skip_ttl_s
             raise
         finally:
             with self._state_lock:
                 unstarted_leftover: list[list[int]] = []
-                for (j, tidx), ep in list(self._active_tasks.items()):
-                    if j != jid:
-                        continue
-                    if tidx in completed_tids or (j, tidx, ep) in self._spooled_keys:
+                for key in sorted(batch_keys):
+                    j, tidx, ep = key
+                    if key in completed_keys or key in self._spooled_keys:
                         # Keep spooled/unconfirmed results in self._active_tasks for heartbeat renewal!
                         continue
                     unstarted_leftover.append([tidx, ep])
-                    self._active_tasks.pop((j, tidx), None)
+                    self._active_tasks.discard(key)
                 self._current_job_id = None
             if unstarted_leftover:
                 try:
@@ -3059,7 +3245,9 @@ class ClusterWorker:
                 loops += 1
 
                 # Always flush any durably spooled results before claiming new work!
-                self._drain_pending_spool(retries=0)
+                if not self._drain_pending_spool(retries=0):
+                    self._stop_event.wait(self.poll_s)
+                    continue
 
                 now_mono = time.monotonic()
                 with self._state_lock:
@@ -3110,7 +3298,7 @@ class ClusterWorker:
             # Release ONLY unspooled tasks; NEVER release durably spooled unconfirmed results!
             by_job_release: dict[str, list[list[int]]] = {}
             with self._state_lock:
-                for (j, tidx), ep in list(self._active_tasks.items()):
+                for (j, tidx, ep) in list(self._active_tasks):
                     if (j, tidx, ep) not in self._spooled_keys:
                         by_job_release.setdefault(j, []).append([tidx, ep])
             for jid, items in by_job_release.items():
@@ -3338,8 +3526,8 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", default=None, help="Human-readable job name")
     p.add_argument("--mode", choices=("clock", "movetime", "nodes"), default="clock")
     p.add_argument("--tc", default=None, help="Nominal clock BASE+INC in seconds, e.g. 10+0.1 or 60+0.6")
-    p.add_argument("--nodes", type=int, default=10000)
-    p.add_argument("--movetime", type=int, default=250)
+    p.add_argument("--nodes", type=int, default=None, help="Node budget per move in --mode nodes (default: preset or 10000)")
+    p.add_argument("--movetime", type=int, default=None, help="Milliseconds per move in --mode movetime (default: preset or 250)")
     p.add_argument("--no-tc-scaling", action="store_true")
     p.add_argument("--hash-mb", type=int, default=32)
     p.add_argument("--no-nnue", action="store_true")

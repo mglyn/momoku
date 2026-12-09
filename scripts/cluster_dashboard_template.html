@@ -122,6 +122,7 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
     <h2><span id="tour-title">锦标赛详情</span><span id="tour-badge" class="badge"></span></h2>
     <p id="tour-sub" class="hint" style="margin-bottom:12px"></p>
     <div id="tour-tiles" class="tiles"></div>
+    <p id="tour-fault" class="hint hidden" style="color:#fca5a5;margin-top:10px"></p>
   </section>
   <section id="tour-rank-card" class="card wide hidden">
     <h2>Bradley-Terry Elo 实时排行榜 <small>（以首项为 0.0 基准）</small></h2>
@@ -234,11 +235,14 @@ function renderOverview(ov) {
   $('jobs-count').textContent = `共 ${ov.jobs.length} 项（点击行查看详情）`;
   const jtb = $('jobs-table').querySelector('tbody');
   if (!ov.jobs.length) {
+    selectedJobId = null;
+    sessionStorage.removeItem('momoku-cluster-job');
     jtb.innerHTML = '<tr><td colspan="8" class="empty">暂无任务，请用 <code>momoku_cluster.py submit-sprt</code> 或 <code>submit-tournament</code> 提交</td></tr>';
   } else {
     if (!selectedJobId || !ov.jobs.some(j => j.job_id === selectedJobId)) {
-      const active = ov.jobs.find(j => j.status === 'running' || j.status === 'queued') || ov.jobs[0];
+      const active = ov.jobs.find(j => j.status === 'running' || j.status === 'draining' || j.status === 'queued') || ov.jobs[0];
       selectedJobId = active.job_id;
+      sessionStorage.setItem('momoku-cluster-job', selectedJobId);
     }
     jtb.innerHTML = ov.jobs.map(j => {
       const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
@@ -373,6 +377,8 @@ function renderTournamentJob(job) {
   $('tour-badge').textContent = STATUS_CN[job.status] || job.status;
   $('tour-badge').className = `badge st-${job.status}`;
   $('tour-sub').textContent = `${cfg.format === 'gauntlet' ? 'Gauntlet 挑战赛' : 'Round-Robin 循环赛'} · ${cfg.participants.length} 个参赛版本 · ${job.budget_label} · ${cfg.openings_name} · 每对阵 ${cfg.pairs_per_matchup} 对`;
+  if (job.fault_reason) { $('tour-fault').textContent = `故障终止原因：${job.fault_reason}`; $('tour-fault').classList.remove('hidden'); }
+  else { $('tour-fault').classList.add('hidden'); }
 
   const pct = job.total_tasks ? (job.done_tasks / job.total_tasks * 100) : 0;
   const leader = T.rankings[0];
