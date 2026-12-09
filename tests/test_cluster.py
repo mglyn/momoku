@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib import request as urlrequest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2610,6 +2611,66 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertEqual(len(list(worker.rejected_dir.glob("*.json"))), 1)
         self.assertEqual(self.store.get_job_detail(j_new)["done_tasks"], 1)
         self.assertEqual(self.store.get_job_detail(j_new)["status"], "INCONCLUSIVE")
+
+    def test_spool_archive_failure_preserves_evidence_for_retry(self) -> None:
+        args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token, "--worker-id", "retry",
+            "--work-dir", str(self.tmp_path / "retry"), "--nnue", "<internal>", "--max-threads", "1",
+        ])
+        worker = mc.ClusterWorker(args)
+        item = {"task_idx": 0, "lease_epoch": 1, "fault": "engine exited"}
+        # A retired job gets a permanent 404 from the coordinator.
+        worker._save_pending_result("retired", item)
+        source = worker._spool_path("retired", 0, 1)
+        original = source.read_bytes()
+        with patch.object(Path, "write_text", side_effect=OSError("archive is full")):
+            self.assertFalse(worker._drain_pending_spool())
+        self.assertEqual(source.read_bytes(), original)
+        self.assertIn(("retired", 0, 1), worker._active_tasks)
+        self.assertTrue(worker._drain_pending_spool())
+        self.assertFalse(source.exists())
+        archived = json.loads((worker.rejected_dir / source.name).read_text(encoding="utf-8"))
+        self.assertEqual(archived["result"], item)
+        self.assertEqual(archived["status_code"], 404)
+
+        damaged = worker.pending_dir / "incomplete.json"
+        damaged.write_bytes(b'{"result":')
+        with patch.object(Path, "read_text", side_effect=PermissionError("temporarily unreadable")):
+            self.assertFalse(worker._drain_pending_spool())
+        self.assertTrue(damaged.exists())
+        self.assertTrue(worker._drain_pending_spool())
+        self.assertEqual((worker.rejected_dir / damaged.name).read_bytes(), b'{"result":')
+
+    def test_upgrade_preserves_pin_set_at_claim_before_first_game(self) -> None:
+        db = self.tmp_path / "first-claim.db"
+        store = mc.ClusterStore(db)
+        try:
+            job = store.create_sprt_job({
+                "base_ref": COMMIT_A, "cand_ref": COMMIT_B, "nnue_sha256": SHA_A,
+                "openings": str(self.book), "max_pairs": 2, "mode": "movetime",
+            })["job_id"]
+            lease = store.claim_tasks("first", 1, 1, has_nnue=True, nnue_sha256=SHA_A)["tasks"][0]
+            # c1b15db stored the first worker's digest in config_json before any result existed.
+            cfg = store.get_job_detail(job)["config"]
+            cfg.update(nnue_sha256=None, effective_nnue_sha256=SHA_A)
+            cfg["cand_opts"] = {"nnuefile": "/old/worker/net.bin", "Hash": 64}
+            store.conn.execute("UPDATE jobs SET config_json=? WHERE job_id=?", (json.dumps(cfg), job))
+        finally:
+            store.close()
+
+        upgraded = mc.ClusterStore(db)
+        try:
+            cfg = upgraded.get_job_detail(job)["config"]
+            self.assertEqual(cfg["nnue_sha256"], SHA_A)
+            self.assertEqual(cfg["cand_opts"], {"Hash": 64})
+            result = make_git_result(
+                lease["task_idx"], lease["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=SHA_A,
+                cand_nnue_mode="nnue", cand_nnue_sha256=SHA_A,
+            )
+            self.assertEqual(upgraded.submit_results("first", job, [result])["accepted"], 1)
+            self.assertIsNone(upgraded.claim_tasks("other", 1, 1, has_nnue=True, nnue_sha256=SHA_B)["job"])
+        finally:
+            upgraded.close()
 
     def test_legacy_c1b15db_nnue_migration_preserves_effective_sha256_and_invalidates_unpinned(self) -> None:
         legacy_db = self.tmp_path / "legacy_c1b15db.db"
