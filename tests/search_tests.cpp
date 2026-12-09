@@ -103,6 +103,41 @@ class EngineTestAccess {
 		return stopped;
 	}
 
+	static std::pair<Value, uint64_t> non_pv_search(Engine& engine, const std::vector<Square>& moves, Value alpha,
+													Value beta, Depth depth, bool cutNode = false) {
+		engine.search_clear();
+
+		Value result = VALUE_NONE;
+		uint64_t nodes = 0;
+		engine.threads.run_on_thread(0, [&] {
+			Position position(RULE_BOARD_SIZE);
+			for (Square move : moves)
+				position.make_move(move);
+
+			constexpr int STACK_PREFIX = 7;
+			constexpr int STACK_SUFFIX = 2;
+			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			Stack* ss = stack.data() + STACK_PREFIX;
+			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
+				(ss + ply)->ply = ply;
+				(ss + ply)->pv = (ss + ply)->pvStorage.data();
+			}
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->nodes = 0;
+			worker->qnodes = 0;
+			worker->params = SearchParams{};
+			worker->limits = LimitsType{};
+			worker->main_manager()->callsCnt = 512;
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
+			result = worker->search(NonPV, position, ss + 1, alpha, beta, depth, cutNode);
+			nodes = worker->nodes.load(std::memory_order_relaxed);
+		});
+		engine.threads.wait_on_thread(0);
+		return {result, nodes};
+	}
+
 	static bool tt_hits(Engine& engine, Key key) {
 		auto [hit, data, writer] = engine.tt.probe(key);
 		(void)data;
@@ -713,6 +748,25 @@ void test_qsearch_four_counterthreats(SearchHarness& harness) {
 				 TH4, "opposing double four ignored by mate shortcut");
 }
 
+void test_razoring_skips_opponent_t4h3(SearchHarness& harness) {
+	// Opponent (White) holds an active T4H3 threat while opT (T5/TH4) is zero.
+	// MovePicker generates dedicated T4H3 defenses, whereas qsearch does not; razoring
+	// must skip this node instead of failing low via stand-pat qsearch.
+	const std::vector<Square> moves{
+		{3, 7}, {4, 7}, {5, 6}, {5, 7}, {2, 4}, {6, 7}, {4, 1}, {7, 6}, {6, 5}, {7, 8},
+	};
+	Position pos(RULE_BOARD_SIZE);
+	play(pos, moves);
+	const auto& count = pos.st().cntT;
+	check(pos.side_to_move() == P1, "expected Black to move in T4H3 razoring regression");
+	check(!count[T5][P2] && !count[TH4][P2] && count[T4H3][P2] > 0,
+		  "expected opponent T4H3 without T5/TH4 in razoring regression");
+
+	const auto [score, nodes] = EngineTestAccess::non_pv_search(harness.raw_engine(), moves, -141, -140, 1, false);
+	check(nodes > 0, "razoring pruned a node with an active opponent T4H3 without searching defenses");
+	check(score >= -140, "T4H3 razoring regression failed low instead of finding a defense fail-high");
+}
+
 void test_warm_tt_search_repeat(SearchHarness& harness) {
 	const std::vector<Square> quietMidgame{
 		Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7), Square(7, 6),
@@ -1192,6 +1246,7 @@ int main(int argc, char** argv) {
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
 		run_test("qsearch_respects_time_limit", [&] { test_qsearch_respects_time_limit(harness); });
 		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
+		run_test("razoring_skips_opponent_t4h3", [&] { test_razoring_skips_opponent_t4h3(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
