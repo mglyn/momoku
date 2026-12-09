@@ -33,10 +33,6 @@ optimization. `-Cpu` defaults to logical CPU 2, keeping local
 measurements on the same core. The variants are separate CMake build trees, so
 compare only equal labels printed by the benchmark.
 
-`-TTPrefetch` is a search-code candidate build. It prefetches the child TT
-cluster immediately before `make_move()` and must be judged against the default
-portable LTO build with identical benchmark settings.
-
 For a candidate change, do not compare two disconnected long runs. Use the
 alternating A/B runner, which executes one 1-second baseline search and one
 candidate search per round on the same logical CPU and reports the median of
@@ -46,7 +42,9 @@ the per-pair deltas:
 .\scripts\compare-bench.ps1 -BaselinePreset bench -CandidatePreset <candidate-preset> -Rounds 9
 ```
 
-Rejected and accepted local experiments are recorded in `experiments.md`.
+Rejected and accepted local experiments are recorded in `experiments.md` (see
+also [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for the full search and
+NNUE optimization archive).
 
 The deterministic per-workload signatures and final `bench_signature` catch
 accidental functional drift. Throughput is only a local performance signal;

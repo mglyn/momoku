@@ -1,14 +1,16 @@
 # 开发说明
 
+> 引擎各组件的详细机制、代码位置、关键设计取舍、历史优化与已证伪方案档案见 [架构与优化历史](ARCHITECTURE.md)。
+
 ## 代码结构
 
-- `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、候选点、单线模式及增量统计。
+- `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、列位棋盘候选点 `candCol[16]`、单线模式及增量统计。
 - `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
-- `src/nnue.*` / `src/rapfi_bridge.*` / `src/nnue_isa_check.cpp`：线程级 NNUE 求值器、共享库接口与原生 SIMD 校验。
-- `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` 读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
+- `src/nnue.*` / `src/nnue_isa_check.cpp`：线程级双视角 NNUE 求值器与原生 SIMD 校验。
+- `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` / `weight_stream.*` 流式读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
 - `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
-- `src/move.*`：强制手（含精确 T4H3 防守）、候选点生成、历史/反手/Policy/NNUE Policy 排序。
-- `src/search.*`：迭代加深、Aspiration、Alpha-Beta、qsearch/VCF、置换表和 MultiPV。
+- `src/move.*` / `src/history.h`：强制手（含精确 T4H3 防守）、候选点生成、主历史/1-2 ply 连续历史/反手/Policy/NNUE Policy 排序。
+- `src/search.*` / `src/time_management.*` / `src/opening.h`：迭代加深、Aspiration、PVS/剪枝/SE/Policy-LMR、qsearch、动态时间管理、Swap1 开局和 MultiPV。
 - `src/threads.*` / `src/tt.*` / `src/engine.*` / `src/uci.cpp`：线程池、64B 5-slot TT、门面与协议入口（含内置 `bench`）。
 
 ## 提交规范
