@@ -826,8 +826,8 @@ class ClusterStore:
                 WHERE lease_worker IS NOT NULL AND lease_epoch > 0 AND state IN ('done', 'leased')
                 """
             )
-            # Preserve already-pinned NNUE digests from pre-26928dc databases (`summary_json.effective_nnue_sha256`
-            # or completed task results), and fail closed any active legacy NNUE job that still has no digest.
+            # Older coordinators pinned the effective digest in config_json at claim time,
+            # potentially before the first result. Also accept older summary/result evidence.
             legacy_jobs = self.conn.execute(
                 "SELECT job_id, status, config_json, summary_json FROM jobs"
             ).fetchall()
@@ -837,19 +837,32 @@ class ClusterStore:
                     jcfg = json.loads(jrow["config_json"])
                 except Exception:
                     continue
+                if "effective_nnue_sha256" in jcfg:
+                    # The previous format permitted a local NNUEFile for each player.
+                    # The pinned digest now selects that same network on every worker.
+                    options = [jcfg.get("base_opts"), jcfg.get("cand_opts")]
+                    options.extend(p.get("opts") for p in jcfg.get("participants", []))
+                    changed = False
+                    for opts in options:
+                        for name in list(opts or {}):
+                            if name.strip().lower() == "nnuefile":
+                                del opts[name]
+                                changed = True
+                    if changed:
+                        self.conn.execute("UPDATE jobs SET config_json=? WHERE job_id=?", (json.dumps(jcfg), jid))
                 if not bool(jcfg.get("use_nnue", True)):
                     continue
                 cur_sha = (jcfg.get("nnue_sha256") or "").strip().lower()
                 if cur_sha and SHA256_RE.fullmatch(cur_sha):
                     continue
-                migrated_sha: str | None = None
-                try:
-                    jsum = json.loads(jrow["summary_json"])
-                    eff = (jsum.get("effective_nnue_sha256") or "").strip().lower()
-                    if eff and SHA256_RE.fullmatch(eff):
-                        migrated_sha = eff
-                except Exception:
-                    pass
+                migrated_sha = (jcfg.get("effective_nnue_sha256") or "").strip().lower()
+                if not SHA256_RE.fullmatch(migrated_sha):
+                    try:
+                        jsum = json.loads(jrow["summary_json"])
+                        eff = (jsum.get("effective_nnue_sha256") or "").strip().lower()
+                    except (ValueError, AttributeError, TypeError):
+                        eff = ""
+                    migrated_sha = eff if SHA256_RE.fullmatch(eff) else None
                 if not migrated_sha:
                     done_rows = self.conn.execute(
                         "SELECT result_json FROM tasks WHERE job_id=? AND state='done' AND result_json IS NOT NULL",
@@ -2846,23 +2859,33 @@ class ClusterWorker:
         safe_jid = re.sub(r"[^A-Za-z0-9_.-]+", "_", jid)
         return self.pending_dir / f"{safe_jid}__{tidx}__e{epoch}.json"
 
+    def _read_spool_record(self, path: Path) -> tuple[str, str, dict[str, Any]] | None:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("server_url") and data["server_url"] != self.server_url_norm:
+            return None
+        result = data["result"]
+        if not isinstance(result, dict):
+            raise ValueError("spooled result is not a JSON object")
+        tidx, epoch = result["task_idx"], result["lease_epoch"]
+        if not is_exact_int(tidx) or tidx < 0 or not is_exact_int(epoch) or epoch < 1:
+            raise ValueError("invalid task index or lease epoch")
+        return str(data["job_id"]), str(data.get("worker_id") or self.worker_id), result
+
     def _reload_spool_index(self) -> None:
         if not self.pending_dir.is_dir():
             return
         for p in sorted(self.pending_dir.glob("*.json")):
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if data.get("server_url") and data.get("server_url") != self.server_url_norm:
+                record = self._read_spool_record(p)
+                if record is None:
                     continue
-                jid = str(data["job_id"])
-                res = data["result"]
-                tidx = int(res["task_idx"])
-                epoch = int(res["lease_epoch"])
+                jid, _, res = record
             except Exception:
                 continue
             with self._state_lock:
-                self._spooled_keys.add((jid, tidx, epoch))
-                self._active_tasks.add((jid, tidx, epoch))
+                key = (jid, res["task_idx"], res["lease_epoch"])
+                self._spooled_keys.add(key)
+                self._active_tasks.add(key)
 
     def _save_pending_result(self, jid: str, res: dict[str, Any]) -> None:
         tidx = int(res["task_idx"])
@@ -2905,7 +2928,7 @@ class ClusterWorker:
         reason: str,
         *,
         src_path: Path | None = None,
-    ) -> None:
+    ) -> bool:
         """Move a permanently rejected (HTTP 400/404) spool record into `pending_dir/rejected/`."""
         tidx_raw = item.get("task_idx")
         epoch_raw = item.get("lease_epoch")
@@ -2916,23 +2939,29 @@ class ClusterWorker:
             self.rejected_dir.mkdir(parents=True, exist_ok=True)
             base_name = spool_file.name if spool_file is not None else f"{re.sub(r'[^A-Za-z0-9_.-]+', '_', jid)}__bad.json"
             q_dst = self.rejected_dir / base_name
-            tmp = q_dst.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "server_url": self.server_url_norm,
-                        "job_id": jid,
-                        "worker_id": submit_wid,
-                        "rejected_at": utc_iso(),
-                        "status_code": int(status_code),
-                        "error": reason,
-                        "result": item,
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            os.replace(tmp, q_dst)
+            if src_path is not None:
+                # A corrupt record cannot be reserialized. Preserve its original bytes.
+                os.replace(src_path, q_dst)
+            else:
+                tmp = q_dst.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps(
+                        {
+                            "server_url": self.server_url_norm,
+                            "job_id": jid,
+                            "worker_id": submit_wid,
+                            "rejected_at": utc_iso(),
+                            "status_code": int(status_code),
+                            "error": reason,
+                            "result": item,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, q_dst)
+                if spool_file is not None:
+                    spool_file.unlink(missing_ok=True)
             print(
                 f"[worker:{self.name}] QUARANTINED permanently rejected record for {jid} "
                 f"(HTTP {status_code}) -> {q_dst}: {reason}",
@@ -2945,40 +2974,37 @@ class ClusterWorker:
                 file=sys.stderr,
                 flush=True,
             )
-        if spool_file is not None:
-            try:
-                spool_file.unlink()
-            except OSError:
-                pass
+            return False
         if tidx >= 0 and epoch >= 1:
             with self._state_lock:
                 self._spooled_keys.discard((jid, tidx, epoch))
                 self._unacked_results.pop((jid, tidx, epoch), None)
                 self._active_tasks.discard((jid, tidx, epoch))
+        return True
 
     def _drain_pending_spool(self, retries: int = 0) -> bool:
         """Retransmit all durably spooled and in-memory unacknowledged results bound to this coordinator."""
         by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
         seen_keys: set[tuple[str, int, int]] = set()
+        all_ok = True
         if self.pending_dir.is_dir():
             for p in sorted(self.pending_dir.glob("*.json")):
                 try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    if data.get("server_url") and data.get("server_url") != self.server_url_norm:
+                    record = self._read_spool_record(p)
+                    if record is None:
                         continue
-                    jid = str(data["job_id"])
-                    wid = str(data.get("worker_id") or self.worker_id)
-                    res = data["result"]
-                    if not isinstance(res, dict):
-                        raise ValueError("spooled result is not a JSON object")
-                    tidx = int(res["task_idx"])
-                    epoch = int(res["lease_epoch"])
-                except Exception as exc:
-                    self._quarantine_rejected_result(
-                        "corrupt-spool", self.worker_id, {"raw_file": p.name}, 400, f"corrupt spool JSON: {exc}", src_path=p
-                    )
+                    jid, wid, res = record
+                except OSError as exc:
+                    print(f"[worker:{self.name}] cannot read pending result {p}: {exc}", file=sys.stderr, flush=True)
+                    all_ok = False
                     continue
-                key = (jid, tidx, epoch)
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    if not self._quarantine_rejected_result(
+                        "corrupt-spool", self.worker_id, {"raw_file": p.name}, 400, f"corrupt spool JSON: {exc}", src_path=p
+                    ):
+                        all_ok = False
+                    continue
+                key = (jid, res["task_idx"], res["lease_epoch"])
                 seen_keys.add(key)
                 with self._state_lock:
                     self._spooled_keys.add(key)
@@ -2996,7 +3022,6 @@ class ClusterWorker:
                 self._active_tasks.add(key)
             by_key.setdefault((jid, wid), []).append(res)
 
-        all_ok = True
         for (jid, wid), batch in by_key.items():
             if not self._flush_pending_submit(jid, batch, retries=retries, worker_id_override=wid):
                 all_ok = False
@@ -3251,10 +3276,11 @@ class ClusterWorker:
                                 except Exception:
                                     notified_ok = False
                     if notified_ok:
-                        for item in list(pending_submit):
-                            self._quarantine_rejected_result(jid, submit_wid, item, e.status_code, e.body or str(e))
-                        pending_submit.clear()
-                        return True
+                        pending_submit[:] = [
+                            item for item in pending_submit
+                            if not self._quarantine_rejected_result(jid, submit_wid, item, e.status_code, e.body or str(e))
+                        ]
+                        return not pending_submit
                     break
                 if self._stop_event.is_set():
                     break
