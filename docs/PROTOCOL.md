@@ -29,6 +29,7 @@ quit
   - **Aspiration 窗口**（`aspiration`）：`AspirationMinDepth`、`AspirationDeltaBase`、`AspirationDeltaDiv`；
   - **选点与排序权重**（`ordering`）：`PolicySelfWeight`、`PolicyOppWeight`、`History*`、`CounterMoveBonus`、`NNUEPolicyWeight`、`NNUEPolicyMinDepth`，以及 3876 维外部 `EvalFile` / `PolicyFile`；
   - **棋钟时间管理**（`time`）：`MoveOverhead`、`TimeMovesToGo`、`TimeOptimumPct`、`TimeMaximumPct`、`TimeIterStopPct`（配合 `go btime/wtime/binc/winc` 生效）。
-- `go` 亦支持 Swap1 开局参数（`swap1` / `swapable`，详见 `src/opening.h`）。
+- 启用 Swap1 开局时，先发 `setoption name Swap1 value true`，再发 `position startpos` 和 `go depth 1`。空盘上引擎返回 `bestmove 7,1`。
+- 轮到第二手时，先传入实际首着（例如 `position startpos moves 7,1`），再发 `go depth 12 swapable`。这允许引擎在本次搜索中选择交换，并以 `bestmove swap` 表示交换。
 - `NNUEHugePages`（`auto` / `on` / `off`，默认 `auto`）：控制 Linux 透明大页（THP `madvise`）。`auto` 为共享权重启用大页，仅在单线程（`Threads=1`）时为每线程 `Evaluator` 启用大页（避免多线程高 RSS）；`on` 强制共享权重与每线程 `Evaluator` 均用大页；`off` 引擎不主动请求 THP（使用普通分配；若 Linux 系统策略为 `always`，实际页大小仍由内核决定）。
 - 切换权重或参数会自动清空置换表与搜索历史。

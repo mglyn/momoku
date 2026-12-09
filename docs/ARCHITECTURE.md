@@ -80,7 +80,7 @@ flowchart LR
   2. **惰性极值选择**：`nextMove()` 每次 `std::max_element` 挑当前最高分着法换到 `cur`。
   3. **全深度 NNUE Policy + 多层历史排序**（`src/move.cpp:377-426`）：
      - `shouldUseNnuePolicy()`：只要 `NNUEPolicyWeight > 0`（默认 `50`）且 `depth >= NNUEPolicyMinDepth`（默认 `1`），且非 `T5/己方TH4` 即调用 NNUE Policy；
-     - 排序总分：`int(nnueLogit * 50) + (mainHistory + cont1History + cont2History) / hDiv + counterMoveBonus`（`hDiv` 区分 `HIST_THREAT=169` / `HIST_QUIET=316`）。
+     - NNUE 策略分从 `int(nnueLogit * NNUEPolicyWeight)` 起算，加上 `mainHistory / hDiv + cont1History / hDiv + cont2History / hDiv` 中可用的各项。每项整数除法都向零截断。威胁着的除数默认为 169，安静着为 316。满足反手条件时再加 `CounterMoveBonus`，最后将总分限制在 `[-30000, 30000]`。
   4. **1-ply + 2-ply 连续历史**（PR #50）：`cont1History[side][prev1][sq]` 与 `cont2History[side][prev2][sq]`（合计 ~405 KiB，驻留 L2），仅参与 `MovePicker` 排序，**不重复计入 LMR**。
 - **关键取舍**：
   - **为何放弃对手 `TH4` 精确线防交集（H4）？**  
@@ -146,7 +146,7 @@ flowchart LR
 
 - **代码位置**：`src/search.cpp:1025-1185`（`Worker::qsearch`）、`src/move.cpp:342-375`（`MovePicker::genVCFMove`）
 - **关键机制**：
-  - 入口轮询 `check_time()`，随后**所有 worker 立即检查 `threads.stop`** 并返回 `VALUE_ZERO`（PR #53，彻底消除低残时深 VCF 判负）；
+  - 主线程进入 `qsearch` 时调用 `check_time()`。该函数按计数器定期读钟（间隔 512 次调用），完成至少一层迭代后才按时限置位 `threads.stop`。所有 worker 在 `qsearch` 入口看到停止标志就返回 `VALUE_ZERO`，省去已超时后的强制应手递归（PR #53）。
   - `opT5` 强制防跳过 `staticEval`（PR #11），无 stand-pat；其余局面先查 TT 复用 `eval` 做 stand-pat；
   - `genVCFMove` 仅在对手上一手附近 `EXPAND_L4` 生成局部 `>= T4` 冲四着，非冲四安静着受 `qsearchQuietLimit = 4` 限制。
 - **关键取舍**：
@@ -177,7 +177,7 @@ flowchart LR
 - **关键机制**：
   1. **阶段相位曲线**（PR #47，留出集 LTC **`+40.77 Elo`**）：  
      $$\text{phaseScale}(\text{ply}) = 0.75 + \frac{0.80}{1 + \exp((\text{ply} - 52)/14)}$$
-     前期/中盘（0–50 步）分配更多时钟，深残局平滑收敛至加秒节奏；硬帽严格保留 20% 残时减去 `moveOverhead`（10ms）。
+     前期和中盘（0–50 步）分配更多时间，后期逐步降低目标用时。单手预算的硬上限为 `max(1 ms, 剩余时间 × 80% − MoveOverhead)`，默认 `MoveOverhead = 10 ms`。
   2. **迭代动态缩放**：`dynamicFactor = 1.20 * fallingEval * instability * reduction * effortScale`，结合跨手分数跌幅、最佳着变更频率、连续稳定深度和主着节点占比（`>88%` 提早收手）。
   3. **Swap1 开局**（PR #28）：第 1 手固定平衡点 `(7,1)`；边缘开局自动扩展候选框并将规范扩展区哈希混入根 Zobrist 键隔离 TT；第 2 手在完成至少 1 层搜索且 `score < 0` 时选择交换。
 - **关键取舍**：
@@ -234,9 +234,11 @@ flowchart LR
 | PR #40 (`468ba16`) | `[feature]` | 解锁有 `ttMove` 时的 RFP + `improving` 3/4 缩窗 + fail-soft | 留出集 LTC **`+25.34 ± 18.04 Elo`**（206 对） |
 | PR #41 (`0fbe3ed`) | `[feature]` | LMR 重搜涨跌自适应深度（±2 半层）与 `!cutNode` 翻转 | 留出集 LTC 通过 |
 | PR #42 (`8de83c5`) | `[feature]` | 非 PV 精确深度 TT 截断不限 `cutNode` | 留出集 LTC **`+19.3 Elo`** |
-| PR #46 (`757d418`→`b68d815`) | `[infra]` | 可审计早判和（`ply>=100, 8 步 |score|<=20 cp, 硬帽 140`） | 对局耗时省 26–30%，LTC 误判 0.29% |
+| PR #46 (`757d418`→`b68d815`) | `[infra]` | 第 100 手起，最近连续 8 手的精确评分都在 ±20 cp 内即可判和。硬上限为第 140 手，五连优先 | 对局耗时省 26–30%，LTC 误判 0.29% |
 
-### 第三阶段：系统化单线程攻坚（PR #47 – #55，累计留出集 LTC 净增益 > `+120 Elo`）
+### 第三阶段：单线程搜索与调参（PR #47 – #55）
+
+每行的 Elo 和误差区间均对应当次 PR 与其基线的对局。
 | PR / Commit | 类型 | 核心内容 | STC `[0,+20]` | 留出集 LTC |
 |---|---|---|---|---|
 | **PR #47** (`20c20c9`→`025b01e`) | `[feature]` | 步数相位曲线 `phaseScale(ply)` + 动态时间管理 | `+53.88 ± 32.02` (91p) | **`+40.77 ± 24.43 Elo`** (107p, `[0,+15]`) |
