@@ -62,7 +62,7 @@ python scripts\momoku_cluster.py worker `
 ```
 
 - `--preset auto`（默认）：Windows 自动选 `native`，Linux 自动选 `linux-native`。
-- `--local-bin label=/path/to/engine`：可直接映射预编译二进制或外部 UCI 引擎，跳过编译。
+- `--local-bin label=/path/to/engine`：仅用于显式外部引擎任务（建单时通过 `--base-sha256`/`--cand-sha256` 或锦标赛 `sha256=<64-hex>` / `sha256:<Platform/Arch>=<64-hex>` 绑定允许的二进制摘要）；**不会**覆盖 Git commit 锁定任务。
 
 ---
 
