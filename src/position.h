@@ -82,6 +82,8 @@ struct StateInfo {
 	Square move = Square::NONE;
 	Key key = 5211314;
 	Range range;
+	alignas(32) uint16_t candCol[16] = {};
+	alignas(32) uint16_t occCol[16] = {};
 };
 
 class Position {
@@ -101,7 +103,6 @@ class Position {
 	void and2Bits(PieceCode p, Square sq);
 
 	Piece content[BOARD_SIZE] = {};
-	uint8_t _cand[BOARD_SIZE] = {};
 
 	Unit units[BOARD_SIZE] = {};
 	MoveRestore* moveRestore;
@@ -175,7 +176,11 @@ class Position {
 			   100;
 	}
 	bool cand(Square sq) const {
-		return _cand[sq];
+		assert(!notin(sq));
+		return ((_st[_cntMove].candCol[sq.x()] >> sq.y()) & 1U) != 0;
+	}
+	const uint16_t* candCols() const {
+		return _st[_cntMove].candCol;
 	}
 	constexpr bool notin(Square sq) const {
 		int x = sq.x(), y = sq.y();

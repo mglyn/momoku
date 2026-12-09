@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 
 template <typename Comparator> void insertionSort(ExtMove* cur, ExtMove* end, Comparator comp) {
@@ -321,10 +322,17 @@ void MovePicker::genMove() {
 
 	else {
 		const bool useNnue = shouldUseNnuePolicy();
-		for (int i = st.range.x1; i <= st.range.x2; i++) {
-			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty && sq != ttMove) {
-					*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
+		const uint16_t* cols = pos.candCols();
+		if (st.range.x1 <= st.range.x2 && st.range.y1 <= st.range.y2) {
+			const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
+			for (int x = st.range.x1; x <= st.range.x2; ++x) {
+				uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
+				while (bits) {
+					const int y = std::countr_zero(bits);
+					bits &= bits - 1;
+					const Square sq(x, y);
+					if (sq != ttMove)
+						*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
 				}
 			}
 		}
