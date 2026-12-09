@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import platform
@@ -647,7 +649,7 @@ class ClusterUnitTests(unittest.TestCase):
         self.assertEqual(s_ext, hijack_sha)
         self.assertEqual(src_ext, f"external:cand:{hijack_sha[:12]}")
 
-    def test_effective_nnue_verification_blocks_override_and_cross_worker_drift(self) -> None:
+    def test_upfront_nnue_pinning_and_forbidding_nnuefile_override(self) -> None:
         w1_file = self.tmp_path / "weight_v1.bin.lz4"
         w2_file = self.tmp_path / "weight_v2.bin.lz4"
         w1_file.write_bytes(b"nnue-weight-v1-content")
@@ -655,15 +657,13 @@ class ClusterUnitTests(unittest.TestCase):
         w1_sha = mt.sha256_file(w1_file).lower()
         w2_sha = mt.sha256_file(w2_file).lower()
 
-        # 1. Job creation rejects NNUEFile=<internal> on a use_nnue=True job
+        # 1. Fishtest/OpenBench rule: NNUE job MUST pin nnue_sha256 at creation!
         with self.assertRaises(ValueError):
             self.store.create_sprt_job(
                 {
-                    "name": "nnue-override-internal",
+                    "name": "missing-nnue-sha",
                     "base_ref": COMMIT_A,
                     "cand_ref": COMMIT_B,
-                    "cand_opts": {"NNUEFile": "<internal>"},
-                    "nnue_sha256": w1_sha,
                     "mode": "movetime",
                     "openings": str(self.book),
                     "max_pairs": 2,
@@ -671,24 +671,30 @@ class ClusterUnitTests(unittest.TestCase):
                 }
             )
 
-        # 2. Worker post-merge check rejects cand_opts pointing to a different weight file
-        merged_cand = {"Threads": 1, "Hash": 32, "nnuefile": str(w2_file)}
-        with self.assertRaises(RuntimeError):
-            mc.resolve_effective_nnue_opts(
-                merged_cand,
-                use_nnue=True,
-                default_nnue_path=w1_file,
-                required_nnue_sha256=w1_sha,
-                context="cand_opts",
-            )
+        # 2. Forbid ANY NNUEFile override inside per-side UCI options (any casing, internal or file path)
+        for bad_opts in ({"NNUEFile": "<internal>"}, {"nnuefile": str(w2_file)}):
+            with self.assertRaises(ValueError):
+                self.store.create_sprt_job(
+                    {
+                        "name": "nnue-override-forbidden",
+                        "base_ref": COMMIT_A,
+                        "cand_ref": COMMIT_B,
+                        "cand_opts": bad_opts,
+                        "nnue_sha256": w1_sha,
+                        "mode": "movetime",
+                        "openings": str(self.book),
+                        "max_pairs": 2,
+                        "no_nnue": False,
+                    }
+                )
 
-        # 3. Coordinator rejects mismatched base/cand NNUE modes & digests AND pins
-        # effective_nnue_sha256 across workers even when --nnue-sha256 was omitted!
+        # 3. Coordinator pins w1_sha upfront: skips wrong-weight worker on claim AND rejects on submit!
         created = self.store.create_sprt_job(
             {
-                "name": "nnue-auto-pin",
+                "name": "nnue-upfront-pin",
                 "base_ref": COMMIT_A,
                 "cand_ref": COMMIT_B,
+                "nnue_sha256": w1_sha,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 4,
@@ -706,19 +712,18 @@ class ClusterUnitTests(unittest.TestCase):
                 jid,
                 [make_git_result(t0["task_idx"], t0["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=w1_sha, cand_nnue_mode="classical", cand_nnue_sha256=None)],
             )
-        # Valid NNUE result from w1 pins effective_nnue_sha256 = w1_sha
+        # Valid NNUE result matching pinned w1_sha succeeds
         ok = self.store.submit_results(
             "w1",
             jid,
             [make_git_result(t0["task_idx"], t0["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=w1_sha, cand_nnue_mode="nnue", cand_nnue_sha256=w1_sha)],
         )
         self.assertEqual(ok["accepted"], 1)
-        self.assertEqual(self.store.get_job_detail(jid)["config"]["effective_nnue_sha256"], w1_sha)
 
         # Worker w2 with a different weight w2_sha is skipped on claim AND rejected on submit!
         skip_claim = self.store.claim_tasks("w2", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w2_sha)
         self.assertIsNone(skip_claim["job"])
-        c2 = self.store.claim_tasks("w2", max_tasks=1, max_threads=1)  # legacy claim without capability filter
+        c2 = self.store.claim_tasks("w2", max_tasks=1, max_threads=1)
         t1 = c2["tasks"][0]
         with self.assertRaises(ValueError):
             self.store.submit_results(
@@ -726,6 +731,126 @@ class ClusterUnitTests(unittest.TestCase):
                 jid,
                 [make_git_result(t1["task_idx"], t1["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=w2_sha, cand_nnue_mode="nnue", cand_nnue_sha256=w2_sha)],
             )
+
+    def test_fault_takes_priority_over_sibling_bad_result_in_same_batch(self) -> None:
+        # Even if a mixed batch contains BOTH a bad/mismatched non-fault record AND a verified
+        # engine crash on another pair, the fault MUST take absolute priority and invalidate the job!
+        created = self.store.create_sprt_job(
+            {
+                "name": "fault-priority-mixed-batch",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "nnue_sha256": SHA_A,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 2,
+                "no_nnue": False,
+            }
+        )
+        jid = created["job_id"]
+        cl = self.store.claim_tasks("w1", max_tasks=2, max_threads=2, has_nnue=True, nnue_sha256=SHA_A)
+        t0, t1 = cl["tasks"][0], cl["tasks"][1]
+        resp = self.store.submit_results(
+            "w1",
+            jid,
+            [
+                make_git_result(t0["task_idx"], t0["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=SHA_B, cand_nnue_mode="nnue", cand_nnue_sha256=SHA_B),
+                {"task_idx": t1["task_idx"], "lease_epoch": t1["lease_epoch"], "fault": "engine segfault rc=-11"},
+            ],
+        )
+        self.assertEqual(resp["job_status"], "INVALID")
+        self.assertEqual(resp["accepted"], 1)
+        detail = self.store.get_job_detail(jid)
+        self.assertEqual(detail["status"], "INVALID")
+        self.assertIn("engine segfault rc=-11", detail["fault_reason"])
+
+    def test_schema_migration_from_legacy_task_leases_classifies_superseded_leases_as_expired(self) -> None:
+        # Reproduce upgrading a pre-c1b15db (4f393bd-style) SQLite DB where:
+        # - `task_leases` had NO `state` / `settled_at` columns
+        # - `jobs` had NO `draining_since` column
+        # - Pair 0 had epoch 1 (worker-A, expired/superseded) and epoch 2 (worker-B, done)
+        legacy_db = self.tmp_path / "legacy_4f393bd.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE workers (
+                worker_id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+                isa TEXT NOT NULL DEFAULT '', cpu_count INTEGER NOT NULL DEFAULT 1,
+                max_threads INTEGER NOT NULL DEFAULT 1, slots INTEGER NOT NULL DEFAULT 1,
+                busy_slots INTEGER NOT NULL DEFAULT 0, current_job_id TEXT, last_nps INTEGER NOT NULL DEFAULT 0,
+                pairs_done INTEGER NOT NULL DEFAULT 0, last_seen REAL NOT NULL, status TEXT NOT NULL DEFAULT 'online'
+            );
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0, required_threads INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL, started_at REAL, finished_at REAL,
+                config_json TEXT NOT NULL, summary_json TEXT NOT NULL, fault_reason TEXT, pending_decision TEXT
+            );
+            CREATE TABLE tasks (
+                job_id TEXT NOT NULL, task_idx INTEGER NOT NULL, matchup_id INTEGER NOT NULL DEFAULT 0,
+                pair_idx INTEGER NOT NULL, opening_id TEXT NOT NULL, opening_moves_json TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending', lease_worker TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0,
+                lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0, result_json TEXT, completed_at REAL,
+                PRIMARY KEY (job_id, task_idx)
+            );
+            CREATE TABLE job_trajectory (
+                job_id TEXT NOT NULL, prefix_pairs INTEGER NOT NULL, llr REAL NOT NULL, elo REAL NOT NULL,
+                elo_err95 REAL NOT NULL, PRIMARY KEY (job_id, prefix_pairs)
+            );
+            CREATE TABLE task_leases (
+                job_id TEXT NOT NULL, task_idx INTEGER NOT NULL, lease_epoch INTEGER NOT NULL,
+                worker_id TEXT NOT NULL, issued_at REAL NOT NULL,
+                PRIMARY KEY (job_id, task_idx, lease_epoch)
+            );
+            """
+        )
+        old_ts = time.time() - 5000.0
+        cfg = {
+            "base_kind": "git", "base_ref": COMMIT_A, "base_commit": COMMIT_A, "base_allowed_sha256": None,
+            "cand_kind": "git", "cand_ref": COMMIT_B, "cand_commit": COMMIT_B, "cand_allowed_sha256": None,
+            "use_nnue": False, "nnue_sha256": None, "lease_ttl_s": 30.0, "max_pairs": 1, "min_pairs": 1,
+            "mode": "movetime", "movetime": 50, "elo0": 0.0, "elo1": 20.0, "alpha": 0.05, "beta": 0.05,
+        }
+        summary = {"sprt": {"pairs": 1, "status": "H1_ACCEPTED"}, "prefix_pairs": 1, "prefix_frozen": True}
+        for jid in ("job-mig-reconcile", "job-mig-timeout"):
+            conn.execute(
+                "INSERT INTO jobs VALUES (?, ?, 'sprt', 'draining', 0, 1, ?, ?, NULL, ?, ?, NULL, 'H1_ACCEPTED')",
+                (jid, jid, old_ts, old_ts, json.dumps(cfg), json.dumps(summary)),
+            )
+            conn.execute(
+                "INSERT INTO tasks VALUES (?, 0, 0, 0, 'op_0', '[\"7,7\"]', 'done', 'worker-B', 2, NULL, 2, '{}', ?)",
+                (jid, old_ts + 10.0),
+            )
+            conn.execute("INSERT INTO task_leases VALUES (?, 0, 1, 'worker-A', ?)", (jid, old_ts))
+            conn.execute("INSERT INTO task_leases VALUES (?, 0, 2, 'worker-B', ?)", (jid, old_ts + 5.0))
+        conn.commit()
+        conn.close()
+
+        # Open with upgraded ClusterStore -> migration MUST mark epoch 1 'expired', epoch 2 'settled',
+        # and backfill `draining_since`!
+        migrated = mc.ClusterStore(legacy_db)
+        try:
+            st1 = migrated.conn.execute(
+                "SELECT state FROM task_leases WHERE job_id='job-mig-reconcile' AND lease_epoch=1"
+            ).fetchone()["state"]
+            st2 = migrated.conn.execute(
+                "SELECT state FROM task_leases WHERE job_id='job-mig-reconcile' AND lease_epoch=2"
+            ).fetchone()["state"]
+            self.assertEqual(st1, "expired")
+            self.assertEqual(st2, "settled")
+
+            # 1. Clean late reconciliation by worker-A settles epoch 1 -> job finalizes to H1_ACCEPTED!
+            r_rec = migrated.submit_results(
+                "worker-A", "job-mig-reconcile", [make_git_result(0, 1, pair_bin=2, wins=0, draws=2, losses=0)]
+            )
+            self.assertEqual(r_rec["job_status"], "H1_ACCEPTED")
+
+            # 2. Unreconciled job past draining_since + lease_ttl transitions cleanly to INVALID!
+            _ = migrated.get_overview()
+            self.assertEqual(migrated.get_job_detail("job-mig-timeout")["status"], "INVALID")
+        finally:
+            migrated.close()
 
     def test_worker_skips_incompatible_nnue_job_and_runs_queued_classical_job(self) -> None:
         nnue_job = self.store.create_sprt_job(
@@ -1387,201 +1512,172 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                 self.assertEqual(r_late["job_status"], "H1_ACCEPTED")
                 self.assertEqual(self.store.get_job_detail(jid)["status"], "H1_ACCEPTED")
 
-    def test_nnue_pin_at_first_claim_and_409_conflict_requeues_cleanly(self) -> None:
-        w1 = self.tmp_path / "nnue_w1.bin.lz4"
-        w2 = self.tmp_path / "nnue_w2.bin.lz4"
-        w1.write_bytes(b"weight-one")
-        w2.write_bytes(b"weight-two")
-        w1_sha = mt.sha256_file(w1).lower()
-        w2_sha = mt.sha256_file(w2).lower()
+    def test_setup_backoff_expires_and_worker_resumes_job_cleanly(self) -> None:
+        # Verify temporary setup backoff (`_job_skip_until`) does NOT poison `_cancel_jobs`:
+        # once backoff expires and the worker has the right weight, it claims & plays the job!
+        w_good = self.tmp_path / "good_weight.bin.lz4"
+        w_good.write_bytes(b"good-weight-content")
+        good_sha = mt.sha256_file(w_good).lower()
+        dummy_bin = self.tmp_path / ("dummy_bk.exe" if sys.platform == "win32" else "dummy_bk")
+        dummy_bin.write_bytes(b"mock-backoff-engine")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
 
-        # 1. Atomic pin on first claim prevents worker B (w2) from ever claiming a conflicting task!
-        j1 = self.store.create_sprt_job(
-            {
-                "name": "atomic-claim-pin",
-                "base_ref": COMMIT_A,
-                "cand_ref": COMMIT_B,
-                "mode": "movetime",
-                "openings": str(self.book),
-                "max_pairs": 4,
-                "batch_size": 1,
-                "no_nnue": False,
-            }
-        )
-        jid1 = j1["job_id"]
-        cl_a = self.store.claim_tasks("wA", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w1_sha)
-        self.assertIsNotNone(cl_a["job"])
-        self.assertEqual(self.store.get_job_detail(jid1)["config"]["effective_nnue_sha256"], w1_sha)
-        cl_b = self.store.claim_tasks("wB", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w2_sha)
-        self.assertIsNone(cl_b["job"])
-        self.store.cancel_job(jid1)
-
-        # 2. Even if two workers somehow claimed before pin (e.g. legacy unfiltered claim),
-        #    submitting conflicting weight gets HTTP 409, requeues the task, and worker B
-        #    clears its spool & stops renewing instead of livelocking!
-        j2 = mc.http_json(
+        out = mc.http_json(
             self.url,
             "/api/jobs",
             "POST",
             {
                 "kind": "sprt",
-                "name": "conflict-409-requeue",
+                "name": "backoff-resume",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "nnue_sha256": good_sha,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(self.book),
+                "min_pairs": 10,
+                "max_pairs": 2,
+                "batch_size": 1,
+                "no_nnue": False,
+                "no_tc_scaling": False,
+            },
+            token=self.token,
+        )
+        jid = out["job_id"]
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--name", "node-recover",
+                "--work-dir", str(self.tmp_path / "work_recover"),
+                "--nnue", str(w_good),
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--max-loops", "3",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+        # Simulate temporary backoff recorded from an earlier transient setup error
+        worker._job_skip_until[jid] = time.monotonic() - 1.0
+
+        probed_paths: list[Path | None] = []
+        played_count = 0
+        orig_probe = mt.measure_concurrent_nps
+        orig_play = mt.play_opening_pair
+
+        def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 14) -> dict[str, object]:
+            probed_paths.append(nnue_path)
+            return {"median_nps": 400000, "nnue_info": "(AVX2)"}
+
+        def spy_play(**kwargs: object) -> dict[str, object]:
+            nonlocal played_count
+            played_count += 1
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
+                "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
+                "pair_bin": 2,
+                "cand_wins": 0,
+                "draws": 2,
+                "cand_losses": 0,
+                "game_cand_black": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+                "game_cand_white": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
+            }
+
+        mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
+        mt.play_opening_pair = spy_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        self.assertEqual(played_count, 2)
+        self.assertEqual(len(probed_paths), 1)
+        self.assertEqual(probed_paths[0].resolve(), w_good.resolve())  # type: ignore[union-attr]
+        self.assertEqual(self.store.get_job_detail(jid)["status"], "INCONCLUSIVE")
+
+    def test_legacy_flat_spool_warns_and_adopts_explicitly(self) -> None:
+        # Reproduce upgrading a pre-isolation worker that left flat `pending_submits/*.json`
+        # without `server_url`. Must warn loudly without silently sending to wrong server,
+        # and recover cleanly when `--adopt-legacy-spool` is explicitly passed!
+        created = self.store.create_sprt_job(
+            {
+                "name": "legacy-spool-target",
                 "base_ref": COMMIT_A,
                 "cand_ref": COMMIT_B,
                 "mode": "movetime",
                 "openings": str(self.book),
                 "max_pairs": 2,
-                "batch_size": 1,
-                "no_nnue": False,
-            },
-            token=self.token,
+                "no_nnue": True,
+            }
         )
-        jid2 = j2["job_id"]
-        # Legacy unfiltered claims (no nnue_sha256 sent) so both A and B hold open leases
-        c_a = self.store.claim_tasks("wA-legacy", max_tasks=1, max_threads=1)
-        c_b = self.store.claim_tasks("wB-legacy", max_tasks=1, max_threads=1)
-        t_a, t_b = c_a["tasks"][0], c_b["tasks"][0]
-        # A submits first -> pins w1_sha
-        ok_a = self.store.submit_results(
-            "wA-legacy",
-            jid2,
-            [make_git_result(t_a["task_idx"], t_a["lease_epoch"], base_nnue_mode="nnue", base_nnue_sha256=w1_sha, cand_nnue_mode="nnue", cand_nnue_sha256=w1_sha)],
-        )
-        self.assertEqual(ok_a["accepted"], 1)
+        jid = created["job_id"]
+        cl = self.store.claim_tasks("legacy-w1", max_tasks=1, max_threads=1)
+        t0 = cl["tasks"][0]
 
-        # Worker B attempts to flush its spooled w2_sha result over HTTP -> gets 409, drops spool,
-        # clears _active_tasks, and Coordinator requeues task 1 back to 'pending' for A!
-        args_b = mc.build_parser().parse_args(
+        work_dir = self.tmp_path / "legacy_work"
+        flat_dir = work_dir / "pending_submits"
+        flat_dir.mkdir(parents=True)
+        legacy_file = flat_dir / f"{jid}__0__e{t0['lease_epoch']}.json"
+        legacy_file.write_text(
+            json.dumps({
+                "job_id": jid,
+                "worker_id": "legacy-w1",
+                "result": {"task_idx": 0, "lease_epoch": t0["lease_epoch"], "fault": "legacy crash"},
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. Without --adopt-legacy-spool: prints clear warning to stderr and does NOT touch/send file!
+        buf = io.StringIO()
+        args_warn = mc.build_parser().parse_args(
             [
                 "worker",
                 "--server", self.url,
                 "--token", self.token,
-                "--worker-id", "wB-legacy",
-                "--work-dir", str(self.tmp_path / "work_409"),
-                "--nnue", str(w2),
+                "--work-dir", str(work_dir),
+                "--nnue", "<internal>",
                 "--max-threads", "1",
                 "--slots", "1",
             ]
         )
-        worker_b = mc.ClusterWorker(args_b)
-        res_b = make_git_result(
-            t_b["task_idx"], t_b["lease_epoch"],
-            base_nnue_mode="nnue", base_nnue_sha256=w2_sha,
-            cand_nnue_mode="nnue", cand_nnue_sha256=w2_sha,
+        with contextlib.redirect_stderr(buf):
+            w_warn = mc.ClusterWorker(args_warn)
+        self.assertIn("legacy un-scoped spool file", buf.getvalue())
+        self.assertIn("--adopt-legacy-spool", buf.getvalue())
+        self.assertTrue(legacy_file.is_file())
+        self.assertTrue(w_warn._drain_pending_spool(retries=0))
+        self.assertEqual(self.store.get_job_detail(jid)["status"], "running")
+
+        # 2. With --adopt-legacy-spool: explicitly adopts onto self.url & retransmits fault -> INVALID!
+        args_adopt = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--work-dir", str(work_dir),
+                "--nnue", "<internal>",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--adopt-legacy-spool",
+            ]
         )
-        worker_b._save_pending_result(jid2, res_b)
-        self.assertTrue(worker_b._drain_pending_spool(retries=0))
-        self.assertEqual(list(worker_b.pending_dir.glob("*.json")), [])
-        with worker_b._state_lock:
-            self.assertEqual(len(worker_b._active_tasks), 0)
-            self.assertIn(jid2, worker_b._job_skip_until)
-
-        # Task 1 MUST now be 'pending' and immediately claimable by worker A!
-        cl_a2 = self.store.claim_tasks("wA-legacy", max_tasks=1, max_threads=1, has_nnue=True, nnue_sha256=w1_sha)
-        self.assertIsNotNone(cl_a2["job"])
-        self.assertEqual(cl_a2["tasks"][0]["task_idx"], t_b["task_idx"])
-
-    def test_explicit_nnue_override_claims_all_batches_and_probes_actual_weight(self) -> None:
-        w_default = self.tmp_path / "default_A.bin.lz4"
-        w_explicit = self.tmp_path / "explicit_B.bin.lz4"
-        w_default.write_bytes(b"default-weight-A")
-        w_explicit.write_bytes(b"explicit-weight-B")
-        sha_b = mt.sha256_file(w_explicit).lower()
-
-        dummy_bin = self.tmp_path / ("dummy_exp.exe" if sys.platform == "win32" else "dummy_exp")
-        dummy_bin.write_bytes(b"mock-explicit-nnue-engine")
-        dummy_sha = mt.sha256_file(dummy_bin)
-        my_plat = f"{platform.system()}/{platform.machine()}"
-
-        # Test BOTH preset nnue_sha256=sha_b AND omitted nnue_sha256 across 2 separate single-pair batches!
-        for preset_sha in (None, sha_b):
-            out = mc.http_json(
-                self.url,
-                "/api/jobs",
-                "POST",
-                {
-                    "kind": "sprt",
-                    "name": f"explicit-nnue-{preset_sha is not None}",
-                    "base_kind": "external",
-                    "base_ref": "base",
-                    "base_allowed_sha256": {my_plat: dummy_sha},
-                    "cand_kind": "external",
-                    "cand_ref": "cand",
-                    "cand_allowed_sha256": {my_plat: dummy_sha},
-                    "base_opts": {"NNUEFile": str(w_explicit)},
-                    "cand_opts": {"NNUEFile": str(w_explicit)},
-                    "nnue_sha256": preset_sha,
-                    "mode": "clock",
-                    "tc": "10+0.1",
-                    "openings": str(self.book),
-                    "min_pairs": 10,
-                    "max_pairs": 2,
-                    "batch_size": 1,
-                    "no_nnue": False,
-                    "no_tc_scaling": False,
-                },
-                token=self.token,
-            )
-            jid = out["job_id"]
-            args = mc.build_parser().parse_args(
-                [
-                    "worker",
-                    "--server", self.url,
-                    "--token", self.token,
-                    "--name", "node-default-A",
-                    "--work-dir", str(self.tmp_path / f"work_exp_{preset_sha is not None}"),
-                    "--nnue", str(w_default),
-                    "--local-bin", f"base={dummy_bin}",
-                    "--local-bin", f"cand={dummy_bin}",
-                    "--max-threads", "1",
-                    "--slots", "1",
-                    "--poll", "0.02",
-                    "--max-loops", "4",
-                ]
-            )
-            worker = mc.ClusterWorker(args)
-            probed_nnue_paths: list[Path | None] = []
-            played_nnue_files: list[tuple[str, str]] = []
-            orig_probe = mt.measure_concurrent_nps
-            orig_play = mt.play_opening_pair
-
-            def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 14) -> dict[str, object]:
-                probed_nnue_paths.append(nnue_path)
-                return {"median_nps": 400000, "nnue_info": "(AVX2)"}
-
-            def spy_play(**kwargs: object) -> dict[str, object]:
-                played_nnue_files.append((str(kwargs["base_opts"]["NNUEFile"]), str(kwargs["cand_opts"]["NNUEFile"])))  # type: ignore[index]
-                return {
-                    "pair_idx": kwargs["pair_idx"],
-                    "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
-                    "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
-                    "pair_bin": 2,
-                    "cand_wins": 0,
-                    "draws": 2,
-                    "cand_losses": 0,
-                    "game_cand_black": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
-                    "game_cand_white": {"winner": None, "end": "draw_adj", "forfeit": None, "plies": 100, "search": []},
-                }
-
-            mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
-            mt.play_opening_pair = spy_play  # type: ignore[assignment]
-            try:
-                worker.run()
-            finally:
-                mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
-                mt.play_opening_pair = orig_play  # type: ignore[assignment]
-
-            detail = self.store.get_job_detail(jid)
-            self.assertEqual(detail["done_tasks"], 2)
-            self.assertEqual(detail["status"], "INCONCLUSIVE")
-            self.assertEqual(detail["config"]["effective_nnue_sha256"], sha_b)
-            # Clock probe MUST have received explicit weight B (NOT default weight A)!
-            self.assertEqual(len(probed_nnue_paths), 1)
-            self.assertEqual(probed_nnue_paths[0].resolve(), w_explicit.resolve())  # type: ignore[union-attr]
-            self.assertEqual(len(played_nnue_files), 2)
-            for bf, cf in played_nnue_files:
-                self.assertEqual(Path(bf).resolve(), w_explicit.resolve())
-                self.assertEqual(Path(cf).resolve(), w_explicit.resolve())
+        w_adopt = mc.ClusterWorker(args_adopt)
+        self.assertFalse(legacy_file.is_file())
+        self.assertTrue(w_adopt._drain_pending_spool(retries=0))
+        detail = self.store.get_job_detail(jid)
+        self.assertEqual(detail["status"], "INVALID")
+        self.assertIn("legacy crash", detail["fault_reason"])
 
     def test_pending_spool_isolated_per_coordinator_url(self) -> None:
         shared_work_dir = self.tmp_path / "shared_work"
