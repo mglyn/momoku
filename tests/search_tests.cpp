@@ -53,11 +53,54 @@ class EngineTestAccess {
 			Worker* worker = engine.threads.main_thread()->worker.get();
 			worker->qnodes = 0;
 			worker->params = SearchParams{};
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
 			result = worker->qsearch(PV, position, ss, alpha, beta);
 			testData[qn] = worker->qnodes;
 		});
 		engine.threads.wait_on_thread(0);
 		return result;
+	}
+
+	static bool qsearch_aborts_when_time_expired(Engine& engine, const std::vector<Square>& moves) {
+		engine.search_clear();
+
+		bool stopped = false;
+		engine.threads.run_on_thread(0, [&] {
+			Position position(RULE_BOARD_SIZE);
+			for (Square move : moves)
+				position.make_move(move);
+
+			constexpr int STACK_PREFIX = 7;
+			constexpr int STACK_SUFFIX = 2;
+			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			Stack* ss = stack.data() + STACK_PREFIX;
+			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
+				(ss + ply)->ply = ply;
+				(ss + ply)->pv = (ss + ply)->pvStorage.data();
+			}
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->qnodes = 0;
+			worker->params = SearchParams{};
+			worker->limits = LimitsType{};
+			worker->limits.movetime = 1;
+			worker->limits.startTime = now() - 100;
+			worker->completedDepth = 1;
+			worker->main_manager()->tm.init(worker->limits, position.side_to_move(), worker->params,
+											position.cntMove());
+			worker->main_manager()->callsCnt = 1;
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
+
+			const Value value = worker->qsearch(NonPV, position, ss, 0, 1);
+			stopped = value == VALUE_ZERO && worker->qnodes == 1 && engine.threads.stop.load() &&
+					  engine.threads.abortedSearch.load();
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
+		});
+		engine.threads.wait_on_thread(0);
+		return stopped;
 	}
 
 	static bool tt_hits(Engine& engine, Key key) {
@@ -638,6 +681,14 @@ void test_qsearch_terminal_and_forcing_paths(SearchHarness& harness) {
 	check(testData[qn] >= 2, "qsearch did not search the required single-T5 defense");
 }
 
+void test_qsearch_respects_time_limit(SearchHarness& harness) {
+	const std::vector<Square> singleDefense{
+		Square(0, 7), Square(14, 0), Square(1, 7), Square(14, 1), Square(2, 7), Square(14, 2), Square(3, 7),
+	};
+	check(EngineTestAccess::qsearch_aborts_when_time_expired(harness.raw_engine(), singleDefense),
+		  "qsearch did not invoke check_time() and abort after movetime expired");
+}
+
 void test_qsearch_four_counterthreats(SearchHarness& harness) {
 	auto checkCounter = [&](const std::vector<Square>& moves, FType counter, std::string_view failure) {
 		Position pos(RULE_BOARD_SIZE);
@@ -1139,6 +1190,7 @@ int main(int argc, char** argv) {
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
+		run_test("qsearch_respects_time_limit", [&] { test_qsearch_respects_time_limit(harness); });
 		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
