@@ -1,0 +1,457 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!-- Momoku Cluster Dashboard: live multi-node SPRT & Tournament monitor (same visual language as match_report_template.html). -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Momoku Cluster · 分布式评测与锦标赛看板</title>
+<style>
+:root { color-scheme: dark; font-family: ui-sans-serif, "Microsoft YaHei", sans-serif; background:#11151d; color:#e8edf6; }
+* { box-sizing:border-box } body { margin:0 }
+header { min-height:70px; padding:12px max(20px, calc((100vw - 1480px)/2)); background:#192331; display:flex; justify-content:space-between; align-items:center; gap:16px; border-bottom:1px solid #314052; flex-wrap:wrap }
+h1,h2,h3,p { margin:0 } h1 { font-size:1.32rem } h2 { font-size:1.02rem; margin-bottom:12px; display:flex; justify-content:space-between; align-items:center; gap:8px } h3 { font-size:.9rem; margin:14px 0 6px; color:#b9cbe0 }
+small,.hint { color:#93a7bd; font-size:.82rem }
+main { max-width:1480px; margin:auto; padding:18px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+.card { min-width:0; padding:16px; background:#18212c; border:1px solid #2d3c4e; border-radius:10px }
+.wide { grid-column:1/-1 } .hidden { display:none !important }
+.hdr-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+button { cursor:pointer; color:#eff8ff; background:#2563b9; border:0; border-radius:6px; padding:6px 11px; font-weight:600; font:inherit; font-size:.84rem }
+button:hover { background:#3577d4 } button.ghost { background:#22324a } button.ghost:hover { background:#2d4466 }
+button.danger { background:#7f1d1d } button.danger:hover { background:#991b1b }
+button.sm { padding:3px 8px; font-size:.76rem }
+input, select { background:#111824; color:#e8edf6; border:1px solid #314052; border-radius:6px; padding:5px 8px; font:inherit; font-size:.84rem }
+table { width:100%; border-collapse:collapse; font-size:.84rem }
+th,td { padding:7px 6px; border-bottom:1px solid #2d3c4e; text-align:left; vertical-align:middle }
+th { color:#9bb9d9; font-weight:600; white-space:nowrap }
+tbody tr.clickable { cursor:pointer } tbody tr.clickable:hover { background:#202d3b } tbody tr.sel { background:#24364d }
+code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:.79rem; color:#a9d1ff; word-break:break-all }
+.badge { display:inline-block; padding:4px 10px; border-radius:999px; font-weight:700; font-size:.78rem; white-space:nowrap }
+.st-H1_ACCEPTED, .st-COMPLETED, .st-online { background:#14532d; color:#86efac }
+.st-INVALID, .st-H0_REJECTED, .st-FAILED, .st-offline { background:#5b1a1a; color:#fca5a5 }
+.st-INCONCLUSIVE, .st-CANCELLED, .st-queued, .st-stale { background:#4a3a10; color:#fcd34d }
+.st-running, .st-busy { background:#1e3a5f; color:#93c5fd }
+.tiles { display:flex; gap:12px; flex-wrap:wrap }
+.tile { background:#203248; border-radius:8px; padding:11px 13px; display:grid; gap:4px; min-width:148px; flex:1 }
+.tile strong { color:#81dfb0; font-size:1.3rem } .tile.neg strong { color:#fca5a5 } .tile.warn strong { color:#fcd34d }
+.gauge { position:relative; height:10px; border-radius:5px; background:linear-gradient(90deg,#7f1d1d,#334155 50%,#14532d); margin-top:4px }
+.gauge i { position:absolute; top:-4px; width:4px; height:18px; background:#fff; border-radius:2px; transform:translateX(-50%) }
+.prog { width:100%; min-width:80px; height:7px; background:#233246; border-radius:4px; overflow:hidden; margin-top:3px }
+.prog i { display:block; height:100%; background:#3b82f6 }
+.chart svg { width:100%; height:auto; display:block }
+.chart text { fill:#93a7bd; font-size:11px } .chart .axis { stroke:#3a4d62 } .chart .grid { stroke:#25344a }
+.bars { display:grid; gap:6px }
+.bar { display:grid; grid-template-columns:64px 1fr 116px; gap:8px; align-items:center; font-size:.84rem; white-space:nowrap }
+.bar span.fill { display:block; height:16px; border-radius:4px; background:#3577d4 }
+.pill { display:inline-block; min-width:48px; text-align:center; padding:2px 7px; border-radius:999px; font-size:.76rem; font-weight:700 }
+.b0 { background:#5b1a1a; color:#fca5a5 } .b1 { background:#4a2a14; color:#fdba74 } .b2 { background:#334155; color:#cbd5e1 } .b3 { background:#1e4a33; color:#86efac } .b4 { background:#14532d; color:#4ade80 }
+.legend { display:flex; gap:14px; flex-wrap:wrap; font-size:.79rem; color:#93a7bd; margin-top:6px }
+.legend i { display:inline-block; width:12px; height:3px; margin-right:4px; vertical-align:middle }
+.xtable td, .xtable th { text-align:center; border:1px solid #263547 }
+.xtable td.self { background:#121a24; color:#5a6d82 }
+.xtable td.pos { background:#143825; color:#86efac }
+.xtable td.neg { background:#3f1919; color:#fca5a5 }
+.xtable td.even { background:#223041; color:#cbd5e1 }
+.scroll-x { overflow-x:auto }
+.scroll-y { max-height:360px; overflow-y:auto }
+.empty { color:#93a7bd; padding:18px 0; text-align:center; font-size:.88rem }
+@media(max-width:920px) { main { grid-template-columns:1fr; padding:10px } .wide { grid-column:auto } header { padding:12px } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <small>MOMOKU / DISTRIBUTED COMPUTE CLUSTER</small>
+    <h1>Momoku 多节点评测与锦标赛看板</h1>
+    <p id="hdr-sub" class="hint">正在连接调度中心...</p>
+  </div>
+  <div class="hdr-right">
+    <span id="conn-badge" class="badge st-running">连接中</span>
+    <button id="btn-refresh" class="ghost" type="button">立即刷新</button>
+    <button id="btn-live" class="ghost" type="button">暂停自动刷新</button>
+    <button id="btn-token" class="ghost" type="button">设置 Token</button>
+  </div>
+</header>
+
+<main>
+  <section class="card wide">
+    <h2>集群实时总览 <small id="updated-at"></small></h2>
+    <div id="cluster-tiles" class="tiles"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>任务队列与历史 <small id="jobs-count"></small></h2>
+    <div class="scroll-x scroll-y">
+      <table id="jobs-table">
+        <thead>
+          <tr><th>ID</th><th>任务名称</th><th>类型</th><th>模式 / 时控 / 线程</th><th>进度</th><th>实时结论</th><th>状态</th><th>操作</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Selected Job Detail: SPRT View -->
+  <section id="sprt-summary-card" class="card wide hidden">
+    <h2><span id="sprt-title">SPRT 详情</span><span id="sprt-badge" class="badge"></span></h2>
+    <p id="sprt-sub" class="hint" style="margin-bottom:12px"></p>
+    <div id="sprt-tiles" class="tiles"></div>
+    <p id="sprt-fault" class="hint hidden" style="color:#fca5a5;margin-top:10px"></p>
+  </section>
+  <section id="sprt-llr-card" class="card hidden">
+    <h2>LLR 实时轨迹（连续前缀）</h2>
+    <div id="sprt-llr-chart" class="chart"></div>
+    <div class="legend"><span><i style="background:#60a5fa"></i>LLR</span><span><i style="background:#4ade80"></i>上界 H1</span><span><i style="background:#f87171"></i>下界 H0</span></div>
+  </section>
+  <section id="sprt-elo-card" class="card hidden">
+    <h2>Elo ± 95% CI 收敛</h2>
+    <div id="sprt-elo-chart" class="chart"></div>
+    <div class="legend"><span><i style="background:#81dfb0"></i>Elo</span><span><i style="background:#81dfb055;height:8px"></i>95% CI</span><span><i style="background:#fbbf24"></i>[elo0, elo1]</span></div>
+  </section>
+  <section id="sprt-ptnml-card" class="card hidden">
+    <h2>Pentanomial 分布</h2>
+    <div id="sprt-ptnml"></div>
+  </section>
+  <section id="sprt-meta-card" class="card hidden">
+    <h2>任务配置与节点贡献</h2>
+    <div id="sprt-meta"></div>
+  </section>
+
+  <!-- Selected Job Detail: Tournament View -->
+  <section id="tour-summary-card" class="card wide hidden">
+    <h2><span id="tour-title">锦标赛详情</span><span id="tour-badge" class="badge"></span></h2>
+    <p id="tour-sub" class="hint" style="margin-bottom:12px"></p>
+    <div id="tour-tiles" class="tiles"></div>
+  </section>
+  <section id="tour-rank-card" class="card wide hidden">
+    <h2>Bradley-Terry Elo 实时排行榜 <small>（以首项为 0.0 基准）</small></h2>
+    <div class="scroll-x" id="tour-rankings"></div>
+  </section>
+  <section id="tour-cross-card" class="card wide hidden">
+    <h2>对阵交叉胜率矩阵 <small>（行 vs 列：得分% · W/D/L）</small></h2>
+    <div class="scroll-x" id="tour-crosstable"></div>
+  </section>
+  <section id="tour-matchups-card" class="card wide hidden">
+    <h2>分对阵进度与 Pentanomial 明细</h2>
+    <div class="scroll-x" id="tour-matchups"></div>
+  </section>
+
+  <!-- Online Workers -->
+  <section class="card wide">
+    <h2>在线算力节点 <small id="workers-count"></small></h2>
+    <div class="scroll-x">
+      <table id="workers-table">
+        <thead>
+          <tr><th>节点名</th><th>平台 / 架构 / ISA</th><th>活跃槽 / 核数</th><th>实测单核 NPS</th><th>当前任务</th><th>累计对数</th><th>心跳</th><th>状态</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (v, d=2, sign=false) => v == null || Number.isNaN(Number(v)) ? '—' : (sign && Number(v) > 0 ? '+' : '') + Number(v).toFixed(d);
+const BIN = ['LL','LD','WL/DD','WD','WW'];
+const STATUS_CN = {
+  queued:'排队中', running:'进行中', H1_ACCEPTED:'通过 · H1', H0_REJECTED:'否决 · H0',
+  INCONCLUSIVE:'未决', INVALID:'无效 · 故障', COMPLETED:'已完成', CANCELLED:'已取消',
+  online:'空闲在线', busy:'计算中', stale:'心跳超时', offline:'离线'
+};
+
+let selectedJobId = sessionStorage.getItem('momoku-cluster-job') || null;
+let livePaused = false;
+let pollTimer = null;
+
+function getToken() { return localStorage.getItem('momoku-cluster-token') || ''; }
+$('btn-token').onclick = () => {
+  const cur = getToken();
+  const next = prompt('输入调度中心 Bearer Token（仅取消任务等写操作需要，留空清除）：', cur);
+  if (next !== null) localStorage.setItem('momoku-cluster-token', next.trim());
+};
+$('btn-live').onclick = () => {
+  livePaused = !livePaused;
+  $('btn-live').textContent = livePaused ? '恢复自动刷新' : '暂停自动刷新';
+  if (!livePaused) refreshAll(); else clearTimeout(pollTimer);
+};
+$('btn-refresh').onclick = () => refreshAll();
+
+async function apiFetch(url, opts={}) {
+  const headers = Object.assign({'Accept':'application/json'}, opts.headers || {});
+  const tok = getToken();
+  if (tok && opts.method && opts.method !== 'GET') headers['Authorization'] = `Bearer ${tok}`;
+  const res = await fetch(url, Object.assign({}, opts, {headers}));
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
+/* ---------- generic SVG chart (aligned with match_report_template.html) ---------- */
+function drawChart(el, o) {
+  const W = Math.max(320, Math.min(640, el.clientWidth || 620)), H = o.height || 230, L = 48, R = 14, T = 10, B = 26;
+  const x0 = o.xMin || 0, xs = Math.max(x0 + 1, o.xMax || 1), y0 = o.yMin, y1 = o.yMax;
+  const X = x => L + (x - x0) / Math.max(1e-9, xs - x0) * (W - L - R);
+  const Y = y => T + (1 - (y - y0) / Math.max(1e-9, y1 - y0)) * (H - T - B);
+  let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  for (const t of o.yTicks || []) s += `<line class="grid" x1="${L}" x2="${W-R}" y1="${Y(t.v)}" y2="${Y(t.v)}"/><text x="${L-6}" y="${Y(t.v)+4}" text-anchor="end">${t.label}</text>`;
+  const xt = o.xTicks || 5;
+  for (let i = 0; i <= xt; i++) { const v = Math.round(x0 + (xs - x0) * i / xt); s += `<text x="${X(v)}" y="${H-8}" text-anchor="middle">${v}</text>`; }
+  s += `<line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H-B}"/><line class="axis" x1="${L}" x2="${W-R}" y1="${H-B}" y2="${H-B}"/>`;
+  for (const b of o.bands || []) { if (!b.pts.length) continue; const up = b.pts.map(p => `${X(p[0])},${Y(p[2])}`), dn = b.pts.slice().reverse().map(p => `${X(p[0])},${Y(p[1])}`); s += `<polygon points="${up.concat(dn).join(' ')}" fill="${b.color}" stroke="none"/>`; }
+  for (const h of o.hlines || []) s += `<line x1="${L}" x2="${W-R}" y1="${Y(h.v)}" y2="${Y(h.v)}" stroke="${h.color}" stroke-width="1.5" ${h.dash ? 'stroke-dasharray="5 4"' : ''}/>${h.label ? `<text x="${W-R-4}" y="${Y(h.v)-4}" text-anchor="end" style="fill:${h.color}">${h.label}</text>` : ''}`;
+  for (const ln of o.lines || []) if (ln.pts.length) s += `<polyline points="${ln.pts.map(p => `${X(p[0])},${Y(p[1])}`).join(' ')}" fill="none" stroke="${ln.color}" stroke-width="2"/>`;
+  el.innerHTML = s + '</svg>';
+}
+function niceTicks(lo, hi, n=5) {
+  const span = Math.max(1e-6, hi - lo), raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(st => st >= raw) || raw;
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+  return out;
+}
+function ageStr(sec) {
+  if (sec == null) return '—';
+  if (sec < 60) return `${Math.round(sec)}s 前`;
+  if (sec < 3600) return `${Math.floor(sec/60)}m 前`;
+  return `${Math.floor(sec/3600)}h 前`;
+}
+
+function renderOverview(ov) {
+  $('hdr-sub').textContent = `服务器 ${ov.server_host || 'coordinator'} · Python ${ov.python_version} · 模式：精简指标同步`;
+  $('updated-at').textContent = `更新于 ${ov.server_time}`;
+  const st = ov.stats;
+  const tiles = [
+    ['在线节点', `${st.online_workers} / ${st.total_workers}`, st.online_workers === 0],
+    ['活跃 / 总槽位', `${st.busy_slots} / ${st.total_slots}`, false, `<small>可用总线程 ${st.total_threads}</small>`],
+    ['近期吞吐', `${fmt(st.pairs_per_min, 1)} 对/分`, false, `<small>≈ ${fmt(st.pairs_per_min * 2, 1)} 局/分（近 5 分钟）</small>`],
+    ['活跃任务', `${st.running_jobs} 运行 · ${st.queued_jobs} 排队`, false, `<small>总任务 ${ov.jobs.length}</small>`],
+    ['累计完成', `${st.total_pairs_done} 对`, false, `<small>${st.total_pairs_done * 2} 局</small>`],
+  ];
+  $('cluster-tiles').innerHTML = tiles.map(([k, v, neg, extra]) => `<div class="tile${neg ? ' neg' : ''}"><small>${k}</small><strong>${v}</strong>${extra || ''}</div>`).join('');
+
+  // Jobs table
+  $('jobs-count').textContent = `共 ${ov.jobs.length} 项（点击行查看详情）`;
+  const jtb = $('jobs-table').querySelector('tbody');
+  if (!ov.jobs.length) {
+    jtb.innerHTML = '<tr><td colspan="8" class="empty">暂无任务，请用 <code>momoku_cluster.py submit-sprt</code> 或 <code>submit-tournament</code> 提交</td></tr>';
+  } else {
+    if (!selectedJobId || !ov.jobs.some(j => j.job_id === selectedJobId)) {
+      const active = ov.jobs.find(j => j.status === 'running' || j.status === 'queued') || ov.jobs[0];
+      selectedJobId = active.job_id;
+    }
+    jtb.innerHTML = ov.jobs.map(j => {
+      const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
+      const canCancel = j.status === 'running' || j.status === 'queued';
+      const summaryText = j.kind === 'sprt'
+        ? (j.sprt ? `Elo ${fmt(j.sprt.elo,1,true)}±${fmt(j.sprt.elo_err95,1)} · LLR ${fmt(j.sprt.llr,2,true)}` : '等待首对结果')
+        : (j.leader ? `榜首 ${esc(j.leader.label)} (${fmt(j.leader.elo,1,true)})` : '等待结果');
+      return `<tr class="clickable${j.job_id === selectedJobId ? ' sel' : ''}" data-id="${esc(j.job_id)}">
+        <td><code>${esc(j.job_id)}</code></td>
+        <td><strong>${esc(j.name)}</strong></td>
+        <td><span class="pill b2">${j.kind === 'sprt' ? 'SPRT' : '锦标赛'}</span></td>
+        <td><small>${esc(j.budget_label)} · ${esc(j.threads_label)}</small></td>
+        <td>${j.done_tasks} / ${j.total_tasks}${j.leased_tasks ? ` <small>(+${j.leased_tasks} 在途)</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
+        <td>${summaryText}</td>
+        <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span></td>
+        <td>${canCancel ? `<button class="danger sm" data-cancel="${esc(j.job_id)}">取消</button>` : '—'}</td>
+      </tr>`;
+    }).join('');
+    jtb.querySelectorAll('tr.clickable').forEach(tr => {
+      tr.onclick = ev => {
+        if (ev.target.dataset.cancel) return;
+        selectedJobId = tr.dataset.id;
+        sessionStorage.setItem('momoku-cluster-job', selectedJobId);
+        refreshAll();
+      };
+    });
+    jtb.querySelectorAll('button[data-cancel]').forEach(btn => {
+      btn.onclick = async ev => {
+        ev.stopPropagation();
+        const jid = btn.dataset.cancel;
+        if (!confirm(`确定取消任务 ${jid}？`)) return;
+        try {
+          await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/cancel`, {method:'POST'});
+          refreshAll();
+        } catch (e) { alert(`取消失败：${e.message}`); }
+      };
+    });
+  }
+
+  // Workers table
+  $('workers-count').textContent = `${st.online_workers} 在线 / ${ov.workers.length} 已注册`;
+  const wtb = $('workers-table').querySelector('tbody');
+  if (!ov.workers.length) {
+    wtb.innerHTML = '<tr><td colspan="8" class="empty">暂无算力节点接入，请在计算节点运行 <code>python3 scripts/momoku_cluster.py worker --server ...</code></td></tr>';
+  } else {
+    wtb.innerHTML = ov.workers.map(w => `<tr>
+      <td><strong>${esc(w.name)}</strong><br><small class="mono">${esc(w.worker_id)}</small></td>
+      <td>${esc(w.platform)} · ${esc(w.arch)}<br><small>${esc(w.isa || 'auto')}</small></td>
+      <td>${w.busy_slots} / ${w.slots} 槽<br><small>${w.max_threads} 核可用（总 ${w.cpu_count}）</small></td>
+      <td>${w.last_nps ? Number(w.last_nps).toLocaleString() : '—'}</td>
+      <td>${w.current_job_id ? `<code>${esc(w.current_job_id)}</code>` : '—'}</td>
+      <td>${w.pairs_done} 对</td>
+      <td>${ageStr(w.age_s)}</td>
+      <td><span class="badge st-${esc(w.live_status)}">${STATUS_CN[w.live_status] || esc(w.live_status)}</span></td>
+    </tr>`).join('');
+  }
+}
+
+function hideDetailCards() {
+  ['sprt-summary-card','sprt-llr-card','sprt-elo-card','sprt-ptnml-card','sprt-meta-card',
+   'tour-summary-card','tour-rank-card','tour-cross-card','tour-matchups-card'].forEach(id => $(id).classList.add('hidden'));
+}
+
+function renderSprtJob(job) {
+  hideDetailCards();
+  ['sprt-summary-card','sprt-llr-card','sprt-elo-card','sprt-ptnml-card','sprt-meta-card'].forEach(id => $(id).classList.remove('hidden'));
+  const cfg = job.config, S = job.sprt;
+  $('sprt-title').textContent = `SPRT · ${job.name} (${job.job_id})`;
+  $('sprt-badge').textContent = STATUS_CN[job.status] || job.status;
+  $('sprt-badge').className = `badge st-${job.status}`;
+  $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref} · ${job.budget_label} · Threads=${cfg.threads} Hash=${cfg.hash_mb}MiB · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
+  if (job.fault_reason) { $('sprt-fault').textContent = `故障终止原因：${job.fault_reason}`; $('sprt-fault').classList.remove('hidden'); }
+  else { $('sprt-fault').classList.add('hidden'); }
+
+  const span = Math.max(1e-6, S.upper_bound - S.lower_bound);
+  const pos = Math.min(100, Math.max(0, (S.llr - S.lower_bound) / span * 100));
+  const tiles = [
+    ['Elo（95% CI）', `${fmt(S.elo,2,true)} ± ${fmt(S.elo_err95,2)}`, S.elo < 0],
+    ['LLR（连续前缀）', `${fmt(S.llr,3,true)}`, S.llr < 0, `<div class="gauge"><i style="left:${pos}%"></i></div><small>[${fmt(S.lower_bound,2)}, ${fmt(S.upper_bound,2)}]</small>`],
+    ['有效对局', `${S.games} 局 / ${S.pairs} 对`, false, `<small>W/D/L = ${S.wins} / ${S.draws} / ${S.losses}</small>`],
+    ['得分率', `${fmt(S.score*100,2)}%`, S.score < .5, `<small>LOS ${fmt(S.los*100,1)}% · nElo ${fmt(S.nelo,2,true)}</small>`],
+    ['Pentanomial', `[${S.pentanomial.join(', ')}]`, false, '<small>[LL, LD, WL/DD, WD, WW]</small>'],
+  ];
+  $('sprt-tiles').innerHTML = tiles.map(([k, v, neg, extra]) => `<div class="tile${neg ? ' neg' : ''}"><small>${k}</small><strong>${v}</strong>${extra || ''}</div>`).join('');
+
+  // Charts
+  const tr = job.trajectory || [];
+  const n = Math.max(1, tr.length ? tr[tr.length - 1][0] : 1);
+  const llrs = tr.map(t => t[1]);
+  const lo = Math.min(S.lower_bound, ...(llrs.length ? llrs : [0])) - .3;
+  const hi = Math.max(S.upper_bound, ...(llrs.length ? llrs : [0])) + .3;
+  drawChart($('sprt-llr-chart'), {
+    xMax:n, yMin:lo, yMax:hi, yTicks:niceTicks(lo, hi).map(v => ({v, label:String(v)})),
+    hlines:[{v:S.upper_bound, color:'#4ade80', label:'H1'}, {v:S.lower_bound, color:'#f87171', label:'H0'}, {v:0, color:'#475569', dash:true}],
+    lines:[{pts:[[0,0], ...tr.map(t => [t[0], t[1]])], color:'#60a5fa'}]
+  });
+
+  const pts = tr.filter(t => t[0] >= Math.min(4, n)).map(t => [t[0], t[2] - t[3], t[2] + t[3], t[2]]);
+  const clip = v => Math.max(-400, Math.min(400, v));
+  const vals = pts.flatMap(p => [clip(p[1]), clip(p[2])]).concat([cfg.elo0, cfg.elo1, 0]);
+  const ylo = Math.min(...vals) - 5, yhi = Math.max(...vals) + 5;
+  drawChart($('sprt-elo-chart'), {
+    xMax:n, yMin:ylo, yMax:yhi, yTicks:niceTicks(ylo, yhi).map(v => ({v, label:String(Math.round(v))})),
+    bands:[{pts:pts.map(p => [p[0], clip(p[1]), clip(p[2])]), color:'#81dfb028'}],
+    hlines:[{v:cfg.elo0, color:'#fbbf24', dash:true, label:`elo0=${cfg.elo0}`}, {v:cfg.elo1, color:'#fbbf24', label:`elo1=${cfg.elo1}`}],
+    lines:[{pts:pts.map(p => [p[0], clip(p[3])]), color:'#81dfb0'}]
+  });
+
+  // Pentanomial bars
+  const p = S.pentanomial, tot = Math.max(1, S.pairs);
+  $('sprt-ptnml').innerHTML = `<div class="bars">${p.map((c, i) =>
+    `<div class="bar"><span class="pill b${i}">${BIN[i]}</span><span class="fill" style="width:${(c/tot*100).toFixed(1)}%"></span><span>${c}（${fmt(c/tot*100,1)}%）</span></div>`).join('')}</div>`;
+
+  // Worker breakdown & provenance
+  const wb = job.worker_breakdown || [];
+  let html = `<table><tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
+    <tr><th>选项</th><td><code>Base: ${esc(JSON.stringify(cfg.base_opts || {}))}</code><br><code>Cand: ${esc(JSON.stringify(cfg.cand_opts || {}))}</code></td></tr>
+    <tr><th>判和 / 种子</th><td><code>${esc(job.draw_label)}</code> · seed <code>${cfg.seed}</code></td></tr></table>`;
+  if (wb.length) {
+    html += `<h3>各算力节点贡献（异构速度缩放）</h3><table><thead><tr><th>节点</th><th>对数</th><th>W/D/L</th><th>实测 NPS</th><th>TC 缩放</th><th>均深(B/C)</th></tr></thead><tbody>` +
+      wb.map(r => `<tr><td>${esc(r.worker_name)}</td><td>${r.pairs}</td><td>${r.wins}/${r.draws}/${r.losses}</td><td>${r.median_nps ? Number(r.median_nps).toLocaleString() : '—'}</td><td>×${fmt(r.tc_scale,3)}</td><td>${fmt(r.avg_depth_base,1)} / ${fmt(r.avg_depth_cand,1)}</td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  $('sprt-meta').innerHTML = html;
+}
+
+function renderTournamentJob(job) {
+  hideDetailCards();
+  ['tour-summary-card','tour-rank-card','tour-cross-card','tour-matchups-card'].forEach(id => $(id).classList.remove('hidden'));
+  const cfg = job.config, T = job.tournament;
+  $('tour-title').textContent = `锦标赛 · ${job.name} (${job.job_id})`;
+  $('tour-badge').textContent = STATUS_CN[job.status] || job.status;
+  $('tour-badge').className = `badge st-${job.status}`;
+  $('tour-sub').textContent = `${cfg.format === 'gauntlet' ? 'Gauntlet 挑战赛' : 'Round-Robin 循环赛'} · ${cfg.participants.length} 个参赛版本 · ${job.budget_label} · ${cfg.openings_name} · 每对阵 ${cfg.pairs_per_matchup} 对`;
+
+  const pct = job.total_tasks ? (job.done_tasks / job.total_tasks * 100) : 0;
+  const leader = T.rankings[0];
+  const tiles = [
+    ['当前榜首', leader ? `${leader.label}` : '—', false, leader ? `<small>Elo ${fmt(leader.elo,1,true)} ± ${fmt(leader.err95,1)}</small>` : ''],
+    ['参赛版本', `${cfg.participants.length} 支`, false, `<small>${T.matchups.length} 组对阵</small>`],
+    ['完成进度', `${job.done_tasks} / ${job.total_tasks} 对`, false, `<small>${fmt(pct,1)}% · ${job.done_tasks * 2} 局</small>`],
+    ['活跃节点', `${(job.worker_breakdown || []).length} 台`, false, `<small>在途 ${job.leased_tasks} 对</small>`],
+  ];
+  $('tour-tiles').innerHTML = tiles.map(([k, v, neg, extra]) => `<div class="tile${neg ? ' neg' : ''}"><small>${k}</small><strong>${esc(v)}</strong>${extra || ''}</div>`).join('');
+
+  // Rankings
+  $('tour-rankings').innerHTML = `<table><thead><tr><th>#</th><th>参赛名称</th><th>Git Ref / 二进制</th><th>Threads</th><th>Elo (±95% CI)</th><th>得分率</th><th>W / D / L</th><th>总对局</th></tr></thead><tbody>` +
+    T.rankings.map((r, idx) => `<tr>
+      <td><strong>${idx + 1}</strong></td>
+      <td><strong>${esc(r.label)}</strong></td>
+      <td><code>${esc(r.ref)}</code></td>
+      <td>${r.threads}T</td>
+      <td><strong style="color:${r.elo >= 0 ? '#81dfb0' : '#fca5a5'}">${fmt(r.elo, 1, true)}</strong> <small>± ${fmt(r.err95, 1)}</small></td>
+      <td>${fmt(r.score * 100, 2)}%</td>
+      <td>${r.wins} / ${r.draws} / ${r.losses}</td>
+      <td>${r.games}</td>
+    </tr>`).join('') + `</tbody></table>`;
+
+  // Crosstable
+  const ps = cfg.participants;
+  const grid = {};
+  for (const m of T.matchups) {
+    grid[`${m.p1}:${m.p2}`] = {w:m.p1_wins, d:m.draws, l:m.p2_wins, g:m.games};
+    grid[`${m.p2}:${m.p1}`] = {w:m.p2_wins, d:m.draws, l:m.p1_wins, g:m.games};
+  }
+  let xh = `<table class="xtable"><thead><tr><th>行 vs 列</th>${ps.map(p => `<th>${esc(p.label)}</th>`).join('')}</tr></thead><tbody>`;
+  for (let i = 0; i < ps.length; i++) {
+    xh += `<tr><th>${esc(ps[i].label)}</th>`;
+    for (let j = 0; j < ps.length; j++) {
+      if (i === j) { xh += '<td class="self">—</td>'; continue; }
+      const cell = grid[`${i}:${j}`];
+      if (!cell || !cell.g) { xh += '<td class="even">0</td>'; continue; }
+      const sc = (cell.w + 0.5 * cell.d) / cell.g;
+      const cls = sc > 0.52 ? 'pos' : sc < 0.48 ? 'neg' : 'even';
+      xh += `<td class="${cls}"><strong>${fmt(sc*100,1)}%</strong><br><small>${cell.w}/${cell.d}/${cell.l}</small></td>`;
+    }
+    xh += '</tr>';
+  }
+  xh += '</tbody></table>';
+  $('tour-crosstable').innerHTML = xh;
+
+  // Matchups detail
+  $('tour-matchups').innerHTML = `<table><thead><tr><th>对阵 (A vs B)</th><th>进度</th><th>A 得分率</th><th>A 相对 Elo</th><th>W / D / L</th><th>Pentanomial [LL..WW]</th></tr></thead><tbody>` +
+    T.matchups.map(m => `<tr>
+      <td><strong>${esc(m.p1_label)}</strong> vs ${esc(m.p2_label)}</td>
+      <td>${m.pairs} / ${cfg.pairs_per_matchup} 对</td>
+      <td>${m.games ? fmt(m.score * 100, 2) + '%' : '—'}</td>
+      <td>${m.games ? `${fmt(m.elo,1,true)} ± ${fmt(m.elo_err95,1)}` : '—'}</td>
+      <td>${m.p1_wins} / ${m.draws} / ${m.p2_wins}</td>
+      <td><code>[${m.pentanomial.join(', ')}]</code></td>
+    </tr>`).join('') + `</tbody></table>`;
+}
+
+async function refreshAll() {
+  clearTimeout(pollTimer);
+  try {
+    const ov = await apiFetch('/api/overview');
+    $('conn-badge').textContent = '实时在线'; $('conn-badge').className = 'badge st-online';
+    renderOverview(ov);
+    if (selectedJobId) {
+      const job = await apiFetch(`/api/jobs/${encodeURIComponent(selectedJobId)}`);
+      if (job.kind === 'sprt') renderSprtJob(job);
+      else if (job.kind === 'tournament') renderTournamentJob(job);
+    } else {
+      hideDetailCards();
+    }
+  } catch (e) {
+    $('conn-badge').textContent = '连接异常'; $('conn-badge').className = 'badge st-offline';
+    $('hdr-sub').textContent = `拉取失败：${e.message}`;
+  }
+  if (!livePaused) pollTimer = setTimeout(refreshAll, 4000);
+}
+refreshAll();
+</script>
+</body>
+</html>
