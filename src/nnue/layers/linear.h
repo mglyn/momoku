@@ -573,26 +573,26 @@ void preprocessLinearSigned(int8_t weight[OutSize * InSize], int32_t bias[OutSiz
 
 /// Permute input columns of an int8 linear layer to match unpermuted int32->int8 crelu
 /// output (packs_epi32 followed by packs_epi16 without cross-lane permute).
+/// Operates one SIMD block at a time (each row is a multiple of Block), which also
+/// avoids a GCC 15.2 SLP vectorizer miscompilation on nested multi-block row loops.
 template <int OutSize, int InSize, InstructionType Inst = NativeInstType>
 void preprocessCreluInputCols(int8_t weight[OutSize * InSize])
 {
     if constexpr (Inst == AVX512 || Inst == AVX2) {
         constexpr int Block = (Inst == AVX512) ? 64 : 32;
         static_assert(InSize % Block == 0);
-        int8_t rowBuf[InSize];
-        for (int o = 0; o < OutSize; ++o) {
-            int8_t *row = weight + o * InSize;
-            for (int base = 0; base < InSize; base += Block) {
-                for (int dst = 0; dst < Block; ++dst) {
-                    const int lane     = dst >> 4;
-                    const int grp      = (dst >> 2) & 3;
-                    const int elem     = dst & 3;
-                    const int src      = (Inst == AVX512) ? (grp * 16 + lane * 4 + elem)
-                                                          : (grp * 8 + lane * 4 + elem);
-                    rowBuf[base + dst] = row[base + src];
-                }
+        int8_t buf[Block];
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t *blk = weight + base;
+            for (int dst = 0; dst < Block; ++dst) {
+                const int lane = dst >> 4;
+                const int grp  = (dst >> 2) & 3;
+                const int elem = dst & 3;
+                const int src  = (Inst == AVX512) ? (grp * 16 + lane * 4 + elem)
+                                                  : (grp * 8 + lane * 4 + elem);
+                buf[dst]       = blk[src];
             }
-            std::memcpy(row, rowBuf, InSize);
+            std::memcpy(blk, buf, Block);
         }
     }
 }
@@ -605,22 +605,20 @@ void preprocessDot2InputCols(int8_t weight[OutSize * InSize])
     if constexpr (Inst == AVX512 || Inst == AVX2) {
         constexpr int Block = (Inst == AVX512) ? 64 : 32;
         static_assert(InSize % Block == 0);
-        int8_t rowBuf[InSize];
-        for (int o = 0; o < OutSize; ++o) {
-            int8_t *row = weight + o * InSize;
-            for (int base = 0; base < InSize; base += Block) {
-                constexpr int Words = Block / 2;
-                for (int wIdx = 0; wIdx < Words; ++wIdx) {
-                    const int lane               = wIdx >> 3;
-                    const int half               = (wIdx >> 2) & 1;
-                    const int grp                = wIdx & 3;
-                    const int p                  = (Inst == AVX512) ? (half * 16 + grp * 4 + lane)
-                                                                    : (half * 8 + grp * 2 + lane);
-                    rowBuf[base + 2 * wIdx + 0]  = row[base + 2 * p + 0];
-                    rowBuf[base + 2 * wIdx + 1]  = row[base + 2 * p + 1];
-                }
+        int8_t buf[Block];
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t       *blk   = weight + base;
+            constexpr int Words = Block / 2;
+            for (int wIdx = 0; wIdx < Words; ++wIdx) {
+                const int lane    = wIdx >> 3;
+                const int half    = (wIdx >> 2) & 1;
+                const int grp     = wIdx & 3;
+                const int p       = (Inst == AVX512) ? (half * 16 + grp * 4 + lane)
+                                                     : (half * 8 + grp * 2 + lane);
+                buf[2 * wIdx + 0] = blk[2 * p + 0];
+                buf[2 * wIdx + 1] = blk[2 * p + 1];
             }
-            std::memcpy(row, rowBuf, InSize);
+            std::memcpy(blk, buf, Block);
         }
     }
 }
