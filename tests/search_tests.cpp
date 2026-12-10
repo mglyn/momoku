@@ -304,6 +304,7 @@ class EngineTestAccess {
 			worker->rootDepth = 1;
 			worker->completedDepth = 0;
 			worker->completedRootScore = VALUE_NONE;
+			worker->rolledBackBestPv = false;
 			worker->rootMoves.assign(1, rootMove);
 			worker->rootPos = pos;
 
@@ -315,6 +316,45 @@ class EngineTestAccess {
 		});
 		engine.threads.wait_on_thread(0);
 		return {best, previous_search_state(engine)};
+	}
+
+	static InfoFull run_main_thread_rolled_back_start_searching(Engine& engine, const std::vector<Square>& moves,
+																const RootMove& restoredRootMove,
+																Depth completedDepth) {
+		engine.search_clear();
+		InfoFull published{};
+		bool gotInfo = false;
+		auto prevCallback = std::move(engine.updateContext.onUpdateFull);
+		engine.set_on_update_full([&](const InfoFull& info) {
+			published = info;
+			gotInfo = true;
+		});
+		engine.threads.run_on_thread(0, [&] {
+			Position pos(RULE_BOARD_SIZE, !Nnue::enabled());
+			for (Square sq : moves)
+				pos.make_move(sq);
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->limits = LimitsType{};
+			worker->params = SearchParams{};
+			worker->nodes = worker->bestMoveChanges = 0;
+			worker->qnodes = 0;
+			worker->pvIdx = 0;
+			worker->rootDepth = completedDepth + 1;
+			worker->completedDepth = completedDepth;
+			worker->completedRootScore = restoredRootMove.score;
+			worker->rolledBackBestPv = true;
+			worker->rootMoves.assign(1, restoredRootMove);
+			worker->rootPos = pos;
+
+			engine.threads.stop = true;
+			engine.threads.abortedSearch = true;
+			worker->start_searching();
+		});
+		engine.threads.wait_on_thread(0);
+		engine.updateContext.onUpdateFull = std::move(prevCallback);
+		if (!gotInfo)
+			published.depth = -1;
+		return published;
 	}
 };
 
@@ -500,6 +540,12 @@ struct SearchResult {
 	Value noMoveScore = VALUE_NONE;
 	uint64_t nodes = 0;
 	std::vector<Square> pv;
+	std::string finalBound;
+	bool gotInfo = false;
+	int lastInfoDepth = 0;
+	Value lastInfoScore = VALUE_NONE;
+	std::string lastInfoBound;
+	std::vector<Square> lastInfoPv;
 };
 
 class SearchHarness {
@@ -525,16 +571,23 @@ class SearchHarness {
 				return;
 			std::lock_guard lock(mutex);
 			result.score = info.score;
+			result.gotInfo = true;
+			result.lastInfoDepth = info.depth;
+			result.lastInfoScore = info.score;
+			result.lastInfoBound = std::string(info.bound);
+			result.lastInfoPv = info.pv;
 		});
 		engine.set_on_iter([](const InfoIteration&) {});
 		engine.set_on_bestmove([this](const std::vector<RootMove>& rootMoves) {
 			std::lock_guard lock(mutex);
 			result.gotBestmove = true;
 			if (!rootMoves.empty() && !rootMoves.front().pv.empty()) {
-				result.bestMove = rootMoves.front().pv.front();
-				result.swap = rootMoves.front().swap;
-				result.score = rootMoves.front().uciScore;
-				result.pv = rootMoves.front().pv;
+				const RootMove& rm = rootMoves.front();
+				result.bestMove = rm.pv.front();
+				result.swap = rm.swap;
+				result.score = rm.uciScore;
+				result.pv = rm.pv;
+				result.finalBound = rm.scoreLowerbound ? "lowerbound" : (rm.scoreUpperbound ? "upperbound" : "");
 			}
 		});
 
@@ -1435,6 +1488,31 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 	check(prevState.score == VALUE_INFINITE && prevState.avgScore == VALUE_INFINITE && prevState.side == Empty &&
 			  prevState.moves.empty(),
 		  "unscored depth-1 abort must reset cross-move score context instead of recording an unproven loss");
+
+	// 5. When the main thread itself rolls back an incomplete iteration's unproven loss to the last
+	//    completed depth, start_searching() must republish that completed-depth info before bestmove.
+	RootMove restoredMove(emptyMoveA);
+	restoredMove.pv = {emptyMoveA, Square(6, 6), Square(9, 9), Square(5, 5), Square(10, 10)};
+	restoredMove.score = restoredMove.uciScore = restoredMove.averageScore = -501;
+	restoredMove.selDepth = 11;
+	restoredMove.scoreLowerbound = restoredMove.scoreUpperbound = false;
+	const InfoFull mainRepublished =
+		EngineTestAccess::run_main_thread_rolled_back_start_searching(harness.raw_engine(), opening, restoredMove, 8);
+	check(mainRepublished.depth == 8 && mainRepublished.selDepth == 11 && mainRepublished.score == -501 &&
+			  mainRepublished.bound.empty() && mainRepublished.pv == restoredMove.pv,
+		  "main-thread rollback must republish completed depth, exact score, empty bound, and restored PV");
+
+	// End-to-end check on bench position 6 at 317 nodes (classical, Threads=1, Hash=16):
+	// the final UCI info line before bestmove must match the final adopted score, bound, and PV.
+	const std::vector<Square> rollbackReproPos{
+		Square(3, 7), Square(4, 7), Square(0, 0), Square(5, 7), Square(2, 4),
+		Square(6, 7), Square(4, 1), Square(7, 6), Square(6, 5), Square(7, 8),
+	};
+	const SearchResult reproRes = harness.run(rollbackReproPos, 317, true);
+	check_legal_bestmove(rollbackReproPos, reproRes, "rollback_repro_pos6_317");
+	check(reproRes.gotInfo && reproRes.lastInfoScore == reproRes.score &&
+			  reproRes.lastInfoBound == reproRes.finalBound && reproRes.lastInfoPv == reproRes.pv,
+		  "final UCI info before bestmove must match adopted score, bound, and PV after rollback");
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {

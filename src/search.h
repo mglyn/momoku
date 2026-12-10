@@ -211,6 +211,7 @@ class Worker {
 	std::vector<RootMove> rootMoves;
 	Depth rootDepth, completedDepth;
 	Value completedRootScore = VALUE_NONE;
+	bool rolledBackBestPv = false;
 	Value rootDelta;
 
 	size_t threadIdx;
