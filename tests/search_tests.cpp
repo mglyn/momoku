@@ -1222,6 +1222,77 @@ void test_tt_cutoff_contracts() {
 	check(!can_tt_cutoff(false, 8, 8, VALUE_NONE, 100, BOUND_EXACT), "invalid TT value must not cut off");
 }
 
+void test_root_pv_and_aborted_fallback_contracts() {
+	// 1. Aspiration fail-high (empty child PV) and fail-low (truncated refutation) must preserve
+	//    the root move's previous multi-ply PV, while an exact search replaces it unconditionally.
+	std::vector<Square> rmPv{Square(7, 7), Square(7, 8), Square(8, 7), Square(8, 8)};
+	const std::array<Square, 1> emptyChild{Square::NONE};
+	update_root_pv(rmPv, emptyChild.data(), false);
+	check(rmPv.size() == 4 && rmPv[1] == Square(7, 8) && rmPv[3] == Square(8, 8),
+		  "fail-high with empty child PV must preserve existing multi-ply root PV");
+
+	const std::array<Square, 2> shortRefutation{Square(6, 6), Square::NONE};
+	update_root_pv(rmPv, shortRefutation.data(), false);
+	check(rmPv.size() == 4 && rmPv[1] == Square(7, 8),
+		  "fail-low with shorter refutation must preserve existing multi-ply root PV");
+
+	update_root_pv(rmPv, shortRefutation.data(), true);
+	check(rmPv.size() == 2 && rmPv[0] == Square(7, 7) && rmPv[1] == Square(6, 6),
+		  "exact root search must replace PV even when the new line is shorter");
+
+	std::vector<Square> freshMove{Square(5, 5)};
+	update_root_pv(freshMove, shortRefutation.data(), false);
+	check(freshMove.size() == 2 && freshMove[1] == Square(6, 6),
+		  "single-move PV without prior line should still accept a bounded continuation");
+
+	// 2. Completed iterations with an unchanged best move must refresh lastBestPV / lastBestScore
+	//    without resetting lastBestMoveDepth, so a later aborted loss restores the latest completed
+	//    depth rather than stale depth-1 state.
+	std::vector<RootMove> rootMoves;
+	rootMoves.emplace_back(Square(7, 7));
+	rootMoves.emplace_back(Square(8, 8));
+	std::vector<Square> lastBestPV{Square::NONE};
+	Value lastBestScore = -VALUE_INFINITE;
+	int lastBestMoveDepth = 0;
+
+	// Depth 1 completes
+	rootMoves[0].pv = {Square(7, 7), Square(7, 8)};
+	rootMoves[0].score = rootMoves[0].uciScore = 15;
+	check(!reconcile_iteration_best_pv(rootMoves, false, false, 1, lastBestPV, lastBestScore, lastBestMoveDepth),
+		  "completed depth 1 should not trigger rollback");
+	check(lastBestMoveDepth == 1 && lastBestScore == 15 && lastBestPV.size() == 2,
+		  "depth 1 should initialize lastBestPV and lastBestMoveDepth");
+
+	// Depth 10 completes with the SAME best move (7,7) but deeper PV and updated score
+	rootMoves[0].pv = {Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 6), Square(9, 9)};
+	rootMoves[0].score = rootMoves[0].uciScore = 85;
+	check(!reconcile_iteration_best_pv(rootMoves, false, false, 10, lastBestPV, lastBestScore, lastBestMoveDepth),
+		  "completed depth 10 should not trigger rollback");
+	check(lastBestMoveDepth == 1, "unchanged best move must preserve lastBestMoveDepth for time stability");
+	check(lastBestScore == 85 && lastBestPV.size() == 5,
+		  "completed iteration with unchanged best move must refresh lastBestPV and lastBestScore");
+
+	// Depth 11 aborts mid-iteration with an unproven mated-in score on a different front move
+	rootMoves[1].pv = {Square(8, 8), Square(8, 9)};
+	rootMoves[1].score = rootMoves[1].uciScore = mated_in(10);
+	std::swap(rootMoves[0], rootMoves[1]);
+	check(reconcile_iteration_best_pv(rootMoves, true, true, 11, lastBestPV, lastBestScore, lastBestMoveDepth),
+		  "aborted unproven loss must roll back to last completed best move");
+	check(rootMoves[0].pv.size() == 5 && rootMoves[0].pv[0] == Square(7, 7) && rootMoves[0].score == 85,
+		  "aborted loss rollback must restore depth-10 PV and score, not stale depth-1 state");
+
+	// Depth 1 aborting with a loss before any completed iteration must never write Square::NONE
+	std::vector<RootMove> d1Abort;
+	d1Abort.emplace_back(Square(7, 7));
+	d1Abort[0].score = d1Abort[0].uciScore = mated_in(4);
+	std::vector<Square> uninitPV{Square::NONE};
+	Value uninitScore = -VALUE_INFINITE;
+	int uninitDepth = 0;
+	check(!reconcile_iteration_best_pv(d1Abort, true, true, 1, uninitPV, uninitScore, uninitDepth),
+		  "aborting before any completed iteration must not roll back to Square::NONE");
+	check(d1Abort[0].pv[0] == Square(7, 7), "depth-1 abort must keep a valid legal root move");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1256,6 +1327,7 @@ int main(int argc, char** argv) {
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
+		run_test("root_pv_and_aborted_fallback_contracts", test_root_pv_and_aborted_fallback_contracts);
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
