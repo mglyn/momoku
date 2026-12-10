@@ -22,39 +22,39 @@ struct SearchParams {
 
 	// Forward-pruning thresholds
 	int razorMaxDepth = 14;
-	int razorBase = 37;
+	int razorBase = 43;
 	int razorQuad = 12;
 	int futilityMaxDepth = 12;
-	int futilityBase = 5;
-	int futilityQuad = 9;
+	int futilityBase = 11;
+	int futilityQuad = 5;
 	int iirCutDepth = 7;
-	int iirReduction = 1;
-	int lmpDepthCoeff = 12; // tenths: 16 -> 1.6
-	int lmpBase = 2;
-	int trivialPruneDepth = 4;
-	int dispersedPruneDepth = 4;
+	int iirReduction = 2;
+	int lmpDepthCoeff = 11; // tenths: 16 -> 1.6
+	int lmpBase = 1;
+	int trivialPruneDepth = 3;
+	int dispersedPruneDepth = 3;
 	int dispersedDistance = 2;
-	int qsearchQuietLimit = 4;
+	int qsearchQuietLimit = 5;
 
 	// Aspiration window
 	int aspirationMinDepth = 5;
-	int aspirationDeltaBase = 8;
-	int aspirationDeltaDiv = 41003;
+	int aspirationDeltaBase = 9;
+	int aspirationDeltaDiv = 40483;
 
 	// Move ordering / selection weights
-	int policySelfWeight = 88;
+	int policySelfWeight = 83;
 	int policyOppWeight = 101;
-	int historyThreatDiv = 169;
-	int historyQuietDiv = 316;
-	int counterMoveBonus = 36;
-	int historyBonusQuad = 26;
-	int historyBonusLin = 83;
-	int historyBonusBias = 123;
-	int nnuePolicyWeight = 50;
+	int historyThreatDiv = 161;
+	int historyQuietDiv = 266;
+	int counterMoveBonus = 29;
+	int historyBonusQuad = 24;
+	int historyBonusLin = 73;
+	int historyBonusBias = 107;
+	int nnuePolicyWeight = 52;
 	int nnuePolicyMinDepth = 1;
-	int policyLmrBias = 458;
-	int policyLmrScale = 243;
-	int policyLmrMax = 498;
+	int policyLmrBias = 486;
+	int policyLmrScale = 252;
+	int policyLmrMax = 500;
 
 	// Clock time management (only used for `go btime/wtime/binc/winc`).
 	// moveOverhead: ms reserved per move for protocol / OS latency.
@@ -86,41 +86,41 @@ inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
 	{"NNUEMoveCountScale", 100, 25, 300, 10, &SearchParams::nnueMoveCountScale, "nnue"},
 
 	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning"},
-	{"RazorBase", 37, 0, 500, 12, &SearchParams::razorBase, "pruning"},
+	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning"},
 	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning"},
 	{"FutilityMaxDepth", 12, 0, 24, 1, &SearchParams::futilityMaxDepth, "pruning"},
-	{"FutilityBase", 5, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
-	{"FutilityQuad", 9, 0, 100, 2, &SearchParams::futilityQuad, "pruning"},
+	{"FutilityBase", 11, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
+	{"FutilityQuad", 5, 0, 100, 2, &SearchParams::futilityQuad, "pruning"},
 	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning"},
-	{"IIRReduction", 1, 0, 4, 1, &SearchParams::iirReduction, "pruning"},
-	{"LMPDepthCoeff", 12, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning"},
-	{"LMPBase", 2, 1, 20, 1, &SearchParams::lmpBase, "pruning"},
-	{"TrivialPruneDepth", 4, 0, 12, 1, &SearchParams::trivialPruneDepth, "pruning"},
-	{"DispersedPruneDepth", 4, 0, 12, 1, &SearchParams::dispersedPruneDepth, "pruning"},
+	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning"},
+	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning"},
+	{"LMPBase", 1, 1, 20, 1, &SearchParams::lmpBase, "pruning"},
+	{"TrivialPruneDepth", 3, 0, 12, 1, &SearchParams::trivialPruneDepth, "pruning"},
+	{"DispersedPruneDepth", 3, 0, 12, 1, &SearchParams::dispersedPruneDepth, "pruning"},
 	{"DispersedDistance", 2, 2, 10, 1, &SearchParams::dispersedDistance, "pruning"},
-	{"QSearchQuietLimit", 4, 0, 16, 1, &SearchParams::qsearchQuietLimit, "pruning"},
+	{"QSearchQuietLimit", 5, 0, 16, 1, &SearchParams::qsearchQuietLimit, "pruning"},
 
 	{"AspirationMinDepth", 5, 1, 16, 1, &SearchParams::aspirationMinDepth, "aspiration"},
-	{"AspirationDeltaBase", 8, 4, 200, 4, &SearchParams::aspirationDeltaBase, "aspiration"},
-	{"AspirationDeltaDiv", 41003, 4000, 200000, 4000, &SearchParams::aspirationDeltaDiv, "aspiration"},
+	{"AspirationDeltaBase", 9, 4, 200, 4, &SearchParams::aspirationDeltaBase, "aspiration"},
+	{"AspirationDeltaDiv", 40483, 4000, 200000, 4000, &SearchParams::aspirationDeltaDiv, "aspiration"},
 
-	{"PolicySelfWeight", 88, 0, 400, 10, &SearchParams::policySelfWeight, "ordering"},
+	{"PolicySelfWeight", 83, 0, 400, 10, &SearchParams::policySelfWeight, "ordering"},
 	{"PolicyOppWeight", 101, 0, 400, 10, &SearchParams::policyOppWeight, "ordering"},
-	{"HistoryThreatDiv", 169, 16, 1024, 16, &SearchParams::historyThreatDiv, "ordering"},
-	{"HistoryQuietDiv", 316, 16, 1024, 32, &SearchParams::historyQuietDiv, "ordering"},
-	{"CounterMoveBonus", 36, 0, 200, 5, &SearchParams::counterMoveBonus, "ordering"},
-	{"HistoryBonusQuad", 26, 0, 100, 5, &SearchParams::historyBonusQuad, "ordering"},
-	{"HistoryBonusLin", 83, 0, 400, 15, &SearchParams::historyBonusLin, "ordering"},
+	{"HistoryThreatDiv", 161, 16, 1024, 16, &SearchParams::historyThreatDiv, "ordering"},
+	{"HistoryQuietDiv", 266, 16, 1024, 32, &SearchParams::historyQuietDiv, "ordering"},
+	{"CounterMoveBonus", 29, 0, 200, 5, &SearchParams::counterMoveBonus, "ordering"},
+	{"HistoryBonusQuad", 24, 0, 100, 5, &SearchParams::historyBonusQuad, "ordering"},
+	{"HistoryBonusLin", 73, 0, 400, 15, &SearchParams::historyBonusLin, "ordering"},
 }};
 
 // Additional ordering and policy-LMR parameters kept alongside for completeness.
 inline constexpr std::array<TuneParamDesc, 11> EXTRA_TUNE_PARAM_DESCS{{
-	{"HistoryBonusBias", 123, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
-	{"NNUEPolicyWeight", 50, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
+	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
+	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
 	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
-	{"PolicyLmrBias", 458, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
-	{"PolicyLmrScale", 243, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
-	{"PolicyLmrMax", 498, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},
+	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
+	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
+	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},
 	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},
 	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time"},
 	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time"},
