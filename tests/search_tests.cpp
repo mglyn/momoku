@@ -1379,6 +1379,30 @@ void test_continuation_history_ordering() {
 	check(mp.nextMove() == target, "1-ply and 2-ply continuation history must elevate the boosted quiet response");
 }
 
+void test_opt_defense_countermove_ordering() {
+	Position pos(RULE_BOARD_SIZE);
+	// P1 creates an open three (7,7)-(7,8)-(7,9), giving P1 TH4 threats at (7,6) and (7,10).
+	const Square lastOppMove(7, 9);
+	play(pos, {Square(7, 7), Square(2, 2), Square(7, 8), Square(2, 4), lastOppMove});
+	check(pos.side_to_move() == P2 && pos.st().cntT[T5][P1] == 0 && pos.st().cntT[TH4][P1] >= 2,
+		  "fixture must present an opponent TH4 (non-T5) defence obligation");
+
+	auto ch = std::make_unique<CounterMoveHistory>();
+	for (auto& side : *ch)
+		for (auto& entry : side)
+			entry = {Square::NONE, TNone};
+
+	SearchParams params{};
+	params.nnuePolicyWeight = 0;
+	params.counterMoveBonus = 200;
+
+	for (Square preferred : {Square(7, 6), Square(7, 10)}) {
+		(*ch)[P1][lastOppMove.moveIndex()] = {preferred, TNone};
+		MovePicker mp(P_main, pos, nullptr, ch.get(), Square::NONE, &params, 6);
+		check(mp.nextMove() == preferred, "counterMoveHistory must elevate the preferred quiet defense under opTH4");
+	}
+}
+
 void test_tt_cutoff_contracts() {
 	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
 		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
@@ -1620,6 +1644,7 @@ int main(int argc, char** argv) {
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
+		run_test("opt_defense_countermove_ordering", test_opt_defense_countermove_ordering);
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });

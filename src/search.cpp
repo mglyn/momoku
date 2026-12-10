@@ -716,7 +716,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 		// Update move heuristics for ttMove
 		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT && pos.type(us, ttData.move) < TH3) {
+		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) < TH3) {
 
 			int bonus = statBonus(depth, params);
 
@@ -1000,7 +1000,7 @@ moves_loop:
 		if (move != bestMove && moveCount <= 32) {
 			if (ss->moveFT[us] >= TH3)
 				threatsSearched.push_back(move);
-			else if (!opT)
+			else if (!opT5)
 				quietsSearched.push_back(move);
 		}
 	}
@@ -1031,7 +1031,7 @@ moves_loop:
 
 			mainHistory[us][bestMove][HIST_THREAT] << bonus;
 			updateCont(bestMove, bonus);
-		} else if (!opT) {
+		} else if (!opT5) {
 
 			mainHistory[us][bestMove][HIST_QUIET] << bonus;
 			updateCont(bestMove, bonus);
