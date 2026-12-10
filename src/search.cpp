@@ -176,42 +176,45 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
-void update_root_pv(std::vector<Square>& rmPv, const Square* childPv, bool exactScore) {
-	assert(!rmPv.empty());
-	assert(childPv != nullptr);
-	size_t childLen = 0;
-	while (childPv[childLen] != Square::NONE)
-		++childLen;
-	// Preserve an existing multi-ply PV for this root move on aspiration fail-high
-	// (empty child PV) or fail-low (truncated refutation) until an exact search completes.
-	if (!exactScore && rmPv.size() > 1 && 1 + childLen < rmPv.size())
-		return;
-	rmPv.resize(1);
-	for (size_t i = 0; i < childLen; ++i)
-		rmPv.push_back(childPv[i]);
-}
-
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,
-								 int rootDepth, std::vector<Square>& lastBestPV, Value& lastBestScore,
-								 int& lastBestMoveDepth) {
+								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth) {
 	if (rootMoves.empty())
 		return false;
 	if (abortedSearch && rootMoves[0].score != -VALUE_INFINITE && is_loss(rootMoves[0].score)) {
-		if (lastBestPV.empty() || lastBestPV[0] == Square::NONE)
-			return false;
+		if (lastBest.pv.empty() || lastBest.pv[0] == Square::NONE) {
+			rootMoves[0].score = -VALUE_INFINITE;
+			rootMoves[0].uciScore = -VALUE_INFINITE;
+			rootMoves[0].averageScore = -VALUE_INFINITE;
+			rootMoves[0].selDepth = 0;
+			rootMoves[0].scoreLowerbound = false;
+			rootMoves[0].scoreUpperbound = false;
+			if (!rootMoves[0].pv.empty())
+				rootMoves[0].pv.resize(1);
+			return true;
+		}
 		auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
-							   [pv = lastBestPV[0]](const auto& rm) { return rm == pv; });
+							   [pv = lastBest.pv[0]](const auto& rm) { return rm == pv; });
 		if (it != rootMoves.end())
 			std::rotate(rootMoves.begin(), it, it + 1);
-		rootMoves[0].pv = lastBestPV;
-		rootMoves[0].score = rootMoves[0].uciScore = lastBestScore;
+		rootMoves[0].pv = lastBest.pv;
+		rootMoves[0].score = lastBest.score;
+		rootMoves[0].uciScore = lastBest.uciScore;
+		rootMoves[0].averageScore = lastBest.averageScore;
+		rootMoves[0].selDepth = lastBest.selDepth;
+		rootMoves[0].scoreLowerbound = lastBest.scoreLowerbound;
+		rootMoves[0].scoreUpperbound = lastBest.scoreUpperbound;
 		return true;
 	}
 	if (!searchStopped && !rootMoves[0].pv.empty() && rootMoves[0].pv[0] != Square::NONE) {
-		if (lastBestPV.empty() || rootMoves[0].pv[0] != lastBestPV[0])
+		if (lastBest.pv.empty() || rootMoves[0].pv[0] != lastBest.pv[0])
 			lastBestMoveDepth = rootDepth;
-		lastBestPV = rootMoves[0].pv;
-		lastBestScore = rootMoves[0].score;
+		lastBest.pv = rootMoves[0].pv;
+		lastBest.score = rootMoves[0].score;
+		lastBest.uciScore = rootMoves[0].uciScore;
+		lastBest.averageScore = rootMoves[0].averageScore;
+		lastBest.selDepth = rootMoves[0].selDepth;
+		lastBest.scoreLowerbound = rootMoves[0].scoreLowerbound;
+		lastBest.scoreUpperbound = rootMoves[0].scoreUpperbound;
 	}
 	return false;
 }
@@ -313,11 +316,17 @@ void Worker::start_searching() {
 	if (int(options["MultiPV"]) == 1 && rootMoves[0].pv[0] != Square::NONE)
 		bestThread = threads.get_best_thread()->worker.get();
 
-	main_manager()->bestPreviousScore = bestThread->rootMoves[0].score;
-	main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore;
-	if (rootMoves[0].pv[0] != Square::NONE) {
+	const bool hasScoredRootMove =
+		bestThread->rootMoves[0].pv[0] != Square::NONE && bestThread->rootMoves[0].score != -VALUE_INFINITE;
+	if (hasScoredRootMove) {
+		main_manager()->bestPreviousScore = bestThread->rootMoves[0].score;
+		main_manager()->bestPreviousAverageScore = bestThread->rootMoves[0].averageScore != -VALUE_INFINITE
+													   ? bestThread->rootMoves[0].averageScore
+													   : VALUE_INFINITE;
 		recordRootContext();
 	} else {
+		main_manager()->bestPreviousScore = VALUE_INFINITE;
+		main_manager()->bestPreviousAverageScore = VALUE_INFINITE;
 		main_manager()->bestPreviousSide = Empty;
 		main_manager()->previousRootMoves.clear();
 		main_manager()->previousTimeReduction = 1.0;
@@ -325,7 +334,7 @@ void Worker::start_searching() {
 
 	// Send again PV info if we have a new best thread
 	if (bestThread != this)
-		main_manager()->pv(*bestThread, threads, tt, bestThread->completedDepth);
+		main_manager()->pv(*bestThread, threads, tt, std::max<Depth>(1, bestThread->completedDepth));
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
 		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth, bestThread->completedRootScore))
@@ -364,8 +373,7 @@ void Worker::iterative_deepening() {
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
-	int lastBestScore = -VALUE_INFINITE;
-	std::vector<Square> lastBestPV = std::vector{Square::NONE};
+	CompletedBestRootState lastBest;
 
 	int alpha, beta;
 	int bestValue = -VALUE_INFINITE;
@@ -504,7 +512,7 @@ void Worker::iterative_deepening() {
 		// We make sure not to pick an unproven mated-in score,
 		// in case this thread prematurely stopped search (aborted-search).
 		reconcile_iteration_best_pv(rootMoves, threads.abortedSearch.load(std::memory_order_relaxed),
-									threads.stop.load(std::memory_order_relaxed), rootDepth, lastBestPV, lastBestScore,
+									threads.stop.load(std::memory_order_relaxed), rootDepth, lastBest,
 									lastBestMoveDepth);
 
 		if (!mainThread)
@@ -934,8 +942,12 @@ moves_loop:
 					rm.uciScore = alpha;
 				}
 
-				const bool exactScore = value > alpha && value < beta;
-				update_root_pv(rm.pv, (ss + 1)->pv, exactScore);
+				rm.pv.resize(1);
+
+				assert((ss + 1)->pv);
+
+				for (Square* m = (ss + 1)->pv; *m != Square::NONE; ++m)
+					rm.pv.push_back(*m);
 
 				// We record how often the best move has been changed in each iteration.
 				// This information is used for time management. In MultiPV mode,
