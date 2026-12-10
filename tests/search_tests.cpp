@@ -1362,13 +1362,52 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 			  rootMoves[0].uciScore == 85 && rootMoves[0].selDepth == 14 && !rootMoves[0].scoreUpperbound,
 		  "different-move rollback must restore depth-10 PV, score, and clean metadata");
 
-	// 4. Depth 1 aborting with an unproven loss on the first of two legal moves must keep the legal
-	//    move while clearing its unproven loss score so it cannot participate in thread selection or
-	//    cross-move score tracking.
+	// 3b. UCI `stop` or main-thread stopping helpers (`stop=true, abortedSearch=false`) mid-iteration
+	//     must also roll back an unproven loss to the latest completed depth.
+	rootMoves[0].pv = {Square(7, 7), Square(6, 7)};
+	rootMoves[0].score = rootMoves[0].uciScore = mated_in(4);
+	rootMoves[0].scoreUpperbound = true;
+	rootMoves[0].selDepth = 18;
+	check(reconcile_iteration_best_pv(rootMoves, false, true, 11, lastBest, lastBestMoveDepth),
+		  "non-aborted stop mid-iteration with unproven loss must also roll back to last completed depth");
+	check(rootMoves[0].pv.size() == 5 && rootMoves[0].pv[0] == Square(7, 7) && rootMoves[0].score == 85 &&
+			  rootMoves[0].uciScore == 85 && rootMoves[0].selDepth == 14 && !rootMoves[0].scoreUpperbound,
+		  "stop=true, abortedSearch=false rollback must restore depth-10 exact score and metadata");
+
+	// 4. Depth 1 stopping before completion with an unproven loss on the first of two legal moves
+	//    must keep the legal move while clearing its unproven loss score so it cannot participate in
+	//    thread selection or cross-move score tracking (both for abortedSearch=true and stop-only).
+	const std::vector<Square> opening{Square(7, 7), Square(7, 8)};
+	Position openingPos(RULE_BOARD_SIZE);
+	play(openingPos, opening);
+	const Square emptyMoveA(8, 7);
+	const Square emptyMoveB(8, 8);
+	check(!openingPos.notin(emptyMoveA) && openingPos[emptyMoveA] == Empty && !openingPos.notin(emptyMoveB) &&
+			  openingPos[emptyMoveB] == Empty,
+		  "depth-1 abort fixture moves must be legal empty squares");
+
+	for (bool abortedFlag : {true, false}) {
+		std::vector<RootMove> d1Stop;
+		d1Stop.emplace_back(emptyMoveA);
+		d1Stop.emplace_back(emptyMoveB);
+		d1Stop[0].pv = {emptyMoveA, Square(6, 6), Square(9, 9)};
+		d1Stop[0].score = d1Stop[0].uciScore = d1Stop[0].averageScore = mated_in(4);
+		d1Stop[0].selDepth = 5;
+		d1Stop[0].scoreUpperbound = true;
+		CompletedBestRootState uninitBest;
+		int uninitDepth = 0;
+		check(reconcile_iteration_best_pv(d1Stop, abortedFlag, true, 1, uninitBest, uninitDepth),
+			  "depth-1 incomplete unproven loss must be cleared");
+		check(d1Stop[0].pv.size() == 1 && d1Stop[0].pv[0] == emptyMoveA && d1Stop[0].score == -VALUE_INFINITE &&
+				  d1Stop[0].uciScore == -VALUE_INFINITE && d1Stop[0].averageScore == -VALUE_INFINITE &&
+				  d1Stop[0].selDepth == 0 && !d1Stop[0].scoreUpperbound && !d1Stop[0].scoreLowerbound,
+			  "depth-1 incomplete stop must preserve legal move and clear unproven loss score and metadata");
+	}
+
 	std::vector<RootMove> d1Abort;
-	d1Abort.emplace_back(Square(7, 7));
-	d1Abort.emplace_back(Square(8, 8));
-	d1Abort[0].pv = {Square(7, 7), Square(7, 8), Square(6, 6)};
+	d1Abort.emplace_back(emptyMoveA);
+	d1Abort.emplace_back(emptyMoveB);
+	d1Abort[0].pv = {emptyMoveA, Square(6, 6), Square(9, 9)};
 	d1Abort[0].score = d1Abort[0].uciScore = d1Abort[0].averageScore = mated_in(4);
 	d1Abort[0].selDepth = 5;
 	d1Abort[0].scoreUpperbound = true;
@@ -1376,15 +1415,11 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 	int uninitDepth = 0;
 	check(reconcile_iteration_best_pv(d1Abort, true, true, 1, uninitBest, uninitDepth),
 		  "depth-1 aborted unproven loss must be cleared");
-	check(d1Abort[0].pv.size() == 1 && d1Abort[0].pv[0] == Square(7, 7) && d1Abort[0].score == -VALUE_INFINITE &&
-			  d1Abort[0].uciScore == -VALUE_INFINITE && d1Abort[0].averageScore == -VALUE_INFINITE &&
-			  d1Abort[0].selDepth == 0 && !d1Abort[0].scoreUpperbound && !d1Abort[0].scoreLowerbound,
-		  "depth-1 abort must preserve legal move and clear unproven loss score and metadata");
 
 	// Multi-thread selection must never prefer a cleared depth-1 abort over a scored thread
 	// (including when the scored thread has the same move with a 2-ply PV).
-	RootMove scoredMove(Square(7, 7));
-	scoredMove.pv = {Square(7, 7), Square(7, 8)};
+	RootMove scoredMove(emptyMoveA);
+	scoredMove.pv = {emptyMoveA, Square(6, 6)};
 	scoredMove.score = scoredMove.uciScore = scoredMove.averageScore = 20;
 	scoredMove.selDepth = 2;
 	check(EngineTestAccess::select_best_thread_id(harness.raw_engine(), scoredMove, 1, d1Abort[0], 0) == 0,
@@ -1393,10 +1428,10 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 		  "get_best_thread must prefer scored helper over main thread with cleared depth-1 unproven loss");
 
 	// Cross-move score tracking must not record an unscored / cleared depth-1 abort.
-	const std::vector<Square> opening{Square(7, 7), Square(7, 8)};
 	const auto [bestSq, prevState] =
 		EngineTestAccess::run_unscored_aborted_start_searching(harness.raw_engine(), opening, d1Abort[0]);
-	check(bestSq == Square(7, 7), "unscored depth-1 abort must still return its legal root move");
+	check(bestSq == emptyMoveA && !openingPos.notin(bestSq) && openingPos[bestSq] == Empty,
+		  "unscored depth-1 abort must return a legal empty root move for the position");
 	check(prevState.score == VALUE_INFINITE && prevState.avgScore == VALUE_INFINITE && prevState.side == Empty &&
 			  prevState.moves.empty(),
 		  "unscored depth-1 abort must reset cross-move score context instead of recording an unproven loss");

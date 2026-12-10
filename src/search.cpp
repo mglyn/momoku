@@ -180,7 +180,8 @@ bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedS
 								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth) {
 	if (rootMoves.empty())
 		return false;
-	if (abortedSearch && rootMoves[0].score != -VALUE_INFINITE && is_loss(rootMoves[0].score)) {
+	const bool incompleteIteration = abortedSearch || searchStopped;
+	if (incompleteIteration && rootMoves[0].score != -VALUE_INFINITE && is_loss(rootMoves[0].score)) {
 		if (lastBest.pv.empty() || lastBest.pv[0] == Square::NONE) {
 			rootMoves[0].score = -VALUE_INFINITE;
 			rootMoves[0].uciScore = -VALUE_INFINITE;
@@ -205,7 +206,7 @@ bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedS
 		rootMoves[0].scoreUpperbound = lastBest.scoreUpperbound;
 		return true;
 	}
-	if (!searchStopped && !rootMoves[0].pv.empty() && rootMoves[0].pv[0] != Square::NONE) {
+	if (!incompleteIteration && !rootMoves[0].pv.empty() && rootMoves[0].pv[0] != Square::NONE) {
 		if (lastBest.pv.empty() || rootMoves[0].pv[0] != lastBest.pv[0])
 			lastBestMoveDepth = rootDepth;
 		lastBest.pv = rootMoves[0].pv;
@@ -417,6 +418,7 @@ void Worker::iterative_deepening() {
 
 		size_t pvFirst = 0;
 		pvLast = rootMoves.size();
+		bool iterationCompleted = true;
 
 		// MultiPV loop. We perform a full root search for each PV line
 		for (pvIdx = 0; pvIdx < multiPV; ++pvIdx) {
@@ -460,8 +462,10 @@ void Worker::iterative_deepening() {
 				// If search has been stopped, we break immediately. Sorting is
 				// safe because RootMoves is still valid, although it refers to
 				// the previous iteration.
-				if (threads.stop)
+				if (threads.stop) {
+					iterationCompleted = false;
 					break;
+				}
 
 				// When failing high/low give some update before a re-search.
 				if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta))
@@ -491,29 +495,33 @@ void Worker::iterative_deepening() {
 
 			if (mainThread &&
 				(threads.stop || pvIdx + 1 == multiPV)
-				// A thread that aborted search can have mated-in PV and
+				// A thread that stopped mid-iteration can have mated-in PV and
 				// score that cannot be trusted, i.e. it can be delayed or refuted
 				// if we would have had time to fully search other root-moves. Thus
 				// we suppress this output and below pick a proven score/PV for this
 				// thread (from the previous iteration).
-				&& !(threads.abortedSearch && is_loss(rootMoves[0].uciScore)))
+				&& !(!iterationCompleted && is_loss(rootMoves[0].uciScore)))
 				main_manager()->pv(*this, threads, tt, rootDepth);
 
-			if (threads.stop)
+			if (threads.stop) {
+				if (pvIdx + 1 < multiPV)
+					iterationCompleted = false;
 				break;
+			}
 		}
 
-		if (!threads.stop) {
+		const bool iterationIncomplete = !iterationCompleted;
+		if (!iterationIncomplete) {
 			completedDepth = rootDepth;
 			if (!rootMoves.empty())
 				completedRootScore = rootMoves[0].score;
 		}
 
 		// We make sure not to pick an unproven mated-in score,
-		// in case this thread prematurely stopped search (aborted-search).
-		reconcile_iteration_best_pv(rootMoves, threads.abortedSearch.load(std::memory_order_relaxed),
-									threads.stop.load(std::memory_order_relaxed), rootDepth, lastBest,
-									lastBestMoveDepth);
+		// in case this thread stopped before completing the iteration.
+		reconcile_iteration_best_pv(rootMoves,
+									iterationIncomplete && threads.abortedSearch.load(std::memory_order_relaxed),
+									iterationIncomplete, rootDepth, lastBest, lastBestMoveDepth);
 
 		if (!mainThread)
 			continue;
