@@ -171,7 +171,8 @@ class SearchManager final : public ISearchManager {
 
 	void check_time(Worker& worker) override;
 
-	void pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable& tt, Depth depth) const;
+	void pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable& tt, Depth depth,
+			size_t maxMultiPV = 0) const;
 };
 
 class NullSearchManager : public ISearchManager {

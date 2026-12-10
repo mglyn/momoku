@@ -334,9 +334,12 @@ void Worker::start_searching() {
 	}
 
 	// Send again PV info if we have a new best thread, or if the main thread rolled back
-	// an incomplete iteration's unproven loss to the last completed depth.
-	if (bestThread != this || (rolledBackBestPv && completedDepth > 0 && rootMoves[0].score != -VALUE_INFINITE))
+	// an incomplete iteration's unproven loss to the last completed depth (republish only
+	// the restored primary PV line so untouched completed MultiPV lines keep their depth).
+	if (bestThread != this)
 		main_manager()->pv(*bestThread, threads, tt, std::max<Depth>(1, bestThread->completedDepth));
+	else if (rolledBackBestPv && completedDepth > 0 && rootMoves[0].score != -VALUE_INFINITE)
+		main_manager()->pv(*this, threads, tt, completedDepth, 1);
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
 		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth, bestThread->completedRootScore))
@@ -1258,12 +1261,15 @@ void SearchManager::check_time(Worker& worker) {
 	}
 }
 
-void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable&, Depth depth) const {
+void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable&, Depth depth,
+					   size_t maxMultiPV) const {
 
 	const auto nodes = threads.nodes_searched();
 	const auto& rootMoves = worker.rootMoves;
 	size_t pvIdx = worker.pvIdx;
 	size_t multiPV = std::min(size_t(worker.options["MultiPV"]), rootMoves.size());
+	if (maxMultiPV > 0)
+		multiPV = std::min(multiPV, maxMultiPV);
 
 	for (size_t i = 0; i < multiPV; ++i) {
 
