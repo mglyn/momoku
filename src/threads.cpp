@@ -233,13 +233,21 @@ Thread* ThreadPool::get_best_thread() const {
 
 	std::unordered_map<int, int64_t> votes(2 * std::min(size(), bestThread->worker->rootMoves.size()));
 
-	// Find the minimum score of all threads
-	for (auto&& th : threads)
-		minScore = std::min(minScore, th->worker->rootMoves[0].score);
+	// Find the minimum score among threads that produced a valid score
+	for (auto&& th : threads) {
+		const Value score = th->worker->rootMoves[0].score;
+		if (score != -VALUE_INFINITE)
+			minScore = std::min(minScore, score);
+	}
+	if (minScore == VALUE_INFINITE)
+		return bestThread;
 
 	// Vote according to score and depth, and select the best thread
 	auto thread_voting_value = [minScore](Thread* th) {
-		return (th->worker->rootMoves[0].score - minScore + 14) * int(th->worker->completedDepth);
+		const Value score = th->worker->rootMoves[0].score;
+		if (score == -VALUE_INFINITE)
+			return int64_t(0);
+		return int64_t(score - minScore + 14) * int64_t(th->worker->completedDepth);
 	};
 
 	for (auto&& th : threads)
@@ -248,6 +256,13 @@ Thread* ThreadPool::get_best_thread() const {
 	for (auto&& th : threads) {
 		int bestThreadScore = bestThread->worker->rootMoves[0].score;
 		int newThreadScore = th->worker->rootMoves[0].score;
+
+		if (newThreadScore == -VALUE_INFINITE)
+			continue;
+		if (bestThreadScore == -VALUE_INFINITE) {
+			bestThread = th.get();
+			continue;
+		}
 
 		auto& bestThreadPV = bestThread->worker->rootMoves[0].pv;
 		auto& newThreadPV = th->worker->rootMoves[0].pv;

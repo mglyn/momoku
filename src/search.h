@@ -279,10 +279,17 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
 
-void update_root_pv(std::vector<Square>& rmPv, const Square* childPv, bool exactScore);
+struct CompletedBestRootState {
+	std::vector<Square> pv{Square::NONE};
+	Value score = -VALUE_INFINITE;
+	Value uciScore = -VALUE_INFINITE;
+	Value averageScore = -VALUE_INFINITE;
+	int selDepth = 0;
+	bool scoreLowerbound = false;
+	bool scoreUpperbound = false;
+};
 
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,
-								 int rootDepth, std::vector<Square>& lastBestPV, Value& lastBestScore,
-								 int& lastBestMoveDepth);
+								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth);
 
 #endif
