@@ -51,6 +51,54 @@ constexpr auto TouchedConvMask = []() {
     }
     return mask;
 }();
+
+// Precomputed 25-bit reachability masks per 5x5 value-sum group for every 15x15 move square.
+// Packing all 5 rows of a group into one uint32_t lets the commit loop visit each group in a
+// single tight bit-scan instead of nesting short row loops.
+constexpr auto TouchedGroupMasks = []() {
+    std::array<std::array<uint32_t, 9>, 15 * 15> tbl{};
+    for (int y = 0; y < 15; ++y) {
+        for (int x = 0; x < 15; ++x) {
+            const int bx0 = x - 5;
+            const int by0 = y - 5;
+            for (int gi = 0; gi < 3; ++gi) {
+                for (int gj = 0; gj < 3; ++gj) {
+                    uint32_t mask = 0;
+                    for (int dy = 0; dy < 5; ++dy) {
+                        const int yi = gi * 5 + 1 + dy;
+                        const int ly = yi - by0;
+                        if (ly < 0 || ly >= 13)
+                            continue;
+                        for (int dx = 0; dx < 5; ++dx) {
+                            const int xi = gj * 5 + 1 + dx;
+                            const int lx = xi - bx0;
+                            if (lx < 0 || lx >= 13)
+                                continue;
+                            if (TouchedConvMask[ly] & (1u << lx))
+                                mask |= (1u << (dy * 5 + dx));
+                        }
+                    }
+                    tbl[y * 15 + x][gi * 3 + gj] = mask;
+                }
+            }
+        }
+    }
+    return tbl;
+}();
+
+constexpr auto GroupBitToOuterOff = []() {
+    std::array<uint8_t, 25> off{};
+    for (int dy = 0; dy < 5; ++dy)
+        for (int dx = 0; dx < 5; ++dx)
+            off[dy * 5 + dx] = static_cast<uint8_t>(dy * 17 + dx);
+    return off;
+}();
+
+constexpr int GroupBaseOuter[9] = {
+    1 * 17 + 1,  1 * 17 + 6,  1 * 17 + 11,
+    6 * 17 + 1,  6 * 17 + 6,  6 * 17 + 11,
+    11 * 17 + 1, 11 * 17 + 6, 11 * 17 + 11
+};
 }  // namespace
 
 /// Init the line-shape codes of all cells for an empty board (version 0).
@@ -248,16 +296,10 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
     typedef Batch<FeatDWConvDim, int16_t> ConvB;
     typedef Batch<FeatureDim, int32_t>    VSumB;
 
-    // Touched interior bounding box in outer coordinates [1..boardSize].
     // Persistent deltaConv[outerCells] stays zero on all interior cells [1..boardSize]^2 between
     // moves because commit visits every reachable interior cell and clears it on read; outer
     // border padding (row/col 0 and boardSize+1) is write-only and never read.
-    const int bx0 = x - 5;
-    const int by0 = y - 5;
-    const int x0  = std::max(bx0, 1);
-    const int y0  = std::max(by0, 1);
-    const int x1  = std::min(x + 7, boardSize);
-    const int y1  = std::min(y + 7, boardSize);
+    static_assert(boardSize == 15 && outerBoardSize == 17 && ValueSumType::NGroup == 3);
 
     struct OnePointChange
     {
@@ -426,12 +468,13 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
         accumulateConvAndValue(x, y, oldFeats, newFeats);
     }
 
-    // Prefetch first few codebook entries before entering the ray loop
-    constexpr int PrefetchAhead = 4;
+    // Prefetch first few codebook and mapSum entries before entering the ray loop
+    constexpr int PrefetchAhead = 6;
     for (int p = 0; p < std::min(changeCount, PrefetchAhead); ++p) {
         const auto &c = changeTable[p];
         prefetchFeature(w.codebook[c.mappingIdx][c.oldCodebookIdx]);
         prefetchFeature(w.codebook[c.mappingIdx][c.newCodebookIdx]);
+        prefetchFeature(mapSum[c.oldMapIdx].data());
     }
 
     // Incremental update feature sum along the 4 rays
@@ -441,6 +484,7 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
             const auto &next = changeTable[i + PrefetchAhead];
             prefetchFeature(w.codebook[next.mappingIdx][next.oldCodebookIdx]);
             prefetchFeature(w.codebook[next.mappingIdx][next.newCodebookIdx]);
+            prefetchFeature(mapSum[next.oldMapIdx].data());
         }
         // Update mapSum
         I16Op::R oldFeats[FeatB::NumBatch];
@@ -460,78 +504,82 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
         accumulateConvAndValue(c.x, c.y, oldFeats, newFeats);
     }
 
-    // Commit touched mapConv cells grouped by 5x5 value-sum block so each group's lower-32
-    // int32 accumulators stay live in registers across the entire block instead of spilling to a
-    // 2.3 KB stack array.
-    int      newMapConvIdx = changeNum.outer;
-    uint16_t groupXMask[ValueSumType::NGroup];
-    for (int gj = 0; gj < ValueSumType::NGroup; gj++) {
-        const int gx0 = std::max(x0, gj * 5 + 1);
-        const int gx1 = std::min(x1, gj * 5 + 5);
-        if (gx0 <= gx1) {
-            const int lo   = gx0 - bx0;
-            const int cnt  = gx1 - gx0 + 1;
-            groupXMask[gj] = static_cast<uint16_t>(((1u << cnt) - 1u) << lo);
-        } else {
-            groupXMask[gj] = 0;
-        }
-    }
+    // Commit touched mapConv cells grouped by 5x5 value-sum block using precomputed 25-bit masks
+    // and 2-way unrolling so each group's lower-32 int32 accumulators stay in registers without
+    // short nested row-loop exits.
+    int             newMapConvIdx = changeNum.outer;
+    const auto     &gMasks        = TouchedGroupMasks[centerInnerIdx];
+    const uint16_t *prevOuterTbl  = versionOuterIndexTable + outerVersionIdxBasePrev;
+    uint16_t       *curOuterTbl   = versionOuterIndexTable + outerVersionIdxBase;
+    const auto      zero16        = I16Op::setzero();
 
-    for (int gi = 0; gi < ValueSumType::NGroup; gi++) {
-        const int ry0 = std::max(y0, gi * 5 + 1);
-        const int ry1 = std::min(y1, gi * 5 + 5);
-        if (ry0 > ry1)
+    for (int g = 0; g < ValueSumType::NGroup * ValueSumType::NGroup; ++g) {
+        uint32_t mask = gMasks[g];
+        if (!mask)
             continue;
-        for (int gj = 0; gj < ValueSumType::NGroup; gj++) {
-            const uint16_t gxMask = groupXMask[gj];
-            if (!gxMask)
-                continue;
 
-            uint16_t anyMask = 0;
-            for (int yi = ry0; yi <= ry1; yi++)
-                anyMask = static_cast<uint16_t>(anyMask | (TouchedConvMask[yi - by0] & gxMask));
-            if (!anyMask)
-                continue;
+        auto    *vGroup = valueSumNew.group[g / ValueSumType::NGroup][g % ValueSumType::NGroup].data();
+        I32Op::R acc[ConvB::NumBatch * 2];
+        for (int b = 0; b < ConvB::NumBatch; b++) {
+            acc[2 * b + 0] = I32LS::load(vGroup + (2 * b + 0) * VSumB::RegWidth);
+            acc[2 * b + 1] = I32LS::load(vGroup + (2 * b + 1) * VSumB::RegWidth);
+        }
 
-            auto    *vGroup = valueSumNew.group[gi][gj].data();
-            I32Op::R acc[ConvB::NumBatch * 2];
+        const int baseOuter = GroupBaseOuter[g];
+        while (mask & (mask - 1)) {
+            const int b0 = std::countr_zero(mask);
+            mask &= mask - 1;
+            const int b1 = std::countr_zero(mask);
+            mask &= mask - 1;
+            const int o0    = baseOuter + GroupBitToOuterOff[b0];
+            const int o1    = baseOuter + GroupBitToOuterOff[b1];
+            const int old0  = prevOuterTbl[o0];
+            const int old1  = prevOuterTbl[o1];
+            curOuterTbl[o0] = static_cast<uint16_t>(newMapConvIdx);
+            curOuterTbl[o1] = static_cast<uint16_t>(newMapConvIdx + 1);
             for (int b = 0; b < ConvB::NumBatch; b++) {
-                acc[2 * b + 0] = I32LS::load(vGroup + (2 * b + 0) * VSumB::RegWidth);
-                acc[2 * b + 1] = I32LS::load(vGroup + (2 * b + 1) * VSumB::RegWidth);
+                const int off   = b * ConvB::RegWidth;
+                auto      oldF0 = I16LS::load(mapConv[old0].data() + off);
+                auto      oldF1 = I16LS::load(mapConv[old1].data() + off);
+                auto      delF0 = I16LS::load(deltaConv[o0].data() + off);
+                auto      delF1 = I16LS::load(deltaConv[o1].data() + off);
+                I16LS::store(deltaConv[o0].data() + off, zero16);
+                I16LS::store(deltaConv[o1].data() + off, zero16);
+                auto newF0 = I16Op::add(oldF0, delF0);
+                auto newF1 = I16Op::add(oldF1, delF1);
+                I16LS::store(mapConv[newMapConvIdx].data() + off, newF0);
+                I16LS::store(mapConv[newMapConvIdx + 1].data() + off, newF1);
+                auto df0        = I16Op::sub(I16Op::max(newF0, zero16), I16Op::max(oldF0, zero16));
+                auto df1        = I16Op::sub(I16Op::max(newF1, zero16), I16Op::max(oldF1, zero16));
+                auto [v00, v01] = Convert<int16_t, int32_t>::convert(df0);
+                auto [v10, v11] = Convert<int16_t, int32_t>::convert(df1);
+                acc[2 * b + 0]  = I32Op::add(acc[2 * b + 0], I32Op::add(v00, v10));
+                acc[2 * b + 1]  = I32Op::add(acc[2 * b + 1], I32Op::add(v01, v11));
             }
-
-            const auto zero16 = I16Op::setzero();
-            for (int yi = ry0, outerIdxBase = ry0 * outerBoardSize; yi <= ry1;
-                 yi++, outerIdxBase += outerBoardSize) {
-                uint16_t subMask = static_cast<uint16_t>(TouchedConvMask[yi - by0] & gxMask);
-                while (subMask) {
-                    const int lx            = std::countr_zero(subMask);
-                    subMask                 = static_cast<uint16_t>(subMask & (subMask - 1));
-                    const int outerIdx      = bx0 + lx + outerIdxBase;
-                    const int oldMapConvIdx = versionOuterIndexTable[outerVersionIdxBasePrev + outerIdx];
-                    versionOuterIndexTable[outerVersionIdxBase + outerIdx] = newMapConvIdx;
-                    for (int b = 0; b < ConvB::NumBatch; b++) {
-                        const int off        = b * ConvB::RegWidth;
-                        auto      oldConvF   = I16LS::load(mapConv[oldMapConvIdx].data() + off);
-                        auto      deltaConvF = I16LS::load(deltaConv[outerIdx].data() + off);
-                        I16LS::store(deltaConv[outerIdx].data() + off, zero16);
-                        auto newConvF = I16Op::add(oldConvF, deltaConvF);
-                        I16LS::store(mapConv[newMapConvIdx].data() + off, newConvF);
-                        oldConvF       = I16Op::max(oldConvF, zero16);  // relu
-                        newConvF       = I16Op::max(newConvF, zero16);  // relu
-                        auto deltaF    = I16Op::sub(newConvF, oldConvF);
-                        auto [v0, v1]  = Convert<int16_t, int32_t>::convert(deltaF);
-                        acc[2 * b + 0] = I32Op::add(acc[2 * b + 0], v0);
-                        acc[2 * b + 1] = I32Op::add(acc[2 * b + 1], v1);
-                    }
-                    newMapConvIdx++;
-                }
-            }
-
+            newMapConvIdx += 2;
+        }
+        if (mask) {
+            const int outerIdx      = baseOuter + GroupBitToOuterOff[std::countr_zero(mask)];
+            const int oldMapConvIdx = prevOuterTbl[outerIdx];
+            curOuterTbl[outerIdx]   = static_cast<uint16_t>(newMapConvIdx);
             for (int b = 0; b < ConvB::NumBatch; b++) {
-                I32LS::store(vGroup + (2 * b + 0) * VSumB::RegWidth, acc[2 * b + 0]);
-                I32LS::store(vGroup + (2 * b + 1) * VSumB::RegWidth, acc[2 * b + 1]);
+                const int off        = b * ConvB::RegWidth;
+                auto      oldConvF   = I16LS::load(mapConv[oldMapConvIdx].data() + off);
+                auto      deltaConvF = I16LS::load(deltaConv[outerIdx].data() + off);
+                I16LS::store(deltaConv[outerIdx].data() + off, zero16);
+                auto newConvF  = I16Op::add(oldConvF, deltaConvF);
+                I16LS::store(mapConv[newMapConvIdx].data() + off, newConvF);
+                auto deltaF    = I16Op::sub(I16Op::max(newConvF, zero16), I16Op::max(oldConvF, zero16));
+                auto [v0, v1]  = Convert<int16_t, int32_t>::convert(deltaF);
+                acc[2 * b + 0] = I32Op::add(acc[2 * b + 0], v0);
+                acc[2 * b + 1] = I32Op::add(acc[2 * b + 1], v1);
             }
+            newMapConvIdx++;
+        }
+
+        for (int b = 0; b < ConvB::NumBatch; b++) {
+            I32LS::store(vGroup + (2 * b + 0) * VSumB::RegWidth, acc[2 * b + 0]);
+            I32LS::store(vGroup + (2 * b + 1) * VSumB::RegWidth, acc[2 * b + 1]);
         }
     }
 
