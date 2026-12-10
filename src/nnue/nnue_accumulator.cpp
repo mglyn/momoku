@@ -561,49 +561,40 @@ void Accumulator::move(const Weight &w, int pieceColor, int x, int y)
             newMapConvIdx++;
         };
 
-        // Limit 2-way unrolling to 256/512-bit paths where acc[] fits comfortably in vector
-        // registers; SSE4.1 (NumBatch == 4, 8 acc XMMs) avoids commit-loop spills with 1-way.
-        if constexpr (ConvB::NumBatch <= 2) {
-            while (mask & (mask - 1)) {
-                const int b0 = std::countr_zero(mask);
-                mask &= mask - 1;
-                const int b1 = std::countr_zero(mask);
-                mask &= mask - 1;
-                const int o0    = baseOuter + GroupBitToOuterOff[b0];
-                const int o1    = baseOuter + GroupBitToOuterOff[b1];
-                const int old0  = prevOuterTbl[o0];
-                const int old1  = prevOuterTbl[o1];
-                curOuterTbl[o0] = static_cast<uint16_t>(newMapConvIdx);
-                curOuterTbl[o1] = static_cast<uint16_t>(newMapConvIdx + 1);
-                for (int b = 0; b < ConvB::NumBatch; b++) {
-                    const int off   = b * ConvB::RegWidth;
-                    auto      oldF0 = I16LS::load(mapConv[old0].data() + off);
-                    auto      oldF1 = I16LS::load(mapConv[old1].data() + off);
-                    auto      delF0 = I16LS::load(deltaConv[o0].data() + off);
-                    auto      delF1 = I16LS::load(deltaConv[o1].data() + off);
-                    I16LS::store(deltaConv[o0].data() + off, zero16);
-                    I16LS::store(deltaConv[o1].data() + off, zero16);
-                    auto newF0 = I16Op::add(oldF0, delF0);
-                    auto newF1 = I16Op::add(oldF1, delF1);
-                    I16LS::store(mapConv[newMapConvIdx].data() + off, newF0);
-                    I16LS::store(mapConv[newMapConvIdx + 1].data() + off, newF1);
-                    auto df0        = I16Op::sub(I16Op::max(newF0, zero16), I16Op::max(oldF0, zero16));
-                    auto df1        = I16Op::sub(I16Op::max(newF1, zero16), I16Op::max(oldF1, zero16));
-                    auto [v00, v01] = Convert<int16_t, int32_t>::convert(df0);
-                    auto [v10, v11] = Convert<int16_t, int32_t>::convert(df1);
-                    acc[2 * b + 0]  = I32Op::add(acc[2 * b + 0], I32Op::add(v00, v10));
-                    acc[2 * b + 1]  = I32Op::add(acc[2 * b + 1], I32Op::add(v01, v11));
-                }
-                newMapConvIdx += 2;
+        while (mask & (mask - 1)) {
+            const int b0 = std::countr_zero(mask);
+            mask &= mask - 1;
+            const int b1 = std::countr_zero(mask);
+            mask &= mask - 1;
+            const int o0    = baseOuter + GroupBitToOuterOff[b0];
+            const int o1    = baseOuter + GroupBitToOuterOff[b1];
+            const int old0  = prevOuterTbl[o0];
+            const int old1  = prevOuterTbl[o1];
+            curOuterTbl[o0] = static_cast<uint16_t>(newMapConvIdx);
+            curOuterTbl[o1] = static_cast<uint16_t>(newMapConvIdx + 1);
+            for (int b = 0; b < ConvB::NumBatch; b++) {
+                const int off   = b * ConvB::RegWidth;
+                auto      oldF0 = I16LS::load(mapConv[old0].data() + off);
+                auto      oldF1 = I16LS::load(mapConv[old1].data() + off);
+                auto      delF0 = I16LS::load(deltaConv[o0].data() + off);
+                auto      delF1 = I16LS::load(deltaConv[o1].data() + off);
+                I16LS::store(deltaConv[o0].data() + off, zero16);
+                I16LS::store(deltaConv[o1].data() + off, zero16);
+                auto newF0 = I16Op::add(oldF0, delF0);
+                auto newF1 = I16Op::add(oldF1, delF1);
+                I16LS::store(mapConv[newMapConvIdx].data() + off, newF0);
+                I16LS::store(mapConv[newMapConvIdx + 1].data() + off, newF1);
+                auto df0        = I16Op::sub(I16Op::max(newF0, zero16), I16Op::max(oldF0, zero16));
+                auto df1        = I16Op::sub(I16Op::max(newF1, zero16), I16Op::max(oldF1, zero16));
+                auto [v00, v01] = Convert<int16_t, int32_t>::convert(df0);
+                auto [v10, v11] = Convert<int16_t, int32_t>::convert(df1);
+                acc[2 * b + 0]  = I32Op::add(acc[2 * b + 0], I32Op::add(v00, v10));
+                acc[2 * b + 1]  = I32Op::add(acc[2 * b + 1], I32Op::add(v01, v11));
             }
-            if (mask)
-                commitSingle(std::countr_zero(mask));
-        } else {
-            while (mask) {
-                commitSingle(std::countr_zero(mask));
-                mask &= mask - 1;
-            }
+            newMapConvIdx += 2;
         }
+        if (mask)
+            commitSingle(std::countr_zero(mask));
 
         for (int b = 0; b < ConvB::NumBatch; b++) {
             I32LS::store(vGroup + (2 * b + 0) * VSumB::RegWidth, acc[2 * b + 0]);
