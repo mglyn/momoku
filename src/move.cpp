@@ -382,8 +382,7 @@ void MovePicker::extraScore() {
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;
 	const int cmBonus = params ? params->counterMoveBonus : 20;
-	const bool allowCounter =
-		counterMoveHistory && !(st.cntT[T5][op] + st.cntT[TH4][op] + st.cntT[T4H3][op]) && st.move != Square::NONE;
+	const bool allowCounter = counterMoveHistory && !st.cntT[T5][op] && st.move != Square::NONE;
 	std::pair<Square, FType> counterEntry{Square::NONE, TNone};
 	if (allowCounter)
 		counterEntry = (*counterMoveHistory)[op][st.move.moveIndex()];
