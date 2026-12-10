@@ -356,6 +356,42 @@ class EngineTestAccess {
 			published.depth = -1;
 		return published;
 	}
+
+	static std::vector<InfoFull> run_multipv_rolled_back_start_searching(Engine& engine,
+																		 const std::vector<Square>& moves,
+																		 const std::vector<RootMove>& rootMoves,
+																		 Depth completedDepth) {
+		engine.set_options("MultiPV", rootMoves.size());
+		engine.search_clear();
+		std::vector<InfoFull> published;
+		auto prevCallback = std::move(engine.updateContext.onUpdateFull);
+		engine.set_on_update_full([&](const InfoFull& info) { published.push_back(info); });
+		engine.threads.run_on_thread(0, [&] {
+			Position pos(RULE_BOARD_SIZE, !Nnue::enabled());
+			for (Square sq : moves)
+				pos.make_move(sq);
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->limits = LimitsType{};
+			worker->params = SearchParams{};
+			worker->nodes = worker->bestMoveChanges = 0;
+			worker->qnodes = 0;
+			worker->pvIdx = 0;
+			worker->rootDepth = completedDepth + 1;
+			worker->completedDepth = completedDepth;
+			worker->completedRootScore = rootMoves.front().score;
+			worker->rolledBackBestPv = true;
+			worker->rootMoves = rootMoves;
+			worker->rootPos = pos;
+
+			engine.threads.stop = true;
+			engine.threads.abortedSearch = true;
+			worker->start_searching();
+		});
+		engine.threads.wait_on_thread(0);
+		engine.updateContext.onUpdateFull = std::move(prevCallback);
+		engine.set_options("MultiPV", 1);
+		return published;
+	}
 };
 
 namespace {
@@ -546,6 +582,8 @@ struct SearchResult {
 	Value lastInfoScore = VALUE_NONE;
 	std::string lastInfoBound;
 	std::vector<Square> lastInfoPv;
+	int lastMultiPv2Depth = 0;
+	int maxMultiPv2Depth = 0;
 };
 
 class SearchHarness {
@@ -567,9 +605,14 @@ class SearchHarness {
 			result.score = info.score;
 		});
 		engine.set_on_update_full([this](const InfoFull& info) {
+			std::lock_guard lock(mutex);
+			if (info.multiPV == 2) {
+				result.lastMultiPv2Depth = info.depth;
+				result.maxMultiPv2Depth = std::max(result.maxMultiPv2Depth, info.depth);
+				return;
+			}
 			if (info.multiPV != 1)
 				return;
-			std::lock_guard lock(mutex);
 			result.score = info.score;
 			result.gotInfo = true;
 			result.lastInfoDepth = info.depth;
@@ -1513,6 +1556,35 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 	check(reproRes.gotInfo && reproRes.lastInfoScore == reproRes.score &&
 			  reproRes.lastInfoBound == reproRes.finalBound && reproRes.lastInfoPv == reproRes.pv,
 		  "final UCI info before bestmove must match adopted score, bound, and PV after rollback");
+
+	// 6. MultiPV=2 rollback must only republish the restored primary PV line at completedDepth
+	//    without downgrading an untouched completed secondary PV line to completedDepth - 1.
+	RootMove secondaryMove(emptyMoveB);
+	secondaryMove.pv = {emptyMoveB, Square(5, 8), Square(8, 5)};
+	secondaryMove.score = -VALUE_INFINITE; // not yet updated in the aborted next iteration
+	secondaryMove.previousScore = -540;
+	secondaryMove.uciScore = -540;
+	secondaryMove.selDepth = 9;
+	const std::vector<InfoFull> multiPvRepublished = EngineTestAccess::run_multipv_rolled_back_start_searching(
+		harness.raw_engine(), opening, {restoredMove, secondaryMove}, 8);
+	check(multiPvRepublished.size() == 1 && multiPvRepublished[0].multiPV == 1 && multiPvRepublished[0].depth == 8 &&
+			  multiPvRepublished[0].score == -501 && multiPvRepublished[0].bound.empty() &&
+			  multiPvRepublished[0].pv == restoredMove.pv,
+		  "MultiPV rollback republication must emit only the restored primary line at completedDepth");
+
+	// End-to-end MultiPV=2 check on bench position 6 (both 550 and 1030 nodes):
+	// the secondary line's final reported depth must not regress below its completed depth.
+	harness.configure("MultiPV", 2);
+	for (std::size_t nodeBudget : {std::size_t(550), std::size_t(1030)}) {
+		const SearchResult multiPvRes = harness.run(rollbackReproPos, nodeBudget, true);
+		check_legal_bestmove(rollbackReproPos, multiPvRes, "rollback_repro_pos6_multipv2");
+		check(multiPvRes.gotInfo && multiPvRes.lastInfoScore == multiPvRes.score &&
+				  multiPvRes.lastInfoBound == multiPvRes.finalBound && multiPvRes.lastInfoPv == multiPvRes.pv,
+			  "MultiPV=2 final primary UCI info must match adopted score, bound, and PV");
+		check(multiPvRes.maxMultiPv2Depth > 0 && multiPvRes.lastMultiPv2Depth == multiPvRes.maxMultiPv2Depth,
+			  "MultiPV=2 rollback must not downgrade the secondary PV line's reported depth");
+	}
+	harness.configure("MultiPV", 1);
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {
