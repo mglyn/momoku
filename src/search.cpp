@@ -333,8 +333,9 @@ void Worker::start_searching() {
 		main_manager()->previousTimeReduction = 1.0;
 	}
 
-	// Send again PV info if we have a new best thread
-	if (bestThread != this)
+	// Send again PV info if we have a new best thread, or if the main thread rolled back
+	// an incomplete iteration's unproven loss to the last completed depth.
+	if (bestThread != this || (rolledBackBestPv && completedDepth > 0 && rootMoves[0].score != -VALUE_INFINITE))
 		main_manager()->pv(*bestThread, threads, tt, std::max<Depth>(1, bestThread->completedDepth));
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
@@ -493,6 +494,8 @@ void Worker::iterative_deepening() {
 			// Sort the PV lines searched so far and publish a protocol update
 			std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
 
+			const bool rootMoveIsLoss = (rootMoves[0].score != -VALUE_INFINITE && is_loss(rootMoves[0].score)) ||
+										(rootMoves[0].uciScore != -VALUE_INFINITE && is_loss(rootMoves[0].uciScore));
 			if (mainThread &&
 				(threads.stop || pvIdx + 1 == multiPV)
 				// A thread that stopped mid-iteration can have mated-in PV and
@@ -500,7 +503,7 @@ void Worker::iterative_deepening() {
 				// if we would have had time to fully search other root-moves. Thus
 				// we suppress this output and below pick a proven score/PV for this
 				// thread (from the previous iteration).
-				&& !(!iterationCompleted && is_loss(rootMoves[0].uciScore)))
+				&& !(!iterationCompleted && rootMoveIsLoss))
 				main_manager()->pv(*this, threads, tt, rootDepth);
 
 			if (threads.stop) {
@@ -519,9 +522,9 @@ void Worker::iterative_deepening() {
 
 		// We make sure not to pick an unproven mated-in score,
 		// in case this thread stopped before completing the iteration.
-		reconcile_iteration_best_pv(rootMoves,
-									iterationIncomplete && threads.abortedSearch.load(std::memory_order_relaxed),
-									iterationIncomplete, rootDepth, lastBest, lastBestMoveDepth);
+		rolledBackBestPv = reconcile_iteration_best_pv(
+			rootMoves, iterationIncomplete && threads.abortedSearch.load(std::memory_order_relaxed),
+			iterationIncomplete, rootDepth, lastBest, lastBestMoveDepth);
 
 		if (!mainThread)
 			continue;
