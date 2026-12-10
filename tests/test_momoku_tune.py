@@ -111,6 +111,14 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual(stats.status, "H1_ACCEPTED")
         self.assertTrue(math.isfinite(stats.nelo))
 
+    def test_default_gate_presets_contract(self):
+        stc = mt.PRESETS["stc"]
+        ltc = mt.PRESETS["ltc"]
+        simplify = mt.PRESETS["simplify"]
+        self.assertEqual((stc["elo0"], stc["elo1"], stc["max_pairs"]), (0.0, 8.0, 10000))
+        self.assertEqual((ltc["elo0"], ltc["elo1"], ltc["max_pairs"]), (0.0, 8.0, 8000))
+        self.assertEqual((simplify["elo0"], simplify["elo1"], simplify["max_pairs"]), (-8.0, 2.0, 8000))
+
     def test_frozen_opening_books_valid_and_d4_disjoint(self):
         stc = json.loads(mt.DEFAULT_STC_OPENINGS.read_text(encoding="utf-8"))
         ltc = json.loads(mt.DEFAULT_LTC_OPENINGS.read_text(encoding="utf-8"))

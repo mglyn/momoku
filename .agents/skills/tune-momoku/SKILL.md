@@ -75,7 +75,7 @@ For any functional change (Track A or Track B):
    ```bash
    python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/momoku-exp/verify.json
    ```
-2. **Stage 1 — STC Pentanomial SPRT** (`[0, +20]` on `stc_tune_256.json`, Fishtest clock 10+0.1 auto-scaled by NPS):
+2. **Stage 1 — STC Pentanomial SPRT** (`[0, +8]` on `stc_tune_256.json`, Fishtest clock 10+0.1 auto-scaled by NPS):
    ```bash
    python3 scripts/momoku_tune.py match --preset stc \
      --base /tmp/momoku-base/momok_0.0.9_nnue_release \
@@ -83,7 +83,7 @@ For any functional change (Track A or Track B):
      --output /tmp/momoku-exp/stc
    ```
    Require `H1_ACCEPTED` (zero faults). If `H0_REJECTED`, stop and discard/revise.
-3. **Stage 2 — Held-Out LTC Pentanomial SPRT** (`[0, +15]` on `ltc_validate_256.json`):
+3. **Stage 2 — Held-Out LTC Pentanomial SPRT** (`[0, +8]` on `ltc_validate_256.json`):
    - Both stages use the default game-clock mode (`--mode clock`), so NPS changes, pruning efficiency and time management all count, exactly like Fishtest. `--mode nodes` is only for deterministic debugging.
    ```bash
    python3 scripts/momoku_tune.py match --preset ltc \

@@ -273,6 +273,7 @@ class ClusterUnitTests(unittest.TestCase):
             {
                 "name": "drain-fault",
                 "preset": "stc",
+                "elo1": 20.0,
                 "base_ref": COMMIT_A,
                 "cand_ref": COMMIT_B,
                 "mode": "movetime",
@@ -321,6 +322,7 @@ class ClusterUnitTests(unittest.TestCase):
             {
                 "name": "drain-expire-fail-closed",
                 "preset": "stc",
+                "elo1": 20.0,
                 "base_ref": COMMIT_A,
                 "cand_ref": COMMIT_B,
                 "mode": "movetime",
@@ -358,6 +360,7 @@ class ClusterUnitTests(unittest.TestCase):
             {
                 "name": "drain-clean",
                 "preset": "stc",
+                "elo1": 20.0,
                 "base_ref": COMMIT_A,
                 "cand_ref": COMMIT_B,
                 "mode": "movetime",
@@ -1228,6 +1231,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                 "kind": "sprt",
                 "name": "fault-spool-repro",
                 "preset": "stc",
+                "elo1": 20.0,
                 "base_kind": "external",
                 "base_ref": "base",
                 "base_allowed_sha256": {my_plat: dummy_sha},
@@ -1452,6 +1456,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                 {
                     "name": f"reconcile-{scenario}",
                     "preset": "stc",
+                    "elo1": 20.0,
                     "base_ref": COMMIT_A,
                     "cand_ref": COMMIT_B,
                     "mode": "movetime",
