@@ -97,10 +97,10 @@ flowchart LR
 ### 2.3 评估体系（Rapfi Mix9SVQ NNUE + 经典评估）
 
 - **代码位置**：
-  - 线程级评估器与同步：`src/nnue.h`、`src/nnue.cpp:30-188`（`Evaluator::sync`、`Nnue::evaluate`、`Nnue::evaluatePolicy`）
-  - 增量累加器：`src/nnue/nnue_accumulator.h`、`src/nnue/nnue_accumulator.cpp:228-541`（`Accumulator::move` / `undo`）
-  - 价值与策略头：`src/nnue/network.h`、`src/nnue/network.cpp:59-347`（`starBlock4`、`evaluateValue`、`evaluatePolicy`）
-  - SIMD 与权重流：`src/nnue/layers/{isa,vec,activation,linear}.h`、`src/nnue/weight_stream.*`、`src/nnue/weights.cpp`
+  - 线程级评估器与同步：`src/nnue.h`、`src/nnue.cpp`（`Evaluator::sync`、`Nnue::evaluate`、`Nnue::evaluatePolicy`）
+  - 增量累加器与算子契约：`src/nnue/backend.h`、`src/nnue/nnue_accumulator.h`、`src/nnue/nnue_accumulator.cpp`（`Accumulator::move` / `undo`）
+  - 价值与策略头入口与权重流：`src/nnue/network.h`、`src/nnue/network.cpp`、`src/nnue/weight_stream.*`、`src/nnue/weights.cpp`
+  - 按 ISA 独立的原生算子后端（零 SIMDe）：`src/nnue/backends/backend_{scalar,sse41,avx2,avx512}.cpp`
 - **关键机制**：
   1. **双视角懒同步**：`Evaluator` 维护 `accumulators[2]`（黑/白视角各一），仅在真正调用 `evaluate` / `evaluatePolicy` 时回退到与 `Position` 的公共前缀并增量 `move()`，跳过所有被剪枝/TT 截断的节点。
   2. **累加器与网络推理优化**（PR #12, #22, #31–#35, #37）：

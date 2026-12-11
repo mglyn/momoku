@@ -40,7 +40,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_CMAKE_INIT = REPO_ROOT / "scripts" / "verify-cmake-version.cmake"
 NNUE_ISA_NAMES = {"SSE": "SSE4.1", "AVX2": "AVX2/FMA", "AVX2VNNI": "AVX2VNNI",
                   "AVX2VNNIINT8": "AVX2VNNIINT8", "AVX512": "AVX512",
-                  "AVX512VNNI": "AVX512VNNI", "disabled": "disabled"}
+                  "AVX512VNNI": "AVX512VNNI", "SCALAR": "SCALAR", "disabled": "disabled"}
 OPENINGS_DIR = REPO_ROOT / "bench" / "openings"
 DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"

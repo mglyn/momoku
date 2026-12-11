@@ -15,7 +15,7 @@
 
 - **核心热路径文件**（`master @ 3009d05`，AVX512VNNI `bench d24` 实测占比）：
   - [src/nnue/nnue_accumulator.cpp](../src/nnue/nnue_accumulator.cpp)（**33.4%**）：Mix9SVQ 增量累加器 `Accumulator::move`（四射线交错更新、持久 `deltaConv`、5×5 分组 commit）。
-  - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/layers/](../src/nnue/layers/)（**29.8%**）：`starBlock4` / `evaluateValue` / `evaluatePolicy` SIMD 推理内核。
+  - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/backends/](../src/nnue/backends/)（**29.8%**）：`starBlock4` / `evalValueHead` / `evalPolicyHead` 按 ISA 独立的原生 SIMD 算子内核。
   - [src/position.cpp](../src/position.cpp)（**9.4%**）：`make_move_impl<false>` 四方向单线棋型更新与 `candCol[16]` 维护。
   - [src/move.cpp](../src/move.cpp)（**7.7%**）：`MovePicker::nextMove()` 与 `extraScore()` 评分。
   - [src/tt.cpp](../src/tt.cpp)（**3.4%**）：64B 5-slot 置换表探测与写入（已验证子表预取无效，详见 [bench/experiments.md](../bench/experiments.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。

@@ -129,7 +129,7 @@ struct OnePointChange {
 };
 
 inline void prefetchLine(const void* ptr) noexcept {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
+#if defined(__GNUC__) || defined(__clang__)
 	__builtin_prefetch(ptr, 0, 3);
 #else
 	(void)ptr;
