@@ -337,12 +337,15 @@ void Worker::start_searching() {
 	// an incomplete iteration's unproven loss to the last completed depth (republish only
 	// the restored primary PV line so untouched completed MultiPV lines keep their depth).
 	if (bestThread != this)
-		main_manager()->pv(*bestThread, threads, tt, std::max<Depth>(1, bestThread->completedDepth));
-	else if (rolledBackBestPv && completedDepth > 0 && rootMoves[0].score != -VALUE_INFINITE)
-		main_manager()->pv(*this, threads, tt, completedDepth, 1);
+		main_manager()->pv(*bestThread, threads, tt,
+						   std::max<Depth>(1, bestThread->completedDepth.load(std::memory_order_relaxed)));
+	else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
+			 rootMoves[0].score != -VALUE_INFINITE)
+		main_manager()->pv(*this, threads, tt, completedDepth.load(std::memory_order_relaxed), 1);
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
-		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth, bestThread->completedRootScore))
+		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth.load(std::memory_order_relaxed),
+								 bestThread->completedRootScore))
 			bestThread->rootMoves[0].swap = true;
 	}
 
@@ -358,7 +361,7 @@ Depth Worker::pick_next_depth(int lastDepth) {
 		size_t numThreadsAboveNextDepth = 0;
 
 		for (const auto& th : threads) {
-			if (th->id() != threadIdx && th->worker->completedDepth + 1 >= nextDepth)
+			if (th->id() != threadIdx && th->worker->completedDepth.load(std::memory_order_relaxed) + 1 >= nextDepth)
 				numThreadsAboveNextDepth++;
 		}
 
@@ -518,7 +521,7 @@ void Worker::iterative_deepening() {
 
 		const bool iterationIncomplete = !iterationCompleted;
 		if (!iterationIncomplete) {
-			completedDepth = rootDepth;
+			completedDepth.store(rootDepth, std::memory_order_relaxed);
 			if (!rootMoves.empty())
 				completedRootScore = rootMoves[0].score;
 		}
@@ -538,7 +541,8 @@ void Worker::iterative_deepening() {
 
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
-			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && completedDepth >= 1;
+			const Depth doneDepth = completedDepth.load(std::memory_order_relaxed);
+			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && doneDepth >= 1;
 			const bool provenWin =
 				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
 			bool softTimeUp = false;
@@ -561,7 +565,7 @@ void Worker::iterative_deepening() {
 				const double instability = std::clamp(1.0 + 1.5 * avgChanges, 1.0, 2.5);
 				double effortScale = 1.0;
 				const uint64_t mainNodes = nodes.load(std::memory_order_relaxed);
-				if (completedDepth >= 6 && mainNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(mainNodes) &&
+				if (doneDepth >= 6 && mainNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(mainNodes) &&
 					stableDepth >= 4)
 					effortScale = 0.85;
 				// Center softTarget around 1.20x of the legacy 60% stop threshold (~72% of optimum)
@@ -1254,9 +1258,9 @@ void SearchManager::check_time(Worker& worker) {
 	if (
 		// Later we rely on the fact that we can at least use the mainthread previous
 		// root-search score and PV in a multithreaded environment to prove mated-in scores.
-		(nodeLimitReached ||
-		 (worker.completedDepth >= 1 && ((worker.limits.use_time_management() && (elapsed > tm.maximum())) ||
-										 (worker.limits.movetime && elapsed >= worker.limits.movetime))))) {
+		(nodeLimitReached || (worker.completedDepth.load(std::memory_order_relaxed) >= 1 &&
+							  ((worker.limits.use_time_management() && (elapsed > tm.maximum())) ||
+							   (worker.limits.movetime && elapsed >= worker.limits.movetime))))) {
 		worker.threads.stop = worker.threads.abortedSearch = true;
 	}
 }

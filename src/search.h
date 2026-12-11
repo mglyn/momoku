@@ -210,7 +210,8 @@ class Worker {
 	SearchParams params;
 	Position rootPos;
 	std::vector<RootMove> rootMoves;
-	Depth rootDepth, completedDepth;
+	Depth rootDepth = 0;
+	std::atomic<Depth> completedDepth{0};
 	Value completedRootScore = VALUE_NONE;
 	bool rolledBackBestPv = false;
 	Value rootDelta;

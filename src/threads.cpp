@@ -74,11 +74,13 @@ Thread::Thread(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, siz
 // Destructor wakes up the thread in idle_loop() and waits
 // for its termination. Thread should be already waiting.
 Thread::~Thread() {
-
-	assert(!searching);
-
-	exit = true;
-	start_searching();
+	{
+		std::lock_guard<std::mutex> lk(mutex);
+		assert(!searching);
+		exit = true;
+		searching = true;
+	}
+	cv.notify_one();
 	stdThread.join();
 }
 
@@ -120,7 +122,7 @@ void Thread::idle_loop() {
 
 		std::unique_lock<std::mutex> lk(mutex);
 		searching = false;
-		cv.notify_one(); // Wake up anyone waiting for search finished
+		cv.notify_all(); // Wake up all waiters (e.g. main thread and external wait calls)
 		cv.wait(lk, [&] { return searching; });
 
 		if (exit)
@@ -153,6 +155,8 @@ void ThreadPool::set(SharedState sharedState, const SearchManager::UpdateContext
 
 	if (threads.size() > 0) { // destroy any existing thread(s)
 		main_thread()->wait_for_search_finished();
+		for (auto&& th : threads)
+			th->wait_for_search_finished();
 
 		threads.clear();
 	}
@@ -247,7 +251,8 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->params = snapshotParams;
 			thread->worker->nodes = thread->worker->bestMoveChanges = 0;
 			thread->worker->qnodes = 0;
-			thread->worker->rootDepth = thread->worker->completedDepth = 0;
+			thread->worker->rootDepth = 0;
+			thread->worker->completedDepth.store(0, std::memory_order_relaxed);
 			thread->worker->completedRootScore = VALUE_NONE;
 			thread->worker->rolledBackBestPv = false;
 			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
@@ -264,73 +269,91 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 Thread* ThreadPool::get_best_thread() const {
 
 	Thread* bestThread = threads.front().get();
-	int minScore = VALUE_INFINITE;
+	int minNonDecisiveScore = VALUE_INFINITE;
+	Depth maxNonLossDepth = -1;
+	Thread* bestWinThread = nullptr;
+	Thread* bestLossThread = nullptr;
+	Depth bestLossDepth = -1;
 
-	std::unordered_map<int, int64_t> votes(2 * std::min(size(), bestThread->worker->rootMoves.size()));
-
-	// Find the minimum score among threads that produced a valid score
 	for (auto&& th : threads) {
-		const Value score = th->worker->rootMoves[0].score;
-		if (score != -VALUE_INFINITE)
-			minScore = std::min(minScore, score);
-	}
-	if (minScore == VALUE_INFINITE)
-		return bestThread;
-
-	// Vote according to score and depth, and select the best thread
-	auto thread_voting_value = [minScore](Thread* th) {
 		const Value score = th->worker->rootMoves[0].score;
 		if (score == -VALUE_INFINITE)
-			return int64_t(0);
-		return int64_t(score - minScore + 14) * int64_t(th->worker->completedDepth);
-	};
-
-	for (auto&& th : threads)
-		votes[th->worker->rootMoves[0].pv[0]] += thread_voting_value(th.get());
-
-	for (auto&& th : threads) {
-		int bestThreadScore = bestThread->worker->rootMoves[0].score;
-		int newThreadScore = th->worker->rootMoves[0].score;
-
-		if (newThreadScore == -VALUE_INFINITE)
 			continue;
-		if (bestThreadScore == -VALUE_INFINITE) {
-			bestThread = th.get();
-			continue;
-		}
-
-		auto& bestThreadPV = bestThread->worker->rootMoves[0].pv;
-		auto& newThreadPV = th->worker->rootMoves[0].pv;
-
-		auto bestThreadMoveVote = votes[bestThreadPV[0]];
-		auto newThreadMoveVote = votes[newThreadPV[0]];
-
-		bool bestThreadInProvenWin = is_win(bestThreadScore);
-		bool newThreadInProvenWin = is_win(newThreadScore);
-
-		bool bestThreadInProvenLoss = bestThreadScore != -VALUE_INFINITE && is_loss(bestThreadScore);
-		bool newThreadInProvenLoss = newThreadScore != -VALUE_INFINITE && is_loss(newThreadScore);
-
-		// We make sure not to pick a thread with truncated principal variation
-		bool betterVotingValue = thread_voting_value(th.get()) * int(newThreadPV.size() > 2) >
-								 thread_voting_value(bestThread) * int(bestThreadPV.size() > 2);
-
-		if (bestThreadInProvenWin) {
-			// Make sure we pick the shortest mate
-			if (newThreadScore > bestThreadScore)
-				bestThread = th.get();
-		} else if (bestThreadInProvenLoss) {
-			// Make sure we pick the shortest mated
-			if (newThreadInProvenLoss && newThreadScore < bestThreadScore)
-				bestThread = th.get();
-		} else if (newThreadInProvenWin || newThreadInProvenLoss ||
-				   (!is_loss(newThreadScore) && (newThreadMoveVote > bestThreadMoveVote ||
-												 (newThreadMoveVote == bestThreadMoveVote && betterVotingValue)))) {
-			bestThread = th.get();
+		const Depth doneDepth = th->worker->completedDepth.load(std::memory_order_relaxed);
+		if (is_win(score)) {
+			if (!bestWinThread || score > bestWinThread->worker->rootMoves[0].score ||
+				(score == bestWinThread->worker->rootMoves[0].score &&
+				 th->worker->rootMoves[0].pv.size() > bestWinThread->worker->rootMoves[0].pv.size()))
+				bestWinThread = th.get();
+		} else if (is_loss(score)) {
+			// Among proven losses, prefer longest resistance (higher score = more plies before mate),
+			// breaking ties by deeper completedDepth and longer PV.
+			if (!bestLossThread || score > bestLossThread->worker->rootMoves[0].score ||
+				(score == bestLossThread->worker->rootMoves[0].score &&
+				 (doneDepth > bestLossDepth ||
+				  (doneDepth == bestLossDepth &&
+				   th->worker->rootMoves[0].pv.size() > bestLossThread->worker->rootMoves[0].pv.size())))) {
+				bestLossThread = th.get();
+				bestLossDepth = doneDepth;
+			}
+		} else {
+			minNonDecisiveScore = std::min(minNonDecisiveScore, score);
+			maxNonLossDepth = std::max(maxNonLossDepth, doneDepth);
 		}
 	}
 
-	return bestThread;
+	// 1. Any proven win beats all non-wins (shortest mate selected above).
+	if (bestWinThread)
+		return bestWinThread;
+
+	// 2. If no non-decisive thread exists, return the longest-resistance proven loss
+	//    (or main thread if no thread produced any valid score).
+	if (minNonDecisiveScore == VALUE_INFINITE)
+		return bestLossThread ? bestLossThread : bestThread;
+
+	// 3. If a thread completed a strictly deeper iteration and proved every root move
+	//    loses, trust its longest-resistance defense over shallower threads that have not
+	//    seen the forced mate yet.
+	if (bestLossThread && bestLossDepth > maxNonLossDepth)
+		return bestLossThread;
+
+	// 4. Vote among non-decisive scored threads with centipawn baseline isolated from mates.
+	auto thread_voting_value = [minNonDecisiveScore](Thread* th) {
+		const Value score = th->worker->rootMoves[0].score;
+		if (score == -VALUE_INFINITE || is_decisive(score))
+			return int64_t(0);
+		const int depthWeight = std::max<int>(1, th->worker->completedDepth.load(std::memory_order_relaxed));
+		return int64_t(score - minNonDecisiveScore + 14) * int64_t(depthWeight);
+	};
+
+	std::unordered_map<int, int64_t> votes(2 * std::min(size(), bestThread->worker->rootMoves.size()));
+	for (auto&& th : threads) {
+		const Value score = th->worker->rootMoves[0].score;
+		if (score != -VALUE_INFINITE && !is_decisive(score))
+			votes[th->worker->rootMoves[0].pv[0]._sq] += thread_voting_value(th.get());
+	}
+
+	Thread* bestNonLoss = nullptr;
+	for (auto&& th : threads) {
+		const Value score = th->worker->rootMoves[0].score;
+		if (score == -VALUE_INFINITE || is_decisive(score))
+			continue;
+		if (!bestNonLoss) {
+			bestNonLoss = th.get();
+			continue;
+		}
+		const auto& bestPV = bestNonLoss->worker->rootMoves[0].pv;
+		const auto& newPV = th->worker->rootMoves[0].pv;
+		const int64_t bestVote = votes[bestPV[0]._sq];
+		const int64_t newVote = votes[newPV[0]._sq];
+		const int64_t bestIndiv = thread_voting_value(bestNonLoss) * (bestPV.size() > 2 ? 2 : 1);
+		const int64_t newIndiv = thread_voting_value(th.get()) * (newPV.size() > 2 ? 2 : 1);
+
+		if (newVote > bestVote || (newVote == bestVote && newIndiv > bestIndiv))
+			bestNonLoss = th.get();
+	}
+
+	return bestNonLoss ? bestNonLoss : bestThread;
 }
 
 // Start non-main threads.

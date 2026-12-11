@@ -97,6 +97,8 @@ class ThreadPool {
 		// destroy any existing thread(s)
 		if (threads.size() > 0) {
 			main_thread()->wait_for_search_finished();
+			for (auto&& th : threads)
+				th->wait_for_search_finished();
 
 			threads.clear();
 		}

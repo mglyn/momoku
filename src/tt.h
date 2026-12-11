@@ -22,6 +22,8 @@
 #include "common.h"
 #include "threads.h"
 
+#include <atomic>
+
 struct TTEntry;
 struct TTBucket;
 
@@ -50,7 +52,7 @@ struct TTWriter {
 class TranspositionTable {
 	TTBucket* table = nullptr;
 	size_t bucketCount = 0;
-	uint8_t generation8 = 0;
+	std::atomic<uint8_t> generation8{0};
 
 	TTEntry* first_entry(Key key) const;
 

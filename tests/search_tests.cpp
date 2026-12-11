@@ -260,6 +260,26 @@ class EngineTestAccess {
 		return captured;
 	}
 
+	static size_t select_best_thread_id_many(Engine& engine,
+											 const std::vector<std::pair<RootMove, Depth>>& candidates) {
+		engine.set_options("Threads", candidates.size());
+		engine.search_clear();
+		size_t selected = 0;
+		engine.threads.run_on_thread(0, [&] {
+			size_t idx = 0;
+			for (auto&& th : engine.threads) {
+				Worker* w = th->worker.get();
+				w->rootMoves.assign(1, candidates[idx].first);
+				w->completedDepth.store(candidates[idx].second, std::memory_order_relaxed);
+				++idx;
+			}
+			selected = engine.threads.get_best_thread()->id();
+		});
+		engine.threads.wait_on_thread(0);
+		engine.set_options("Threads", 1);
+		return selected;
+	}
+
 	static size_t select_best_thread_id(Engine& engine, const RootMove& mainRm, Depth mainCompletedDepth,
 										const RootMove& helperRm, Depth helperCompletedDepth) {
 		engine.set_options("Threads", 2);
@@ -965,9 +985,84 @@ void test_strict_node_budget(SearchHarness& harness) {
 
 void test_multithread_search_smoke(SearchHarness& harness) {
 	const std::vector<Square> moves{Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7)};
-	harness.configure("Threads", 2);
-	const auto result = harness.run(moves, 2'048, true);
-	check_legal_bestmove(moves, result, "multithread search");
+	for (size_t threads : {size_t(2), size_t(4)}) {
+		harness.configure("Threads", threads);
+		const auto result = harness.run(moves, 2'048, true);
+		check_legal_bestmove(moves, result, "multithread search");
+	}
+
+	// Regression: back-to-back go() + set_options() while 4 threads are active
+	// must synchronize cleanly on the main thread without losing wakeups or deadlocking.
+	{
+		Engine& eng = harness.raw_engine();
+		eng.set_options("Threads", 4);
+		eng.set_options("nodes_limit", 0);
+		eng.set_options("depth_limit", 0);
+		eng.set_options("clock_p1", 0);
+		eng.set_options("clock_p2", 0);
+		eng.set_options("inc_p1", 0);
+		eng.set_options("inc_p2", 0);
+		eng.set_options("timeout_turn", 40);
+		eng.go(RULE_BOARD_SIZE, moves);
+		// Immediately invoke set_options while the previous search is running
+		// (mirrors pipelined UCI `go` / `setoption` commands).
+		eng.set_options("timeout_turn", 40);
+		eng.go(RULE_BOARD_SIZE, moves);
+		eng.wait_for_search_finished();
+		eng.set_options("timeout_turn", 1000);
+	}
+
+	// get_best_thread() contracts: shortest proven win, non-loss over proven loss,
+	// longest proven loss resistance, order independence, and non-decisive vote isolation.
+	auto makeRm = [](Square sq, Value score, std::vector<Square> pv) {
+		RootMove rm(sq);
+		rm.pv = std::move(pv);
+		rm.score = rm.uciScore = rm.averageScore = score;
+		return rm;
+	};
+	const Square sqA(6, 6), sqB(8, 8), sqC(9, 9);
+	const RootMove winFast = makeRm(sqA, mate_in(5), {sqA, Square(6, 7), Square(5, 5)});
+	const RootMove winSlow = makeRm(sqB, mate_in(9), {sqB, Square(6, 7), Square(5, 5)});
+	const RootMove normalHi = makeRm(sqA, 80, {sqA, Square(6, 7), Square(5, 5)});
+	const RootMove normalLo = makeRm(sqB, 10, {sqB, Square(6, 7), Square(5, 5)});
+	const RootMove lossShort = makeRm(sqC, mated_in(7), {sqC, Square(6, 7), Square(5, 5)});
+	const RootMove lossLong = makeRm(sqB, mated_in(15), {sqB, Square(6, 7), Square(5, 5)});
+
+	Engine& eng = harness.raw_engine();
+	// Shortest proven win in both orders
+	check(EngineTestAccess::select_best_thread_id(eng, winFast, 10, winSlow, 12) == 0,
+		  "get_best_thread must prefer shorter proven win on main thread");
+	check(EngineTestAccess::select_best_thread_id(eng, winSlow, 12, winFast, 10) == 1,
+		  "get_best_thread must prefer shorter proven win on helper thread");
+
+	// Proven win beats normal and loss in both orders
+	check(EngineTestAccess::select_best_thread_id(eng, normalHi, 14, winSlow, 10) == 1,
+		  "get_best_thread must prefer proven win over non-decisive score");
+	check(EngineTestAccess::select_best_thread_id(eng, lossLong, 14, winSlow, 10) == 1,
+		  "get_best_thread must prefer proven win over proven loss");
+
+	// Strictly deeper proven loss overrides shallower blind non-loss in both orders,
+	// while equal/deeper non-loss overrides shallower proven loss in both orders.
+	check(EngineTestAccess::select_best_thread_id(eng, lossLong, 14, normalLo, 10) == 0,
+		  "get_best_thread must trust strictly deeper completed proven loss (main)");
+	check(EngineTestAccess::select_best_thread_id(eng, normalLo, 10, lossLong, 14) == 1,
+		  "get_best_thread must trust strictly deeper completed proven loss (helper)");
+	check(EngineTestAccess::select_best_thread_id(eng, lossLong, 10, normalLo, 10) == 1,
+		  "get_best_thread must switch from equal-depth proven loss to non-losing helper");
+	check(EngineTestAccess::select_best_thread_id(eng, normalLo, 12, lossLong, 10) == 0,
+		  "get_best_thread must keep deeper non-losing thread over shallower proven loss");
+
+	// Among proven losses, prefer longest resistance (higher/less-negative score) in both orders
+	check(EngineTestAccess::select_best_thread_id(eng, lossShort, 12, lossLong, 12) == 1,
+		  "get_best_thread must pick longest proven loss resistance (helper)");
+	check(EngineTestAccess::select_best_thread_id(eng, lossLong, 12, lossShort, 12) == 0,
+		  "get_best_thread must pick longest proven loss resistance (main)");
+
+	// A single proven-loss thread must not collapse minScore and drown out cp differences
+	// between non-losing threads (normalHi=+80@d10 vs normalLo=+10@d12: +80 must beat +10).
+	check(EngineTestAccess::select_best_thread_id_many(eng, {{normalLo, 12}, {normalHi, 10}, {lossShort, 12}}) == 1,
+		  "proven-loss thread must not swamp centipawn voting between non-losing threads");
+
 	harness.configure("Threads", 1);
 }
 
