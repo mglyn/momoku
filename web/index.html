@@ -49,14 +49,14 @@
   <section class="stage-col">
     <div class="panel board-panel">
       <!-- Compact Evaluation Bar -->
-      <div class="eval-bar-wrap">
+      <div id="eval-bar-wrap" class="eval-bar-wrap eval-off">
         <div class="eval-meta">
-          <span class="side-label"><i class="mini-stone b"></i><span id="wdl-black">50.0%</span></span>
+          <span class="side-label"><i class="mini-stone b"></i><span id="wdl-black">—</span></span>
           <span class="eval-center">
-            <span id="eval-score" class="eval-score">0</span>
+            <span id="eval-score" class="eval-score">—</span>
             <span id="turn-hint" class="turn-chip">黑走 · #1</span>
           </span>
-          <span class="side-label"><span id="wdl-white">50.0%</span><i class="mini-stone w"></i></span>
+          <span class="side-label"><span id="wdl-white">—</span><i class="mini-stone w"></i></span>
         </div>
         <div class="wdl-bar" title="黑胜 / 和棋 / 白胜 概率估计">
           <div id="bar-b" class="wdl-b" style="width:50%"></div>
@@ -121,9 +121,9 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           <span>AI 落子</span>
         </button>
-        <button id="btn-toggle-analyze" class="ios-tile tile-active" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-          <span>分析中</span>
+        <button id="btn-toggle-analyze" class="ios-tile" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>开始分析</span>
         </button>
         <button id="btn-new" class="ios-tile tile-danger" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
@@ -167,15 +167,15 @@
       <table class="pv-table">
         <thead>
           <tr>
-            <th style="width:38px">#</th>
-            <th style="width:48px">招法</th>
-            <th style="width:94px">评分 / 胜率</th>
-            <th style="width:36px">深</th>
+            <th style="width:36px">#</th>
+            <th style="width:46px">招法</th>
+            <th style="width:106px">评分 / 胜率</th>
+            <th style="width:34px">深</th>
             <th>变化 (点击预览)</th>
           </tr>
         </thead>
         <tbody id="pv-tbody">
-          <tr><td colspan="5" class="empty-cell">落子或开启分析后实时展示候选变化</td></tr>
+          <tr><td colspan="5" class="empty-cell">点击「开始分析」后实时展示候选变化</td></tr>
         </tbody>
       </table>
     </div>
@@ -287,17 +287,17 @@
       <div class="setting-row">
         <span class="setting-label">线程数 <small id="threads-hint" class="muted"></small></span>
         <div class="pill-group" id="opt-threads-group" data-opt="threads">
-          <button type="button" data-val="1" class="on">1</button>
+          <button type="button" data-val="1" disabled>检测中…</button>
         </div>
       </div>
 
       <div class="setting-row">
-        <span class="setting-label">置换表 Hash</span>
-        <div class="pill-group" data-opt="hash">
+        <span class="setting-label">置换表 Hash <small id="hash-hint" class="muted"></small></span>
+        <div class="pill-group" id="opt-hash-group" data-opt="hash">
           <button type="button" data-val="16">16M</button>
-          <button type="button" data-val="32" class="on">32M</button>
+          <button type="button" data-val="32">32M</button>
           <button type="button" data-val="64">64M</button>
-          <button type="button" data-val="128">128M</button>
+          <button type="button" data-val="128" class="on">128M</button>
         </div>
       </div>
 

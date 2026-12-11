@@ -95,6 +95,8 @@ async function main() {
   const ready1 = waitFor((l) => l === "readyok", "readyok");
   send("isready");
   await ready1;
+  const actualHashMb = mod.ccall("momoku_hash_mb", "number", [], []);
+  assert(actualHashMb === 16, `expected momoku_hash_mb() === 16, got: ${actualHashMb}`);
 
   send("position startpos moves 7,7 8,8 6,7");
   const evalClassicalP = waitFor((l) => l.startsWith("info eval "), "classical eval");

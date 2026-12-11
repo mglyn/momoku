@@ -91,6 +91,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 
 	threads.set({options, threads, tt}, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
+	options["max_memory"] = static_cast<int64_t>(tt.size_bytes());
 }
 
 bool Engine::set_options(std::string option, size_t value) {
@@ -116,6 +117,7 @@ bool Engine::set_options(std::string option, size_t value) {
 		}
 		if (option == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
+			options["max_memory"] = static_cast<int64_t>(tt.size_bytes());
 		}
 		return true;
 	} else
@@ -218,6 +220,10 @@ void Engine::set_on_bestmove(std::function<void(const std::vector<RootMove>&)>&&
 
 int Engine::get_hashfull(int maxAge) const {
 	return tt.hashfull(maxAge);
+}
+
+size_t Engine::hash_size_mb() const {
+	return tt.size_bytes() / MEBIBYTE;
 }
 
 uint64_t Engine::nodes_searched() const {

@@ -213,13 +213,17 @@
 
     // Modes & toggles
     mode: "analyze",     // 'analyze' | 'play-black' | 'play-white' | 'ai-vs-ai'
-    analyzing: true,
+    analyzing: false,
     thinking: false,
     multiPV: 5,
     movetime: 1000,
     maxDepth: 0,
     threads: 1,
-    hash: 32,
+    hash: 128,
+    userTouchedHash: false,
+    hashSeq: 0,
+    hardwareConcurrency: 0,
+    deviceMemory: null,
     swap1: false,
     showNumbers: true,
     showCand: true,
@@ -231,8 +235,10 @@
     // Live analysis output for current seq
     seq: 0,
     pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv: [[x,y]...] }
-    hoverPvRank: null,     // temporary hover preview on pointer devices
-    pinnedPvRank: null,    // click-toggled PV continuation preview on board
+    hoverPvMove: null,     // temporary hover preview ("x,y") on pointer devices
+    pinnedPvMove: null,    // click-toggled PV continuation preview ("x,y") on board
+    pvFrozen: false,       // freezes PV table row updates while pointer hovers/presses over #pv-tbody
+    pvDirtyWhileFrozen: false,
     evalInfo: null,        // { cp, w, d, l, nnue } from side-to-move perspective
     policyList: [],        // [{ x, y, pm }]
     latestStats: { depth: null, seldepth: null, nodes: null, nps: null, time: null },
@@ -311,16 +317,18 @@
       state.variant = msg.variant;
       state.isa = msg.isa;
       state.maxThreads = msg.maxThreads;
+      state.hardwareConcurrency = msg.hardwareConcurrency || 0;
+      state.deviceMemory = msg.deviceMemory || null;
+      state.threads = Math.max(1, Math.min(state.maxThreads, msg.threads || state.maxThreads));
+      const actualHash = msg.hash || 32;
+      if (!state.userTouchedHash) {
+        state.hash = actualHash;
+      }
 
       const isRelaxed = msg.variant.includes("relaxed");
       state.simdShort = isRelaxed ? "Relaxed-SIMD" : msg.variant.includes("simd128") ? "SIMD128" : "Scalar";
-      state.threads = Math.max(1, Math.min(state.maxThreads, state.threads));
       updateWasmBadge();
-
-      const diagEl = $("diag-runtime");
-      if (diagEl) {
-        diagEl.textContent = `${msg.variant} | ${msg.isa} | pthreads=${msg.hasPthreads ? "on" : "off"} | hw=${msg.hardwareConcurrency || "?"}`;
-      }
+      updateDiagRuntime();
 
       renderThreadControls();
       $("threads-hint").textContent = state.hasPthreads
@@ -329,11 +337,19 @@
         ? "(单线程变体)"
         : "(需 HTTPS + COOP/COEP)";
 
+      const hashHint =
+        !state.userTouchedHash && msg.hashFallback
+          ? `(${msg.hashReason ? `${msg.hashReason}，已回退 ` : "已回退 "}${actualHash}M)`
+          : "";
+      syncHashControls(hashHint);
+
       // Sync any user options modified before WASM finished initializing
-      if (state.hash !== 32 || state.multiPV !== 5 || state.swap1 || state.threads !== 1) {
+      if (state.hash !== actualHash || state.multiPV !== 5 || state.swap1 || state.threads !== (msg.threads || state.maxThreads)) {
+        const nextSeq = ++state.seq;
+        if (state.hash !== actualHash) state.hashSeq = nextSeq;
         worker.postMessage({
           type: "options",
-          seq: ++state.seq,
+          seq: nextSeq,
           options: {
             hash: state.hash,
             multiPV: state.multiPV,
@@ -343,9 +359,25 @@
         });
       }
 
-      appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
+      appendLog(
+        `Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}`
+      );
       maybeShowPerfHint(msg);
       initWeightAutoLoad();
+      return;
+    }
+
+    if (msg.type === "optionsApplied") {
+      if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
+      if (typeof msg.hash === "number" && msg.hash > 0) {
+        state.hash = msg.hash;
+        const hint = msg.hashFallback ? `(内存不足，已回退 ${msg.hash}M)` : "";
+        syncHashControls(hint);
+        updateDiagRuntime();
+        if (msg.hashFallback) {
+          showToast(`内存不足，置换表已自动回退至 ${msg.hash}M`);
+        }
+      }
       return;
     }
 
@@ -407,8 +439,7 @@
     if (msg.type === "info") {
       if (msg.seq !== state.seq) return;
       parseInfoLine(msg.line);
-      renderAnalysisViews();
-      renderBoard();
+      scheduleAnalysisRender();
       return;
     }
 
@@ -416,6 +447,7 @@
       if (msg.seq !== state.seq) return;
       state.thinking = false;
       $("search-state").textContent = "分析完成";
+      flushAnalysisRender();
       return;
     }
 
@@ -423,6 +455,7 @@
       if (msg.seq !== state.seq) return;
       state.thinking = false;
       $("search-state").textContent = "落子完成";
+      cancelAnalysisRender();
       if (msg.move === "swap") {
         showToast("AI 选择交换先后手 (Swap1)！");
         // Flip human/AI color in play mode
@@ -451,12 +484,6 @@
       l: Number(m[4]),
       nnue: m[5] === "1",
     };
-    const key = movesKey(currentMoves());
-    if (!state.scoresByKey.has(key)) {
-      const blackCp = isBlackTurn() ? state.evalInfo.cp : -state.evalInfo.cp;
-      state.scoresByKey.set(key, blackCp);
-      renderScoreChart();
-    }
   }
 
   function parsePolicyLine(line) {
@@ -927,6 +954,13 @@
     $("badge-wasm").innerHTML = `<span class="dot dot-ok"></span><span>${label}</span>`;
   }
 
+  function updateDiagRuntime() {
+    const diagEl = $("diag-runtime");
+    if (!diagEl || !state.engineReady) return;
+    const ramText = state.deviceMemory ? `${state.deviceMemory}GB` : "?";
+    diagEl.textContent = `${state.variant} | ${state.isa} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}`;
+  }
+
   function renderThreadControls() {
     const grp = $("opt-threads-group");
     grp.innerHTML = "";
@@ -981,9 +1015,23 @@
     state.threads = clamped;
     renderThreadControls();
     updateWasmBadge();
+    updateDiagRuntime();
     if (state.engineReady) {
       worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
       triggerEngineForPosition();
+    }
+  }
+
+  function syncHashControls(hintText = "") {
+    const grp = $("opt-hash-group");
+    if (grp) {
+      grp.querySelectorAll("button[data-val]").forEach((btn) => {
+        btn.classList.toggle("on", Number(btn.dataset.val) === state.hash);
+      });
+    }
+    const hintEl = $("hash-hint");
+    if (hintEl) {
+      hintEl.textContent = hintText;
     }
   }
 
@@ -1027,10 +1075,55 @@
   }
 
   /* ---------- Engine orchestration ---------- */
+  const ANALYSIS_RENDER_INTERVAL_MS = 100;
+  let analysisRenderTimer = null;
+  let lastAnalysisRenderAt = 0;
+
+  function cancelAnalysisRender() {
+    if (analysisRenderTimer !== null) {
+      clearTimeout(analysisRenderTimer);
+      analysisRenderTimer = null;
+    }
+  }
+
+  function flushAnalysisRender() {
+    cancelAnalysisRender();
+    lastAnalysisRenderAt = performance.now();
+    renderAnalysisViews();
+    renderBoard();
+  }
+
+  function scheduleAnalysisRender() {
+    if (analysisRenderTimer !== null) return;
+    const elapsed = performance.now() - lastAnalysisRenderAt;
+    const delay = elapsed >= ANALYSIS_RENDER_INTERVAL_MS ? 0 : ANALYSIS_RENDER_INTERVAL_MS - elapsed;
+    analysisRenderTimer = setTimeout(() => {
+      analysisRenderTimer = null;
+      lastAnalysisRenderAt = performance.now();
+      renderAnalysisViews();
+      renderBoard();
+    }, delay);
+  }
+
+  function pvMoveKey(row) {
+    return row && row.pv && row.pv.length ? `${row.pv[0][0]},${row.pv[0][1]}` : null;
+  }
+
+  function findPvRowByMoveKey(moveKey) {
+    if (!moveKey) return null;
+    for (const row of state.pvMap.values()) {
+      if (pvMoveKey(row) === moveKey) return row;
+    }
+    return null;
+  }
+
   function clearTransientAnalysis() {
+    cancelAnalysisRender();
     state.pvMap.clear();
-    state.hoverPvRank = null;
-    state.pinnedPvRank = null;
+    state.hoverPvMove = null;
+    state.pinnedPvMove = null;
+    state.pvFrozen = false;
+    state.pvDirtyWhileFrozen = false;
     state.evalInfo = null;
     state.policyList = [];
     state.latestStats = { depth: null, seldepth: null, nodes: null, nps: null, time: null };
@@ -1082,9 +1175,8 @@
       });
     } else {
       state.thinking = false;
-      $("search-state").textContent = state.mode === "analyze" ? "分析已暂停" : "等待你的落子";
+      $("search-state").textContent = state.mode === "analyze" ? "未开启分析" : "等待你的落子";
       worker.postMessage({ type: "stop", seq: state.seq });
-      worker.postMessage({ type: "probe", seq: state.seq, moves: rawMoves });
     }
     renderAll();
   }
@@ -1169,9 +1261,9 @@
   const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   const ICON_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
 
-  function setMode(mode, keepAnalyzing = false) {
+  function setMode(mode, startAnalyzing = false) {
     state.mode = mode;
-    if (mode === "analyze" && !keepAnalyzing) {
+    if (mode === "analyze" && startAnalyzing) {
       state.analyzing = true;
     }
     document.querySelectorAll("#mode-seg button").forEach((btn) => {
@@ -1290,17 +1382,12 @@
       }
     }
 
-    // PV ghost stones: hover > click-pinned PV row > "show #1 PV" toggle
+    // PV ghost stones: hover > click-pinned PV move > "show #1 PV" toggle
     const ghostMap = new Map();
-    const activePreviewRank =
-      state.hoverPvRank != null
-        ? state.hoverPvRank
-        : state.pinnedPvRank != null
-        ? state.pinnedPvRank
-        : state.showTopPv
-        ? 1
-        : null;
-    const previewRow = activePreviewRank != null ? state.pvMap.get(activePreviewRank) : null;
+    const previewRow =
+      findPvRowByMoveKey(state.hoverPvMove) ||
+      findPvRowByMoveKey(state.pinnedPvMove) ||
+      (state.showTopPv ? state.pvMap.get(1) : null);
     if (previewRow && !outcome) {
       previewRow.pv.forEach(([gx, gy], idx) => {
         const k = `${gx},${gy}`;
@@ -1403,13 +1490,28 @@
 
   function renderEvalBar() {
     const pv1 = state.pvMap.get(1);
+    const hasSearchScore = Boolean(pv1 && pv1.score != null);
+    const showEval = (state.mode === "analyze" && state.analyzing) || hasSearchScore;
+    const wrap = $("eval-bar-wrap");
+    if (wrap) {
+      wrap.classList.toggle("eval-off", !showEval);
+    }
+    if (!showEval) {
+      $("wdl-black").textContent = "—";
+      $("wdl-white").textContent = "—";
+      const scoreEl = $("eval-score");
+      scoreEl.textContent = "—";
+      scoreEl.className = "eval-score";
+      return;
+    }
+
     const stmIsBlack = isBlackTurn();
     let bPct = 50;
     let dPct = 0;
     let wPct = 50;
     let displayCp = null;
 
-    if (pv1 && pv1.score != null) {
+    if (hasSearchScore) {
       displayCp = pv1.score;
       const stmWin = cpToWinPct(pv1.score);
       if (state.evalInfo && Math.abs(pv1.score) < MATE_THRESHOLD && state.evalInfo.d > 0) {
@@ -1423,21 +1525,13 @@
         bPct = stmIsBlack ? stmWin : 100 - stmWin;
         wPct = 100 - bPct;
       }
-    } else if (state.evalInfo) {
-      displayCp = state.evalInfo.cp;
-      const w = state.evalInfo.w / 10;
-      const d = state.evalInfo.d / 10;
-      const l = state.evalInfo.l / 10;
-      bPct = stmIsBlack ? w : l;
-      dPct = d;
-      wPct = stmIsBlack ? l : w;
     }
 
     $("bar-b").style.width = `${bPct.toFixed(1)}%`;
     $("bar-d").style.width = `${dPct.toFixed(1)}%`;
     $("bar-w").style.width = `${wPct.toFixed(1)}%`;
-    $("wdl-black").textContent = `${(bPct + dPct / 2).toFixed(1)}%`;
-    $("wdl-white").textContent = `${(wPct + dPct / 2).toFixed(1)}%`;
+    $("wdl-black").textContent = hasSearchScore ? `${(bPct + dPct / 2).toFixed(1)}%` : "—";
+    $("wdl-white").textContent = hasSearchScore ? `${(wPct + dPct / 2).toFixed(1)}%` : "—";
 
     const scoreEl = $("eval-score");
     scoreEl.textContent = displayCp == null ? "—" : formatScoreLong(displayCp, stmIsBlack);
@@ -1445,6 +1539,95 @@
     scoreEl.className =
       "eval-score" +
       (blackCp >= MATE_THRESHOLD ? " win" : blackCp <= -MATE_THRESHOLD ? " loss" : blackCp < -20 ? " neg" : "");
+  }
+
+  function createPvRowElement() {
+    const tr = document.createElement("tr");
+    tr.innerHTML =
+      '<td><span class="pv-rank"></span></td>' +
+      "<td><b></b></td>" +
+      "<td><b></b> <small></small></td>" +
+      '<td class="mono"></td>' +
+      '<td class="pv-line"></td>';
+    return tr;
+  }
+
+  function updatePvSelectionClasses() {
+    const tbody = $("pv-tbody");
+    tbody.querySelectorAll("tr[data-move]").forEach((rowEl) => {
+      rowEl.classList.toggle("pv-selected", Boolean(state.pinnedPvMove) && rowEl.dataset.move === state.pinnedPvMove);
+    });
+  }
+
+  function renderPvTable(forceUpdate = false) {
+    const tbody = $("pv-tbody");
+    const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    const hasLiveRows = Boolean(tbody.querySelector("tr[data-move]"));
+
+    if (!rows.length) {
+      state.pvDirtyWhileFrozen = false;
+      const emptyMsg =
+        state.mode === "analyze" && !state.analyzing
+          ? "点击「开始分析」后实时展示候选变化"
+          : "等待引擎搜索结果…";
+      if (hasLiveRows || tbody.children.length !== 1 || !tbody.firstElementChild.querySelector(".empty-cell")) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">${emptyMsg}</td></tr>`;
+      } else {
+        tbody.firstElementChild.firstElementChild.textContent = emptyMsg;
+      }
+      return;
+    }
+
+    // Keep row positions stable while the user hovers or presses over the PV list;
+    // background search updates flush immediately once the pointer leaves or click completes.
+    if (state.pvFrozen && !forceUpdate && hasLiveRows) {
+      state.pvDirtyWhileFrozen = true;
+      return;
+    }
+    state.pvDirtyWhileFrozen = false;
+
+    if (!hasLiveRows) {
+      tbody.innerHTML = "";
+    }
+
+    while (tbody.children.length < rows.length) {
+      tbody.appendChild(createPvRowElement());
+    }
+    while (tbody.children.length > rows.length) {
+      tbody.lastElementChild.remove();
+    }
+
+    const bestScore = rows[0].score;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const tr = tbody.children[i];
+      const first = r.pv[0];
+      const moveKey = first ? `${first[0]},${first[1]}` : "";
+      const moveTxt = first ? fmtCoord(first[0], first[1]) : "—";
+      const winPct = cpToWinPct(r.score).toFixed(1);
+      const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
+      const pvText = r.pv.slice(0, 10).map(([x, y]) => fmtCoord(x, y)).join(" → ");
+      const tier = tierClass(r.score, bestScore);
+
+      tr.dataset.move = moveKey;
+      tr.dataset.rank = String(r.rank);
+      tr.classList.toggle("pv-selected", Boolean(state.pinnedPvMove) && moveKey === state.pinnedPvMove);
+
+      const cells = tr.children;
+      const rankBadge = cells[0].firstElementChild;
+      rankBadge.className = `pv-rank ${tier}`;
+      rankBadge.textContent = `#${r.rank}`;
+
+      cells[1].firstElementChild.textContent = moveTxt;
+
+      cells[2].children[0].textContent = `${formatScoreShort(r.score, false)}${boundTag}`;
+      cells[2].children[1].textContent = `(${winPct}%)`;
+
+      cells[3].textContent = r.depth != null ? String(r.depth) : "—";
+
+      cells[4].textContent = pvText;
+      cells[4].title = pvText;
+    }
   }
 
   function renderAnalysisViews() {
@@ -1456,56 +1639,7 @@
     $("st-nps").textContent = st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
     $("st-time").textContent = st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
 
-    const tbody = $("pv-tbody");
-    const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
-    if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">等待引擎搜索结果…</td></tr>';
-      return;
-    }
-
-    const bestScore = rows[0].score;
-    tbody.innerHTML = rows
-      .map((r) => {
-        const first = r.pv[0];
-        const moveTxt = first ? fmtCoord(first[0], first[1]) : "—";
-        const winPct = cpToWinPct(r.score).toFixed(1);
-        const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
-        const pvText = r.pv.slice(0, 10).map(([x, y]) => fmtCoord(x, y)).join(" → ");
-        const tier = tierClass(r.score, bestScore);
-        const selCls = state.pinnedPvRank === r.rank ? ' class="pv-selected"' : "";
-        return `<tr data-rank="${r.rank}"${selCls}>
-          <td><span class="pv-rank ${tier}">#${r.rank}</span></td>
-          <td><b>${esc(moveTxt)}</b></td>
-          <td><b>${esc(formatScoreShort(r.score, false))}${boundTag}</b> <small>(${winPct}%)</small></td>
-          <td class="mono">${r.depth ?? "—"}</td>
-          <td class="pv-line">${esc(pvText)}</td>
-        </tr>`;
-      })
-      .join("");
-
-    const canHover = window.matchMedia && window.matchMedia("(hover: hover)").matches;
-    tbody.querySelectorAll("tr[data-rank]").forEach((tr) => {
-      const rank = Number(tr.dataset.rank);
-      if (canHover) {
-        tr.addEventListener("mouseenter", () => {
-          state.hoverPvRank = rank;
-          renderBoard();
-        });
-        tr.addEventListener("mouseleave", () => {
-          state.hoverPvRank = null;
-          renderBoard();
-        });
-      }
-      tr.addEventListener("click", () => {
-        state.hoverPvRank = null;
-        state.pinnedPvRank = state.pinnedPvRank === rank ? null : rank;
-        tbody.querySelectorAll("tr[data-rank]").forEach((rowEl) => {
-          rowEl.classList.toggle("pv-selected", Number(rowEl.dataset.rank) === state.pinnedPvRank);
-        });
-        renderBoard();
-      });
-    });
-
+    renderPvTable();
     renderScoreChart();
   }
 
@@ -1729,6 +1863,86 @@
       renderAll();
     };
 
+    // Delegated PV table interactions: keep <tr> nodes alive across updates, freeze row
+    // reordering while hovered/pressed, and pin preview by first-move key instead of rank.
+    const pvTbody = $("pv-tbody");
+    const canHoverPv = Boolean(window.matchMedia && window.matchMedia("(hover: hover)").matches);
+    let pvUnfreezeTimer = null;
+    const cancelPvUnfreezeTimer = () => {
+      if (pvUnfreezeTimer !== null) {
+        clearTimeout(pvUnfreezeTimer);
+        pvUnfreezeTimer = null;
+      }
+    };
+    const unfreezePvTable = () => {
+      cancelPvUnfreezeTimer();
+      if (!state.pvFrozen) return;
+      state.pvFrozen = false;
+      if (state.pvDirtyWhileFrozen) {
+        state.pvDirtyWhileFrozen = false;
+        renderPvTable(true);
+      }
+    };
+    const unfreezeIfNotHovered = () => {
+      if (!(canHoverPv && pvTbody.matches(":hover"))) {
+        unfreezePvTable();
+      }
+    };
+    pvTbody.addEventListener("pointerenter", (e) => {
+      if (e.pointerType === "mouse" && canHoverPv) {
+        cancelPvUnfreezeTimer();
+        state.pvFrozen = true;
+      }
+    });
+    pvTbody.addEventListener("pointerover", (e) => {
+      if (e.pointerType !== "mouse" || !canHoverPv) return;
+      const tr = e.target.closest("tr[data-move]");
+      const key = tr ? tr.dataset.move || null : null;
+      if (key !== state.hoverPvMove) {
+        state.hoverPvMove = key;
+        renderBoard();
+      }
+    });
+    pvTbody.addEventListener("pointerleave", () => {
+      if (state.hoverPvMove !== null) {
+        state.hoverPvMove = null;
+        renderBoard();
+      }
+      unfreezePvTable();
+    });
+    pvTbody.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("tr[data-move]")) {
+        cancelPvUnfreezeTimer();
+        state.pvFrozen = true;
+      }
+    });
+    pvTbody.addEventListener("pointercancel", () => {
+      if (state.hoverPvMove !== null) {
+        state.hoverPvMove = null;
+        renderBoard();
+      }
+      unfreezePvTable();
+    });
+    pvTbody.addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-move]");
+      if (!tr || !tr.dataset.move) return;
+      const key = tr.dataset.move;
+      state.hoverPvMove = null;
+      state.pinnedPvMove = state.pinnedPvMove === key ? null : key;
+      updatePvSelectionClasses();
+      renderBoard();
+      unfreezeIfNotHovered();
+    });
+    window.addEventListener("pointerup", () => {
+      if (!state.pvFrozen) return;
+      // Delay unfreeze slightly so touch pointerup->click reads the frozen row first.
+      cancelPvUnfreezeTimer();
+      pvUnfreezeTimer = setTimeout(() => {
+        pvUnfreezeTimer = null;
+        unfreezeIfNotHovered();
+      }, 80);
+    });
+
     // Display overlay iOS icon toggle tiles
     const bindToggleTile = (id, key, onChange) => {
       const el = $(id);
@@ -1789,7 +2003,7 @@
 
     $("btn-toggle-analyze").onclick = () => {
       if (state.mode !== "analyze") {
-        setMode("analyze", false);
+        setMode("analyze", true);
         return;
       }
       state.analyzing = !state.analyzing;
@@ -1826,9 +2040,14 @@
           state.maxDepth = val;
           triggerEngineForPosition();
         } else if (opt === "hash") {
+          state.userTouchedHash = true;
           state.hash = val;
+          syncHashControls("");
+          updateDiagRuntime();
           if (state.engineReady) {
-            worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
+            const nextSeq = ++state.seq;
+            state.hashSeq = nextSeq;
+            worker.postMessage({ type: "options", seq: nextSeq, options: { hash: state.hash } });
             triggerEngineForPosition();
           }
         }

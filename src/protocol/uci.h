@@ -46,6 +46,10 @@ class UciSession {
 	// Non-blocking search interruption.
 	void stop_async();
 
+	size_t hash_size_mb() const {
+		return engine_.hash_size_mb();
+	}
+
 	static int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
 								 const std::string& nnuePath);
 

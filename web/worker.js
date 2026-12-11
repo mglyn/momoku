@@ -72,6 +72,8 @@ let hasPthreads = false;
 let engineIsa = "";
 let activeVariant = "";
 let maxThreads = 1;
+let activeThreads = 1;
+let activeHashMb = 32;
 let searching = false;
 let busyControl = false;
 let activeTask = null; // { kind: 'analyze'|'play', seq, ... }
@@ -182,16 +184,121 @@ function positionCmd(moves) {
   return moves && moves.length > 0 ? `position startpos moves ${moves.join(" ")}` : "position startpos";
 }
 
-async function applyOptions(opts) {
+const HASH_TIERS_MB = [128, 64, 32, 16];
+const WASM_MAX_MEMORY_MB = 1024;
+
+function selectTargetHashPlan(threads) {
+  const deviceMemGb =
+    typeof navigator !== "undefined" && typeof navigator.deviceMemory === "number" && navigator.deviceMemory > 0
+      ? navigator.deviceMemory
+      : null;
+  const jsHeapLimitMb =
+    typeof performance !== "undefined" &&
+    performance.memory &&
+    typeof performance.memory.jsHeapSizeLimit === "number" &&
+    performance.memory.jsHeapSizeLimit > 0
+      ? Math.floor(performance.memory.jsHeapSizeLimit / (1024 * 1024))
+      : null;
+  const ua = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+
+  // Reserve linear memory inside MAXIMUM_MEMORY=1 GiB for Mix9SVQ Weight (~18 MiB),
+  // transient load buffer + static/heap overhead (~46 MiB), per-thread stacks + dual-side
+  // NNUE Evaluators (~9 MiB/thread + 12 MiB), and allocator headroom (~128 MiB).
+  const wasmReservedMb = 64 + threads * 9 + 12 + 128;
+  const wasmBudgetMb = Math.max(16, WASM_MAX_MEMORY_MB - wasmReservedMb);
+
+  let capMb = 128;
+  let reason = null;
+
+  if (deviceMemGb !== null) {
+    if (deviceMemGb <= 1) {
+      capMb = Math.min(capMb, 16);
+      reason = `设备内存 ${deviceMemGb}GB`;
+    } else if (deviceMemGb <= 2) {
+      capMb = Math.min(capMb, 32);
+      reason = `设备内存 ${deviceMemGb}GB`;
+    } else if (deviceMemGb <= 4 && isMobile) {
+      capMb = Math.min(capMb, 64);
+      reason = `移动端内存 ${deviceMemGb}GB`;
+    }
+  }
+
+  if (jsHeapLimitMb !== null) {
+    if (jsHeapLimitMb < 512 && capMb > 32) {
+      capMb = 32;
+      reason = `堆内存上限 ${jsHeapLimitMb}MB`;
+    } else if (jsHeapLimitMb < 1024 && capMb > 64) {
+      capMb = 64;
+      reason = `堆内存上限 ${jsHeapLimitMb}MB`;
+    }
+  }
+
+  if (wasmBudgetMb < capMb) {
+    capMb = wasmBudgetMb;
+    reason = `WASM 内存预算 ${wasmBudgetMb}MB`;
+  }
+
+  const targetMb = HASH_TIERS_MB.find((mb) => mb <= capMb) || 16;
+  return { targetMb, deviceMemGb, jsHeapLimitMb, wasmBudgetMb, reason };
+}
+
+function queryHashMb() {
+  if (!mod) return activeHashMb;
+  try {
+    const mb = mod.ccall("momoku_hash_mb", "number", [], []);
+    if (mb > 0) return mb;
+  } catch {}
+  return activeHashMb;
+}
+
+async function applyHashWithFallback(requestedMb) {
+  const req = Math.max(16, Number(requestedMb) || 16);
+  const candidates = [req, ...HASH_TIERS_MB.filter((mb) => mb < req)];
+  for (const candidate of candidates) {
+    try {
+      sendCmd(`setoption name Hash value ${candidate}`);
+      await waitForReady();
+      const actualMb = queryHashMb();
+      activeHashMb = actualMb;
+      return {
+        requestedMb: req,
+        actualMb,
+        fallback: actualMb < req,
+      };
+    } catch (err) {
+      self.postMessage({ type: "log", line: `Hash=${candidate}MB allocation failed (${err}); trying smaller tier` });
+    }
+  }
+  activeHashMb = queryHashMb();
+  return { requestedMb: req, actualMb: activeHashMb, fallback: activeHashMb < req };
+}
+
+async function applyOptions(opts, seq = 0) {
   if (!opts) return;
-  if (opts.hash != null) sendCmd(`setoption name Hash value ${opts.hash}`);
+  let hashResult = null;
   if (opts.threads != null && hasPthreads) {
     const clamped = Math.max(1, Math.min(maxThreads, Number(opts.threads) || 1));
+    activeThreads = clamped;
     sendCmd(`setoption name Threads value ${clamped}`);
   }
   if (opts.swap1 != null) sendCmd(`setoption name Swap1 value ${opts.swap1 ? "true" : "false"}`);
   if (opts.multiPV != null) sendCmd(`setoption name MultiPV value ${opts.multiPV}`);
-  await waitForReady();
+  if (opts.hash != null) {
+    hashResult = await applyHashWithFallback(opts.hash);
+  } else {
+    await waitForReady();
+  }
+  if (hashResult) {
+    self.postMessage({
+      type: "optionsApplied",
+      seq,
+      hash: hashResult.actualMb,
+      requestedHash: hashResult.requestedMb,
+      hashFallback: hashResult.fallback,
+      threads: activeThreads,
+    });
+  }
 }
 
 function runSingleThreadAnalyzeSlice() {
@@ -240,7 +347,7 @@ async function executeTask(task) {
     busyControl = true;
     try {
       if (task.kind === "options") {
-        await applyOptions(task.options);
+        await applyOptions(task.options, task.seq);
       } else if (task.kind === "newGame") {
         sendCmd("ucinewgame");
         await waitForReady();
@@ -440,11 +547,19 @@ async function initEngine(msg) {
       engineIsa = mod.ccall("momoku_isa", "string", [], []);
       activeVariant = variant;
       maxThreads = hasPthreads ? targetMaxThreads : 1;
+      activeThreads = maxThreads;
 
       sendCmd("uci");
-      sendCmd("setoption name Hash value 32");
+      if (hasPthreads && maxThreads > 1) {
+        sendCmd(`setoption name Threads value ${maxThreads}`);
+      }
       sendCmd("setoption name MultiPV value 5");
       await waitForReady();
+
+      const hashPlan = selectTargetHashPlan(maxThreads);
+      const hashRes = await applyHashWithFallback(hashPlan.targetMb);
+      const hashFallback = hashRes.actualMb < 128;
+      const hashReason = hashRes.actualMb < hashPlan.targetMb ? "内存分配不足" : hashPlan.reason;
 
       self.postMessage({
         type: "ready",
@@ -454,6 +569,12 @@ async function initEngine(msg) {
         simd,
         crossOriginIsolated: Boolean(self.crossOriginIsolated),
         maxThreads,
+        threads: activeThreads,
+        hash: hashRes.actualMb,
+        requestedHash: 128,
+        hashFallback,
+        hashReason,
+        deviceMemory: hashPlan.deviceMemGb,
         hardwareConcurrency: hw,
       });
       return;

@@ -43,8 +43,23 @@
 }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); overflow-x: hidden; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  overflow-x: hidden;
+  touch-action: manipulation;
+}
 body { min-height: 100dvh; line-height: 1.38; }
+button, a, summary, input[type="range"], .cell, .pv-table tbody tr {
+  touch-action: manipulation;
+}
+button {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
 a { color: var(--blue); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3, p { margin: 0; }
@@ -276,6 +291,14 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   display: grid;
   gap: 6px;
   margin-bottom: 10px;
+}
+.eval-bar-wrap.eval-off .side-label,
+.eval-bar-wrap.eval-off .eval-score,
+.eval-bar-wrap.eval-off .wdl-bar {
+  display: none;
+}
+.eval-bar-wrap.eval-off .eval-meta {
+  justify-content: center;
 }
 .eval-meta {
   display: flex;
@@ -724,15 +747,29 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .telemetry-bar em { font-style: normal; opacity: 0.75; margin-right: 2px; }
 .telemetry-bar b { color: var(--teal); font-weight: 650; }
 
-.pv-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.pv-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
 .pv-table th, .pv-table td {
   padding: 7px 5px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: left;
   vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .pv-table th { color: var(--muted); font-weight: 600; font-size: 0.72rem; }
-.pv-table tbody tr { cursor: pointer; transition: background 0.1s ease; }
+.pv-table tbody tr {
+  height: 34px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.1s ease;
+}
 .pv-table tbody tr:hover { background: var(--tile); }
 .pv-table tbody tr.pv-selected { background: rgba(0, 122, 204, 0.22); }
 .pv-table tbody tr.pv-selected:hover { background: rgba(0, 122, 204, 0.28); }
@@ -752,7 +789,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.74rem;
   color: var(--code);
-  word-break: break-word;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- Tabbed Display Toggles / Curve / Moves ---------- */

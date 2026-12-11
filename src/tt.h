@@ -64,6 +64,7 @@ class TranspositionTable {
 	void resize(size_t bytes);
 	void clear();
 	int hashfull(int maxAge = 0) const;
+	size_t size_bytes() const;
 
 	void new_search();
 	uint8_t generation() const;

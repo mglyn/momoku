@@ -111,4 +111,9 @@ const char* momoku_isa() {
 	return Nnue::isa();
 }
 
+EMSCRIPTEN_KEEPALIVE
+int momoku_hash_mb() {
+	return static_cast<int>(ensure_session().hash_size_mb());
+}
+
 } // extern "C"
