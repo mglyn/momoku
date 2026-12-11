@@ -1737,6 +1737,44 @@ void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 	harness.configure("MultiPV", 1);
 }
 
+void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
+	// 1. Cold-TT clock mode on a single forced defense must return instantly with VALUE_NONE (no bogus depth-1 score).
+	const std::vector<Square> singleDefense{
+		Square(0, 7), Square(14, 0), Square(1, 7), Square(14, 1), Square(2, 7), Square(14, 2), Square(3, 7),
+	};
+	const SearchResult coldClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, true);
+	check(coldClock.gotBestmove && !coldClock.noMoves && coldClock.bestMove == Square(4, 7) && !coldClock.pv.empty() &&
+			  coldClock.pv.front() == Square(4, 7),
+		  "single forced clock move must legally block T5 at (4,7)");
+	check(coldClock.nodes == 0 && coldClock.gotInfo && coldClock.lastInfoDepth == 0 &&
+			  !is_valid(coldClock.lastInfoScore) && !is_valid(coldClock.score),
+		  "cold-TT single forced move in clock mode must report depth=0 and VALUE_NONE score");
+
+	// 2. Clock mode on own immediate winning T5 must still report exact mate_in(0).
+	const std::vector<Square> ownWin{
+		Square(0, 7), Square(12, 1), Square(1, 7), Square(12, 3),
+		Square(2, 7), Square(12, 0), Square(3, 7), Square(12, 2),
+	};
+	const SearchResult winClock = harness.run_clock(ownWin, 60000, 60000, 500, 500, true);
+	check(winClock.gotBestmove && !winClock.noMoves && winClock.bestMove == Square(4, 7) && !winClock.pv.empty() &&
+			  winClock.pv.front() == Square(4, 7) && winClock.nodes == 0 && winClock.lastInfoScore == mate_in(0),
+		  "immediate T5 single move in clock mode must report exact mate_in(0)");
+
+	// 3. Non-clock mode (nodes/movetime/depth) must search past depth 1 on a forced move to warm TT and get real eval.
+	const SearchResult deepNonClock = harness.run(singleDefense, 4096, true);
+	check_legal_bestmove(singleDefense, deepNonClock, "single_forced_non_clock");
+	check(deepNonClock.bestMove == Square(4, 7) && deepNonClock.lastInfoDepth >= 5 &&
+			  is_valid(deepNonClock.lastInfoScore),
+		  "non-clock single forced move must search past depth 1 and produce a valid score");
+
+	// 4. Subsequent clock-mode search with warm TT reuses the deep TT score at 0 nodes.
+	const SearchResult warmClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
+	check(warmClock.gotBestmove && !warmClock.noMoves && warmClock.bestMove == Square(4, 7) && !warmClock.pv.empty() &&
+			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 5 &&
+			  is_valid(warmClock.lastInfoScore),
+		  "warm-TT single forced move in clock mode must reuse deep TT evaluation at 0 nodes");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1775,6 +1813,7 @@ int main(int argc, char** argv) {
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
+		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {
