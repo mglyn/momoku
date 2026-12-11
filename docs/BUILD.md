@@ -75,7 +75,7 @@ python scripts/momoku_tune.py verify --preset native --nnue C:/path/to/mix9svqfr
 
 所有预设都编译并静态链接 NNUE，不再提供非 NNUE 构建。默认 `release` / `debug` / `linux-release` 使用 SSE4.1；AVX2 等预设只选择推理指令集。权重在运行时加载：未加载权重或设置 `NNUEFile` 为 `<internal>` 时使用经典棋型评估，无需重新编译。
 
-`MOMOKU_NNUE_ISA` 支持 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX2VNNI`、`AVX2VNNIINT8`、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），编译期校验原生 SIMDe 宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
+`MOMOKU_NNUE_ISA` 支持 x86-64 原生后端 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX2VNNI`、`AVX2VNNIINT8`、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），以及非 x86 / 跨平台独立算子后端 `NEON`、`NEON_DOTPROD`、`WASM_SIMD`、`WASM_SIMD_RELAXED`、`WASM_SCALAR` 与 `SCALAR`。每个后端直接调用目标平台的原生指令集头文件（零 SIMDe 依赖），编译期校验原生指令集宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
 
 权重测试路径也可通过 `-DMOMOKU_NNUE_TEST_WEIGHT=/path/to/weight` 指定。留空允许无权重构建；显式指定不存在的路径或目录会在配置阶段报错。重新配置已有构建目录时，可传 `-DMOMOKU_NNUE_TEST_WEIGHT=` 清除缓存中的权重路径。
 

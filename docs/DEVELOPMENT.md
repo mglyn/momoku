@@ -6,8 +6,8 @@
 
 - `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、列位棋盘候选点 `candCol[16]`、单线模式及增量统计。
 - `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
-- `src/nnue.*` / `src/nnue_isa_check.cpp`：线程级双视角 NNUE 求值器与原生 SIMD 校验。
-- `src/nnue/`：从 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 移植的 Mix9SVQ 推理。`weights.cpp` / `weight_stream.*` 流式读取并预处理权重，`nnue_accumulator.cpp` 维护增量特征，`network.cpp` 计算 value 和 policy，`layers/` 提供 SIMD 内核。LZ4 和 SIMDe 来自同一上游版本，许可证随源码保留。
+- `src/nnue.*`：线程级双视角 NNUE 求值器、增量前缀同步与大页分配策略。
+- `src/nnue/`：移植并重构自 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 的 Mix9SVQ 推理。前端 `weights.cpp` / `weight_stream.*` / `nnue_accumulator.*` / `network.*` 与平台完全无关；算子契约定义在 `backend.h`，各平台原生零 SIMDe 算子后端独立维护在 `backends/backend_{scalar,sse41,avx2,avx512,neon,wasm}.cpp`（按构建目标仅编译单一后端，跨平台逐比特一致）。LZ4 来自同一上游版本，许可证随源码保留。
 - `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
 - `src/move.*` / `src/history.h`：强制手（含精确 T4H3 防守）、候选点生成、主历史/1-2 ply 连续历史/反手/Policy/NNUE Policy 排序。
 - `src/search.*` / `src/time_management.*` / `src/opening.h`：迭代加深、Aspiration、PVS/剪枝/SE/Policy-LMR、qsearch、动态时间管理、Swap1 开局和 MultiPV。

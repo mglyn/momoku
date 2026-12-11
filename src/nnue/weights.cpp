@@ -16,7 +16,7 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "layers/linear.h"
+#include "backend.h"
 #include "network.h"
 #include "weight_stream.h"
 
@@ -30,30 +30,6 @@
 
 namespace Momoku::NNUE {
 namespace {
-template <int OutSize, int InSize> void preprocess(StarBlockWeight<OutSize, InSize>& b) {
-	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
-	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
-	simd::preprocessLinearSigned<OutSize, OutSize>(b.value_corner_down.weight, b.value_corner_down.bias);
-}
-
-void preprocess(Weight& w) {
-	for (int bucketIdx = 0; bucketIdx < NumHeadBucket; bucketIdx++) {
-		auto& b = w.buckets[bucketIdx];
-		simd::preprocessLinear<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
-		simd::preprocessDynamicWeightLinear<PolicyPWConvDim, PolicyDim, int16_t, PolicyDim * 2, 0>(
-			b.policy_pwconv_layer_l2.weight, b.policy_pwconv_layer_l2.bias);
-		simd::preprocessLinear<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
-			b.policy_pwconv_layer_l2.weight);
-		preprocess(b.value_corner);
-		preprocess(b.value_edge);
-		preprocess(b.value_center);
-		preprocess(b.value_quad);
-		simd::preprocessLinear<ValueDim, FeatureDim + ValueDim * 4>(b.value_l1.weight);
-		simd::preprocessLinear<ValueDim, ValueDim>(b.value_l2.weight);
-		simd::preprocessLinear<4, ValueDim>(b.value_l3.weight);
-	}
-}
-
 constexpr uint32_t ArchHash =
 	ArchHashBase ^ ((FeatDWConvDim / 8) << 20) ^ ((ValueDim / 8) << 14) ^ ((PolicyDim / 8) << 8) ^ (FeatureDim / 8);
 constexpr size_t PackedBytes = sizeof(Weight::codebook) / sizeof(int16_t) * 10 / 8;
@@ -105,7 +81,7 @@ std::shared_ptr<const Weight> readNetwork(const char* path, bool useHugePages) {
 	read(w->feature_dwconv_bias);
 	read(w->buckets);
 	reader.finish();
-	preprocess(*w);
+	backend::preprocessWeights(*w);
 	return w;
 }
 } // namespace
