@@ -223,6 +223,10 @@ int TranspositionTable::hashfull(int maxAge) const {
 	return int(occupied * 1000 / (sampleBuckets * TT_BUCKET_ENTRIES));
 }
 
+size_t TranspositionTable::size_bytes() const {
+	return bucketCount * sizeof(TTBucket);
+}
+
 void TranspositionTable::new_search() {
 	generation8.fetch_add(1, std::memory_order_relaxed);
 }

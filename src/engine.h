@@ -98,6 +98,7 @@ class Engine {
 
 	// utility functions
 	int get_hashfull(int maxAge = 0) const;
+	size_t hash_size_mb() const;
 	uint64_t nodes_searched() const;
 
 	bool set_options(std::string option, size_t value);

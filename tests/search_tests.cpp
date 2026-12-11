@@ -516,6 +516,7 @@ void test_position_key_transposition() {
 void test_transposition_table_probe_and_cluster() {
 	TranspositionTable table;
 	table.resize(TEST_HASH_BYTES);
+	check(table.size_bytes() == TEST_HASH_BYTES, "TT size_bytes mismatch after resize");
 	table.clear();
 
 	constexpr Key key = 0xA1B2C3D4E5F6BEEFULL;
