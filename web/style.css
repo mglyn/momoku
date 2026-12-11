@@ -142,11 +142,13 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   font: inherit;
   font-size: 0.78rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 .status-pill:hover { background: var(--tile-hover); }
 .status-pill.pill-ok { color: var(--teal); border-color: rgba(78, 201, 176, 0.32); background: rgba(78, 201, 176, 0.1); }
+.status-pill.pill-info { color: #7cc4ff; border-color: rgba(55, 148, 255, 0.38); background: rgba(0, 122, 204, 0.16); }
 .status-pill.pill-warn { color: var(--amber); border-color: rgba(220, 220, 170, 0.25); background: rgba(220, 220, 170, 0.08); }
 .status-pill.pill-err { color: var(--red); border-color: rgba(241, 76, 76, 0.35); background: rgba(241, 76, 76, 0.12); }
 
