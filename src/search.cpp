@@ -901,8 +901,8 @@ moves_loop:
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = ss->moveFT[us] >= TH3;
 			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMovePolicyScore(),
+									  ss->ttPv, cutNode, improving || opT, givesThreat, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);

@@ -52,7 +52,7 @@ struct SearchParams {
 	int historyBonusBias = 107;
 	int nnuePolicyWeight = 52;
 	int nnuePolicyMinDepth = 1;
-	int policyLmrBias = 486;
+	int policyLmrBias = 500;
 	int policyLmrScale = 252;
 	int policyLmrMax = 500;
 
@@ -118,7 +118,7 @@ inline constexpr std::array<TuneParamDesc, 11> EXTRA_TUNE_PARAM_DESCS{{
 	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
 	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
 	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
-	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
+	{"PolicyLmrBias", 500, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
 	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
 	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},
 	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},
