@@ -411,8 +411,11 @@ async function initEngine(msg) {
       if (typeof self.MomokuModule !== "function") {
         throw new Error(`MomokuModule factory missing from ${scriptUrl}`);
       }
+      const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+      const targetMaxThreads = Math.min(128, Math.max(1, hw));
       const initPromise = self.MomokuModule({
         mainScriptUrlOrBlob: scriptUrl,
+        pthreadPoolSize: targetMaxThreads + 2,
         locateFile(file) {
           return new URL(`${base}/${file}`, self.location.href).href;
         },
@@ -425,15 +428,14 @@ async function initEngine(msg) {
         },
       });
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`WASM init timed out for ${variant}`)), 12000)
+        setTimeout(() => reject(new Error(`WASM init timed out for ${variant}`)), 20000)
       );
       mod = await Promise.race([initPromise, timeoutPromise]);
       mod.ccall("momoku_init", null, [], []);
       hasPthreads = mod.ccall("momoku_has_pthreads", "number", [], []) === 1;
       engineIsa = mod.ccall("momoku_isa", "string", [], []);
       activeVariant = variant;
-      const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-      maxThreads = hasPthreads ? Math.min(4, Math.max(1, hw)) : 1;
+      maxThreads = hasPthreads ? targetMaxThreads : 1;
 
       sendCmd("uci");
       sendCmd("setoption name Hash value 32");
