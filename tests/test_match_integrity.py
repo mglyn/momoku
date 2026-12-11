@@ -707,7 +707,7 @@ class MatchIntegrityTests(unittest.TestCase):
                         return [f"{x},{y}" for x, y in coords]
             raise AssertionError("not enough non-winning coordinates")
 
-        adj = {"min_ply": 12, "consec_plies": 4, "max_cp": 20, "max_ply": 20}
+        adj = dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=12, consec_plies=4, max_cp=20, max_ply=20)
 
         # 1. Valid score-adjudicated draw at ply 12 (bounded score resets streak, then 4 exact |score| <= 20).
         moves12 = non_winning_moves(12)
@@ -829,6 +829,141 @@ class MatchIntegrityTests(unittest.TestCase):
             ),
             [],
         )
+        self.assertEqual(
+            mt.gate_configuration(
+                {**base_rep, "draw_adjudication": dict(mt.LEGACY_DEFAULT_DRAW_ADJUDICATION)}, "stc", preset["openings"]
+            ),
+            [],
+        )
         self.assertTrue(
             mt.gate_configuration({**base_rep, "draw_adjudication": adj}, "stc", preset["openings"])
         )
+        self.assertTrue(
+            mt.gate_configuration(
+                {**base_rep, "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION, grace_cp=150)},
+                "stc",
+                preset["openings"],
+            )
+        )
+
+    def test_draw_ply_cap_grace_deferral_and_legacy_compat(self):
+        # Build a legal 15-ply sequence where Black completes five ONLY on ply 15 (indices 0..14).
+        # White plays on y=14 (gapped so no five); Black plays scattered early moves then 0,0..4,0 ending at ply 15.
+        moves15 = [
+            "0,2", "0,14",  # 1, 2
+            "2,2", "2,14",  # 3, 4
+            "4,2", "4,14",  # 5, 6
+            "0,0", "6,14",  # 7, 8
+            "1,0", "8,14",  # 9, 10
+            "2,0", "10,14",  # 11, 12
+            "3,0", "12,14",  # 13, 14
+            "4,0",  # 15 -> Black completes 5-in-a-row on y=0!
+        ]
+
+        def make_search(moves, scores_bounds):
+            return [
+                {"ms": 1, "nodes": 1, "score": sc, "bound": bd, "pv": [mv]}
+                for mv, (sc, bd) in zip(moves, scores_bounds)
+            ]
+
+        adj = {"min_ply": 10, "consec_plies": 4, "max_cp": 20, "max_ply": 12, "grace_cp": 300, "grace_max_ply": 14}
+        legacy_adj = {"min_ply": 10, "consec_plies": 4, "max_cp": 20, "max_ply": 12}
+
+        # 1. Proven mate defers past max_ply=12 (even across a forced depth-1 +50 reply at ply 12!)
+        #    AND defers past grace_max_ply=14 so Black wins on ply 15.
+        mate_sb = [(40, None)] * 10 + [(31996, None), (50, None), (31998, None), (-31999, None), (32000, None)]
+        game_mate_win = {
+            "end": "five",
+            "winner": "black",
+            "opening_plies": 0,
+            "plies": 15,
+            "moves": moves15,
+            "search": make_search(moves15, mate_sb),
+        }
+        self.assertEqual(mt.rejudge_game(game_mate_win, [], draw_adj=adj), ("black", []))
+        # Under legacy 4-key dict (no grace), continuing past max_ply=12 MUST fail audit,
+        # while stopping at ply 12 as draw_adjudicated_ply MUST pass!
+        _, probs_legacy_cont = mt.rejudge_game(game_mate_win, [], draw_adj=legacy_adj)
+        self.assertTrue(any("continued" in p for p in probs_legacy_cont))
+        legacy_stop12 = {
+            "end": "draw_adjudicated_ply",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 12,
+            "moves": moves15[:12],
+            "search": make_search(moves15[:12], mate_sb[:12]),
+        }
+        self.assertEqual(mt.rejudge_game(legacy_stop12, [], draw_adj=legacy_adj), (None, []))
+        # Under grace-enabled adj, stopping early at ply 12 during a proven mate MUST fail audit!
+        _, probs_premature = mt.rejudge_game(legacy_stop12, [], draw_adj=adj)
+        self.assertTrue(probs_premature)
+
+        # 2. High non-mate advantage (>= grace_cp=300) defers past max_ply=12 and stops at grace_max_ply=14.
+        high_sb = [(40, None)] * 10 + [(350, None), (-350, None), (420, None), (-420, None)]
+        game_grace_cap = {
+            "end": "draw_adjudicated_ply",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 14,
+            "moves": moves15[:14],
+            "search": make_search(moves15[:14], high_sb),
+        }
+        self.assertEqual(mt.rejudge_game(game_grace_cap, [], draw_adj=adj), (None, []))
+
+        # Non-mate advantage dropping below grace_cp for 2 consecutive plies terminates immediately at ply 13.
+        drop_sb = [(40, None)] * 10 + [(350, None), (100, None), (-100, None)]
+        game_drop13 = {
+            "end": "draw_adjudicated_ply",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 13,
+            "moves": moves15[:13],
+            "search": make_search(moves15[:13], drop_sb),
+        }
+        self.assertEqual(mt.rejudge_game(game_drop13, [], draw_adj=adj), (None, []))
+
+        # 3. Aspiration-bound safety: unconfirmed upperbound +500 does NOT defer; confirmed lowerbound +500 / upperbound -500 DOES defer.
+        unconf_sb = [(40, None)] * 11 + [(500, "u")]
+        game_unconf = {
+            "end": "draw_adjudicated_ply",
+            "winner": None,
+            "opening_plies": 0,
+            "plies": 12,
+            "moves": moves15[:12],
+            "search": make_search(moves15[:12], unconf_sb),
+        }
+        self.assertEqual(mt.rejudge_game(game_unconf, [], draw_adj=adj), (None, []))
+
+        for bd_val in ((500, "l"), (-500, "u")):
+            conf_sb = [(40, None)] * 11 + [bd_val, (100, None), (-100, None)]
+            game_conf = {
+                "end": "draw_adjudicated_ply",
+                "winner": None,
+                "opening_plies": 0,
+                "plies": 14,
+                "moves": moves15[:14],
+                "search": make_search(moves15[:14], conf_sb),
+            }
+            self.assertEqual(mt.rejudge_game(game_conf, [], draw_adj=adj), (None, []), bd_val)
+
+        # 4. Validation & CLI resolution edge cases
+        for bad in (
+            {**legacy_adj, "grace_cp": 300},  # missing grace_max_ply
+            {**legacy_adj, "grace_max_ply": 180},  # missing grace_cp
+            {**adj, "grace_cp": -1},
+            {**adj, "grace_max_ply": 11},  # < max_ply
+            {**adj, "grace_max_ply": 226},  # > 225
+            {**adj, "unexpected": 1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mt.normalize_draw_adjudication(bad)
+
+        args_200 = self.parser.parse_args(["match", "--base", sys.executable, "--draw-max-ply", "200"])
+        self.assertEqual(mt.resolve_draw_adjudication(args_200)["grace_max_ply"], 225)
+        args_off = self.parser.parse_args(
+            ["match", "--base", sys.executable, "--draw-max-ply", "140", "--draw-grace-max-ply", "140"]
+        )
+        res_off = mt.resolve_draw_adjudication(args_off)
+        self.assertEqual((res_off["max_ply"], res_off["grace_max_ply"]), (140, 140))
+        self.assertIn("hard cap 140", mt.format_draw_adjudication(res_off))
+        self.assertIn("grace to 180", mt.format_draw_adjudication(mt.DEFAULT_DRAW_ADJUDICATION))
