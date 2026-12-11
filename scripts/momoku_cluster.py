@@ -891,6 +891,14 @@ def analyze_cluster_job_anomalies(
                 if not isinstance(ev, dict):
                     continue
                 k = str(ev.get("kind") or "")
+                if k == "phantom_win" and mt.is_ply_cap_truncated_mate(
+                    ev.get("end"), ev.get("prev_ply"), ev.get("prev_cp"), ev.get("ply")
+                ):
+                    continue
+                if k in ("blunder_to_mate", "eval_cliff") and ev.get("prev_depth") == 1:
+                    continue
+                if k == "eval_cliff" and ev.get("cur_depth") == 1:
+                    continue
                 sev = str(ev.get("severity") or "warn")
                 g_tag = str(ev.get("game") or "a")
                 side = str(ev.get("side") or "black")

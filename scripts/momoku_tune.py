@@ -1184,6 +1184,24 @@ def _is_exact_bound(bound: Any) -> bool:
     return bound is None or bound == ""
 
 
+def is_ply_cap_truncated_mate(
+    end_reason: Any, w_ply: Any, w_score: Any, total_plies: Any
+) -> bool:
+    """True when an exact mate declared at w_ply could not complete before draw_adjudicated_ply cutoff."""
+    if end_reason != "draw_adjudicated_ply":
+        return False
+    if not (
+        isinstance(w_ply, int)
+        and not isinstance(w_ply, bool)
+        and isinstance(w_score, int)
+        and not isinstance(w_score, bool)
+        and isinstance(total_plies, int)
+        and not isinstance(total_plies, bool)
+    ):
+        return False
+    return w_ply + max(0, 32000 - w_score) > total_plies
+
+
 def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[dict[str, Any]]:
     """Inspect one completed game's per-move telemetry for tactical or clock anomalies.
 
@@ -1295,7 +1313,8 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                 had_blunder_mate[side] = True
             # 3. eval_cliff: sharp non-mate reversal across zero (>= 1000 cp).
             elif (
-                abs(p_score) < MATE_SCORE_THRESHOLD
+                (depth_int is None or depth_int >= 2)
+                and abs(p_score) < MATE_SCORE_THRESHOLD
                 and abs(score) < MATE_SCORE_THRESHOLD
                 and not _is_upper_bound(p_bound)
                 and not _is_lower_bound(bound)
@@ -1324,13 +1343,21 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
         if score >= MATE_SCORE_THRESHOLD and not _is_upper_bound(bound):
             confirmed_win[side] = (ply, move_str, score, depth_int)
             if _is_exact_bound(bound):
-                exact_win[side] = (ply, move_str, score, depth_int)
-        prev_entry[side] = (ply, move_str, score, bound, depth_int)
+                prev_ew = exact_win.get(side)
+                exp_ply = ply + max(0, 32000 - score)
+                if prev_ew is None or exp_ply < prev_ew[0] + max(0, 32000 - prev_ew[2]):
+                    exact_win[side] = (ply, move_str, score, depth_int)
+        # Do not let a depth<=1 singleForcedMove shallow static eval overwrite the last real
+        # search baseline: if the side later drops to mated, trace back to the last real choice.
+        if depth_int is None or depth_int >= 2:
+            prev_entry[side] = (ply, move_str, score, bound, depth_int)
 
     # 4. phantom_win: exact winning mate declared, yet game did not end in a win for that side.
     for side in ("black", "white"):
         if side in exact_win and not had_mate_flip[side] and winner != side and end_reason != "time_forfeit":
             w_ply, w_move, w_score, w_depth = exact_win[side]
+            if is_ply_cap_truncated_mate(end_reason, w_ply, w_score, total_plies):
+                continue
             events.append(
                 {
                     "kind": "phantom_win",
