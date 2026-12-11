@@ -263,6 +263,10 @@
     return state.ply % 2 === 0;
   }
 
+  function isHumanVsAiMode() {
+    return state.mode === "play-black" || state.mode === "play-white";
+  }
+
   function isAiTurn(moves) {
     if (detectFiveInARow(moves)) return false;
     const blackToMove = moves.length % 2 === 0;
@@ -1360,9 +1364,11 @@
 
     const winSet = new Set((outcome?.line || []).map(([x, y]) => `${x},${y}`));
 
+    const hideSpoilers = isHumanVsAiMode();
+
     // Policy heatmap lookup
     const policyMap = new Map();
-    if (state.showPolicy && !outcome) {
+    if (state.showPolicy && !outcome && !hideSpoilers) {
       for (const p of state.policyList) {
         if (p.pm >= 5) policyMap.set(`${p.x},${p.y}`, p.pm);
       }
@@ -1385,10 +1391,11 @@
 
     // PV ghost stones: hover > click-pinned PV move > "show #1 PV" toggle
     const ghostMap = new Map();
-    const previewRow =
-      findPvRowByMoveKey(state.hoverPvMove) ||
-      findPvRowByMoveKey(state.pinnedPvMove) ||
-      (state.showTopPv ? state.pvMap.get(1) : null);
+    const previewRow = hideSpoilers
+      ? null
+      : findPvRowByMoveKey(state.hoverPvMove) ||
+        findPvRowByMoveKey(state.pinnedPvMove) ||
+        (state.showTopPv ? state.pvMap.get(1) : null);
     if (previewRow && !outcome) {
       previewRow.pv.forEach(([gx, gy], idx) => {
         const k = `${gx},${gy}`;
@@ -1562,15 +1569,17 @@
 
   function renderPvTable(forceUpdate = false) {
     const tbody = $("pv-tbody");
-    const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    const hideSpoilers = isHumanVsAiMode();
+    const rows = hideSpoilers ? [] : [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
     const hasLiveRows = Boolean(tbody.querySelector("tr[data-move]"));
 
     if (!rows.length) {
       state.pvDirtyWhileFrozen = false;
-      const emptyMsg =
-        state.mode === "analyze" && !state.analyzing
-          ? "点击「开始分析」后实时展示候选变化"
-          : "等待引擎搜索结果…";
+      const emptyMsg = hideSpoilers
+        ? "对弈模式已隐藏评分与推荐（点击「转分析」可复盘）"
+        : state.mode === "analyze" && !state.analyzing
+        ? "点击「开始分析」后实时展示候选变化"
+        : "等待引擎搜索结果…";
       if (hasLiveRows || tbody.children.length !== 1 || !tbody.firstElementChild.querySelector(".empty-cell")) {
         tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">${emptyMsg}</td></tr>`;
       } else {
@@ -1634,11 +1643,12 @@
   function renderAnalysisViews() {
     renderEvalBar();
 
+    const hideSpoilers = isHumanVsAiMode();
     const st = state.latestStats;
-    $("st-depth").textContent = st.depth != null ? `${st.depth}${st.seldepth ? ` / ${st.seldepth}` : ""}` : "—";
-    $("st-nodes").textContent = st.nodes != null ? st.nodes.toLocaleString() : "—";
-    $("st-nps").textContent = st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
-    $("st-time").textContent = st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
+    $("st-depth").textContent = !hideSpoilers && st.depth != null ? `${st.depth}${st.seldepth ? ` / ${st.seldepth}` : ""}` : "—";
+    $("st-nodes").textContent = !hideSpoilers && st.nodes != null ? st.nodes.toLocaleString() : "—";
+    $("st-nps").textContent = !hideSpoilers && st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
+    $("st-time").textContent = !hideSpoilers && st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
 
     renderPvTable();
     renderScoreChart();
@@ -1646,6 +1656,10 @@
 
   function renderScoreChart() {
     const el = $("score-chart");
+    if (isHumanVsAiMode()) {
+      el.innerHTML = '<div class="empty-cell">对弈模式已隐藏评分走势，点击「转分析」可复盘</div>';
+      return;
+    }
     const line = activeLine();
     const pts = [];
     for (let p = 0; p <= line.length; p++) {
