@@ -324,7 +324,7 @@
 
       renderThreadControls();
       $("threads-hint").textContent = state.hasPthreads
-        ? `(${msg.hardwareConcurrency} 核上限)`
+        ? `(${state.maxThreads} 核上限)`
         : msg.crossOriginIsolated
         ? "(单线程变体)"
         : "(需 HTTPS + COOP/COEP)";
