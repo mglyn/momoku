@@ -34,6 +34,16 @@
   </div>
 </header>
 
+<!-- Dismissible hint when running in QQ/WeChat WebView or single-thread fallback -->
+<div id="perf-hint" class="perf-hint hidden" role="status">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+  <span id="perf-hint-text">当前为单核模式，建议在系统浏览器打开以开启多线程满速。</span>
+  <div class="perf-hint-actions">
+    <button id="btn-perf-copy" class="ios-pill pill-accent" type="button">复制链接</button>
+    <button id="btn-perf-close" class="perf-close" type="button" aria-label="关闭提示">×</button>
+  </div>
+</div>
+
 <main class="workspace">
   <!-- LEVEL 1: Primary Stage (Eval + 15x15 Board + Big iOS Action Tiles + Mode) -->
   <section class="stage-col">

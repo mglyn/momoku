@@ -168,6 +168,54 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .icon-btn:hover { background: var(--tile-hover); }
 .icon-btn:active { transform: scale(0.95); }
 
+/* ---------- In-App Browser / Single-Thread Performance Hint ---------- */
+.perf-hint {
+  max-width: 1192px;
+  margin: 10px auto 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(0, 122, 204, 0.14);
+  border: 1px solid rgba(55, 148, 255, 0.32);
+  color: #cbe6ff;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.perf-hint svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--blue);
+  stroke-width: 2;
+  flex-shrink: 0;
+}
+.perf-hint > span { flex: 1; min-width: 0; }
+.perf-hint-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.perf-hint .ios-pill { height: 28px; padding: 0 9px; font-size: 0.73rem; }
+.perf-close {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.perf-close:hover { background: rgba(255, 255, 255, 0.08); color: var(--text-strong); }
+
 /* ---------- Workspace Layout ---------- */
 .workspace {
   max-width: 1220px;
@@ -1035,6 +1083,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .icon-btn { width: 34px; height: 34px; }
 
   .workspace { padding: 6px; gap: 10px; }
+  .perf-hint { margin: 8px 8px 0; padding: 7px 10px; font-size: 0.74rem; }
   .panel { padding: 10px; border-radius: 14px; }
   .board-panel { padding: 8px; }
 
