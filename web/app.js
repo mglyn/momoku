@@ -761,14 +761,13 @@
     if (state.ply === 0) return;
     // In Human vs AI mode, undo 2 plies when it's human's turn so the human re-plays cleanly.
     const isHumanVsAi = state.mode === "play-black" || state.mode === "play-white";
-    if (isHumanVsAi && !isAiTurn(currentMoves()) && state.ply >= 2) {
-      state.ply -= 2;
-    } else {
-      state.ply -= 1;
-    }
-    if (state.branchMoves && state.ply <= state.branchOrigin) {
-      state.branchMoves = null;
-    }
+    const step = isHumanVsAi && !isAiTurn(currentMoves()) && state.ply >= 2 ? 2 : 1;
+    const nextPly = Math.max(0, state.ply - step);
+    // Undo truncates the active line and promotes it to main line so subsequent moves never fork.
+    state.mainMoves = activeLine().slice(0, nextPly);
+    state.branchMoves = null;
+    state.branchOrigin = 0;
+    state.ply = state.mainMoves.length;
     syncUrlHash();
     triggerEngineForPosition();
   }
