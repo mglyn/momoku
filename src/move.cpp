@@ -268,7 +268,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
 					   const ContinuationHistory* c2)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
-	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), cur(moves), end(moves) {
+	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -284,9 +284,79 @@ bool MovePicker::shouldUseNnuePolicy() const {
 	return !st.cntT[T5][us] && !st.cntT[T5][op] && !st.cntT[TH4][us];
 }
 
-Square MovePicker::nextMove() {
-	auto cmp = [](const ExtMove& a, const ExtMove& b) { return a.val < b.val; };
+namespace {
 
+// Signed truncation-toward-zero division by 2^shift without `idiv` or an
+// unpredictable threat-vs-quiet branch. Arithmetic right shift floors negative
+// values; adding (2^shift - 1) when negative restores C++ truncation-toward-zero.
+constexpr int divideTowardZeroPow2(int value, int shift) {
+	const int bias = value < 0 ? ((1 << shift) - 1) : 0;
+	return (value + bias) >> shift;
+}
+
+static_assert(divideTowardZeroPow2(127, 7) == 0 && divideTowardZeroPow2(-127, 7) == 0);
+static_assert(divideTowardZeroPow2(128, 7) == 1 && divideTowardZeroPow2(-128, 7) == -1);
+static_assert(divideTowardZeroPow2(-255, 8) == 0 && divideTowardZeroPow2(-256, 8) == -1);
+
+// Find the first index in [start, end) holding the maximum int16_t score.
+// Splitting the scan into a pure max-value reduction followed by a first-match
+// lookup preserves exact std::max_element first-tie semantics while allowing
+// the compiler to vectorize the max scan (SSE2 pmaxsw) over contiguous scores.
+inline int findBestMoveIndex(const int16_t* vals, int start, int end) {
+	int16_t bestVal = vals[start];
+	for (int i = start + 1; i < end; ++i) {
+		if (vals[i] > bestVal)
+			bestVal = vals[i];
+	}
+	for (int i = start; i < end; ++i) {
+		if (vals[i] == bestVal)
+			return i;
+	}
+	return start;
+}
+
+// Visit every empty candidate square in the current bounding box, excluding `ttMove`
+// by clearing its bit once on its column rather than branching on every set bit.
+template <typename Callback>
+inline void forEachCandidateSquare(const Position& pos, Square ttMove, Callback&& callback) {
+	const StateInfo& st = pos.st();
+	if (st.range.x1 > st.range.x2 || st.range.y1 > st.range.y2)
+		return;
+
+	const uint16_t* const cols = pos.candCols();
+	const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
+	const int ttX = ttMove != Square::NONE ? ttMove.x() : -1;
+	const uint32_t ttBit = ttMove != Square::NONE ? (1U << ttMove.y()) : 0U;
+
+	for (int x = st.range.x1; x <= st.range.x2; ++x) {
+		uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
+		if (x == ttX)
+			bits &= ~ttBit;
+		while (bits) {
+			const int y = std::countr_zero(bits);
+			bits &= bits - 1;
+			callback(Square(x, y));
+		}
+	}
+}
+
+} // namespace
+
+Square MovePicker::popBestMove(int16_t* outScore) {
+	if (curIdx >= endIdx)
+		return Square::NONE;
+
+	if (curIdx + 1 < endIdx) {
+		const int best = findBestMoveIndex(moveVals, curIdx, endIdx);
+		std::swap(moveVals[best], moveVals[curIdx]);
+		std::swap(moveSqs[best], moveSqs[curIdx]);
+	}
+	if (outScore)
+		*outScore = moveVals[curIdx];
+	return moveSqs[curIdx++];
+}
+
+Square MovePicker::nextMove() {
 	switch (stage) {
 
 	case M_main_tt:
@@ -300,22 +370,13 @@ Square MovePicker::nextMove() {
 
 		genMove();
 		extraScore();
-		// insertionSort(cur, end, cmp);
 
 		stage++;
 		[[fallthrough]];
 
 	case M_main:
 
-		if (cur < end) {
-			std::swap(*std::max_element(cur, end, cmp), *cur);
-			curScore = cur->val;
-			return (*cur++).sq;
-		}
-		/*if (cur < end)
-			return (*cur++).sq;*/
-
-		return Square::NONE;
+		return popBestMove(&curScore);
 
 	case M_VCF_init:
 
@@ -326,13 +387,7 @@ Square MovePicker::nextMove() {
 
 	case M_VCF:
 
-		// select best move and sort
-		if (cur < end) {
-			std::swap(*std::max_element(cur, end, cmp), *cur);
-			return (*cur++).sq;
-		}
-
-		return Square::NONE;
+		return popBestMove();
 	}
 
 	assert(0);
@@ -346,14 +401,14 @@ void MovePicker::genMove() {
 
 	[[unlikely]] if (pos.cntMove() == 0) { // first move
 		if (Square sq(pos.gameSize() / 2, pos.gameSize() / 2); sq != ttMove)
-			*end++ = ExtMove(sq);
+			pushMove(sq);
 	}
 
 	else if (st.cntT[T5][us]) {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.type(us, sq) == T5 && pos[sq] == Empty && sq != ttMove)
-					*end++ = ExtMove(sq);
+					pushMove(sq);
 			}
 		}
 	}
@@ -364,7 +419,7 @@ void MovePicker::genMove() {
 
 		if (cachedT5) {
 			if (st.T5Square != ttMove)
-				*end++ = ExtMove(st.T5Square);
+				pushMove(st.T5Square);
 			else
 				// ttMove was already returned in M_main_tt. For the normal one-T5
 				// contract there is nothing else to generate.
@@ -374,9 +429,8 @@ void MovePicker::genMove() {
 		if (scanForT5) {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove) {
-						*end++ = ExtMove(sq);
-					}
+					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove)
+						pushMove(sq);
 				}
 			}
 		}
@@ -386,7 +440,7 @@ void MovePicker::genMove() {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.type(us, sq) == TH4 && pos[sq] == Empty && sq != ttMove)
-					*end++ = ExtMove(sq);
+					pushMove(sq);
 			}
 		}
 	}
@@ -397,7 +451,7 @@ void MovePicker::genMove() {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j);
 					(pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
-					*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
+					pushMove(sq, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, sq, params)));
 				}
 			}
 		}
@@ -409,23 +463,17 @@ void MovePicker::genMove() {
 		if (st.cntT[T4H3][op]) {
 			restrictedT4H3 = collectT4H3Defence(pos, [&](Square square) {
 				if (square != ttMove)
-					*end++ = useNnue ? ExtMove(square) : ExtMove(square, scorePolicy(pos, us, square, params));
+					pushMove(square, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, square, params)));
 			});
 		}
 		if (!restrictedT4H3) {
-			const uint16_t* cols = pos.candCols();
-			if (st.range.x1 <= st.range.x2 && st.range.y1 <= st.range.y2) {
-				const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
-				for (int x = st.range.x1; x <= st.range.x2; ++x) {
-					uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
-					while (bits) {
-						const int y = std::countr_zero(bits);
-						bits &= bits - 1;
-						const Square sq(x, y);
-						if (sq != ttMove)
-							*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
-					}
-				}
+			if (useNnue) {
+				// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
+				// `moveVals` for every generated square before `popBestMove()` reads it.
+				forEachCandidateSquare(pos, ttMove, [&](Square sq) { pushUnscoredMove(sq); });
+			} else {
+				forEachCandidateSquare(
+					pos, ttMove, [&](Square sq) { pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params))); });
 			}
 		}
 	}
@@ -445,7 +493,7 @@ void MovePicker::genVCFMove() {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
 				if (Square sq(i, j); pos.type(us, sq) == T5 && pos[sq] == Empty && sq != ttMove)
-					*end++ = ExtMove(sq);
+					pushMove(sq);
 			}
 		}
 	}
@@ -453,66 +501,96 @@ void MovePicker::genVCFMove() {
 	else if (st.cntT[T5][op]) {
 		assert(pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5);
 		if (st.T5Square != ttMove)
-			*end++ = ExtMove(st.T5Square);
+			pushMove(st.T5Square);
 	}
 
 	else {
 		constexpr int len = arrLen(EXPAND_L4);
 		for (int i = 0; i < len; i++) {
-			if (Square sq{lastMove + EXPAND_L4[i]}; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove) {
-				*end++ = ExtMove(sq, scorePolicy(pos, us, sq, params));
-			}
+			if (Square sq{lastMove + EXPAND_L4[i]}; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove)
+				pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
 		}
 	}
 }
 
 void MovePicker::extraScore() {
+	const int count = endIdx - curIdx;
+	hasPolicy = false;
+	if (count <= 0)
+		return;
 
-	Piece us = pos.side_to_move(), op = ~us;
+	const bool useNnuePolicy = shouldUseNnuePolicy();
+	// Single-move early exit (common on forced T5 / TH4 replies):
+	// Ordering a 1-element list is a no-op, and `curMoveScore()` is only read by
+	// Policy-LMR when `hasPolicy && searchDepth >= 4 && moveCount > 1 + rootNode`
+	// (which requires a prior TT move). Zero `moveVals[curIdx]` so `popBestMove()`
+	// never reads an uninitialized slot from `pushUnscoredMove()`.
+	if (count == 1 && (!useNnuePolicy || searchDepth < 4 || ttMove == Square::NONE)) {
+		moveVals[curIdx] = 0;
+		return;
+	}
+
+	const Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
+
+	float nnueLogits[MAX_MOVE];
+	if (useNnuePolicy)
+		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;
 	const int cmBonus = params ? params->counterMoveBonus : 20;
 	const bool allowCounter = counterMoveHistory && !st.cntT[T5][op] && st.move != Square::NONE;
-	std::pair<Square, FType> counterEntry{Square::NONE, TNone};
-	if (allowCounter)
-		counterEntry = (*counterMoveHistory)[op][st.move.moveIndex()];
+	const std::pair<Square, FType> counterEntry =
+		allowCounter ? (*counterMoveHistory)[op][st.move.moveIndex()] : std::pair<Square, FType>{Square::NONE, TNone};
 	const auto* cont1Row =
 		(cont1History && st.move != Square::NONE) ? (*cont1History)[us][st.move.moveIndex()].data() : nullptr;
 	const Square prev2Move = pos.cntMove() >= 2 ? pos.prevst().move : Square::NONE;
 	const auto* cont2Row =
 		(cont2History && prev2Move != Square::NONE) ? (*cont2History)[us][prev2Move.moveIndex()].data() : nullptr;
+	const auto* mainHistSide = mainHistory ? (*mainHistory)[us].data() : nullptr;
+	const float policyWeight = hasPolicy ? static_cast<float>(params->nnuePolicyWeight) : 0.0f;
 
-	const int count = int(end - cur);
-	float nnueLogits[MAX_MOVE];
-	const bool useNnuePolicy = count > 0 && shouldUseNnuePolicy();
-	hasPolicy = false;
-	if (useNnuePolicy) {
-		Square cands[MAX_MOVE];
-		for (int i = 0; i < count; ++i)
-			cands[i] = cur[i].sq;
-		hasPolicy = Nnue::evaluatePolicy(pos, cands, count, nnueLogits);
-	}
+	// Fast path for power-of-two history divisors (including defaults 128 / 256)
+	// replaces hardware `idiv` with branchless shift-with-bias division.
+	const bool pow2Divisors =
+		std::has_single_bit(static_cast<unsigned>(threatDiv)) && std::has_single_bit(static_cast<unsigned>(quietDiv));
+	const int threatShift = pow2Divisors ? std::countr_zero(static_cast<unsigned>(threatDiv)) : 0;
+	const int quietShift = pow2Divisors ? std::countr_zero(static_cast<unsigned>(quietDiv)) : 0;
+
+	Square* const sqs = moveSqs + curIdx;
+	int16_t* const vals = moveVals + curIdx;
 
 	for (int i = 0; i < count; ++i) {
-		ExtMove* m = cur + i;
-		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight))
-							  : (useNnuePolicy ? scorePolicy(pos, us, m->sq, params) : int(m->val));
+		Square sq = sqs[i];
+		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * policyWeight)
+							  : (useNnuePolicy ? scorePolicy(pos, us, sq, params) : int(vals[i]));
 
-		const bool isThreat = pos.type(us, m->sq) >= TH3;
-		const int hDiv = isThreat ? threatDiv : quietDiv;
-		if (mainHistory)
-			score += (*mainHistory)[us][m->sq][isThreat ? HIST_THREAT : HIST_QUIET] / hDiv;
-		if (cont1Row)
-			score += cont1Row[m->sq.moveIndex()] / hDiv;
-		if (cont2Row)
-			score += cont2Row[m->sq.moveIndex()] / hDiv;
+		const FType usType = pos.type(us, sq);
+		const bool isThreat = usType >= TH3;
+		const int moveIdx = sq.moveIndex();
+		if (pow2Divisors) {
+			const int shift = isThreat ? threatShift : quietShift;
+			if (mainHistSide)
+				score += divideTowardZeroPow2(mainHistSide[sq][isThreat ? HIST_THREAT : HIST_QUIET], shift);
+			if (cont1Row)
+				score += divideTowardZeroPow2(cont1Row[moveIdx], shift);
+			if (cont2Row)
+				score += divideTowardZeroPow2(cont2Row[moveIdx], shift);
+		} else {
+			const int hDiv = isThreat ? threatDiv : quietDiv;
+			if (mainHistSide)
+				score += mainHistSide[sq][isThreat ? HIST_THREAT : HIST_QUIET] / hDiv;
+			if (cont1Row)
+				score += cont1Row[moveIdx] / hDiv;
+			if (cont2Row)
+				score += cont2Row[moveIdx] / hDiv;
+		}
 
-		if (allowCounter && counterEntry.first == m->sq && counterEntry.second <= pos.type(us, m->sq))
+		if (allowCounter && counterEntry.first == sq && counterEntry.second <= usType)
 			score += cmBonus;
 
-		m->val = static_cast<int16_t>(std::clamp(score, -30000, 30000));
+		vals[i] = clampMoveScore(score);
 	}
 }
 

@@ -44,10 +44,11 @@ class EngineTestAccess {
 			constexpr int STACK_PREFIX = 7;
 			constexpr int STACK_SUFFIX = 2;
 			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			std::array<std::array<Square, MAX_PLY + 1>, MAX_PLY + STACK_SUFFIX> pvTable{};
 			Stack* ss = stack.data() + STACK_PREFIX;
 			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
 				(ss + ply)->ply = ply;
-				(ss + ply)->pv = (ss + ply)->pvStorage.data();
+				(ss + ply)->pv = pvTable[ply].data();
 			}
 
 			Worker* worker = engine.threads.main_thread()->worker.get();
@@ -74,10 +75,11 @@ class EngineTestAccess {
 			constexpr int STACK_PREFIX = 7;
 			constexpr int STACK_SUFFIX = 2;
 			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			std::array<std::array<Square, MAX_PLY + 1>, MAX_PLY + STACK_SUFFIX> pvTable{};
 			Stack* ss = stack.data() + STACK_PREFIX;
 			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
 				(ss + ply)->ply = ply;
-				(ss + ply)->pv = (ss + ply)->pvStorage.data();
+				(ss + ply)->pv = pvTable[ply].data();
 			}
 
 			Worker* worker = engine.threads.main_thread()->worker.get();
@@ -117,10 +119,11 @@ class EngineTestAccess {
 			constexpr int STACK_PREFIX = 7;
 			constexpr int STACK_SUFFIX = 2;
 			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			std::array<std::array<Square, MAX_PLY + 1>, MAX_PLY + STACK_SUFFIX> pvTable{};
 			Stack* ss = stack.data() + STACK_PREFIX;
 			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
 				(ss + ply)->ply = ply;
-				(ss + ply)->pv = (ss + ply)->pvStorage.data();
+				(ss + ply)->pv = pvTable[ply].data();
 			}
 
 			Worker* worker = engine.threads.main_thread()->worker.get();

@@ -81,6 +81,24 @@ const std::array<float, 256>& lmr_log_table() {
 
 } // namespace
 
+// Exact half-away-from-zero rounding for small non-negative floats (matching
+// `std::lround`) without a `lroundf@plt` libm call in the inner LMR loop.
+// Note: `int(x + 0.5f)` is NOT equivalent at `x = 0.5f - ulp` (rounds up to 1.0f),
+// whereas checking `x - floor(x) >= 0.5f` preserves exact IEEE-754 tie behavior.
+inline int roundNonNegativeToInt(float value) {
+	assert(value >= 0.0f);
+	const int floored = static_cast<int>(value);
+	return floored + (value - static_cast<float>(floored) >= 0.5f);
+}
+
+// Compute the per-node Late Move Pruning threshold once before entering the move loop.
+inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int moveCountScale,
+							 const SearchParams& params) {
+	const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
+	const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
+	return lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f);
+}
+
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
@@ -96,7 +114,7 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	const float maxPly = params.policyLmrMax * 0.01f + 0.35f * r2d;
 	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
 
-	Depth policyReduction = static_cast<Depth>(std::lround(2.0f * rPly));
+	Depth policyReduction = static_cast<Depth>(roundNonNegativeToInt(2.0f * rPly));
 	if (ttPv)
 		policyReduction -= 2;
 	if (cutNode)
@@ -396,6 +414,9 @@ void Worker::iterative_deepening() {
 	constexpr int STACK_PREFIX = 7;
 	constexpr int STACK_SUFFIX = 2;
 	Stack stack[MAX_PLY + STACK_PREFIX + STACK_SUFFIX] = {};
+	// Separate PV buffers keep `Stack` compact (24 B/ply) while giving every ply
+	// its own writable line so callers can safely copy `(ss + 1)->pv`.
+	std::array<Square, MAX_PLY + 1> pvTable[MAX_PLY + STACK_SUFFIX] = {};
 	Stack* ss = stack + STACK_PREFIX;
 
 	const Value rootStaticEval = staticEval(rootPos, params);
@@ -404,7 +425,7 @@ void Worker::iterative_deepening() {
 
 	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
-		(ss + i)->pv = (ss + i)->pvStorage.data();
+		(ss + i)->pv = pvTable[i].data();
 		(ss + i)->excludedMove = Square::NONE;
 	}
 
@@ -803,7 +824,24 @@ moves_loop:
 
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
-	while ((move = mp.nextMove()) != Square::NONE) {
+	const bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
+	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
+	const bool canPruneLoop = !rootNode && nnuePruning != 2;
+
+	while (true) {
+		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
+		// after `moveCount++` because:
+		//   - When `moveCount == 0`, `bestValue == -VALUE_INFINITE`, so `!is_loss(bestValue)` is false.
+		//   - Once `moveCount >= 1` and `(moveCount + 1) > lmpLimit`, any remaining move would
+		//     immediately break after incrementing `moveCount` (or `nextMove()` returns `NONE`).
+		// Breaking before `mp.nextMove()` skips full move generation and `Nnue::evaluatePolicy()`
+		// at shallow non-improving nodes (`lmpLimit < 2`) right after a non-losing TT move.
+		if (canPruneLoop && !is_loss(bestValue) && (moveCount + 1) > lmpLimit)
+			break;
+
+		move = mp.nextMove();
+		if (move == Square::NONE)
+			break;
 
 		if (move == excludedMove)
 			continue;
@@ -825,24 +863,15 @@ moves_loop:
 
 		bool trivialMove = ss->moveFT[P1] == TNone && ss->moveFT[P2] == TNone;
 
-		int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
-		int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
-		bool dispersed = disus > params.dispersedDistance && disop > params.dispersedDistance;
-		bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
-
 		// pruning at shallow depth
-		if (!rootNode && !is_loss(bestValue) && nnuePruning != 2) {
-
-			// Once over the limit, later moves only increase moveCount. Stop before
-			// filtering individual moves so the picker need not rank the rest.
-			const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
-			const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
-			if (moveCount > lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f))
-				break;
+		if (canPruneLoop && !is_loss(bestValue)) {
 
 			// Prune distracted defence move which is likely to delay a winning line
-			if (dispersed && opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
-				continue;
+			if (opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
+				int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
+				int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
+				if (disus > params.dispersedDistance && disop > params.dispersedDistance)
+					continue;
 			}
 
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
@@ -1178,6 +1207,52 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 	const bool disableQsQuietPrune = Nnue::enabled() && params.nnuePruning == 2;
 	const bool singleThread = threads.size() == 1;
+	auto reachedNodeLimit = [&]() {
+		if (!limits.nodes)
+			return false;
+		const uint64_t searched =
+			singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
+		if (searched >= limits.nodes) {
+			threads.stop = threads.abortedSearch = true;
+			return true;
+		}
+		return false;
+	};
+
+	// Forced single-reply fast path for opponent four (opT5 == 1, ~26% of qsearch nodes):
+	// `checkMate()` already handled `cntT[T5][us] > 0` and `opT5 >= 2`, and `bestValue` is
+	// `-VALUE_INFINITE` (so `qsearchQuietLimit` cannot prune the reply). Guarding
+	// `st.move != Square::NONE` preserves `genVCFMove()`'s empty-move-list contract on
+	// synthetic positions with no prior move. Bypassing `MovePicker` avoids VCF generation
+	// and selection overhead for this single legal block.
+	const bool hasForcedT5Reply = opT5 == 1 && st.move != Square::NONE && !pos.notin(st.T5Square) &&
+								  pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5;
+	if (hasForcedT5Reply) {
+		move = st.T5Square;
+		ss->moveFT[P1] = pos.type(P1, move);
+		ss->moveFT[P2] = pos.type(P2, move);
+		if (reachedNodeLimit())
+			return VALUE_ZERO;
+
+		pos.make_move(move);
+		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
+		value = -qsearch(NT, pos, ss + 1, -beta, -alpha);
+		pos.undo();
+		if (threads.stop.load(std::memory_order_relaxed))
+			return VALUE_ZERO;
+
+		bestValue = value;
+		if (value > alpha) {
+			bestMove = move;
+			if (PvNode)
+				updatePV(ss->pv, move, (ss + 1)->pv);
+		}
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), pvHit, bestValue >= beta ? BOUND_LOWER : BOUND_UPPER,
+					   DEPTH_QS, bestMove, ss->staticEval, tt.generation());
+		assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
+		return bestValue;
+	}
+
 	MovePicker mp(P_VCF, pos, &mainHistory, nullptr, ttData.move, &params, 0);
 	while ((move = mp.nextMove()) != Square::NONE) {
 
@@ -1192,14 +1267,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				continue;
 		}
 
-		if (limits.nodes) {
-			const uint64_t searched =
-				singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
-			if (searched >= limits.nodes) {
-				threads.stop = threads.abortedSearch = true;
-				return VALUE_ZERO;
-			}
-		}
+		if (reachedNodeLimit())
+			return VALUE_ZERO;
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
 

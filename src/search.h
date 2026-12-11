@@ -39,17 +39,19 @@ class Options;
 
 constexpr int threadNum = 1;
 
+// Keep per-ply search state compact (24 B vs 1,032 B previously) by storing
+// per-ply PV buffers in a separate caller-owned table (`pvTable`). Keeping
+// `ss - 2 .. ss + 1` within two cache lines avoids cache thrashing across deep
+// forced-four chains and regular alpha-beta recursion.
 struct Stack {
-	int ply;
-	// Each search ply owns its PV buffer; recursive callers may safely read a
-	// child's line after the child search returns.
-	std::array<Square, MAX_PLY + 1> pvStorage{};
 	Square* pv = nullptr;
+	int ply;
 	Value staticEval;
-	bool ttPv;
 	Square excludedMove = Square::NONE;
 	FType moveFT[2];
+	bool ttPv;
 };
+static_assert(sizeof(Stack) <= 24, "Keep Stack compact so adjacent search plies share cache lines");
 
 // RootMove struct is used for moves at the root of the tree. For each root move
 // we store a score and a PV (really a refutation in the case of moves which
