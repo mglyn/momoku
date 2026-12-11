@@ -542,6 +542,36 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual([e["kind"] for e in evs_ph], ["phantom_win"])
         self.assertEqual(evs_ph[0]["severity"], "high")
 
+        # 2b. draw_adjudicated_ply truncating a legitimate late mate (w_ply=139, +31996 -> mate at 143 > 140)
+        # must NOT false-positive, while an earlier mate that should have finished by ply 140 MUST still fire.
+        g_ply_cap_cutoff = {
+            "opening_plies": 138,
+            "plies": 140,
+            "winner": None,
+            "end": "draw_adjudicated_ply",
+            "moves": ["0,0"] * 138 + ["2,2", "0,6"],
+            "search": [
+                {"depth": 1, "score": 31996, "bound": None},  # ply 139: mate-in-4 -> ply 143 > 140
+                {"depth": 10, "score": -31997, "bound": None},  # ply 140: hits ply cap
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_ply_cap_cutoff), [])
+
+        g_ply_cap_real_phantom = {
+            "opening_plies": 136,
+            "plies": 140,
+            "winner": None,
+            "end": "draw_adjudicated_ply",
+            "moves": ["0,0"] * 136 + ["2,2", "0,6", "3,3", "4,4"],
+            "search": [
+                {"depth": 10, "score": 31998, "bound": None},  # ply 137: mate-in-2 -> ply 139 <= 140!
+                {"depth": 10, "score": 0, "bound": None},
+                {"depth": 10, "score": 50, "bound": None},
+                {"depth": 10, "score": 0, "bound": None},
+            ],
+        }
+        self.assertEqual([e["kind"] for e in mt.detect_game_anomalies(g_ply_cap_real_phantom)], ["phantom_win"])
+
         # 3. blunder_to_mate: (a) >= +150 cp -> mated; (b) >= 0 cp -> short mate <= 16 plies
         g_blunder = {
             "opening_plies": 0,
@@ -580,6 +610,36 @@ class TestMomokuTune(unittest.TestCase):
             {"depth": 16, "score": -31970, "bound": None},  # mate in 30 plies (> 16), prev_cp < 150 -> no false positive
         ])
         self.assertEqual(mt.detect_game_anomalies(g_long_mate), [])
+
+        # 3b. singleForcedMove depth=1 static eval during a VCF must not overwrite the last real search baseline:
+        #     - Already lost (-1348 at depth 24) -> forced depth=1 (+317) -> mated (-31989) => no false positive!
+        #     - Truly winning (+400 at depth 24) -> forced depth=1 (+50) -> mated (-31989) => attributes blunder to ply 1!
+        g_vcf_already_lost = {
+            "opening_plies": 0,
+            "plies": 5,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,9", "9,13", "6,13", "8,11", "1,13"],
+            "search": [
+                {"depth": 24, "score": -1348, "bound": None},
+                {"depth": 1, "score": 31976, "bound": None},
+                {"depth": 1, "score": 317, "bound": None},  # forced single move, shallow static eval
+                {"depth": 10, "score": 31988, "bound": None},
+                {"depth": 199, "score": -31989, "bound": None},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_vcf_already_lost), [])
+
+        g_vcf_real_blunder = dict(g_vcf_already_lost, search=[
+            {"depth": 24, "score": 400, "bound": None},  # real decision blunder at ply 1
+            {"depth": 1, "score": 31976, "bound": None},
+            {"depth": 1, "score": 50, "bound": None},  # forced single move, depth=1
+            {"depth": 10, "score": 31988, "bound": None},
+            {"depth": 199, "score": -31989, "bound": None},
+        ])
+        evs_vcf = mt.detect_game_anomalies(g_vcf_real_blunder)
+        self.assertEqual([e["kind"] for e in evs_vcf], ["blunder_to_mate"])
+        self.assertEqual((evs_vcf[0]["prev_ply"], evs_vcf[0]["move"], evs_vcf[0]["prev_cp"]), (1, "7,9", 400))
 
         # 4. eval_cliff + low_clock
         g_cliff = {

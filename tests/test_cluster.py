@@ -3248,6 +3248,45 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             res_t = _mk_tour_anom_rows(cnts, lbls)
             self.assertIn("asymmetric_blunders", {w["code"] for w in res_t["warnings"]}, (lbls, cnts))
 
+        # 4b. Coordinator filters unreachable draw_adjudicated_ply phantom_win and depth=1 forced-move blunders
+        noisy_rows = [
+            {
+                "task_idx": 0,
+                "matchup_id": 0,
+                "pair_idx": 0,
+                "opening_id": "op-cap",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "phantom_win",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "black",
+                            "ply": 140,
+                            "prev_ply": 139,
+                            "prev_cp": 31996,
+                            "end": "draw_adjudicated_ply",
+                        },
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "black",
+                            "ply": 37,
+                            "prev_ply": 35,
+                            "prev_cp": 317,
+                            "cur_cp": -31989,
+                            "prev_depth": 1,
+                            "cur_depth": 199,
+                        },
+                    ]
+                },
+            }
+        ]
+        filtered = mc.analyze_cluster_job_anomalies("sprt", {"base_ref": "base", "cand_ref": "cand"}, {}, noisy_rows)
+        self.assertEqual((filtered["high_count"], filtered["warn_count"], filtered["game_events"]), (0, 0, []))
+
         # 5. Dashboard HTML contains anomaly warning UI & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn('id="job-warnings-card"', html)
