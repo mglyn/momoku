@@ -3202,7 +3202,53 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         finally:
             upgraded.close()
 
-        # 4. Dashboard HTML contains anomaly warning UI & UCI copy button
+        # 4. Tournament asymmetric_blunders: tied 2-engine or multi-engine counts must NOT false-positive,
+        #    while true single-engine concentration (including 2-player 4 vs 0 and 4-player 5 vs 1) MUST trigger.
+        def _mk_tour_anom_rows(counts_by_label: dict[str, int], labels: list[str]) -> dict[str, object]:
+            cfg_t = {
+                "participants": [{"label": lb} for lb in labels],
+                "matchups": [{"matchup_id": i, "p1": i, "p2": (i + 1) % len(labels)} for i in range(len(labels))],
+                "mode": "movetime",
+            }
+            rows_t = []
+            tidx = 0
+            for i, lb in enumerate(labels):
+                for _ in range(counts_by_label.get(lb, 0)):
+                    rows_t.append(
+                        {
+                            "task_idx": tidx,
+                            "matchup_id": i,
+                            "pair_idx": tidx,
+                            "opening_id": f"op-{tidx}",
+                            "opening_moves_json": "[]",
+                            "result_json": {
+                                "anomalies": [
+                                    {"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "ply": 20}
+                                ]
+                            },
+                        }
+                    )
+                    tidx += 1
+            return mc.analyze_cluster_job_anomalies("tournament", cfg_t, {}, rows_t)
+
+        # Tied counts -> no asymmetric_blunders
+        for lbls, cnts in (
+            (["A", "B"], {"A": 4, "B": 4}),
+            (["A", "B", "C", "D"], {"A": 5, "B": 5}),
+            (["A", "B", "C", "D"], {"A": 5, "B": 3}),
+        ):
+            res_t = _mk_tour_anom_rows(cnts, lbls)
+            self.assertNotIn("asymmetric_blunders", {w["code"] for w in res_t["warnings"]}, (lbls, cnts))
+
+        # True single-engine concentration -> triggers asymmetric_blunders on A
+        for lbls, cnts in (
+            (["A", "B"], {"A": 4, "B": 0}),
+            (["A", "B", "C", "D"], {"A": 5, "B": 1}),
+        ):
+            res_t = _mk_tour_anom_rows(cnts, lbls)
+            self.assertIn("asymmetric_blunders", {w["code"] for w in res_t["warnings"]}, (lbls, cnts))
+
+        # 5. Dashboard HTML contains anomaly warning UI & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn('id="job-warnings-card"', html)
         self.assertIn("renderJobWarnings", html)

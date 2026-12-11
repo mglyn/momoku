@@ -1415,17 +1415,17 @@ def format_anomaly_event(ev: dict[str, Any]) -> str:
     side = ev.get("side") or "?"
     ply = ev.get("ply")
     mv = ev.get("move") or ""
+    pcp = ev.get("prev_cp")
+    ccp = ev.get("cur_cp")
+    pcp_s = f"{pcp:+d}" if isinstance(pcp, int) and not isinstance(pcp, bool) else "?"
+    ccp_s = f"{ccp:+d}" if isinstance(ccp, int) and not isinstance(ccp, bool) else "?"
     if kind == "low_clock":
         return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {ev.get('clock_ms')} ms"
     if kind == "phantom_win":
         return (
             f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')} move {mv}: "
-            f"claimed {ev.get('prev_cp'):+d} but ended {ev.get('end')} (winner={ev.get('winner')})"
+            f"claimed {pcp_s} but ended {ev.get('end')} (winner={ev.get('winner')})"
         )
-    pcp = ev.get("prev_cp")
-    ccp = ev.get("cur_cp")
-    pcp_s = f"{pcp:+d}" if isinstance(pcp, int) else "?"
-    ccp_s = f"{ccp:+d}" if isinstance(ccp, int) else "?"
     return f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')}->{ply} move {mv}: {pcp_s} -> {ccp_s}"
 
 
@@ -1441,6 +1441,7 @@ class MatchAnomalyTracker:
         self.draw_ply_games = 0
         self.color_diffs: list[float] = []  # per-pair (cand_as_black_pts - cand_as_white_pts) in [-1, 1]
         self.opening_stats: dict[str, list[int]] = {}  # oid -> [games, fast_five, min_plies]
+        self.opening_moves: dict[str, list[str]] = {}  # oid -> opening move list
         self.kind_counts: dict[str, int] = {}
         self.kind_role_counts: dict[str, dict[str, int]] = {}
         self.role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
@@ -1456,6 +1457,9 @@ class MatchAnomalyTracker:
         self.color_diffs.append(p1 - p2)
 
         op_entry = self.opening_stats.setdefault(oid, [0, 0, 999])
+        if oid not in self.opening_moves:
+            om = pair.get("opening_moves")
+            self.opening_moves[oid] = list(om) if isinstance(om, list) else []
         for g in (g1, g2):
             self.games += 1
             op_entry[0] += 1
@@ -1576,14 +1580,24 @@ class MatchAnomalyTracker:
         fast_ops.sort(reverse=True)
         if fast_ops:
             top_txt = ", ".join(f"{oid} ({ff}/{g}局, 最短{mp}手)" for ff, g, mp, oid in fast_ops[:5])
+            sev = "high" if fast_ops[0][0] >= 10 and fast_ops[0][1] > 0 and fast_ops[0][0] / fast_ops[0][1] >= 0.30 else "warn"
             warnings.append(
                 {
                     "code": "opening_fast_five",
-                    "severity": "warn",
+                    "severity": sev,
                     "title": "开局集中速杀异常",
                     "count": len(fast_ops),
                     "detail": f"{len(fast_ops)} 个开局频繁在 <= {ANOMALY_FAST_FIVE_MAX_PLIES} 手内速决：{top_txt}。",
-                    "openings": [oid for _, _, _, oid in fast_ops[:10]],
+                    "openings": [
+                        {
+                            "opening_id": oid,
+                            "fast_five": ff,
+                            "games": g,
+                            "min_plies": mp,
+                            "moves": self.opening_moves.get(oid, []),
+                        }
+                        for ff, g, mp, oid in fast_ops[:5]
+                    ],
                 }
             )
 
