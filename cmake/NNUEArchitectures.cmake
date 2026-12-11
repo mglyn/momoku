@@ -4,12 +4,14 @@
 include_guard(GLOBAL)
 
 set(MOMOKU_NNUE_ARCHITECTURES AVX512VNNI AVX512 AVX2VNNIINT8 AVX2VNNI AVX2 SSE)
+set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR NEON NEON_DOTPROD WASM_SIMD WASM_SIMD_RELAXED WASM_SCALAR)
 
-# One table owns CPU requirements, kernel definitions and GNU-style options.
-macro(momoku_arch isa features definitions options)
+# One table owns CPU requirements, kernel definitions, compiler options, and backend source file.
+macro(momoku_arch isa features definitions options backend_source)
     set(MOMOKU_${isa}_FEATURES "${features}")
     set(MOMOKU_${isa}_DEFINITIONS "NOMINMAX;USE_SSE;${definitions}")
     set(MOMOKU_${isa}_OPTIONS "-msse4.1;${options}")
+    set(MOMOKU_${isa}_BACKEND "${backend_source}")
 endmacro()
 
 set(sse "ssse3;sse41")
@@ -18,14 +20,40 @@ set(avx512 "${avx2};avx512f;avx512dq;avx512bw")
 set(avx2_flags "-mavx2;-mfma")
 set(avx512_flags "${avx2_flags};-mavx512f;-mavx512dq;-mavx512bw")
 
-momoku_arch(SSE "${sse}" "" "")
-momoku_arch(AVX2 "${avx2}" "USE_AVX2" "${avx2_flags}")
-momoku_arch(AVX2VNNI "${avx2};avxvnni" "USE_AVX2;USE_VNNI" "${avx2_flags};-mavxvnni")
+momoku_arch(SSE "${sse}" "" "" "src/nnue/backends/backend_sse41.cpp")
+momoku_arch(AVX2 "${avx2}" "USE_AVX2" "${avx2_flags}" "src/nnue/backends/backend_avx2.cpp")
+momoku_arch(AVX2VNNI "${avx2};avxvnni" "USE_AVX2;USE_VNNI" "${avx2_flags};-mavxvnni"
+    "src/nnue/backends/backend_avx2.cpp")
 momoku_arch(AVX2VNNIINT8 "${avx2};avxvnni;avxvnniint8" "USE_AVX2;USE_VNNI;USE_VNNI_INT8"
-    "${avx2_flags};-mavxvnni;-mavxvnniint8")
-momoku_arch(AVX512 "${avx512}" "USE_AVX2;USE_AVX512" "${avx512_flags}")
+    "${avx2_flags};-mavxvnni;-mavxvnniint8" "src/nnue/backends/backend_avx2.cpp")
+momoku_arch(AVX512 "${avx512}" "USE_AVX2;USE_AVX512" "${avx512_flags}" "src/nnue/backends/backend_avx512.cpp")
 momoku_arch(AVX512VNNI "${avx512};avx512vl;avx512vnni" "USE_AVX2;USE_AVX512;USE_VNNI"
-    "${avx512_flags};-mavx512vnni;-mavx512vl")
+    "${avx512_flags};-mavx512vnni;-mavx512vl" "src/nnue/backends/backend_avx512.cpp")
+
+# Non-x86 and portable backends (selected explicitly via -DMOMOKU_NNUE_ISA=...).
+set(MOMOKU_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
+set(MOMOKU_SCALAR_OPTIONS "")
+set(MOMOKU_SCALAR_BACKEND "src/nnue/backends/backend_scalar.cpp")
+
+set(MOMOKU_NEON_DEFINITIONS "NOMINMAX;USE_NEON")
+set(MOMOKU_NEON_OPTIONS "")
+set(MOMOKU_NEON_BACKEND "src/nnue/backends/backend_neon.cpp")
+
+set(MOMOKU_NEON_DOTPROD_DEFINITIONS "NOMINMAX;USE_NEON;USE_NEON_DOTPROD")
+set(MOMOKU_NEON_DOTPROD_OPTIONS "-march=armv8.2-a+dotprod")
+set(MOMOKU_NEON_DOTPROD_BACKEND "src/nnue/backends/backend_neon.cpp")
+
+set(MOMOKU_WASM_SIMD_DEFINITIONS "NOMINMAX;USE_WASM_SIMD")
+set(MOMOKU_WASM_SIMD_OPTIONS "-msimd128")
+set(MOMOKU_WASM_SIMD_BACKEND "src/nnue/backends/backend_wasm.cpp")
+
+set(MOMOKU_WASM_SIMD_RELAXED_DEFINITIONS "NOMINMAX;USE_WASM_SIMD;USE_WASM_SIMD_RELAXED")
+set(MOMOKU_WASM_SIMD_RELAXED_OPTIONS "-msimd128;-mrelaxed-simd")
+set(MOMOKU_WASM_SIMD_RELAXED_BACKEND "src/nnue/backends/backend_wasm.cpp")
+
+set(MOMOKU_WASM_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_SCALAR;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
+set(MOMOKU_WASM_SCALAR_OPTIONS "")
+set(MOMOKU_WASM_SCALAR_BACKEND "src/nnue/backends/backend_scalar.cpp")
 
 function(momoku_isa_options isa options definitions)
     set(opts "${MOMOKU_${isa}_OPTIONS}")
@@ -34,6 +62,14 @@ function(momoku_isa_options isa options definitions)
     list(FILTER defs EXCLUDE REGEX "^$")
     set(${options} "${opts}" PARENT_SCOPE)
     set(${definitions} "${defs}" PARENT_SCOPE)
+endfunction()
+
+function(momoku_isa_backend isa backend_source)
+    set(src "${MOMOKU_${isa}_BACKEND}")
+    if(NOT src)
+        message(FATAL_ERROR "No NNUE backend source registered for ISA '${isa}'")
+    endif()
+    set(${backend_source} "${src}" PARENT_SCOPE)
 endfunction()
 
 function(momoku_cpu_architectures features output)
@@ -71,9 +107,29 @@ function(momoku_host_features output)
 endfunction()
 
 function(momoku_native_isa output)
+    if(CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "native NNUE cannot select a cross-compilation target; set MOMOKU_NNUE_ISA explicitly")
+    endif()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_FLAGS "-march=native")
+        set(CMAKE_REQUIRED_DEFINITIONS "")
+        set(CMAKE_REQUIRED_INCLUDES "")
+        unset(MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD CACHE)
+        check_cxx_source_compiles(
+            "#include <arm_neon.h>\n#if !defined(__ARM_FEATURE_DOTPROD)\n#error no dotprod\n#endif\nint main(){ int32x4_t a=vdupq_n_s32(0); int8x16_t b=vdupq_n_s8(0); return vgetq_lane_s32(vdotq_s32(a,b,b),0); }"
+            MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD)
+        if(MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD)
+            set(${output} "NEON_DOTPROD" PARENT_SCOPE)
+        else()
+            set(${output} "NEON" PARENT_SCOPE)
+        endif()
+        return()
+    endif()
     momoku_host_features(features)
     momoku_cpu_architectures("${features}" candidates)
     include(CheckCXXSourceCompiles)
+    file(READ "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/nnue_isa_probe.cpp" probe_source)
     foreach(isa IN LISTS candidates)
         momoku_isa_options("${isa}" options definitions)
         string(JOIN " " CMAKE_REQUIRED_FLAGS ${options})
@@ -81,12 +137,11 @@ function(momoku_native_isa output)
         foreach(definition IN LISTS definitions)
             list(APPEND CMAKE_REQUIRED_DEFINITIONS "-D${definition}")
         endforeach()
-        set(CMAKE_REQUIRED_INCLUDES "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/third_party/simde/include")
-        # Compile the real ISA guard and SIMD definitions, not just an accepted
+        set(CMAKE_REQUIRED_INCLUDES "")
+        # Compile the real ISA probe and intrinsic checks, not just an accepted
         # compiler flag. Older toolchains may lack the VNNI intrinsics.
         unset(MOMOKU_CAN_BUILD_${isa} CACHE)
-        check_cxx_source_compiles("#include \"nnue_isa_check.cpp\"\n#include \"nnue/layers/vec.h\"\nint main() { return 0; }"
-            MOMOKU_CAN_BUILD_${isa})
+        check_cxx_source_compiles("${probe_source}" MOMOKU_CAN_BUILD_${isa})
         if(MOMOKU_CAN_BUILD_${isa})
             set(${output} "${isa}" PARENT_SCOPE)
             return()

@@ -18,12 +18,14 @@
 
 #pragma once
 
-#include "layers/vec.h"
+#include "backend.h"
 #include "network.h"
 
 #include <array>
+#include <cassert>
 
 namespace Momoku::NNUE {
+
 /// Power3[i] = 3^i, used to compose base-3 line-shape codes.
 inline constexpr auto Power3 = []() {
 	auto pow3 = std::array<int, 16>{};
@@ -35,30 +37,6 @@ inline constexpr auto Power3 = []() {
 /// Direction steps of the four update lines (right, down, up-right, down-right).
 inline constexpr int DX[4] = {1, 0, 1, 1};
 inline constexpr int DY[4] = {0, 1, -1, 1};
-
-// SIMD shorthands shared by the mix implementations, fixed to the native instruction
-// set and alignment this binary is compiled for.
-inline constexpr int Alignment = simd::NativeAlignment;
-inline constexpr simd::InstructionType IT = simd::NativeInstType;
-template <size_t Size, typename T> using Batch = simd::detail::VecBatch<Size, T, IT>;
-template <typename FT, typename TT> using Convert = simd::detail::VecCvt<FT, TT, IT>;
-using I8LS = simd::detail::VecLoadStore<int8_t, Alignment, IT>;
-using I16LS = simd::detail::VecLoadStore<int16_t, Alignment, IT>;
-using I32LS = simd::detail::VecLoadStore<int32_t, Alignment, IT>;
-using F32LS = simd::detail::VecLoadStore<float, Alignment, IT>;
-using I8Op = simd::detail::VecOp<int8_t, IT>;
-using I16Op = simd::detail::VecOp<int16_t, IT>;
-using I32Op = simd::detail::VecOp<int32_t, IT>;
-using F32Op = simd::detail::VecOp<float, IT>;
-
-struct alignas(64) ValueSumType {
-	static constexpr int NGroup = 3;
-
-	std::array<int32_t, FeatureDim> group[NGroup][NGroup];
-};
-
-// Make sure we have proper alignment for SIMD operations
-static_assert(offsetof(ValueSumType, group) % 64 == 0);
 
 // Each version stores row indices. A move appends changed rows, so undo only
 // rewinds the version. Capacities are Rapfi's bounds for a full 15x15 board.
@@ -74,16 +52,15 @@ class Accumulator {
 	void evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores) const;
 
   private:
-	static constexpr int boardSize = 15;
-	static constexpr int outerBoardSize = boardSize + 2;
-	static constexpr int cells = boardSize * boardSize;
-	static constexpr int outerCells = outerBoardSize * outerBoardSize;
+	static constexpr int boardSize = BoardDim;
+	static constexpr int outerBoardSize = OuterBoardDim;
+	static constexpr int cells = BoardCells;
+	static constexpr int outerCells = OuterCells;
 	struct ChangeNum {
 		uint16_t inner, outer;
 	};
 
 	int currentVersion = 0;
-	int8_t groupIndex[boardSize];
 	ChangeNum versionChangeNumTable[cells + 1];
 	uint16_t versionInnerIndexTable[(cells + 1) * cells];
 	uint16_t versionOuterIndexTable[(cells + 1) * outerCells];

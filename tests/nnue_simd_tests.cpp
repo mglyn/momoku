@@ -1,360 +1,347 @@
 // SPDX-License-Identifier: GPL-3.0-only
+//
 // Copyright (C) 2024-2026 Momoku contributors
+//
+// This file is part of Momoku.
 
-#include "nnue/layers/linear.h"
-#include "nnue/layers/vec.h"
+// Cross-backend bit-exact verification suite: tests every operator in the active
+// Momoku::NNUE::backend implementation against the pure C++ backend::scalar oracle
+// across realistic, sparse, extreme saturation, and wrapping-bias fixtures.
 
+#include "nnue/backend.h"
+#include "nnue/nnue_accumulator.h"
+
+#include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
 
-namespace simd = Momoku::NNUE::simd;
+namespace nnue = Momoku::NNUE;
+namespace act = Momoku::NNUE::backend;
+namespace ref = Momoku::NNUE::backend::scalar;
 
-template <int OutSize, int InSize> void test_signed_linear_prebiased() {
-	alignas(64) int8_t rawWeight[OutSize * InSize];
-	alignas(64) int8_t procWeight[OutSize * InSize];
-	alignas(64) int32_t rawBias[OutSize];
-	alignas(64) int32_t procBias[OutSize];
-	alignas(64) int8_t input[InSize];
-	alignas(64) int32_t output[OutSize];
+namespace {
 
-	auto verifyCase = [&](const char* label) {
-		std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
-		std::memcpy(procBias, rawBias, sizeof(rawBias));
-		simd::preprocessLinearSigned<OutSize, InSize>(procWeight, procBias);
-		simd::linear<OutSize, InSize, true, true, false, false, simd::NativeAlignment, simd::NativeInstType, int32_t,
-					 int8_t, simd::UsePrebiasedSignedVnni>(output, input, procWeight, procBias);
-
-		for (int o = 0; o < OutSize; ++o) {
-			uint32_t expected = static_cast<uint32_t>(rawBias[o]);
-			for (int k = 0; k < InSize; ++k) {
-				const int32_t prod = static_cast<int32_t>(input[k]) * static_cast<int32_t>(rawWeight[o * InSize + k]);
-				expected += static_cast<uint32_t>(prod);
-			}
-			if (output[o] != static_cast<int32_t>(expected))
-				throw std::runtime_error(std::string("Prebiased signed linear mismatch in ") + label);
-		}
-	};
-
-	// Case 1: INT32_MIN / INT32_MAX bias wrapping boundaries with zero input (must not UB in UBSan).
-	std::memset(rawWeight, 0, sizeof(rawWeight));
-	std::memset(input, 0, sizeof(input));
-	for (int o = 0; o < OutSize; ++o) {
-		if (o % 2 == 0) {
-			rawWeight[o * InSize] = 1;
-			rawBias[o] = INT32_MIN;
-		} else {
-			rawWeight[o * InSize] = -1;
-			rawBias[o] = INT32_MAX;
-		}
+struct SplitMix64 {
+	uint64_t state;
+	explicit SplitMix64(uint64_t seed) : state(seed) {}
+	uint64_t next() {
+		uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+		z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+		return z ^ (z >> 31);
 	}
-	verifyCase("int32 min/max zero-input boundary");
-
-	// Case 2: All-zero input, all-one weights, zero bias (catches un-prebiased 4-output path).
-	std::memset(rawWeight, 1, sizeof(rawWeight));
-	std::memset(rawBias, 0, sizeof(rawBias));
-	std::memset(input, 0, sizeof(input));
-	verifyCase("all-one weights zero input");
-
-	// Case 2b: Single non-zero weight at weight[0][4] = 1 with zero input and zero bias
-	// (catches delegated 128-bit fallback missing ChunkSize weight scrambling).
-	std::memset(rawWeight, 0, sizeof(rawWeight));
-	std::memset(rawBias, 0, sizeof(rawBias));
-	std::memset(input, 0, sizeof(input));
-	rawWeight[4] = 1;
-	verifyCase("single weight[0][4]=1 zero input");
-	input[4] = 7;
-	verifyCase("single weight[0][4]=1 active input");
-
-	// Case 3: Extreme signed inputs and weights with boundary biases.
-	for (int o = 0; o < OutSize; ++o) {
-		rawBias[o] = (o % 3 == 0) ? INT32_MIN : (o % 3 == 1 ? INT32_MAX : -12345);
-		for (int k = 0; k < InSize; ++k)
-			rawWeight[o * InSize + k] = static_cast<int8_t>(((o * 31 + k * 17) & 1) ? -128 : 127);
+	int32_t range(int32_t lo, int32_t hi) {
+		return lo + static_cast<int32_t>(next() % static_cast<uint64_t>(hi - lo + 1));
 	}
-	for (int k = 0; k < InSize; ++k)
-		input[k] = static_cast<int8_t>((k & 1) ? 127 : -128);
-	verifyCase("extreme signed values");
+};
 
-	// Case 4: Mixed signed lanes across multiple seeds.
-	for (int seed = 0; seed < 8; ++seed) {
-		for (int o = 0; o < OutSize; ++o) {
-			rawBias[o] = (seed * 1000003 + o * 9176) - 500000;
-			for (int k = 0; k < InSize; ++k)
-				rawWeight[o * InSize + k] = static_cast<int8_t>((seed * 53 + o * 29 + k * 71) % 256 - 128);
-		}
-		for (int k = 0; k < InSize; ++k)
-			input[k] = static_cast<int8_t>((seed * 97 + k * 41) % 256 - 128);
-		verifyCase("mixed signed values");
-	}
+void check(bool cond, const std::string& msg) {
+	if (!cond)
+		throw std::runtime_error(msg);
 }
 
-template <int BatchN, int OutSize, int InSize> void test_signed_linear_batch_shape() {
-	alignas(64) int8_t rawWeight[OutSize * InSize];
-	alignas(64) int8_t procWeight[OutSize * InSize];
-	alignas(64) int32_t rawBias[OutSize];
-	alignas(64) int32_t procBias[OutSize];
-	alignas(64) int8_t inputs[BatchN][InSize];
-	alignas(64) int32_t outputs[BatchN][OutSize];
-
-	for (int o = 0; o < OutSize; ++o) {
-		rawBias[o] = (o % 2 == 0) ? INT32_MIN : INT32_MAX;
-		for (int k = 0; k < InSize; ++k)
-			rawWeight[o * InSize + k] = static_cast<int8_t>((o * 37 + k * 19) % 256 - 128);
-	}
-	for (int b = 0; b < BatchN; ++b)
-		for (int k = 0; k < InSize; ++k)
-			inputs[b][k] = (b == 0) ? int8_t(0) : static_cast<int8_t>((b * 83 + k * 23) % 256 - 128);
-
-	std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
-	std::memcpy(procBias, rawBias, sizeof(rawBias));
-	simd::preprocessLinearSigned<OutSize, InSize>(procWeight, procBias);
-
-	int32_t* outPtrs[BatchN];
-	const int8_t* inPtrs[BatchN];
-	for (int b = 0; b < BatchN; ++b) {
-		outPtrs[b] = outputs[b];
-		inPtrs[b] = inputs[b];
-	}
-	simd::linearBatch<BatchN, OutSize, InSize, true, true, false, false, simd::UsePrebiasedSigned<>>(
-		outPtrs, inPtrs, procWeight, procBias);
-
-	for (int b = 0; b < BatchN; ++b) {
-		for (int o = 0; o < OutSize; ++o) {
-			uint32_t expected = static_cast<uint32_t>(rawBias[o]);
-			for (int k = 0; k < InSize; ++k) {
-				const int32_t prod =
-					static_cast<int32_t>(inputs[b][k]) * static_cast<int32_t>(rawWeight[o * InSize + k]);
-				expected += static_cast<uint32_t>(prod);
-			}
-			if (outputs[b][o] != static_cast<int32_t>(expected))
-				throw std::runtime_error("Prebiased signed linearBatch mismatch");
-		}
-	}
+bool floatBitsEqual(float a, float b) {
+	uint32_t ua, ub;
+	std::memcpy(&ua, &a, sizeof(ua));
+	std::memcpy(&ub, &b, sizeof(ub));
+	return ua == ub;
 }
 
-template <int BatchN, int OutSize, int InSize> void test_unsigned_linear_batch_shape() {
-	alignas(64) int8_t rawWeight[OutSize * InSize];
-	alignas(64) int8_t procWeight[OutSize * InSize];
-	alignas(64) int32_t bias[OutSize];
-	alignas(64) int8_t inputs[BatchN][InSize];
-	alignas(64) int32_t outputs[BatchN][OutSize];
-
-	for (int o = 0; o < OutSize; ++o) {
-		bias[o] = o * 91 - 1234;
-		for (int k = 0; k < InSize; ++k)
-			rawWeight[o * InSize + k] = static_cast<int8_t>((o * 41 + k * 17) % 256 - 128);
-	}
-	for (int b = 0; b < BatchN; ++b)
-		for (int k = 0; k < InSize; ++k)
-			inputs[b][k] = static_cast<int8_t>((b * 53 + k * 29) & 127);
-
-	std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
-	simd::preprocessLinear<OutSize, InSize>(procWeight);
-
-	int32_t* outPtrs[BatchN];
-	const int8_t* inPtrs[BatchN];
-	for (int b = 0; b < BatchN; ++b) {
-		outPtrs[b] = outputs[b];
-		inPtrs[b] = inputs[b];
-	}
-	simd::linearBatch<BatchN, OutSize, InSize>(outPtrs, inPtrs, procWeight, bias);
-
-	for (int b = 0; b < BatchN; ++b) {
-		for (int o = 0; o < OutSize; ++o) {
-			int32_t expected = bias[o];
-			for (int k = 0; k < InSize; ++k)
-				expected += static_cast<int32_t>(inputs[b][k]) * static_cast<int32_t>(rawWeight[o * InSize + k]);
-			if (outputs[b][o] != expected)
-				throw std::runtime_error("Unsigned linearBatch mismatch");
-		}
-	}
-}
-
-void test_unaligned_linear_batch() {
-	constexpr int OutSize = 16;
-	constexpr int InSize = 32;
-
-	// int8 linearBatch with Alignment=1 and input buffers offset by 1 byte.
-	{
-		alignas(64) int8_t rawWeight[OutSize * InSize];
-		alignas(64) int8_t procWeight[OutSize * InSize];
-		alignas(64) int32_t rawBias[OutSize];
-		alignas(64) int32_t procBias[OutSize];
-		alignas(64) int8_t inStorage[2][InSize + 4]{};
-		alignas(64) int32_t outputs[2][OutSize];
-
-		for (int o = 0; o < OutSize; ++o) {
-			rawBias[o] = o * 77 - 500;
-			for (int k = 0; k < InSize; ++k)
-				rawWeight[o * InSize + k] = static_cast<int8_t>((o * 23 + k * 13) % 256 - 128);
-		}
-		for (int b = 0; b < 2; ++b)
-			for (int k = 0; k < InSize; ++k)
-				inStorage[b][1 + k] = static_cast<int8_t>((b * 59 + k * 29) % 256 - 128);
-
-		std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
-		std::memcpy(procBias, rawBias, sizeof(rawBias));
-		simd::preprocessLinearSigned<OutSize, InSize, 1>(procWeight, procBias);
-
-		int32_t* const outPtrs[2] = {outputs[0], outputs[1]};
-		const int8_t* const inPtrs[2] = {inStorage[0] + 1, inStorage[1] + 1};
-		simd::linearBatch<2, OutSize, InSize, true, true, false, false, simd::UsePrebiasedSigned<>, 1>(
-			outPtrs, inPtrs, procWeight, procBias);
-
-		for (int b = 0; b < 2; ++b) {
-			for (int o = 0; o < OutSize; ++o) {
-				uint32_t expected = static_cast<uint32_t>(rawBias[o]);
-				for (int k = 0; k < InSize; ++k)
-					expected += static_cast<uint32_t>(static_cast<int32_t>(inPtrs[b][k]) *
-													  static_cast<int32_t>(rawWeight[o * InSize + k]));
-				if (outputs[b][o] != static_cast<int32_t>(expected))
-					throw std::runtime_error("Unaligned int8 linearBatch mismatch");
-			}
-		}
-	}
-
-	// int16 linearBatch16 with Alignment=2 and input buffers offset by 1 int16_t.
-	{
-		alignas(64) int16_t rawWeight[OutSize * InSize];
-		alignas(64) int16_t procWeight[OutSize * InSize];
-		alignas(64) int32_t bias[OutSize];
-		alignas(64) int16_t inStorage[2][InSize + 4]{};
-		alignas(64) int32_t outputs[2][OutSize];
-
-		for (int o = 0; o < OutSize; ++o) {
-			bias[o] = o * 313 - 1000;
-			for (int k = 0; k < InSize; ++k)
-				rawWeight[o * InSize + k] = static_cast<int16_t>((o * 41 + k * 17) % 512 - 256);
-		}
-		for (int b = 0; b < 2; ++b)
-			for (int k = 0; k < InSize; ++k)
-				inStorage[b][1 + k] = static_cast<int16_t>((b * 71 + k * 37) % 512 - 256);
-
-		std::memcpy(procWeight, rawWeight, sizeof(rawWeight));
-		simd::preprocessLinear<OutSize, InSize, 2, simd::NativeInstType, int16_t>(procWeight);
-
-		int32_t* const outPtrs[2] = {outputs[0], outputs[1]};
-		const int16_t* const inPtrs[2] = {inStorage[0] + 1, inStorage[1] + 1};
-		simd::linearBatch16<2, OutSize, InSize, true, true, false, 2>(outPtrs, inPtrs, procWeight, bias);
-
-		for (int b = 0; b < 2; ++b) {
-			for (int o = 0; o < OutSize; ++o) {
-				int32_t expected = bias[o];
-				for (int k = 0; k < InSize; ++k) {
-					const int32_t v = inPtrs[b][k] > 0 ? int32_t(inPtrs[b][k]) : 0;
-					expected += v * int32_t(rawWeight[o * InSize + k]);
-				}
-				if (outputs[b][o] != expected)
-					throw std::runtime_error("Unaligned int16 linearBatch16 mismatch");
-			}
-		}
-	}
-}
-
-void test_scalar_signed_linear() {
-	static_assert(!simd::UsePrebiasedSigned<simd::SCALAR>, "SCALAR kernel must not enable VNNI prebiasing");
-	constexpr int OutSize = 4;
-	constexpr int InSize = 16;
-	alignas(16) int8_t weight[OutSize * InSize]{};
-	alignas(16) int32_t bias[OutSize]{};
-	alignas(16) int8_t input[InSize]{};
-	alignas(16) int32_t output[OutSize]{};
-
-	weight[0] = 1;
-	simd::preprocessLinearSigned<OutSize, InSize, 16, simd::SCALAR>(weight, bias);
-	simd::linear<OutSize, InSize, true, true, false, false, 16, simd::SCALAR, int32_t, int8_t,
-				 simd::UsePrebiasedSigned<simd::SCALAR>>(output, input, weight, bias);
-	for (int o = 0; o < OutSize; ++o) {
-		if (output[o] != 0)
-			throw std::runtime_error("SCALAR signed linear zero-input mismatch");
-	}
-	input[0] = 5;
-	simd::linear<OutSize, InSize, true, true, false, false, 16, simd::SCALAR, int32_t, int8_t,
-				 simd::UsePrebiasedSigned<simd::SCALAR>>(output, input, weight, bias);
-	if (output[0] != 5 || output[1] != 0 || output[2] != 0 || output[3] != 0)
-		throw std::runtime_error("SCALAR signed linear active-input mismatch");
-}
-
-template <simd::InstructionType Inst> void test_dot_products() {
-	using I8 = simd::detail::VecOp<int8_t, Inst>;
-	using I32 = simd::detail::VecOp<int32_t, Inst>;
-	using LS8 = simd::detail::VecLoadStore<int8_t, 64, Inst>;
-	using LS32 = simd::detail::VecLoadStore<int32_t, 64, Inst>;
-	constexpr int width = sizeof(typename I8::R);
-	alignas(64) int8_t input[width], weight[width];
-	alignas(64) int32_t output[width / 4];
-	constexpr int bias = 123456;
-	auto check = [&](bool signedInput) {
-		auto acc = I32::set1(bias);
-		if (signedInput)
-			I8::dot4_i8i8_accum(acc, LS8::load(input), LS8::load(weight));
+template <int OutSize, int InSize> void fillFC(nnue::FCWeight<OutSize, InSize>& fc, SplitMix64& rng, bool extreme) {
+	for (int i = 0; i < OutSize * InSize; ++i) {
+		if (extreme)
+			fc.weight[i] = (i & 1) ? int8_t(-128) : int8_t(127);
 		else
-			I8::dot4_u7i8_accum(acc, LS8::load(input), LS8::load(weight));
-		LS32::store(output, acc);
-		for (int lane = 0; lane < width / 4; ++lane) {
-			int expected = bias;
-			for (int j = 0; j < 4; ++j)
-				expected += int(input[4 * lane + j]) * int(weight[4 * lane + j]);
-			if (output[lane] != expected)
-				throw std::runtime_error("SIMD dot product differs from scalar arithmetic");
-		}
-	};
-	// Exhaust every signed byte pair, including -128 and same-sign saturation edges.
-	for (int a = -128; a <= 127; ++a)
-		for (int b = -128; b <= 127; ++b) {
-			for (int lane = 0; lane < width; ++lane) {
-				input[lane] = int8_t(a);
-				weight[lane] = int8_t(b);
-			}
-			check(true);
-			if (a >= 0)
-				check(false);
-		}
-	// Mixed lanes exercise cancellation and lane grouping independently of broadcast cases.
-	for (int seed = 0; seed < 512; ++seed) {
-		for (int lane = 0; lane < width; ++lane) {
-			input[lane] = int8_t((seed * 37 + lane * 59) % 256 - 128);
-			weight[lane] = int8_t((seed * 83 + lane * 13) % 256 - 128);
-		}
-		check(true);
-		for (auto& value : input)
-			value = int8_t(uint8_t(value) & 127);
-		check(false);
+			fc.weight[i] = static_cast<int8_t>(rng.range(-128, 127));
+	}
+	for (int o = 0; o < OutSize; ++o) {
+		if (extreme)
+			fc.bias[o] = (o % 3 == 0) ? INT32_MIN : (o % 3 == 1 ? INT32_MAX : rng.range(-100000, 100000));
+		else
+			fc.bias[o] = rng.range(-65536, 65536);
 	}
 }
+
+template <int OutSize, int InSize>
+void fillStar(nnue::StarBlockWeight<OutSize, InSize>& sb, SplitMix64& rng, bool extreme) {
+	fillFC(sb.value_corner_up1, rng, extreme);
+	fillFC(sb.value_corner_up2, rng, extreme);
+	fillFC(sb.value_corner_down, rng, extreme);
+}
+
+// Allocate synthetic Weight on heap (~17 MiB) with deterministic contents.
+std::unique_ptr<nnue::Weight> makeSyntheticWeight(uint64_t seed, bool extreme) {
+	auto w = std::make_unique<nnue::Weight>();
+	std::memset(w.get(), 0, sizeof(nnue::Weight));
+	SplitMix64 rng(seed);
+
+	// Populate mapping_index into the first 512 codebook entries so every shape exercises rich features
+	// without spending time filling all 65,536 unused rows.
+	constexpr int ActiveRows = 512;
+	for (int m = 0; m < 2; ++m) {
+		for (int r = 0; r < ActiveRows; ++r) {
+			for (int c = 0; c < nnue::FeatureDim; ++c)
+				w->codebook[m][r][c] = static_cast<int16_t>(extreme ? rng.range(-2048, 2047) : rng.range(-512, 511));
+		}
+		for (int s = 0; s < nnue::ShapeNum; ++s)
+			w->mapping_index[m][s] = static_cast<uint16_t>(rng.range(0, ActiveRows - 1));
+	}
+
+	for (int k = 0; k < 9; ++k)
+		for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+			w->feature_dwconv_weight[k][c] = static_cast<int16_t>(rng.range(-16384, 16384));
+	for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+		w->feature_dwconv_bias[c] = static_cast<int16_t>(rng.range(-2048, 2048));
+
+	auto& b = w->buckets[0];
+	fillFC(b.policy_pwconv_layer_l1, rng, extreme);
+	fillFC(b.policy_pwconv_layer_l2, rng, extreme);
+	fillStar(b.value_corner, rng, extreme);
+	fillStar(b.value_edge, rng, extreme);
+	fillStar(b.value_center, rng, extreme);
+	fillStar(b.value_quad, rng, extreme);
+	fillFC(b.value_l1, rng, extreme);
+	fillFC(b.value_l2, rng, extreme);
+	fillFC(b.value_l3, rng, extreme);
+	for (int i = 0; i < 16; ++i)
+		b.policy_output_weight[i] = static_cast<float>(rng.range(-500, 500)) * 0.001f;
+	b.policy_output_bias = static_cast<float>(rng.range(-200, 200)) * 0.01f;
+	return w;
+}
+
+// Mirror of Accumulator state allowing identical move sequences to drive both scalar and active backends.
+struct DualState {
+	std::array<uint32_t, 4> indexTable[7646];
+	uint16_t verInnerRef[(nnue::BoardCells + 1) * nnue::BoardCells];
+	uint16_t verOuterRef[(nnue::BoardCells + 1) * nnue::OuterCells];
+	uint16_t verOuterAct[(nnue::BoardCells + 1) * nnue::OuterCells];
+	uint16_t innerCnt[nnue::BoardCells + 1];
+	uint16_t outerCnt[nnue::BoardCells + 1];
+
+	alignas(64) std::array<int16_t, nnue::FeatureDim> mapSumRef[7646];
+	alignas(64) std::array<int16_t, nnue::FeatureDim> mapSumAct[7646];
+	alignas(64) std::array<int16_t, nnue::FeatDWConvDim> mapConvRef[23699];
+	alignas(64) std::array<int16_t, nnue::FeatDWConvDim> mapConvAct[23699];
+	alignas(64) std::array<int16_t, nnue::FeatDWConvDim> deltaConvRef[nnue::OuterCells];
+	alignas(64) std::array<int16_t, nnue::FeatDWConvDim> deltaConvAct[nnue::OuterCells];
+	nnue::ValueSumType valSumRef[nnue::BoardCells + 1];
+	nnue::ValueSumType valSumAct[nnue::BoardCells + 1];
+	int ver = 0;
+
+	void init(const nnue::Weight& wRef, const nnue::Weight& wAct) {
+		ver = 0;
+		innerCnt[0] = nnue::BoardCells;
+		outerCnt[0] = nnue::OuterCells;
+		std::iota(verInnerRef, verInnerRef + nnue::BoardCells, uint16_t(0));
+		std::iota(verOuterRef, verOuterRef + nnue::OuterCells, uint16_t(0));
+		std::iota(verOuterAct, verOuterAct + nnue::OuterCells, uint16_t(0));
+		std::memset(deltaConvRef, 0, sizeof(deltaConvRef));
+		std::memset(deltaConvAct, 0, sizeof(deltaConvAct));
+
+		// Seed realistic distinct shape codes across all 225 cells.
+		SplitMix64 rng(0xCAFEBABE12345678ULL);
+		for (int i = 0; i < nnue::BoardCells; ++i)
+			for (int d = 0; d < 4; ++d)
+				indexTable[i][d] = static_cast<uint32_t>(rng.range(0, 100000));
+
+		ref::accumInit(wRef, indexTable, mapSumRef, mapConvRef, valSumRef[0]);
+		act::accumInit(wAct, indexTable, mapSumAct, mapConvAct, valSumAct[0]);
+
+		check(std::memcmp(mapSumRef, mapSumAct, nnue::BoardCells * sizeof(mapSumRef[0])) == 0,
+			  "accumInit mapSum mismatch");
+		check(std::memcmp(mapConvRef, mapConvAct, nnue::OuterCells * sizeof(mapConvRef[0])) == 0,
+			  "accumInit mapConv mismatch");
+		check(std::memcmp(&valSumRef[0], &valSumAct[0], sizeof(nnue::ValueSumType)) == 0,
+			  "accumInit valueSum mismatch");
+	}
+
+	void move(const nnue::Weight& wRef, const nnue::Weight& wAct, int pieceColor, int x, int y) {
+		const int inBasePrev = ver * nnue::BoardCells;
+		const int outBasePrev = ver * nnue::OuterCells;
+		const int inBase = inBasePrev + nnue::BoardCells;
+		const int outBase = outBasePrev + nnue::OuterCells;
+		std::copy_n(verInnerRef + inBasePrev, nnue::BoardCells, verInnerRef + inBase);
+		std::copy_n(verOuterRef + outBasePrev, nnue::OuterCells, verOuterRef + outBase);
+		std::copy_n(verOuterAct + outBasePrev, nnue::OuterCells, verOuterAct + outBase);
+
+		const int dPower3 = pieceColor + 1;
+		int newMapIdx = innerCnt[ver];
+		const int centerInnerIdx = nnue::BoardDim * y + x;
+		const int centerOldIdx = verInnerRef[inBase + centerInnerIdx];
+		const int centerNewIdx = newMapIdx++;
+		uint16_t centerOldCb[4], centerNewCb[4];
+		indexTable[centerNewIdx] = indexTable[centerOldIdx];
+		for (int dir = 0; dir < 4; ++dir) {
+			const uint32_t oldShape = indexTable[centerOldIdx][dir];
+			const uint32_t newShape = oldShape + dPower3 * nnue::Power3[5];
+			indexTable[centerNewIdx][dir] = newShape;
+			const int m = dir / 2;
+			centerOldCb[dir] = wRef.mapping_index[m][oldShape];
+			centerNewCb[dir] = wRef.mapping_index[m][newShape];
+		}
+		verInnerRef[inBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
+
+		nnue::OnePointChange changes[40];
+		int changeCount = 0;
+		for (int dist = -nnue::RayRadius; dist <= nnue::RayRadius; ++dist) {
+			if (dist == 0)
+				continue;
+			for (int dir = 0; dir < 4; ++dir) {
+				const int xi = x + dist * nnue::DX[dir];
+				const int yi = y + dist * nnue::DY[dir];
+				if (xi < 0 || xi >= nnue::BoardDim || yi < 0 || yi >= nnue::BoardDim)
+					continue;
+				const int innerIdx = nnue::BoardDim * yi + xi;
+				const int oldIdx = verInnerRef[inBase + innerIdx];
+				const uint32_t oldShape = indexTable[oldIdx][dir];
+				indexTable[newMapIdx] = indexTable[oldIdx];
+				const uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * nnue::Power3[dist + 5];
+				verInnerRef[inBase + innerIdx] = static_cast<uint16_t>(newMapIdx);
+				const int m = dir / 2;
+				auto& c = changes[changeCount++];
+				c.x = static_cast<int8_t>(xi);
+				c.y = static_cast<int8_t>(yi);
+				c.mappingIdx = static_cast<int16_t>(m);
+				c.oldMapIdx = static_cast<int16_t>(oldIdx);
+				c.newMapIdx = static_cast<int16_t>(newMapIdx++);
+				c.oldCodebookIdx = wRef.mapping_index[m][oldShape];
+				c.newCodebookIdx = wRef.mapping_index[m][newShape];
+			}
+		}
+
+		ref::accumApplyChanges(wRef, x, y, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changes, changeCount,
+							   mapSumRef, deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
+		act::accumApplyChanges(wAct, x, y, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changes, changeCount,
+							   mapSumAct, deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
+
+		const int newOuterRef =
+			ref::accumCommitGroups(centerInnerIdx, outerCnt[ver], verOuterRef + outBasePrev, verOuterRef + outBase,
+								   mapConvRef, deltaConvRef, valSumRef[ver + 1]);
+		const int newOuterAct =
+			act::accumCommitGroups(centerInnerIdx, outerCnt[ver], verOuterAct + outBasePrev, verOuterAct + outBase,
+								   mapConvAct, deltaConvAct, valSumAct[ver + 1]);
+
+		check(newOuterRef == newOuterAct, "accumCommitGroups newMapConvIdx mismatch");
+		check(std::memcmp(verOuterRef + outBase, verOuterAct + outBase, nnue::OuterCells * sizeof(uint16_t)) == 0,
+			  "accumCommitGroups curOuterTbl mismatch");
+		check(std::memcmp(mapSumRef + innerCnt[ver], mapSumAct + innerCnt[ver],
+						  (newMapIdx - innerCnt[ver]) * sizeof(mapSumRef[0])) == 0,
+			  "accumApplyChanges mapSum mismatch");
+		check(std::memcmp(mapConvRef + outerCnt[ver], mapConvAct + outerCnt[ver],
+						  (newOuterRef - outerCnt[ver]) * sizeof(mapConvRef[0])) == 0,
+			  "accumCommitGroups mapConv mismatch");
+		check(std::memcmp(&valSumRef[ver + 1], &valSumAct[ver + 1], sizeof(nnue::ValueSumType)) == 0,
+			  "move valueSum mismatch");
+
+		// Verify every interior deltaConv cell was cleared back to zero on read.
+		for (int ry = 1; ry <= nnue::BoardDim; ++ry) {
+			for (int rx = 1; rx <= nnue::BoardDim; ++rx) {
+				const int o = ry * nnue::OuterBoardDim + rx;
+				for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+					check(deltaConvAct[o][c] == 0, "active backend leaked non-zero interior deltaConv");
+			}
+		}
+
+		++ver;
+		innerCnt[ver] = static_cast<uint16_t>(newMapIdx);
+		outerCnt[ver] = static_cast<uint16_t>(newOuterRef);
+	}
+
+	void verifyEval(const nnue::Weight& wRef, const nnue::Weight& wAct, const char* label) const {
+		const auto [w0, l0, d0] = ref::evalValueHead(valSumRef[ver], wRef.buckets[0]);
+		const auto [w1, l1, d1] = act::evalValueHead(valSumAct[ver], wAct.buckets[0]);
+		check(floatBitsEqual(w0, w1) && floatBitsEqual(l0, l1) && floatBitsEqual(d0, d1),
+			  std::string("evalValueHead mismatch in ") + label);
+
+		const uint16_t* tblRef = verOuterRef + ver * nnue::OuterCells;
+		const uint16_t* tblAct = verOuterAct + ver * nnue::OuterCells;
+		constexpr std::array<int, 10> counts{1, 2, 3, 4, 5, 7, 8, 13, 17, 225};
+		std::array<int, 225> cands;
+		for (int i = 0; i < 225; ++i)
+			cands[i] = (i * 37 + ver * 13) % 225;
+		std::array<float, 225> scRef{}, scAct{};
+		for (int cnt : counts) {
+			ref::evalPolicyHead(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), cnt, scRef.data());
+			act::evalPolicyHead(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), cnt, scAct.data());
+			for (int i = 0; i < cnt; ++i) {
+				check(floatBitsEqual(scRef[i], scAct[i]), std::string("evalPolicyHead mismatch in ") + label +
+															  " count=" + std::to_string(cnt) +
+															  " idx=" + std::to_string(i));
+			}
+		}
+	}
+};
+
+void runFixture(uint64_t seed, bool extreme, const char* label) {
+	auto wRef = makeSyntheticWeight(seed, extreme);
+	auto wAct = std::make_unique<nnue::Weight>(*wRef);
+	ref::preprocessWeights(*wRef);
+	act::preprocessWeights(*wAct);
+
+	auto state = std::make_unique<DualState>();
+	state->init(*wRef, *wAct);
+	state->verifyEval(*wRef, *wAct, label);
+
+	// Exercise corners, edges, center, diagonal clusters, and full 3x3 group coverage.
+	constexpr std::array<std::pair<int, int>, 24> moves{{
+		{7, 7}, {0, 0}, {14, 14}, {0, 14}, {14, 0},	 {7, 0}, {0, 7},   {14, 7}, {7, 14}, {6, 6}, {8, 8},  {6, 8},
+		{8, 6}, {5, 5}, {9, 9},	  {4, 5},  {10, 10}, {1, 1}, {13, 13}, {2, 12}, {12, 2}, {3, 7}, {11, 7}, {7, 3},
+	}};
+	for (size_t i = 0; i < moves.size(); ++i) {
+		state->move(*wRef, *wAct, static_cast<int>(i & 1), moves[i].first, moves[i].second);
+		if (i == 0 || i == 4 || i == 11 || i == moves.size() - 1)
+			state->verifyEval(*wRef, *wAct, label);
+	}
+}
+
+void testZeroAndImpulseEdges() {
+	auto wRef = std::make_unique<nnue::Weight>();
+	std::memset(wRef.get(), 0, sizeof(nnue::Weight));
+	auto& b = wRef->buckets[0];
+
+	// Edge case: INT32_MIN/INT32_MAX bias wrapping boundaries with zero inputs & single non-zero weights.
+	for (int o = 0; o < nnue::ValueDim; ++o) {
+		b.value_corner.value_corner_down.weight[o * nnue::ValueDim + (o % nnue::ValueDim)] = (o & 1) ? -1 : 1;
+		b.value_corner.value_corner_down.bias[o] = (o & 1) ? INT32_MAX : INT32_MIN;
+	}
+	b.value_l3.weight[4] = 1;
+	b.value_l3.bias[0] = 1234;
+	b.value_l3.bias[1] = -5678;
+	b.value_l3.bias[2] = 9012;
+	b.policy_pwconv_layer_l2.bias[0] = 17;
+	b.policy_pwconv_layer_l2.bias[nnue::PolicyPWConvDim * nnue::PolicyDim + 0] = 5;
+	b.policy_output_weight[0] = 0.25f;
+	b.policy_output_bias = -0.125f;
+
+	auto wAct = std::make_unique<nnue::Weight>(*wRef);
+	ref::preprocessWeights(*wRef);
+	act::preprocessWeights(*wAct);
+
+	auto state = std::make_unique<DualState>();
+	state->init(*wRef, *wAct);
+	state->verifyEval(*wRef, *wAct, "zero/impulse boundary");
+}
+
+} // namespace
 
 int main() {
 	try {
-		test_dot_products<simd::SSE>();
-#ifdef USE_AVX2
-		test_dot_products<simd::AVX2>();
-#endif
-#ifdef USE_AVX512
-		test_dot_products<simd::AVX512>();
-#endif
-		test_signed_linear_prebiased<64, 64>();
-		test_signed_linear_prebiased<4, 64>();
-		test_signed_linear_prebiased<4, 32>();
-		test_signed_linear_prebiased<8, 32>();
-		test_signed_linear_prebiased<4, 16>();
-		test_signed_linear_batch_shape<4, 64, 64>();
-		test_signed_linear_batch_shape<4, 80, 64>();
-		test_signed_linear_batch_shape<4, 128, 64>();
-		test_signed_linear_batch_shape<4, 72, 64>();
-		test_unsigned_linear_batch_shape<4, 64, 64>();
-		test_unsigned_linear_batch_shape<4, 80, 64>();
-		test_unsigned_linear_batch_shape<4, 128, 64>();
-		test_unsigned_linear_batch_shape<4, 72, 64>();
-		test_signed_linear_batch_shape<2, 4, 64>();
-		test_signed_linear_batch_shape<2, 4, 32>();
-		test_signed_linear_batch_shape<2, 8, 32>();
-		test_signed_linear_batch_shape<2, 4, 16>();
-		test_unaligned_linear_batch();
-		test_scalar_signed_linear();
-		std::cout << "NNUE SIMD dot products and prebiased linear layers match scalar arithmetic\n";
+		const char* name = act::isaName();
+		check(name && name[0] != '\0', "backend::isaName() must be non-empty");
+		testZeroAndImpulseEdges();
+		runFixture(0x1122334455667788ULL, false, "realistic-random");
+		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
+		std::cout << "NNUE backend [" << name << "] matches scalar oracle bit-for-bit across all 6 operators\n";
+		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';
 		return 1;

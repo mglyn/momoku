@@ -99,6 +99,10 @@ bool Nnue::enabled() {
 	return active.load(std::memory_order_acquire);
 }
 
+const char* Nnue::isa() {
+	return Momoku::NNUE::backend::isaName();
+}
+
 void Nnue::setHugePages(HugePageMode mode) {
 	std::lock_guard<std::mutex> lock(loadMutex);
 	const bool prevWeight = useWeightHugePagesFor(hugePageMode);
