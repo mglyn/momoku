@@ -274,6 +274,21 @@ Thread* ThreadPool::get_best_thread() const {
 	Thread* bestWinThread = nullptr;
 	Thread* bestLossThread = nullptr;
 	Depth bestLossDepth = -1;
+	Depth maxLossDepth = -1;
+
+	// Among proven losses, prefer longest resistance (higher score = more plies before mate),
+	// breaking ties by deeper completedDepth and longer PV.
+	auto is_better_loss = [](const Thread* candidate, Depth candDepth, const Thread* current, Depth curDepth) {
+		if (!current)
+			return true;
+		const Value candScore = candidate->worker->rootMoves[0].score;
+		const Value curScore = current->worker->rootMoves[0].score;
+		if (candScore != curScore)
+			return candScore > curScore;
+		if (candDepth != curDepth)
+			return candDepth > curDepth;
+		return candidate->worker->rootMoves[0].pv.size() > current->worker->rootMoves[0].pv.size();
+	};
 
 	for (auto&& th : threads) {
 		const Value score = th->worker->rootMoves[0].score;
@@ -286,13 +301,8 @@ Thread* ThreadPool::get_best_thread() const {
 				 th->worker->rootMoves[0].pv.size() > bestWinThread->worker->rootMoves[0].pv.size()))
 				bestWinThread = th.get();
 		} else if (is_loss(score)) {
-			// Among proven losses, prefer longest resistance (higher score = more plies before mate),
-			// breaking ties by deeper completedDepth and longer PV.
-			if (!bestLossThread || score > bestLossThread->worker->rootMoves[0].score ||
-				(score == bestLossThread->worker->rootMoves[0].score &&
-				 (doneDepth > bestLossDepth ||
-				  (doneDepth == bestLossDepth &&
-				   th->worker->rootMoves[0].pv.size() > bestLossThread->worker->rootMoves[0].pv.size())))) {
+			maxLossDepth = std::max(maxLossDepth, doneDepth);
+			if (is_better_loss(th.get(), doneDepth, bestLossThread, bestLossDepth)) {
 				bestLossThread = th.get();
 				bestLossDepth = doneDepth;
 			}
@@ -311,11 +321,25 @@ Thread* ThreadPool::get_best_thread() const {
 	if (minNonDecisiveScore == VALUE_INFINITE)
 		return bestLossThread ? bestLossThread : bestThread;
 
-	// 3. If a thread completed a strictly deeper iteration and proved every root move
-	//    loses, trust its longest-resistance defense over shallower threads that have not
-	//    seen the forced mate yet.
-	if (bestLossThread && bestLossDepth > maxNonLossDepth)
-		return bestLossThread;
+	// 3. If any thread completed a strictly deeper iteration and proved every root move
+	//    loses, pick the longest-resistance defense among those strictly deeper proven-loss
+	//    threads rather than falling back to shallower threads that have not seen the mate.
+	if (bestLossThread && maxLossDepth > maxNonLossDepth) {
+		Thread* bestDeepLoss = nullptr;
+		Depth bestDeepLossDepth = -1;
+		for (auto&& th : threads) {
+			const Value score = th->worker->rootMoves[0].score;
+			if (score == -VALUE_INFINITE || !is_loss(score))
+				continue;
+			const Depth doneDepth = th->worker->completedDepth.load(std::memory_order_relaxed);
+			if (doneDepth > maxNonLossDepth && is_better_loss(th.get(), doneDepth, bestDeepLoss, bestDeepLossDepth)) {
+				bestDeepLoss = th.get();
+				bestDeepLossDepth = doneDepth;
+			}
+		}
+		if (bestDeepLoss)
+			return bestDeepLoss;
+	}
 
 	// 4. Vote among non-decisive scored threads with centipawn baseline isolated from mates.
 	auto thread_voting_value = [minNonDecisiveScore](Thread* th) {
