@@ -331,6 +331,36 @@ void testZeroAndImpulseEdges() {
 	state->verifyEval(*wRef, *wAct, "zero/impulse boundary");
 }
 
+void testMulhi16MinMinBoundary() {
+	auto wRef = std::make_unique<nnue::Weight>();
+	std::memset(wRef.get(), 0, sizeof(nnue::Weight));
+
+	// Exercise the saturating (INT16_MIN, INT16_MIN) depthwise-conv corner case:
+	// 8192 << 2 wraps to INT16_MIN (-32768), which differs from q15mulr_sat by 1 if unguarded.
+	for (int k = 0; k < 9; ++k) {
+		wRef->feature_dwconv_weight[k][0] = INT16_MIN;
+		wRef->feature_dwconv_weight[k][1] = INT16_MIN;
+		wRef->feature_dwconv_weight[k][2] = 32767;
+	}
+	for (int s = 0; s < nnue::ShapeNum; ++s)
+		wRef->mapping_index[0][s] = static_cast<uint16_t>(s & 1);
+	wRef->codebook[0][0][0] = 4096;
+	wRef->codebook[0][1][0] = 4096; // dir 0 + dir 1 == 8192 -> (8192 << 2) == INT16_MIN
+	wRef->codebook[0][0][1] = 0;
+	wRef->codebook[0][1][1] = 8192; // toggles between 0 and INT16_MIN on move
+	wRef->codebook[0][1][2] = 8192; // INT16_MIN * 32767
+
+	auto wAct = std::make_unique<nnue::Weight>(*wRef);
+	ref::preprocessWeights(*wRef);
+	act::preprocessWeights(*wAct);
+
+	auto state = std::make_unique<DualState>();
+	state->init(*wRef, *wAct);
+	state->move(*wRef, *wAct, 0, 7, 7);
+	state->move(*wRef, *wAct, 1, 7, 8);
+	state->verifyEval(*wRef, *wAct, "mulhi16 INT16_MIN boundary");
+}
+
 } // namespace
 
 int main() {
@@ -338,6 +368,7 @@ int main() {
 		const char* name = act::isaName();
 		check(name && name[0] != '\0', "backend::isaName() must be non-empty");
 		testZeroAndImpulseEdges();
+		testMulhi16MinMinBoundary();
 		runFixture(0x1122334455667788ULL, false, "realistic-random");
 		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
 		std::cout << "NNUE backend [" << name << "] matches scalar oracle bit-for-bit across all 6 operators\n";
