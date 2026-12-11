@@ -503,6 +503,287 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(audit["status"], "FAIL")
             self.assertEqual({c["name"]: c["status"] for c in audit["checks"]}["pair_completeness"], "fail")
 
+    def test_detect_game_anomalies_tactical_clock_and_false_positive_guards(self):
+        # 1. Exact Botzone PR #76 scenario: Black claims +31980 then flips to -31995 next turn -> mate_flip (not phantom/blunder)
+        g_flip = {
+            "opening_plies": 0,
+            "plies": 5,
+            "winner": "white",
+            "end": "five",
+            "moves": ["5,6", "7,4", "7,7", "5,7", "6,3"],
+            "search": [
+                {"depth": 26, "score": 31980, "bound": None, "clock": 8000.0},
+                {"depth": 20, "score": 500, "bound": None, "clock": 7900.0},
+                {"depth": 199, "score": -31995, "bound": None, "clock": 7995.0},
+                {"depth": 199, "score": 31996, "bound": None, "clock": 7800.0},
+                {"depth": 199, "score": -31997, "bound": None, "clock": 7990.0},
+            ],
+        }
+        evs_flip = mt.detect_game_anomalies(g_flip)
+        self.assertEqual([e["kind"] for e in evs_flip], ["mate_flip"])
+        self.assertEqual(evs_flip[0]["severity"], "high")
+        self.assertEqual((evs_flip[0]["side"], evs_flip[0]["prev_cp"], evs_flip[0]["cur_cp"]), ("black", 31980, -31995))
+
+        # 2. phantom_win: exact winning mate declared, game ends draw without flipping to -30000
+        g_phantom = {
+            "opening_plies": 0,
+            "plies": 4,
+            "winner": None,
+            "end": "draw_adjudicated_score",
+            "moves": ["7,7", "8,8", "7,8", "8,7"],
+            "search": [
+                {"depth": 18, "score": 31982, "bound": None},
+                {"depth": 18, "score": 0, "bound": None},
+                {"depth": 18, "score": 5, "bound": None},
+                {"depth": 18, "score": 0, "bound": None},
+            ],
+        }
+        evs_ph = mt.detect_game_anomalies(g_phantom)
+        self.assertEqual([e["kind"] for e in evs_ph], ["phantom_win"])
+        self.assertEqual(evs_ph[0]["severity"], "high")
+
+        # 3. blunder_to_mate: (a) >= +150 cp -> mated; (b) >= 0 cp -> short mate <= 16 plies
+        g_blunder = {
+            "opening_plies": 0,
+            "plies": 4,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8", "8,7"],
+            "search": [
+                {"depth": 16, "score": 862, "bound": None},
+                {"depth": 16, "score": 100, "bound": None},
+                {"depth": 16, "score": -31995, "bound": None},
+                {"depth": 16, "score": 31996, "bound": None},
+            ],
+        }
+        evs_bl = mt.detect_game_anomalies(g_blunder)
+        self.assertEqual([e["kind"] for e in evs_bl], ["blunder_to_mate"])
+        self.assertEqual((evs_bl[0]["severity"], evs_bl[0]["prev_cp"], evs_bl[0]["cur_cp"]), ("high", 862, -31995))
+
+        g_short_mate = {
+            "opening_plies": 0,
+            "plies": 3,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8"],
+            "search": [
+                {"depth": 16, "score": 20, "bound": None},
+                {"depth": 16, "score": 0, "bound": None},
+                {"depth": 16, "score": -31989, "bound": None},  # mate in 11 plies (<= 16)
+            ],
+        }
+        self.assertEqual([e["kind"] for e in mt.detect_game_anomalies(g_short_mate)], ["blunder_to_mate"])
+
+        g_long_mate = dict(g_short_mate, search=[
+            {"depth": 16, "score": 20, "bound": None},
+            {"depth": 16, "score": 0, "bound": None},
+            {"depth": 16, "score": -31970, "bound": None},  # mate in 30 plies (> 16), prev_cp < 150 -> no false positive
+        ])
+        self.assertEqual(mt.detect_game_anomalies(g_long_mate), [])
+
+        # 4. eval_cliff + low_clock
+        g_cliff = {
+            "opening_plies": 0,
+            "plies": 4,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8", "8,7"],
+            "search": [
+                {"depth": 14, "score": 350, "bound": None, "clock": 1500.0},
+                {"depth": 14, "score": -200, "bound": None, "clock": 120.5},
+                {"depth": 14, "score": -850, "bound": None, "clock": 1400.0},
+                {"depth": 14, "score": 900, "bound": None, "clock": 180.0},
+            ],
+        }
+        evs_cl = mt.detect_game_anomalies(g_cliff)
+        self.assertEqual([e["kind"] for e in evs_cl], ["eval_cliff", "low_clock"])
+        self.assertEqual(evs_cl[0]["swing_cp"], -1200)
+        self.assertEqual(evs_cl[1]["clock_ms"], 120.5)
+
+        # 5. False-positive guards: monotonic win climb, aspiration bounds ('u'/'l'), and time_forfeit
+        g_clean = {
+            "opening_plies": 0,
+            "plies": 5,
+            "winner": "black",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8", "8,7", "7,9"],
+            "search": [
+                {"depth": 14, "score": 379, "bound": None, "clock": 5000.0},
+                {"depth": 14, "score": -350, "bound": None, "clock": 5000.0},
+                {"depth": 14, "score": 1162, "bound": None, "clock": 4800.0},
+                {"depth": 14, "score": -1200, "bound": None, "clock": 4800.0},
+                {"depth": 14, "score": 31984, "bound": None, "clock": 4700.0},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_clean), [])
+
+        g_bounded = {
+            "opening_plies": 0,
+            "plies": 4,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8", "8,7"],
+            "search": [
+                {"depth": 14, "score": 31980, "bound": "u"},  # upperbound fail-low, NOT a confirmed win
+                {"depth": 14, "score": 500, "bound": "u"},
+                {"depth": 14, "score": -31995, "bound": "l"},  # lowerbound fail-high, NOT a confirmed loss
+                {"depth": 14, "score": -900, "bound": "l"},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_bounded), [])
+
+        g_forfeit = {
+            "opening_plies": 0,
+            "plies": 2,
+            "winner": "white",
+            "end": "time_forfeit",
+            "moves": ["7,7", "8,8"],
+            "search": [
+                {"depth": 14, "score": 31980, "bound": None, "clock": 50.0},
+                {"depth": 14, "score": -31980, "bound": None, "clock": 50.0},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_forfeit), [])
+
+    def test_match_anomaly_tracker_statistical_warnings_and_html_markdown(self):
+        import dataclasses
+
+        tracker = mt.MatchAnomalyTracker(cand_label="cand", base_label="base")
+        pairs = []
+        # 60 pairs: cand always wins as black & always loses as white -> extreme color_asymmetry (se_d == 0 guard!)
+        # Pairs 0..2: cand (white in game b) suffers mate_flip -> 3 high events on cand vs 0 on base -> asymmetric_blunders
+        # Pairs 0..3 share opening "op-fast" and end in 11 plies (<= 28) -> opening_fast_five
+        # Pairs 10..25 end in draw_adjudicated_ply on game b -> >10% ply-cap draw rate
+        for i in range(60):
+            oid = "op-fast" if i < 4 else f"op-{i}"
+            gb_moves = ["0,0", "14,14", "1,0", "14,13", "2,0", "14,12", "3,0", "14,11", "4,0"]
+            ga = {
+                "winner": "black",
+                "end": "five",
+                "plies": len(gb_moves) if i < 4 else 45,
+                "opening_plies": 0,
+                "moves": gb_moves,
+                "search": [{"depth": 10, "score": 50, "bound": None, "nodes": 100, "ms": 2.0, "pv": []} for _ in gb_moves],
+            }
+            if i < 3:
+                # cand is white in game_cand_white; white claims +31980 at ply 2 then flips to -31995 at ply 4
+                gb_search = [
+                    {"depth": 10, "score": 0, "bound": None, "nodes": 100, "ms": 2.0, "pv": []},
+                    {"depth": 10, "score": 31980, "bound": None, "nodes": 100, "ms": 2.0, "pv": []},
+                    {"depth": 10, "score": 0, "bound": None, "nodes": 100, "ms": 2.0, "pv": []},
+                    {"depth": 10, "score": -31995, "bound": None, "nodes": 100, "ms": 2.0, "pv": []},
+                ] + [{"depth": 10, "score": 0, "bound": None, "nodes": 100, "ms": 2.0, "pv": []} for _ in range(len(gb_moves) - 4)]
+                gb = {
+                    "winner": "black",
+                    "end": "five",
+                    "plies": len(gb_moves),
+                    "opening_plies": 0,
+                    "moves": gb_moves,
+                    "search": gb_search,
+                }
+            elif 10 <= i < 26:
+                gb = {
+                    "winner": None,
+                    "end": "draw_adjudicated_ply",
+                    "plies": 180,
+                    "opening_plies": 0,
+                    "moves": gb_moves,
+                    "search": [{"depth": 10, "score": 0, "bound": None, "nodes": 100, "ms": 2.0, "pv": []} for _ in gb_moves],
+                }
+            else:
+                gb = {
+                    "winner": "black",
+                    "end": "five",
+                    "plies": 45,
+                    "opening_plies": 0,
+                    "moves": gb_moves,
+                    "search": [{"depth": 10, "score": 0, "bound": None, "nodes": 100, "ms": 2.0, "pv": []} for _ in gb_moves],
+                }
+            pa = mt.cand_points(ga, "black")
+            pb = mt.cand_points(gb, "white")
+            pr = {
+                "pair_idx": i,
+                "seq": i + 1,
+                "opening_id": oid,
+                "opening_moves": [],
+                "pair_bin": pa + pb,
+                "cand_wins": int(pa == 2) + int(pb == 2),
+                "draws": int(pa == 1) + int(pb == 1),
+                "cand_losses": int(pa == 0) + int(pb == 0),
+                "game_cand_black": ga,
+                "game_cand_white": gb,
+                "elapsed_s": float(i),
+            }
+            pairs.append(pr)
+            tracker.add_pair(pr)
+
+        summary = tracker.summarize()
+        codes = {w["code"]: w for w in summary["warnings"]}
+        self.assertIn("mate_flip", codes)
+        self.assertEqual(codes["mate_flip"]["severity"], "high")
+        self.assertIn("cand: 3, base: 0", codes["mate_flip"]["detail"])
+        self.assertIn("asymmetric_blunders", codes)
+        self.assertIn("opening_fast_five", codes)
+        self.assertIn("op-fast", codes["opening_fast_five"]["openings"])
+        self.assertIn("color_asymmetry", codes)
+        self.assertIn("high_draw_ply_cap", codes)
+        self.assertEqual(summary["high_count"], 2)
+        self.assertEqual(summary["warn_count"], 3)
+
+        # Verify PR markdown & HTML report integration
+        pent = [0] * 5
+        for pr in pairs:
+            pent[pr["pair_bin"]] += 1
+        st = mt.compute_pentanomial_sprt(
+            pent,
+            sum(p["cand_wins"] for p in pairs),
+            sum(p["draws"] for p in pairs),
+            sum(p["cand_losses"] for p in pairs),
+            0.0,
+            8.0,
+        )
+        report = {
+            "preset": "stc",
+            "mode": "nodes",
+            "nodes": 5000,
+            "movetime": 0,
+            "elo0": 0.0,
+            "elo1": 8.0,
+            "alpha": 0.05,
+            "beta": 0.05,
+            "seed": 42,
+            "min_pairs": 20,
+            "planned_pairs": len(pairs),
+            "workers": 1,
+            "hash_mb": 32,
+            "openings": str(mt.DEFAULT_STC_OPENINGS),
+            "openings_sha256": "2" * 64,
+            "nnue": None,
+            "nnue_sha256": None,
+            "base": "/tmp/base",
+            "cand": "/tmp/cand",
+            "base_sha256": "0" * 64,
+            "cand_sha256": "1" * 64,
+            "base_options": {"Threads": 1},
+            "cand_options": {"Threads": 1},
+            "sprt": dataclasses.asdict(dataclasses.replace(st, status="INCONCLUSIVE")),
+            "anomalies": summary,
+        }
+        md = mt.render_pr_match_markdown(report)
+        self.assertIn("Anomaly warnings", md)
+        self.assertIn("mate_flip", md)
+        self.assertIn("color_asymmetry", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "games.jsonl").write_text("".join(json.dumps(p) + "\n" for p in pairs), encoding="utf-8")
+            (out / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            html = mt.render_match_html(out).read_text(encoding="utf-8")
+            self.assertIn('id="anomalies-card"', html)
+            self.assertIn("仅看异常", html)
+            self.assertIn('"anomalies":', html)
+            self.assertIn('"anom":2', html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,6 +234,22 @@ code, .mono {
 .empty { color: var(--text-muted); padding: 12px 0; text-align: center; font-size: 12px }
 .fault-msg { color: var(--red); margin-top: 6px; font-size: 12px }
 .sub-line { margin-bottom: 6px }
+.badge.anom-high { background: #3a1d1d; border-color: #7a2929; color: var(--red); margin-left: 4px }
+.badge.anom-warn { background: #332b14; border-color: #665520; color: var(--yellow); margin-left: 4px }
+.warn-list { display: grid; gap: 5px }
+.warn-row {
+  display: grid;
+  grid-template-columns: 52px 1fr;
+  gap: 8px;
+  align-items: start;
+  padding: 5px 7px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: 2px;
+  font-size: 12px;
+}
+.warn-row.sev-high { border-left: 3px solid var(--red) }
+.warn-row.sev-warn { border-left: 3px solid var(--yellow) }
 @media (max-width: 960px) {
   main { grid-template-columns: 1fr; padding: 6px }
   .wide { grid-column: auto }
@@ -297,6 +313,12 @@ code, .mono {
   <section id="sprt-meta-card" class="card hidden">
     <h2>任务配置与节点贡献</h2>
     <div id="sprt-meta"></div>
+  </section>
+
+  <!-- Selected Job Detail: Anomaly Warnings (shared by SPRT & Tournament) -->
+  <section id="job-warnings-card" class="card wide hidden">
+    <h2><span id="job-warnings-title">异常警告</span><small id="job-warnings-sub"></small></h2>
+    <div id="job-warnings-body"></div>
   </section>
 
   <!-- Selected Job Detail: Tournament View -->
@@ -451,6 +473,11 @@ function renderOverview(ov) {
       const summaryText = j.kind === 'sprt'
         ? (j.sprt ? `Elo ${fmt(j.sprt.elo,1,true)}±${fmt(j.sprt.elo_err95,1)} · LLR ${fmt(j.sprt.llr,2,true)}` : '等待结果')
         : (j.leader ? `${esc(j.leader.label)} (${fmt(j.leader.elo,1,true)})` : '等待结果');
+      const anomBadge = j.anomaly_summary && (j.anomaly_summary.high > 0 || j.anomaly_summary.warn > 0)
+        ? (j.anomaly_summary.high > 0
+          ? `<span class="badge anom-high" title="检测到高危异常警告">高危 ${j.anomaly_summary.high}${j.anomaly_summary.warn ? ` · 警 ${j.anomaly_summary.warn}` : ''}</span>`
+          : `<span class="badge anom-warn" title="检测到统计/搜索警告">警告 ${j.anomaly_summary.warn}</span>`)
+        : '';
       return `<tr class="clickable${j.job_id === selectedJobId ? ' sel' : ''}" data-id="${esc(j.job_id)}">
         <td><code>${esc(j.job_id)}</code></td>
         <td><strong>${esc(j.name)}</strong></td>
@@ -458,7 +485,7 @@ function renderOverview(ov) {
         <td><small>${esc(j.budget_label)} · ${esc(j.threads_label)}</small></td>
         <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
-        <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span></td>
+        <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span>${anomBadge}</td>
         <td>${canCancel ? `<button class="danger sm" data-cancel="${esc(j.job_id)}">取消</button>` : '—'}</td>
       </tr>`;
     }).join('');
@@ -532,7 +559,69 @@ function renderOverview(ov) {
 
 function hideDetailCards() {
   ['sprt-summary-card','sprt-llr-card','sprt-elo-card','sprt-ptnml-card','sprt-meta-card',
+   'job-warnings-card',
    'tour-summary-card','tour-rank-card','tour-cross-card','tour-matchups-card'].forEach(id => $(id).classList.add('hidden'));
+}
+
+function fmtCp(v) {
+  if (v == null) return '—';
+  if (Math.abs(v) >= 30000) return v > 0 ? `必胜(${v})` : `必败(${v})`;
+  return (v > 0 ? '+' : '') + v;
+}
+
+function renderJobWarnings(job) {
+  const A = job.anomalies;
+  const card = $('job-warnings-card');
+  if (!A || (!(A.warnings || []).length && !(A.game_events || []).length)) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  $('job-warnings-title').textContent = `异常警告 · ${job.name}`;
+  $('job-warnings-sub').textContent = `${A.high_count || 0} 高危 · ${A.warn_count || 0} 警告 · ${(A.game_events || []).length} 条对局事件`;
+  let html = '';
+  if ((A.warnings || []).length) {
+    html += `<div class="warn-list">` + A.warnings.map(w => `
+      <div class="warn-row sev-${esc(w.severity)}">
+        <span class="badge ${w.severity === 'high' ? 'st-INVALID' : 'st-INCONCLUSIVE'}">${w.severity === 'high' ? '高危' : '警告'}</span>
+        <div><strong>${esc(w.title)}</strong> <code>${esc(w.code)}</code><br><small>${esc(w.detail)}</small></div>
+      </div>`).join('') + `</div>`;
+  }
+  const evs = A.game_events || [];
+  if (evs.length) {
+    html += `<h3>异常对局定位（最近 / 最严重 ${Math.min(25, evs.length)} 起）</h3><div class="scroll-x scroll-y"><table><thead><tr><th>级别</th><th>类型</th><th>开局</th><th>对阵 / 触发方</th><th>手数 / 落子</th><th>分数跳变</th><th>复现</th></tr></thead><tbody>` +
+      evs.slice(0, 25).map((e, idx) => {
+        const delta = e.kind === 'low_clock' ? `剩 ${e.clock_ms} ms`
+          : e.kind === 'phantom_win' ? `${fmtCp(e.prev_cp)} → 未胜(${esc(e.end || '?')})`
+          : `${fmtCp(e.prev_cp)} → ${fmtCp(e.cur_cp)}`;
+        const uciBtn = Array.isArray(e.moves) && e.moves.length
+          ? `<button class="ghost sm" type="button" data-copy-uci="${idx}">复制 UCI</button>` : '—';
+        return `<tr>
+          <td><span class="badge ${e.severity === 'high' ? 'st-INVALID' : 'st-INCONCLUSIVE'}">${e.severity === 'high' ? '高危' : '警告'}</span></td>
+          <td><code>${esc(e.kind)}</code></td>
+          <td><code>${esc(e.opening_id)}</code> <small>#${e.task_idx}</small></td>
+          <td><strong>${esc(e.engine)}</strong> (${e.side === 'black' ? '黑' : '白'}) <small>${esc(e.matchup || '')}</small></td>
+          <td>第 ${e.prev_ply ?? e.ply}→${e.ply} 手 <code>${esc(e.move || '')}</code></td>
+          <td>${delta}</td>
+          <td>${uciBtn}</td>
+        </tr>`;
+      }).join('') + `</tbody></table></div>`;
+  }
+  $('job-warnings-body').innerHTML = html;
+  $('job-warnings-body').querySelectorAll('button[data-copy-uci]').forEach(btn => {
+    btn.onclick = async () => {
+      const ev = evs[+btn.dataset.copyUci];
+      if (!ev || !Array.isArray(ev.moves)) return;
+      const cmd = `position startpos moves ${ev.moves.join(' ')}`;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制 UCI'; }, 1500);
+      } catch (_) {
+        prompt('复制以下 UCI 局面指令：', cmd);
+      }
+    };
+  });
 }
 
 function renderSprtJob(job) {
@@ -549,13 +638,18 @@ function renderSprtJob(job) {
   const span = Math.max(1e-6, S.upper_bound - S.lower_bound);
   const pos = Math.min(100, Math.max(0, (S.llr - S.lower_bound) / span * 100));
   const gaugeCls = S.llr > 0 ? 'pos' : (S.llr < 0 ? 'neg' : '');
+  const A = job.anomalies || {high_count: 0, warn_count: 0, total_warnings: 0};
+  const anomTileVal = A.total_warnings ? `${A.high_count} 高危 / ${A.warn_count} 警告` : '无异常';
+  const anomTileCls = A.high_count > 0 ? 'neg' : (A.warn_count > 0 ? 'warn' : '');
   $('sprt-tiles').innerHTML = renderStrip([
     ['Elo (95% CI)', `${fmt(S.elo,2,true)} ± ${fmt(S.elo_err95,2)}`, S.elo < 0 ? 'neg' : ''],
     ['LLR (连续前缀)', `${fmt(S.llr,3,true)}`, S.llr < 0 ? 'neg' : '', `<div class="gauge ${gaugeCls}"><i style="left:${pos}%"></i></div><small>[${fmt(S.lower_bound,2)}, ${fmt(S.upper_bound,2)}]</small>`],
     ['有效对局', `${S.games} 局 / ${S.pairs} 对`, 'neutral', `<small>W/D/L ${S.wins}/${S.draws}/${S.losses}</small>`],
     ['得分率', `${fmt(S.score*100,2)}%`, S.score < .5 ? 'neg' : '', `<small>LOS ${fmt(S.los*100,1)}% · nElo ${fmt(S.nelo,2,true)}</small>`],
     ['Pentanomial', `[${S.pentanomial.join(', ')}]`, 'neutral', '<small>[LL, LD, WL/DD, WD, WW]</small>'],
+    ['异常警告', anomTileVal, anomTileCls, `<small>${(A.game_events || []).length} 起对局事件</small>`],
   ]);
+  renderJobWarnings(job);
 
   // Charts
   const tr = job.trajectory || [];
@@ -611,12 +705,17 @@ function renderTournamentJob(job) {
 
   const pct = job.total_tasks ? (job.done_tasks / job.total_tasks * 100) : 0;
   const leader = T.rankings[0];
+  const A = job.anomalies || {high_count: 0, warn_count: 0, total_warnings: 0};
+  const anomTileVal = A.total_warnings ? `${A.high_count} 高危 / ${A.warn_count} 警告` : '无异常';
+  const anomTileCls = A.high_count > 0 ? 'neg' : (A.warn_count > 0 ? 'warn' : '');
   $('tour-tiles').innerHTML = renderStrip([
     ['当前榜首', leader ? esc(leader.label) : '—', '', leader ? `<small>Elo ${fmt(leader.elo,1,true)} ± ${fmt(leader.err95,1)}</small>` : ''],
     ['参赛版本', `${cfg.participants.length}`, 'neutral', `<small>${T.matchups.length} 组对阵</small>`],
     ['进度', `${job.done_tasks}/${job.total_tasks} 对`, 'neutral', `<small>${fmt(pct,1)}% · ${job.done_tasks * 2} 局</small>`],
     ['参与节点', `${(job.worker_breakdown || []).length}`, 'neutral', `<small>在途 ${job.leased_tasks} 对</small>`],
+    ['异常警告', anomTileVal, anomTileCls, `<small>${(A.game_events || []).length} 起对局事件</small>`],
   ]);
+  renderJobWarnings(job);
 
   // Rankings
   $('tour-rankings').innerHTML = `<table><thead><tr><th>#</th><th>名称</th><th>Ref / 二进制</th><th>线程</th><th>Elo (±95% CI)</th><th>得分率</th><th>W/D/L</th><th>对局</th></tr></thead><tbody>` +

@@ -2885,6 +2885,330 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertTrue(a_prune.offline)
         self.assertIsNone(a_prune.worker_id)
 
+    def test_anomaly_validation_worker_e2e_and_anomalies_cli(self) -> None:
+        # 1. validate_task_result_record accepts legacy & valid anomaly payloads, rejects malformed ones
+        base_ok = make_git_result(0, 1)
+        self.assertEqual(mc.validate_task_result_record(base_ok)["pair_bin"], 4)
+        valid_ev = {
+            "kind": "mate_flip",
+            "severity": "high",
+            "game": "a",
+            "side": "black",
+            "ply": 19,
+            "prev_ply": 17,
+            "move": "5,6",
+            "prev_cp": 31980,
+            "cur_cp": -31995,
+            "swing_cp": -63975,
+        }
+        with_anom = dict(base_ok, anomalies=[valid_ev], anomaly_moves_a=["7,7", "8,8", "5,6"])
+        self.assertEqual(len(mc.validate_task_result_record(with_anom)["anomalies"]), 1)
+
+        for bad_patch in (
+            {"anomalies": "not-a-list"},
+            {"anomalies": [valid_ev] * 9},
+            {"anomalies": [dict(valid_ev, severity="critical")]},
+            {"anomalies": [dict(valid_ev, game="c")]},
+            {"anomalies": [dict(valid_ev, side="red")]},
+            {"anomalies": [dict(valid_ev, kind="")]},
+            {"anomaly_moves_a": "7,7"},
+            {"anomaly_moves_a": ["7,7"] * 226},
+            {"anomaly_moves_b": [123]},
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                with self.assertRaises(ValueError):
+                    mc.validate_task_result_record({**base_ok, **bad_patch})
+
+        # 2. End-to-end ClusterWorker -> Coordinator SPRT with a mate_flip on cand (Black in game a)
+        dummy_bin = self.tmp_path / ("dummy_anom.exe" if sys.platform == "win32" else "dummy_anom")
+        dummy_bin.write_bytes(b"mock-anom-bin")
+        dummy_sha = mt.sha256_file(dummy_bin)
+        my_plat = f"{platform.system()}/{platform.machine()}"
+
+        jid = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "e2e-mate-flip-warning",
+                "base_kind": "external",
+                "base_ref": "base",
+                "base_allowed_sha256": {my_plat: dummy_sha},
+                "cand_kind": "external",
+                "cand_ref": "cand",
+                "cand_allowed_sha256": {my_plat: dummy_sha},
+                "mode": "movetime",
+                "openings": str(self.book),
+                "min_pairs": 10,
+                "max_pairs": 1,
+                "batch_size": 1,
+                "no_nnue": True,
+                "no_tc_scaling": True,
+            },
+            token=self.token,
+        )["job_id"]
+
+        args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-anom",
+                "--work-dir", str(self.tmp_path / "work_anom"),
+                "--nnue", "<internal>",
+                "--local-bin", f"base={dummy_bin}",
+                "--local-bin", f"cand={dummy_bin}",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.02",
+                "--no-tc-scaling",
+                "--max-loops", "2",
+            ]
+        )
+        worker = mc.ClusterWorker(args)
+        orig_play = mt.play_opening_pair
+        flip_moves = ["7,7", "8,8", "5,6", "7,4", "7,8", "5,7"]
+
+        def mate_flip_play(**kwargs: object) -> dict[str, object]:
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": kwargs["opening"]["id"],  # type: ignore[index]
+                "opening_moves": kwargs["opening"]["moves"],  # type: ignore[index]
+                "pair_bin": 1,
+                "cand_wins": 0,
+                "draws": 1,
+                "cand_losses": 1,
+                "game_cand_black": {
+                    "winner": "white",
+                    "end": "five",
+                    "forfeit": None,
+                    "plies": len(flip_moves),
+                    "opening_plies": 2,
+                    "moves": flip_moves,
+                    "search": [
+                        {"depth": 22, "score": 31980, "bound": None, "nodes": 80000, "ms": 200.0},
+                        {"depth": 20, "score": 400, "bound": None, "nodes": 50000, "ms": 150.0},
+                        {"depth": 199, "score": -31995, "bound": None, "nodes": 3000, "ms": 5.0},
+                        {"depth": 199, "score": 31996, "bound": None, "nodes": 1000, "ms": 2.0},
+                    ],
+                },
+                "game_cand_white": {
+                    "winner": None,
+                    "end": "draw_adjudicated_score",
+                    "forfeit": None,
+                    "plies": 50,
+                    "opening_plies": 2,
+                    "moves": ["7,7", "8,8"],
+                    "search": [
+                        {"depth": 14, "score": 10, "bound": None, "nodes": 10000, "ms": 50.0},
+                        {"depth": 14, "score": -10, "bound": None, "nodes": 10000, "ms": 50.0},
+                    ],
+                },
+            }
+
+        mt.play_opening_pair = mate_flip_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # Job MUST stay valid (advisory warnings never invalidate a match!)
+        detail = mc.http_json(self.url, f"/api/jobs/{jid}")
+        self.assertEqual(detail["status"], "INCONCLUSIVE")
+        self.assertEqual(detail["anomaly_summary"], {"high": 1, "warn": 0})
+        self.assertEqual([w["code"] for w in detail["anomalies"]["warnings"]], ["mate_flip"])
+        ev0 = detail["anomalies"]["game_events"][0]
+        self.assertEqual((ev0["kind"], ev0["engine"], ev0["role"], ev0["side"]), ("mate_flip", "cand", "cand", "black"))
+        self.assertEqual(ev0["moves"], flip_moves)
+
+        # Clean game b omitted anomaly_moves_b from tasks.result_json (zero extra storage on clean games)
+        raw_res = json.loads(
+            self.store.conn.execute("SELECT result_json FROM tasks WHERE job_id=? AND task_idx=0", (jid,)).fetchone()["result_json"]
+        )
+        self.assertIn("anomaly_moves_a", raw_res)
+        self.assertNotIn("anomaly_moves_b", raw_res)
+
+        # /api/overview exposes anomaly_summary badge without scanning tasks
+        ov = mc.http_json(self.url, "/api/overview")
+        j_ov = next(j for j in ov["jobs"] if j["job_id"] == jid)
+        self.assertEqual(j_ov["anomaly_summary"], {"high": 1, "warn": 0})
+
+        # CLI `anomalies` works with both --server and --db (JSON and human output)
+        import contextlib
+        import io
+
+        for cli_args in (
+            ["anomalies", "--server", self.url, "--job-id", jid, "--json"],
+            ["anomalies", "--db", str(self.store.db_path), "--job-id", jid, "--json"],
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mc.cmd_anomalies(mc.build_parser().parse_args(cli_args))
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["job_id"], jid)
+            self.assertEqual(payload["anomalies"]["high_count"], 1)
+
+        buf_txt = io.StringIO()
+        with contextlib.redirect_stdout(buf_txt):
+            rc = mc.cmd_anomalies(mc.build_parser().parse_args(["anomalies", "--db", str(self.store.db_path)]))
+        self.assertEqual(rc, 0)
+        self.assertIn("mate_flip", buf_txt.getvalue())
+
+    def test_cluster_retroactive_tournament_and_sprt_statistical_anomalies(self) -> None:
+        # 1. Retroactive tournament warnings (no worker `anomalies` fields, purely from pair metadata)
+        ops = [{"id": "op-trap", "moves": ["7,7", "8,8", "7,8", "8,7"]}] + [
+            {"id": f"op-std-{i}", "moves": ["7,7", "8,8", "6,6", "9,9"]} for i in range(29)
+        ]
+        tour_book = self.tmp_path / "tour_anom_book.json"
+        tour_book.write_text(json.dumps({"openings": ops}), encoding="utf-8")
+
+        t_jid = self.store.create_tournament_job(
+            {
+                "name": "retro-tour-anom",
+                "participants": [
+                    {"label": "v-top1", "ref": COMMIT_A},
+                    {"label": "v-top2", "ref": COMMIT_B},
+                    {"label": "v-mid", "ref": COMMIT_A},
+                    {"label": "v-weak", "ref": COMMIT_B},
+                ],
+                "pairs_per_matchup": 30,
+                "mode": "movetime",
+                "openings": str(tour_book),
+                "batch_size": 100,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        # Force 4 extra tasks on matchup involving v-top1 to use op-trap so v-top1 hits >=5 fast losses on op-trap
+        t_cfg = self.store.get_job_detail(t_jid)["config"]
+        m_by_id = {int(m["matchup_id"]): (int(m["p1"]), int(m["p2"])) for m in t_cfg["matchups"]}
+        with self.store._tx():
+            for mid, (p1, p2) in m_by_id.items():
+                if p1 == 0 or p2 == 0:
+                    self.store.conn.execute(
+                        "UPDATE tasks SET opening_id='op-trap' WHERE job_id=? AND matchup_id=? AND pair_idx < 3",
+                        (t_jid, mid),
+                    )
+
+        # Claim & submit all 180 pairs with realistic skill hierarchy (v-top1 >> v-top2 > v-mid >> v-weak)
+        # EXCEPT on op-trap, v-top1 loses BOTH games in 22 plies (fast_loss_cluster + opening_fast_five + severe_upset)!
+        p_commits = {0: COMMIT_A, 1: COMMIT_B, 2: COMMIT_A, 3: COMMIT_B}
+        strength = {0: 3, 1: 2, 2: 1, 3: 0}
+        while True:
+            cl = self.store.claim_tasks("w-tour", max_tasks=60, max_threads=1)
+            if not cl["job"] or cl["job"]["job_id"] != t_jid:
+                break
+            batch = []
+            for t in cl["tasks"]:
+                p1, p2 = m_by_id[int(t["matchup_id"])]
+                oid = t["opening_id"]
+                src_kw = {"base_commit": p_commits[p2], "cand_commit": p_commits[p1]}
+                if oid == "op-trap" and (p1 == 0 or p2 == 0):
+                    # v-top1 loses both games in 22/23 plies (even/odd parity so winner matches)
+                    if p1 == 0:
+                        # p1=v-top1 (cand) loses game a (black -> even 22 plies) and game b (white -> odd 23 plies)
+                        rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=0, wins=0, draws=0, losses=2, **src_kw)
+                        rec.update(end_a="five", plies_a=22, end_b="five", plies_b=23)
+                    else:
+                        # p2=v-top1 (base) loses game a (white -> odd 23 plies) and game b (black -> even 22 plies)
+                        rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=4, wins=2, draws=0, losses=0, **src_kw)
+                        rec.update(end_a="five", plies_a=23, end_b="five", plies_b=22)
+                else:
+                    if strength[p1] > strength[p2]:
+                        # Strong beats weak 2-0 on normal openings (long 60-ply games)
+                        rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=4, wins=2, draws=0, losses=0, **src_kw)
+                        rec.update(end_a="five", plies_a=61, end_b="five", plies_b=60)
+                    else:
+                        rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=0, wins=0, draws=0, losses=2, **src_kw)
+                        rec.update(end_a="five", plies_a=60, end_b="five", plies_b=61)
+                batch.append(rec)
+            self.store.submit_results("w-tour", t_jid, batch)
+
+        td = self.store.get_job_detail(t_jid)
+        self.assertEqual(td["status"], "COMPLETED")
+        t_codes = {w["code"]: w for w in td["anomalies"]["warnings"]}
+        self.assertIn("opening_fast_five", t_codes)
+        self.assertIn("fast_loss_cluster", t_codes)
+        self.assertIn("v-top1", t_codes["fast_loss_cluster"]["detail"])
+        self.assertIn("severe_upset", t_codes)
+        self.assertIn("v-top1 vs v-weak", t_codes["severe_upset"]["detail"])
+        self.assertGreaterEqual(td["anomaly_summary"]["high"], 2)
+
+        # 2. Retroactive SPRT warnings: color_asymmetry (se_d == 0) + worker_nps_skew + high_draw_ply_cap + DB migration backfill
+        sprt_book = write_tiny_openings(self.tmp_path / "sprt_anom_book.json", 64)
+        s_jid = self.store.create_sprt_job(
+            {
+                "name": "retro-sprt-anom",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(sprt_book),
+                "min_pairs": 60,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "no_nnue": True,
+                "no_tc_scaling": False,
+            }
+        )["job_id"]
+        self.store.upsert_worker_heartbeat({"worker_id": "w-fast", "name": "epyc-fast"})
+        self.store.upsert_worker_heartbeat({"worker_id": "w-slow", "name": "win-throttled"})
+        for wid, avg_nps in (("w-fast", 400000), ("w-slow", 100000)):
+            cl = self.store.claim_tasks(wid, max_tasks=30, max_threads=1)
+            batch = []
+            for t in cl["tasks"]:
+                # cand wins every Black game (a: odd 55 plies) & loses every White game (b: odd 55 plies)
+                # except 10 games where game b ends in draw_adjudicated_ply (>10% total games)
+                if t["task_idx"] < 14:
+                    rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=3, wins=1, draws=1, losses=0)
+                    rec.update(end_a="five", plies_a=55, end_b="draw_adjudicated_ply", plies_b=180)
+                else:
+                    rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1)
+                    rec.update(end_a="five", plies_a=55, end_b="five", plies_b=55)
+                rec.update(worker_id=wid, tc_scale=0.5, avg_nps_a=avg_nps, avg_nps_b=avg_nps)
+                batch.append(rec)
+            self.store.submit_results(wid, s_jid, batch)
+
+        sd = self.store.get_job_detail(s_jid)
+        s_codes = {w["code"]: w for w in sd["anomalies"]["warnings"]}
+        self.assertIn("color_asymmetry", s_codes)
+        self.assertIn("high_draw_ply_cap", s_codes)
+        self.assertIn("worker_nps_skew", s_codes)
+        self.assertIn("4.00x", s_codes["worker_nps_skew"]["detail"])
+
+        # 3. Pre-upgrade DB migration backfills `anomaly_summary` in jobs.summary_json for /api/overview
+        import shutil as _shutil
+
+        with self.store._lock:
+            self.store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        mig_db = self.tmp_path / "mig_anom.db"
+        _shutil.copyfile(self.store.db_path, mig_db)
+        raw_conn = sqlite3.connect(str(mig_db))
+        try:
+            for (jid_m,) in ((t_jid,), (s_jid,)):
+                sm = json.loads(raw_conn.execute("SELECT summary_json FROM jobs WHERE job_id=?", (jid_m,)).fetchone()[0])
+                sm.pop("anomaly_summary", None)
+                raw_conn.execute("UPDATE jobs SET summary_json=? WHERE job_id=?", (json.dumps(sm), jid_m))
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        upgraded = mc.ClusterStore(mig_db)
+        try:
+            ov_up = {j["job_id"]: j for j in upgraded.get_overview()["jobs"]}
+            self.assertGreaterEqual(ov_up[t_jid]["anomaly_summary"]["high"], 2)
+            self.assertGreaterEqual(ov_up[s_jid]["anomaly_summary"]["warn"], 3)
+        finally:
+            upgraded.close()
+
+        # 4. Dashboard HTML contains anomaly warning UI & UCI copy button
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn('id="job-warnings-card"', html)
+        self.assertIn("renderJobWarnings", html)
+        self.assertIn("anom-high", html)
+        self.assertIn("data-copy-uci", html)
+
 
 if __name__ == "__main__":
     unittest.main()

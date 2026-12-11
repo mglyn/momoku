@@ -1147,6 +1147,514 @@ def play_opening_pair(
     }
 
 
+# ---------------------------------------------------------------------------
+# Tactical & statistical anomaly detection (shared by local match & cluster)
+# ---------------------------------------------------------------------------
+
+ANOMALY_EVAL_SWING_CP = 1000
+ANOMALY_EVAL_REVERSAL_EDGE_CP = 200
+ANOMALY_BLUNDER_TO_MATE_PREV_CP = 150
+ANOMALY_SHORT_MATE_PLIES = 16
+ANOMALY_LOW_CLOCK_MS = 200.0
+ANOMALY_FAST_FIVE_MAX_PLIES = 28
+ANOMALY_FAST_FIVE_MAX_SEARCH_PLIES = 20
+ANOMALY_HIGH_DRAW_PLY_RATE = 0.10
+ANOMALY_COLOR_ASYM_MIN_PAIRS = 50
+ANOMALY_COLOR_ASYM_Z = 3.5
+ANOMALY_COLOR_ASYM_MIN_DIFF = 0.08
+
+_ANOMALY_KIND_RANK = {
+    "mate_flip": 0,
+    "phantom_win": 1,
+    "blunder_to_mate": 2,
+    "eval_cliff": 3,
+    "low_clock": 4,
+}
+
+
+def _is_upper_bound(bound: Any) -> bool:
+    return bound in ("u", "upperbound")
+
+
+def _is_lower_bound(bound: Any) -> bool:
+    return bound in ("l", "lowerbound")
+
+
+def _is_exact_bound(bound: Any) -> bool:
+    return bound is None or bound == ""
+
+
+def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[dict[str, Any]]:
+    """Inspect one completed game's per-move telemetry for tactical or clock anomalies.
+
+    All checks are read-only advisory signals (never invalidate a legally completed game):
+    - `mate_flip` (high): same side claims a confirmed win (>= +30000, non-upperbound)
+      and later flips to a confirmed loss (<= -30000, non-lowerbound).
+    - `phantom_win` (high): same side claims an exact winning mate score yet fails to win.
+    - `blunder_to_mate` (high): same side drops from >= +150 cp to mated (<= -30000), or
+      from >= 0 cp to a short mate (<= 16 plies) on its very next turn.
+    - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
+      in one turn (non-mate scores, aspiration-bound filtered).
+    - `low_clock` (warn): remaining clock drops below 200 ms without forfeiting.
+    """
+    search = game.get("search")
+    if not isinstance(search, list) or not search:
+        return []
+
+    opening_plies = int(game.get("opening_plies", 0))
+    moves = game.get("moves") or []
+    winner = game.get("winner")
+    end_reason = game.get("end")
+    total_plies = int(game.get("plies", len(moves)))
+    short_mate_cutoff = -(32000 - ANOMALY_SHORT_MATE_PLIES)
+
+    prev_entry: dict[str, tuple[int, str, int, Any, int | None]] = {}
+    confirmed_win: dict[str, tuple[int, str, int, int | None]] = {}
+    exact_win: dict[str, tuple[int, str, int, int | None]] = {}
+    had_mate_flip: dict[str, bool] = {"black": False, "white": False}
+    had_blunder_mate: dict[str, bool] = {"black": False, "white": False}
+    worst_cliff: dict[str, dict[str, Any]] = {}
+    min_clock: dict[str, tuple[float, int, str]] = {}
+    events: list[dict[str, Any]] = []
+
+    for k, entry in enumerate(search):
+        if not isinstance(entry, dict):
+            continue
+        move_idx = opening_plies + k
+        ply = move_idx + 1  # 1-based ply
+        side = "black" if move_idx % 2 == 0 else "white"
+        move_str = str(moves[move_idx]) if move_idx < len(moves) else ""
+        score = entry.get("score")
+        bound = entry.get("bound")
+        depth = entry.get("depth")
+        depth_int = int(depth) if isinstance(depth, int) and not isinstance(depth, bool) else None
+        clock = entry.get("clock")
+        if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < ANOMALY_LOW_CLOCK_MS:
+            prev_mc = min_clock.get(side)
+            if prev_mc is None or float(clock) < prev_mc[0]:
+                min_clock[side] = (float(clock), ply, move_str)
+
+        if not isinstance(score, int) or isinstance(score, bool):
+            continue
+
+        # 1. mate_flip: previously claimed confirmed winning mate, now mated.
+        if (
+            side in confirmed_win
+            and not had_mate_flip[side]
+            and score <= -MATE_SCORE_THRESHOLD
+            and not _is_lower_bound(bound)
+        ):
+            w_ply, w_move, w_score, w_depth = confirmed_win[side]
+            events.append(
+                {
+                    "kind": "mate_flip",
+                    "severity": "high",
+                    "side": side,
+                    "ply": ply,
+                    "prev_ply": w_ply,
+                    "move": w_move,
+                    "cur_move": move_str,
+                    "prev_cp": w_score,
+                    "cur_cp": score,
+                    "swing_cp": score - w_score,
+                    "prev_depth": w_depth,
+                    "cur_depth": depth_int,
+                }
+            )
+            had_mate_flip[side] = True
+        elif side in prev_entry and not had_mate_flip[side]:
+            p_ply, p_move, p_score, p_bound, p_depth = prev_entry[side]
+            # 2. blunder_to_mate: non-losing/winning -> suddenly mated next own turn.
+            if (
+                not had_blunder_mate[side]
+                and p_score < MATE_SCORE_THRESHOLD
+                and not _is_upper_bound(p_bound)
+                and score <= -MATE_SCORE_THRESHOLD
+                and not _is_lower_bound(bound)
+                and (
+                    p_score >= ANOMALY_BLUNDER_TO_MATE_PREV_CP
+                    or (p_score >= 0 and score <= short_mate_cutoff)
+                )
+            ):
+                events.append(
+                    {
+                        "kind": "blunder_to_mate",
+                        "severity": "high",
+                        "side": side,
+                        "ply": ply,
+                        "prev_ply": p_ply,
+                        "move": p_move,
+                        "cur_move": move_str,
+                        "prev_cp": p_score,
+                        "cur_cp": score,
+                        "swing_cp": score - p_score,
+                        "prev_depth": p_depth,
+                        "cur_depth": depth_int,
+                    }
+                )
+                had_blunder_mate[side] = True
+            # 3. eval_cliff: sharp non-mate reversal across zero (>= 1000 cp).
+            elif (
+                abs(p_score) < MATE_SCORE_THRESHOLD
+                and abs(score) < MATE_SCORE_THRESHOLD
+                and not _is_upper_bound(p_bound)
+                and not _is_lower_bound(bound)
+                and p_score >= ANOMALY_EVAL_REVERSAL_EDGE_CP
+                and score <= -ANOMALY_EVAL_REVERSAL_EDGE_CP
+                and (p_score - score) >= ANOMALY_EVAL_SWING_CP
+            ):
+                cand_ev = {
+                    "kind": "eval_cliff",
+                    "severity": "warn",
+                    "side": side,
+                    "ply": ply,
+                    "prev_ply": p_ply,
+                    "move": p_move,
+                    "cur_move": move_str,
+                    "prev_cp": p_score,
+                    "cur_cp": score,
+                    "swing_cp": score - p_score,
+                    "prev_depth": p_depth,
+                    "cur_depth": depth_int,
+                }
+                prev_worst = worst_cliff.get(side)
+                if prev_worst is None or abs(cand_ev["swing_cp"]) > abs(prev_worst["swing_cp"]):
+                    worst_cliff[side] = cand_ev
+
+        if score >= MATE_SCORE_THRESHOLD and not _is_upper_bound(bound):
+            confirmed_win[side] = (ply, move_str, score, depth_int)
+            if _is_exact_bound(bound):
+                exact_win[side] = (ply, move_str, score, depth_int)
+        prev_entry[side] = (ply, move_str, score, bound, depth_int)
+
+    # 4. phantom_win: exact winning mate declared, yet game did not end in a win for that side.
+    for side in ("black", "white"):
+        if side in exact_win and not had_mate_flip[side] and winner != side and end_reason != "time_forfeit":
+            w_ply, w_move, w_score, w_depth = exact_win[side]
+            events.append(
+                {
+                    "kind": "phantom_win",
+                    "severity": "high",
+                    "side": side,
+                    "ply": total_plies,
+                    "prev_ply": w_ply,
+                    "move": w_move,
+                    "cur_move": "",
+                    "prev_cp": w_score,
+                    "cur_cp": None,
+                    "swing_cp": None,
+                    "prev_depth": w_depth,
+                    "cur_depth": None,
+                    "end": end_reason,
+                    "winner": winner,
+                }
+            )
+
+    events.extend(worst_cliff.values())
+
+    # 5. low_clock: near-forfeit clock warning (actual forfeits are already hard INVALID faults).
+    if end_reason != "time_forfeit":
+        for side in ("black", "white"):
+            if side in min_clock:
+                mc, ply, move_str = min_clock[side]
+                events.append(
+                    {
+                        "kind": "low_clock",
+                        "severity": "warn",
+                        "side": side,
+                        "ply": ply,
+                        "prev_ply": ply,
+                        "move": move_str,
+                        "cur_move": move_str,
+                        "prev_cp": None,
+                        "cur_cp": None,
+                        "swing_cp": None,
+                        "prev_depth": None,
+                        "cur_depth": None,
+                        "clock_ms": round(mc, 1),
+                    }
+                )
+
+    events.sort(
+        key=lambda e: (
+            0 if e["severity"] == "high" else 1,
+            _ANOMALY_KIND_RANK.get(e["kind"], 99),
+            -abs(e["swing_cp"] or 0),
+            e.get("ply", 0),
+        )
+    )
+    return events[:max_events]
+
+
+def detect_pair_anomalies(
+    pair: dict[str, Any], *, cand_label: str = "cand", base_label: str = "base", max_per_game: int = 3
+) -> list[dict[str, Any]]:
+    """Run detect_game_anomalies on both games of a paired opening and tag engine roles."""
+    out: list[dict[str, Any]] = []
+    for key, game_tag, cand_black in (("game_cand_black", "a", True), ("game_cand_white", "b", False)):
+        g = pair.get(key)
+        if not isinstance(g, dict):
+            continue
+        for ev in detect_game_anomalies(g, max_events=max_per_game):
+            is_cand = (ev["side"] == "black") == cand_black
+            rec = dict(ev)
+            rec["game"] = game_tag
+            rec["engine"] = cand_label if is_cand else base_label
+            rec["role"] = "cand" if is_cand else "base"
+            rec["pair_idx"] = int(pair.get("pair_idx", 0))
+            rec["opening_id"] = str(pair.get("opening_id", ""))
+            out.append(rec)
+    return out
+
+
+def format_anomaly_event(ev: dict[str, Any]) -> str:
+    sev = str(ev.get("severity", "warn")).upper()
+    kind = str(ev.get("kind", "anomaly"))
+    oid = ev.get("opening_id") or "?"
+    eng = ev.get("engine") or ev.get("role") or "?"
+    side = ev.get("side") or "?"
+    ply = ev.get("ply")
+    mv = ev.get("move") or ""
+    if kind == "low_clock":
+        return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {ev.get('clock_ms')} ms"
+    if kind == "phantom_win":
+        return (
+            f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')} move {mv}: "
+            f"claimed {ev.get('prev_cp'):+d} but ended {ev.get('end')} (winner={ev.get('winner')})"
+        )
+    pcp = ev.get("prev_cp")
+    ccp = ev.get("cur_cp")
+    pcp_s = f"{pcp:+d}" if isinstance(pcp, int) else "?"
+    ccp_s = f"{ccp:+d}" if isinstance(ccp, int) else "?"
+    return f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')}->{ply} move {mv}: {pcp_s} -> {ccp_s}"
+
+
+class MatchAnomalyTracker:
+    """Streaming tactical & statistical anomaly aggregator for a 2-engine SPRT/match."""
+
+    def __init__(self, *, cand_label: str = "cand", base_label: str = "base", max_events: int = 50):
+        self.cand_label = cand_label
+        self.base_label = base_label
+        self.max_events = max_events
+        self.pairs = 0
+        self.games = 0
+        self.draw_ply_games = 0
+        self.color_diffs: list[float] = []  # per-pair (cand_as_black_pts - cand_as_white_pts) in [-1, 1]
+        self.opening_stats: dict[str, list[int]] = {}  # oid -> [games, fast_five, min_plies]
+        self.kind_counts: dict[str, int] = {}
+        self.kind_role_counts: dict[str, dict[str, int]] = {}
+        self.role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
+        self.game_events: list[dict[str, Any]] = []
+
+    def add_pair(self, pair: dict[str, Any]) -> list[dict[str, Any]]:
+        self.pairs += 1
+        oid = str(pair.get("opening_id", ""))
+        g1 = pair.get("game_cand_black") or {}
+        g2 = pair.get("game_cand_white") or {}
+        p1 = cand_points(g1, "black") * 0.5
+        p2 = cand_points(g2, "white") * 0.5
+        self.color_diffs.append(p1 - p2)
+
+        op_entry = self.opening_stats.setdefault(oid, [0, 0, 999])
+        for g in (g1, g2):
+            self.games += 1
+            op_entry[0] += 1
+            end = g.get("end")
+            plies = int(g.get("plies", len(g.get("moves") or [])))
+            op_plies = int(g.get("opening_plies", len(pair.get("opening_moves") or [])))
+            if end == "draw_adjudicated_ply":
+                self.draw_ply_games += 1
+            if (
+                end == "five"
+                and plies <= ANOMALY_FAST_FIVE_MAX_PLIES
+                and (plies - op_plies) <= ANOMALY_FAST_FIVE_MAX_SEARCH_PLIES
+            ):
+                op_entry[1] += 1
+                if plies < op_entry[2]:
+                    op_entry[2] = plies
+
+        evs = detect_pair_anomalies(pair, cand_label=self.cand_label, base_label=self.base_label)
+        for ev in evs:
+            k = ev["kind"]
+            self.kind_counts[k] = self.kind_counts.get(k, 0) + 1
+            rc = self.kind_role_counts.setdefault(k, {"cand": 0, "base": 0})
+            if ev["role"] in rc:
+                rc[ev["role"]] += 1
+            if ev["severity"] == "high" and ev["role"] in self.role_high_counts:
+                self.role_high_counts[ev["role"]] += 1
+            rec = dict(ev)
+            rec["seq"] = pair.get("seq", self.pairs)
+            g_src = g1 if ev["game"] == "a" else g2
+            if isinstance(g_src.get("moves"), list):
+                rec["moves"] = g_src["moves"]
+            self.game_events.append(rec)
+        if len(self.game_events) > self.max_events * 2:
+            self._trim_events()
+        return evs
+
+    def _trim_events(self) -> None:
+        self.game_events.sort(
+            key=lambda e: (
+                0 if e["severity"] == "high" else 1,
+                _ANOMALY_KIND_RANK.get(e["kind"], 99),
+                -abs(e.get("swing_cp") or 0),
+                e.get("pair_idx", 0),
+            )
+        )
+        del self.game_events[self.max_events :]
+
+    def summarize(self) -> dict[str, Any]:
+        self._trim_events()
+        warnings: list[dict[str, Any]] = []
+
+        # 1. High-severity tactical anomalies
+        for kind, title in (
+            ("mate_flip", "正负杀反转 (Mate Flip)"),
+            ("phantom_win", "虚报必胜未赢 (Phantom Win)"),
+            ("blunder_to_mate", "优势/均势突遭绝杀 (Blunder to Mate)"),
+        ):
+            cnt = self.kind_counts.get(kind, 0)
+            if cnt > 0:
+                rc = self.kind_role_counts.get(kind, {})
+                c_cnt = int(rc.get("cand", 0))
+                b_cnt = int(rc.get("base", 0))
+                warnings.append(
+                    {
+                        "code": kind,
+                        "severity": "high",
+                        "title": title,
+                        "count": cnt,
+                        "detail": (
+                            f"检测到 {cnt} 起 {kind}（{self.cand_label}: {c_cnt}, "
+                            f"{self.base_label}: {b_cnt}），疑似搜索/剪枝/着法生成存在战术盲区。"
+                        ),
+                    }
+                )
+
+        # 2. Asymmetric high-severity blunders between cand & base
+        ch, bh = self.role_high_counts["cand"], self.role_high_counts["base"]
+        if ch >= bh + 3 and ch >= max(3, bh * 2):
+            warnings.append(
+                {
+                    "code": "asymmetric_blunders",
+                    "severity": "high",
+                    "title": f"{self.cand_label} 战术漏杀显著偏多",
+                    "count": ch,
+                    "detail": f"{self.cand_label} 触发 {ch} 次高危战术异常，显著高于 {self.base_label} 的 {bh} 次。",
+                }
+            )
+
+        # 3. Non-mate eval cliff & low clock warnings
+        cliff_cnt = self.kind_counts.get("eval_cliff", 0)
+        if cliff_cnt > 0:
+            warnings.append(
+                {
+                    "code": "eval_cliff",
+                    "severity": "warn",
+                    "title": "评估大幅反转跳变 (Eval Cliff)",
+                    "count": cliff_cnt,
+                    "detail": f"检测到 {cliff_cnt} 起单步跨零下跌 >= {ANOMALY_EVAL_SWING_CP} cp 的评估断崖。",
+                }
+            )
+        lc_cnt = self.kind_counts.get("low_clock", 0)
+        if lc_cnt >= 3 or (self.games >= 20 and lc_cnt / self.games >= 0.02):
+            warnings.append(
+                {
+                    "code": "low_clock",
+                    "severity": "warn",
+                    "title": "残局低时风险 (Low Clock)",
+                    "count": lc_cnt,
+                    "detail": f"{lc_cnt} 局剩余时间曾跌破 {int(ANOMALY_LOW_CLOCK_MS)} ms，存在超时判负风险。",
+                }
+            )
+
+        # 4. Opening fast-five concentration
+        fast_ops = []
+        for oid, (g_cnt, ff_cnt, min_p) in self.opening_stats.items():
+            if ff_cnt >= 4 or (ff_cnt >= 3 and g_cnt > 0 and ff_cnt / g_cnt >= 0.25):
+                fast_ops.append((ff_cnt, g_cnt, min_p, oid))
+        fast_ops.sort(reverse=True)
+        if fast_ops:
+            top_txt = ", ".join(f"{oid} ({ff}/{g}局, 最短{mp}手)" for ff, g, mp, oid in fast_ops[:5])
+            warnings.append(
+                {
+                    "code": "opening_fast_five",
+                    "severity": "warn",
+                    "title": "开局集中速杀异常",
+                    "count": len(fast_ops),
+                    "detail": f"{len(fast_ops)} 个开局频繁在 <= {ANOMALY_FAST_FIVE_MAX_PLIES} 手内速决：{top_txt}。",
+                    "openings": [oid for _, _, _, oid in fast_ops[:10]],
+                }
+            )
+
+        # 5. Color asymmetry on cand (catches P1/P2 sign bugs)
+        if self.pairs >= ANOMALY_COLOR_ASYM_MIN_PAIRS:
+            n = len(self.color_diffs)
+            mean_d = sum(self.color_diffs) / n
+            var_d = sum((x - mean_d) ** 2 for x in self.color_diffs) / max(1, n - 1)
+            se_d = math.sqrt(var_d / n) if var_d > 0 else 0.0
+            z = (abs(mean_d) / se_d) if se_d > 1e-9 else (99.9 if abs(mean_d) > 0 else 0.0)
+            if z >= ANOMALY_COLOR_ASYM_Z and abs(mean_d) >= ANOMALY_COLOR_ASYM_MIN_DIFF:
+                stronger = "执黑" if mean_d > 0 else "执白"
+                warnings.append(
+                    {
+                        "code": "color_asymmetry",
+                        "severity": "warn",
+                        "title": "先后手战绩异常不对称",
+                        "count": 1,
+                        "detail": (
+                            f"{self.cand_label} {stronger}得分率偏高 {abs(mean_d) * 100:.1f}% "
+                            f"(z={z:.2f}, n={n} 对)，请排查黑白视角/符号逻辑。"
+                        ),
+                    }
+                )
+
+        # 6. High draw-by-ply-cap rate
+        if self.games >= 40 and self.draw_ply_games / self.games > ANOMALY_HIGH_DRAW_PLY_RATE:
+            rate = self.draw_ply_games / self.games * 100.0
+            warnings.append(
+                {
+                    "code": "high_draw_ply_cap",
+                    "severity": "warn",
+                    "title": "步数上限判和比例偏高",
+                    "count": self.draw_ply_games,
+                    "detail": f"{self.draw_ply_games}/{self.games} 局 ({rate:.1f}%) 触及最大步数判和，可能存在评估尺度漂移或判和阈值过严。",
+                }
+            )
+
+        high_n = sum(1 for w in warnings if w["severity"] == "high")
+        warn_n = sum(1 for w in warnings if w["severity"] == "warn")
+        return {
+            "high_count": high_n,
+            "warn_count": warn_n,
+            "total_warnings": len(warnings),
+            "kind_counts": dict(self.kind_counts),
+            "warnings": warnings,
+            "game_events": list(self.game_events),
+        }
+
+
+def summarize_match_anomalies(
+    pairs: list[dict[str, Any]], *, cand_label: str = "cand", base_label: str = "base"
+) -> dict[str, Any]:
+    tracker = MatchAnomalyTracker(cand_label=cand_label, base_label=base_label)
+    for pr in pairs:
+        tracker.add_pair(pr)
+    return tracker.summarize()
+
+
+def _print_anomalies(anomalies: dict[str, Any]) -> None:
+    if not anomalies or (not anomalies.get("warnings") and not anomalies.get("game_events")):
+        return
+    print(
+        f"\n=== Anomaly warnings: {anomalies['high_count']} high, {anomalies['warn_count']} warn ==="
+    )
+    for w in anomalies.get("warnings", []):
+        print(f"  [{w['severity'].upper():>4}] {w['code']:<20} {w['detail']}")
+    for ev in anomalies.get("game_events", [])[:8]:
+        print(f"    -> {format_anomaly_event(ev)}")
+
+
 def render_pr_match_markdown(report: dict[str, Any]) -> str:
     s = report["sprt"]
     p = s["pentanomial"]
@@ -1178,6 +1686,12 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
         f"- **Base opts**: `{report['base_options']}`",
         f"- **Cand opts**: `{report['cand_options']}`",
     ]
+    anoms = report.get("anomalies")
+    if isinstance(anoms, dict) and anoms.get("total_warnings", 0) > 0:
+        summary_bits = ", ".join(f"`{w['code']}`({w['count']})" for w in anoms.get("warnings", [])[:5])
+        lines.append(
+            f"- **Anomaly warnings**: `{anoms.get('high_count', 0)} high / {anoms.get('warn_count', 0)} warn` — {summary_bits}"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1393,6 +1907,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
     print(f"[match:{args.preset}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
+    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base")
     renderer = None
     last_render = -math.inf
     pending = deque()
@@ -1433,11 +1948,15 @@ def cmd_match(args: argparse.Namespace) -> int:
                 stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
                 pair["seq"] = stats.pairs
                 pair["elapsed_s"] = round(time.monotonic() - t_start, 2)
+                pair_anoms = anomaly_tracker.add_pair(pair)
                 if games_log:
                     games_log.write(json.dumps(pair, separators=(",", ":")) + "\n")
                     games_log.flush()
                 print(f"  pairs={stats.pairs}/{len(openings)} W/D/L={wins}/{draws}/{losses} "
                       f"Elo={stats.elo:+.2f}±{stats.elo_err95:.2f} LLR={stats.llr:+.3f}", flush=True)
+                for ev in pair_anoms:
+                    if ev["severity"] == "high":
+                        print(f"    ! {format_anomaly_event(ev)}", flush=True)
                 if out_dir and getattr(args, "live_report", False) and time.monotonic() - last_render >= 5:
                     if renderer is None or renderer.poll() is not None:
                         renderer = subprocess.Popen([sys.executable, __file__, "render-report", "--dir", str(out_dir)],
@@ -1455,6 +1974,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     elif stats.status == "running" or stats.pairs < args.min_pairs:
         stats = dataclasses.replace(stats, status="INCONCLUSIVE")
 
+    anomalies = anomaly_tracker.summarize()
     report = {
         **meta,
         "time_forfeits": forfeits,
@@ -1465,6 +1985,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         "elapsed_seconds": round(time.monotonic() - t_start, 2),
         "games_sha256": sha256_file(out_dir / "games.jsonl") if out_dir is not None else None,
         "sprt": dataclasses.asdict(stats),
+        "anomalies": anomalies,
     }
 
     md = render_pr_match_markdown(report)
@@ -1479,6 +2000,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         print(f"[match] interactive report: {html_path}")
 
     print("\n" + md)
+    _print_anomalies(anomalies)
     for err in errors:
         print(err, file=sys.stderr)
     return int(bool(errors or forfeits or (out_dir and audit["status"] != "PASS")))
@@ -2041,14 +2563,31 @@ def render_match_html(out_dir: Path) -> Path:
     if final and audit_path.exists():
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
 
+    anomalies = summarize_match_anomalies(pairs)
+    anoms_compact = {
+        "high_count": anomalies["high_count"],
+        "warn_count": anomalies["warn_count"],
+        "total_warnings": anomalies["total_warnings"],
+        "kind_counts": anomalies["kind_counts"],
+        "warnings": anomalies["warnings"],
+        "game_events": [{k: v for k, v in e.items() if k != "moves"} for e in anomalies["game_events"]],
+    }
+    flagged_pairs: dict[int, int] = {}
+    for ev in anomalies["game_events"]:
+        pidx = int(ev.get("pair_idx", -1))
+        sev_rank = 2 if ev.get("severity") == "high" else 1
+        if sev_rank > flagged_pairs.get(pidx, 0):
+            flagged_pairs[pidx] = sev_rank
+
     data = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "live": not final,
         "dir": str(out_dir),
-        "meta": {k: v for k, v in meta.items() if k != "sprt"},
+        "meta": {k: v for k, v in meta.items() if k not in ("sprt", "anomalies")},
         "sprt": meta["sprt"] if final else dataclasses.asdict(stats),
         "trajectory": trajectory,
         "audit": audit,
+        "anomalies": anoms_compact,
         "pairs": [
             {
                 "idx": pr["pair_idx"],
@@ -2056,6 +2595,7 @@ def render_match_html(out_dir: Path) -> Path:
                 "id": pr["opening_id"],
                 "bin": pr["pair_bin"],
                 "t": pr.get("elapsed_s"),
+                "anom": flagged_pairs.get(int(pr["pair_idx"]), 0),
                 "g": [_compact_game(pr["game_cand_black"], True), _compact_game(pr["game_cand_white"], False)],
             }
             for k, pr in enumerate(pairs)
@@ -2082,6 +2622,11 @@ def cmd_verify_games(args: argparse.Namespace) -> int:
     out_dir = Path(args.dir).resolve()
     audit = audit_match_dir(out_dir, replay=args.replay, replay_workers=args.workers, watchdog=args.watchdog)
     _print_audit(audit)
+    try:
+        _, pairs, _ = load_match_dir(out_dir)
+        _print_anomalies(summarize_match_anomalies(pairs))
+    except Exception:
+        pass
     if not args.no_write and (out_dir / "report.json").exists():
         (out_dir / "audit.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
         print(f"  audit.json + report.html refreshed: {render_match_html(out_dir)}")
