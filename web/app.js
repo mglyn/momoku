@@ -313,32 +313,18 @@
       state.maxThreads = msg.maxThreads;
 
       const isRelaxed = msg.variant.includes("relaxed");
-      const simdShort = isRelaxed ? "Relaxed-SIMD" : msg.variant.includes("simd128") ? "SIMD128" : "Scalar";
-      const label = msg.hasPthreads
-        ? `${simdShort} · ≤${msg.maxThreads}核`
-        : `${simdShort} · 单核`;
-      $("badge-wasm").innerHTML = `<span class="dot dot-ok"></span><span>${label}</span>`;
+      state.simdShort = isRelaxed ? "Relaxed-SIMD" : msg.variant.includes("simd128") ? "SIMD128" : "Scalar";
+      state.threads = Math.max(1, Math.min(state.maxThreads, state.threads));
+      updateWasmBadge();
 
       const diagEl = $("diag-runtime");
       if (diagEl) {
         diagEl.textContent = `${msg.variant} | ${msg.isa} | pthreads=${msg.hasPthreads ? "on" : "off"} | hw=${msg.hardwareConcurrency || "?"}`;
       }
 
-      // Clamp any pre-ready thread selection to host capability & populate thread pills
-      state.threads = Math.max(1, Math.min(state.maxThreads, state.threads));
-      const grp = $("opt-threads-group");
-      grp.innerHTML = "";
-      for (let t = 1; t <= state.maxThreads; t++) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.dataset.val = String(t);
-        b.textContent = `${t} 核`;
-        if (t === state.threads) b.classList.add("on");
-        b.disabled = !state.hasPthreads;
-        grp.appendChild(b);
-      }
+      renderThreadControls();
       $("threads-hint").textContent = state.hasPthreads
-        ? `(${msg.hardwareConcurrency} 核可用)`
+        ? `(${msg.hardwareConcurrency} 核上限)`
         : msg.crossOriginIsolated
         ? "(单线程变体)"
         : "(需 HTTPS + COOP/COEP)";
@@ -930,6 +916,75 @@
     // Start classical analysis immediately while downloading NNUE in parallel in the background.
     triggerEngineForPosition();
     fetchRemoteWeight();
+  }
+
+  function updateWasmBadge() {
+    if (!state.engineReady) return;
+    const simdShort = state.simdShort || "WASM";
+    const label = state.hasPthreads
+      ? `${simdShort} · ${state.threads}/${state.maxThreads}核`
+      : `${simdShort} · 单核`;
+    $("badge-wasm").innerHTML = `<span class="dot dot-ok"></span><span>${label}</span>`;
+  }
+
+  function renderThreadControls() {
+    const grp = $("opt-threads-group");
+    grp.innerHTML = "";
+    const max = Math.max(1, state.maxThreads);
+    const dis = !state.hasPthreads;
+
+    if (max <= 6) {
+      grp.classList.remove("thread-control-stack");
+      for (let t = 1; t <= max; t++) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.val = String(t);
+        b.textContent = `${t} 核`;
+        if (t === state.threads) b.classList.add("on");
+        b.disabled = dis;
+        grp.appendChild(b);
+      }
+      return;
+    }
+
+    // For >6 cores, show a fine stepper (- / current / +) plus smart presets up to full hardwareConcurrency.
+    grp.classList.add("thread-control-stack");
+    const stepper = document.createElement("div");
+    stepper.className = "thread-stepper";
+    stepper.innerHTML = `
+      <button type="button" class="step-op" data-step="-1" ${dis || state.threads <= 1 ? "disabled" : ""} aria-label="减少线程">−</button>
+      <span class="thread-readout mono">${state.threads} / ${max} 核</span>
+      <button type="button" class="step-op" data-step="1" ${dis || state.threads >= max ? "disabled" : ""} aria-label="增加线程">+</button>
+    `;
+    grp.appendChild(stepper);
+
+    const presets = [...new Set([1, 2, 4, 8, Math.floor(max / 2), max])]
+      .filter((n) => n >= 1 && n <= max)
+      .sort((a, b) => a - b);
+    const row = document.createElement("div");
+    row.className = "pill-group";
+    for (const t of presets) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.val = String(t);
+      b.textContent = t === max ? `满核 ${t}` : `${t}`;
+      if (t === state.threads) b.classList.add("on");
+      b.disabled = dis;
+      row.appendChild(b);
+    }
+    grp.appendChild(row);
+  }
+
+  function setThreadCount(nextThreads) {
+    const clamped = Math.max(1, Math.min(state.maxThreads, nextThreads));
+    if (clamped === state.threads && state.engineReady) return;
+    state.threads = clamped;
+    renderThreadControls();
+    updateWasmBadge();
+    if (state.engineReady) {
+      worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
+      triggerEngineForPosition();
+    }
   }
 
   /* ---------- In-App Browser / Single-Thread Performance Hint ---------- */
@@ -1742,12 +1797,24 @@
       triggerEngineForPosition();
     };
 
-    // Level 3 Pill Selectors (event delegation handles dynamic thread buttons too)
+    // Level 3 Pill Selectors (event delegation handles dynamic thread buttons & stepper too)
     document.querySelectorAll(".pill-group[data-opt]").forEach((group) => {
       group.addEventListener("click", (e) => {
+        const opt = group.dataset.opt;
+        if (opt === "threads") {
+          const stepBtn = e.target.closest("button[data-step]");
+          if (stepBtn && !stepBtn.disabled) {
+            setThreadCount(state.threads + Number(stepBtn.dataset.step));
+            return;
+          }
+          const valBtn = e.target.closest("button[data-val]");
+          if (valBtn && !valBtn.disabled) {
+            setThreadCount(Number(valBtn.dataset.val));
+          }
+          return;
+        }
         const btn = e.target.closest("button[data-val]");
         if (!btn || btn.disabled) return;
-        const opt = group.dataset.opt;
         const val = Number(btn.dataset.val);
         group.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === btn));
         if (opt === "multipv") {
@@ -1758,12 +1825,6 @@
         } else if (opt === "maxdepth") {
           state.maxDepth = val;
           triggerEngineForPosition();
-        } else if (opt === "threads") {
-          state.threads = val;
-          if (state.engineReady) {
-            worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
-            triggerEngineForPosition();
-          }
         } else if (opt === "hash") {
           state.hash = val;
           if (state.engineReady) {

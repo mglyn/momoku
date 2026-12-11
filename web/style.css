@@ -953,6 +953,32 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   color: #ffffff;
 }
 .pill-group button:disabled { opacity: 0.42; cursor: not-allowed; }
+.thread-control-stack {
+  flex-direction: column;
+  gap: 6px;
+}
+.thread-stepper {
+  display: grid;
+  grid-template-columns: 44px 1fr 44px;
+  align-items: center;
+  gap: 6px;
+}
+.thread-stepper .step-op {
+  flex: none;
+  min-width: 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+.thread-readout {
+  text-align: center;
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: var(--text-strong);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 6px 8px;
+}
 
 /* iOS Toggle Switch */
 .ios-switch {

@@ -5,7 +5,7 @@ option(MOMOKU_WASM_PTHREADS "Enable Emscripten pthreads (SharedArrayBuffer) for 
 option(MOMOKU_WASM_LTO "Enable link-time optimization (-flto) for WASM Release builds" ON)
 option(MOMOKU_WASM_BUILD_SIMD_TESTS "Build Node.js cross-backend NNUE SIMD oracle test" OFF)
 set(MOMOKU_WASM_OUTPUT_NAME "momoku_wasm" CACHE STRING "Output basename for WASM JS/WASM files")
-set(MOMOKU_WASM_MAX_THREADS 4 CACHE STRING "Max concurrent threads in WASM pthreads build")
+set(MOMOKU_WASM_MAX_THREADS 128 CACHE STRING "Hard ceiling on concurrent threads in WASM pthreads build")
 
 set(wasm_simd_flags)
 if(MOMOKU_NNUE_RESOLVED_ISA STREQUAL "WASM_SIMD")
@@ -58,14 +58,16 @@ if(MOMOKU_WASM_LTO)
 endif()
 
 if(MOMOKU_WASM_PTHREADS)
-    math(EXPR wasm_pool_size "${MOMOKU_WASM_MAX_THREADS} + 2")
     foreach(wasm_target IN ITEMS momoku_core momoku_nnue lz4 momoku_wasm)
         target_compile_options(${wasm_target} PRIVATE -pthread)
     endforeach()
+    # Size the pre-warmed worker pool dynamically to host hardwareConcurrency (+2 headroom)
+    # so phones avoid spawning dozens of idle workers while desktops scale up to all cores.
+    set(wasm_pool_expr "(Module.pthreadPoolSize||(Math.min(${MOMOKU_WASM_MAX_THREADS},Math.max(1,globalThis.navigator?.hardwareConcurrency||4))+2))")
     list(APPEND wasm_link_options
         "-pthread"
-        "-sPTHREAD_POOL_SIZE=${wasm_pool_size}"
-        "-sDEFAULT_PTHREAD_STACK_SIZE=4194304"
+        "-sPTHREAD_POOL_SIZE=${wasm_pool_expr}"
+        "-sDEFAULT_PTHREAD_STACK_SIZE=2097152"
     )
 endif()
 
