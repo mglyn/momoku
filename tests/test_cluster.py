@@ -2748,6 +2748,143 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         finally:
             upgraded.close()
 
+    def test_delete_and_prune_offline_workers_api_and_safety(self) -> None:
+        now = time.time()
+        # Register 4 workers: 1 online, 1 stale-idle, 1 offline-idle, 1 stale-with-active-lease
+        for wid, name, age in (
+            ("w-online", "epyc-live", 0.0),
+            ("w-stale-idle", "epyc-stale", mc.DEFAULT_WORKER_STALE_S + 20.0),
+            ("w-offline-idle", "epyc-dead", mc.DEFAULT_WORKER_STALE_S * 5 + 30.0),
+            ("w-stale-leased", "epyc-leased", mc.DEFAULT_WORKER_STALE_S + 40.0),
+        ):
+            self.store.upsert_worker_heartbeat(
+                {
+                    "worker_id": wid,
+                    "name": name,
+                    "platform": "Linux",
+                    "arch": "x86_64",
+                    "isa": "AVX512VNNI",
+                    "cpu_count": 64,
+                    "max_threads": 32,
+                    "slots": 32,
+                }
+            )
+            if age > 0:
+                with self.store._tx():
+                    self.store.conn.execute(
+                        "UPDATE workers SET last_seen=? WHERE worker_id=?", (now - age, wid)
+                    )
+
+        # Create a job: w-offline-idle completes pair 0 (historical contribution), w-stale-leased holds active lease on pair 1
+        jid = self.store.create_sprt_job(
+            {
+                "name": "worker-delete-safety",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 1,
+                "no_nnue": True,
+                "lease_ttl_s": 600.0,
+            }
+        )["job_id"]
+        c0 = self.store.claim_tasks("w-offline-idle", max_tasks=1, max_threads=1)
+        t0 = c0["tasks"][0]
+        self.store.submit_results(
+            "w-offline-idle", jid, [make_git_result(t0["task_idx"], t0["lease_epoch"])]
+        )
+        # Re-age w-offline-idle after submit updated last_seen
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE workers SET last_seen=? WHERE worker_id=?",
+                (now - (mc.DEFAULT_WORKER_STALE_S * 5 + 30.0), "w-offline-idle"),
+            )
+        c1 = self.store.claim_tasks("w-stale-leased", max_tasks=1, max_threads=1)
+        self.assertEqual(len(c1["tasks"]), 1)
+
+        # Overview exposes accurate deletable & leased_tasks flags
+        ov = mc.http_json(self.url, "/api/overview")
+        by_id = {w["worker_id"]: w for w in ov["workers"]}
+        self.assertFalse(by_id["w-online"]["deletable"])
+        self.assertEqual(by_id["w-online"]["leased_tasks"], 0)
+        self.assertTrue(by_id["w-stale-idle"]["deletable"])
+        self.assertTrue(by_id["w-offline-idle"]["deletable"])
+        self.assertFalse(by_id["w-stale-leased"]["deletable"])
+        self.assertEqual(by_id["w-stale-leased"]["leased_tasks"], 1)
+
+        # Auth required for DELETE and prune
+        with self.assertRaises(mc.HTTPClientError) as ctx_401:
+            mc.http_json(self.url, "/api/workers/w-offline-idle", "DELETE", None, token="wrong")
+        self.assertEqual(ctx_401.exception.status_code, 401)
+        with self.assertRaises(mc.HTTPClientError) as ctx_401_p:
+            mc.http_json(self.url, "/api/workers/prune", "POST", {}, token="wrong")
+        self.assertEqual(ctx_401_p.exception.status_code, 401)
+
+        # Active/online worker & leased stale worker MUST return 409 Conflict
+        with self.assertRaises(mc.HTTPClientError) as ctx_online:
+            mc.http_json(self.url, "/api/workers/w-online", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_online.exception.status_code, 409)
+        with self.assertRaises(mc.HTTPClientError) as ctx_leased:
+            mc.http_json(self.url, "/api/workers/w-stale-leased", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_leased.exception.status_code, 409)
+
+        # Unknown worker returns 404 Not Found
+        with self.assertRaises(mc.HTTPClientError) as ctx_404:
+            mc.http_json(self.url, "/api/workers/no-such-worker", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_404.exception.status_code, 404)
+
+        # Delete offline worker via DELETE; historical job worker_breakdown must remain intact!
+        res_del = mc.http_json(self.url, "/api/workers/w-offline-idle", "DELETE", None, token=self.token)
+        self.assertTrue(res_del["deleted"])
+        self.assertEqual(res_del["worker_id"], "w-offline-idle")
+        detail = self.store.get_job_detail(jid)
+        self.assertEqual(len(detail["worker_breakdown"]), 1)
+        self.assertEqual(detail["worker_breakdown"][0]["worker_id"], "w-offline-idle")
+        self.assertEqual(detail["worker_breakdown"][0]["pairs"], 1)
+
+        # Prune remaining idle stale/offline workers skips active-leased & online workers
+        res_prune = mc.http_json(self.url, "/api/workers/prune", "POST", {}, token=self.token)
+        self.assertEqual(res_prune["deleted"], 1)
+        self.assertEqual(res_prune["worker_ids"], ["w-stale-idle"])
+        self.assertEqual(res_prune["skipped_leased"], 1)
+
+        # Once w-stale-leased's lease expires, POST /api/workers/<id>/delete reclaims & removes it
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND lease_worker=?",
+                (now - 5.0, jid, "w-stale-leased"),
+            )
+        res_post_del = mc.http_json(
+            self.url, "/api/workers/w-stale-leased/delete", "POST", {}, token=self.token
+        )
+        self.assertTrue(res_post_del["deleted"])
+        ov_after = mc.http_json(self.url, "/api/overview")
+        self.assertEqual([w["worker_id"] for w in ov_after["workers"]], ["w-online"])
+
+        # Deleted worker can cleanly re-register if it comes back online later
+        self.store.upsert_worker_heartbeat({"worker_id": "w-offline-idle", "name": "epyc-reborn"})
+        ov_reborn = mc.http_json(self.url, "/api/overview")
+        self.assertIn("w-offline-idle", {w["worker_id"] for w in ov_reborn["workers"]})
+
+        # Dashboard HTML reflects compact VS Code dark theme & offline worker delete controls
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("#1e1e1e", html)
+        self.assertIn("#252526", html)
+        self.assertIn("data-del-worker", html)
+        self.assertIn('id="btn-prune-workers"', html)
+        self.assertIn("/api/workers/prune", html)
+        self.assertIn("method:'DELETE'", html)
+
+        # CLI `remove-worker` parses both --worker-id and --offline
+        p = mc.build_parser()
+        a_single = p.parse_args(["remove-worker", "--server", self.url, "--worker-id", "w-dead"])
+        self.assertEqual(a_single.worker_id, "w-dead")
+        self.assertFalse(a_single.offline)
+        a_prune = p.parse_args(["remove-worker", "--server", self.url, "--offline"])
+        self.assertTrue(a_prune.offline)
+        self.assertIsNone(a_prune.worker_id)
+
 
 if __name__ == "__main__":
     unittest.main()
