@@ -505,9 +505,22 @@ void Worker::iterative_deepening() {
 	std::array<Square, MAX_PLY + 1> pvTable[MAX_PLY + STACK_SUFFIX] = {};
 	Stack* ss = stack + STACK_PREFIX;
 
-	const Value rootStaticEval = staticEval(rootPos, params);
-	for (int i = 1; i <= 2; ++i)
-		(ss - i)->staticEval = rootStaticEval;
+	Value evalMinus1 = VALUE_NONE;
+	Value evalMinus2 = VALUE_NONE;
+	if (rootPos.cntMove() >= 1) {
+		const Square lastMove1 = rootPos.st().move;
+		rootPos.undo();
+		evalMinus1 = staticEval(rootPos, params);
+		if (rootPos.cntMove() >= 1) {
+			const Square lastMove2 = rootPos.st().move;
+			rootPos.undo();
+			evalMinus2 = staticEval(rootPos, params);
+			rootPos.make_move(lastMove2);
+		}
+		rootPos.make_move(lastMove1);
+	}
+	(ss - 1)->staticEval = evalMinus1;
+	(ss - 2)->staticEval = evalMinus2;
 
 	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
@@ -878,7 +891,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Allow pruning even when a TT move exists, tightening the margin when improving
 	// and adding a safety buffer when a TT move is present.
 	{
-		const bool improving = !opT && ss->staticEval > (ss - 2)->staticEval;
+		const bool improving = !opT && is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
@@ -909,7 +922,7 @@ moves_loop:
 
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
-	const bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
+	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2;
 
