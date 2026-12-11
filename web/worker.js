@@ -412,7 +412,11 @@ async function initEngine(msg) {
         throw new Error(`MomokuModule factory missing from ${scriptUrl}`);
       }
       const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-      const targetMaxThreads = Math.min(128, Math.max(1, hw));
+      // Keep the pre-warmed pool and thread cap <= 32 so peak WASM memory (~9 MiB/thread
+      // with Mix9SVQ NNUE + up to 512 MiB Hash) stays comfortably inside MAXIMUM_MEMORY=1 GiB
+      // and avoids excessive worker startup on 64/128-core workstations.
+      const WASM_MAX_THREADS = 32;
+      const targetMaxThreads = Math.min(WASM_MAX_THREADS, Math.max(1, hw));
       const initPromise = self.MomokuModule({
         mainScriptUrlOrBlob: scriptUrl,
         pthreadPoolSize: targetMaxThreads + 2,

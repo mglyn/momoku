@@ -56,6 +56,9 @@ function assert(cond, msg) {
 
 async function main() {
   const mod = await MomokuModule({
+    // Smoke test exercises at most Threads=2; cap the pre-warmed worker pool so
+    // high-core hosts do not spawn dozens of idle worker_threads unnecessarily.
+    pthreadPoolSize: 4,
     locateFile(file) {
       return path.join(path.dirname(modulePath), file);
     },

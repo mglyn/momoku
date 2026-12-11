@@ -63,7 +63,7 @@ constexpr size_t WASM_MAX_HASH_MB = 512;
 #ifdef MOMOKU_WASM_MAX_THREADS
 constexpr size_t WASM_MAX_THREADS = MOMOKU_WASM_MAX_THREADS;
 #else
-constexpr size_t WASM_MAX_THREADS = 128;
+constexpr size_t WASM_MAX_THREADS = 32;
 #endif
 #else
 constexpr size_t WASM_MAX_THREADS = 1;
