@@ -268,7 +268,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
 					   const ContinuationHistory* c2)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
-	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), curIdx(0), endIdx(0) {
+	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), curPolicyScore(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -342,7 +342,7 @@ inline void forEachCandidateSquare(const Position& pos, Square ttMove, Callback&
 
 } // namespace
 
-Square MovePicker::popBestMove(int16_t* outScore) {
+Square MovePicker::popBestMove(int16_t* outScore, int16_t* outPolicyScore) {
 	if (curIdx >= endIdx)
 		return Square::NONE;
 
@@ -350,9 +350,13 @@ Square MovePicker::popBestMove(int16_t* outScore) {
 		const int best = findBestMoveIndex(moveVals, curIdx, endIdx);
 		std::swap(moveVals[best], moveVals[curIdx]);
 		std::swap(moveSqs[best], moveSqs[curIdx]);
+		if (hasPolicy)
+			std::swap(movePolicyVals[best], movePolicyVals[curIdx]);
 	}
 	if (outScore)
 		*outScore = moveVals[curIdx];
+	if (outPolicyScore)
+		*outPolicyScore = hasPolicy ? movePolicyVals[curIdx] : int16_t(0);
 	return moveSqs[curIdx++];
 }
 
@@ -376,7 +380,7 @@ Square MovePicker::nextMove() {
 
 	case M_main:
 
-		return popBestMove(&curScore);
+		return popBestMove(&curScore, &curPolicyScore);
 
 	case M_VCF_init:
 
@@ -525,8 +529,11 @@ void MovePicker::extraScore() {
 	// Policy-LMR when `hasPolicy && searchDepth >= 4 && moveCount > 1 + rootNode`
 	// (which requires a prior TT move). Zero `moveVals[curIdx]` so `popBestMove()`
 	// never reads an uninitialized slot from `pushUnscoredMove()`.
-	if (count == 1 && (!useNnuePolicy || searchDepth < 4 || ttMove == Square::NONE)) {
+	const bool needSingleMovePolicy =
+		useNnuePolicy && ttMove != Square::NONE && (searchDepth >= 4 || (params && params->policyPruneBias > 0));
+	if (count == 1 && !needSingleMovePolicy) {
 		moveVals[curIdx] = 0;
+		movePolicyVals[curIdx] = 0;
 		return;
 	}
 
@@ -560,11 +567,14 @@ void MovePicker::extraScore() {
 
 	Square* const sqs = moveSqs + curIdx;
 	int16_t* const vals = moveVals + curIdx;
+	int16_t* const polVals = movePolicyVals + curIdx;
 
 	for (int i = 0; i < count; ++i) {
 		Square sq = sqs[i];
-		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * policyWeight)
-							  : (useNnuePolicy ? scorePolicy(pos, us, sq, params) : int(vals[i]));
+		const int rawPolicy = hasPolicy ? static_cast<int>(nnueLogits[i] * policyWeight) : 0;
+		if (hasPolicy)
+			polVals[i] = clampMoveScore(rawPolicy);
+		int score = hasPolicy ? rawPolicy : (useNnuePolicy ? scorePolicy(pos, us, sq, params) : int(vals[i]));
 
 		const FType usType = pos.type(us, sq);
 		const bool isThreat = usType >= TH3;
