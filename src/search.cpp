@@ -900,9 +900,15 @@ moves_loop:
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = ss->moveFT[us] >= TH3;
-			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
+													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			// Rapfi-style useless-defend LMR: under opTH4, reduce distant non-blocking moves at all depths.
+			if (applyPolicyLmr && opT && ss->moveFT[op] < T4) {
+				if (disop > 4)
+					reduction += 1;
+				if (disus > 4)
+					reduction += 1;
+			}
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
