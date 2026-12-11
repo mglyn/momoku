@@ -65,7 +65,7 @@ jobs:
           build_variant multi-simd128          WASM_SIMD         ON  momoku-multi-simd128
           build_variant single-relaxed-simd128 WASM_SIMD_RELAXED OFF momoku-single-relaxed-simd128 ON
           build_variant single-simd128         WASM_SIMD         OFF momoku-single-simd128         ON
-          build_variant single-scalar          WASM_SCALAR       OFF momoku-single
+          build_variant single-scalar          SCALAR            OFF momoku-single
 
           ls -lh build/wasm/*/wasm/*
 

@@ -147,12 +147,12 @@ set_property(CACHE MOMOKU_NNUE_ISA PROPERTY STRINGS native ${MOMOKU_ALL_NNUE_ISA
 if(EMSCRIPTEN)
     if(MOMOKU_NNUE_ISA STREQUAL "native")
         set(selected_isa "WASM_SIMD")
-    elseif(MOMOKU_NNUE_ISA MATCHES "^(WASM_SIMD|WASM_SIMD_RELAXED|WASM_SCALAR)$")
+    elseif(MOMOKU_NNUE_ISA MATCHES "^(WASM_SIMD|WASM_SIMD_RELAXED|SCALAR)$")
         set(selected_isa "${MOMOKU_NNUE_ISA}")
     else()
         message(FATAL_ERROR
             "Unsupported Emscripten MOMOKU_NNUE_ISA: ${MOMOKU_NNUE_ISA} "
-            "(use WASM_SIMD, WASM_SIMD_RELAXED, or WASM_SCALAR)")
+            "(use WASM_SIMD, WASM_SIMD_RELAXED, or SCALAR)")
     endif()
 elseif(MOMOKU_NNUE_ISA STREQUAL "native")
     momoku_native_isa(selected_isa)

@@ -4,7 +4,7 @@
 include_guard(GLOBAL)
 
 set(MOMOKU_NNUE_ARCHITECTURES AVX512VNNI AVX512 AVX2VNNIINT8 AVX2VNNI AVX2 SSE)
-set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR WASM_SIMD WASM_SIMD_RELAXED WASM_SCALAR)
+set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR WASM_SIMD WASM_SIMD_RELAXED)
 
 # One table owns CPU requirements, kernel definitions, compiler options, and backend source file.
 macro(momoku_arch isa features definitions options backend_source)
@@ -42,10 +42,6 @@ set(MOMOKU_WASM_SIMD_BACKEND "src/nnue/backends/backend_wasm.cpp")
 set(MOMOKU_WASM_SIMD_RELAXED_DEFINITIONS "NOMINMAX;USE_WASM_SIMD;USE_WASM_SIMD_RELAXED")
 set(MOMOKU_WASM_SIMD_RELAXED_OPTIONS "-msimd128;-mrelaxed-simd")
 set(MOMOKU_WASM_SIMD_RELAXED_BACKEND "src/nnue/backends/backend_wasm.cpp")
-
-set(MOMOKU_WASM_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_SCALAR;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
-set(MOMOKU_WASM_SCALAR_OPTIONS "")
-set(MOMOKU_WASM_SCALAR_BACKEND "src/nnue/backends/backend_scalar.cpp")
 
 function(momoku_isa_options isa options definitions)
     set(opts "${MOMOKU_${isa}_OPTIONS}")
