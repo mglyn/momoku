@@ -957,6 +957,27 @@ void test_razoring_skips_opponent_t4h3(SearchHarness& harness) {
 	check(score >= -140, "T4H3 razoring regression failed low instead of finding a defense fail-high");
 }
 
+void test_t4h3_defence_preserves_own_tdh3_win(SearchHarness& harness) {
+	// Real-game regression: after 19:(5,6), Black threatens T4H3 at (5,7), while
+	// White holds an immediate winning TDH3 at (7,4) whose forced block of Black's
+	// T4 at (7,7) simultaneously creates a counter-T5 at (7,5). collectT4H3Defence
+	// must include own TDH3 counter-threats so White finds the forced win instead
+	// of pruning (7,4) and mis-evaluating the position as a loss.
+	const std::vector<Square> moves{
+		{7, 1},	 {7, 3}, {9, 4}, {10, 5}, {9, 5}, {9, 3}, {8, 3}, {6, 4},  {5, 5}, {10, 4},
+		{10, 6}, {9, 6}, {8, 7}, {6, 6},  {6, 7}, {7, 6}, {9, 7}, {10, 7}, {5, 6},
+	};
+	Position pos(RULE_BOARD_SIZE);
+	play(pos, moves);
+	check(pos.side_to_move() == P2, "expected White to move in T4H3/TDH3 regression");
+	check(pos.type(P1, Square(5, 7)) == T4H3, "expected Black T4H3 at (5,7)");
+	check(pos.type(P2, Square(7, 4)) == TDH3, "expected White TDH3 at (7,4)");
+
+	const SearchResult result = harness.run(moves, 4'096, true);
+	check(result.bestMove == Square(7, 4), "search missed winning TDH3 counter-threat (7,4) against opponent T4H3");
+	check(is_win(result.score), "search did not prove forced win on TDH3 counter-threat (7,4)");
+}
+
 void test_warm_tt_search_repeat(SearchHarness& harness) {
 	const std::vector<Square> quietMidgame{
 		Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7), Square(7, 6),
@@ -1740,6 +1761,7 @@ int main(int argc, char** argv) {
 		run_test("qsearch_respects_time_limit", [&] { test_qsearch_respects_time_limit(harness); });
 		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
 		run_test("razoring_skips_opponent_t4h3", [&] { test_razoring_skips_opponent_t4h3(harness); });
+		run_test("t4h3_defence_preserves_own_tdh3_win", [&] { test_t4h3_defence_preserves_own_tdh3_win(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);

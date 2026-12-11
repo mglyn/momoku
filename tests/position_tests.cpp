@@ -870,6 +870,8 @@ std::vector<Square> expected_candidate_moves(const Position& position) {
 			[&](Square square) { return position.type(us, square) >= T4 || position.type(opponent, square) >= T4; });
 	} else if (state.cntT[T4H3][opponent]) {
 		expected = genT4H3Defence(position);
+		if (expected.empty())
+			collect([&](Square square) { return position.cand(square); });
 	} else {
 		collect([&](Square square) { return position.cand(square); });
 	}
@@ -971,6 +973,83 @@ void test_opponent_t4h3_defence_generation() {
 	check(std::find(counterDefences.begin(), counterDefences.end(), counter) != counterDefences.end(),
 		  "T4H3 generator pruned an own forcing counter-threat");
 	validate_candidate_contract(counterPosition, "opponent T4H3 with forcing counter-threat");
+
+	// Regression 1 (real game): own B3+ moves along lines through b4Pos=(7,7) —
+	// including winning TDH3 (7,4) and TH3 (7,5) — must be preserved against
+	// opponent T4H3 at (5,7) because they arm b4Pos into a counter-T4.
+	const std::vector<Square> tdh3CounterSequence{
+		Square(7, 1), Square(7, 3), Square(9, 4),  Square(10, 5), Square(9, 5), Square(9, 3), Square(8, 3),
+		Square(6, 4), Square(5, 5), Square(10, 4), Square(10, 6), Square(9, 6), Square(8, 7), Square(6, 6),
+		Square(6, 7), Square(7, 6), Square(9, 7),  Square(10, 7), Square(5, 6),
+	};
+	Position tdh3Pos(RULE_BOARD_SIZE);
+	for (Square move : tdh3CounterSequence)
+		tdh3Pos.make_move(move);
+	const Square oppT4H3(5, 7);
+	const Square ownTDH3(7, 4);
+	const Square ownArmTH3(7, 5);
+	check(tdh3Pos.side_to_move() == P2, "TDH3 counter-threat fixture must leave P2 to move");
+	check(tdh3Pos.type(P1, oppT4H3) == T4H3, "TDH3 counter-threat fixture lost opponent T4H3");
+	check(tdh3Pos.type(P2, ownTDH3) == TDH3, "TDH3 counter-threat fixture did not create own TDH3");
+	check(tdh3Pos.st().cntT[T5][P1] == 0 && tdh3Pos.st().cntT[T5][P2] == 0 && tdh3Pos.st().cntT[TH4][P1] == 0 &&
+			  tdh3Pos.st().cntT[TH4][P2] == 0,
+		  "higher-priority threat masks TDH3 counter-threat fixture");
+	const std::vector<Square> tdh3Defences = genT4H3Defence(tdh3Pos);
+	check(std::find(tdh3Defences.begin(), tdh3Defences.end(), ownTDH3) != tdh3Defences.end(),
+		  "T4H3 generator pruned an own B3+/TDH3 counter-defence through b4Pos");
+	check(std::find(tdh3Defences.begin(), tdh3Defences.end(), ownArmTH3) != tdh3Defences.end(),
+		  "T4H3 generator pruned an own B3+/TH3 counter-defence through b4Pos");
+	const std::vector<Square> tdh3Root = genRootMove(tdh3Pos);
+	check(std::find(tdh3Root.begin(), tdh3Root.end(), ownTDH3) != tdh3Root.end(),
+		  "root generator pruned an own B3+/TDH3 counter-defence against T4H3");
+	MovePicker tdh3TtPicker(P_main, tdh3Pos, nullptr, nullptr, ownTDH3);
+	check(tdh3TtPicker.nextMove() == ownTDH3, "MovePicker rejected own B3+/TDH3 TT move against opponent T4H3");
+	validate_candidate_contract(tdh3Pos, "opponent T4H3 with own B3+/TDH3 counter-defence");
+
+	// Regression 2: even a pure sleepy three (B3, FType == TNone) along a line
+	// through opponent's b4Pos=(8,7) must be included because it arms b4Pos into T4.
+	const std::vector<Square> b3ArmSequence{
+		Square(3, 7), Square(4, 7), Square(8, 8), Square(5, 7), Square(8, 9), Square(6, 7),
+		Square(0, 0), Square(7, 6), Square(2, 4), Square(7, 8), Square(4, 1), Square(8, 11),
+	};
+	Position b3ArmPos(RULE_BOARD_SIZE);
+	for (Square move : b3ArmSequence)
+		b3ArmPos.make_move(move);
+	const Square b3ArmSquare(8, 10);
+	check(b3ArmPos.side_to_move() == P1, "B3 counter-defence fixture must leave P1 to move");
+	check(b3ArmPos.type(P2, attack) == T4H3, "B3 counter-defence fixture lost opponent T4H3");
+	check(b3ArmPos.type(P1, Square(8, 7)) < T4, "B3 counter-defence fixture should not pre-arm b4Pos");
+	check(b3ArmPos.type(P1, b3ArmSquare) == TNone, "B3 counter-defence square should be a sleepy three (TNone)");
+	const std::vector<Square> b3Defences = genT4H3Defence(b3ArmPos);
+	check(std::find(b3Defences.begin(), b3Defences.end(), b3ArmSquare) != b3Defences.end(),
+		  "T4H3 generator pruned a sleepy-three (B3) counter-defence arming b4Pos");
+	validate_candidate_contract(b3ArmPos, "opponent T4H3 with own B3 counter-defence");
+
+	// Regression 3: when `us` already holds >= T4 at opponent's unique b4Pos=(8,7),
+	// direct T4H3 defence is unnecessary (forced reply at b4Pos counters with T5),
+	// so genT4H3Defence returns empty and root/MovePicker fall back to all candidates.
+	const std::vector<Square> neutralizedSequence{
+		Square(3, 7),  Square(4, 7), Square(8, 8), Square(5, 7), Square(8, 9), Square(6, 7),
+		Square(8, 10), Square(7, 6), Square(0, 0), Square(7, 8), Square(4, 1), Square(8, 11),
+	};
+	Position neutralizedPos(RULE_BOARD_SIZE);
+	for (Square move : neutralizedSequence)
+		neutralizedPos.make_move(move);
+	const Square quietCandidate(1, 0);
+	check(neutralizedPos.side_to_move() == P1, "neutralized T4H3 fixture must leave P1 to move");
+	check(neutralizedPos.type(P2, attack) == T4H3, "neutralized T4H3 fixture lost opponent T4H3");
+	check(neutralizedPos.type(P1, Square(8, 7)) == T4, "neutralized T4H3 fixture did not place own T4 at b4Pos");
+	check(neutralizedPos.cand(quietCandidate) && neutralizedPos.type(P1, quietCandidate) == TNone,
+		  "expected quiet candidate near (0,0) in neutralized T4H3 fixture");
+	check(genT4H3Defence(neutralizedPos).empty(),
+		  "genT4H3Defence must return empty when opponent T4H3 is neutralized by own T4 at b4Pos");
+	const std::vector<Square> neutralizedRoot = genRootMove(neutralizedPos);
+	check(std::find(neutralizedRoot.begin(), neutralizedRoot.end(), quietCandidate) != neutralizedRoot.end(),
+		  "genRootMove failed to fall back to full candidates when T4H3 is neutralized");
+	MovePicker neutralizedTtPicker(P_main, neutralizedPos, nullptr, nullptr, quietCandidate);
+	check(neutralizedTtPicker.nextMove() == quietCandidate,
+		  "MovePicker rejected quiet TT move when opponent T4H3 is neutralized");
+	validate_candidate_contract(neutralizedPos, "opponent T4H3 neutralized by own T4 at b4Pos");
 }
 
 void test_single_t5_cache_contract_and_fallback() {
