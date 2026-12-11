@@ -191,6 +191,15 @@ jobs:
           name: momoku-site
           path: _site
 
+      - name: Ensure Cloudflare Pages project exists
+        if: steps.cf.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages project create ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'momoku' }} --production-branch=master
+
       - name: Publish to Cloudflare Pages
         if: steps.cf.outputs.enabled == 'true'
         uses: cloudflare/wrangler-action@v3
