@@ -136,6 +136,47 @@ def check(engine, weight=None):
             send("isready")
             receive(b"readyok")
 
+            # Single forced defense: cold clock omits score cp; depth search goes deep & warms TT; warm clock reuses TT score.
+            send("ucinewgame")
+            send("isready")
+            receive(b"readyok")
+            send("position startpos moves 0,7 14,0 1,7 14,1 2,7 14,2 3,7")
+            send("go btime 60000 wtime 60000 binc 500 winc 500")
+            cold_infos = []
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info depth "):
+                    cold_infos.append(line.decode().strip())
+                elif line.startswith(b"bestmove "):
+                    if line.strip() != b"bestmove 4,7":
+                        raise AssertionError(f"expected bestmove 4,7 on forced defense, got {line!r}")
+                    break
+            if not cold_infos or " score " in cold_infos[-1] or not cold_infos[-1].startswith("info depth 0 "):
+                raise AssertionError(f"cold clock forced defense must emit scoreless depth 0 info, got {cold_infos!r}")
+
+            send("go depth 5")
+            deep_infos = []
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info depth "):
+                    deep_infos.append(line.decode().strip())
+                elif line.startswith(b"bestmove "):
+                    if line.strip() != b"bestmove 4,7":
+                        raise AssertionError(f"expected bestmove 4,7 on depth 5 forced defense, got {line!r}")
+                    break
+            if not any(ln.startswith("info depth 5 ") and " score cp " in ln for ln in deep_infos):
+                raise AssertionError(f"depth 5 forced defense must search to depth 5 with score, got {deep_infos!r}")
+
+            send("go btime 60000 wtime 60000 binc 500 winc 500")
+            warm_infos = []
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info depth "):
+                    warm_infos.append(line.decode().strip())
+                elif line.startswith(b"bestmove "):
+                    if line.strip() != b"bestmove 4,7":
+                        raise AssertionError(f"expected bestmove 4,7 on warm clock forced defense, got {line!r}")
+                    break
+            if not warm_infos or " score cp " not in warm_infos[-1] or " nodes 0 " not in warm_infos[-1]:
+                raise AssertionError(f"warm clock forced defense must reuse TT score at 0 nodes, got {warm_infos!r}")
+
             # This command waits for the last search before acknowledging isready.
             # A duplicate consumed above otherwise masquerades as the next reply.
             send("ucinewgame")
