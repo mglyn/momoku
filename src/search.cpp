@@ -845,6 +845,15 @@ moves_loop:
 				continue;
 			}
 
+			// Shallow NNUE policy pruning calibrated on tree cutoff telemetry:
+			// quiet non-PV moves below raw logit ~6.75 (d=2) .. 5.25 (d=14) had 0.0% beta-cutoff rate.
+			if (!PvNode && !opT && moveCount > 1 && ss->moveFT[us] < TH3 && mp.hasPolicyScore() && depth <= 14) {
+				const int policyPruneThreshold = static_cast<int>((7.0f - 0.125f * static_cast<float>(depth)) *
+																  static_cast<float>(params.nnuePolicyWeight));
+				if (mp.curMovePolicyScore() < policyPruneThreshold)
+					continue;
+			}
+
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
 			if (trivialMove && depth <= params.trivialPruneDepth)
 				continue;
