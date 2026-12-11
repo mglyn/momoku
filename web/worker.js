@@ -209,21 +209,14 @@ function runSingleThreadAnalyzeSlice() {
 async function executeTask(task) {
   if (!mod) return;
 
-  if (task.kind === "stop") {
-    self.postMessage({ type: "stopped", seq: task.seq });
-    return;
-  }
-
   if (task.kind === "options" || task.kind === "newGame" || task.kind === "loadWeight" || task.kind === "unloadWeight") {
     busyControl = true;
     try {
       if (task.kind === "options") {
         await applyOptions(task.options);
-        self.postMessage({ type: "optionsApplied", seq: task.seq });
       } else if (task.kind === "newGame") {
         sendCmd("ucinewgame");
         await waitForReady();
-        self.postMessage({ type: "newGameDone", seq: task.seq });
       } else if (task.kind === "loadWeight") {
         lastInfoString = null;
         try {
@@ -334,8 +327,6 @@ function scheduleTask(task) {
     if (searching) {
       if (activeTask) activeTask.cancelled = true;
       stopEngineAsync();
-    } else {
-      self.postMessage({ type: "stopped", seq: task.seq });
     }
     return;
   }

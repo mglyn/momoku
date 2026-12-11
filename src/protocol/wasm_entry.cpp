@@ -58,9 +58,20 @@ void emit_to_js(const std::string& line) {
 	// clang-format on
 }
 
+constexpr size_t WASM_MAX_HASH_MB = 512;
+#ifdef __EMSCRIPTEN_PTHREADS__
+#ifdef MOMOKU_WASM_MAX_THREADS
+constexpr size_t WASM_MAX_THREADS = MOMOKU_WASM_MAX_THREADS;
+#else
+constexpr size_t WASM_MAX_THREADS = 4;
+#endif
+#else
+constexpr size_t WASM_MAX_THREADS = 1;
+#endif
+
 UciSession& ensure_session() {
 	if (!gSession)
-		gSession = std::make_unique<UciSession>(emit_to_js);
+		gSession = std::make_unique<UciSession>(emit_to_js, UciSession::Limits{WASM_MAX_HASH_MB, WASM_MAX_THREADS});
 	return *gSession;
 }
 

@@ -46,8 +46,8 @@ set(wasm_link_options
     "-sMAXIMUM_MEMORY=1073741824"
     "-sSTACK_SIZE=4194304"
     "-sFORCE_FILESYSTEM=1"
-    "-sEXPORTED_FUNCTIONS=['_momoku_init','_momoku_command','_momoku_stop','_momoku_has_pthreads','_momoku_isa','_malloc','_free']"
-    "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','FS','UTF8ToString']"
+    "-sEXPORTED_FUNCTIONS=['_momoku_init','_momoku_command','_momoku_stop','_momoku_has_pthreads','_momoku_isa','_free']"
+    "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','UTF8ToString']"
 )
 
 if(MOMOKU_WASM_LTO)
