@@ -779,18 +779,12 @@
   }
 
   function renderCoordLabels() {
-    const top = $("coords-top");
     const bottom = $("coords-bottom");
     const left = $("coords-left");
-    const right = $("coords-right");
     const xLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : COLS[i]));
     const yLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : String(BOARD_SIZE - i)));
-    const xHtml = xLabels.map((c) => `<span>${c}</span>`).join("");
-    const yHtml = yLabels.map((c) => `<span>${c}</span>`).join("");
-    top.innerHTML = xHtml;
-    bottom.innerHTML = xHtml;
-    left.innerHTML = yHtml;
-    right.innerHTML = yHtml;
+    bottom.innerHTML = xLabels.map((c) => `<span>${c}</span>`).join("");
+    left.innerHTML = yLabels.map((r) => `<span>${r}</span>`).join("");
   }
 
   /* ---------- Rendering Board, Overlays, Eval Bar, Multi-PV, Chart, Moves ---------- */

@@ -27,10 +27,9 @@
   --red: #f14c4c;
 
   /* Matte natural wood board harmonized with dark IDE chrome */
-  --wood-1: #cfa062;
-  --wood-2: #bd8b4a;
-  --wood-frame: #3e2b1b;
-  --grid-line: #4d3318;
+  --wood-1: #d4a668;
+  --wood-2: #c29150;
+  --grid-line: #3d2a16;
 
   /* iOS radii */
   --r-panel: 16px;
@@ -292,16 +291,16 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .wdl-d { background: #5a5a60; transition: width 0.22s ease; }
 .wdl-w { background: #e2e2e6; transition: width 0.22s ease; }
 
-/* ---------- 15x15 Wooden Board ---------- */
+/* ---------- 15x15 Frameless Wooden Board ---------- */
 .board-shell {
   position: relative;
   width: min(100%, 588px);
   margin: 0 auto;
-  padding: 22px;
-  background: var(--wood-frame);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  padding: 6px 6px 18px 18px;
+  background: linear-gradient(145deg, var(--wood-1), var(--wood-2));
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34);
   user-select: none;
   touch-action: manipulation;
 }
@@ -309,9 +308,6 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   position: relative;
   width: 100%;
   aspect-ratio: 1;
-  background: linear-gradient(145deg, var(--wood-1), var(--wood-2));
-  border-radius: 4px;
-  box-shadow: inset 0 0 0 1px rgba(45, 27, 10, 0.45);
 }
 .board-svg {
   position: absolute;
@@ -327,38 +323,36 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   grid-template-columns: repeat(15, 1fr);
   grid-template-rows: repeat(15, 1fr);
 }
-.coords-top, .coords-bottom {
+.coords-bottom {
   position: absolute;
-  left: 22px;
-  right: 22px;
-  height: 19px;
+  left: 18px;
+  right: 6px;
+  bottom: 2px;
+  height: 15px;
   display: grid;
   grid-template-columns: repeat(15, 1fr);
   align-items: center;
   text-align: center;
-  font-size: 10.5px;
-  font-weight: 650;
-  color: #d8be98;
+  font-size: 10px;
+  font-weight: 500;
+  color: rgba(24, 16, 8, 0.72);
   pointer-events: none;
 }
-.coords-top { top: 2px; }
-.coords-bottom { bottom: 2px; }
-.coords-left, .coords-right {
+.coords-left {
   position: absolute;
-  top: 22px;
-  bottom: 22px;
-  width: 20px;
+  top: 6px;
+  bottom: 18px;
+  left: 2px;
+  width: 16px;
   display: grid;
   grid-template-rows: repeat(15, 1fr);
   align-items: center;
   text-align: center;
-  font-size: 10.5px;
-  font-weight: 650;
-  color: #d8be98;
+  font-size: 10px;
+  font-weight: 500;
+  color: rgba(24, 16, 8, 0.72);
   pointer-events: none;
 }
-.coords-left { left: 1px; }
-.coords-right { right: 1px; }
 
 .cell {
   position: relative;
@@ -1037,20 +1031,16 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .status-pill { height: 32px; padding: 0 9px; font-size: 0.73rem; }
   .icon-btn { width: 34px; height: 34px; }
 
-  .workspace { padding: 8px; gap: 10px; }
+  .workspace { padding: 6px; gap: 10px; }
   .panel { padding: 10px; border-radius: 14px; }
-  .board-panel { padding: 9px; }
+  .board-panel { padding: 8px; }
 
   .board-shell {
-    padding: 15px;
-    border-radius: 12px;
+    padding: 4px 4px 15px 15px;
+    border-radius: 8px;
   }
-  .coords-top, .coords-bottom { left: 15px; right: 15px; height: 14px; font-size: 9px; }
-  .coords-top { top: 1px; }
-  .coords-bottom { bottom: 1px; }
-  .coords-left, .coords-right { top: 15px; bottom: 15px; width: 14px; font-size: 9px; }
-  .coords-left { left: 0.5px; }
-  .coords-right { right: 0.5px; }
+  .coords-bottom { left: 15px; right: 4px; bottom: 1px; height: 13px; font-size: 9px; }
+  .coords-left { top: 4px; bottom: 15px; left: 1px; width: 14px; font-size: 9px; }
 
   .step-btn { width: 32px; height: 32px; }
   .action-dock { gap: 6px; }
