@@ -21,6 +21,9 @@ NNUE 采用按 ISA 独立的算子后端架构：CMake 按 `MOMOKU_NNUE_ISA` 仅
 | `AVX512` | `backend_avx512.cpp` | `linux-nnue-avx512` / `native` | AVX-512 F/BW/DQ、融合 `starBlockFused`、16-ZMM 常驻 Policy | 无 VNNI 的 AVX-512 CPU |
 | `AVX512VNNI` | `backend_avx512.cpp` | `linux-nnue-avx512vnni` / `native` | 512-bit AVX-512 VNNI (`vpdpbusd`) + VL | Intel Xeon Ice/Sapphire/Granite Rapids、AMD Zen 4/5 |
 | `SCALAR` | `backend_scalar.cpp` | `-DMOMOKU_NNUE_ISA=SCALAR` | 纯 C++20 参考实现与跨后端单测 Oracle | 无 SIMD 环境 / 跨后端真值对照 |
+| `WASM_SIMD` | `backend_wasm.cpp` | Emscripten (`-DMOMOKU_NNUE_ISA=WASM_SIMD`) | 原生 WebAssembly SIMD128 (`-msimd128`)、2-way `starBlock4` + Policy | 浏览器通用 WASM（Chrome/Edge/Firefox/Safari） |
+| `WASM_SIMD_RELAXED` | `backend_wasm.cpp` | Emscripten (`-DMOMOKU_NNUE_ISA=WASM_SIMD_RELAXED`) | WebAssembly Relaxed SIMD (`i32x4.relaxed_dot_i8x16_i7x16_add_s`) | Chrome 114+ / Edge / Firefox 145+ 高速 WASM |
+| `WASM_SCALAR` | `backend_scalar.cpp` | Emscripten (`-DMOMOKU_NNUE_ISA=WASM_SCALAR`) | 纯 C++20 标量兜底 | 无 SIMD 的旧浏览器兜底 |
 | `native` | 自动选择 | `linux-native` / `native` | 按当前宿主机自动探测最高可用 x86-64 后端 | 仅限本机自用，切勿对外分发 |
 
 > Windows 统一使用 MinGW-w64 GCC + Ninja（详见 [构建与运行](BUILD.md)），切勿在 Windows 上使用 `linux-*` 预设。
