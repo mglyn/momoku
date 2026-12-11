@@ -65,10 +65,69 @@ bool remainsCombinedWin(FType type) {
 	return type == TDH3 || type >= T4H3;
 }
 
-template <typename Emit> void collectT4H3Defence(const Position& pos, Emit&& emit) {
+// Find all five-completing empty squares on an opponent L_BLOCK_FOUR line through `attack`.
+// Returns 1 for every standard block four (and >= 2 only for degenerate double-four
+// patterns such as X_XXX_X classified as L_BLOCK_FOUR).
+int findB4CompletionSquares(const Position& pos, Piece opponent, Square attack, int direction, Square out[8]) {
+	const uint64_t code = pos.lineCode(attack, direction);
+	const uint64_t oppCode = static_cast<uint64_t>(opponent) + 1ULL; // C_P1 = 1, C_P2 = 2
+	uint32_t occ = 1U << 4; // `attack` itself sits at the 9-cell window centre (slot 4)
+	for (int bit = 0; bit < 8; ++bit) {
+		const int idx = bit < 4 ? bit : bit + 1;
+		if (((code >> (2 * idx)) & 0b11ULL) == oppCode)
+			occ |= 1U << idx;
+	}
+
+	int count = 0;
+	for (int bit = 0; bit < 8; ++bit) {
+		const int idx = bit < 4 ? bit : bit + 1;
+		if (((code >> (2 * idx)) & 0b11ULL) != C_Empty)
+			continue;
+		const uint32_t m = occ | (1U << idx);
+		if ((m & (m >> 1) & (m >> 2) & (m >> 3) & (m >> 4)) != 0)
+			out[count++] = Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]);
+	}
+	return count;
+}
+
+// Collect our own B3+ counter-defence squares along the 4 lines passing through
+// the opponent's block-four completion square `b4Pos`. Playing any such square
+// arms `b4Pos` into a counter-T4 (>= L_BLOCK_FOUR), so if the opponent executes
+// T4H3, our forced reply at `b4Pos` creates an immediate counter-T5 on tempo.
+template <typename Emit> void collectB3CounterDefences(const Position& pos, Piece us, Square b4Pos, Emit&& emit) {
+	for (int d = 0; d < 4; ++d) {
+		for (int step : {-1, 1}) {
+			for (int dist = 1; dist <= 4; ++dist) {
+				const Square sq(b4Pos._sq + step * dist * Direction4[d]);
+				if (pos.notin(sq))
+					break;
+				const Piece piece = pos[sq];
+				if (piece == us)
+					continue;
+				if (piece == Empty) {
+					if (pos.linePattern(us, sq, d) >= Eval::L_THREE_GAPPED)
+						emit(sq);
+					continue;
+				}
+				break;
+			}
+		}
+	}
+}
+
+// Collect exact defences against opponent T4H3 threats (matching Rapfi's
+// findB4F3Defence contract):
+//  - Returns false if every opponent T4H3 already has a unique five-completing
+//    square `b4Pos` where `us` holds >= T4 (our forced reply at `b4Pos` already
+//    creates a counter-T5, so direct defence is unnecessary and callers fall
+//    back to full candidate generation).
+//  - Otherwise returns true and emits direct defences, B3+ counter-defences
+//    through each `b4Pos`, and own forcing counter-threats (>= T4).
+template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emit) {
 	const Piece us = pos.side_to_move(), opponent = ~us;
 	const StateInfo& state = pos.st();
 	std::bitset<BOARD_SIZE> emitted;
+	bool hasUnneutralizedT4H3 = false;
 
 	auto append = [&](Square square) {
 		assert(!pos.notin(square) && pos[square] == Empty);
@@ -84,12 +143,33 @@ template <typename Emit> void collectT4H3Defence(const Position& pos, Emit&& emi
 			if (pos[attack] != Empty || pos.type(opponent, attack) != T4H3)
 				continue;
 
+			std::array<Eval::LinePattern, 4> patterns{};
+			int b4Dir = -1;
+			Square b4Squares[8]{};
+			int b4Count = 0;
+			for (int direction = 0; direction < 4; ++direction) {
+				patterns[direction] = pos.linePattern(opponent, attack, direction);
+				if (Eval::lineThreat(patterns[direction]) == T4) {
+					b4Dir = direction;
+					b4Count = findB4CompletionSquares(pos, opponent, attack, direction, b4Squares);
+				}
+			}
+
+			// If we already hold >= T4 at the opponent's unique five-completing
+			// square, our forced reply counters with a T5 on tempo, neutralizing
+			// this T4H3 without requiring direct defence.
+			if (b4Count == 1 && pos.type(us, b4Squares[0]) >= T4)
+				continue;
+
+			hasUnneutralizedT4H3 = true;
+
 			// Occupying the attack square always prevents the combined threat.
 			append(attack);
 
-			std::array<Eval::LinePattern, 4> patterns{};
-			for (int direction = 0; direction < 4; ++direction)
-				patterns[direction] = pos.linePattern(opponent, attack, direction);
+			// Any own B3+ move along the 4 lines through `b4Pos` arms `b4Pos`
+			// into a counter-T4 (covering B3, TH3, and TDH3 refutations).
+			if (b4Count == 1)
+				collectB3CounterDefences(pos, us, b4Squares[0], append);
 
 			for (int direction = 0; direction < 4; ++direction) {
 				const FType lineType = Eval::lineThreat(patterns[direction]);
@@ -109,24 +189,35 @@ template <typename Emit> void collectT4H3Defence(const Position& pos, Emit&& emi
 					if (mask & (1U << bit))
 						append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));
 				}
+				if (direction == b4Dir) {
+					for (int i = 0; i < b4Count; ++i)
+						append(b4Squares[i]);
+				}
 			}
 		}
 	}
 
+	if (!hasUnneutralizedT4H3)
+		return false;
+
 	// A forcing counter-threat can answer on tempo and must not be pruned by
 	// the direct-defence generator. This matches Momoku's VCF move contract.
-	for (int x = state.range.x1; x <= state.range.x2; ++x) {
-		for (int y = state.range.y1; y <= state.range.y2; ++y) {
-			const Square square(x, y);
-			if (pos[square] == Empty && pos.type(us, square) >= T4)
-				append(square);
+	if (state.cntT[T4][us] || state.cntT[T4H3][us] || state.cntT[TH4][us] || state.cntT[T5][us]) {
+		for (int x = state.range.x1; x <= state.range.x2; ++x) {
+			for (int y = state.range.y1; y <= state.range.y2; ++y) {
+				const Square square(x, y);
+				if (pos[square] == Empty && pos.type(us, square) >= T4)
+					append(square);
+			}
 		}
 	}
+	return true;
 }
 
 bool isT4H3Defence(const Position& pos, Square move) {
 	bool found = false;
-	collectT4H3Defence(pos, [&](Square square) { found = found || square == move; });
+	if (!collectT4H3Defence(pos, [&](Square square) { found = found || square == move; }))
+		return true;
 	return found;
 }
 
@@ -312,27 +403,28 @@ void MovePicker::genMove() {
 		}
 	}
 
-	else if (st.cntT[T4H3][op]) {
-		const bool useNnue = shouldUseNnuePolicy();
-		collectT4H3Defence(pos, [&](Square square) {
-			if (square != ttMove)
-				*end++ = useNnue ? ExtMove(square) : ExtMove(square, scorePolicy(pos, us, square, params));
-		});
-	}
-
 	else {
 		const bool useNnue = shouldUseNnuePolicy();
-		const uint16_t* cols = pos.candCols();
-		if (st.range.x1 <= st.range.x2 && st.range.y1 <= st.range.y2) {
-			const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
-			for (int x = st.range.x1; x <= st.range.x2; ++x) {
-				uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
-				while (bits) {
-					const int y = std::countr_zero(bits);
-					bits &= bits - 1;
-					const Square sq(x, y);
-					if (sq != ttMove)
-						*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
+		bool restrictedT4H3 = false;
+		if (st.cntT[T4H3][op]) {
+			restrictedT4H3 = collectT4H3Defence(pos, [&](Square square) {
+				if (square != ttMove)
+					*end++ = useNnue ? ExtMove(square) : ExtMove(square, scorePolicy(pos, us, square, params));
+			});
+		}
+		if (!restrictedT4H3) {
+			const uint16_t* cols = pos.candCols();
+			if (st.range.x1 <= st.range.x2 && st.range.y1 <= st.range.y2) {
+				const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
+				for (int x = st.range.x1; x <= st.range.x2; ++x) {
+					uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
+					while (bits) {
+						const int y = std::countr_zero(bits);
+						bits &= bits - 1;
+						const Square sq(x, y);
+						if (sq != ttMove)
+							*end++ = useNnue ? ExtMove(sq) : ExtMove(sq, scorePolicy(pos, us, sq, params));
+					}
 				}
 			}
 		}
@@ -474,15 +566,16 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		}
 	}
 
-	else if (st.cntT[T4H3][op]) {
-		collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
-	}
-
 	else {
-		for (int i = st.range.x1; i <= st.range.x2; i++) {
-			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty)
-					moves.push_back(sq);
+		bool restrictedT4H3 = false;
+		if (st.cntT[T4H3][op])
+			restrictedT4H3 = collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
+		if (!restrictedT4H3) {
+			for (int i = st.range.x1; i <= st.range.x2; i++) {
+				for (int j = st.range.y1; j <= st.range.y2; j++) {
+					if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty)
+						moves.push_back(sq);
+				}
 			}
 		}
 	}
@@ -492,7 +585,9 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 
 std::vector<Square> genT4H3Defence(const Position& pos) {
 	std::vector<Square> moves;
-	if (hasT4H3DefenceObligation(pos))
-		collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
+	if (hasT4H3DefenceObligation(pos)) {
+		if (!collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); }))
+			moves.clear();
+	}
 	return moves;
 }
