@@ -141,6 +141,42 @@ class EngineTestAccess {
 		return {result, nodes};
 	}
 
+	static Value search_and_read_tt_eval(Engine& engine, const std::vector<Square>& moves, Value parentEval,
+										 Depth depth) {
+		engine.search_clear();
+		Value storedEval = VALUE_ZERO;
+		engine.threads.run_on_thread(0, [&] {
+			Position position(RULE_BOARD_SIZE);
+			for (Square move : moves)
+				position.make_move(move);
+
+			constexpr int STACK_PREFIX = 7;
+			constexpr int STACK_SUFFIX = 2;
+			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			std::array<std::array<Square, MAX_PLY + 1>, MAX_PLY + STACK_SUFFIX> pvTable{};
+			Stack* ss = stack.data() + STACK_PREFIX;
+			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
+				(ss + ply)->ply = ply;
+				(ss + ply)->pv = pvTable[ply].data();
+			}
+			ss->staticEval = parentEval;
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->params = SearchParams{};
+			worker->limits = LimitsType{};
+			worker->main_manager()->callsCnt = 512;
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
+			(void)worker->search(NonPV, position, ss + 1, -1, 0, depth, false);
+
+			auto [hit, data, writer] = engine.tt.probe(position.key());
+			(void)writer;
+			storedEval = hit ? data.eval : VALUE_ZERO;
+		});
+		engine.threads.wait_on_thread(0);
+		return storedEval;
+	}
+
 	static bool tt_hits(Engine& engine, Key key) {
 		auto [hit, data, writer] = engine.tt.probe(key);
 		(void)data;
@@ -1550,6 +1586,16 @@ void test_opt_defense_countermove_ordering() {
 	}
 }
 
+void test_opt_does_not_pollute_tt_eval(SearchHarness& harness) {
+	// P1 has an open three (7,7)-(7,9), so P2 faces opTH4 (opT == true, opT5 == false).
+	// Search must not write -parentEval into TTEntry.eval.
+	const std::vector<Square> opTh4Pos{
+		Square(7, 7), Square(1, 1), Square(7, 8), Square(1, 2), Square(7, 9),
+	};
+	const Value stored = EngineTestAccess::search_and_read_tt_eval(harness.raw_engine(), opTh4Pos, -1234, 2);
+	check(stored == VALUE_NONE, "opT node must store VALUE_NONE rather than parent-negated proxy eval in TT");
+}
+
 void test_tt_cutoff_contracts() {
 	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
 		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
@@ -1919,6 +1965,7 @@ int main(int argc, char** argv) {
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
 		run_test("opt_defense_countermove_ordering", test_opt_defense_countermove_ordering);
+		run_test("opt_does_not_pollute_tt_eval", [&] { test_opt_does_not_pollute_tt_eval(harness); });
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
