@@ -444,8 +444,8 @@ void UciSession::print_eval() const {
 		float wdl[3] = {0.5f, 0.0f, 0.5f};
 		cp = Nnue::evaluate(pos, wdl);
 		w = std::clamp(static_cast<int>(std::lround(wdl[0] * 1000.0f)), 0, 1000);
-		d = std::clamp(static_cast<int>(std::lround(wdl[1] * 1000.0f)), 0, 1000);
-		l = std::max(0, 1000 - w - d);
+		d = std::clamp(static_cast<int>(std::lround(wdl[1] * 1000.0f)), 0, 1000 - w);
+		l = 1000 - w - d;
 	} else {
 		cp = pos.side_to_move() == P1 ? pos.st().valueP1 : -pos.st().valueP1;
 		const double prob = 1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 200.0));

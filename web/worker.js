@@ -143,10 +143,13 @@ function handleEngineLine(line) {
   if (line.startsWith("bestmove ")) {
     const finishedTask = activeTask;
     const wasCancelled = Boolean(finishedTask && finishedTask.cancelled);
+    const hasMoreSlices = Boolean(
+      stSliceTask && finishedTask === stSliceTask && !wasCancelled && stSliceTask.idx < stSliceTask.depths.length
+    );
     searching = false;
     activeTask = null;
 
-    if (finishedTask && !wasCancelled) {
+    if (finishedTask && !wasCancelled && !hasMoreSlices) {
       const move = line.split(/\s+/)[1] || "none";
       if (finishedTask.kind === "play") {
         self.postMessage({ type: "aiMove", seq: finishedTask.seq, move, line });
@@ -155,7 +158,9 @@ function handleEngineLine(line) {
       }
     }
 
-    drainTasks();
+    if (!hasMoreSlices || controlQueue.length > 0 || pendingSearchTask) {
+      drainTasks();
+    }
     return;
   }
 
@@ -196,12 +201,18 @@ function runSingleThreadAnalyzeSlice() {
   sendCmd(`go depth ${depth}`);
   searching = false;
 
-  if (!task.cancelled && task.idx < task.depths.length) {
+  if (
+    !task.cancelled &&
+    stSliceTask === task &&
+    task.idx < task.depths.length &&
+    controlQueue.length === 0 &&
+    !pendingSearchTask
+  ) {
     stSliceTimer = setTimeout(() => {
       stSliceTimer = null;
       runSingleThreadAnalyzeSlice();
     }, 0);
-  } else {
+  } else if (stSliceTask === task) {
     stSliceTask = null;
   }
 }
@@ -231,6 +242,10 @@ async function executeTask(task) {
           }
         } catch (err) {
           self.postMessage({ type: "weightLoaded", ok: false, name: task.name, error: String(err) });
+        } finally {
+          try {
+            mod.FS.unlink("/weights.bin.lz4");
+          } catch {}
         }
       } else if (task.kind === "unloadWeight") {
         sendCmd("setoption name NNUEFile value <internal>");
