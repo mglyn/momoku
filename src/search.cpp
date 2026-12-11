@@ -399,8 +399,14 @@ void Worker::iterative_deepening() {
 	Stack* ss = stack + STACK_PREFIX;
 
 	const Value rootStaticEval = staticEval(rootPos, params);
-	for (int i = 1; i <= 2; ++i)
-		(ss - i)->staticEval = rootStaticEval;
+	Value prevPlyStaticEval = VALUE_NONE;
+	if (rootPos.cntMove() >= 1) {
+		Position prevPos = rootPos;
+		prevPos.undo();
+		prevPlyStaticEval = staticEval(prevPos, params);
+	}
+	(ss - 1)->staticEval = prevPlyStaticEval;
+	(ss - 2)->staticEval = rootStaticEval;
 
 	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
@@ -738,7 +744,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Step 5. Static evaluation of the position
 	if (opT) {
 		// Skip early pruning when in check
-		ss->staticEval = eval = -(ss - 1)->staticEval;
+		ss->staticEval = eval = is_valid((ss - 1)->staticEval) ? -(ss - 1)->staticEval : staticEval(pos, params);
 		if (opT5)
 			goto moves_loop;
 	} else if (ttHit) {
@@ -772,7 +778,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Allow pruning even when a TT move exists, tightening the margin when improving
 	// and adding a safety buffer when a TT move is present.
 	{
-		const bool improving = !opT && ss->staticEval > (ss - 2)->staticEval;
+		const bool improving = !opT && is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
@@ -828,7 +834,7 @@ moves_loop:
 		int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
 		int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
 		bool dispersed = disus > params.dispersedDistance && disop > params.dispersedDistance;
-		bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
+		bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 
 		// pruning at shallow depth
 		if (!rootNode && !is_loss(bestValue) && nnuePruning != 2) {
