@@ -4417,12 +4417,7 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     cand_opts = sanitize_and_validate_threads(parse_kv_pairs(args.cand_opt), args.threads, "--cand-opt")
     reject_nnue_file_in_opts(base_opts, "--base-opt")
     reject_nnue_file_in_opts(cand_opts, "--cand-opt")
-    draw_adj = None if args.no_draw_adjudication else {
-        "min_ply": args.draw_min_ply,
-        "consec_plies": args.draw_consec_plies,
-        "max_cp": args.draw_max_cp,
-        "max_ply": args.draw_max_ply,
-    }
+    draw_adj = mt.resolve_draw_adjudication(args)
     payload = {
         "kind": "sprt",
         "name": args.name,
@@ -4485,12 +4480,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         p["commit"] = p_commit
         p["allowed_sha256"] = p_allowed
         participants.append(p)
-    draw_adj = None if args.no_draw_adjudication else {
-        "min_ply": args.draw_min_ply,
-        "consec_plies": args.draw_consec_plies,
-        "max_cp": args.draw_max_cp,
-        "max_ply": args.draw_max_ply,
-    }
+    draw_adj = mt.resolve_draw_adjudication(args)
     payload = {
         "kind": "tournament",
         "name": args.name,
@@ -4681,6 +4671,8 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--draw-consec-plies", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["consec_plies"])
     p.add_argument("--draw-max-cp", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["max_cp"])
     p.add_argument("--draw-max-ply", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["max_ply"])
+    p.add_argument("--draw-grace-cp", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["grace_cp"])
+    p.add_argument("--draw-grace-max-ply", type=int, default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:

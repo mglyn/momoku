@@ -836,11 +836,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 MATE_SCORE_THRESHOLD = 30000  # |cp| at or above this is a proven win/loss (VALUE_MATE - ply)
 MOVETIME_SOFT_LIMIT_S = 2.0  # movetime overrun guard: max(2 s, 3 x movetime)
-DEFAULT_DRAW_ADJUDICATION: dict[str, int] = {
+LEGACY_DEFAULT_DRAW_ADJUDICATION: dict[str, int] = {
     "min_ply": 100,     # earliest total ply where score-based draw adjudication may trigger
     "consec_plies": 8,  # consecutive exact-bound engine plies with |score| <= max_cp
     "max_cp": 20,       # maximum absolute centipawn score for score-based draw adjudication
-    "max_ply": 140,     # hard ply cap to avoid playing out dead 225-stone draws
+    "max_ply": 140,     # soft ply cap to avoid playing out dead 225-stone draws
+}
+DEFAULT_DRAW_ADJUDICATION: dict[str, int] = {
+    **LEGACY_DEFAULT_DRAW_ADJUDICATION,
+    "grace_cp": 300,       # defer ply-cap draw when confirmed |score| >= grace_cp
+    "grace_max_ply": 180,  # hard ply ceiling for non-mate grace deferral (proven mate defers to 225)
 }
 DRAW_ADJUDICATION_ENDS = ("draw_adjudicated_score", "draw_adjudicated_ply")
 
@@ -850,8 +855,11 @@ def normalize_draw_adjudication(raw: dict[str, Any] | None) -> dict[str, int] | 
         return None
     if not isinstance(raw, dict):
         raise ValueError("draw_adjudication must be a dict or None")
-    cfg = {}
-    for name in DEFAULT_DRAW_ADJUDICATION:
+    unknown = sorted(set(raw) - set(DEFAULT_DRAW_ADJUDICATION))
+    if unknown:
+        raise ValueError(f"unknown draw_adjudication keys: {unknown}")
+    cfg: dict[str, int] = {}
+    for name in LEGACY_DEFAULT_DRAW_ADJUDICATION:
         value = raw.get(name)
         if type(value) is not int:
             raise ValueError(f"draw_adjudication.{name} must be an integer")
@@ -860,18 +868,37 @@ def normalize_draw_adjudication(raw: dict[str, Any] | None) -> dict[str, int] | 
         raise ValueError(f"invalid draw adjudication parameters: {cfg}")
     if cfg["max_ply"] < cfg["min_ply"] or cfg["max_ply"] > 225:
         raise ValueError(f"draw max_ply must satisfy min_ply <= max_ply <= 225: {cfg}")
+    if "grace_cp" in raw or "grace_max_ply" in raw:
+        for name in ("grace_cp", "grace_max_ply"):
+            value = raw.get(name)
+            if type(value) is not int:
+                raise ValueError(f"draw_adjudication.{name} must be an integer")
+            cfg[name] = value
+        if cfg["grace_cp"] < 0:
+            raise ValueError(f"draw grace_cp must be >= 0: {cfg}")
+        if cfg["grace_max_ply"] < cfg["max_ply"] or cfg["grace_max_ply"] > 225:
+            raise ValueError(f"draw grace_max_ply must satisfy max_ply <= grace_max_ply <= 225: {cfg}")
     return cfg
 
 
 def resolve_draw_adjudication(args: argparse.Namespace) -> dict[str, int] | None:
     if getattr(args, "no_draw_adjudication", False):
         return None
+    max_ply = getattr(args, "draw_max_ply", DEFAULT_DRAW_ADJUDICATION["max_ply"])
+    raw_grace_max = getattr(args, "draw_grace_max_ply", None)
+    grace_max_ply = (
+        min(225, max(DEFAULT_DRAW_ADJUDICATION["grace_max_ply"], max_ply + 40))
+        if raw_grace_max is None
+        else raw_grace_max
+    )
     return normalize_draw_adjudication(
         {
             "min_ply": getattr(args, "draw_min_ply", DEFAULT_DRAW_ADJUDICATION["min_ply"]),
             "consec_plies": getattr(args, "draw_consec_plies", DEFAULT_DRAW_ADJUDICATION["consec_plies"]),
             "max_cp": getattr(args, "draw_max_cp", DEFAULT_DRAW_ADJUDICATION["max_cp"]),
-            "max_ply": getattr(args, "draw_max_ply", DEFAULT_DRAW_ADJUDICATION["max_ply"]),
+            "max_ply": max_ply,
+            "grace_cp": getattr(args, "draw_grace_cp", DEFAULT_DRAW_ADJUDICATION["grace_cp"]),
+            "grace_max_ply": grace_max_ply,
         }
     )
 
@@ -883,10 +910,36 @@ def format_draw_adjudication(raw: dict[str, Any] | None) -> str:
         return f"invalid ({exc})"
     if draw_adj is None:
         return "disabled (play to 225 plies)"
-    return (
+    base = (
         f"ply >= {draw_adj['min_ply']} & {draw_adj['consec_plies']} consec plies "
-        f"|score| <= {draw_adj['max_cp']} cp, hard cap {draw_adj['max_ply']} plies"
+        f"|score| <= {draw_adj['max_cp']} cp"
     )
+    grace_max = draw_adj.get("grace_max_ply", draw_adj["max_ply"])
+    grace_cp = draw_adj.get("grace_cp", 0)
+    if "grace_max_ply" in draw_adj and grace_max > draw_adj["max_ply"]:
+        if grace_cp > 0:
+            return f"{base}, cap {draw_adj['max_ply']} plies (grace to {grace_max} if |cp| >= {grace_cp}, mate to 225)"
+        return f"{base}, cap {draw_adj['max_ply']} plies (mate grace to 225)"
+    return f"{base}, hard cap {draw_adj['max_ply']} plies"
+
+
+def draw_decisive_tier(score: int | None, bound: str | None, grace_cp: int) -> int:
+    """Classify a move's confirmed decisiveness for ply-cap deferral: 0=none, 1=high-eval, 2=proven-mate."""
+    if score is None or type(score) is not int:
+        return 0
+    if bound is None:
+        confirmed = abs(score)
+    elif bound == "l" and score > 0:
+        confirmed = score
+    elif bound == "u" and score < 0:
+        confirmed = -score
+    else:
+        confirmed = 0
+    if confirmed >= MATE_SCORE_THRESHOLD:
+        return 2
+    if grace_cp > 0 and confirmed >= grace_cp:
+        return 1
+    return 0
 
 
 def step_draw_adjudication(
@@ -895,19 +948,33 @@ def step_draw_adjudication(
     bound: str | None,
     draw_run: int,
     draw_adj: dict[str, int] | None,
-) -> tuple[int, str | None]:
-    """Updates consecutive draw-score streak and returns (new_run, end_reason_or_None)."""
+    prev_decisive: int = 0,
+) -> tuple[int, int, str | None]:
+    """Update consecutive draw-score streak & decisive tier; return (new_run, cur_decisive, end_reason_or_None)."""
     if draw_adj is None or total_plies >= 225:
-        return 0, None
+        return 0, 0, None
     if score is not None and bound is None and abs(score) <= draw_adj["max_cp"]:
         draw_run += 1
     else:
         draw_run = 0
+    grace_max_ply = draw_adj.get("grace_max_ply", draw_adj["max_ply"])
+    grace_cp = draw_adj.get("grace_cp", 0)
+    grace_enabled = "grace_max_ply" in draw_adj and grace_max_ply > draw_adj["max_ply"]
+    cur_decisive = draw_decisive_tier(score, bound, grace_cp) if grace_enabled else 0
     if total_plies >= draw_adj["min_ply"] and draw_run >= draw_adj["consec_plies"]:
-        return draw_run, "draw_adjudicated_score"
+        return draw_run, cur_decisive, "draw_adjudicated_score"
     if total_plies >= draw_adj["max_ply"]:
-        return draw_run, "draw_adjudicated_ply"
-    return draw_run, None
+        if not grace_enabled:
+            return draw_run, cur_decisive, "draw_adjudicated_ply"
+        active_tier = max(cur_decisive, prev_decisive)
+        # Proven mate: always allow play to finish (up to board_full at 225).
+        if active_tier >= 2:
+            return draw_run, cur_decisive, None
+        # Decisive non-mate advantage (>= grace_cp): defer up to grace_max_ply.
+        if active_tier >= 1 and total_plies < grace_max_ply:
+            return draw_run, cur_decisive, None
+        return draw_run, cur_decisive, "draw_adjudicated_ply"
+    return draw_run, cur_decisive, None
 
 
 def movetime_limit_s(movetime_ms: int) -> float:
@@ -1002,7 +1069,7 @@ def play_single_game(
         moves = list(opening_moves)
         occupied = set(moves)
         winner: str | None = None
-        draw_run, end_reason = step_draw_adjudication(len(moves), None, None, 0, draw_adj)
+        draw_run, prev_decisive, end_reason = step_draw_adjudication(len(moves), None, None, 0, draw_adj, 0)
         search_log: list[dict[str, Any]] = []
         forfeit: dict[str, Any] | None = None
         base_ms, inc_ms = tc_ms if tc_ms else (0.0, 0.0)
@@ -1077,7 +1144,9 @@ def play_single_game(
                 winner = side
                 end_reason = "five"
                 break
-            draw_run, end_reason = step_draw_adjudication(len(moves), info["score"], info["bound"], draw_run, draw_adj)
+            draw_run, prev_decisive, end_reason = step_draw_adjudication(
+                len(moves), info["score"], info["bound"], draw_run, draw_adj, prev_decisive
+            )
 
         if forfeit is not None:
             winner = "white" if forfeit["side"] == "black" else "black"
@@ -1771,7 +1840,7 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
     try:
         raw = report.get("draw_adjudication")
         draw_adj = normalize_draw_adjudication(raw)
-        if raw is not None and raw != DEFAULT_DRAW_ADJUDICATION:
+        if raw is not None and draw_adj not in (DEFAULT_DRAW_ADJUDICATION, LEGACY_DEFAULT_DRAW_ADJUDICATION):
             errors.append("non-standard draw adjudication")
         if book_matches and draw_adj is not None:
             load_match_openings(book, draw_adj)
@@ -2143,7 +2212,9 @@ def rejudge_game(
     if draw_adj is not None:
         if len(opening_moves) > draw_adj["max_ply"]:
             problems.append(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
-        draw_run, adj_trigger_end = step_draw_adjudication(len(opening_moves), None, None, 0, draw_adj)
+        draw_run, prev_decisive, adj_trigger_end = step_draw_adjudication(
+            len(opening_moves), None, None, 0, draw_adj, 0
+        )
         if adj_trigger_end is not None:
             adj_trigger_ply = len(opening_moves)
         search = game.get("search")
@@ -2168,8 +2239,8 @@ def rejudge_game(
                 # A five-in-a-row on the final move wins before draw adjudication is checked.
                 if adj_trigger_end is not None or (winner is not None and total_plies == len(raw)):
                     break
-                draw_run, trigger = step_draw_adjudication(
-                    total_plies, entry["score"], entry["bound"], draw_run, draw_adj
+                draw_run, prev_decisive, trigger = step_draw_adjudication(
+                    total_plies, entry["score"], entry["bound"], draw_run, draw_adj, prev_decisive
                 )
                 if trigger is not None:
                     adj_trigger_ply = total_plies
@@ -3285,6 +3356,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 draw_consec_plies=getattr(args, "draw_consec_plies", DEFAULT_DRAW_ADJUDICATION["consec_plies"]),
                 draw_max_cp=getattr(args, "draw_max_cp", DEFAULT_DRAW_ADJUDICATION["max_cp"]),
                 draw_max_ply=getattr(args, "draw_max_ply", DEFAULT_DRAW_ADJUDICATION["max_ply"]),
+                draw_grace_cp=getattr(args, "draw_grace_cp", DEFAULT_DRAW_ADJUDICATION["grace_cp"]),
+                draw_grace_max_ply=getattr(args, "draw_grace_max_ply", None),
                 output=str(match_dir),
             )
             cmd_match(match_args)
@@ -3681,7 +3754,26 @@ def build_parser() -> argparse.ArgumentParser:
             "--draw-max-ply",
             type=int,
             default=DEFAULT_DRAW_ADJUDICATION["max_ply"],
-            help=f"Hard ply cap for draw adjudication (default: {DEFAULT_DRAW_ADJUDICATION['max_ply']})",
+            help=f"Soft ply cap for non-decisive draw adjudication (default: {DEFAULT_DRAW_ADJUDICATION['max_ply']})",
+        )
+        parser.add_argument(
+            "--draw-grace-cp",
+            type=int,
+            default=DEFAULT_DRAW_ADJUDICATION["grace_cp"],
+            help=(
+                "Defer ply-cap draw when confirmed |score| >= this cp threshold up to --draw-grace-max-ply "
+                f"(default: {DEFAULT_DRAW_ADJUDICATION['grace_cp']}; 0 disables non-mate eval grace)"
+            ),
+        )
+        parser.add_argument(
+            "--draw-grace-max-ply",
+            type=int,
+            default=None,
+            help=(
+                "Hard ply ceiling for non-mate decisive grace deferral "
+                f"(default: max({DEFAULT_DRAW_ADJUDICATION['grace_max_ply']}, --draw-max-ply); "
+                "set equal to --draw-max-ply to disable all ply-cap grace)"
+            ),
         )
 
     pm.add_argument("--live-report", action="store_true", help="Refresh HTML in a separate process during play")
