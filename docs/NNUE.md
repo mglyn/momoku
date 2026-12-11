@@ -195,5 +195,4 @@ objdump -d -C ./build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release
 - **NNZ 4 字节零块跳过（`value_l1`/`l2`/`policy_l2`）与 `oldCb == newCb` 射线跳过**：实测 Mix9SVQ 激活值中全零 4B 块仅占 5%–9.9%，且落子后单线编码命中 `oldCb == newCb` 比例为 0.0%，分支开销直接抵消计算节省。
 - **非 VNNI `AVX2` / `SSE4.1` 启用 4-way `starBlock4`**：受限于 16 个 XMM/YMM 寄存器与非 VNNI 乘加中间临时量，4-way 会触发严重栈溢出，实测 `AVX2 -4.68%`、`SSE4.1 -8.43%`（因此 `AVX2` 仅保留 2-way、`SSE4.1` 保持单路）。
 - **`commit` 引入 `cellsBuf[25]` 二次收集 + `mapSum` 4-ahead 预取**：额外缓冲读写和预取指令增加前端压力，实测 `AVX512VNNI -1.12%`。
-- **25-bit `groupMask` 扁平化 `commit` 循环**：增加掩码位扫描分支与寻址复杂度，实测 `AVX2 -0.76%`、`SSE4.1 -1.32%`。
 - **`evaluatePolicy` 局部小改（LUT + `MaxAccRegs=24` + `batch8/2` + `_MM_TRANSPOSE4_PS`）**：在默认配置（`NNUEPolicyMinDepth = 1`）的 `bench 20` 实测中，`evaluatePolicy` 仅在展开候选着法的内部节点调用，整体耗时占比仍显著低于高频的增量累加器与 `evaluateValue`，全套叠加仅 `+0.63%–+1.08%`，未达到单 PR `+1.5%` 门槛且增加维护复杂度。
