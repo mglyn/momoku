@@ -645,6 +645,39 @@ class TestMomokuTune(unittest.TestCase):
         }
         self.assertEqual(mt.detect_game_anomalies(g_forfeit), [])
 
+        # 6. format_anomaly_event guards missing / non-int / bool prev_cp on phantom_win (no TypeError)
+        for bad_cp in (None, "31980", True):
+            txt = mt.format_anomaly_event(
+                {
+                    "kind": "phantom_win",
+                    "severity": "high",
+                    "opening_id": "op-x",
+                    "engine": "cand",
+                    "side": "black",
+                    "prev_ply": 11,
+                    "move": "7,7",
+                    "prev_cp": bad_cp,
+                    "end": "draw_adjudicated_score",
+                    "winner": None,
+                }
+            )
+            self.assertIn("claimed ?", txt)
+        ok_txt = mt.format_anomaly_event(
+            {
+                "kind": "phantom_win",
+                "severity": "high",
+                "opening_id": "op-x",
+                "engine": "cand",
+                "side": "black",
+                "prev_ply": 11,
+                "move": "7,7",
+                "prev_cp": 31980,
+                "end": "draw_adjudicated_score",
+                "winner": None,
+            }
+        )
+        self.assertIn("claimed +31980", ok_txt)
+
     def test_match_anomaly_tracker_statistical_warnings_and_html_markdown(self):
         import dataclasses
 
@@ -724,7 +757,7 @@ class TestMomokuTune(unittest.TestCase):
         self.assertIn("cand: 3, base: 0", codes["mate_flip"]["detail"])
         self.assertIn("asymmetric_blunders", codes)
         self.assertIn("opening_fast_five", codes)
-        self.assertIn("op-fast", codes["opening_fast_five"]["openings"])
+        self.assertIn("op-fast", [o["opening_id"] for o in codes["opening_fast_five"]["openings"]])
         self.assertIn("color_asymmetry", codes)
         self.assertIn("high_draw_ply_cap", codes)
         self.assertEqual(summary["high_count"], 2)
@@ -783,6 +816,7 @@ class TestMomokuTune(unittest.TestCase):
             self.assertIn("仅看异常", html)
             self.assertIn('"anomalies":', html)
             self.assertIn('"anom":2', html)
+            self.assertIn("e.prev_ply ?? e.ply", html)
 
 
 if __name__ == "__main__":

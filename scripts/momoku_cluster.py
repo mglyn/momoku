@@ -963,10 +963,20 @@ def analyze_cluster_job_anomalies(
                 }
             )
     elif engine_high_counts:
-        vals = sorted(engine_high_counts.values())
-        med = vals[len(vals) // 2] if len(vals) >= 3 else 0
-        top_eng, top_cnt = max(engine_high_counts.items(), key=lambda kv: kv[1])
-        if top_cnt >= 4 and top_cnt >= max(4, med * 2):
+        all_labels = [str(p["label"]) for p in participants]
+        for lbl in engine_high_counts:
+            if lbl not in all_labels:
+                all_labels.append(lbl)
+        ranked = sorted(
+            ((engine_high_counts.get(lbl, 0), lbl) for lbl in all_labels),
+            key=lambda x: (-x[0], x[1]),
+        )
+        top_cnt, top_eng = ranked[0]
+        second_cnt = ranked[1][0] if len(ranked) >= 2 else 0
+        vals = sorted(c for c, _ in ranked)
+        mid_i = len(vals) // 2
+        med = float(vals[mid_i]) if len(vals) % 2 == 1 else (vals[mid_i - 1] + vals[mid_i]) / 2.0
+        if top_cnt >= 4 and top_cnt >= second_cnt + 3 and top_cnt >= max(4.0, med * 2.0):
             warnings.append(
                 {
                     "code": "asymmetric_blunders",
@@ -2520,7 +2530,16 @@ class ClusterStore:
                 if job["status"] == "draining":
                     new_status = self._finalize_draining_if_ready_locked(job_id, now)
                 elif accepted > 0 and job_active:
-                    new_status = self._recompute_tournament_locked(job_id, cfg, now)
+                    batch_has_anom = any(
+                        isinstance(r, dict) and bool(r.get("anomalies")) for r in results
+                    )
+                    new_status = self._recompute_tournament_locked(
+                        job_id,
+                        cfg,
+                        now,
+                        prev_summary=json.loads(job["summary_json"]),
+                        batch_has_anom=batch_has_anom,
+                    )
 
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "job_status": new_status}
 
@@ -2646,7 +2665,15 @@ class ClusterStore:
         )
         return "running"
 
-    def _recompute_tournament_locked(self, job_id: str, cfg: dict[str, Any], now: float) -> str:
+    def _recompute_tournament_locked(
+        self,
+        job_id: str,
+        cfg: dict[str, Any],
+        now: float,
+        *,
+        prev_summary: dict[str, Any] | None = None,
+        batch_has_anom: bool = False,
+    ) -> str:
         participants = cfg["participants"]
         matchup_defs = cfg["matchups"]
         agg: dict[int, dict[str, Any]] = {}
@@ -2673,13 +2700,22 @@ class ClusterStore:
         ).fetchall()
         total = len(rows)
         done = 0
-        done_rows = []
+        parsed_done_rows: list[dict[str, Any]] = []
         for r in rows:
             if r["state"] != "done":
                 continue
             done += 1
-            done_rows.append(r)
             res = json.loads(r["result_json"])
+            parsed_done_rows.append(
+                {
+                    "task_idx": r["task_idx"],
+                    "matchup_id": r["matchup_id"],
+                    "pair_idx": r["pair_idx"],
+                    "opening_id": r["opening_id"],
+                    "opening_moves_json": r["opening_moves_json"],
+                    "result_json": res,
+                }
+            )
             m = agg[int(r["matchup_id"])]
             m["pairs"] += 1
             m["games"] += 2
@@ -2701,9 +2737,16 @@ class ClusterStore:
 
         rankings = compute_bradley_terry(participants, matchups_out)
         summary: dict[str, Any] = {"rankings": rankings, "matchups": matchups_out}
-        anoms = analyze_cluster_job_anomalies("tournament", cfg, summary, done_rows)
-        summary["anomaly_summary"] = {"high": anoms["high_count"], "warn": anoms["warn_count"]}
         finished = total > 0 and done >= total
+        prev_anom = prev_summary.get("anomaly_summary") if isinstance(prev_summary, dict) else None
+        prev_checked = int(prev_summary.get("anomaly_checked_done", 0)) if isinstance(prev_summary, dict) else 0
+        if finished or batch_has_anom or prev_anom is None or (done // 50) > (prev_checked // 50):
+            anoms = analyze_cluster_job_anomalies("tournament", cfg, summary, parsed_done_rows)
+            summary["anomaly_summary"] = {"high": anoms["high_count"], "warn": anoms["warn_count"]}
+            summary["anomaly_checked_done"] = done
+        else:
+            summary["anomaly_summary"] = dict(prev_anom)
+            summary["anomaly_checked_done"] = prev_checked
         if finished:
             in_flight, unreconciled = self._count_unreconciled_leases_locked(job_id)
             if in_flight > 0 or unreconciled > 0:
@@ -2732,8 +2775,9 @@ class ClusterStore:
     ) -> list[dict[str, Any]]:
         by_w: dict[str, dict[str, Any]] = {}
         for r in rows:
-            res = json.loads(r["result_json"])
-            if res.get("fault"):
+            rj = r["result_json"]
+            res = json.loads(rj) if isinstance(rj, str) else rj
+            if not isinstance(res, dict) or res.get("fault"):
                 continue
             wid = str(res.get("worker_id") or "unknown")
             b = by_w.setdefault(
@@ -2938,8 +2982,20 @@ class ClusterStore:
                 "FROM tasks WHERE job_id=? AND state='done'",
                 (job_id,),
             ).fetchall()
+            parsed_done_rows = [
+                {
+                    "task_idx": r["task_idx"],
+                    "matchup_id": r["matchup_id"],
+                    "pair_idx": r["pair_idx"],
+                    "opening_id": r["opening_id"],
+                    "opening_moves_json": r["opening_moves_json"],
+                    "result_json": json.loads(r["result_json"]),
+                }
+                for r in done_rows
+                if r["result_json"]
+            ]
             anomalies = analyze_cluster_job_anomalies(
-                str(j["kind"]), cfg, sm, done_rows, worker_names=w_names
+                str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
             )
             out: dict[str, Any] = {
                 "job_id": job_id,
@@ -2957,7 +3013,7 @@ class ClusterStore:
                 "started_at": utc_iso(j["started_at"]) if j["started_at"] else None,
                 "finished_at": utc_iso(j["finished_at"]) if j["finished_at"] else None,
                 "config": cfg,
-                "worker_breakdown": self._worker_breakdown_from_rows(done_rows, w_names),
+                "worker_breakdown": self._worker_breakdown_from_rows(parsed_done_rows, w_names),
                 "anomalies": anomalies,
                 "anomaly_summary": {"high": anomalies["high_count"], "warn": anomalies["warn_count"]},
             }
