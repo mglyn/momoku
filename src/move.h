@@ -19,6 +19,7 @@
 #ifndef MOVE
 #define MOVE
 
+#include <type_traits>
 #include <vector>
 
 #include "common.h"
@@ -52,8 +53,33 @@ class MovePicker {
 	int stage;
 	bool hasPolicy;
 	int16_t curScore;
-	ExtMove moves[MAX_MOVE];
-	ExtMove *cur, *end;
+	int curIdx;
+	int endIdx;
+
+	// Structure-of-Arrays without default zero-initialization:
+	//   1) Previously, `ExtMove` default-initialized every slot (`sq = NONE`, `val = 0`),
+	//      forcing a 1,808 B `rep stos` zero-fill on every search/qsearch entry even on
+	//      TT cutoffs, RFP cutoffs, stand-pat exits, and forced opT5 replies.
+	//   2) Packing `int16_t` scores contiguously (2 B/move vs 8 B/move) lets the compiler
+	//      auto-vectorize max selection over `moveVals`.
+	// Only entries in `[curIdx, endIdx)` are valid.
+	static_assert(std::is_trivially_default_constructible_v<Square>,
+				  "Square must remain trivially default-constructible to avoid per-node zero-fill");
+	alignas(32) int16_t moveVals[MAX_MOVE];
+	Square moveSqs[MAX_MOVE];
+
+	static int16_t clampMoveScore(int score) {
+		return static_cast<int16_t>(std::clamp(score, -30000, 30000));
+	}
+	void pushMove(Square sq, int16_t val = 0) {
+		moveSqs[endIdx] = sq;
+		moveVals[endIdx++] = val;
+	}
+	// Used only when `extraScore()` will immediately overwrite `moveVals` (NNUE policy path).
+	void pushUnscoredMove(Square sq) {
+		moveSqs[endIdx++] = sq;
+	}
+	Square popBestMove(int16_t* outScore = nullptr);
 
 	bool shouldUseNnuePolicy() const;
 	void genMove();
