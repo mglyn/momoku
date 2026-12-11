@@ -12,14 +12,7 @@ on:
       - "docs/assets/momoku.png"
       - ".github/workflows/wasm.yml"
   pull_request:
-    paths:
-      - "src/**"
-      - "CMakeLists.txt"
-      - "cmake/**"
-      - "third_party/**"
-      - "web/**"
-      - "docs/assets/momoku.png"
-      - ".github/workflows/wasm.yml"
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -27,12 +20,15 @@ permissions:
   pages: write
   id-token: write
 
+# Keep Pages deployments serialized on push/dispatch; isolate PR runs per PR so
+# removing all-builds cancels an in-progress PR build cleanly.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('wasm-pr-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-wasm:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all-builds')
     name: Build & Smoke-Test WASM
     runs-on: ubuntu-24.04
     steps:
