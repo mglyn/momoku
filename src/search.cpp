@@ -99,8 +99,9 @@ inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int m
 	return lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f);
 }
 
-Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
+Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int policyScore,
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							int histScore) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
 	const auto& logTbl = lmr_log_table();
@@ -108,11 +109,14 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	const float logM = logTbl[std::clamp(moveCount, 1, 255)];
 	const float r2d = 0.45f * logD * logM;
 
-	const float scaledScore =
-		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
+	const float invW = 0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight));
+	const float scaledPolicy = static_cast<float>(policyScore) * invW;
+	const float histAdj =
+		std::clamp(params.historyLmrScale * 0.01f * static_cast<float>(histScore) * invW, -2.0f, 2.0f);
 	const float baseBias = params.policyLmrBias * 0.01f - 1.44f;
 	const float maxPly = params.policyLmrMax * 0.01f + 0.35f * r2d;
-	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
+	const float rPly =
+		std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledPolicy - histAdj, 0.0f, maxPly);
 
 	Depth policyReduction = static_cast<Depth>(roundNonNegativeToInt(2.0f * rPly));
 	if (ttPv)
@@ -824,18 +828,17 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At non-PV nodes we check for an early TT cutoff
 	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
-		// Update move heuristics for ttMove
-		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) < TH3) {
-
-			int bonus = statBonus(depth, params);
-
-			const int ttDelta = ttData.value >= beta ? bonus : -bonus;
-			mainHistory[us][ttData.move][HIST_QUIET] << ttDelta;
-			if (st.move != Square::NONE)
-				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
-			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
-				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+		// Update move heuristics for ttMove on fail-high only (avoid penalizing BOUND_EXACT / fail-low TT moves)
+		if (ttData.value >= beta && !is_decisive(ttData.value) && ttData.move.is_ok() && pos[ttData.move] == Empty) {
+			const bool isThreat = pos.type(us, ttData.move) >= TH3;
+			if (isThreat || !opT5) {
+				const int bonus = statBonus(depth, params);
+				mainHistory[us][ttData.move][isThreat ? HIST_THREAT : HIST_QUIET] << bonus;
+				if (st.move != Square::NONE)
+					cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << bonus;
+				if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+					cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << bonus;
+			}
 		}
 
 		return ttData.value;
@@ -1014,9 +1017,11 @@ moves_loop:
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = ss->moveFT[us] >= TH3;
+			const int rawPolicyScore = mp.curMovePolicyScore();
+			const int moveHistScore = mp.curMoveScore() - rawPolicyScore;
 			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, rawPolicyScore, ss->ttPv,
+									  cutNode, improving || opT, givesThreat, params, moveHistScore);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
@@ -1133,7 +1138,8 @@ moves_loop:
 	// we update the stats of searched moves.
 	else if (bestMove) {
 
-		int bonus = statBonus(depth, params);
+		const int bonus = statBonus(depth, params);
+		const int malus = std::max(1, bonus * params.historyMalusPct / 100);
 
 		const int prev1Idx = st.move != Square::NONE ? st.move.moveIndex() : -1;
 		const int prev2Idx =
@@ -1155,15 +1161,15 @@ moves_loop:
 			updateCont(bestMove, bonus);
 			// Decrease stats for all the other played non-best quiet moves
 			for (Square sq : quietsSearched) {
-				mainHistory[us][sq][HIST_QUIET] << -bonus;
-				updateCont(sq, -bonus);
+				mainHistory[us][sq][HIST_QUIET] << -malus;
+				updateCont(sq, -malus);
 			}
 		}
 
 		// Decrease stats for all the other played non-best attack moves
 		for (Square sq : threatsSearched) {
-			mainHistory[us][sq][HIST_THREAT] << -bonus;
-			updateCont(sq, -bonus);
+			mainHistory[us][sq][HIST_THREAT] << -malus;
+			updateCont(sq, -malus);
 		}
 
 		// Update counter move history keyed by opponent's last move
