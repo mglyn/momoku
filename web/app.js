@@ -279,7 +279,7 @@
     if (!msg) return;
 
     if (msg.type === "status") {
-      $("badge-wasm").innerHTML = `<span class="dot"></span>${esc(msg.text)}`;
+      $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>${esc(msg.text)}</span>`;
       return;
     }
 
@@ -289,8 +289,7 @@
     }
 
     if (msg.type === "error") {
-      $("badge-wasm").className = "badge badge-err";
-      $("badge-wasm").innerHTML = `<span class="dot"></span>引擎错误`;
+      $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
       appendLog("[ERROR] " + msg.error);
       showToast(msg.error);
       return;
@@ -304,28 +303,34 @@
       state.maxThreads = msg.maxThreads;
 
       const isRelaxed = msg.variant.includes("relaxed");
-      const simdTag = isRelaxed ? "WASM Relaxed-SIMD" : msg.variant.includes("simd128") ? "WASM SIMD128" : "WASM 标量";
+      const simdShort = isRelaxed ? "Relaxed-SIMD" : msg.variant.includes("simd128") ? "SIMD128" : "Scalar";
       const label = msg.hasPthreads
-        ? `${simdTag} · 多线程 (≤${msg.maxThreads}核)`
-        : `${simdTag} · 单线程`;
-      $("badge-wasm").className = "badge badge-ok";
-      $("badge-wasm").innerHTML = `<span class="dot"></span>${label}`;
+        ? `${simdShort} · ≤${msg.maxThreads}核`
+        : `${simdShort} · 单核`;
+      $("badge-wasm").innerHTML = `<span class="dot dot-ok"></span><span>${label}</span>`;
 
-      // Populate thread selector
-      const sel = $("opt-threads");
-      sel.innerHTML = "";
-      for (let t = 1; t <= state.maxThreads; t++) {
-        const opt = document.createElement("option");
-        opt.value = String(t);
-        opt.textContent = `${t} 线程`;
-        sel.appendChild(opt);
+      const diagEl = $("diag-runtime");
+      if (diagEl) {
+        diagEl.textContent = `${msg.variant} | ${msg.isa} | pthreads=${msg.hasPthreads ? "on" : "off"} | hw=${msg.hardwareConcurrency || "?"}`;
       }
-      sel.disabled = !state.hasPthreads;
+
+      // Populate thread pill group
+      const grp = $("opt-threads-group");
+      grp.innerHTML = "";
+      for (let t = 1; t <= state.maxThreads; t++) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.val = String(t);
+        b.textContent = `${t} 核`;
+        if (t === state.threads) b.classList.add("on");
+        b.disabled = !state.hasPthreads;
+        grp.appendChild(b);
+      }
       $("threads-hint").textContent = state.hasPthreads
         ? `(${msg.hardwareConcurrency} 核可用)`
         : msg.crossOriginIsolated
         ? "(单线程变体)"
-        : "(无 SAB)";
+        : "(需 HTTPS + COOP/COEP)";
 
       appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
       initWeightAutoLoad().then(() => {
@@ -339,16 +344,16 @@
       if (msg.ok) {
         state.nnueLoaded = true;
         state.nnueName = msg.name;
-        $("badge-nnue").className = "badge badge-ok";
-        $("badge-nnue").innerHTML = `<span class="dot"></span>Mix9SVQ NNUE`;
+        $("badge-nnue").className = "status-pill pill-ok";
+        $("badge-nnue").innerHTML = `<span class="dot"></span><span>NNUE</span>`;
         const mb = (msg.bytes / (1024 * 1024)).toFixed(2);
         $("weight-status").innerHTML = `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
         showToast("Mix9SVQ NNUE 权重加载完成");
         triggerEngineForPosition();
       } else {
         state.nnueLoaded = false;
-        $("badge-nnue").className = "badge badge-err";
-        $("badge-nnue").innerHTML = `<span class="dot"></span>权重加载失败`;
+        $("badge-nnue").className = "status-pill pill-err";
+        $("badge-nnue").innerHTML = `<span class="dot"></span><span>权重失败</span>`;
         $("weight-status").textContent = `权重加载失败：${msg.error}`;
         showToast(`权重加载失败：${msg.error}`);
       }
@@ -358,9 +363,9 @@
     if (msg.type === "weightUnloaded") {
       state.nnueLoaded = false;
       state.nnueName = "";
-      $("badge-nnue").className = "badge badge-warn";
-      $("badge-nnue").innerHTML = `<span class="dot"></span>经典评估`;
-      $("weight-status").textContent = "当前使用内置经典评估（可拖入 .bin.lz4 启用 NNUE）";
+      $("badge-nnue").className = "status-pill pill-warn";
+      $("badge-nnue").innerHTML = `<span class="dot"></span><span>经典</span>`;
+      $("weight-status").textContent = "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
       showToast("已切换为内置经典评估");
       triggerEngineForPosition();
       return;
@@ -704,14 +709,16 @@
     triggerEngineForPosition();
   }
 
+  const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+  const ICON_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+
   function setMode(mode, keepAnalyzing = false) {
     state.mode = mode;
     if (mode === "analyze" && !keepAnalyzing) {
       state.analyzing = true;
     }
     document.querySelectorAll("#mode-seg button").forEach((btn) => {
-      const on = btn.dataset.mode === mode;
-      btn.className = on ? "on" : "ghost";
+      btn.classList.toggle("on", btn.dataset.mode === mode);
     });
     updateAnalyzeButton();
     triggerEngineForPosition();
@@ -720,12 +727,17 @@
   function updateAnalyzeButton() {
     const btn = $("btn-toggle-analyze");
     if (state.mode !== "analyze") {
-      btn.classList.add("hidden");
+      btn.className = "ios-tile";
+      btn.innerHTML = `${ICON_PLAY}<span>转分析</span>`;
       return;
     }
-    btn.classList.remove("hidden");
-    btn.textContent = state.analyzing ? "⏸ 暂停分析" : "▶ 开始分析";
-    btn.className = state.analyzing ? "warn sm" : "ok sm";
+    if (state.analyzing) {
+      btn.className = "ios-tile tile-active";
+      btn.innerHTML = `${ICON_PAUSE}<span>分析中</span>`;
+    } else {
+      btn.className = "ios-tile";
+      btn.innerHTML = `${ICON_PLAY}<span>开始分析</span>`;
+    }
   }
 
   /* ---------- Static SVG grid + edge coordinate labels ---------- */
@@ -928,8 +940,8 @@
     $("b-range").value = String(state.ply);
     $("b-ply").textContent = `${state.ply} / ${lineLen}`;
     $("turn-hint").textContent = outcome
-      ? "对局已结束"
-      : `轮到 ${isBlackTurn() ? "黑方" : "白方"}（第 ${state.ply + 1} 手）`;
+      ? "已终局"
+      : `${isBlackTurn() ? "黑走" : "白走"} · #${state.ply + 1}`;
   }
 
   function renderEvalBar() {
@@ -967,8 +979,8 @@
     $("bar-b").style.width = `${bPct.toFixed(1)}%`;
     $("bar-d").style.width = `${dPct.toFixed(1)}%`;
     $("bar-w").style.width = `${wPct.toFixed(1)}%`;
-    $("wdl-black").textContent = `黑 ${(bPct + dPct / 2).toFixed(1)}%`;
-    $("wdl-white").textContent = `白 ${(wPct + dPct / 2).toFixed(1)}%`;
+    $("wdl-black").textContent = `${(bPct + dPct / 2).toFixed(1)}%`;
+    $("wdl-white").textContent = `${(wPct + dPct / 2).toFixed(1)}%`;
 
     const scoreEl = $("eval-score");
     scoreEl.textContent = displayCp == null ? "—" : formatScoreLong(displayCp, stmIsBlack);
@@ -990,7 +1002,7 @@
     const tbody = $("pv-tbody");
     const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="hint" style="text-align:center;padding:14px">等待引擎搜索结果…</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">等待引擎搜索结果…</td></tr>';
       return;
     }
 
@@ -1044,7 +1056,7 @@
       if (state.scoresByKey.has(key)) {
         const cp = state.scoresByKey.get(key);
         const y = cp / (Math.abs(cp) + 600);
-        pts.push([p, y, p % 2 === 1 ? "#81dfb0" : "#93c5fd"]);
+        pts.push([p, y, p % 2 === 1 ? "#4ec9b0" : "#9cdcfe"]);
       }
     }
 
@@ -1077,14 +1089,14 @@
       s += `<text x="${X(v)}" y="${H - 6}" text-anchor="middle">${v}</text>`;
     }
     s += `<line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}"/>`;
-    s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="#475569" stroke-width="1.2"/>`;
+    s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="#46464a" stroke-width="1.2"/>`;
     if (pts.length >= 2) {
-      s += `<polyline points="${pts.map((p) => `${X(p[0])},${Y(p[1])}`).join(" ")}" fill="none" stroke="#60a5fa" stroke-width="2"/>`;
+      s += `<polyline points="${pts.map((p) => `${X(p[0])},${Y(p[1])}`).join(" ")}" fill="none" stroke="#3794ff" stroke-width="2"/>`;
     }
     for (const p of pts) {
       s += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.8" fill="${p[2]}"/>`;
     }
-    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="#e24e32" stroke-width="1.6"/>`;
+    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="#f14c4c" stroke-width="1.6"/>`;
     s += "</svg>";
     el.innerHTML = s;
     el.style.cursor = "pointer";
@@ -1135,7 +1147,7 @@
     if (state.playTimer) {
       clearInterval(state.playTimer);
       state.playTimer = null;
-      $("b-play").textContent = "▶";
+      $("b-play").innerHTML = ICON_PLAY;
     }
   }
   function toggleAutoPlay() {
@@ -1143,7 +1155,7 @@
     const len = activeLine().length;
     if (len === 0) return;
     if (state.ply >= len) state.ply = 0;
-    $("b-play").textContent = "⏸";
+    $("b-play").innerHTML = ICON_PAUSE;
     state.playTimer = setInterval(() => {
       if (state.ply >= activeLine().length) return stopAutoPlay();
       goToPly(state.ply + 1);
@@ -1255,50 +1267,105 @@
       renderAll();
     };
 
-    $("t-num").onchange = (e) => { state.showNumbers = e.target.checked; renderBoard(); };
-    $("t-cand").onchange = (e) => { state.showCand = e.target.checked; renderBoard(); };
-    $("t-score-mode").onchange = (e) => { state.showWinMode = e.target.checked; renderBoard(); };
-    $("t-policy").onchange = (e) => { state.showPolicy = e.target.checked; renderBoard(); };
-    $("t-pv").onchange = (e) => { state.showTopPv = e.target.checked; renderBoard(); };
-    $("t-coord").onchange = (e) => {
-      state.useRawCoords = e.target.checked;
+    // Display overlay iOS icon toggle tiles
+    const bindToggleTile = (id, key, onChange) => {
+      const el = $(id);
+      el.onclick = () => {
+        state[key] = !state[key];
+        el.classList.toggle("active", state[key]);
+        el.setAttribute("aria-pressed", String(state[key]));
+        onChange();
+      };
+    };
+    bindToggleTile("t-num", "showNumbers", renderBoard);
+    bindToggleTile("t-cand", "showCand", renderBoard);
+    bindToggleTile("t-score-mode", "showWinMode", renderBoard);
+    bindToggleTile("t-policy", "showPolicy", renderBoard);
+    bindToggleTile("t-pv", "showTopPv", renderBoard);
+    bindToggleTile("t-coord", "useRawCoords", () => {
       renderCoordLabels();
       renderAll();
+    });
+
+    // Level 2 sub-tabs (Display / Score Curve / Move List)
+    document.querySelectorAll("#sub-tabs button[data-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll("#sub-tabs button[data-tab]").forEach((b) => {
+          b.classList.toggle("on", b === btn);
+        });
+        ["display", "chart", "moves"].forEach((name) => {
+          $(`tab-${name}`).classList.toggle("hidden", name !== target);
+        });
+        if (target === "chart") renderScoreChart();
+      };
+    });
+
+    // Level 3 Settings Sheet / Drawer
+    const openSheet = (expandImport = false) => {
+      $("sheet-backdrop").classList.remove("hidden");
+      $("settings-sheet").classList.remove("hidden");
+      if (expandImport) {
+        const sec = $("sec-import");
+        sec.open = true;
+        setTimeout(() => $("moves-input").focus(), 40);
+      }
     };
+    const closeSheet = () => {
+      $("sheet-backdrop").classList.add("hidden");
+      $("settings-sheet").classList.add("hidden");
+    };
+    $("btn-open-settings").onclick = () => openSheet(false);
+    $("badge-nnue").onclick = () => openSheet(false);
+    $("btn-open-import").onclick = () => openSheet(true);
+    $("btn-close-settings").onclick = closeSheet;
+    $("sheet-backdrop").onclick = closeSheet;
 
     document.querySelectorAll("#mode-seg button").forEach((btn) => {
       btn.onclick = () => setMode(btn.dataset.mode);
     });
 
     $("btn-toggle-analyze").onclick = () => {
+      if (state.mode !== "analyze") {
+        setMode("analyze", false);
+        return;
+      }
       state.analyzing = !state.analyzing;
       updateAnalyzeButton();
       triggerEngineForPosition();
     };
 
-    $("opt-multipv").onchange = (e) => {
-      state.multiPV = Number(e.target.value);
-      triggerEngineForPosition();
-    };
-    $("opt-movetime").onchange = (e) => {
-      state.movetime = Number(e.target.value);
-    };
-    $("opt-maxdepth").onchange = (e) => {
-      state.maxDepth = Number(e.target.value);
-      triggerEngineForPosition();
-    };
-    $("opt-threads").onchange = (e) => {
-      state.threads = Number(e.target.value);
-      worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
-      triggerEngineForPosition();
-    };
-    $("opt-hash").onchange = (e) => {
-      state.hash = Number(e.target.value);
-      worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
-      triggerEngineForPosition();
-    };
-    $("opt-swap1").onchange = (e) => {
-      state.swap1 = e.target.checked;
+    // Level 3 Pill Selectors (event delegation handles dynamic thread buttons too)
+    document.querySelectorAll(".pill-group[data-opt]").forEach((group) => {
+      group.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-val]");
+        if (!btn || btn.disabled) return;
+        const opt = group.dataset.opt;
+        const val = Number(btn.dataset.val);
+        group.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === btn));
+        if (opt === "multipv") {
+          state.multiPV = val;
+          triggerEngineForPosition();
+        } else if (opt === "movetime") {
+          state.movetime = val;
+        } else if (opt === "maxdepth") {
+          state.maxDepth = val;
+          triggerEngineForPosition();
+        } else if (opt === "threads") {
+          state.threads = val;
+          worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
+          triggerEngineForPosition();
+        } else if (opt === "hash") {
+          state.hash = val;
+          worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
+          triggerEngineForPosition();
+        }
+      });
+    });
+
+    $("opt-swap1").onclick = () => {
+      state.swap1 = !state.swap1;
+      $("opt-swap1").setAttribute("aria-checked", String(state.swap1));
       worker.postMessage({ type: "options", seq: ++state.seq, options: { swap1: state.swap1 } });
       renderBoard();
     };
@@ -1331,7 +1398,10 @@
     };
 
     // Import / Export / Share
-    $("btn-import").onclick = () => importMovesText($("moves-input").value);
+    $("btn-import").onclick = () => {
+      importMovesText($("moves-input").value);
+      closeSheet();
+    };
     $("btn-copy-std").onclick = async () => {
       const text = currentMoves().map(([x, y]) => toStdCoord(x, y)).join(" ");
       await navigator.clipboard?.writeText(text).catch(() => {});
@@ -1351,8 +1421,10 @@
     };
     $("btn-toggle-log").onclick = () => {
       const el = $("engine-log");
+      const opening = el.classList.contains("hidden");
       el.classList.toggle("hidden");
-      if (!el.classList.contains("hidden")) {
+      $("btn-toggle-log").textContent = opening ? "收起原始日志" : "展开原始日志";
+      if (opening) {
         el.textContent = state.logs.join("\n");
         el.scrollTop = el.scrollHeight;
       }
@@ -1360,6 +1432,10 @@
 
     // Keyboard navigation
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeSheet();
+        return;
+      }
       const tag = e.target?.tagName;
       if (tag === "TEXTAREA" || (tag === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "range")) return;
       const map = {

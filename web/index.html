@@ -3,39 +3,50 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Momoku Calculator · 在线五子棋 AI 分析与对弈</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Momoku · 五子棋 AI 分析与对弈</title>
   <link rel="icon" type="image/png" href="./assets/momoku.png">
   <link rel="stylesheet" href="./style.css">
   <!-- Enable Cross-Origin Isolation on static hosts (GitHub Pages) for multi-threaded WASM -->
   <script src="./coi-serviceworker.js"></script>
 </head>
 <body>
-<header>
+
+<!-- Compact Top Bar -->
+<header class="topbar">
   <div class="brand">
     <img class="brand-logo" src="./assets/momoku.png" alt="Momoku" onerror="this.style.display='none'">
-    <div>
-      <small>MOMOKU · 15×15 FREESTYLE GOMOKU · WEBASSEMBLY</small>
-      <h1>Momoku Calculator</h1>
+    <div class="brand-text">
+      <h1>Momoku</h1>
+      <small id="badge-wasm" class="status-sub"><span class="dot dot-info"></span><span>初始化引擎…</span></small>
     </div>
   </div>
-  <div class="hdr-right">
-    <span id="badge-wasm" class="badge badge-info"><span class="dot"></span>初始化 WASM…</span>
-    <span id="badge-nnue" class="badge badge-warn"><span class="dot"></span>经典评估</span>
-    <button id="btn-share" class="ghost sm" type="button" title="复制带当前局面的分享链接">分享局面</button>
-    <a class="badge badge-info" href="https://github.com/mglyn/momoku" target="_blank" rel="noopener">GitHub</a>
+  <div class="topbar-actions">
+    <button id="badge-nnue" class="status-pill pill-warn" type="button" title="查看或切换 NNUE 权重">
+      <span class="dot"></span><span>经典</span>
+    </button>
+    <button id="btn-share" class="icon-btn" type="button" title="复制局面链接" aria-label="分享局面">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+    </button>
+    <button id="btn-open-settings" class="icon-btn" type="button" title="引擎设置与棋谱工具" aria-label="设置">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </button>
   </div>
 </header>
 
-<main>
-  <!-- Left Column: Eval Bar + Wooden 15x15 Board + Controls -->
-  <div class="col">
-    <section class="card">
+<main class="workspace">
+  <!-- LEVEL 1: Primary Stage (Eval + 15x15 Board + Big iOS Action Tiles + Mode) -->
+  <section class="stage-col">
+    <div class="panel board-panel">
+      <!-- Compact Evaluation Bar -->
       <div class="eval-bar-wrap">
         <div class="eval-meta">
-          <span id="wdl-black">黑 50.0%</span>
-          <span id="eval-score" class="eval-score">0</span>
-          <span id="wdl-white">白 50.0%</span>
+          <span class="side-label"><i class="mini-stone b"></i><span id="wdl-black">50.0%</span></span>
+          <span class="eval-center">
+            <span id="eval-score" class="eval-score">0</span>
+            <span id="turn-hint" class="turn-chip">黑走 · #1</span>
+          </span>
+          <span class="side-label"><span id="wdl-white">50.0%</span><i class="mini-stone w"></i></span>
         </div>
         <div class="wdl-bar" title="黑胜 / 和棋 / 白胜 概率估计">
           <div id="bar-b" class="wdl-b" style="width:50%"></div>
@@ -44,6 +55,7 @@
         </div>
       </div>
 
+      <!-- 15x15 Board -->
       <div class="board-shell">
         <div id="coords-top" class="coords-top"></div>
         <div id="coords-bottom" class="coords-bottom"></div>
@@ -55,185 +67,283 @@
         </div>
       </div>
 
+      <!-- Contextual State Banners (hidden unless triggered) -->
       <div id="banner-win" class="banner banner-win hidden"></div>
       <div id="banner-branch" class="banner banner-branch hidden">
         <span id="branch-text">当前处于变着分支</span>
-        <div class="field-row">
-          <button id="btn-branch-promote" class="sm ok" type="button">设为主线</button>
-          <button id="btn-branch-back" class="sm ghost" type="button">回到主线</button>
+        <div class="banner-actions">
+          <button id="btn-branch-promote" class="ios-pill pill-ok" type="button">设为主线</button>
+          <button id="btn-branch-back" class="ios-pill" type="button">回主线</button>
         </div>
       </div>
       <div id="banner-swap" class="banner banner-info hidden">
-        <span>Swap1 一手交换：白方可选择交换先后手</span>
-        <button id="btn-do-swap" class="sm warn" type="button">AI 决定是否交换</button>
+        <span>Swap1 一手交换</span>
+        <button id="btn-do-swap" class="ios-pill pill-accent" type="button">AI 决定交换</button>
       </div>
 
-      <div class="board-controls">
-        <button id="b-first" class="ghost" type="button" title="空盘 (Home)">«</button>
-        <button id="b-prev" class="ghost" type="button" title="上一手 (←)">‹</button>
-        <button id="b-play" class="ghost" type="button" title="自动播放 (Space)">▶</button>
-        <button id="b-next" class="ghost" type="button" title="下一手 (→)">›</button>
-        <button id="b-last" class="ghost" type="button" title="末手 (End)">»</button>
-        <input id="b-range" type="range" min="0" max="0" value="0">
-        <span id="b-ply" class="hint mono">0 / 0</span>
+      <!-- Replay Scrubber -->
+      <div class="replay-strip">
+        <button id="b-first" class="step-btn" type="button" title="空盘 (Home)" aria-label="空盘">
+          <svg viewBox="0 0 24 24"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></svg>
+        </button>
+        <button id="b-prev" class="step-btn" type="button" title="上一手 (←)" aria-label="上一手">
+          <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <button id="b-play" class="step-btn" type="button" title="自动播放 (Space)" aria-label="自动播放">
+          <svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        </button>
+        <button id="b-next" class="step-btn" type="button" title="下一手 (→)" aria-label="下一手">
+          <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+        <button id="b-last" class="step-btn" type="button" title="末手 (End)" aria-label="末手">
+          <svg viewBox="0 0 24 24"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>
+        </button>
+        <input id="b-range" type="range" min="0" max="0" value="0" aria-label="棋局手数进度">
+        <span id="b-ply" class="ply-counter mono">0 / 0</span>
       </div>
 
-      <div class="board-controls" style="margin-top:8px">
-        <button id="btn-undo" class="ghost sm" type="button">悔棋</button>
-        <button id="btn-new" class="danger sm" type="button">新对局</button>
-        <button id="btn-ai-now" class="ok sm" type="button">AI 立即落子</button>
-        <button id="btn-best-play" class="ghost sm" type="button">落最佳推荐点</button>
-        <span id="turn-hint" class="hint" style="margin-left:auto">轮到 黑方</span>
+      <!-- Primary iOS Large Action Tiles (Icon + Short Label) -->
+      <div class="action-dock">
+        <button id="btn-undo" class="ios-tile" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+          <span>悔棋</span>
+        </button>
+        <button id="btn-ai-now" class="ios-tile tile-primary" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span>AI 落子</span>
+        </button>
+        <button id="btn-toggle-analyze" class="ios-tile tile-active" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          <span>分析中</span>
+        </button>
+        <button id="btn-new" class="ios-tile tile-danger" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          <span>新对局</span>
+        </button>
       </div>
 
-      <div class="toggles">
-        <label><input id="t-num" type="checkbox" checked>手数</label>
-        <label><input id="t-cand" type="checkbox" checked>候选分标注</label>
-        <label><input id="t-score-mode" type="checkbox">显示胜率%</label>
-        <label><input id="t-policy" type="checkbox">策略热力图</label>
-        <label><input id="t-pv" type="checkbox">显示 #1 PV</label>
-        <label><input id="t-coord" type="checkbox">0,0 坐标</label>
-      </div>
-    </section>
-  </div>
-
-  <!-- Right Column: Controls, Multi-PV, Score Chart, Weights & SGF/Coords -->
-  <div class="col">
-    <!-- Mode & Engine Settings -->
-    <section class="card">
-      <div class="card-head">
-        <h2>对局与引擎控制</h2>
-        <div class="field-row">
-          <button id="btn-toggle-analyze" class="ok sm" type="button">⏸ 暂停分析</button>
-        </div>
-      </div>
-      <div class="seg" id="mode-seg">
+      <!-- Mode Segmented Control -->
+      <div class="ios-seg mode-seg" id="mode-seg" role="tablist" aria-label="对局模式">
         <button type="button" class="on" data-mode="analyze">自由分析</button>
-        <button type="button" class="ghost" data-mode="play-black">人机 (执黑)</button>
-        <button type="button" class="ghost" data-mode="play-white">人机 (执白)</button>
-        <button type="button" class="ghost" data-mode="ai-vs-ai">AI 互搏</button>
+        <button type="button" data-mode="play-black">执黑对弈</button>
+        <button type="button" data-mode="play-white">执白对弈</button>
+        <button type="button" data-mode="ai-vs-ai">AI 互搏</button>
       </div>
-      <div class="form-grid">
-        <label class="field">
-          Multi-PV 候选数
-          <select id="opt-multipv">
-            <option value="1">1 条主变化</option>
-            <option value="3">Top 3 候选</option>
-            <option value="5" selected>Top 5 候选</option>
-            <option value="8">Top 8 候选</option>
-          </select>
-        </label>
-        <label class="field">
-          AI 落子时限（对弈模式）
-          <select id="opt-movetime">
-            <option value="500">0.5 秒/步（极速）</option>
-            <option value="1000" selected>1.0 秒/步（标准）</option>
-            <option value="2500">2.5 秒/步（强力）</option>
-            <option value="5000">5.0 秒/步（深度）</option>
-          </select>
-        </label>
-        <label class="field">
-          分析深度上限
-          <select id="opt-maxdepth">
-            <option value="0" selected>无限加深</option>
-            <option value="10">Depth 10</option>
-            <option value="14">Depth 14</option>
-            <option value="18">Depth 18</option>
-            <option value="24">Depth 24</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>线程数 <span id="threads-hint"></span></span>
-          <select id="opt-threads">
-            <option value="1" selected>1 线程</option>
-          </select>
-        </label>
-        <label class="field">
-          置换表 Hash
-          <select id="opt-hash">
-            <option value="16">16 MB</option>
-            <option value="32" selected>32 MB</option>
-            <option value="64">64 MB</option>
-            <option value="128">128 MB</option>
-          </select>
-        </label>
-        <label class="field" style="justify-content:flex-end">
-          <span class="field-row" style="color:var(--text);padding-bottom:4px">
-            <input id="opt-swap1" type="checkbox"> 启用 Swap1 一手交换
-          </span>
-        </label>
-      </div>
-    </section>
+    </div>
+  </section>
 
-    <!-- Live Telemetry + Multi-PV Table -->
-    <section class="card">
-      <div class="card-head">
-        <h2>实时搜索与 Multi-PV <small id="search-state">就绪</small></h2>
-        <small class="hint">悬停行预览 PV · 点击行直接落子</small>
+  <!-- LEVEL 2: Live Multi-PV + Tabbed Tools (Display / Curve / Moves) -->
+  <section class="side-col">
+    <!-- Live Multi-PV Card -->
+    <div class="panel pv-panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <h2>候选推荐</h2>
+          <span id="search-state" class="state-tag">就绪</span>
+        </div>
+        <button id="btn-best-play" class="ios-pill pill-accent" type="button" title="按当前最佳候选落子">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          <span>落最佳</span>
+        </button>
       </div>
-      <div class="stats-strip">
-        <div class="stat-box"><small>深度 / 选择深</small><strong id="st-depth">—</strong></div>
-        <div class="stat-box"><small>搜索节点</small><strong id="st-nodes">—</strong></div>
-        <div class="stat-box"><small>速度 NPS</small><strong id="st-nps">—</strong></div>
-        <div class="stat-box"><small>用时</small><strong id="st-time">—</strong></div>
+
+      <!-- Compact Single-Line Telemetry -->
+      <div class="telemetry-bar mono">
+        <span title="搜索深度 / 选择深度"><em>D</em> <b id="st-depth">—</b></span>
+        <span title="搜索节点"><em>N</em> <b id="st-nodes">—</b></span>
+        <span title="搜索速度"><em>NPS</em> <b id="st-nps">—</b></span>
+        <span title="用时"><em>T</em> <b id="st-time">—</b></span>
       </div>
+
       <table class="pv-table">
         <thead>
           <tr>
-            <th style="width:44px">#</th>
-            <th style="width:52px">招法</th>
+            <th style="width:38px">#</th>
+            <th style="width:48px">招法</th>
             <th style="width:94px">评分 / 胜率</th>
-            <th style="width:46px">深度</th>
-            <th>预测变化 (PV)</th>
+            <th style="width:36px">深</th>
+            <th>变化 (点击落子)</th>
           </tr>
         </thead>
         <tbody id="pv-tbody">
-          <tr><td colspan="5" class="hint" style="text-align:center;padding:14px">落子或开启分析后实时展示候选变化</td></tr>
+          <tr><td colspan="5" class="empty-cell">落子或开启分析后实时展示候选变化</td></tr>
         </tbody>
       </table>
-    </section>
+    </div>
 
-    <!-- Score History Curve + Move History -->
-    <section class="card">
-      <div class="card-head">
-        <h2>评分曲线与棋谱 <small>黑方视角 · 点击跳转</small></h2>
+    <!-- Tabbed Secondary Card: Display Tiles / Score Curve / Move List -->
+    <div class="panel tabs-panel">
+      <div class="ios-seg sub-tabs" id="sub-tabs" role="tablist">
+        <button type="button" class="on" data-tab="display">显示</button>
+        <button type="button" data-tab="chart">走势</button>
+        <button type="button" data-tab="moves">棋谱</button>
       </div>
-      <div id="score-chart" class="chart"></div>
-      <div id="move-list" class="move-list"></div>
-    </section>
 
-    <!-- NNUE Weight Manager + Import/Export -->
-    <section class="card">
-      <div class="card-head">
-        <h2>Mix9SVQ NNUE 权重与棋谱工具</h2>
-      </div>
-      <div id="weight-dropzone" class="dropzone">
-        <div class="field-row" style="justify-content:space-between">
-          <span id="weight-status" class="hint">正在检查本地缓存与同域 NNUE 权重…</span>
-          <div class="field-row">
-            <input id="weight-file" type="file" accept=".lz4,.bin" class="hidden">
-            <button id="btn-pick-weight" class="sm" type="button">选择本地 .bin.lz4</button>
-            <button id="btn-reload-remote" class="sm ghost" type="button">重新拉取在线权重</button>
-            <button id="btn-clear-weight" class="sm ghost" type="button">切换经典评估</button>
-          </div>
+      <!-- Tab: Display Overlay Big Icon Toggles -->
+      <div id="tab-display" class="tab-pane">
+        <div class="toggle-grid">
+          <button id="t-num" class="ios-toggle active" type="button" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>
+            <span>手数</span>
+          </button>
+          <button id="t-cand" class="ios-toggle active" type="button" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>候选分</span>
+          </button>
+          <button id="t-score-mode" class="ios-toggle" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="19" y1="5" x2="5" y2="19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/></svg>
+            <span>胜率 %</span>
+          </button>
+          <button id="t-policy" class="ios-toggle" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c.5 4.5-3 6.5-3 10a5 5 0 0 0 10 0c0-3-2-5-3-7-1 2-2.5 2-4-3z"/></svg>
+            <span>热力图</span>
+          </button>
+          <button id="t-pv" class="ios-toggle" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="18" r="2.5"/><circle cx="12" cy="6" r="2.5"/><circle cx="19" cy="14" r="2.5"/><path d="M7 16 10.5 8.5M13.8 8 17.2 12"/></svg>
+            <span>#1 变化</span>
+          </button>
+          <button id="t-coord" class="ios-toggle" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            <span>0,0 坐标</span>
+          </button>
         </div>
-        <div id="weight-prog-wrap" class="prog hidden"><i id="weight-prog"></i></div>
-        <small>支持将 <code class="mono">mix9svqfreestyle_bsmix.bin.lz4</code>（约 9.6 MB）直接拖放到此处；加载后自动缓存在浏览器 IndexedDB，下次秒开。</small>
       </div>
 
-      <div style="margin-top:12px;display:grid;gap:8px">
-        <textarea id="moves-input" rows="2" placeholder="粘贴棋谱，如：H8 I9 G8 或 7,7 8,8 6,7"></textarea>
-        <div class="field-row">
-          <button id="btn-import" class="sm" type="button">导入棋谱</button>
-          <button id="btn-copy-std" class="sm ghost" type="button">复制 H8 格式</button>
-          <button id="btn-copy-raw" class="sm ghost" type="button">复制 7,7 格式</button>
-          <button id="btn-toggle-log" class="sm ghost" type="button" style="margin-left:auto">引擎日志</button>
-        </div>
-        <pre id="engine-log" class="hidden mono" style="margin:0;max-height:130px;overflow:auto;background:#0d131c;padding:8px;border-radius:6px;border:1px solid #263547;white-space:pre-wrap"></pre>
+      <!-- Tab: Score Curve -->
+      <div id="tab-chart" class="tab-pane hidden">
+        <div class="tab-hint">黑方视角 · 点击曲线可跳转至对应手数</div>
+        <div id="score-chart" class="chart"></div>
       </div>
-    </section>
-  </div>
+
+      <!-- Tab: Move History + Quick Copy -->
+      <div id="tab-moves" class="tab-pane hidden">
+        <div id="move-list" class="move-list"></div>
+        <div class="quick-copy-row">
+          <button id="btn-copy-std" class="ios-pill" type="button">复制 H8 棋谱</button>
+          <button id="btn-copy-raw" class="ios-pill" type="button">复制 7,7 棋谱</button>
+          <button id="btn-open-import" class="ios-pill" type="button">导入棋谱…</button>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
+
+<!-- LEVEL 3: Settings, NNUE Weights & Advanced Tools Sheet / Drawer -->
+<div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true"></div>
+<aside id="settings-sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="引擎设置与工具">
+  <div class="sheet-handle" aria-hidden="true"></div>
+  <div class="sheet-head">
+    <h2>设置与工具</h2>
+    <button id="btn-close-settings" class="icon-btn" type="button" aria-label="关闭">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+
+  <div class="sheet-body">
+    <!-- Group 1: Engine Parameters (Pure iOS Pill Selectors, Zero Text Inputs) -->
+    <div class="sheet-group">
+      <div class="group-title">引擎参数</div>
+
+      <div class="setting-row">
+        <span class="setting-label">候选数量 (Multi-PV)</span>
+        <div class="pill-group" data-opt="multipv">
+          <button type="button" data-val="1">1</button>
+          <button type="button" data-val="3">3</button>
+          <button type="button" data-val="5" class="on">5</button>
+          <button type="button" data-val="8">8</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">对弈限时</span>
+        <div class="pill-group" data-opt="movetime">
+          <button type="button" data-val="500">0.5s</button>
+          <button type="button" data-val="1000" class="on">1s</button>
+          <button type="button" data-val="2500">2.5s</button>
+          <button type="button" data-val="5000">5s</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">分析深度上限</span>
+        <div class="pill-group" data-opt="maxdepth">
+          <button type="button" data-val="0" class="on">无限</button>
+          <button type="button" data-val="10">10</button>
+          <button type="button" data-val="14">14</button>
+          <button type="button" data-val="18">18</button>
+          <button type="button" data-val="24">24</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">线程数 <small id="threads-hint" class="muted"></small></span>
+        <div class="pill-group" id="opt-threads-group" data-opt="threads">
+          <button type="button" data-val="1" class="on">1</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">置换表 Hash</span>
+        <div class="pill-group" data-opt="hash">
+          <button type="button" data-val="16">16M</button>
+          <button type="button" data-val="32" class="on">32M</button>
+          <button type="button" data-val="64">64M</button>
+          <button type="button" data-val="128">128M</button>
+        </div>
+      </div>
+
+      <div class="setting-row row-inline">
+        <span class="setting-label">Swap1 一手交换规则</span>
+        <button id="opt-swap1" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="启用 Swap1 一手交换"></button>
+      </div>
+    </div>
+
+    <!-- Group 2: NNUE Weights -->
+    <div class="sheet-group">
+      <div class="group-title">Mix9SVQ NNUE 权重</div>
+      <div id="weight-dropzone" class="dropzone">
+        <div id="weight-status" class="weight-status">正在检查本地缓存与在线权重…</div>
+        <div id="weight-prog-wrap" class="prog hidden"><i id="weight-prog"></i></div>
+        <input id="weight-file" type="file" accept=".lz4,.bin" class="hidden">
+        <div class="weight-btn-row">
+          <button id="btn-pick-weight" class="ios-tile tile-compact tile-primary" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <span>本地权重</span>
+          </button>
+          <button id="btn-reload-remote" class="ios-tile tile-compact" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>重拉在线</span>
+          </button>
+          <button id="btn-clear-weight" class="ios-tile tile-compact" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
+            <span>用经典评估</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Group 3: Move Import & Diagnostics (Collapsed by default to avoid textboxes) -->
+    <details id="sec-import" class="sheet-group sheet-details">
+      <summary class="group-title">导入棋谱</summary>
+      <div class="import-box">
+        <textarea id="moves-input" rows="2" placeholder="H8 I9 G8 或 7,7 8,8 6,7"></textarea>
+        <button id="btn-import" class="ios-pill pill-accent" type="button">解析并加载</button>
+      </div>
+    </details>
+
+    <details class="sheet-group sheet-details">
+      <summary class="group-title">引擎信息与日志</summary>
+      <div class="diag-box">
+        <div id="diag-runtime" class="diag-meta mono">WASM 初始化中…</div>
+        <div class="diag-actions">
+          <button id="btn-toggle-log" class="ios-pill" type="button">展开原始日志</button>
+          <a class="ios-pill" href="https://github.com/mglyn/momoku" target="_blank" rel="noopener">GitHub 仓库</a>
+        </div>
+        <pre id="engine-log" class="engine-log hidden mono"></pre>
+      </div>
+    </details>
+  </div>
+</aside>
 
 <div id="toast" class="toast"></div>
 <script src="./app.js"></script>
