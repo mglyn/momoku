@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 enum Piece : uint8_t { P1 = 0, P2 = 1, Empty = 2, Invalid = 3, SIDE_NUM = 2 };

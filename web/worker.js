@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Web Worker hosting the Momoku WebAssembly engine (auto-selects multi-simd128 / single-simd128 / scalar).
+
+"use strict";
+
+// Minimal valid WebAssembly probes for feature detection (shared by main worker and em-pthread sub-workers).
+const WASM_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+// Probes both f32x4.relaxed_madd (0xfd 0x85 0x02) and i32x4.relaxed_dot_i8x16_i7x16_add_s (0xfd 0x93 0x02).
+const WASM_RELAXED_SIMD_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0,
+  1, 8, 1, 96, 3, 123, 123, 123, 1, 123,
+  3, 2, 1, 0,
+  10, 20, 1, 18, 0,
+  0x20, 0, 0x20, 1, 0x20, 2, 0xfd, 0x85, 0x02,
+  0x20, 1, 0x20, 2, 0xfd, 0x93, 0x02,
+  0x0b,
+]);
+
+function detectSimd128() {
+  try {
+    return typeof WebAssembly === "object" && WebAssembly.validate(WASM_SIMD_PROBE);
+  } catch {
+    return false;
+  }
+}
+
+function detectRelaxedSimd() {
+  try {
+    return typeof WebAssembly === "object" && WebAssembly.validate(WASM_RELAXED_SIMD_PROBE);
+  } catch {
+    return false;
+  }
+}
+
+// Emscripten 7+ pthreads spawns sub-workers using self.location.href (i.e. this worker.js)
+// with worker name "em-pthread". Hand those sub-workers straight over to the matching pthread runtime
+// so it owns self.onmessage without executing our controller bootstrap.
+if (self.name === "em-pthread") {
+  const requested = new URLSearchParams(self.location.search).get("variant") || "auto";
+  let mtVariant;
+  if (requested === "multi-simd128" || requested === "multi-relaxed-simd128") {
+    mtVariant = requested;
+  } else {
+    mtVariant = detectRelaxedSimd() ? "multi-relaxed-simd128" : "multi-simd128";
+  }
+  try {
+    importScripts(new URL(`./wasm/momoku-${mtVariant}.js`, self.location.href).href);
+  } catch (err) {
+    if (mtVariant !== "multi-simd128") {
+      importScripts(new URL("./wasm/momoku-multi-simd128.js", self.location.href).href);
+    } else {
+      throw err;
+    }
+  }
+} else {
+(function momokuWorkerMain() {
+
+function detectThreads() {
+  try {
+    if (typeof SharedArrayBuffer === "undefined" || !self.crossOriginIsolated) return false;
+    new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let mod = null;
+let hasPthreads = false;
+let engineIsa = "";
+let activeVariant = "";
+let maxThreads = 1;
+let searching = false;
+let busyControl = false;
+let activeTask = null; // { kind: 'analyze'|'play', seq, ... }
+const controlQueue = [];
+let pendingSearchTask = null;
+let readyWaiters = [];
+let lastInfoString = null;
+
+// Progressive-depth scheduler for single-threaded WASM fallback (no SharedArrayBuffer).
+let stSliceTimer = null;
+let stSliceTask = null;
+
+function sendCmd(line) {
+  if (!mod) return;
+  mod.ccall("momoku_command", null, ["string"], [line]);
+}
+
+function stopEngineAsync() {
+  if (stSliceTimer !== null) {
+    clearTimeout(stSliceTimer);
+    stSliceTimer = null;
+  }
+  stSliceTask = null;
+  if (mod && hasPthreads && searching) {
+    mod.ccall("momoku_stop", null, [], []);
+  }
+}
+
+function waitForReady() {
+  return new Promise((resolve) => {
+    readyWaiters.push(resolve);
+    sendCmd("isready");
+  });
+}
+
+function handleEngineLine(line) {
+  if (line === "readyok") {
+    const fn = readyWaiters.shift();
+    if (fn) fn();
+    return;
+  }
+
+  if (line.startsWith("info string ")) {
+    const msg = line.slice("info string ".length);
+    if (!msg.startsWith("nnue_isa ")) {
+      lastInfoString = msg;
+    }
+    self.postMessage({ type: "log", line });
+    return;
+  }
+
+  if (line.startsWith("info eval ")) {
+    self.postMessage({ type: "eval", seq: activeTask ? activeTask.seq : 0, line });
+    return;
+  }
+
+  if (line.startsWith("info policy ")) {
+    self.postMessage({ type: "policy", seq: activeTask ? activeTask.seq : 0, line });
+    return;
+  }
+
+  if (line.startsWith("info depth ")) {
+    if (activeTask) {
+      self.postMessage({ type: "info", seq: activeTask.seq, kind: activeTask.kind, line });
+    }
+    return;
+  }
+
+  if (line.startsWith("bestmove ")) {
+    const finishedTask = activeTask;
+    const wasCancelled = Boolean(finishedTask && finishedTask.cancelled);
+    searching = false;
+    activeTask = null;
+
+    if (finishedTask && !wasCancelled) {
+      const move = line.split(/\s+/)[1] || "none";
+      if (finishedTask.kind === "play") {
+        self.postMessage({ type: "aiMove", seq: finishedTask.seq, move, line });
+      } else if (finishedTask.kind === "analyze") {
+        self.postMessage({ type: "analysisDone", seq: finishedTask.seq, move, line });
+      }
+    }
+
+    drainTasks();
+    return;
+  }
+
+  self.postMessage({ type: "log", line });
+}
+
+function positionCmd(moves) {
+  return moves && moves.length > 0 ? `position startpos moves ${moves.join(" ")}` : "position startpos";
+}
+
+async function applyOptions(opts) {
+  if (!opts) return;
+  if (opts.hash != null) sendCmd(`setoption name Hash value ${opts.hash}`);
+  if (opts.threads != null && hasPthreads) {
+    const clamped = Math.max(1, Math.min(maxThreads, Number(opts.threads) || 1));
+    sendCmd(`setoption name Threads value ${clamped}`);
+  }
+  if (opts.swap1 != null) sendCmd(`setoption name Swap1 value ${opts.swap1 ? "true" : "false"}`);
+  if (opts.multiPV != null) sendCmd(`setoption name MultiPV value ${opts.multiPV}`);
+  await waitForReady();
+}
+
+function runSingleThreadAnalyzeSlice() {
+  if (!stSliceTask || stSliceTask.cancelled) return;
+  const task = stSliceTask;
+  const depth = task.depths[task.idx++];
+  if (depth == null) {
+    stSliceTask = null;
+    self.postMessage({ type: "analysisDone", seq: task.seq, move: "none", line: "" });
+    return;
+  }
+
+  activeTask = task;
+  searching = true;
+  sendCmd(`setoption name MultiPV value ${task.multiPV}`);
+  sendCmd(positionCmd(task.moves));
+  // Synchronous in single-thread WASM; info lines stream to main thread during this call.
+  sendCmd(`go depth ${depth}`);
+  searching = false;
+
+  if (!task.cancelled && task.idx < task.depths.length) {
+    stSliceTimer = setTimeout(() => {
+      stSliceTimer = null;
+      runSingleThreadAnalyzeSlice();
+    }, 0);
+  } else {
+    stSliceTask = null;
+  }
+}
+
+async function executeTask(task) {
+  if (!mod) return;
+
+  if (task.kind === "stop") {
+    self.postMessage({ type: "stopped", seq: task.seq });
+    return;
+  }
+
+  if (task.kind === "options" || task.kind === "newGame" || task.kind === "loadWeight" || task.kind === "unloadWeight") {
+    busyControl = true;
+    try {
+      if (task.kind === "options") {
+        await applyOptions(task.options);
+        self.postMessage({ type: "optionsApplied", seq: task.seq });
+      } else if (task.kind === "newGame") {
+        sendCmd("ucinewgame");
+        await waitForReady();
+        self.postMessage({ type: "newGameDone", seq: task.seq });
+      } else if (task.kind === "loadWeight") {
+        lastInfoString = null;
+        try {
+          const u8 = new Uint8Array(task.buffer);
+          mod.FS.writeFile("/weights.bin.lz4", u8);
+          sendCmd("setoption name NNUEFile value /weights.bin.lz4");
+          await waitForReady();
+          if (lastInfoString) {
+            self.postMessage({ type: "weightLoaded", ok: false, name: task.name, error: lastInfoString });
+          } else {
+            self.postMessage({ type: "weightLoaded", ok: true, name: task.name, bytes: u8.byteLength });
+          }
+        } catch (err) {
+          self.postMessage({ type: "weightLoaded", ok: false, name: task.name, error: String(err) });
+        }
+      } else if (task.kind === "unloadWeight") {
+        sendCmd("setoption name NNUEFile value <internal>");
+        await waitForReady();
+        self.postMessage({ type: "weightUnloaded" });
+      }
+    } finally {
+      busyControl = false;
+      drainTasks();
+    }
+    return;
+  }
+
+  if (task.kind === "probe") {
+    activeTask = task;
+    sendCmd(positionCmd(task.moves));
+    sendCmd("eval");
+    sendCmd("policy");
+    activeTask = null;
+    drainTasks();
+    return;
+  }
+
+  if (task.kind === "analyze") {
+    activeTask = task;
+    sendCmd(positionCmd(task.moves));
+    sendCmd("eval");
+    sendCmd("policy");
+
+    if (hasPthreads) {
+      sendCmd(`setoption name MultiPV value ${task.multiPV}`);
+      searching = true;
+      const goCmd = task.maxDepth > 0 ? `go depth ${task.maxDepth}` : "go infinite";
+      sendCmd(goCmd);
+    } else {
+      const cap = task.maxDepth > 0 ? task.maxDepth : 18;
+      const schedule = [4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24].filter((d) => d <= cap);
+      if (schedule.length === 0 || schedule[schedule.length - 1] !== cap) {
+        schedule.push(cap);
+      }
+      stSliceTask = { ...task, depths: schedule, idx: 0, cancelled: false };
+      activeTask = null;
+      stSliceTimer = setTimeout(() => {
+        stSliceTimer = null;
+        runSingleThreadAnalyzeSlice();
+      }, 0);
+    }
+    return;
+  }
+
+  if (task.kind === "play") {
+    activeTask = task;
+    sendCmd(positionCmd(task.moves));
+    sendCmd("eval");
+    sendCmd("policy");
+    sendCmd("setoption name MultiPV value 1");
+    searching = true;
+    const swapFlag = task.swapable ? " swapable" : "";
+    if (task.depth > 0) {
+      sendCmd(`go depth ${task.depth}${swapFlag}`);
+    } else {
+      const ms = Math.max(100, Number(task.movetime) || 1000);
+      sendCmd(`go movetime ${ms}${swapFlag}`);
+    }
+    return;
+  }
+}
+
+function drainTasks() {
+  if (searching || busyControl) return;
+  if (controlQueue.length > 0) {
+    executeTask(controlQueue.shift());
+    return;
+  }
+  if (pendingSearchTask) {
+    const next = pendingSearchTask;
+    pendingSearchTask = null;
+    executeTask(next);
+  }
+}
+
+function scheduleTask(task) {
+  if (stSliceTimer !== null) {
+    clearTimeout(stSliceTimer);
+    stSliceTimer = null;
+  }
+  if (stSliceTask) {
+    stSliceTask.cancelled = true;
+    stSliceTask = null;
+  }
+
+  if (task.kind === "stop") {
+    pendingSearchTask = null;
+    if (searching) {
+      if (activeTask) activeTask.cancelled = true;
+      stopEngineAsync();
+    } else {
+      self.postMessage({ type: "stopped", seq: task.seq });
+    }
+    return;
+  }
+
+  const isControl =
+    task.kind === "options" ||
+    task.kind === "newGame" ||
+    task.kind === "loadWeight" ||
+    task.kind === "unloadWeight";
+
+  if (isControl) {
+    controlQueue.push(task);
+  } else {
+    pendingSearchTask = task;
+  }
+
+  if (searching) {
+    if (activeTask) activeTask.cancelled = true;
+    stopEngineAsync();
+  } else if (!busyControl) {
+    drainTasks();
+  }
+}
+
+async function initEngine(msg) {
+  const base = (msg.wasmBaseUrl || "./wasm").replace(/\/$/, "");
+  const simd = detectSimd128();
+  const relaxed = simd && detectRelaxedSimd();
+  const threads = detectThreads();
+
+  let order;
+  if (msg.variant && msg.variant !== "auto") {
+    order = [msg.variant];
+  } else if (relaxed && threads) {
+    order = ["multi-relaxed-simd128", "multi-simd128", "single-relaxed-simd128", "single-simd128", "single"];
+  } else if (simd && threads) {
+    order = ["multi-simd128", "single-simd128", "single"];
+  } else if (relaxed) {
+    order = ["single-relaxed-simd128", "single-simd128", "single"];
+  } else if (simd) {
+    order = ["single-simd128", "single"];
+  } else {
+    order = ["single"];
+  }
+
+  let lastErr = null;
+  for (const variant of order) {
+    const scriptName = `momoku-${variant}.js`;
+    const scriptUrl = new URL(`${base}/${scriptName}`, self.location.href).href;
+    try {
+      self.postMessage({ type: "status", text: `正在加载 WASM 引擎 (${variant})…` });
+      self.MomokuModule = undefined;
+      importScripts(scriptUrl);
+      if (typeof self.MomokuModule !== "function") {
+        throw new Error(`MomokuModule factory missing from ${scriptUrl}`);
+      }
+      const initPromise = self.MomokuModule({
+        mainScriptUrlOrBlob: scriptUrl,
+        locateFile(file) {
+          return new URL(`${base}/${file}`, self.location.href).href;
+        },
+        onLine(line) {
+          handleEngineLine(line);
+        },
+        print() {},
+        printErr(text) {
+          self.postMessage({ type: "log", line: `[wasm stderr] ${text}` });
+        },
+      });
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`WASM init timed out for ${variant}`)), 12000)
+      );
+      mod = await Promise.race([initPromise, timeoutPromise]);
+      mod.ccall("momoku_init", null, [], []);
+      hasPthreads = mod.ccall("momoku_has_pthreads", "number", [], []) === 1;
+      engineIsa = mod.ccall("momoku_isa", "string", [], []);
+      activeVariant = variant;
+      const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
+      maxThreads = hasPthreads ? Math.min(4, Math.max(1, hw)) : 1;
+
+      sendCmd("uci");
+      sendCmd("setoption name Hash value 32");
+      sendCmd("setoption name MultiPV value 5");
+      await waitForReady();
+
+      self.postMessage({
+        type: "ready",
+        variant: activeVariant,
+        isa: engineIsa,
+        hasPthreads,
+        simd,
+        crossOriginIsolated: Boolean(self.crossOriginIsolated),
+        maxThreads,
+        hardwareConcurrency: hw,
+      });
+      return;
+    } catch (err) {
+      lastErr = err;
+      self.postMessage({ type: "log", line: `Fallback from ${variant}: ${err}` });
+    }
+  }
+
+  self.postMessage({
+    type: "error",
+    error: `WASM 引擎加载失败：${lastErr || "未找到可用的 wasm 文件"}`,
+  });
+}
+
+self.onmessage = (event) => {
+  const msg = event.data;
+  if (!msg || !msg.type) return;
+
+  if (msg.type === "init") {
+    initEngine(msg);
+    return;
+  }
+  if (!mod) {
+    self.postMessage({ type: "error", error: "引擎尚未初始化完成" });
+    return;
+  }
+
+  switch (msg.type) {
+    case "analyze":
+    case "play":
+    case "probe":
+    case "stop":
+    case "options":
+    case "newGame":
+    case "loadWeight":
+    case "unloadWeight":
+      scheduleTask({ kind: msg.type, ...msg });
+      break;
+    default:
+      break;
+  }
+};
+
+})();
+}

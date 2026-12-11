@@ -1,0 +1,137 @@
+name: Momoku WebAssembly & Pages
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "src/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "third_party/**"
+      - "web/**"
+      - "docs/assets/momoku.png"
+      - ".github/workflows/wasm.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "third_party/**"
+      - "web/**"
+      - "docs/assets/momoku.png"
+      - ".github/workflows/wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-wasm:
+    name: Build & Smoke-Test WASM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "7.0.4"
+
+      - name: Build all 5 WASM variants (Relaxed SIMD, SIMD128, Scalar x Single/Multi with LTO)
+        run: |
+          build_variant() {
+            local dir="$1" isa="$2" pthreads="$3" out="$4" simd_tests="${5:-OFF}"
+            emcmake cmake -S . -B "build/wasm/$dir" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF \
+              -DMOMOKU_NNUE_ISA="$isa" \
+              -DMOMOKU_WASM_PTHREADS="$pthreads" \
+              -DMOMOKU_WASM_LTO=ON \
+              -DMOMOKU_WASM_BUILD_SIMD_TESTS="$simd_tests" \
+              -DMOMOKU_WASM_OUTPUT_NAME="$out"
+            cmake --build "build/wasm/$dir" -j "$(nproc)"
+          }
+
+          build_variant multi-relaxed-simd128  WASM_SIMD_RELAXED ON  momoku-multi-relaxed-simd128
+          build_variant multi-simd128          WASM_SIMD         ON  momoku-multi-simd128
+          build_variant single-relaxed-simd128 WASM_SIMD_RELAXED OFF momoku-single-relaxed-simd128 ON
+          build_variant single-simd128         WASM_SIMD         OFF momoku-single-simd128         ON
+          build_variant single-scalar          WASM_SCALAR       OFF momoku-single
+
+          ls -lh build/wasm/*/wasm/*
+
+      - name: Fetch optional NNUE weight from nnue-weights release (for Pages same-origin serving)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/weights
+          if gh release download nnue-weights \
+              -R "${{ github.repository }}" \
+              -p "mix9svqfreestyle_bsmix.bin.lz4" \
+              -D _site/weights 2>/dev/null; then
+            echo "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62  _site/weights/mix9svqfreestyle_bsmix.bin.lz4" | sha256sum -c -
+            echo "WEIGHT_PATH=_site/weights/mix9svqfreestyle_bsmix.bin.lz4" >> "$GITHUB_ENV"
+            echo "Bundled verified Mix9SVQ NNUE weight for GitHub Pages."
+          else
+            echo "::notice::Release 'nnue-weights' not found; deploying classical-default site (users can drag-drop local .bin.lz4 weights)."
+            rmdir _site/weights
+          fi
+
+      - name: Run Node.js WASM SIMD bit-exactness & smoke tests
+        run: |
+          node build/wasm/single-relaxed-simd128/wasm/momoku_nnue_simd_tests.js
+          node build/wasm/single-simd128/wasm/momoku_nnue_simd_tests.js
+          WEIGHT_ARG=""
+          if [ -n "${WEIGHT_PATH:-}" ] && [ -f "$WEIGHT_PATH" ]; then
+            WEIGHT_ARG="--weight $WEIGHT_PATH"
+          fi
+          node web/smoke_test.mjs build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.js $WEIGHT_ARG
+          node web/smoke_test.mjs build/wasm/multi-simd128/wasm/momoku-multi-simd128.js $WEIGHT_ARG
+          node web/smoke_test.mjs build/wasm/single-relaxed-simd128/wasm/momoku-single-relaxed-simd128.js $WEIGHT_ARG
+          node web/smoke_test.mjs build/wasm/single-simd128/wasm/momoku-single-simd128.js $WEIGHT_ARG
+          node web/smoke_test.mjs build/wasm/single-scalar/wasm/momoku-single.js $WEIGHT_ARG
+
+      - name: Assemble GitHub Pages static bundle
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p _site/wasm _site/assets
+          cp web/index.html web/style.css web/app.js web/worker.js web/coi-serviceworker.js _site/
+          cp docs/assets/momoku.png _site/assets/momoku.png
+          cp build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.* _site/wasm/
+          cp build/wasm/multi-simd128/wasm/momoku-multi-simd128.* _site/wasm/
+          cp build/wasm/single-relaxed-simd128/wasm/momoku-single-relaxed-simd128.* _site/wasm/
+          cp build/wasm/single-simd128/wasm/momoku-single-simd128.* _site/wasm/
+          cp build/wasm/single-scalar/wasm/momoku-single.* _site/wasm/
+          touch _site/.nojekyll
+          ls -lh _site _site/wasm
+
+      - name: Setup Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build-wasm
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
