@@ -20,9 +20,11 @@
 #include "misc.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -45,16 +47,7 @@ union TTEntryPayload {
 
 static_assert(sizeof(TTEntryPayload) == 8, "TT payload must use eight bytes");
 
-} // namespace
-
-// A TT entry uses a 32-bit checksum of its complete payload rather than a
-// short partial key. A concurrent torn read normally fails the checksum and is
-// treated as a miss; a valid entry remains only twelve bytes.
-struct TTEntry {
-  private:
-	friend class TranspositionTable;
-	friend struct TTWriter;
-
+struct TTEntrySnapshot {
 	uint32_t key32 = 0;
 	TTEntryPayload payload{};
 
@@ -66,6 +59,9 @@ struct TTEntry {
 	}
 	int depth() const {
 		return int(payload.fields.depth) + DEPTH_ENTRY_OFFSET;
+	}
+	uint8_t generation() const {
+		return payload.fields.generation;
 	}
 	uint8_t age(uint8_t currentGeneration) const {
 		return uint8_t(currentGeneration - payload.fields.generation);
@@ -82,24 +78,45 @@ struct TTEntry {
 	bool is_pv() const {
 		return bool(payload.fields.flagsMove >> TT_PV_SHIFT);
 	}
-	void refresh_generation(uint8_t currentGeneration) {
-		const uint32_t oldWord = payload.words[1];
-		payload.fields.generation = currentGeneration;
-		key32 ^= oldWord ^ payload.words[1];
-	}
-	void refresh_move(Square move) {
-		const uint32_t oldWord = payload.words[1];
-		payload.fields.flagsMove = (payload.fields.flagsMove & ~TT_MOVE_MASK) | uint16_t(move._sq);
-		key32 ^= oldWord ^ payload.words[1];
-	}
-
-  public:
 	TTData read() const {
 		return TTData{move(), Value(payload.fields.value), Value(payload.fields.eval), depth(), bound(), is_pv()};
 	}
+};
+
+} // namespace
+
+// A TT entry uses a 32-bit checksum of its complete payload rather than a
+// short partial key. Each 32-bit word is accessed through relaxed atomics so
+// concurrent Lazy SMP reads/writes are free of C++ data races; a torn read
+// fails the XOR checksum with overwhelming probability and is treated as a miss.
+struct TTEntry {
+  private:
+	friend class TranspositionTable;
+	friend struct TTWriter;
+
+	std::atomic<uint32_t> key32{0};
+	std::atomic<uint32_t> word0{0};
+	std::atomic<uint32_t> word1{0};
+
+	TTEntrySnapshot load() const {
+		TTEntrySnapshot snap;
+		snap.key32 = key32.load(std::memory_order_relaxed);
+		snap.payload.words[0] = word0.load(std::memory_order_relaxed);
+		snap.payload.words[1] = word1.load(std::memory_order_relaxed);
+		return snap;
+	}
+
+	void store(const TTEntrySnapshot& snap) {
+		key32.store(snap.key32, std::memory_order_relaxed);
+		word0.store(snap.payload.words[0], std::memory_order_relaxed);
+		word1.store(snap.payload.words[1], std::memory_order_relaxed);
+	}
+
+  public:
 	void save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation);
 };
 
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "TTEntry requires lock-free 32-bit atomics");
 static_assert(sizeof(TTEntry) == 12, "TT entry must use twelve bytes");
 
 struct TTBucket {
@@ -111,16 +128,22 @@ static_assert(sizeof(TTBucket) == 64, "TT bucket must occupy one cache line");
 
 void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation) {
 
-	const TTEntry previous = *this;
+	const TTEntrySnapshot previous = load();
 	const uint32_t newKey = uint32_t(key);
 	const bool sameKey = previous.occupied() && previous.key() == newKey;
 
-	if (sameKey && move != Square::NONE)
-		refresh_move(move);
-
-	// Keep a substantially deeper non-exact entry for the same position.
-	if (bound != BOUND_EXACT && sameKey && depth + 2 < previous.depth())
+	// Keep a substantially deeper non-exact entry for the same position,
+	// updating only its move if a new non-empty move was discovered.
+	if (bound != BOUND_EXACT && sameKey && depth + 2 < previous.depth()) {
+		if (move != Square::NONE && move != previous.move()) {
+			assert(move._sq >= 0 && move._sq <= TT_MOVE_MASK);
+			TTEntrySnapshot updated = previous;
+			updated.payload.fields.flagsMove = (updated.payload.fields.flagsMove & ~TT_MOVE_MASK) | uint16_t(move._sq);
+			updated.key32 = newKey ^ updated.payload.words[0] ^ updated.payload.words[1];
+			store(updated);
+		}
 		return;
+	}
 
 	if (move == Square::NONE && sameKey)
 		move = previous.move();
@@ -130,7 +153,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 	assert(value >= -VALUE_INFINITE && value <= VALUE_NONE);
 	assert(eval >= -VALUE_INFINITE && eval <= VALUE_NONE);
 
-	TTEntry replacement{};
+	TTEntrySnapshot replacement{};
 	replacement.payload.fields.value = int16_t(value);
 	replacement.payload.fields.eval = int16_t(eval);
 	replacement.payload.fields.flagsMove =
@@ -139,7 +162,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 	replacement.payload.fields.generation = generation;
 	replacement.key32 = newKey ^ replacement.payload.words[0] ^ replacement.payload.words[1];
 
-	*this = replacement;
+	store(replacement);
 }
 
 TTWriter::TTWriter(TTEntry* entry) : entry(entry) {}
@@ -177,9 +200,9 @@ void TranspositionTable::resize(size_t bytes) {
 }
 
 void TranspositionTable::clear() {
-	generation8 = 0;
+	generation8.store(0, std::memory_order_relaxed);
 	if (table && bucketCount)
-		std::memset(table, 0, bucketCount * sizeof(TTBucket));
+		std::memset(static_cast<void*>(table), 0, bucketCount * sizeof(TTBucket));
 }
 
 int TranspositionTable::hashfull(int maxAge) const {
@@ -187,12 +210,13 @@ int TranspositionTable::hashfull(int maxAge) const {
 	if (!table || !bucketCount)
 		return 0;
 
+	const uint8_t currentGen = generation8.load(std::memory_order_relaxed);
 	const size_t sampleBuckets = std::min<size_t>(1'000, bucketCount);
 	size_t occupied = 0;
 	for (size_t index = 0; index < sampleBuckets; ++index) {
 		for (int slot = 0; slot < TT_BUCKET_ENTRIES; ++slot) {
-			const TTEntry entry = table[index].entry[slot];
-			occupied += entry.occupied() && entry.age(generation8) <= maxAge;
+			const TTEntrySnapshot entry = table[index].entry[slot].load();
+			occupied += entry.occupied() && entry.age(currentGen) <= maxAge;
 		}
 	}
 
@@ -200,28 +224,36 @@ int TranspositionTable::hashfull(int maxAge) const {
 }
 
 void TranspositionTable::new_search() {
-	++generation8;
+	generation8.fetch_add(1, std::memory_order_relaxed);
 }
 
 uint8_t TranspositionTable::generation() const {
-	return generation8;
+	return generation8.load(std::memory_order_relaxed);
 }
 
 std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 
+	const uint8_t currentGen = generation8.load(std::memory_order_relaxed);
 	TTEntry* const entries = first_entry(key);
 	const uint32_t key32 = uint32_t(key);
 	TTEntry* replacement = &entries[0];
-	int replacementScore = replacement->replacement_score(generation8);
+	int replacementScore = std::numeric_limits<int>::max();
 
 	for (int slot = 0; slot < TT_BUCKET_ENTRIES; ++slot) {
-		const TTEntry snapshot = entries[slot];
+		const TTEntrySnapshot snapshot = entries[slot].load();
 		if (snapshot.occupied() && snapshot.key() == key32) {
-			entries[slot].refresh_generation(generation8);
+			// Skip writing back when the entry already belongs to the current
+			// generation; this avoids dirtying shared cache lines on hot TT hits.
+			if (snapshot.generation() != currentGen) {
+				TTEntrySnapshot refreshed = snapshot;
+				refreshed.payload.fields.generation = currentGen;
+				refreshed.key32 = key32 ^ refreshed.payload.words[0] ^ refreshed.payload.words[1];
+				entries[slot].store(refreshed);
+			}
 			return {true, snapshot.read(), TTWriter(&entries[slot])};
 		}
 
-		const int score = snapshot.replacement_score(generation8);
+		const int score = snapshot.replacement_score(currentGen);
 		if (score < replacementScore) {
 			replacement = &entries[slot];
 			replacementScore = score;

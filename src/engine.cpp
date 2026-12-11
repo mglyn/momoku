@@ -105,7 +105,9 @@ bool Engine::set_options(std::string option, size_t value) {
 	}
 
 	if (options.count(option)) {
-		threads.wait_for_search_finished();
+		wait_for_search_finished();
+		if (option == "Threads")
+			value = std::max<size_t>(1, value);
 		options[option] = value;
 
 		if (option == "Threads") {
