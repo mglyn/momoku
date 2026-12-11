@@ -103,9 +103,15 @@ function stopEngineAsync() {
 }
 
 function waitForReady() {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     readyWaiters.push(resolve);
-    sendCmd("isready");
+    try {
+      sendCmd("isready");
+    } catch (err) {
+      const idx = readyWaiters.lastIndexOf(resolve);
+      if (idx >= 0) readyWaiters.splice(idx, 1);
+      reject(err);
+    }
   });
 }
 
@@ -247,7 +253,7 @@ function queryHashMb() {
   if (!mod) return activeHashMb;
   try {
     const mb = mod.ccall("momoku_hash_mb", "number", [], []);
-    if (mb > 0) return mb;
+    if (typeof mb === "number" && mb >= 0) return mb;
   } catch {}
   return activeHashMb;
 }
