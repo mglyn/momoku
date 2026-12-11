@@ -1,0 +1,241 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Momoku Calculator · 在线五子棋 AI 分析与对弈</title>
+  <link rel="icon" type="image/png" href="./assets/momoku.png">
+  <link rel="stylesheet" href="./style.css">
+  <!-- Enable Cross-Origin Isolation on static hosts (GitHub Pages) for multi-threaded WASM -->
+  <script src="./coi-serviceworker.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img class="brand-logo" src="./assets/momoku.png" alt="Momoku" onerror="this.style.display='none'">
+    <div>
+      <small>MOMOKU · 15×15 FREESTYLE GOMOKU · WEBASSEMBLY</small>
+      <h1>Momoku Calculator</h1>
+    </div>
+  </div>
+  <div class="hdr-right">
+    <span id="badge-wasm" class="badge badge-info"><span class="dot"></span>初始化 WASM…</span>
+    <span id="badge-nnue" class="badge badge-warn"><span class="dot"></span>经典评估</span>
+    <button id="btn-share" class="ghost sm" type="button" title="复制带当前局面的分享链接">分享局面</button>
+    <a class="badge badge-info" href="https://github.com/mglyn/momoku" target="_blank" rel="noopener">GitHub</a>
+  </div>
+</header>
+
+<main>
+  <!-- Left Column: Eval Bar + Wooden 15x15 Board + Controls -->
+  <div class="col">
+    <section class="card">
+      <div class="eval-bar-wrap">
+        <div class="eval-meta">
+          <span id="wdl-black">黑 50.0%</span>
+          <span id="eval-score" class="eval-score">0</span>
+          <span id="wdl-white">白 50.0%</span>
+        </div>
+        <div class="wdl-bar" title="黑胜 / 和棋 / 白胜 概率估计">
+          <div id="bar-b" class="wdl-b" style="width:50%"></div>
+          <div id="bar-d" class="wdl-d" style="width:0%"></div>
+          <div id="bar-w" class="wdl-w" style="width:50%"></div>
+        </div>
+      </div>
+
+      <div class="board-shell" id="board-shell">
+        <div id="coords-top" class="coords-top"></div>
+        <div id="coords-bottom" class="coords-bottom"></div>
+        <div id="coords-left" class="coords-left"></div>
+        <div id="coords-right" class="coords-right"></div>
+        <div class="board-inner">
+          <svg id="board-svg" class="board-svg" viewBox="0 0 1500 1500" aria-hidden="true"></svg>
+          <div id="board-grid" class="board-grid" role="grid" aria-label="15x15 五子棋棋盘"></div>
+        </div>
+      </div>
+
+      <div id="banner-win" class="banner banner-win hidden"></div>
+      <div id="banner-branch" class="banner banner-branch hidden">
+        <span id="branch-text">当前处于变着分支</span>
+        <div class="field-row">
+          <button id="btn-branch-promote" class="sm ok" type="button">设为主线</button>
+          <button id="btn-branch-back" class="sm ghost" type="button">回到主线</button>
+        </div>
+      </div>
+      <div id="banner-swap" class="banner banner-info hidden">
+        <span>Swap1 一手交换：白方可选择交换先后手</span>
+        <button id="btn-do-swap" class="sm warn" type="button">AI 决定是否交换</button>
+      </div>
+
+      <div class="board-controls">
+        <button id="b-first" class="ghost" type="button" title="空盘 (Home)">«</button>
+        <button id="b-prev" class="ghost" type="button" title="上一手 (←)">‹</button>
+        <button id="b-play" class="ghost" type="button" title="自动播放 (Space)">▶</button>
+        <button id="b-next" class="ghost" type="button" title="下一手 (→)">›</button>
+        <button id="b-last" class="ghost" type="button" title="末手 (End)">»</button>
+        <input id="b-range" type="range" min="0" max="0" value="0">
+        <span id="b-ply" class="hint mono">0 / 0</span>
+      </div>
+
+      <div class="board-controls" style="margin-top:8px">
+        <button id="btn-undo" class="ghost sm" type="button">悔棋</button>
+        <button id="btn-new" class="danger sm" type="button">新对局</button>
+        <button id="btn-ai-now" class="ok sm" type="button">AI 立即落子</button>
+        <button id="btn-best-play" class="ghost sm" type="button">落最佳推荐点</button>
+        <span id="turn-hint" class="hint" style="margin-left:auto">轮到 黑方</span>
+      </div>
+
+      <div class="toggles">
+        <label><input id="t-num" type="checkbox" checked>手数</label>
+        <label><input id="t-cand" type="checkbox" checked>候选分标注</label>
+        <label><input id="t-score-mode" type="checkbox">显示胜率%</label>
+        <label><input id="t-policy" type="checkbox">策略热力图</label>
+        <label><input id="t-pv" type="checkbox">显示 #1 PV</label>
+        <label><input id="t-coord" type="checkbox">0,0 坐标</label>
+      </div>
+    </section>
+  </div>
+
+  <!-- Right Column: Controls, Multi-PV, Score Chart, Weights & SGF/Coords -->
+  <div class="col">
+    <!-- Mode & Engine Settings -->
+    <section class="card">
+      <div class="card-head">
+        <h2>对局与引擎控制</h2>
+        <div class="field-row">
+          <button id="btn-toggle-analyze" class="ok sm" type="button">⏸ 暂停分析</button>
+        </div>
+      </div>
+      <div class="seg" id="mode-seg">
+        <button type="button" class="on" data-mode="analyze">自由分析</button>
+        <button type="button" class="ghost" data-mode="play-black">人机 (执黑)</button>
+        <button type="button" class="ghost" data-mode="play-white">人机 (执白)</button>
+        <button type="button" class="ghost" data-mode="ai-vs-ai">AI 互搏</button>
+      </div>
+      <div class="form-grid">
+        <label class="field">
+          Multi-PV 候选数
+          <select id="opt-multipv">
+            <option value="1">1 条主变化</option>
+            <option value="3">Top 3 候选</option>
+            <option value="5" selected>Top 5 候选</option>
+            <option value="8">Top 8 候选</option>
+          </select>
+        </label>
+        <label class="field">
+          AI 落子时限（对弈模式）
+          <select id="opt-movetime">
+            <option value="500">0.5 秒/步（极速）</option>
+            <option value="1000" selected>1.0 秒/步（标准）</option>
+            <option value="2500">2.5 秒/步（强力）</option>
+            <option value="5000">5.0 秒/步（深度）</option>
+          </select>
+        </label>
+        <label class="field">
+          分析深度上限
+          <select id="opt-maxdepth">
+            <option value="0" selected>无限加深</option>
+            <option value="10">Depth 10</option>
+            <option value="14">Depth 14</option>
+            <option value="18">Depth 18</option>
+            <option value="24">Depth 24</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>线程数 <span id="threads-hint"></span></span>
+          <select id="opt-threads">
+            <option value="1" selected>1 线程</option>
+          </select>
+        </label>
+        <label class="field">
+          置换表 Hash
+          <select id="opt-hash">
+            <option value="16">16 MB</option>
+            <option value="32" selected>32 MB</option>
+            <option value="64">64 MB</option>
+            <option value="128">128 MB</option>
+          </select>
+        </label>
+        <label class="field" style="justify-content:flex-end">
+          <span class="field-row" style="color:var(--text);padding-bottom:4px">
+            <input id="opt-swap1" type="checkbox"> 启用 Swap1 一手交换
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Live Telemetry + Multi-PV Table -->
+    <section class="card">
+      <div class="card-head">
+        <h2>实时搜索与 Multi-PV <small id="search-state">就绪</small></h2>
+        <small class="hint">悬停行预览 PV · 点击行直接落子</small>
+      </div>
+      <div class="stats-strip">
+        <div class="stat-box"><small>深度 / 选择深</small><strong id="st-depth">—</strong></div>
+        <div class="stat-box"><small>搜索节点</small><strong id="st-nodes">—</strong></div>
+        <div class="stat-box"><small>速度 NPS</small><strong id="st-nps">—</strong></div>
+        <div class="stat-box"><small>用时</small><strong id="st-time">—</strong></div>
+      </div>
+      <table class="pv-table">
+        <thead>
+          <tr>
+            <th style="width:44px">#</th>
+            <th style="width:52px">招法</th>
+            <th style="width:94px">评分 / 胜率</th>
+            <th style="width:46px">深度</th>
+            <th>预测变化 (PV)</th>
+          </tr>
+        </thead>
+        <tbody id="pv-tbody">
+          <tr><td colspan="5" class="hint" style="text-align:center;padding:14px">落子或开启分析后实时展示候选变化</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Score History Curve + Move History -->
+    <section class="card">
+      <div class="card-head">
+        <h2>评分曲线与棋谱 <small>黑方视角 · 点击跳转</small></h2>
+      </div>
+      <div id="score-chart" class="chart"></div>
+      <div id="move-list" class="move-list"></div>
+    </section>
+
+    <!-- NNUE Weight Manager + Import/Export -->
+    <section class="card">
+      <div class="card-head">
+        <h2>Mix9SVQ NNUE 权重与棋谱工具</h2>
+      </div>
+      <div id="weight-dropzone" class="dropzone">
+        <div class="field-row" style="justify-content:space-between">
+          <span id="weight-status" class="hint">正在检查本地缓存与同域 NNUE 权重…</span>
+          <div class="field-row">
+            <input id="weight-file" type="file" accept=".lz4,.bin" class="hidden">
+            <button id="btn-pick-weight" class="sm" type="button">选择本地 .bin.lz4</button>
+            <button id="btn-reload-remote" class="sm ghost" type="button">重新拉取在线权重</button>
+            <button id="btn-clear-weight" class="sm ghost" type="button">切换经典评估</button>
+          </div>
+        </div>
+        <div id="weight-prog-wrap" class="prog hidden"><i id="weight-prog"></i></div>
+        <small>支持将 <code class="mono">mix9svqfreestyle_bsmix.bin.lz4</code>（约 9.6 MB）直接拖放到此处；加载后自动缓存在浏览器 IndexedDB，下次秒开。</small>
+      </div>
+
+      <div style="margin-top:12px;display:grid;gap:8px">
+        <textarea id="moves-input" rows="2" placeholder="粘贴棋谱，如：H8 I9 G8 或 7,7 8,8 6,7"></textarea>
+        <div class="field-row">
+          <button id="btn-import" class="sm" type="button">导入棋谱</button>
+          <button id="btn-copy-std" class="sm ghost" type="button">复制 H8 格式</button>
+          <button id="btn-copy-raw" class="sm ghost" type="button">复制 7,7 格式</button>
+          <button id="btn-toggle-log" class="sm ghost" type="button" style="margin-left:auto">引擎日志</button>
+        </div>
+        <pre id="engine-log" class="hidden mono" style="margin:0;max-height:130px;overflow:auto;background:#0d131c;padding:8px;border-radius:6px;border:1px solid #263547;white-space:pre-wrap"></pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+<script src="./app.js"></script>
+</body>
+</html>

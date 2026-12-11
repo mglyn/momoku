@@ -107,6 +107,35 @@ def check(engine, weight=None):
             if receive(b"bestmove ").strip() != b"bestmove 7,7":
                 raise AssertionError("Disabling Swap1 must restore center opening 7,7")
 
+            # Analysis protocol extensions: MultiPV info lines, static eval/WDL, and policy distribution.
+            send("position startpos moves 7,7 8,8 6,7")
+            send("eval")
+            eval_line = receive(b"info eval ").decode()
+            expected_nnue_flag = " nnue 1" if weight else " nnue 0"
+            if " wdl " not in eval_line or not eval_line.strip().endswith(expected_nnue_flag.strip()):
+                raise AssertionError(f"unexpected eval reply: {eval_line!r}")
+            send("policy")
+            policy_line = receive(b"info policy ").decode()
+            if (f"nnue {1 if weight else 0} ") not in policy_line or ":" not in policy_line:
+                raise AssertionError(f"unexpected policy reply: {policy_line!r}")
+            send("setoption name MultiPV value 3")
+            send("isready")
+            receive(b"readyok")
+            send("go depth 4")
+            seen_mpv = set()
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info depth "):
+                    tokens = line.decode().split()
+                    if "multipv" in tokens:
+                        seen_mpv.add(int(tokens[tokens.index("multipv") + 1]))
+                elif line.startswith(b"bestmove "):
+                    break
+            if not {1, 2}.issubset(seen_mpv):
+                raise AssertionError(f"expected multipv 1 and 2 in search output, got {sorted(seen_mpv)}")
+            send("setoption name MultiPV value 1")
+            send("isready")
+            receive(b"readyok")
+
             # This command waits for the last search before acknowledging isready.
             # A duplicate consumed above otherwise masquerades as the next reply.
             send("ucinewgame")

@@ -18,10 +18,16 @@ go movetime 1000
 go btime 60000 wtime 60000 binc 600 winc 600
 go nodes 100000
 go depth 12
+eval
+policy
 bench 12
 stop
 quit
 ```
+
+- `eval` 输出当前局面的静态评估分与胜/和/负千分比（行棋方视角）：`info eval cp <cp> wdl <w> <d> <l> nnue <0|1>`。
+- `policy` 输出当前局面的候选着法先验概率分布（千分比降序）：`info policy nnue <0|1> <x,y>:<permille> ...`。
+- 启用 `setoption name MultiPV value N` 时，搜索输出的每条 `info depth ...` 行均携带 `multipv <1..N>` 字段。
 
 - `tuneparams` 以 JSON 输出 [src/search_params.h](../src/search_params.h) 中全部 40 项可调参数（含 `default`/`min`/`max`/`step`/`category`），涵盖：
   - **NNUE 控制**（`nnue`）：`NNUEValueScale`、`NNUEPruning`、`NNUERazorScale`、`NNUEFutilityScale`、`NNUEMoveCountScale`；

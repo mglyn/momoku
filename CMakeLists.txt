@@ -104,13 +104,16 @@ if (WIN32)
 endif()
 
 # ---- UCI-like Gomoku protocol engine ----
-add_executable(momoku
-    src/uci.cpp
-)
-target_link_libraries(momoku PRIVATE momoku_core)
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/engine-path-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:momoku>\n")
+if(NOT EMSCRIPTEN)
+    add_executable(momoku
+        src/protocol/uci.cpp
+        src/protocol/cli_main.cpp
+    )
+    target_link_libraries(momoku PRIVATE momoku_core)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/engine-path-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:momoku>\n")
+endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
     add_executable(momoku_position_tests
         tests/position_tests.cpp
     )
@@ -126,7 +129,7 @@ if(BUILD_TESTING)
 endif()
 
 option(MOMOKU_BUILD_BENCH "Build the local performance benchmark" OFF)
-if(MOMOKU_BUILD_BENCH)
+if(MOMOKU_BUILD_BENCH AND NOT EMSCRIPTEN)
     add_executable(momoku_bench
         bench/bench.cpp
     )
@@ -141,7 +144,17 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(MOMOKU_NNUE_ISA "native" CACHE STRING "NNUE architecture: native or an explicit CPU target")
 set(MOMOKU_ALL_NNUE_ISAS ${MOMOKU_NNUE_ARCHITECTURES} ${MOMOKU_NNUE_PORTABLE_ARCHITECTURES})
 set_property(CACHE MOMOKU_NNUE_ISA PROPERTY STRINGS native ${MOMOKU_ALL_NNUE_ISAS})
-if(MOMOKU_NNUE_ISA STREQUAL "native")
+if(EMSCRIPTEN)
+    if(MOMOKU_NNUE_ISA STREQUAL "native")
+        set(selected_isa "WASM_SIMD")
+    elseif(MOMOKU_NNUE_ISA MATCHES "^(WASM_SIMD|WASM_SIMD_RELAXED|WASM_SCALAR)$")
+        set(selected_isa "${MOMOKU_NNUE_ISA}")
+    else()
+        message(FATAL_ERROR
+            "Unsupported Emscripten MOMOKU_NNUE_ISA: ${MOMOKU_NNUE_ISA} "
+            "(use WASM_SIMD, WASM_SIMD_RELAXED, or WASM_SCALAR)")
+    endif()
+elseif(MOMOKU_NNUE_ISA STREQUAL "native")
     momoku_native_isa(selected_isa)
 elseif(MOMOKU_NNUE_ISA IN_LIST MOMOKU_ALL_NNUE_ISAS)
     set(selected_isa "${MOMOKU_NNUE_ISA}")
@@ -173,12 +186,17 @@ if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(momoku_nnue PRIVATE -fsanitize=address,undefined)
 endif()
 target_link_libraries(momoku_core PUBLIC momoku_nnue)
+
+if(EMSCRIPTEN)
+    include(cmake/WasmTarget.cmake)
+endif()
+
 set(MOMOKU_NNUE_TEST_WEIGHT "$ENV{MOMOKU_NNUE_WEIGHT}" CACHE FILEPATH "NNUE regression fixture")
 if(NOT "${MOMOKU_NNUE_TEST_WEIGHT}" STREQUAL "" AND
    (NOT EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}" OR IS_DIRECTORY "${MOMOKU_NNUE_TEST_WEIGHT}"))
     message(FATAL_ERROR "MOMOKU_NNUE_TEST_WEIGHT must name an existing file: '${MOMOKU_NNUE_TEST_WEIGHT}'")
 endif()
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
     add_test(NAME momoku.nnue.architectures
         COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/nnue_architectures.cmake")
     set(nnue_simd_test_sources tests/nnue_simd_tests.cpp)
@@ -201,17 +219,19 @@ if(BUILD_TESTING)
     target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
     add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
 endif()
-if(BUILD_TESTING AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
+if(BUILD_TESTING AND NOT EMSCRIPTEN AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
     add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_RESOLVED_ISA}")
 endif()
 # Each build tree owns its outputs, including different compilers and native/IPO
 # settings with the same NNUE ISA. Consumers use engine-path-<Config>.txt.
-set_target_properties(momoku PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<LOWER_CASE:$<CONFIG>>"
-    OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_nnue_release"
-    OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_nnue_debug")
+if(NOT EMSCRIPTEN)
+    set_target_properties(momoku PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin/$<LOWER_CASE:$<CONFIG>>"
+        OUTPUT_NAME_RELEASE "momok_${PROJECT_VERSION}_nnue_release"
+        OUTPUT_NAME_DEBUG "momok_${PROJECT_VERSION}_nnue_debug")
+endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT EMSCRIPTEN)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         set(protocol_driver "${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_replies.py")

@@ -31,6 +31,34 @@
 #include <unordered_map>
 #include <utility>
 
+#ifdef MOMOKU_SINGLE_THREAD_INLINE
+
+Thread::Thread(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t idx)
+	: idx(idx), worker(std::make_unique<Worker>(sharedState, std::move(sm), idx)) {}
+
+Thread::~Thread() = default;
+
+void Thread::start_searching() {
+	assert(worker != nullptr);
+	worker->start_searching();
+}
+
+void Thread::clear_worker() {
+	assert(worker != nullptr);
+	worker->clear();
+}
+
+void Thread::wait_for_search_finished() {}
+
+void Thread::run_custom_job(std::function<void()> f) {
+	if (f)
+		f();
+}
+
+void Thread::idle_loop() {}
+
+#else
+
 // Constructor launches the thread and waits until it goes to sleep
 // in idle_loop(). Note that 'searching' and 'exit' should be already set.
 Thread::Thread(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t idx)
@@ -108,6 +136,8 @@ void Thread::idle_loop() {
 	}
 }
 
+#endif
+
 SearchManager* ThreadPool::main_manager() const {
 	return main_thread()->worker->main_manager();
 }
@@ -127,7 +157,11 @@ void ThreadPool::set(SharedState sharedState, const SearchManager::UpdateContext
 		threads.clear();
 	}
 
+#ifdef MOMOKU_SINGLE_THREAD_INLINE
+	const size_t requested = sharedState.options["Threads"] > 0 ? 1 : 0;
+#else
 	const size_t requested = sharedState.options["Threads"];
+#endif
 
 	if (requested > 0) { // create new thread(s)
 

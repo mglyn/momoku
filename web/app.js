@@ -1,0 +1,1387 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Momoku Web Calculator main UI controller.
+
+"use strict";
+
+(() => {
+  const BOARD_SIZE = 15;
+  const MATE_THRESHOLD = 30000;
+  const VALUE_MATE = 32000;
+  const WEIGHT_URL = "./weights/mix9svqfreestyle_bsmix.bin.lz4";
+  const WEIGHT_NAME = "mix9svqfreestyle_bsmix.bin.lz4";
+  const IDB_NAME = "momoku-calculator-cache";
+  const IDB_STORE = "weights";
+  const IDB_KEY = "active-mix9svq";
+  const COLS = "ABCDEFGHIJKLMNO";
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (t) =>
+    String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  /* ---------- IndexedDB cache for 9.6 MB NNUE weight ---------- */
+  function openCacheDb() {
+    return new Promise((resolve, reject) => {
+      if (!("indexedDB" in window)) return reject(new Error("IndexedDB unavailable"));
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbGet(key) {
+    try {
+      const db = await openCacheDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function idbSet(key, value) {
+    try {
+      const db = await openCacheDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // Non-fatal: private mode / quota exceeded.
+    }
+  }
+
+  async function idbDelete(key) {
+    try {
+      const db = await openCacheDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // Ignore
+    }
+  }
+
+  /* ---------- Toast ---------- */
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  /* ---------- Coordinate helpers ---------- */
+  // Momoku internal coordinates: x in 0..14 (left->right), y in 0..14 (top->bottom).
+  // Standard Gomoku notation: A..O for x, 15..1 for y (so H8 == 7,7).
+  function toStdCoord(x, y) {
+    return `${COLS[x]}${BOARD_SIZE - y}`;
+  }
+  function toRawCoord(x, y) {
+    return `${x},${y}`;
+  }
+  function fmtCoord(x, y) {
+    return state.useRawCoords ? toRawCoord(x, y) : toStdCoord(x, y);
+  }
+  function parseCoordToken(tok) {
+    const t = tok.trim();
+    if (!t) return null;
+    const raw = /^(\d{1,2}),(\d{1,2})$/.exec(t);
+    if (raw) {
+      const x = Number(raw[1]);
+      const y = Number(raw[2]);
+      if (x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE) return [x, y];
+      return null;
+    }
+    const std = /^([A-Oa-o])(\d{1,2})$/.exec(t);
+    if (std) {
+      const x = COLS.indexOf(std[1].toUpperCase());
+      const row = Number(std[2]);
+      const y = BOARD_SIZE - row;
+      if (x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE) return [x, y];
+      return null;
+    }
+    return null;
+  }
+
+  /* ---------- Score & WDL helpers ---------- */
+  // Momoku Mix9SVQ maps winrate to cp via 200 * ln(r / (1 - r)), so inverse is logistic(cp / 200).
+  function cpToWinPct(cp) {
+    if (cp == null) return 50;
+    if (cp >= MATE_THRESHOLD) return 100;
+    if (cp <= -MATE_THRESHOLD) return 0;
+    return (100 / (1 + Math.exp(-cp / 200)));
+  }
+
+  function formatScoreShort(cp, winMode = false) {
+    if (cp == null) return "—";
+    if (cp >= MATE_THRESHOLD) {
+      const m = Math.max(1, VALUE_MATE - cp);
+      return `W${m}`;
+    }
+    if (cp <= -MATE_THRESHOLD) {
+      const m = Math.max(1, VALUE_MATE + cp);
+      return `L${m}`;
+    }
+    if (winMode) return `${Math.round(cpToWinPct(cp))}%`;
+    return `${cp > 0 ? "+" : ""}${cp}`;
+  }
+
+  function formatScoreLong(cp, sideToMoveIsBlack) {
+    if (cp == null) return "—";
+    const blackCp = sideToMoveIsBlack ? cp : -cp;
+    if (blackCp >= MATE_THRESHOLD) {
+      return `黑必胜 (M${Math.max(1, VALUE_MATE - blackCp)})`;
+    }
+    if (blackCp <= -MATE_THRESHOLD) {
+      return `白必胜 (M${Math.max(1, VALUE_MATE + blackCp)})`;
+    }
+    return `${blackCp > 0 ? "黑优 +" : blackCp < 0 ? "白优 " : "均势 "}${blackCp === 0 ? "0" : Math.abs(blackCp)}`;
+  }
+
+  /* ---------- Win detection (Freestyle 15x15: 5 or more in a row) ---------- */
+  function detectFiveInARow(moves) {
+    if (moves.length < 9) return null;
+    const grid = Array.from({ length: BOARD_SIZE }, () => new Int8Array(BOARD_SIZE));
+    for (let i = 0; i < moves.length; i++) {
+      const [x, y] = moves[i];
+      grid[y][x] = i % 2 === 0 ? 1 : 2;
+    }
+    const lastIdx = moves.length - 1;
+    const [lx, ly] = moves[lastIdx];
+    const color = lastIdx % 2 === 0 ? 1 : 2;
+    const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+    for (const [dx, dy] of dirs) {
+      const line = [[lx, ly]];
+      for (const sign of [-1, 1]) {
+        let nx = lx + sign * dx;
+        let ny = ly + sign * dy;
+        while (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE && grid[ny][nx] === color) {
+          line.push([nx, ny]);
+          nx += sign * dx;
+          ny += sign * dy;
+        }
+      }
+      if (line.length >= 5) {
+        return { winner: color === 1 ? "black" : "white", line };
+      }
+    }
+    if (moves.length >= BOARD_SIZE * BOARD_SIZE) {
+      return { winner: "draw", line: [] };
+    }
+    return null;
+  }
+
+  /* ---------- Application State ---------- */
+  const state = {
+    engineReady: false,
+    nnueLoaded: false,
+    nnueName: "",
+    hasPthreads: false,
+    variant: "",
+    isa: "",
+    maxThreads: 1,
+
+    // Board & variation state
+    mainMoves: [],       // [[x,y], ...]
+    branchMoves: null,   // null when on main line; otherwise full move array of active variation
+    branchOrigin: 0,     // ply where variation diverged
+    ply: 0,              // visible move count in active line
+    scoresByKey: new Map(), // key("x,y ...") -> black-perspective cp
+
+    // Modes & toggles
+    mode: "analyze",     // 'analyze' | 'play-black' | 'play-white' | 'ai-vs-ai'
+    analyzing: true,
+    thinking: false,
+    multiPV: 5,
+    movetime: 1000,
+    maxDepth: 0,
+    threads: 1,
+    hash: 32,
+    swap1: false,
+    showNumbers: true,
+    showCand: true,
+    showWinMode: false,
+    showPolicy: false,
+    showTopPv: false,
+    useRawCoords: false,
+
+    // Live analysis output for current seq
+    seq: 0,
+    pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv: [[x,y]...] }
+    hoverPvRank: null,     // overrides PV preview when hovering a MultiPV row
+    evalInfo: null,        // { cp, w, d, l, nnue } from side-to-move perspective
+    policyList: [],        // [{ x, y, pm }]
+    latestStats: { depth: null, seldepth: null, nodes: null, nps: null, time: null },
+    playTimer: null,
+    aiNextTimer: null,
+    logs: [],
+  };
+
+  function activeLine() {
+    return state.branchMoves || state.mainMoves;
+  }
+
+  function currentMoves() {
+    return activeLine().slice(0, state.ply);
+  }
+
+  function movesKey(moves) {
+    return moves.map(([x, y]) => `${x},${y}`).join(" ");
+  }
+
+  function isBlackTurn() {
+    return state.ply % 2 === 0;
+  }
+
+  function isAiTurn(moves) {
+    if (detectFiveInARow(moves)) return false;
+    const blackToMove = moves.length % 2 === 0;
+    if (state.mode === "ai-vs-ai") return true;
+    if (state.mode === "play-black") return !blackToMove;
+    if (state.mode === "play-white") return blackToMove;
+    return false;
+  }
+
+  /* ---------- Worker communication ---------- */
+  const variantOverride = new URLSearchParams(location.search).get("variant") || "auto";
+  const workerUrl =
+    variantOverride && variantOverride !== "auto"
+      ? `./worker.js?variant=${encodeURIComponent(variantOverride)}`
+      : "./worker.js";
+  const worker = new Worker(workerUrl);
+
+  function appendLog(line) {
+    state.logs.push(line);
+    if (state.logs.length > 200) state.logs.shift();
+    const el = $("engine-log");
+    if (!el.classList.contains("hidden")) {
+      el.textContent = state.logs.join("\n");
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+
+  worker.onmessage = (event) => {
+    const msg = event.data;
+    if (!msg) return;
+
+    if (msg.type === "status") {
+      $("badge-wasm").innerHTML = `<span class="dot"></span>${esc(msg.text)}`;
+      return;
+    }
+
+    if (msg.type === "log") {
+      appendLog(msg.line);
+      return;
+    }
+
+    if (msg.type === "error") {
+      $("badge-wasm").className = "badge badge-err";
+      $("badge-wasm").innerHTML = `<span class="dot"></span>引擎错误`;
+      appendLog("[ERROR] " + msg.error);
+      showToast(msg.error);
+      return;
+    }
+
+    if (msg.type === "ready") {
+      state.engineReady = true;
+      state.hasPthreads = msg.hasPthreads;
+      state.variant = msg.variant;
+      state.isa = msg.isa;
+      state.maxThreads = msg.maxThreads;
+
+      const isRelaxed = msg.variant.includes("relaxed");
+      const simdTag = isRelaxed ? "WASM Relaxed-SIMD" : msg.variant.includes("simd128") ? "WASM SIMD128" : "WASM 标量";
+      const label = msg.hasPthreads
+        ? `${simdTag} · 多线程 (≤${msg.maxThreads}核)`
+        : `${simdTag} · 单线程`;
+      $("badge-wasm").className = "badge badge-ok";
+      $("badge-wasm").innerHTML = `<span class="dot"></span>${label}`;
+
+      // Populate thread selector
+      const sel = $("opt-threads");
+      sel.innerHTML = "";
+      for (let t = 1; t <= state.maxThreads; t++) {
+        const opt = document.createElement("option");
+        opt.value = String(t);
+        opt.textContent = `${t} 线程`;
+        sel.appendChild(opt);
+      }
+      sel.disabled = !state.hasPthreads;
+      $("threads-hint").textContent = state.hasPthreads
+        ? `(${msg.hardwareConcurrency} 核可用)`
+        : msg.crossOriginIsolated
+        ? "(单线程变体)"
+        : "(无 SAB)";
+
+      appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
+      initWeightAutoLoad().then(() => {
+        triggerEngineForPosition();
+      });
+      return;
+    }
+
+    if (msg.type === "weightLoaded") {
+      $("weight-prog-wrap").classList.add("hidden");
+      if (msg.ok) {
+        state.nnueLoaded = true;
+        state.nnueName = msg.name;
+        $("badge-nnue").className = "badge badge-ok";
+        $("badge-nnue").innerHTML = `<span class="dot"></span>Mix9SVQ NNUE`;
+        const mb = (msg.bytes / (1024 * 1024)).toFixed(2);
+        $("weight-status").innerHTML = `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
+        showToast("Mix9SVQ NNUE 权重加载完成");
+        triggerEngineForPosition();
+      } else {
+        state.nnueLoaded = false;
+        $("badge-nnue").className = "badge badge-err";
+        $("badge-nnue").innerHTML = `<span class="dot"></span>权重加载失败`;
+        $("weight-status").textContent = `权重加载失败：${msg.error}`;
+        showToast(`权重加载失败：${msg.error}`);
+      }
+      return;
+    }
+
+    if (msg.type === "weightUnloaded") {
+      state.nnueLoaded = false;
+      state.nnueName = "";
+      $("badge-nnue").className = "badge badge-warn";
+      $("badge-nnue").innerHTML = `<span class="dot"></span>经典评估`;
+      $("weight-status").textContent = "当前使用内置经典评估（可拖入 .bin.lz4 启用 NNUE）";
+      showToast("已切换为内置经典评估");
+      triggerEngineForPosition();
+      return;
+    }
+
+    if (msg.type === "eval") {
+      if (msg.seq !== state.seq) return;
+      parseEvalLine(msg.line);
+      renderEvalBar();
+      return;
+    }
+
+    if (msg.type === "policy") {
+      if (msg.seq !== state.seq) return;
+      parsePolicyLine(msg.line);
+      renderBoard();
+      return;
+    }
+
+    if (msg.type === "info") {
+      if (msg.seq !== state.seq) return;
+      parseInfoLine(msg.line);
+      renderAnalysisViews();
+      renderBoard();
+      return;
+    }
+
+    if (msg.type === "analysisDone") {
+      if (msg.seq !== state.seq) return;
+      state.thinking = false;
+      $("search-state").textContent = "分析完成";
+      return;
+    }
+
+    if (msg.type === "aiMove") {
+      if (msg.seq !== state.seq) return;
+      state.thinking = false;
+      $("search-state").textContent = "落子完成";
+      if (msg.move === "swap") {
+        showToast("AI 选择交换先后手 (Swap1)！");
+        // Flip human/AI color in play mode
+        if (state.mode === "play-black") setMode("play-white", true);
+        else if (state.mode === "play-white") setMode("play-black", true);
+        renderAll();
+        return;
+      }
+      const parsed = parseCoordToken(msg.move);
+      if (parsed) {
+        playMove(parsed[0], parsed[1], true);
+      }
+      return;
+    }
+  };
+
+  /* ---------- Parsing engine output lines ---------- */
+  function parseEvalLine(line) {
+    // info eval cp <cp> wdl <w> <d> <l> nnue <0|1>
+    const m = /info eval cp (-?\d+) wdl (\d+) (\d+) (\d+) nnue (\d)/.exec(line);
+    if (!m) return;
+    state.evalInfo = {
+      cp: Number(m[1]),
+      w: Number(m[2]),
+      d: Number(m[3]),
+      l: Number(m[4]),
+      nnue: m[5] === "1",
+    };
+    const key = movesKey(currentMoves());
+    if (!state.scoresByKey.has(key)) {
+      const blackCp = isBlackTurn() ? state.evalInfo.cp : -state.evalInfo.cp;
+      state.scoresByKey.set(key, blackCp);
+      renderScoreChart();
+    }
+  }
+
+  function parsePolicyLine(line) {
+    // info policy nnue <0|1> x,y:pm ...
+    const parts = line.trim().split(/\s+/);
+    const out = [];
+    for (let i = 4; i < parts.length; i++) {
+      const [coord, pmStr] = parts[i].split(":");
+      const xy = parseCoordToken(coord || "");
+      const pm = Number(pmStr);
+      if (xy && Number.isFinite(pm)) {
+        out.push({ x: xy[0], y: xy[1], pm });
+      }
+    }
+    state.policyList = out;
+  }
+
+  function parseInfoLine(line) {
+    const ws = line.trim().split(/\s+/);
+    const pvIdx = ws.indexOf("pv");
+    const limit = pvIdx >= 0 ? pvIdx : ws.length;
+    let depth = null;
+    let seldepth = null;
+    let multipv = 1;
+    let score = null;
+    let bound = "";
+    let nodes = null;
+    let nps = null;
+    let time = null;
+
+    for (let i = 1; i < limit; ) {
+      const k = ws[i];
+      if (k === "depth" && i + 1 < limit) { depth = Number(ws[i + 1]); i += 2; }
+      else if (k === "seldepth" && i + 1 < limit) { seldepth = Number(ws[i + 1]); i += 2; }
+      else if (k === "multipv" && i + 1 < limit) { multipv = Number(ws[i + 1]); i += 2; }
+      else if (k === "score" && i + 2 < limit) { score = Number(ws[i + 2]); i += 3; }
+      else if (k === "lowerbound" || k === "upperbound") { bound = k; i += 1; }
+      else if (k === "nodes" && i + 1 < limit) { nodes = Number(ws[i + 1]); i += 2; }
+      else if (k === "nps" && i + 1 < limit) { nps = Number(ws[i + 1]); i += 2; }
+      else if (k === "time" && i + 1 < limit) { time = Number(ws[i + 1]); i += 2; }
+      else { i += 1; }
+    }
+
+    const pv = [];
+    if (pvIdx >= 0) {
+      for (let i = pvIdx + 1; i < ws.length; i++) {
+        const xy = parseCoordToken(ws[i]);
+        if (xy) pv.push(xy);
+      }
+    }
+
+    if (depth != null) state.latestStats.depth = depth;
+    if (seldepth != null) state.latestStats.seldepth = seldepth;
+    if (nodes != null) state.latestStats.nodes = nodes;
+    if (nps != null) state.latestStats.nps = nps;
+    if (time != null) state.latestStats.time = time;
+
+    if (pv.length > 0 && score != null) {
+      // If a brand new depth starts on multipv 1, keep previous lower ranks until overwritten cleanly.
+      state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv });
+      if (multipv === 1) {
+        const blackCp = isBlackTurn() ? score : -score;
+        state.scoresByKey.set(movesKey(currentMoves()), blackCp);
+      }
+    }
+  }
+
+  /* ---------- Weight loading (IndexedDB -> same-origin ./weights/ -> local picker) ---------- */
+  async function sendWeightBuffer(buffer, name, saveToCache = true) {
+    if (saveToCache) {
+      await idbSet(IDB_KEY, { name, buffer: buffer.slice(0), savedAt: Date.now() });
+    }
+    $("weight-status").textContent = `正在解压并初始化 ${name}…`;
+    worker.postMessage({ type: "loadWeight", name, buffer }, [buffer]);
+  }
+
+  async function fetchRemoteWeight() {
+    $("weight-status").textContent = "正在下载 Mix9SVQ NNUE 权重 (~9.6 MB)…";
+    $("weight-prog-wrap").classList.remove("hidden");
+    $("weight-prog").style.width = "0%";
+    try {
+      const resp = await fetch(WEIGHT_URL);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const total = Number(resp.headers.get("Content-Length") || 0);
+      if (!resp.body || !resp.body.getReader) {
+        const buf = await resp.arrayBuffer();
+        await sendWeightBuffer(buf, WEIGHT_NAME, true);
+        return true;
+      }
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        if (total > 0) {
+          const pct = Math.min(100, (loaded / total) * 100);
+          $("weight-prog").style.width = `${pct.toFixed(1)}%`;
+          $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pct.toFixed(0)}%)`;
+        } else {
+          $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} MB`;
+        }
+      }
+      const merged = new Uint8Array(loaded);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      await sendWeightBuffer(merged.buffer, WEIGHT_NAME, true);
+      return true;
+    } catch (err) {
+      $("weight-prog-wrap").classList.add("hidden");
+      $("weight-status").textContent = "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
+      appendLog(`Remote weight unavailable (${WEIGHT_URL}): ${err}`);
+      return false;
+    }
+  }
+
+  async function initWeightAutoLoad() {
+    const cached = await idbGet(IDB_KEY);
+    if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
+      $("weight-status").textContent = `从本地缓存加载 ${cached.name || WEIGHT_NAME}…`;
+      await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
+      return;
+    }
+    await fetchRemoteWeight();
+  }
+
+  /* ---------- Engine orchestration ---------- */
+  function clearTransientAnalysis() {
+    state.pvMap.clear();
+    state.hoverPvRank = null;
+    state.evalInfo = null;
+    state.policyList = [];
+    state.latestStats = { depth: null, seldepth: null, nodes: null, nps: null, time: null };
+  }
+
+  function triggerEngineForPosition(forceAiPlay = false) {
+    clearTimeout(state.aiNextTimer);
+    if (!state.engineReady) return;
+
+    state.seq += 1;
+    clearTransientAnalysis();
+    const moves = currentMoves();
+    const rawMoves = moves.map(([x, y]) => toRawCoord(x, y));
+    const outcome = detectFiveInARow(moves);
+
+    if (outcome) {
+      state.thinking = false;
+      worker.postMessage({ type: "stop", seq: state.seq });
+      $("search-state").textContent = outcome.winner === "draw" ? "满盘和棋" : `${outcome.winner === "black" ? "黑" : "白"}方已五连`;
+      renderAll();
+      return;
+    }
+
+    if (forceAiPlay || isAiTurn(moves)) {
+      state.thinking = true;
+      $("search-state").textContent = "AI 思考中…";
+      const swapable = state.swap1 && moves.length === 1;
+      worker.postMessage({
+        type: "play",
+        seq: state.seq,
+        moves: rawMoves,
+        movetime: state.movetime,
+        depth: 0,
+        swapable,
+      });
+      renderAll();
+      return;
+    }
+
+    if (state.mode === "analyze" && state.analyzing) {
+      state.thinking = true;
+      $("search-state").textContent = "实时分析中…";
+      worker.postMessage({
+        type: "analyze",
+        seq: state.seq,
+        moves: rawMoves,
+        multiPV: state.multiPV,
+        maxDepth: state.maxDepth,
+      });
+    } else {
+      state.thinking = false;
+      $("search-state").textContent = state.mode === "analyze" ? "分析已暂停" : "等待你的落子";
+      worker.postMessage({ type: "stop", seq: state.seq });
+      worker.postMessage({ type: "probe", seq: state.seq, moves: rawMoves });
+    }
+    renderAll();
+  }
+
+  /* ---------- Board mutations & branching ---------- */
+  function playMove(x, y, fromAi = false) {
+    stopAutoPlay();
+    const cur = currentMoves();
+    if (detectFiveInARow(cur)) return;
+    if (cur.some(([mx, my]) => mx === x && my === y)) return;
+
+    const line = activeLine();
+    if (state.ply < line.length) {
+      // Stepping back and playing the exact same move simply steps forward.
+      const next = line[state.ply];
+      if (next[0] === x && next[1] === y) {
+        state.ply += 1;
+      } else if (!state.branchMoves) {
+        // Fork into a variation branch while preserving mainMoves.
+        state.branchOrigin = state.ply;
+        state.branchMoves = state.mainMoves.slice(0, state.ply);
+        state.branchMoves.push([x, y]);
+        state.ply = state.branchMoves.length;
+      } else {
+        state.branchMoves = state.branchMoves.slice(0, state.ply);
+        state.branchMoves.push([x, y]);
+        state.ply = state.branchMoves.length;
+      }
+    } else {
+      line.push([x, y]);
+      state.ply = line.length;
+    }
+
+    syncUrlHash();
+    if (fromAi && state.mode === "ai-vs-ai" && !detectFiveInARow(currentMoves())) {
+      renderAll();
+      state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);
+    } else {
+      triggerEngineForPosition();
+    }
+  }
+
+  function goToPly(target) {
+    const line = activeLine();
+    const nextPly = Math.max(0, Math.min(line.length, target));
+    if (nextPly === state.ply) return;
+    state.ply = nextPly;
+    syncUrlHash();
+    triggerEngineForPosition();
+  }
+
+  function undoMove() {
+    stopAutoPlay();
+    if (state.ply === 0) return;
+    // In Human vs AI mode, undo 2 plies when it's human's turn so the human re-plays cleanly.
+    const isHumanVsAi = state.mode === "play-black" || state.mode === "play-white";
+    if (isHumanVsAi && !isAiTurn(currentMoves()) && state.ply >= 2) {
+      state.ply -= 2;
+    } else {
+      state.ply -= 1;
+    }
+    if (state.branchMoves && state.ply <= state.branchOrigin) {
+      state.branchMoves = null;
+    }
+    syncUrlHash();
+    triggerEngineForPosition();
+  }
+
+  function resetGame() {
+    stopAutoPlay();
+    state.mainMoves = [];
+    state.branchMoves = null;
+    state.branchOrigin = 0;
+    state.ply = 0;
+    state.scoresByKey.clear();
+    syncUrlHash();
+    if (state.engineReady) {
+      worker.postMessage({ type: "newGame", seq: ++state.seq });
+    }
+    triggerEngineForPosition();
+  }
+
+  function setMode(mode, keepAnalyzing = false) {
+    state.mode = mode;
+    if (mode === "analyze" && !keepAnalyzing) {
+      state.analyzing = true;
+    }
+    document.querySelectorAll("#mode-seg button").forEach((btn) => {
+      const on = btn.dataset.mode === mode;
+      btn.className = on ? "on" : "ghost";
+    });
+    updateAnalyzeButton();
+    triggerEngineForPosition();
+  }
+
+  function updateAnalyzeButton() {
+    const btn = $("btn-toggle-analyze");
+    if (state.mode !== "analyze") {
+      btn.classList.add("hidden");
+      return;
+    }
+    btn.classList.remove("hidden");
+    btn.textContent = state.analyzing ? "⏸ 暂停分析" : "▶ 开始分析";
+    btn.className = state.analyzing ? "warn sm" : "ok sm";
+  }
+
+  /* ---------- Static SVG grid + edge coordinate labels ---------- */
+  function buildBoardChrome() {
+    const svg = $("board-svg");
+    let s = "";
+    const step = 100; // 15 * 100 = 1500
+    const first = 50;
+    const last = 1450;
+    for (let i = 0; i < BOARD_SIZE; i++) {
+      const pos = first + i * step;
+      const sw = i === 0 || i === BOARD_SIZE - 1 ? 3.2 : 1.8;
+      s += `<line x1="${first}" y1="${pos}" x2="${last}" y2="${pos}" stroke="#5b3b1b" stroke-width="${sw}"/>`;
+      s += `<line x1="${pos}" y1="${first}" x2="${pos}" y2="${last}" stroke="#5b3b1b" stroke-width="${sw}"/>`;
+    }
+    // Traditional 5 star points (3,3), (11,3), (7,7), (3,11), (11,11)
+    for (const [sx, sy] of [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]]) {
+      s += `<circle cx="${first + sx * step}" cy="${first + sy * step}" r="9.5" fill="#4e3114"/>`;
+    }
+    svg.innerHTML = s;
+
+    const grid = $("board-grid");
+    grid.innerHTML = "";
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const cell = document.createElement("div");
+        cell.className = "cell";
+        cell.dataset.x = String(x);
+        cell.dataset.y = String(y);
+        cell.addEventListener("click", () => {
+          if (state.mode === "ai-vs-ai") return;
+          if (isAiTurn(currentMoves()) && state.thinking) return;
+          playMove(x, y, false);
+        });
+        grid.appendChild(cell);
+      }
+    }
+    renderCoordLabels();
+  }
+
+  function renderCoordLabels() {
+    const top = $("coords-top");
+    const bottom = $("coords-bottom");
+    const left = $("coords-left");
+    const right = $("coords-right");
+    const xLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : COLS[i]));
+    const yLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : String(BOARD_SIZE - i)));
+    const xHtml = xLabels.map((c) => `<span>${c}</span>`).join("");
+    const yHtml = yLabels.map((c) => `<span>${c}</span>`).join("");
+    top.innerHTML = xHtml;
+    bottom.innerHTML = xHtml;
+    left.innerHTML = yHtml;
+    right.innerHTML = yHtml;
+  }
+
+  /* ---------- Rendering Board, Overlays, Eval Bar, Multi-PV, Chart, Moves ---------- */
+  function tierClass(score, bestScore) {
+    if (score >= MATE_THRESHOLD) return "cand-tier-best";
+    if (score <= -MATE_THRESHOLD) return "cand-tier-bad";
+    const diff = (bestScore ?? score) - score;
+    if (diff <= 12) return "cand-tier-best";
+    if (diff <= 45) return "cand-tier-good";
+    if (diff <= 110) return "cand-tier-ok";
+    if (diff <= 240) return "cand-tier-warn";
+    return "cand-tier-bad";
+  }
+
+  function renderBoard() {
+    const moves = currentMoves();
+    const outcome = detectFiveInARow(moves);
+    const stoneAt = new Map();
+    moves.forEach(([x, y], i) => stoneAt.set(`${x},${y}`, i));
+
+    const winSet = new Set((outcome?.line || []).map(([x, y]) => `${x},${y}`));
+
+    // Policy heatmap lookup
+    const policyMap = new Map();
+    if (state.showPolicy && !outcome) {
+      for (const p of state.policyList) {
+        if (p.pm >= 5) policyMap.set(`${p.x},${p.y}`, p.pm);
+      }
+    }
+
+    // Multi-PV candidate lookup (sorted by score desc, tie-break by rank)
+    const candMap = new Map();
+    const pvRows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    const bestScore = pvRows.length ? pvRows[0].score : null;
+    if (state.showCand && !outcome && state.mode === "analyze") {
+      for (const row of pvRows) {
+        if (!row.pv.length) continue;
+        const [cx, cy] = row.pv[0];
+        const k = `${cx},${cy}`;
+        if (!stoneAt.has(k) && !candMap.has(k)) {
+          candMap.set(k, row);
+        }
+      }
+    }
+
+    // PV ghost stones (hovered PV row takes precedence over "show #1 PV" toggle)
+    const ghostMap = new Map();
+    const previewRow =
+      state.hoverPvRank != null
+        ? state.pvMap.get(state.hoverPvRank)
+        : state.showTopPv
+        ? state.pvMap.get(1)
+        : null;
+    if (previewRow && !outcome) {
+      previewRow.pv.forEach(([gx, gy], idx) => {
+        const k = `${gx},${gy}`;
+        if (!stoneAt.has(k) && !ghostMap.has(k)) {
+          ghostMap.set(k, { step: idx + 1, isBlack: (state.ply + idx) % 2 === 0 });
+        }
+      });
+    }
+
+    // Hover preview stone color reflects side to move
+    $("board-grid").style.setProperty(
+      "--hover-stone",
+      isBlackTurn() ? "rgba(18, 24, 34, .48)" : "rgba(245, 248, 252, .62)"
+    );
+
+    const cells = $("board-grid").children;
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        const cell = cells[y * BOARD_SIZE + x];
+        const key = `${x},${y}`;
+        const idx = stoneAt.get(key);
+        const label = `${toStdCoord(x, y)} (${key})`;
+
+        if (idx != null) {
+          cell.className = "cell occupied";
+          const isB = idx % 2 === 0;
+          const isLast = idx === moves.length - 1;
+          const isWin = winSet.has(key);
+          cell.title = `${label} · 第 ${idx + 1} 手 (${isB ? "黑" : "白"})`;
+          cell.innerHTML = `<div class="stone ${isB ? "black" : "white"}${isLast ? " last" : ""}${isWin ? " win-stone" : ""}">${state.showNumbers ? idx + 1 : ""}</div>`;
+          continue;
+        }
+
+        cell.className = "cell";
+        cell.title = label;
+        let inner = "";
+
+        const pm = policyMap.get(key);
+        if (pm != null) {
+          const ratio = Math.min(1, pm / 500);
+          const alpha = (0.22 + ratio * 0.65).toFixed(2);
+          const inset = Math.round(28 - ratio * 18);
+          inner += `<div class="policy-dot" style="inset:${inset}%;background:rgba(139,92,246,${alpha})">${pm >= 20 ? `${Math.round(pm / 10)}%` : ""}</div>`;
+        }
+
+        const cand = candMap.get(key);
+        if (cand && !ghostMap.has(key)) {
+          const tier = tierClass(cand.score, bestScore);
+          const valTxt = formatScoreShort(cand.score, state.showWinMode);
+          const subTxt = state.showWinMode ? formatScoreShort(cand.score, false) : `#${cand.rank}`;
+          inner += `<div class="cand-badge ${tier}${cand.rank === 1 ? " rank-1" : ""}"><span class="cb-val">${valTxt}</span><span class="cb-sub">${subTxt}</span></div>`;
+          cell.title = `${label} · 候选 #${cand.rank} · 评分 ${cand.score} (${cpToWinPct(cand.score).toFixed(1)}%)`;
+        }
+
+        const ghost = ghostMap.get(key);
+        if (ghost) {
+          inner += `<div class="pv-ghost ${ghost.isBlack ? "black" : "white"}">${ghost.step}</div>`;
+        }
+
+        cell.innerHTML = inner;
+      }
+    }
+
+    // Banners
+    const winEl = $("banner-win");
+    if (outcome) {
+      winEl.classList.remove("hidden");
+      winEl.innerHTML =
+        outcome.winner === "draw"
+          ? "<b>满盘和棋</b>（225 手无五连）"
+          : `<b>${outcome.winner === "black" ? "黑方" : "白方"}五连获胜！</b>（共 ${moves.length} 手）`;
+    } else {
+      winEl.classList.add("hidden");
+    }
+
+    const brEl = $("banner-branch");
+    if (state.branchMoves) {
+      brEl.classList.remove("hidden");
+      $("branch-text").textContent = `当前处于变着分支（分叉自第 ${state.branchOrigin} 手，主线共 ${state.mainMoves.length} 手）`;
+    } else {
+      brEl.classList.add("hidden");
+    }
+
+    const swapEl = $("banner-swap");
+    if (state.swap1 && moves.length === 1 && !outcome) {
+      swapEl.classList.remove("hidden");
+    } else {
+      swapEl.classList.add("hidden");
+    }
+
+    // Ply controls & turn indicator
+    const lineLen = activeLine().length;
+    $("b-range").max = String(lineLen);
+    $("b-range").value = String(state.ply);
+    $("b-ply").textContent = `${state.ply} / ${lineLen}`;
+    $("turn-hint").textContent = outcome
+      ? "对局已结束"
+      : `轮到 ${isBlackTurn() ? "黑方" : "白方"}（第 ${state.ply + 1} 手）`;
+  }
+
+  function renderEvalBar() {
+    const pv1 = state.pvMap.get(1);
+    const stmIsBlack = isBlackTurn();
+    let bPct = 50;
+    let dPct = 0;
+    let wPct = 50;
+    let displayCp = null;
+
+    if (pv1 && pv1.score != null) {
+      displayCp = pv1.score;
+      const stmWin = cpToWinPct(pv1.score);
+      if (state.evalInfo && Math.abs(pv1.score) < MATE_THRESHOLD && state.evalInfo.d > 0) {
+        // Blend static draw estimate with search score smoothly.
+        dPct = Math.min(35, state.evalInfo.d / 10);
+        const rem = 100 - dPct;
+        const bWin = (stmIsBlack ? stmWin : 100 - stmWin) * (rem / 100);
+        bPct = bWin;
+        wPct = Math.max(0, rem - bWin);
+      } else {
+        bPct = stmIsBlack ? stmWin : 100 - stmWin;
+        wPct = 100 - bPct;
+      }
+    } else if (state.evalInfo) {
+      displayCp = state.evalInfo.cp;
+      const w = state.evalInfo.w / 10;
+      const d = state.evalInfo.d / 10;
+      const l = state.evalInfo.l / 10;
+      bPct = stmIsBlack ? w : l;
+      dPct = d;
+      wPct = stmIsBlack ? l : w;
+    }
+
+    $("bar-b").style.width = `${bPct.toFixed(1)}%`;
+    $("bar-d").style.width = `${dPct.toFixed(1)}%`;
+    $("bar-w").style.width = `${wPct.toFixed(1)}%`;
+    $("wdl-black").textContent = `黑 ${(bPct + dPct / 2).toFixed(1)}%`;
+    $("wdl-white").textContent = `白 ${(wPct + dPct / 2).toFixed(1)}%`;
+
+    const scoreEl = $("eval-score");
+    scoreEl.textContent = displayCp == null ? "—" : formatScoreLong(displayCp, stmIsBlack);
+    const blackCp = displayCp == null ? 0 : stmIsBlack ? displayCp : -displayCp;
+    scoreEl.className =
+      "eval-score" +
+      (blackCp >= MATE_THRESHOLD ? " win" : blackCp <= -MATE_THRESHOLD ? " loss" : blackCp < -20 ? " neg" : "");
+  }
+
+  function renderAnalysisViews() {
+    renderEvalBar();
+
+    const st = state.latestStats;
+    $("st-depth").textContent = st.depth != null ? `${st.depth}${st.seldepth ? ` / ${st.seldepth}` : ""}` : "—";
+    $("st-nodes").textContent = st.nodes != null ? st.nodes.toLocaleString() : "—";
+    $("st-nps").textContent = st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
+    $("st-time").textContent = st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
+
+    const tbody = $("pv-tbody");
+    const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="hint" style="text-align:center;padding:14px">等待引擎搜索结果…</td></tr>';
+      return;
+    }
+
+    const bestScore = rows[0].score;
+    tbody.innerHTML = rows
+      .map((r) => {
+        const first = r.pv[0];
+        const moveTxt = first ? fmtCoord(first[0], first[1]) : "—";
+        const winPct = cpToWinPct(r.score).toFixed(1);
+        const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
+        const pvText = r.pv.slice(0, 10).map(([x, y]) => fmtCoord(x, y)).join(" → ");
+        const tier = tierClass(r.score, bestScore);
+        return `<tr data-rank="${r.rank}">
+          <td><span class="pv-rank ${tier}">#${r.rank}</span></td>
+          <td><b>${esc(moveTxt)}</b></td>
+          <td><b>${esc(formatScoreShort(r.score, false))}${boundTag}</b> <small>(${winPct}%)</small></td>
+          <td class="mono">${r.depth ?? "—"}</td>
+          <td class="pv-line">${esc(pvText)}</td>
+        </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll("tr[data-rank]").forEach((tr) => {
+      const rank = Number(tr.dataset.rank);
+      tr.addEventListener("mouseenter", () => {
+        state.hoverPvRank = rank;
+        renderBoard();
+      });
+      tr.addEventListener("mouseleave", () => {
+        state.hoverPvRank = null;
+        renderBoard();
+      });
+      tr.addEventListener("click", () => {
+        const row = state.pvMap.get(rank);
+        if (row && row.pv.length) {
+          state.hoverPvRank = null;
+          playMove(row.pv[0][0], row.pv[0][1], false);
+        }
+      });
+    });
+
+    renderScoreChart();
+  }
+
+  function renderScoreChart() {
+    const el = $("score-chart");
+    const line = activeLine();
+    const pts = [];
+    for (let p = 0; p <= line.length; p++) {
+      const key = movesKey(line.slice(0, p));
+      if (state.scoresByKey.has(key)) {
+        const cp = state.scoresByKey.get(key);
+        const y = cp / (Math.abs(cp) + 600);
+        pts.push([p, y, p % 2 === 1 ? "#81dfb0" : "#93c5fd"]);
+      }
+    }
+
+    const W = Math.max(300, Math.min(620, el.clientWidth || 520));
+    const H = 148;
+    const L = 44;
+    const R = 10;
+    const T = 10;
+    const B = 22;
+    const xMax = Math.max(1, line.length);
+    const X = (x) => L + (x / xMax) * (W - L - R);
+    const Y = (y) => T + ((1 - (y + 1) / 2)) * (H - T - B);
+    const cpY = (v) => v / (Math.abs(v) + 600);
+
+    const yTicks = [
+      { v: cpY(-32000), label: "白胜" },
+      { v: cpY(-600), label: "-600" },
+      { v: 0, label: "0" },
+      { v: cpY(600), label: "+600" },
+      { v: cpY(32000), label: "黑胜" },
+    ];
+
+    let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+    for (const t of yTicks) {
+      s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(t.v)}" y2="${Y(t.v)}"/><text x="${L - 5}" y="${Y(t.v) + 4}" text-anchor="end">${t.label}</text>`;
+    }
+    const xt = Math.min(6, xMax);
+    for (let i = 0; i <= xt; i++) {
+      const v = Math.round((xMax * i) / xt);
+      s += `<text x="${X(v)}" y="${H - 6}" text-anchor="middle">${v}</text>`;
+    }
+    s += `<line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}"/>`;
+    s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="#475569" stroke-width="1.2"/>`;
+    if (pts.length >= 2) {
+      s += `<polyline points="${pts.map((p) => `${X(p[0])},${Y(p[1])}`).join(" ")}" fill="none" stroke="#60a5fa" stroke-width="2"/>`;
+    }
+    for (const p of pts) {
+      s += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.8" fill="${p[2]}"/>`;
+    }
+    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="#e24e32" stroke-width="1.6"/>`;
+    s += "</svg>";
+    el.innerHTML = s;
+    el.style.cursor = "pointer";
+    el.firstChild.onclick = (ev) => {
+      const r = el.firstChild.getBoundingClientRect();
+      const px = ((ev.clientX - r.left) / r.width) * W;
+      const ply = Math.round(((px - L) / (W - L - R)) * xMax);
+      goToPly(ply);
+    };
+  }
+
+  function renderMoveList() {
+    const el = $("move-list");
+    const line = activeLine();
+    if (!line.length) {
+      el.innerHTML = '<span class="hint">尚无落子，点击棋盘任意交叉点开始</span>';
+      return;
+    }
+    el.innerHTML = line
+      .map(([x, y], i) => {
+        const cls = `move-chip ${i % 2 === 0 ? "b" : "w"}${i + 1 === state.ply ? " cur" : ""}`;
+        return `<button type="button" class="${cls}" data-k="${i + 1}" title="第 ${i + 1} 手 · ${toStdCoord(x, y)} (${x},${y})">${i + 1}. ${fmtCoord(x, y)}</button>`;
+      })
+      .join("");
+    el.querySelectorAll("button[data-k]").forEach((btn) => {
+      btn.onclick = () => goToPly(Number(btn.dataset.k));
+    });
+    const curBtn = el.querySelector(".cur");
+    if (curBtn) {
+      const box = el.getBoundingClientRect();
+      const rect = curBtn.getBoundingClientRect();
+      if (rect.top < box.top) {
+        el.scrollTop -= box.top - rect.top + 4;
+      } else if (rect.bottom > box.bottom) {
+        el.scrollTop += rect.bottom - box.bottom + 4;
+      }
+    }
+  }
+
+  function renderAll() {
+    renderBoard();
+    renderAnalysisViews();
+    renderMoveList();
+  }
+
+  /* ---------- Autoplay ---------- */
+  function stopAutoPlay() {
+    if (state.playTimer) {
+      clearInterval(state.playTimer);
+      state.playTimer = null;
+      $("b-play").textContent = "▶";
+    }
+  }
+  function toggleAutoPlay() {
+    if (state.playTimer) return stopAutoPlay();
+    const len = activeLine().length;
+    if (len === 0) return;
+    if (state.ply >= len) state.ply = 0;
+    $("b-play").textContent = "⏸";
+    state.playTimer = setInterval(() => {
+      if (state.ply >= activeLine().length) return stopAutoPlay();
+      goToPly(state.ply + 1);
+    }, 450);
+  }
+
+  /* ---------- URL hash & import/export ---------- */
+  function syncUrlHash() {
+    const moves = currentMoves();
+    if (!moves.length) {
+      history.replaceState(null, "", location.pathname + location.search);
+    } else {
+      const encoded = moves.map(([x, y]) => `${x},${y}`).join("_");
+      history.replaceState(null, "", `#m=${encoded}`);
+    }
+  }
+
+  function loadFromUrlHash() {
+    const h = new URLSearchParams(location.hash.slice(1));
+    const raw = h.get("m");
+    if (!raw) return;
+    const tokens = raw.split(/[_\s]+/).filter(Boolean);
+    const seen = new Set();
+    const parsed = [];
+    for (const tok of tokens) {
+      const xy = parseCoordToken(tok);
+      if (!xy) break;
+      const k = `${xy[0]},${xy[1]}`;
+      if (seen.has(k)) break;
+      seen.add(k);
+      parsed.push(xy);
+    }
+    if (parsed.length) {
+      state.mainMoves = parsed;
+      state.ply = parsed.length;
+    }
+  }
+
+  function importMovesText(text) {
+    const tokens = text
+      .replace(/^\s*\d+\.\s*/gm, " ")
+      .replace(/→|->|;/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    const seen = new Set();
+    const parsed = [];
+    for (const tok of tokens) {
+      // Strip optional move number prefixes like "1." or "12)"
+      const cleaned = tok.replace(/^\d+[.)]/, "");
+      if (!cleaned) continue;
+      const xy = parseCoordToken(cleaned);
+      if (!xy) {
+        showToast(`无法识别着法：${tok}`);
+        return;
+      }
+      const k = `${xy[0]},${xy[1]}`;
+      if (seen.has(k)) {
+        showToast(`存在重复落子：${tok}`);
+        return;
+      }
+      seen.add(k);
+      parsed.push(xy);
+    }
+    state.mainMoves = parsed;
+    state.branchMoves = null;
+    state.branchOrigin = 0;
+    state.ply = parsed.length;
+    state.scoresByKey.clear();
+    syncUrlHash();
+    showToast(`已导入 ${parsed.length} 手棋谱`);
+    triggerEngineForPosition();
+  }
+
+  /* ---------- Event Wiring ---------- */
+  function bindEvents() {
+    $("b-first").onclick = () => { stopAutoPlay(); goToPly(0); };
+    $("b-prev").onclick = () => { stopAutoPlay(); goToPly(state.ply - 1); };
+    $("b-next").onclick = () => { stopAutoPlay(); goToPly(state.ply + 1); };
+    $("b-last").onclick = () => { stopAutoPlay(); goToPly(activeLine().length); };
+    $("b-play").onclick = toggleAutoPlay;
+    $("b-range").oninput = (e) => { stopAutoPlay(); goToPly(Number(e.target.value)); };
+
+    $("btn-undo").onclick = undoMove;
+    $("btn-new").onclick = resetGame;
+    $("btn-ai-now").onclick = () => triggerEngineForPosition(true);
+    $("btn-best-play").onclick = () => {
+      const top = state.pvMap.get(1);
+      if (top && top.pv.length) {
+        playMove(top.pv[0][0], top.pv[0][1], false);
+      } else {
+        triggerEngineForPosition(true);
+      }
+    };
+    $("btn-do-swap").onclick = () => triggerEngineForPosition(true);
+
+    $("btn-branch-back").onclick = () => {
+      state.branchMoves = null;
+      state.ply = Math.min(state.ply, state.mainMoves.length);
+      syncUrlHash();
+      triggerEngineForPosition();
+    };
+    $("btn-branch-promote").onclick = () => {
+      if (!state.branchMoves) return;
+      state.mainMoves = state.branchMoves.slice();
+      state.branchMoves = null;
+      state.branchOrigin = 0;
+      syncUrlHash();
+      showToast("已将当前变着设为主线");
+      renderAll();
+    };
+
+    $("t-num").onchange = (e) => { state.showNumbers = e.target.checked; renderBoard(); };
+    $("t-cand").onchange = (e) => { state.showCand = e.target.checked; renderBoard(); };
+    $("t-score-mode").onchange = (e) => { state.showWinMode = e.target.checked; renderBoard(); };
+    $("t-policy").onchange = (e) => { state.showPolicy = e.target.checked; renderBoard(); };
+    $("t-pv").onchange = (e) => { state.showTopPv = e.target.checked; renderBoard(); };
+    $("t-coord").onchange = (e) => {
+      state.useRawCoords = e.target.checked;
+      renderCoordLabels();
+      renderAll();
+    };
+
+    document.querySelectorAll("#mode-seg button").forEach((btn) => {
+      btn.onclick = () => setMode(btn.dataset.mode);
+    });
+
+    $("btn-toggle-analyze").onclick = () => {
+      state.analyzing = !state.analyzing;
+      updateAnalyzeButton();
+      triggerEngineForPosition();
+    };
+
+    $("opt-multipv").onchange = (e) => {
+      state.multiPV = Number(e.target.value);
+      triggerEngineForPosition();
+    };
+    $("opt-movetime").onchange = (e) => {
+      state.movetime = Number(e.target.value);
+    };
+    $("opt-maxdepth").onchange = (e) => {
+      state.maxDepth = Number(e.target.value);
+      triggerEngineForPosition();
+    };
+    $("opt-threads").onchange = (e) => {
+      state.threads = Number(e.target.value);
+      worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
+      triggerEngineForPosition();
+    };
+    $("opt-hash").onchange = (e) => {
+      state.hash = Number(e.target.value);
+      worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
+      triggerEngineForPosition();
+    };
+    $("opt-swap1").onchange = (e) => {
+      state.swap1 = e.target.checked;
+      worker.postMessage({ type: "options", seq: ++state.seq, options: { swap1: state.swap1 } });
+      renderBoard();
+    };
+
+    // Weight file picker & drag-drop
+    const handleWeightFile = async (file) => {
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      await sendWeightBuffer(buf, file.name, true);
+    };
+    $("btn-pick-weight").onclick = () => $("weight-file").click();
+    $("weight-file").onchange = (e) => {
+      const f = e.target.files?.[0];
+      if (f) handleWeightFile(f);
+      e.target.value = "";
+    };
+    const dz = $("weight-dropzone");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      const f = e.dataTransfer?.files?.[0];
+      if (f) handleWeightFile(f);
+    });
+    $("btn-reload-remote").onclick = () => fetchRemoteWeight();
+    $("btn-clear-weight").onclick = async () => {
+      await idbDelete(IDB_KEY);
+      worker.postMessage({ type: "unloadWeight", seq: ++state.seq });
+    };
+
+    // Import / Export / Share
+    $("btn-import").onclick = () => importMovesText($("moves-input").value);
+    $("btn-copy-std").onclick = async () => {
+      const text = currentMoves().map(([x, y]) => toStdCoord(x, y)).join(" ");
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      $("moves-input").value = text;
+      showToast("已复制 H8 坐标棋谱");
+    };
+    $("btn-copy-raw").onclick = async () => {
+      const text = currentMoves().map(([x, y]) => toRawCoord(x, y)).join(" ");
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      $("moves-input").value = text;
+      showToast("已复制 7,7 坐标棋谱");
+    };
+    $("btn-share").onclick = async () => {
+      syncUrlHash();
+      await navigator.clipboard?.writeText(location.href).catch(() => {});
+      showToast("分享链接已复制到剪贴板");
+    };
+    $("btn-toggle-log").onclick = () => {
+      const el = $("engine-log");
+      el.classList.toggle("hidden");
+      if (!el.classList.contains("hidden")) {
+        el.textContent = state.logs.join("\n");
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+
+    // Keyboard navigation
+    document.addEventListener("keydown", (e) => {
+      const tag = e.target?.tagName;
+      if (tag === "TEXTAREA" || (tag === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "range")) return;
+      const map = {
+        ArrowLeft: () => { stopAutoPlay(); goToPly(state.ply - 1); },
+        ArrowRight: () => { stopAutoPlay(); goToPly(state.ply + 1); },
+        Home: () => { stopAutoPlay(); goToPly(0); },
+        End: () => { stopAutoPlay(); goToPly(activeLine().length); },
+        " ": toggleAutoPlay,
+      };
+      if (map[e.key]) {
+        e.preventDefault();
+        map[e.key]();
+      }
+    });
+  }
+
+  /* ---------- Bootstrap ---------- */
+  buildBoardChrome();
+  loadFromUrlHash();
+  bindEvents();
+  updateAnalyzeButton();
+  renderAll();
+
+  worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm" });
+})();

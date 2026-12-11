@@ -26,7 +26,11 @@
 namespace {
 constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
 constexpr size_t MIN_HASH_BYTES = 16ULL * MEBIBYTE;
+#ifdef __EMSCRIPTEN__
+constexpr size_t DEFAULT_HASH_BYTES = 32ULL * MEBIBYTE;
+#else
 constexpr size_t DEFAULT_HASH_BYTES = 300ULL * MEBIBYTE;
+#endif
 constexpr size_t MAX_THREADS = 128;
 
 size_t normalized_hash_bytes(size_t bytes) {

@@ -32,17 +32,25 @@
 #include "position.h"
 #include "search.h"
 
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#define MOMOKU_SINGLE_THREAD_INLINE 1
+#endif
+
 // Abstraction of a thread. It contains a pointer to the worker and a native thread.
 // After construction, the native thread is started with idle_loop()
 // waiting for a signal to start searching.
 // When the signal is received, the thread starts searching and when
 // the search is finished, it goes back to idle_loop() waiting for a new signal.
 class Thread {
+#ifndef MOMOKU_SINGLE_THREAD_INLINE
 	std::mutex mutex;
 	std::condition_variable cv;
+#endif
 	size_t idx;
+#ifndef MOMOKU_SINGLE_THREAD_INLINE
 	bool exit = false, searching = true; // Set before starting std::thread
 	std::thread stdThread;
+#endif
 
   public:
 	Thread(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t idx);
