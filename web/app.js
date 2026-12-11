@@ -348,6 +348,7 @@
       }
 
       appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
+      maybeShowPerfHint(msg);
       initWeightAutoLoad().then((dispatchedWeight) => {
         if (!dispatchedWeight) triggerEngineForPosition();
       });
@@ -605,6 +606,46 @@
       return await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
     }
     return await fetchRemoteWeight();
+  }
+
+  /* ---------- In-App Browser / Single-Thread Performance Hint ---------- */
+  const PERF_HINT_KEY = "momoku-perf-hint-dismissed";
+
+  function detectInAppBrowser() {
+    const ua = navigator.userAgent || "";
+    if (/\bQQ\//i.test(ua)) return "QQ";
+    if (/MicroMessenger/i.test(ua)) return "微信";
+    if (/Weibo/i.test(ua)) return "微博";
+    if (/DingTalk/i.test(ua)) return "钉钉";
+    if (/AlipayClient/i.test(ua)) return "支付宝";
+    if (/BytedanceWebview|Toutiao|Douyin/i.test(ua)) return "应用内置浏览器";
+    return null;
+  }
+
+  function showPerfHint(text) {
+    try {
+      if (sessionStorage.getItem(PERF_HINT_KEY) === "1") return;
+    } catch {}
+    $("perf-hint-text").textContent = text;
+    $("perf-hint").classList.remove("hidden");
+  }
+
+  function maybeShowPerfHint(msg) {
+    if (msg.hasPthreads) return;
+    if (variantOverride && variantOverride !== "auto") return;
+    const inApp = detectInAppBrowser();
+    if (inApp) {
+      showPerfHint(`当前在 ${inApp} 内置浏览器中（单核），点右上角菜单用系统浏览器打开可开启多线程满速`);
+      return;
+    }
+    if (!msg.crossOriginIsolated) {
+      // Delay slightly so normal browsers reloading via coi-serviceworker never flash the banner.
+      setTimeout(() => {
+        if (!window.crossOriginIsolated && !state.hasPthreads) {
+          showPerfHint("当前为单核模式，建议用新版 Chrome / Safari 浏览器打开以开启多线程满速");
+        }
+      }, 1200);
+    }
   }
 
   /* ---------- Engine orchestration ---------- */
@@ -1475,6 +1516,17 @@
       syncUrlHash();
       await navigator.clipboard?.writeText(location.href).catch(() => {});
       showToast("分享链接已复制到剪贴板");
+    };
+    $("btn-perf-copy").onclick = async () => {
+      syncUrlHash();
+      await navigator.clipboard?.writeText(location.href).catch(() => {});
+      showToast("链接已复制，请在系统浏览器粘贴打开");
+    };
+    $("btn-perf-close").onclick = () => {
+      $("perf-hint").classList.add("hidden");
+      try {
+        sessionStorage.setItem(PERF_HINT_KEY, "1");
+      } catch {}
     };
     $("btn-toggle-log").onclick = () => {
       const el = $("engine-log");
