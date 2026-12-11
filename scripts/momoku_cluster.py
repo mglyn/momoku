@@ -118,6 +118,14 @@ class JobNotFoundError(KeyError):
     """Raised when a referenced job_id does not exist in ClusterStore."""
 
 
+class WorkerNotFoundError(KeyError):
+    """Raised when a referenced worker_id does not exist in ClusterStore."""
+
+
+class WorkerActiveError(RuntimeError):
+    """Raised when refusing to delete an online worker or one with active leased tasks."""
+
+
 def _coerce_uci_value(v: str) -> str | int:
     if re.fullmatch(r"-?\d+", v):
         return int(v)
@@ -1006,6 +1014,69 @@ class ClusterStore:
                 if not row or row["status"] not in ("running", "draining"):
                     cancel_jobs.add(str(current_job_id))
         return {"ok": True, "server_time": now, "cancel_jobs": sorted(cancel_jobs)}
+
+    def delete_worker(self, worker_id: str) -> dict[str, Any]:
+        wid = str(worker_id or "").strip()
+        if not wid:
+            raise ValueError("worker_id is required")
+        now = utc_now()
+        with self._tx():
+            self._reclaim_expired_locked(now)
+            row = self.conn.execute(
+                "SELECT worker_id, name, last_seen FROM workers WHERE worker_id=?", (wid,)
+            ).fetchone()
+            if not row:
+                raise WorkerNotFoundError(f"worker not found: {wid}")
+            age = max(0.0, now - float(row["last_seen"]))
+            if age <= DEFAULT_WORKER_STALE_S:
+                raise WorkerActiveError(
+                    f"worker {wid!r} is still online (last seen {age:.0f}s ago); "
+                    "stop it and wait until heartbeat times out before deleting"
+                )
+            leased = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks WHERE state='leased' AND lease_worker=?",
+                    (wid,),
+                ).fetchone()["c"]
+            )
+            if leased > 0:
+                raise WorkerActiveError(
+                    f"worker {wid!r} still holds {leased} active leased task(s); "
+                    "wait for lease expiration before deleting"
+                )
+            self.conn.execute("DELETE FROM workers WHERE worker_id=?", (wid,))
+            return {"deleted": True, "worker_id": wid, "name": row["name"]}
+
+    def prune_offline_workers(self) -> dict[str, Any]:
+        now = utc_now()
+        with self._tx():
+            self._reclaim_expired_locked(now)
+            leased_by_w = {
+                str(r["lease_worker"]): int(r["c"])
+                for r in self.conn.execute(
+                    "SELECT lease_worker, COUNT(*) AS c FROM tasks "
+                    "WHERE state='leased' AND lease_worker IS NOT NULL GROUP BY lease_worker"
+                ).fetchall()
+            }
+            rows = self.conn.execute("SELECT worker_id, last_seen FROM workers").fetchall()
+            deleted_ids: list[str] = []
+            skipped_leased = 0
+            for r in rows:
+                wid = str(r["worker_id"])
+                age = max(0.0, now - float(r["last_seen"]))
+                if age <= DEFAULT_WORKER_STALE_S:
+                    continue
+                if leased_by_w.get(wid, 0) > 0:
+                    skipped_leased += 1
+                    continue
+                deleted_ids.append(wid)
+            if deleted_ids:
+                self.conn.executemany("DELETE FROM workers WHERE worker_id=?", [(wid,) for wid in deleted_ids])
+            return {
+                "deleted": len(deleted_ids),
+                "worker_ids": sorted(deleted_ids),
+                "skipped_leased": skipped_leased,
+            }
 
     # -- Job Creation --
 
@@ -2200,10 +2271,19 @@ class ClusterStore:
         with self._tx():
             self._reclaim_expired_locked(now)
             w_rows = self.conn.execute("SELECT * FROM workers ORDER BY last_seen DESC").fetchall()
+            leased_by_w = {
+                str(r["lease_worker"]): int(r["c"])
+                for r in self.conn.execute(
+                    "SELECT lease_worker, COUNT(*) AS c FROM tasks "
+                    "WHERE state='leased' AND lease_worker IS NOT NULL GROUP BY lease_worker"
+                ).fetchall()
+            }
             workers = []
             online_w = busy_slots = total_slots = total_threads = 0
             for w in w_rows:
+                wid = str(w["worker_id"])
                 age = max(0.0, now - float(w["last_seen"]))
+                leased_cnt = leased_by_w.get(wid, 0)
                 if age <= DEFAULT_WORKER_STALE_S:
                     live_st = "busy" if int(w["busy_slots"]) > 0 else "online"
                     online_w += 1
@@ -2216,7 +2296,7 @@ class ClusterStore:
                     live_st = "offline"
                 workers.append(
                     {
-                        "worker_id": w["worker_id"],
+                        "worker_id": wid,
                         "name": w["name"],
                         "platform": w["platform"],
                         "arch": w["arch"],
@@ -2230,6 +2310,8 @@ class ClusterStore:
                         "pairs_done": w["pairs_done"],
                         "age_s": round(age, 1),
                         "live_status": live_st,
+                        "leased_tasks": leased_cnt,
+                        "deletable": age > DEFAULT_WORKER_STALE_S and leased_cnt == 0,
                     }
                 )
 
@@ -2479,6 +2561,15 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.store.cancel_job(jid))
             elif path == "/api/workers/heartbeat":
                 self._send_json(HTTPStatus.OK, self.server.store.upsert_worker_heartbeat(payload))
+            elif path == "/api/workers/prune":
+                self._send_json(HTTPStatus.OK, self.server.store.prune_offline_workers())
+            elif path.startswith("/api/workers/") and path.endswith("/delete"):
+                raw_wid = path[len("/api/workers/"):-len("/delete")]
+                if not raw_wid or "/" in raw_wid:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    wid = urlparse.unquote(raw_wid)
+                    self._send_json(HTTPStatus.OK, self.server.store.delete_worker(wid))
             elif path == "/api/tasks/claim":
                 out = self.server.store.claim_tasks(
                     worker_id=str(payload["worker_id"]),
@@ -2510,11 +2601,35 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"released": released})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        except JobNotFoundError as e:
+        except (JobNotFoundError, WorkerNotFoundError) as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
         except (ValueError, KeyError, TypeError, FileNotFoundError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-        except sqlite3.IntegrityError as e:
+        except (sqlite3.IntegrityError, WorkerActiveError) as e:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
+        except Exception as e:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
+
+    def do_DELETE(self) -> None:
+        if not self._check_auth():
+            return
+        parsed = urlparse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/workers/"):
+                raw_wid = path[len("/api/workers/"):]
+                if not raw_wid or "/" in raw_wid:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                wid = urlparse.unquote(raw_wid)
+                self._send_json(HTTPStatus.OK, self.server.store.delete_worker(wid))
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except WorkerNotFoundError as e:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
+        except ValueError as e:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+        except WorkerActiveError as e:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
         except Exception as e:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
@@ -3814,6 +3929,17 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_remove_worker(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    if args.offline:
+        data = http_json(args.server, "/api/workers/prune", "POST", {}, token)
+    else:
+        wid_q = urlparse.quote(args.worker_id, safe="")
+        data = http_json(args.server, f"/api/workers/{wid_q}", "DELETE", None, token)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
 def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--server", required=True, help="Coordinator URL, e.g. http://127.0.0.1:8765 or https://cluster.example.com")
     p.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
@@ -3927,6 +4053,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_can.add_argument("--token", default=None)
     p_can.add_argument("--job-id", required=True)
     p_can.set_defaults(func=cmd_cancel)
+
+    p_rmw = sub.add_parser("remove-worker", help="Delete an offline/stale worker record (or prune all offline workers)")
+    p_rmw.add_argument("--server", required=True)
+    p_rmw.add_argument("--token", default=None)
+    rmw_grp = p_rmw.add_mutually_exclusive_group(required=True)
+    rmw_grp.add_argument("--worker-id", default=None, help="Single offline/stale worker_id to delete")
+    rmw_grp.add_argument("--offline", action="store_true", help="Prune all offline/stale workers with no active leases")
+    p_rmw.set_defaults(func=cmd_remove_worker)
 
     return parser
 
