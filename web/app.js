@@ -222,7 +222,8 @@
     // Live analysis output for current seq
     seq: 0,
     pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv: [[x,y]...] }
-    hoverPvRank: null,     // overrides PV preview when hovering a MultiPV row
+    hoverPvRank: null,     // temporary hover preview on pointer devices
+    pinnedPvRank: null,    // click-toggled PV continuation preview on board
     evalInfo: null,        // { cp, w, d, l, nnue } from side-to-move perspective
     policyList: [],        // [{ x, y, pm }]
     latestStats: { depth: null, seldepth: null, nodes: null, nps: null, time: null },
@@ -651,6 +652,7 @@
   function clearTransientAnalysis() {
     state.pvMap.clear();
     state.hoverPvRank = null;
+    state.pinnedPvRank = null;
     state.evalInfo = null;
     state.policyList = [];
     state.latestStats = { depth: null, seldepth: null, nodes: null, nps: null, time: null };
@@ -910,14 +912,17 @@
       }
     }
 
-    // PV ghost stones (hovered PV row takes precedence over "show #1 PV" toggle)
+    // PV ghost stones: hover > click-pinned PV row > "show #1 PV" toggle
     const ghostMap = new Map();
-    const previewRow =
+    const activePreviewRank =
       state.hoverPvRank != null
-        ? state.pvMap.get(state.hoverPvRank)
+        ? state.hoverPvRank
+        : state.pinnedPvRank != null
+        ? state.pinnedPvRank
         : state.showTopPv
-        ? state.pvMap.get(1)
+        ? 1
         : null;
+    const previewRow = activePreviewRank != null ? state.pvMap.get(activePreviewRank) : null;
     if (previewRow && !outcome) {
       previewRow.pv.forEach(([gx, gy], idx) => {
         const k = `${gx},${gy}`;
@@ -1089,7 +1094,8 @@
         const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
         const pvText = r.pv.slice(0, 10).map(([x, y]) => fmtCoord(x, y)).join(" → ");
         const tier = tierClass(r.score, bestScore);
-        return `<tr data-rank="${r.rank}">
+        const selCls = state.pinnedPvRank === r.rank ? ' class="pv-selected"' : "";
+        return `<tr data-rank="${r.rank}"${selCls}>
           <td><span class="pv-rank ${tier}">#${r.rank}</span></td>
           <td><b>${esc(moveTxt)}</b></td>
           <td><b>${esc(formatScoreShort(r.score, false))}${boundTag}</b> <small>(${winPct}%)</small></td>
@@ -1099,22 +1105,26 @@
       })
       .join("");
 
+    const canHover = window.matchMedia && window.matchMedia("(hover: hover)").matches;
     tbody.querySelectorAll("tr[data-rank]").forEach((tr) => {
       const rank = Number(tr.dataset.rank);
-      tr.addEventListener("mouseenter", () => {
-        state.hoverPvRank = rank;
-        renderBoard();
-      });
-      tr.addEventListener("mouseleave", () => {
-        state.hoverPvRank = null;
-        renderBoard();
-      });
-      tr.addEventListener("click", () => {
-        const row = state.pvMap.get(rank);
-        if (row && row.pv.length) {
+      if (canHover) {
+        tr.addEventListener("mouseenter", () => {
+          state.hoverPvRank = rank;
+          renderBoard();
+        });
+        tr.addEventListener("mouseleave", () => {
           state.hoverPvRank = null;
-          playMove(row.pv[0][0], row.pv[0][1], false);
-        }
+          renderBoard();
+        });
+      }
+      tr.addEventListener("click", () => {
+        state.hoverPvRank = null;
+        state.pinnedPvRank = state.pinnedPvRank === rank ? null : rank;
+        tbody.querySelectorAll("tr[data-rank]").forEach((rowEl) => {
+          rowEl.classList.toggle("pv-selected", Number(rowEl.dataset.rank) === state.pinnedPvRank);
+        });
+        renderBoard();
       });
     });
 

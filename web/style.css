@@ -732,6 +732,8 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .pv-table th { color: var(--muted); font-weight: 600; font-size: 0.72rem; }
 .pv-table tbody tr { cursor: pointer; transition: background 0.1s ease; }
 .pv-table tbody tr:hover { background: var(--tile); }
+.pv-table tbody tr.pv-selected { background: rgba(0, 122, 204, 0.22); }
+.pv-table tbody tr.pv-selected:hover { background: rgba(0, 122, 204, 0.28); }
 .pv-table tbody tr:last-child td { border-bottom: 0; }
 .empty-cell { text-align: center !important; color: var(--muted); padding: 14px 6px !important; font-size: 0.78rem; }
 .pv-rank {
