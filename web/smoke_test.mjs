@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 
 const args = process.argv.slice(2);
 if (args.length < 1) {
-  console.error("Usage: node tests/wasm_smoke.mjs <wasm-js-path> [--weight <nnue-weight-path>]");
+  console.error("Usage: node web/smoke_test.mjs <wasm-js-path> [--weight <nnue-weight-path>]");
   process.exit(2);
 }
 

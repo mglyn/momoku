@@ -26,9 +26,12 @@ def resolve_dev_asset(url_path: str) -> Path | None:
         return direct
     if rel.startswith("wasm/"):
         name = Path(rel).name
-        for candidate in (ROOT / "build" / "wasm").glob(f"*/wasm/{name}"):
-            if candidate.is_file():
-                return candidate
+        wasm_root = ROOT / "build" / "wasm"
+        if name and name not in (".", "..") and wasm_root.is_dir():
+            for variant_dir in sorted(wasm_root.iterdir()):
+                candidate = variant_dir / "wasm" / name
+                if candidate.is_file():
+                    return candidate
     if rel.startswith("weights/"):
         name = Path(rel).name
         candidate = ROOT / "build" / "weights" / name

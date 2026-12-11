@@ -314,7 +314,8 @@
         diagEl.textContent = `${msg.variant} | ${msg.isa} | pthreads=${msg.hasPthreads ? "on" : "off"} | hw=${msg.hardwareConcurrency || "?"}`;
       }
 
-      // Populate thread pill group
+      // Clamp any pre-ready thread selection to host capability & populate thread pills
+      state.threads = Math.max(1, Math.min(state.maxThreads, state.threads));
       const grp = $("opt-threads-group");
       grp.innerHTML = "";
       for (let t = 1; t <= state.maxThreads; t++) {
@@ -332,16 +333,35 @@
         ? "(单线程变体)"
         : "(需 HTTPS + COOP/COEP)";
 
+      // Sync any user options modified before WASM finished initializing
+      if (state.hash !== 32 || state.multiPV !== 5 || state.swap1 || state.threads !== 1) {
+        worker.postMessage({
+          type: "options",
+          seq: ++state.seq,
+          options: {
+            hash: state.hash,
+            multiPV: state.multiPV,
+            swap1: state.swap1,
+            threads: state.threads,
+          },
+        });
+      }
+
       appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
-      initWeightAutoLoad().then(() => {
-        triggerEngineForPosition();
+      initWeightAutoLoad().then((dispatchedWeight) => {
+        if (!dispatchedWeight) triggerEngineForPosition();
       });
       return;
     }
 
     if (msg.type === "weightLoaded") {
       $("weight-prog-wrap").classList.add("hidden");
+      const toCache = pendingWeightCache;
+      pendingWeightCache = null;
       if (msg.ok) {
+        if (toCache && toCache.name === msg.name) {
+          idbSet(IDB_KEY, { name: toCache.name, buffer: toCache.buffer, savedAt: Date.now() });
+        }
         state.nnueLoaded = true;
         state.nnueName = msg.name;
         $("badge-nnue").className = "status-pill pill-ok";
@@ -351,11 +371,14 @@
         showToast("Mix9SVQ NNUE 权重加载完成");
         triggerEngineForPosition();
       } else {
-        state.nnueLoaded = false;
-        $("badge-nnue").className = "status-pill pill-err";
-        $("badge-nnue").innerHTML = `<span class="dot"></span><span>权重失败</span>`;
+        if (!toCache) idbDelete(IDB_KEY);
+        if (!state.nnueLoaded) {
+          $("badge-nnue").className = "status-pill pill-err";
+          $("badge-nnue").innerHTML = `<span class="dot"></span><span>权重失败</span>`;
+        }
         $("weight-status").textContent = `权重加载失败：${msg.error}`;
         showToast(`权重加载失败：${msg.error}`);
+        triggerEngineForPosition();
       }
       return;
     }
@@ -496,9 +519,18 @@
     if (time != null) state.latestStats.time = time;
 
     if (pv.length > 0 && score != null) {
-      // If a brand new depth starts on multipv 1, keep previous lower ranks until overwritten cleanly.
+      // Remove stale lower-depth entry if the same root move changed rank on a deeper iteration.
+      const [fx, fy] = pv[0];
+      for (const [r, prev] of state.pvMap.entries()) {
+        if (r !== multipv && prev.pv?.length && prev.pv[0][0] === fx && prev.pv[0][1] === fy && (prev.depth ?? -1) < (depth ?? 0)) {
+          state.pvMap.delete(r);
+        }
+      }
       state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv });
       if (multipv === 1) {
+        for (const r of state.pvMap.keys()) {
+          if (r > state.multiPV) state.pvMap.delete(r);
+        }
         const blackCp = isBlackTurn() ? score : -score;
         state.scoresByKey.set(movesKey(currentMoves()), blackCp);
       }
@@ -506,15 +538,24 @@
   }
 
   /* ---------- Weight loading (IndexedDB -> same-origin ./weights/ -> local picker) ---------- */
+  let pendingWeightCache = null;
+
   async function sendWeightBuffer(buffer, name, saveToCache = true) {
-    if (saveToCache) {
-      await idbSet(IDB_KEY, { name, buffer: buffer.slice(0), savedAt: Date.now() });
+    if (!state.engineReady) {
+      showToast("引擎正在初始化，请稍候…");
+      return false;
     }
+    pendingWeightCache = saveToCache ? { name, buffer: buffer.slice(0) } : null;
     $("weight-status").textContent = `正在解压并初始化 ${name}…`;
     worker.postMessage({ type: "loadWeight", name, buffer }, [buffer]);
+    return true;
   }
 
   async function fetchRemoteWeight() {
+    if (!state.engineReady) {
+      showToast("引擎正在初始化，请稍候…");
+      return false;
+    }
     $("weight-status").textContent = "正在下载 Mix9SVQ NNUE 权重 (~9.6 MB)…";
     $("weight-prog-wrap").classList.remove("hidden");
     $("weight-prog").style.width = "0%";
@@ -524,8 +565,7 @@
       const total = Number(resp.headers.get("Content-Length") || 0);
       if (!resp.body || !resp.body.getReader) {
         const buf = await resp.arrayBuffer();
-        await sendWeightBuffer(buf, WEIGHT_NAME, true);
-        return true;
+        return await sendWeightBuffer(buf, WEIGHT_NAME, true);
       }
       const reader = resp.body.getReader();
       const chunks = [];
@@ -549,8 +589,7 @@
         merged.set(c, off);
         off += c.byteLength;
       }
-      await sendWeightBuffer(merged.buffer, WEIGHT_NAME, true);
-      return true;
+      return await sendWeightBuffer(merged.buffer, WEIGHT_NAME, true);
     } catch (err) {
       $("weight-prog-wrap").classList.add("hidden");
       $("weight-status").textContent = "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
@@ -563,10 +602,9 @@
     const cached = await idbGet(IDB_KEY);
     if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
       $("weight-status").textContent = `从本地缓存加载 ${cached.name || WEIGHT_NAME}…`;
-      await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
-      return;
+      return await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
     }
-    await fetchRemoteWeight();
+    return await fetchRemoteWeight();
   }
 
   /* ---------- Engine orchestration ---------- */
@@ -1350,12 +1388,16 @@
           triggerEngineForPosition();
         } else if (opt === "threads") {
           state.threads = val;
-          worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
-          triggerEngineForPosition();
+          if (state.engineReady) {
+            worker.postMessage({ type: "options", seq: ++state.seq, options: { threads: state.threads } });
+            triggerEngineForPosition();
+          }
         } else if (opt === "hash") {
           state.hash = val;
-          worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
-          triggerEngineForPosition();
+          if (state.engineReady) {
+            worker.postMessage({ type: "options", seq: ++state.seq, options: { hash: state.hash } });
+            triggerEngineForPosition();
+          }
         }
       });
     });
@@ -1363,17 +1405,30 @@
     $("opt-swap1").onclick = () => {
       state.swap1 = !state.swap1;
       $("opt-swap1").setAttribute("aria-checked", String(state.swap1));
-      worker.postMessage({ type: "options", seq: ++state.seq, options: { swap1: state.swap1 } });
       renderBoard();
+      if (state.engineReady) {
+        worker.postMessage({ type: "options", seq: ++state.seq, options: { swap1: state.swap1 } });
+        triggerEngineForPosition();
+      }
     };
 
     // Weight file picker & drag-drop
     const handleWeightFile = async (file) => {
       if (!file) return;
+      if (!state.engineReady) {
+        showToast("引擎正在初始化，请稍候…");
+        return;
+      }
       const buf = await file.arrayBuffer();
       await sendWeightBuffer(buf, file.name, true);
     };
-    $("btn-pick-weight").onclick = () => $("weight-file").click();
+    $("btn-pick-weight").onclick = () => {
+      if (!state.engineReady) {
+        showToast("引擎正在初始化，请稍候…");
+        return;
+      }
+      $("weight-file").click();
+    };
     $("weight-file").onchange = (e) => {
       const f = e.target.files?.[0];
       if (f) handleWeightFile(f);
@@ -1390,6 +1445,11 @@
     });
     $("btn-reload-remote").onclick = () => fetchRemoteWeight();
     $("btn-clear-weight").onclick = async () => {
+      if (!state.engineReady) {
+        showToast("引擎正在初始化，请稍候…");
+        return;
+      }
+      pendingWeightCache = null;
       await idbDelete(IDB_KEY);
       worker.postMessage({ type: "unloadWeight", seq: ++state.seq });
     };
