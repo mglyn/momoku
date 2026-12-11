@@ -565,9 +565,11 @@ void Worker::iterative_deepening() {
 				const double instability = std::clamp(1.0 + 1.5 * avgChanges, 1.0, 2.5);
 				double effortScale = 1.0;
 				const uint64_t mainNodes = nodes.load(std::memory_order_relaxed);
-				if (doneDepth >= 6 && mainNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(mainNodes) &&
-					stableDepth >= 4)
-					effortScale = 0.85;
+				if (doneDepth >= 6 && mainNodes > 0) {
+					// Empirical avg effortFrac in Momoku is ~0.23; center neutral 1.0x around 0.23.
+					const double effortFrac = double(rootMoves[0].effort) / double(mainNodes);
+					effortScale = std::clamp(1.20 - 0.85 * effortFrac, 0.75, 1.20);
+				}
 				// Center softTarget around 1.20x of the legacy 60% stop threshold (~72% of optimum)
 				// so dynamic reallocation uses the full clock instead of leaving ~48% unused.
 				const double dynamicFactor = 1.20 * fallingEval * instability * reduction * effortScale;
