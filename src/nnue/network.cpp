@@ -20,32 +20,145 @@
 #include "layers/linear.h"
 #include "layers/activation.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace Momoku::NNUE {
 namespace {
 // We can only use alignment 16 here due to a bug in the weight layout:
 // policy_output_weight is only aligned to a 16-byte boundary.
 using F32LSAlign16 = simd::detail::VecLoadStore<float, 16, IT>;
 
+#ifdef USE_AVX512
+FORCE_INLINE __m512i pack4I32ToI8NoPerm(__m512i a0, __m512i a1, __m512i a2, __m512i a3, bool doRelu)
+{
+    __m512i p01 = _mm512_srai_epi16(_mm512_packs_epi32(a0, a1), 7);
+    __m512i p23 = _mm512_srai_epi16(_mm512_packs_epi32(a2, a3), 7);
+    __m512i res = _mm512_packs_epi16(p01, p23);
+    if (doRelu)
+        res = _mm512_max_epi8(res, _mm512_setzero_si512());
+    return res;
+}
+
+FORCE_INLINE void scorePolicy4_avx512(float  *dst,
+                                      __m512i a0,
+                                      __m512i a1,
+                                      __m512i a2,
+                                      __m512i a3,
+                                      __m512  outW,
+                                      __m128  outBias4)
+{
+    const __m512i zero  = _mm512_setzero_si512();
+    auto          to128 = [&](__m512i a) -> __m128 {
+        __m512 f  = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_max_epi32(a, zero)), outW);
+        __m256 f8 = _mm256_add_ps(_mm512_castps512_ps256(f), _mm512_extractf32x8_ps(f, 1));
+        return _mm_add_ps(_mm256_castps256_ps128(f8), _mm256_extractf128_ps(f8, 1));
+    };
+    __m128 r0 = to128(a0);
+    __m128 r1 = to128(a1);
+    __m128 r2 = to128(a2);
+    __m128 r3 = to128(a3);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    // Exact IEEE-754 order matching _mm512_reduce_add_ps: (L0 + L2) + (L1 + L3).
+    __m128 s = _mm_add_ps(_mm_add_ps(r0, r2), _mm_add_ps(r1, r3));
+    _mm_storeu_ps(dst, _mm_add_ps(s, outBias4));
+}
+#endif
+
+constexpr auto InnerToOuter = []() {
+    std::array<uint16_t, 15 * 15> lut{};
+    for (int y = 0; y < 15; ++y)
+        for (int x = 0; x < 15; ++x)
+            lut[y * 15 + x] = static_cast<uint16_t>((y + 1) * 17 + (x + 1));
+    return lut;
+}();
+
 template <int OutSize, int InSize>
 inline void
 starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<OutSize, InSize> &w)
 {
+#ifdef USE_AVX512
+    if constexpr (IT == simd::AVX512 && OutSize == 64 && InSize == 64) {
+        using AccOp             = simd::detail::LinearAcc<simd::AVX512>;
+        constexpr int NumChunks = 16;
+
+        // Fuse up1 (8 ZMMs) + up2 (8 ZMMs) into one 16-accumulator pass over input.
+        AccOp::R u1[8], u2[8];
+        for (int t = 0; t < 8; ++t) {
+            u1[t] = AccOp::fromI32(_mm512_load_si512(w.value_corner_up1.bias + t * 16));
+            u2[t] = AccOp::fromI32(_mm512_load_si512(w.value_corner_up2.bias + t * 16));
+        }
+        for (int i = 0; i < NumChunks; ++i) {
+            int32_t packed;
+            std::memcpy(&packed, input + i * 4, 4);
+            __m512i       in0    = _mm512_set1_epi32(packed);
+            const int8_t *w1Base = w.value_corner_up1.weight + i * 128 * 4;
+            const int8_t *w2Base = w.value_corner_up2.weight + i * 128 * 4;
+            for (int t = 0; t < 8; ++t) {
+                AccOp::dot4_u7i8(u1[t], in0, _mm512_load_si512(w1Base + t * 64));
+                AccOp::dot4_u7i8(u2[t], in0, _mm512_load_si512(w2Base + t * 64));
+            }
+        }
+        __m512i up1Lo = pack4I32ToI8NoPerm(
+            AccOp::toI32(u1[0]), AccOp::toI32(u1[1]), AccOp::toI32(u1[2]), AccOp::toI32(u1[3]), true);
+        __m512i up1Hi = pack4I32ToI8NoPerm(
+            AccOp::toI32(u1[4]), AccOp::toI32(u1[5]), AccOp::toI32(u1[6]), AccOp::toI32(u1[7]), true);
+        __m512i up2Lo = pack4I32ToI8NoPerm(
+            AccOp::toI32(u2[0]), AccOp::toI32(u2[1]), AccOp::toI32(u2[2]), AccOp::toI32(u2[3]), false);
+        __m512i up2Hi = pack4I32ToI8NoPerm(
+            AccOp::toI32(u2[4]), AccOp::toI32(u2[5]), AccOp::toI32(u2[6]), AccOp::toI32(u2[7]), false);
+
+        __m512i            d0 = _mm512_srai_epi16(_mm512_maddubs_epi16(up1Lo, up2Lo), 7);
+        __m512i            d1 = _mm512_srai_epi16(_mm512_maddubs_epi16(up1Hi, up2Hi), 7);
+        alignas(64) int8_t dotsum[64];
+        _mm512_store_si512(dotsum, _mm512_packs_epi16(d0, d1));
+
+        [[maybe_unused]] const __m512i signFlip = _mm512_set1_epi8(static_cast<int8_t>(0x80));
+        AccOp::R da0 = AccOp::fromI32(_mm512_load_si512(w.value_corner_down.bias + 0));
+        AccOp::R da1 = AccOp::fromI32(_mm512_load_si512(w.value_corner_down.bias + 16));
+        AccOp::R da2 = AccOp::fromI32(_mm512_load_si512(w.value_corner_down.bias + 32));
+        AccOp::R da3 = AccOp::fromI32(_mm512_load_si512(w.value_corner_down.bias + 48));
+        const int8_t *dw = w.value_corner_down.weight;
+        for (int i = 0; i < NumChunks; ++i) {
+            int32_t packed;
+            std::memcpy(&packed, dotsum + i * 4, 4);
+            __m512i in0 = _mm512_set1_epi32(packed);
+            if constexpr (simd::UsePrebiasedSignedVnni) {
+                in0 = _mm512_xor_si512(in0, signFlip);
+                AccOp::dot4_u7i8(da0, in0, _mm512_load_si512(dw + 0));
+                AccOp::dot4_u7i8(da1, in0, _mm512_load_si512(dw + 64));
+                AccOp::dot4_u7i8(da2, in0, _mm512_load_si512(dw + 128));
+                AccOp::dot4_u7i8(da3, in0, _mm512_load_si512(dw + 192));
+            } else {
+                AccOp::dot4_i8i8(da0, in0, _mm512_load_si512(dw + 0));
+                AccOp::dot4_i8i8(da1, in0, _mm512_load_si512(dw + 64));
+                AccOp::dot4_i8i8(da2, in0, _mm512_load_si512(dw + 128));
+                AccOp::dot4_i8i8(da3, in0, _mm512_load_si512(dw + 192));
+            }
+            dw += 64 * 4;
+        }
+        _mm512_store_si512(
+            output,
+            pack4I32ToI8NoPerm(AccOp::toI32(da0), AccOp::toI32(da1), AccOp::toI32(da2), AccOp::toI32(da3), true));
+        return;
+    }
+#endif
     alignas(Alignment) int32_t upi32[OutSize * 2];
     alignas(Alignment) int8_t  up1[OutSize * 2], up2[OutSize * 2];
     simd::linear<OutSize * 2, InSize>(upi32,
                                       input,
                                       w.value_corner_up1.weight,
                                       w.value_corner_up1.bias);
-    simd::crelu<OutSize * 2, 128>(up1, upi32);
+    simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1, upi32);
 
     simd::linear<OutSize * 2, InSize>(upi32,
                                       input,
                                       w.value_corner_up2.weight,
                                       w.value_corner_up2.bias);
-    simd::crelu<OutSize * 2, 128, true>(up2, upi32);
+    simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2, upi32);
 
     alignas(Alignment) int8_t dotsum[OutSize];
-    simd::dot2<OutSize, 128>(dotsum, up1, up2);
+    simd::dot2<OutSize, 128, Alignment, IT, true>(dotsum, up1, up2);
 
     alignas(Alignment) int32_t outputi32[OutSize];
     simd::linear<OutSize, OutSize, true, true, false, false, Alignment, IT, int32_t, int8_t,
@@ -53,7 +166,7 @@ starBlock(int8_t output[OutSize], int8_t input[InSize], const StarBlockWeight<Ou
                                                dotsum,
                                                w.value_corner_down.weight,
                                                w.value_corner_down.bias);
-    simd::crelu<OutSize, 128>(output, outputi32);
+    simd::crelu<OutSize, 128, false, Alignment, IT, true>(output, outputi32);
 }
 
 template <int OutSize, int InSize>
@@ -78,16 +191,16 @@ inline void starBlock4(int8_t *out0,
         simd::linearBatch<4, OutSize * 2, InSize>(upOut, inAll, w.value_corner_up1.weight,
                                                   w.value_corner_up1.bias);
         for (int k = 0; k < 4; ++k)
-            simd::crelu<OutSize * 2, 128>(up1[k], upi32[k]);
+            simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1[k], upi32[k]);
 
         simd::linearBatch<4, OutSize * 2, InSize>(upOut, inAll, w.value_corner_up2.weight,
                                                   w.value_corner_up2.bias);
         for (int k = 0; k < 4; ++k)
-            simd::crelu<OutSize * 2, 128, true>(up2[k], upi32[k]);
+            simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2[k], upi32[k]);
 
         alignas(Alignment) int8_t dotsum[4][OutSize];
         for (int k = 0; k < 4; ++k)
-            simd::dot2<OutSize, 128>(dotsum[k], up1[k], up2[k]);
+            simd::dot2<OutSize, 128, Alignment, IT, true>(dotsum[k], up1[k], up2[k]);
 
         alignas(Alignment) int32_t outputi32[4][OutSize];
         int32_t *const      downOut[4] = {outputi32[0], outputi32[1], outputi32[2], outputi32[3]};
@@ -95,10 +208,10 @@ inline void starBlock4(int8_t *out0,
         simd::linearBatch<4, OutSize, OutSize, true, true, false, false, simd::UsePrebiasedSignedVnni>(
             downOut, downIn, w.value_corner_down.weight, w.value_corner_down.bias);
 
-        simd::crelu<OutSize, 128>(out0, outputi32[0]);
-        simd::crelu<OutSize, 128>(out1, outputi32[1]);
-        simd::crelu<OutSize, 128>(out2, outputi32[2]);
-        simd::crelu<OutSize, 128>(out3, outputi32[3]);
+        simd::crelu<OutSize, 128, false, Alignment, IT, true>(out0, outputi32[0]);
+        simd::crelu<OutSize, 128, false, Alignment, IT, true>(out1, outputi32[1]);
+        simd::crelu<OutSize, 128, false, Alignment, IT, true>(out2, outputi32[2]);
+        simd::crelu<OutSize, 128, false, Alignment, IT, true>(out3, outputi32[3]);
     } else if constexpr (IT == simd::AVX2) {
         alignas(Alignment) int32_t upi32[2][OutSize * 2];
         alignas(Alignment) int8_t  up1[4][OutSize * 2];
@@ -110,31 +223,31 @@ inline void starBlock4(int8_t *out0,
 
         simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up1.weight,
                                                   w.value_corner_up1.bias);
-        simd::crelu<OutSize * 2, 128>(up1[0], upi32[0]);
-        simd::crelu<OutSize * 2, 128>(up1[1], upi32[1]);
+        simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1[1], upi32[1]);
         simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up1.weight,
                                                   w.value_corner_up1.bias);
-        simd::crelu<OutSize * 2, 128>(up1[2], upi32[0]);
-        simd::crelu<OutSize * 2, 128>(up1[3], upi32[1]);
+        simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128, false, Alignment, IT, true>(up1[3], upi32[1]);
 
         simd::linearBatch<2, OutSize * 2, InSize>(upOut, inA, w.value_corner_up2.weight,
                                                   w.value_corner_up2.bias);
-        simd::crelu<OutSize * 2, 128, true>(up2[0], upi32[0]);
-        simd::crelu<OutSize * 2, 128, true>(up2[1], upi32[1]);
+        simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2[0], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2[1], upi32[1]);
         simd::linearBatch<2, OutSize * 2, InSize>(upOut, inB, w.value_corner_up2.weight,
                                                   w.value_corner_up2.bias);
-        simd::crelu<OutSize * 2, 128, true>(up2[2], upi32[0]);
-        simd::crelu<OutSize * 2, 128, true>(up2[3], upi32[1]);
+        simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2[2], upi32[0]);
+        simd::crelu<OutSize * 2, 128, true, Alignment, IT, true>(up2[3], upi32[1]);
 
         int8_t *const outs[4] = {out0, out1, out2, out3};
         for (int k = 0; k < 4; ++k) {
             alignas(Alignment) int8_t  dotsum[OutSize];
             alignas(Alignment) int32_t outputi32[OutSize];
-            simd::dot2<OutSize, 128>(dotsum, up1[k], up2[k]);
+            simd::dot2<OutSize, 128, Alignment, IT, true>(dotsum, up1[k], up2[k]);
             simd::linear<OutSize, OutSize, true, true, false, false, Alignment, IT, int32_t, int8_t,
                          simd::UsePrebiasedSignedVnni>(outputi32, dotsum, w.value_corner_down.weight,
                                                        w.value_corner_down.bias);
-            simd::crelu<OutSize, 128>(outs[k], outputi32);
+            simd::crelu<OutSize, 128, false, Alignment, IT, true>(outs[k], outputi32);
         }
     } else {
         starBlock<OutSize, InSize>(out0, in0, w);
@@ -174,12 +287,12 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
     alignas(Alignment) int32_t globalSum[FeatureDim];
     sumValueGroups(globalSum, valueSum);
     alignas(Alignment) int8_t layer0[FeatureDim + ValueDim * 4];
-    simd::crelu<FeatureDim, 256, true>(layer0, globalSum);
+    simd::crelu<FeatureDim, 256, true, Alignment, IT, true>(layer0, globalSum);
     // group feature sum
     alignas(Alignment) int8_t group0[ValueSumType::NGroup][ValueSumType::NGroup][FeatureDim];
     for (int i = 0; i < ValueSumType::NGroup; i++)
         for (int j = 0; j < ValueSumType::NGroup; j++)
-            simd::crelu<FeatureDim, 32, true>(group0[i][j], valueSum.group[i][j].data());
+            simd::crelu<FeatureDim, 32, true, Alignment, IT, true>(group0[i][j], valueSum.group[i][j].data());
 
     // group linear layer
     alignas(Alignment) int8_t group1[ValueSumType::NGroup][ValueSumType::NGroup][ValueDim];
@@ -237,7 +350,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
                                                       layer0,
                                                       bucket.value_l1.weight,
                                                       bucket.value_l1.bias);
-    simd::crelu<ValueDim, 128>(layer1, layer1i32);
+    simd::crelu<ValueDim, 128, false, Alignment, IT, true>(layer1, layer1i32);
 
     // linear 2
     alignas(Alignment) int32_t layer2i32[ValueDim];
@@ -246,7 +359,7 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
                                      layer1,
                                      bucket.value_l2.weight,
                                      bucket.value_l2.bias);
-    simd::crelu<ValueDim, 128>(layer2, layer2i32);
+    simd::crelu<ValueDim, 128, false, Alignment, IT, true>(layer2, layer2i32);
 
     // linear 3 final
     alignas(Alignment) int32_t layer3i32[4];
@@ -258,13 +371,16 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight &w) cons
 
 void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int count, float *scores) const
 {
+    if (count <= 0)
+        return;
+
     const auto &valueSum = valueSumTable[currentVersion];
     const auto &bucket   = w.buckets[0];
 
     alignas(Alignment) int32_t globalSum[FeatureDim];
     sumValueGroups(globalSum, valueSum);
     alignas(Alignment) int8_t layer0[FeatureDim];
-    simd::crelu<FeatureDim, 256, true>(layer0, globalSum);
+    simd::crelu<FeatureDim, 256, true, Alignment, IT, true>(layer0, globalSum);
 
     // policy pwconv weight layer
     alignas(Alignment) int32_t layer1i32[PolicyDim * 2];
@@ -273,7 +389,132 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
                                             layer0,
                                             bucket.policy_pwconv_layer_l1.weight,
                                             bucket.policy_pwconv_layer_l1.bias);
-    simd::crelu<PolicyDim * 2, 128>(layer1, layer1i32);
+    simd::crelu<PolicyDim * 2, 128, false, Alignment, IT, true>(layer1, layer1i32);
+
+    const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
+    static_assert(PolicyDim <= FeatDWConvDim,
+                  "Assume PolicyDim <= FeatDWConvDim in evaluatePolicy()!");
+    static_assert(boardSize == 15 && outerBoardSize == 17);
+
+#ifdef USE_AVX512
+    if constexpr (IT == simd::AVX512 && PolicyPWConvDim == 16 && PolicyDim == 32) {
+        using AccOp             = simd::detail::LinearAcc<simd::AVX512>;
+        constexpr int OutSize   = PolicyPWConvDim * PolicyDim + PolicyPWConvDim;  // 528 = 33 * 16
+        constexpr int NumChunks = (PolicyDim * 2) / 4;                            // 16
+
+        const int8_t  *l2W = bucket.policy_pwconv_layer_l2.weight;
+        const int32_t *l2B = bucket.policy_pwconv_layer_l2.bias;
+
+        // Compute the 33 int32 output batches of hyper-layer 2 in 2 balanced tiles (16 + 17)
+        // and pack directly into 16 register-resident int16 weight ZMMs + bias ZMM.
+        __m512i w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15;
+        {
+            AccOp::R acc[16];
+            for (int t = 0; t < 16; ++t)
+                acc[t] = AccOp::fromI32(_mm512_load_si512(l2B + t * 16));
+            for (int i = 0; i < NumChunks; ++i) {
+                int32_t packed;
+                std::memcpy(&packed, layer1 + i * 4, sizeof(packed));
+                __m512i       in0   = _mm512_set1_epi32(packed);
+                const int8_t *wBase = l2W + i * OutSize * 4;
+                for (int t = 0; t < 16; ++t)
+                    AccOp::dot4_u7i8(acc[t], in0, _mm512_load_si512(wBase + t * 64));
+            }
+            w0 = _mm512_packs_epi32(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]));
+            w1 = _mm512_packs_epi32(AccOp::toI32(acc[2]), AccOp::toI32(acc[3]));
+            w2 = _mm512_packs_epi32(AccOp::toI32(acc[4]), AccOp::toI32(acc[5]));
+            w3 = _mm512_packs_epi32(AccOp::toI32(acc[6]), AccOp::toI32(acc[7]));
+            w4 = _mm512_packs_epi32(AccOp::toI32(acc[8]), AccOp::toI32(acc[9]));
+            w5 = _mm512_packs_epi32(AccOp::toI32(acc[10]), AccOp::toI32(acc[11]));
+            w6 = _mm512_packs_epi32(AccOp::toI32(acc[12]), AccOp::toI32(acc[13]));
+            w7 = _mm512_packs_epi32(AccOp::toI32(acc[14]), AccOp::toI32(acc[15]));
+        }
+
+        __m512i pwBias;
+        {
+            AccOp::R acc[17];
+            for (int t = 0; t < 17; ++t)
+                acc[t] = AccOp::fromI32(_mm512_load_si512(l2B + (16 + t) * 16));
+            for (int i = 0; i < NumChunks; ++i) {
+                int32_t packed;
+                std::memcpy(&packed, layer1 + i * 4, sizeof(packed));
+                __m512i       in0   = _mm512_set1_epi32(packed);
+                const int8_t *wBase = l2W + i * OutSize * 4 + 16 * 64;
+                for (int t = 0; t < 17; ++t)
+                    AccOp::dot4_u7i8(acc[t], in0, _mm512_load_si512(wBase + t * 64));
+            }
+            w8     = _mm512_packs_epi32(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]));
+            w9     = _mm512_packs_epi32(AccOp::toI32(acc[2]), AccOp::toI32(acc[3]));
+            w10    = _mm512_packs_epi32(AccOp::toI32(acc[4]), AccOp::toI32(acc[5]));
+            w11    = _mm512_packs_epi32(AccOp::toI32(acc[6]), AccOp::toI32(acc[7]));
+            w12    = _mm512_packs_epi32(AccOp::toI32(acc[8]), AccOp::toI32(acc[9]));
+            w13    = _mm512_packs_epi32(AccOp::toI32(acc[10]), AccOp::toI32(acc[11]));
+            w14    = _mm512_packs_epi32(AccOp::toI32(acc[12]), AccOp::toI32(acc[13]));
+            w15    = _mm512_packs_epi32(AccOp::toI32(acc[14]), AccOp::toI32(acc[15]));
+            pwBias = _mm512_slli_epi32(AccOp::toI32(acc[16]), 7);
+        }
+
+        const __m512   outW     = _mm512_loadu_ps(bucket.policy_output_weight);
+        const __m128   outBias4 = _mm_set1_ps(bucket.policy_output_bias);
+        const __m512i  zero     = _mm512_setzero_si512();
+        const AccOp::R biasAcc  = AccOp::fromI32(pwBias);
+
+        auto loadCandPtr = [&](int idx) -> const int16_t * {
+            const int outerIdx   = InnerToOuter[candidates[idx]];
+            const int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
+            return mapConv[mapConvIdx].data();
+        };
+
+        for (int i = 0; i < count; i += 4) {
+            const int      rem = std::min(4, count - i);
+            const int16_t *p0  = loadCandPtr(i);
+            const int16_t *p1  = (rem > 1) ? loadCandPtr(i + 1) : p0;
+            const int16_t *p2  = (rem > 2) ? loadCandPtr(i + 2) : p0;
+            const int16_t *p3  = (rem > 3) ? loadCandPtr(i + 3) : p0;
+
+            AccOp::R a0 = biasAcc, a1 = biasAcc, a2 = biasAcc, a3 = biasAcc;
+            auto     step = [&](int c, __m512i wc) {
+                int32_t v0, v1, v2, v3;
+                std::memcpy(&v0, p0 + c * 2, 4);
+                std::memcpy(&v1, p1 + c * 2, 4);
+                std::memcpy(&v2, p2 + c * 2, 4);
+                std::memcpy(&v3, p3 + c * 2, 4);
+                AccOp::dot2_i16(a0, _mm512_max_epi16(_mm512_set1_epi32(v0), zero), wc);
+                AccOp::dot2_i16(a1, _mm512_max_epi16(_mm512_set1_epi32(v1), zero), wc);
+                AccOp::dot2_i16(a2, _mm512_max_epi16(_mm512_set1_epi32(v2), zero), wc);
+                AccOp::dot2_i16(a3, _mm512_max_epi16(_mm512_set1_epi32(v3), zero), wc);
+            };
+            step(0, w0);
+            step(1, w1);
+            step(2, w2);
+            step(3, w3);
+            step(4, w4);
+            step(5, w5);
+            step(6, w6);
+            step(7, w7);
+            step(8, w8);
+            step(9, w9);
+            step(10, w10);
+            step(11, w11);
+            step(12, w12);
+            step(13, w13);
+            step(14, w14);
+            step(15, w15);
+
+            if (rem == 4) {
+                scorePolicy4_avx512(scores + i, AccOp::toI32(a0), AccOp::toI32(a1), AccOp::toI32(a2),
+                                    AccOp::toI32(a3), outW, outBias4);
+            } else {
+                alignas(16) float tmp[4];
+                scorePolicy4_avx512(tmp, AccOp::toI32(a0), AccOp::toI32(a1), AccOp::toI32(a2),
+                                    AccOp::toI32(a3), outW, outBias4);
+                for (int k = 0; k < rem; ++k)
+                    scores[i + k] = tmp[k];
+            }
+        }
+        return;
+    }
+#endif
 
     alignas(Alignment) int32_t layer2i32[PolicyPWConvDim * PolicyDim + PolicyPWConvDim];
     alignas(Alignment) int16_t pwconvWeighti16[PolicyPWConvDim * PolicyDim];
@@ -283,7 +524,18 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
         layer1,
         bucket.policy_pwconv_layer_l2.weight,
         bucket.policy_pwconv_layer_l2.bias);
-    simd::crelu<PolicyPWConvDim * PolicyDim, 1, true>(pwconvWeighti16, layer2i32);
+    if constexpr (IT == simd::AVX2) {
+        typedef Batch<PolicyPWConvDim * PolicyDim, int32_t> InB;
+        typedef Batch<PolicyPWConvDim * PolicyDim, int16_t> OutB;
+        typedef simd::detail::VecPack<int32_t, int16_t, IT> I32Pack;
+        for (int b = 0; b < OutB::NumBatch; ++b) {
+            auto in0 = I32LS::load(layer2i32 + (b * 2 + 0) * InB::RegWidth);
+            auto in1 = I32LS::load(layer2i32 + (b * 2 + 1) * InB::RegWidth);
+            I16LS::store(pwconvWeighti16 + b * OutB::RegWidth, I32Pack::packs(in0, in1));
+        }
+    } else {
+        simd::crelu<PolicyPWConvDim * PolicyDim, 1, true>(pwconvWeighti16, layer2i32);
+    }
     // To get pwconv bias, we need to scale the output of layer2 by 128
     {
         typedef Batch<PolicyPWConvDim, int32_t> B;
@@ -294,9 +546,8 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
         }
     }
 
-    const int outerVersionIdxBase = currentVersion * outerBoardSize * outerBoardSize;
     typedef Batch<PolicyPWConvDim, float> PWConvB;
-    F32Op::R outputWReg[PWConvB::NumBatch];
+    F32Op::R                              outputWReg[PWConvB::NumBatch];
     for (int b = 0; b < PWConvB::NumBatch; b++)
         outputWReg[b] = F32LSAlign16::load(bucket.policy_output_weight + b * PWConvB::RegWidth);
 
@@ -311,30 +562,29 @@ void Accumulator::evaluatePolicy(const Weight &w, const int *candidates, int cou
         return F32Op::reduceadd(policyAccum) + bucket.policy_output_bias;
     };
 
-    static_assert(PolicyDim <= FeatDWConvDim,
-                  "Assume PolicyDim <= FeatDWConvDim in evaluatePolicy()!");
-    int i = 0;
     if constexpr (IT == simd::AVX512 || IT == simd::AVX2) {
         alignas(Alignment) int32_t policyLayer1i32[4][PolicyPWConvDim];
         int32_t *const             batchOut[4] = {
             policyLayer1i32[0], policyLayer1i32[1], policyLayer1i32[2], policyLayer1i32[3]};
-        for (; i + 3 < count; i += 4) {
+        for (int i = 0; i < count; i += 4) {
+            const int      rem = std::min(4, count - i);
             const int16_t *batchIn[4];
             for (int k = 0; k < 4; ++k) {
-                const int cell       = candidates[i + k];
-                const int outerIdx   = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
+                const int cell       = candidates[i + (k < rem ? k : 0)];
+                const int outerIdx   = InnerToOuter[cell];
                 const int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
                 batchIn[k]           = mapConv[mapConvIdx].data();
             }
             simd::linearBatch16<4, PolicyPWConvDim, PolicyDim, true, true, false>(
                 batchOut, batchIn, pwconvWeighti16, pwconvBiasi32);
-            for (int k = 0; k < 4; ++k)
+            for (int k = 0; k < rem; ++k)
                 scores[i + k] = scorePolicyOutput(policyLayer1i32[k]);
         }
+        return;
     }
-    for (; i < count; ++i) {
+    for (int i = 0; i < count; ++i) {
         const int cell       = candidates[i];
-        const int outerIdx   = (cell / boardSize + 1) * outerBoardSize + cell % boardSize + 1;
+        const int outerIdx   = InnerToOuter[cell];
         const int mapConvIdx = versionOuterIndexTable[outerVersionIdxBase + outerIdx];
 
         alignas(Alignment) int32_t policyLayer1i32[PolicyPWConvDim];

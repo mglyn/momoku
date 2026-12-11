@@ -571,6 +571,95 @@ void preprocessLinearSigned(int8_t weight[OutSize * InSize], int32_t bias[OutSiz
     preprocessLinear<OutSize, InSize, Alignment, Inst, int8_t>(weight);
 }
 
+/// Permute input columns of an int8 linear layer to match unpermuted int32->int8 crelu
+/// output (packs_epi32 followed by packs_epi16 without cross-lane permute).
+/// Operates one SIMD block at a time (each row is a multiple of Block), which also
+/// avoids a GCC 15.2 SLP vectorizer miscompilation on nested multi-block row loops.
+template <int OutSize, int InSize, InstructionType Inst = NativeInstType>
+void preprocessCreluInputCols(int8_t weight[OutSize * InSize])
+{
+    if constexpr (Inst == AVX512 || Inst == AVX2) {
+        constexpr int Block = (Inst == AVX512) ? 64 : 32;
+        static_assert(InSize % Block == 0);
+        int8_t buf[Block];
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t *blk = weight + base;
+            for (int dst = 0; dst < Block; ++dst) {
+                const int lane = dst >> 4;
+                const int grp  = (dst >> 2) & 3;
+                const int elem = dst & 3;
+                const int src  = (Inst == AVX512) ? (grp * 16 + lane * 4 + elem)
+                                                  : (grp * 8 + lane * 4 + elem);
+                buf[dst]       = blk[src];
+            }
+            std::memcpy(blk, buf, Block);
+        }
+    }
+}
+
+/// Permute input columns of a star-block down layer to match unpermuted crelu + dot2
+/// output (vpmaddubsw on unpermuted crelu pairs followed by packs_epi16 without lane fixup).
+template <int OutSize, int InSize, InstructionType Inst = NativeInstType>
+void preprocessDot2InputCols(int8_t weight[OutSize * InSize])
+{
+    if constexpr (Inst == AVX512 || Inst == AVX2) {
+        constexpr int Block = (Inst == AVX512) ? 64 : 32;
+        static_assert(InSize % Block == 0);
+        int8_t buf[Block];
+        for (int base = 0; base < OutSize * InSize; base += Block) {
+            int8_t       *blk   = weight + base;
+            constexpr int Words = Block / 2;
+            for (int wIdx = 0; wIdx < Words; ++wIdx) {
+                const int lane    = wIdx >> 3;
+                const int half    = (wIdx >> 2) & 1;
+                const int grp     = wIdx & 3;
+                const int p       = (Inst == AVX512) ? (half * 16 + grp * 4 + lane)
+                                                     : (half * 8 + grp * 2 + lane);
+                buf[2 * wIdx + 0] = blk[2 * p + 0];
+                buf[2 * wIdx + 1] = blk[2 * p + 1];
+            }
+            std::memcpy(blk, buf, Block);
+        }
+    }
+}
+
+/// Permute output rows and bias of a hyper-network linear layer so packs_epi32(a, b)
+/// produces linear int16 dynamic weights without a follow-up lane permute.
+template <int DynamicSize, int HyperInSize, InstructionType Inst = NativeInstType>
+void preprocessDynamicPack32(int8_t *weight, int32_t *bias)
+{
+    if constexpr (Inst == AVX512 || Inst == AVX2) {
+        constexpr int Block = (Inst == AVX512) ? 32 : 16;
+        static_assert(DynamicSize % Block == 0);
+        using Row = std::array<int8_t, HyperInSize>;
+        Row     rowBuf[Block];
+        int32_t biasBuf[Block];
+        for (int base = 0; base < DynamicSize; base += Block) {
+            for (int i = 0; i < Block; ++i) {
+                const int src = base + [&]() {
+                    if constexpr (Inst == AVX512) {
+                        const int half = i >> 4;
+                        const int lane = (i >> 2) & 3;
+                        const int elem = i & 3;
+                        return lane * 8 + half * 4 + elem;
+                    } else {
+                        const int half = i >> 3;
+                        const int lane = (i >> 2) & 1;
+                        const int elem = i & 3;
+                        return lane * 8 + half * 4 + elem;
+                    }
+                }();
+                rowBuf[i]  = *reinterpret_cast<const Row *>(weight + src * HyperInSize);
+                biasBuf[i] = bias[src];
+            }
+            for (int i = 0; i < Block; ++i) {
+                *reinterpret_cast<Row *>(weight + (base + i) * HyperInSize) = rowBuf[i];
+                bias[base + i]                                              = biasBuf[i];
+            }
+        }
+    }
+}
+
 /// Apply int8/int16 linear layer with int32 accumulation.
 template <int             OutSize,
           int             InSize,

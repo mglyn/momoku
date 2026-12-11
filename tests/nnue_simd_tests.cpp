@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2024-2026 Momoku contributors
 
+#include "nnue/layers/activation.h"
 #include "nnue/layers/linear.h"
 #include "nnue/layers/vec.h"
 
@@ -326,14 +327,141 @@ template <simd::InstructionType Inst> void test_dot_products() {
 	}
 }
 
+template <simd::InstructionType Inst> void test_nopermute_activations_and_dynamic_pack() {
+	constexpr int Align = (Inst == simd::AVX512) ? 64 : (Inst == simd::AVX2 ? 32 : 16);
+
+	// 1. crelu(NoPermute=true) + preprocessCreluInputCols must match permuted crelu + linear.
+	{
+		constexpr int InSize = 64;
+		constexpr int OutSize = 64;
+		alignas(64) int32_t rawIn[InSize];
+		alignas(64) int8_t refAct[InSize], noPermAct[InSize];
+		alignas(64) int8_t refW[OutSize * InSize], noPermW[OutSize * InSize];
+		alignas(64) int32_t bias[OutSize], refOut[OutSize], noPermOut[OutSize];
+
+		for (int i = 0; i < InSize; ++i)
+			rawIn[i] = ((i * 193 - 5120) % 24000);
+		for (int o = 0; o < OutSize; ++o) {
+			bias[o] = o * 73 - 900;
+			for (int k = 0; k < InSize; ++k)
+				refW[o * InSize + k] = static_cast<int8_t>((o * 31 + k * 47) % 256 - 128);
+		}
+		std::memcpy(noPermW, refW, sizeof(refW));
+
+		simd::crelu<InSize, 128, false, Align, Inst, false>(refAct, rawIn);
+		simd::crelu<InSize, 128, false, Align, Inst, true>(noPermAct, rawIn);
+
+		simd::preprocessLinear<OutSize, InSize, Align, Inst>(refW);
+		simd::preprocessCreluInputCols<OutSize, InSize, Inst>(noPermW);
+		simd::preprocessLinear<OutSize, InSize, Align, Inst>(noPermW);
+
+		simd::linear<OutSize, InSize, false, true, false, false, Align, Inst>(refOut, refAct, refW, bias);
+		simd::linear<OutSize, InSize, false, true, false, false, Align, Inst>(noPermOut, noPermAct, noPermW, bias);
+		for (int o = 0; o < OutSize; ++o) {
+			if (refOut[o] != noPermOut[o])
+				throw std::runtime_error("NoPermute crelu + preprocessCreluInputCols mismatch");
+		}
+	}
+
+	// 2. Unpermuted crelu + dot2(NoPermute=true) + preprocessDot2InputCols must match permuted path.
+	{
+		constexpr int MidSize = 128;
+		constexpr int OutSize = 64;
+		alignas(64) int32_t rawUp1[MidSize], rawUp2[MidSize];
+		alignas(64) int8_t refU1[MidSize], refU2[MidSize], npU1[MidSize], npU2[MidSize];
+		alignas(64) int8_t refDot[OutSize], npDot[OutSize];
+		alignas(64) int8_t refW[OutSize * OutSize], npW[OutSize * OutSize];
+		alignas(64) int32_t refB[OutSize], npB[OutSize], refOut[OutSize], npOut[OutSize];
+
+		for (int i = 0; i < MidSize; ++i) {
+			rawUp1[i] = ((i * 257 - 7000) % 26000);
+			rawUp2[i] = ((i * 311 - 11000) % 26000);
+		}
+		for (int o = 0; o < OutSize; ++o) {
+			refB[o] = npB[o] = o * 59 - 1500;
+			for (int k = 0; k < OutSize; ++k)
+				refW[o * OutSize + k] = static_cast<int8_t>((o * 23 + k * 61) % 256 - 128);
+		}
+		std::memcpy(npW, refW, sizeof(refW));
+
+		simd::crelu<MidSize, 128, false, Align, Inst, false>(refU1, rawUp1);
+		simd::crelu<MidSize, 128, true, Align, Inst, false>(refU2, rawUp2);
+		simd::dot2<OutSize, 128, Align, Inst, false>(refDot, refU1, refU2);
+
+		simd::crelu<MidSize, 128, false, Align, Inst, true>(npU1, rawUp1);
+		simd::crelu<MidSize, 128, true, Align, Inst, true>(npU2, rawUp2);
+		simd::dot2<OutSize, 128, Align, Inst, true>(npDot, npU1, npU2);
+
+		simd::preprocessLinearSigned<OutSize, OutSize, Align, Inst>(refW, refB);
+		simd::preprocessDot2InputCols<OutSize, OutSize, Inst>(npW);
+		simd::preprocessLinearSigned<OutSize, OutSize, Align, Inst>(npW, npB);
+
+		constexpr bool Preb = simd::UsePrebiasedSigned<Inst>;
+		simd::linear<OutSize, OutSize, true, true, false, false, Align, Inst, int32_t, int8_t, Preb>(refOut, refDot,
+																									 refW, refB);
+		simd::linear<OutSize, OutSize, true, true, false, false, Align, Inst, int32_t, int8_t, Preb>(npOut, npDot, npW,
+																									 npB);
+		for (int o = 0; o < OutSize; ++o) {
+			if (refOut[o] != npOut[o])
+				throw std::runtime_error("NoPermute dot2 + preprocessDot2InputCols mismatch");
+		}
+	}
+
+	// 3. preprocessDynamicPack32 + unpermuted packs must match crelu<..., 1, true> int16 output.
+	{
+		constexpr int DynSize = 64;
+		constexpr int HyperIn = 32;
+		alignas(64) int8_t in[HyperIn];
+		alignas(64) int8_t refW[DynSize * HyperIn], npW[DynSize * HyperIn];
+		alignas(64) int32_t refB[DynSize], npB[DynSize];
+		alignas(64) int32_t refL2[DynSize], npL2[DynSize];
+		alignas(64) int16_t refI16[DynSize], npI16[DynSize];
+
+		for (int k = 0; k < HyperIn; ++k)
+			in[k] = static_cast<int8_t>((k * 17) & 127);
+		for (int o = 0; o < DynSize; ++o) {
+			refB[o] = npB[o] = o * 211 - 4000;
+			for (int k = 0; k < HyperIn; ++k)
+				refW[o * HyperIn + k] = static_cast<int8_t>((o * 43 + k * 29) % 256 - 128);
+		}
+		std::memcpy(npW, refW, sizeof(refW));
+
+		simd::preprocessLinear<DynSize, HyperIn, Align, Inst>(refW);
+		simd::preprocessDynamicPack32<DynSize, HyperIn, Inst>(npW, npB);
+		simd::preprocessLinear<DynSize, HyperIn, Align, Inst>(npW);
+
+		simd::linear<DynSize, HyperIn, false, true, false, false, Align, Inst>(refL2, in, refW, refB);
+		simd::linear<DynSize, HyperIn, false, true, false, false, Align, Inst>(npL2, in, npW, npB);
+
+		simd::crelu<DynSize, 1, true, Align, Inst>(refI16, refL2);
+		using InB = simd::detail::VecBatch<DynSize, int32_t, Inst>;
+		using OutB = simd::detail::VecBatch<DynSize, int16_t, Inst>;
+		using I32LS = simd::detail::VecLoadStore<int32_t, Align, Inst>;
+		using I16LS = simd::detail::VecLoadStore<int16_t, Align, Inst>;
+		using I32Pack = simd::detail::VecPack<int32_t, int16_t, Inst>;
+		for (int b = 0; b < OutB::NumBatch; ++b) {
+			auto a = I32LS::load(npL2 + (b * 2 + 0) * InB::RegWidth);
+			auto c = I32LS::load(npL2 + (b * 2 + 1) * InB::RegWidth);
+			I16LS::store(npI16 + b * OutB::RegWidth, I32Pack::packs(a, c));
+		}
+		for (int o = 0; o < DynSize; ++o) {
+			if (refI16[o] != npI16[o])
+				throw std::runtime_error("preprocessDynamicPack32 + packs mismatch");
+		}
+	}
+}
+
 int main() {
 	try {
 		test_dot_products<simd::SSE>();
+		test_nopermute_activations_and_dynamic_pack<simd::SSE>();
 #ifdef USE_AVX2
 		test_dot_products<simd::AVX2>();
+		test_nopermute_activations_and_dynamic_pack<simd::AVX2>();
 #endif
 #ifdef USE_AVX512
 		test_dot_products<simd::AVX512>();
+		test_nopermute_activations_and_dynamic_pack<simd::AVX512>();
 #endif
 		test_signed_linear_prebiased<64, 64>();
 		test_signed_linear_prebiased<4, 64>();

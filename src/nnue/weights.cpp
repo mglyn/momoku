@@ -31,6 +31,9 @@
 namespace Momoku::NNUE {
 namespace {
 template <int OutSize, int InSize> void preprocess(StarBlockWeight<OutSize, InSize>& b) {
+	simd::preprocessCreluInputCols<OutSize * 2, InSize>(b.value_corner_up1.weight);
+	simd::preprocessCreluInputCols<OutSize * 2, InSize>(b.value_corner_up2.weight);
+	simd::preprocessDot2InputCols<OutSize, OutSize>(b.value_corner_down.weight);
 	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up1.weight);
 	simd::preprocessLinear<OutSize * 2, InSize>(b.value_corner_up2.weight);
 	simd::preprocessLinearSigned<OutSize, OutSize>(b.value_corner_down.weight, b.value_corner_down.bias);
@@ -39,8 +42,13 @@ template <int OutSize, int InSize> void preprocess(StarBlockWeight<OutSize, InSi
 void preprocess(Weight& w) {
 	for (int bucketIdx = 0; bucketIdx < NumHeadBucket; bucketIdx++) {
 		auto& b = w.buckets[bucketIdx];
+		simd::preprocessCreluInputCols<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
 		simd::preprocessLinear<PolicyDim * 2, FeatureDim>(b.policy_pwconv_layer_l1.weight);
+		simd::preprocessCreluInputCols<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
+			b.policy_pwconv_layer_l2.weight);
 		simd::preprocessDynamicWeightLinear<PolicyPWConvDim, PolicyDim, int16_t, PolicyDim * 2, 0>(
+			b.policy_pwconv_layer_l2.weight, b.policy_pwconv_layer_l2.bias);
+		simd::preprocessDynamicPack32<PolicyPWConvDim * PolicyDim, PolicyDim * 2>(
 			b.policy_pwconv_layer_l2.weight, b.policy_pwconv_layer_l2.bias);
 		simd::preprocessLinear<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2>(
 			b.policy_pwconv_layer_l2.weight);
@@ -48,6 +56,9 @@ void preprocess(Weight& w) {
 		preprocess(b.value_edge);
 		preprocess(b.value_center);
 		preprocess(b.value_quad);
+		simd::preprocessCreluInputCols<ValueDim, FeatureDim + ValueDim * 4>(b.value_l1.weight);
+		simd::preprocessCreluInputCols<ValueDim, ValueDim>(b.value_l2.weight);
+		simd::preprocessCreluInputCols<4, ValueDim>(b.value_l3.weight);
 		simd::preprocessLinear<ValueDim, FeatureDim + ValueDim * 4>(b.value_l1.weight);
 		simd::preprocessLinear<ValueDim, ValueDim>(b.value_l2.weight);
 		simd::preprocessLinear<4, ValueDim>(b.value_l3.weight);
