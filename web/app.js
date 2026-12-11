@@ -781,10 +781,13 @@
   function renderCoordLabels() {
     const bottom = $("coords-bottom");
     const left = $("coords-left");
+    const right = $("coords-right");
     const xLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : COLS[i]));
     const yLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : String(BOARD_SIZE - i)));
+    const yHtml = yLabels.map((r) => `<span>${r}</span>`).join("");
     bottom.innerHTML = xLabels.map((c) => `<span>${c}</span>`).join("");
-    left.innerHTML = yLabels.map((r) => `<span>${r}</span>`).join("");
+    left.innerHTML = yHtml;
+    right.innerHTML = yHtml;
   }
 
   /* ---------- Rendering Board, Overlays, Eval Bar, Multi-PV, Chart, Moves ---------- */

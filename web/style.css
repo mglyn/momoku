@@ -339,11 +339,10 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   color: rgba(24, 16, 8, 0.7);
   pointer-events: none;
 }
-.coords-left {
+.coords-left, .coords-right {
   position: absolute;
   top: 15px;
   bottom: 15px;
-  left: 1px;
   width: 13px;
   display: grid;
   grid-template-rows: repeat(15, 1fr);
@@ -355,6 +354,8 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   color: rgba(24, 16, 8, 0.7);
   pointer-events: none;
 }
+.coords-left { left: 1px; }
+.coords-right { right: 1px; }
 
 .cell {
   position: relative;
@@ -1042,7 +1043,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
     border-radius: 8px;
   }
   .coords-bottom { left: 12px; right: 12px; bottom: 0; height: 12px; font-size: 8.5px; }
-  .coords-left { top: 12px; bottom: 12px; left: 0; width: 12px; font-size: 8.5px; }
+  .coords-left, .coords-right { top: 12px; bottom: 12px; width: 12px; font-size: 8.5px; }
+  .coords-left { left: 0; }
+  .coords-right { right: 0; }
 
   .step-btn { width: 32px; height: 32px; }
   .action-dock { gap: 6px; }
