@@ -64,6 +64,7 @@ DEFAULT_WORKER_STALE_S = 90.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
+WORKER_CAPABILITIES = ("draw_grace",)
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -2017,7 +2018,18 @@ class ClusterStore:
         has_nnue: bool | None,
         nnue_sha256: str | None,
         local_bin_digests: dict[str, str] | None,
+        worker_capabilities: list[str] | set[str] | None = None,
     ) -> bool:
+        draw_adj = cfg.get("draw_adjudication")
+        needs_draw_grace = (
+            isinstance(draw_adj, dict)
+            and int(draw_adj.get("grace_max_ply", draw_adj.get("max_ply", 0)))
+            > int(draw_adj.get("max_ply", 0))
+        )
+        if needs_draw_grace and worker_capabilities is not None:
+            if "draw_grace" not in worker_capabilities:
+                return False
+
         if cfg.get("use_nnue", True):
             if has_nnue is False:
                 return False
@@ -2053,6 +2065,7 @@ class ClusterStore:
         nnue_sha256: str | None = None,
         local_bin_digests: dict[str, str] | None = None,
         skip_job_ids: list[str] | None = None,
+        worker_capabilities: list[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
@@ -2082,6 +2095,7 @@ class ClusterStore:
                     has_nnue=has_nnue,
                     nnue_sha256=nnue_sha256,
                     local_bin_digests=local_bin_digests,
+                    worker_capabilities=worker_capabilities,
                 ):
                     continue
                 lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
@@ -3177,6 +3191,8 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     wid = urlparse.unquote(raw_wid)
                     self._send_json(HTTPStatus.OK, self.server.store.delete_worker(wid))
             elif path == "/api/tasks/claim":
+                raw_caps = payload.get("capabilities")
+                worker_caps = [str(c) for c in raw_caps] if isinstance(raw_caps, list) else []
                 out = self.server.store.claim_tasks(
                     worker_id=str(payload["worker_id"]),
                     max_tasks=int(payload.get("max_tasks", 2)),
@@ -3186,6 +3202,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     nnue_sha256=payload.get("nnue_sha256"),
                     local_bin_digests=payload.get("local_bin_digests"),
                     skip_job_ids=payload.get("skip_job_ids"),
+                    worker_capabilities=worker_caps,
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
@@ -4298,6 +4315,7 @@ class ClusterWorker:
                             "nnue_sha256": self.nnue_sha256,
                             "local_bin_digests": self.local_bin_digests,
                             "skip_job_ids": skip_ids,
+                            "capabilities": list(WORKER_CAPABILITIES),
                         },
                         self.token,
                         timeout=20.0,
@@ -4671,8 +4689,25 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--draw-consec-plies", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["consec_plies"])
     p.add_argument("--draw-max-cp", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["max_cp"])
     p.add_argument("--draw-max-ply", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["max_ply"])
-    p.add_argument("--draw-grace-cp", type=int, default=mt.DEFAULT_DRAW_ADJUDICATION["grace_cp"])
-    p.add_argument("--draw-grace-max-ply", type=int, default=None)
+    p.add_argument(
+        "--draw-grace-cp",
+        type=int,
+        default=mt.DEFAULT_DRAW_ADJUDICATION["grace_cp"],
+        help=(
+            "Defer ply-cap draw when confirmed |score| >= this cp threshold up to --draw-grace-max-ply "
+            f"(default: {mt.DEFAULT_DRAW_ADJUDICATION['grace_cp']}; 0 disables non-mate eval grace)"
+        ),
+    )
+    p.add_argument(
+        "--draw-grace-max-ply",
+        type=int,
+        default=None,
+        help=(
+            "Hard ply ceiling for non-mate decisive grace deferral "
+            f"(default: min(225, max({mt.DEFAULT_DRAW_ADJUDICATION['grace_max_ply']}, --draw-max-ply + 40)); "
+            "set equal to --draw-max-ply to disable all ply-cap grace)"
+        ),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

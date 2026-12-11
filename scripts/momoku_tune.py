@@ -3771,7 +3771,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=(
                 "Hard ply ceiling for non-mate decisive grace deferral "
-                f"(default: max({DEFAULT_DRAW_ADJUDICATION['grace_max_ply']}, --draw-max-ply); "
+                f"(default: min(225, max({DEFAULT_DRAW_ADJUDICATION['grace_max_ply']}, --draw-max-ply + 40)); "
                 "set equal to --draw-max-ply to disable all ply-cap grace)"
             ),
         )

@@ -3294,6 +3294,74 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertIn("anom-high", html)
         self.assertIn("data-copy-uci", html)
 
+    def test_draw_grace_worker_capability_gating(self) -> None:
+        # Grace-enabled job requires workers advertising the "draw_grace" capability
+        # so unpatched pre-upgrade workers cannot silently hard-cap at max_ply=140.
+        grace_job = self.store.create_sprt_job(
+            {
+                "job_id": "sprt-grace-cap",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "no_nnue": True,
+                "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION),
+            }
+        )
+        # Pre-upgrade HTTP worker (omits "capabilities") must NOT claim the grace-enabled job.
+        legacy_claim = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": "w-legacy", "max_tasks": 1, "max_threads": 1},
+            token=self.token,
+        )
+        self.assertIsNone(legacy_claim["job"])
+
+        # Upgraded HTTP worker advertising WORKER_CAPABILITIES CAN claim the grace-enabled job.
+        upgraded_claim = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {
+                "worker_id": "w-upgraded",
+                "max_tasks": 1,
+                "max_threads": 1,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+            },
+            token=self.token,
+        )
+        self.assertIsNotNone(upgraded_claim["job"])
+        self.assertEqual(upgraded_claim["job"]["job_id"], grace_job["job_id"])
+
+        # Legacy-compatible job (grace disabled via grace_max_ply == max_ply) remains claimable
+        # by unpatched workers during a mixed rolling upgrade.
+        legacy_job = self.store.create_sprt_job(
+            {
+                "job_id": "sprt-legacy-cap",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "no_nnue": True,
+                "draw_adjudication": {
+                    **mt.DEFAULT_DRAW_ADJUDICATION,
+                    "grace_max_ply": mt.DEFAULT_DRAW_ADJUDICATION["max_ply"],
+                },
+            }
+        )
+        legacy_ok = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": "w-legacy", "max_tasks": 1, "max_threads": 1},
+            token=self.token,
+        )
+        self.assertIsNotNone(legacy_ok["job"])
+        self.assertEqual(legacy_ok["job"]["job_id"], legacy_job["job_id"])
+
 
 if __name__ == "__main__":
     unittest.main()
