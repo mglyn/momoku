@@ -9,6 +9,15 @@
   const VALUE_MATE = 32000;
   const WEIGHT_URL = "./weights/mix9svqfreestyle_bsmix.bin.lz4";
   const WEIGHT_NAME = "mix9svqfreestyle_bsmix.bin.lz4";
+  const WEIGHT_SHA256 = "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62";
+  const ASSET_VERSION = (() => {
+    try {
+      const src = document.currentScript?.src;
+      return src ? new URL(src, location.href).searchParams.get("v") || "" : "";
+    } catch {
+      return "";
+    }
+  })();
   const IDB_NAME = "momoku-calculator-cache";
   const IDB_STORE = "weights";
   const IDB_KEY = "active-mix9svq";
@@ -259,10 +268,10 @@
 
   /* ---------- Worker communication ---------- */
   const variantOverride = new URLSearchParams(location.search).get("variant") || "auto";
-  const workerUrl =
-    variantOverride && variantOverride !== "auto"
-      ? `./worker.js?variant=${encodeURIComponent(variantOverride)}`
-      : "./worker.js";
+  const workerParams = new URLSearchParams();
+  if (variantOverride && variantOverride !== "auto") workerParams.set("variant", variantOverride);
+  if (ASSET_VERSION) workerParams.set("v", ASSET_VERSION);
+  const workerUrl = workerParams.toString() ? `./worker.js?${workerParams}` : "./worker.js";
   const worker = new Worker(workerUrl);
 
   function appendLog(line) {
@@ -778,6 +787,69 @@
     return merged.buffer;
   }
 
+  async function sha256Hex(buffer) {
+    const hashBuf = await crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  function getWeightSources() {
+    const sources = [];
+    const mirrorMeta = document.querySelector('meta[name="momoku-weight-mirror"]')?.getAttribute("content")?.trim();
+    if (mirrorMeta && crypto?.subtle?.digest) {
+      try {
+        const parsed = new URL(mirrorMeta, location.href);
+        if (parsed.protocol === "https:" && parsed.origin !== location.origin) {
+          sources.push({ url: parsed.href, verifySha: true });
+        }
+      } catch {}
+    }
+    sources.push({ url: WEIGHT_URL, verifySha: false });
+    return sources;
+  }
+
+  async function downloadWeightFromSource(source, signal, onProgress) {
+    let total = 0;
+    let supportsRange = false;
+    try {
+      const head = await fetch(source.url, { method: "HEAD", signal });
+      if (head.status === 404) throw new Error("HTTP 404");
+      if (head.ok) {
+        total = Number(head.headers.get("Content-Length") || 0);
+        supportsRange = (head.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes");
+      }
+    } catch (headErr) {
+      if (signal.aborted || String(headErr).includes("404")) throw headErr;
+    }
+
+    let buf;
+    if (supportsRange && total > RANGE_CHUNK_BYTES) {
+      appendLog(`Downloading NNUE weight via ${RANGE_CONCURRENCY}x Range chunks from ${source.url} (${(total / 1048576).toFixed(2)} MB)`);
+      try {
+        buf = await downloadWeightRangeParallel(source.url, total, signal, onProgress);
+      } catch (rangeErr) {
+        if (signal.aborted) throw rangeErr;
+        if (rangeErr && rangeErr.fallbackSingle) {
+          appendLog("Range unsupported by proxy; falling back to single stream");
+          buf = await downloadWeightSingleStream(source.url, signal, onProgress);
+        } else {
+          throw rangeErr;
+        }
+      }
+    } else {
+      buf = await downloadWeightSingleStream(source.url, signal, onProgress);
+    }
+
+    if (source.verifySha) {
+      const digest = await sha256Hex(buf);
+      if (digest !== WEIGHT_SHA256) {
+        throw new Error(`Mirror SHA-256 mismatch (${digest.slice(0, 12)})`);
+      }
+    }
+    return buf;
+  }
+
   async function fetchRemoteWeight() {
     if (!state.engineReady) {
       showToast("引擎正在初始化，请稍候…");
@@ -813,37 +885,23 @@
     $("weight-prog").style.width = "0%";
     setNnueBadge("pill-info", "NNUE 0%");
 
+    const sources = getWeightSources();
+    let lastErr = null;
     try {
-      let total = 0;
-      let supportsRange = false;
-      try {
-        const head = await fetch(WEIGHT_URL, { method: "HEAD", signal: ctrl.signal });
-        if (head.status === 404) throw new Error("HTTP 404");
-        if (head.ok) {
-          total = Number(head.headers.get("Content-Length") || 0);
-          supportsRange = (head.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes");
-        }
-      } catch (headErr) {
-        if (ctrl.signal.aborted || String(headErr).includes("404")) throw headErr;
-      }
-
-      let buf;
-      if (supportsRange && total > RANGE_CHUNK_BYTES) {
-        appendLog(`Downloading NNUE weight via ${RANGE_CONCURRENCY}x Range chunks (${(total / 1048576).toFixed(2)} MB)`);
+      let buf = null;
+      for (const source of sources) {
+        if (ctrl.signal.aborted) return false;
         try {
-          buf = await downloadWeightRangeParallel(WEIGHT_URL, total, ctrl.signal, onProgress);
-        } catch (rangeErr) {
-          if (ctrl.signal.aborted) throw rangeErr;
-          if (rangeErr && rangeErr.fallbackSingle) {
-            appendLog("Range unsupported by proxy; falling back to single stream");
-            buf = await downloadWeightSingleStream(WEIGHT_URL, ctrl.signal, onProgress);
-          } else {
-            throw rangeErr;
-          }
+          buf = await downloadWeightFromSource(source, ctrl.signal, onProgress);
+          break;
+        } catch (err) {
+          if (ctrl.signal.aborted) throw err;
+          lastErr = err;
+          appendLog(`Weight source failed (${source.url}): ${err}`);
+          lastUiUpdate = 0;
         }
-      } else {
-        buf = await downloadWeightSingleStream(WEIGHT_URL, ctrl.signal, onProgress);
       }
+      if (!buf) throw lastErr || new Error("No weight source succeeded");
 
       if (ctrl.signal.aborted) return false;
       if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
@@ -856,7 +914,7 @@
       $("weight-status").textContent = state.nnueLoaded
         ? `拉取在线权重失败，继续使用当前 ${state.nnueName}`
         : "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
-      appendLog(`Remote weight unavailable (${WEIGHT_URL}): ${err}`);
+      appendLog(`Remote weight unavailable: ${err}`);
       return false;
     }
   }

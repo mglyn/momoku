@@ -100,17 +100,37 @@ jobs:
           node web/smoke_test.mjs build/wasm/single-simd128/wasm/momoku-single-simd128.js $WEIGHT_ARG
           node web/smoke_test.mjs build/wasm/single-scalar/wasm/momoku-single.js $WEIGHT_ARG
 
-      - name: Assemble GitHub Pages static bundle
+      - name: Assemble static site bundle (cache-busted assets + Cloudflare _headers)
         if: github.event_name != 'pull_request'
+        env:
+          ASSET_VER: ${{ github.sha }}
+          CF_PAGES_URL: ${{ vars.CLOUDFLARE_PAGES_URL }}
         run: |
           mkdir -p _site/wasm _site/assets
-          cp web/index.html web/style.css web/app.js web/worker.js web/coi-serviceworker.js _site/
+          cp web/index.html web/style.css web/app.js web/worker.js web/coi-serviceworker.js web/_headers _site/
           cp docs/assets/momoku.png _site/assets/momoku.png
           cp build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.* _site/wasm/
           cp build/wasm/multi-simd128/wasm/momoku-multi-simd128.* _site/wasm/
           cp build/wasm/single-relaxed-simd128/wasm/momoku-single-relaxed-simd128.* _site/wasm/
           cp build/wasm/single-simd128/wasm/momoku-single-simd128.* _site/wasm/
           cp build/wasm/single-scalar/wasm/momoku-single.* _site/wasm/
+          python3 - <<'PYEOF'
+          import os, pathlib
+          ver = os.environ["ASSET_VER"][:8]
+          cf_url = os.environ.get("CF_PAGES_URL", "").strip().rstrip("/")
+          idx = pathlib.Path("_site/index.html")
+          html = idx.read_text(encoding="utf-8")
+          for asset in ("./style.css", "./coi-serviceworker.js", "./app.js"):
+              old = f'"{asset}"'
+              new = f'"{asset}?v={ver}"'
+              assert old in html, f"Expected {old} in index.html"
+              html = html.replace(old, new, 1)
+          if cf_url:
+              meta = f'  <meta name="momoku-weight-mirror" content="{cf_url}/weights/mix9svqfreestyle_bsmix.bin.lz4">\n'
+              html = html.replace("</head>", meta + "</head>", 1)
+          idx.write_text(html, encoding="utf-8")
+          print(f"Stamped cache-busting ?v={ver}; weight mirror={'enabled' if cf_url else 'none'}")
+          PYEOF
           touch _site/.nojekyll
           ls -lh _site _site/wasm
 
@@ -124,6 +144,15 @@ jobs:
         with:
           path: _site
 
+      - name: Upload site artifact for Cloudflare Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: momoku-site
+          path: _site
+          include-hidden-files: true
+          retention-days: 1
+
   deploy:
     if: github.event_name != 'pull_request'
     needs: build-wasm
@@ -135,3 +164,37 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-cloudflare:
+    name: Deploy to Cloudflare Pages
+    if: github.event_name != 'pull_request'
+    needs: build-wasm
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Cloudflare credentials
+        id: cf
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID not set; skipping Cloudflare Pages deploy."
+          fi
+
+      - name: Download built site bundle
+        if: steps.cf.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: momoku-site
+          path: _site
+
+      - name: Publish to Cloudflare Pages
+        if: steps.cf.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy _site --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'momoku' }} --branch=master --commit-dirty=true
