@@ -135,6 +135,13 @@ function handleEngineLine(line) {
 
   if (line.startsWith("info depth ")) {
     if (activeTask) {
+      if (stSliceTask && activeTask === stSliceTask) {
+        const m = /^info depth (\d+)/.exec(line);
+        if (m) {
+          const d = Number(m[1]);
+          if (d > stSliceTask.lastDepth) stSliceTask.lastDepth = d;
+        }
+      }
       self.postMessage({ type: "info", seq: activeTask.seq, kind: activeTask.kind, line });
     }
     return;
@@ -144,7 +151,11 @@ function handleEngineLine(line) {
     const finishedTask = activeTask;
     const wasCancelled = Boolean(finishedTask && finishedTask.cancelled);
     const hasMoreSlices = Boolean(
-      stSliceTask && finishedTask === stSliceTask && !wasCancelled && stSliceTask.idx < stSliceTask.depths.length
+      stSliceTask &&
+        finishedTask === stSliceTask &&
+        !wasCancelled &&
+        stSliceTask.nextDepth !== null &&
+        stSliceTask.lastDepth >= stSliceTask.curDepth
     );
     searching = false;
     activeTask = null;
@@ -186,12 +197,16 @@ async function applyOptions(opts) {
 function runSingleThreadAnalyzeSlice() {
   if (!stSliceTask || stSliceTask.cancelled) return;
   const task = stSliceTask;
-  const depth = task.depths[task.idx++];
-  if (depth == null) {
+  const depth = task.nextDepth;
+  if (depth == null || depth > task.cap) {
     stSliceTask = null;
     self.postMessage({ type: "analysisDone", seq: task.seq, move: "none", line: "" });
     return;
   }
+
+  task.curDepth = depth;
+  task.lastDepth = 0;
+  task.nextDepth = depth >= task.cap ? null : depth < 16 ? Math.min(task.cap, depth + 2) : depth + 1;
 
   activeTask = task;
   searching = true;
@@ -204,7 +219,8 @@ function runSingleThreadAnalyzeSlice() {
   if (
     !task.cancelled &&
     stSliceTask === task &&
-    task.idx < task.depths.length &&
+    task.nextDepth !== null &&
+    task.lastDepth >= task.curDepth &&
     controlQueue.length === 0 &&
     !pendingSearchTask
   ) {
@@ -281,12 +297,9 @@ async function executeTask(task) {
       const goCmd = task.maxDepth > 0 ? `go depth ${task.maxDepth}` : "go infinite";
       sendCmd(goCmd);
     } else {
-      const cap = task.maxDepth > 0 ? task.maxDepth : 18;
-      const schedule = [4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24].filter((d) => d <= cap);
-      if (schedule.length === 0 || schedule[schedule.length - 1] !== cap) {
-        schedule.push(cap);
-      }
-      stSliceTask = { ...task, depths: schedule, idx: 0, cancelled: false };
+      const cap = task.maxDepth > 0 ? Math.min(task.maxDepth, 199) : 199;
+      const startDepth = Math.min(4, cap);
+      stSliceTask = { ...task, cap, nextDepth: startDepth, curDepth: 0, lastDepth: 0, cancelled: false };
       activeTask = null;
       stSliceTimer = setTimeout(() => {
         stSliceTimer = null;
