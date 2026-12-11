@@ -300,7 +300,7 @@ void Worker::start_searching() {
 		terminalMove.averageScore = terminalScore;
 		terminalMove.uciScore = terminalScore;
 		main_manager()->updates.onUpdateNoMoves({0, terminalScore});
-	} else if (limits.use_time_management() && !limits.depth && !limits.nodes && !limits.swapable &&
+	} else if (limits.use_time_management() && !limits.depth && !limits.nodes && !limits.movetime && !limits.swapable &&
 			   int(options["MultiPV"]) == 1 && rootMoves.size() == 1) {
 		// In game-clock mode, time carries over to future branch points, so play a single
 		// forced move immediately. Probe immediate terminal status and TT for a real score;
