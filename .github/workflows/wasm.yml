@@ -193,12 +193,63 @@ jobs:
 
       - name: Ensure Cloudflare Pages project exists
         if: steps.cf.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages project create ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'momoku' }} --production-branch=master
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'momoku' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          token = os.environ["CF_TOKEN"]
+          account = os.environ["CF_ACCOUNT"]
+          project = os.environ["CF_PROJECT"].strip()
+          base = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(account, safe='')}/pages/projects"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json",
+              "User-Agent": "momoku-ci",
+          }
+
+          def req(method, url, payload=None):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              r = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", errors="replace")
+                  try:
+                      parsed = json.loads(body)
+                  except Exception:
+                      parsed = {"raw": body}
+                  return e.code, parsed
+
+          status, data = req("GET", f"{base}/{urllib.parse.quote(project, safe='')}")
+          if status == 200 and data.get("success"):
+              res = data.get("result") or {}
+              print(f"Cloudflare Pages project '{project}' already exists.")
+          elif status == 404:
+              print(f"Creating Cloudflare Pages project '{project}'...")
+              c_status, c_data = req("POST", base, {"name": project, "production_branch": "master"})
+              if c_status not in (200, 201) or not c_data.get("success"):
+                  print(f"::error::Failed to create Cloudflare Pages project '{project}' (HTTP {c_status}): {c_data}")
+                  sys.exit(1)
+              res = c_data.get("result") or {}
+              print(f"Created Cloudflare Pages project '{project}'.")
+          else:
+              print(f"::error::Failed to check Cloudflare Pages project '{project}' (HTTP {status}): {data}")
+              sys.exit(1)
+
+          subdomain = res.get("subdomain")
+          if subdomain:
+              url = f"https://{subdomain}"
+              print(f"Cloudflare Pages production URL: {url}")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(f"### Cloudflare Pages\n- Project: `{project}`\n- Production URL: {url}\n")
+          PY
 
       - name: Publish to Cloudflare Pages
         if: steps.cf.outputs.enabled == 'true'
