@@ -1063,6 +1063,15 @@ void test_multithread_search_smoke(SearchHarness& harness) {
 	check(EngineTestAccess::select_best_thread_id_many(eng, {{normalLo, 12}, {normalHi, 10}, {lossShort, 12}}) == 1,
 		  "proven-loss thread must not swamp centipawn voting between non-losing threads");
 
+	// Three-thread edge case: a shallower higher-scoring proven loss must not mask a
+	// strictly deeper proven loss over a shallower non-losing thread.
+	check(EngineTestAccess::select_best_thread_id_many(eng, {{normalLo, 12}, {lossLong, 11}, {lossShort, 14}}) == 2,
+		  "strictly deeper proven loss must override shallower non-loss even with a shallower longer loss");
+	check(EngineTestAccess::select_best_thread_id_many(eng, {{lossLong, 11}, {lossShort, 14}, {normalLo, 12}}) == 1,
+		  "strictly deeper proven loss override must be order-independent");
+	check(EngineTestAccess::select_best_thread_id_many(eng, {{normalLo, 12}, {lossShort, 15}, {lossLong, 14}}) == 2,
+		  "among strictly deeper proven losses, prefer longest resistance");
+
 	harness.configure("Threads", 1);
 }
 
