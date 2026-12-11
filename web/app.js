@@ -633,16 +633,15 @@
   function maybeShowPerfHint(msg) {
     if (msg.hasPthreads) return;
     if (variantOverride && variantOverride !== "auto") return;
-    const inApp = detectInAppBrowser();
-    if (inApp) {
-      showPerfHint(`当前在 ${inApp} 内置浏览器中（单核），点右上角菜单用系统浏览器打开可开启多线程满速`);
+    if (detectInAppBrowser()) {
+      showPerfHint("当前在内置浏览器中（单核），用系统浏览器打开可开启多线程满速");
       return;
     }
     if (!msg.crossOriginIsolated) {
       // Delay slightly so normal browsers reloading via coi-serviceworker never flash the banner.
       setTimeout(() => {
         if (!window.crossOriginIsolated && !state.hasPthreads) {
-          showPerfHint("当前为单核模式，建议用新版 Chrome / Safari 浏览器打开以开启多线程满速");
+          showPerfHint("当前为单核模式，用 Chrome / Safari 打开可开启多线程满速");
         }
       }, 1200);
     }
