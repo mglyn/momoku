@@ -527,6 +527,26 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
     forfeit = res.get("forfeit")
     if forfeit is not None and not isinstance(forfeit, (dict, str)):
         raise ValueError(f"task {res['task_idx']}: invalid forfeit field")
+    anomalies = res.get("anomalies")
+    if anomalies is not None:
+        if not isinstance(anomalies, list) or len(anomalies) > 8:
+            raise ValueError(f"task {res['task_idx']}: anomalies must be a list of at most 8 items")
+        for ev in anomalies:
+            if not isinstance(ev, dict):
+                raise ValueError(f"task {res['task_idx']}: each anomaly item must be a JSON object")
+            if not isinstance(ev.get("kind"), str) or not ev["kind"]:
+                raise ValueError(f"task {res['task_idx']}: anomaly missing kind")
+            if ev.get("severity") not in ("high", "warn"):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly severity {ev.get('severity')!r}")
+            if ev.get("game") not in ("a", "b"):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly game {ev.get('game')!r}")
+            if ev.get("side") not in ("black", "white"):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly side {ev.get('side')!r}")
+    for mv_key in ("anomaly_moves_a", "anomaly_moves_b"):
+        mvs = res.get(mv_key)
+        if mvs is not None:
+            if not isinstance(mvs, list) or len(mvs) > 225 or not all(isinstance(x, str) for x in mvs):
+                raise ValueError(f"task {res['task_idx']}: invalid {mv_key}")
     return res
 
 
@@ -669,6 +689,455 @@ def compute_bradley_terry(
         )
     rankings.sort(key=lambda r: (-r["elo"], -r["score"], r["idx"]))
     return rankings
+
+
+def _short_label(ref: Any) -> str:
+    s = str(ref or "")
+    return s[:7] if len(s) == 40 and all(c in "0123456789abcdefABCDEF" for c in s) else s
+
+
+def analyze_cluster_job_anomalies(
+    kind: str,
+    cfg: dict[str, Any],
+    summary: dict[str, Any],
+    task_rows: list[Any],
+    *,
+    worker_names: dict[str, str] | None = None,
+    max_events: int = 50,
+) -> dict[str, Any]:
+    """Analyze done tasks of a cluster SPRT or Tournament job for tactical & statistical warnings.
+
+    Works both with per-game tactical anomalies reported by workers (`res["anomalies"]`) and
+    retroactively on historical DB rows containing only pair-level summaries.
+    """
+    is_tour = kind == "tournament"
+    participants = cfg.get("participants") or [] if is_tour else []
+    matchup_map: dict[int, tuple[int, int]] = {}
+    if is_tour:
+        for m in cfg.get("matchups") or []:
+            matchup_map[int(m["matchup_id"])] = (int(m["p1"]), int(m["p2"]))
+
+    elo_by_idx: dict[int, float] = {}
+    games_by_idx: dict[int, int] = {}
+    top_indices: set[int] = set()
+    if is_tour:
+        rks = summary.get("rankings") or []
+        for rank_pos, r in enumerate(rks):
+            idx = int(r["idx"])
+            elo_by_idx[idx] = float(r.get("elo", 0.0))
+            games_by_idx[idx] = int(r.get("games", 0))
+            if rank_pos < 3:
+                top_indices.add(idx)
+
+    cand_default = _short_label(cfg.get("cand_ref") or "cand")
+    base_default = _short_label(cfg.get("base_ref") or "base")
+
+    op_ply_cache: dict[str, int] = {}
+    op_moves_cache: dict[str, list[str]] = {}
+    opening_stats: dict[str, list[int]] = {}  # oid -> [games, fast_five, min_plies]
+    # Tournament: (participant_idx, oid) -> [fast_losses, fast_losses_vs_weaker, min_plies]
+    tour_fast_loss: dict[tuple[int, str], list[int]] = {}
+    severe_upsets: list[dict[str, Any]] = []
+    color_diffs: list[float] = []
+    kind_counts: dict[str, int] = {}
+    kind_engine_counts: dict[str, dict[str, int]] = {}
+    engine_high_counts: dict[str, int] = {}
+    role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
+    game_events: list[dict[str, Any]] = []
+    worker_eff_nps: dict[str, list[float]] = {}
+    total_games = 0
+    draw_ply_games = 0
+
+    for row in task_rows:
+        rj_s = row["result_json"]
+        if not rj_s:
+            continue
+        res = json.loads(rj_s) if isinstance(rj_s, str) else rj_s
+        if not isinstance(res, dict) or res.get("fault"):
+            continue
+        tidx = int(row["task_idx"])
+        mid = int(row["matchup_id"])
+        oid = str(row["opening_id"])
+        if oid not in op_ply_cache:
+            try:
+                om = json.loads(row["opening_moves_json"])
+                op_ply_cache[oid] = len(om) if isinstance(om, list) else 0
+                op_moves_cache[oid] = om if isinstance(om, list) else []
+            except Exception:
+                op_ply_cache[oid] = 0
+                op_moves_cache[oid] = []
+        op_plies = op_ply_cache[oid]
+
+        if is_tour and mid in matchup_map:
+            p1_idx, p2_idx = matchup_map[mid]
+            cand_lbl = str(participants[p1_idx]["label"])
+            base_lbl = str(participants[p2_idx]["label"])
+        else:
+            p1_idx, p2_idx = -1, -1
+            cand_lbl, base_lbl = cand_default, base_default
+
+        # Worker effective NPS tracking (clock mode with TC scaling enabled)
+        if cfg.get("mode") == "clock" and not cfg.get("no_tc_scaling", False):
+            wid = str(res.get("worker_id") or "")
+            tc_sc = res.get("tc_scale")
+            n_a, n_b = res.get("avg_nps_a"), res.get("avg_nps_b")
+            if wid and isinstance(tc_sc, (int, float)) and tc_sc > 0:
+                vals = [float(x) for x in (n_a, n_b) if isinstance(x, (int, float)) and x > 0]
+                if vals:
+                    worker_eff_nps.setdefault(wid, []).append((sum(vals) / len(vals)) * float(tc_sc))
+
+        # Per-game summary stats (works retroactively on existing DBs)
+        op_entry = opening_stats.setdefault(oid, [0, 0, 999])
+        plies_a, end_a = res.get("plies_a"), res.get("end_a")
+        plies_b, end_b = res.get("plies_b"), res.get("end_b")
+
+        cand_b_pts: float | None = None
+        cand_w_pts: float | None = None
+        for g_tag, plies, end in (("a", plies_a, end_a), ("b", plies_b, end_b)):
+            if end is None and plies is None:
+                continue
+            total_games += 1
+            op_entry[0] += 1
+            if end == "draw_adjudicated_ply":
+                draw_ply_games += 1
+            is_five = end == "five" and isinstance(plies, int) and not isinstance(plies, bool)
+            if is_five:
+                black_won = (plies % 2) == 1
+                cand_won = black_won if g_tag == "a" else (not black_won)
+                if g_tag == "a":
+                    cand_b_pts = 1.0 if cand_won else 0.0
+                else:
+                    cand_w_pts = 1.0 if cand_won else 0.0
+
+                if plies <= mt.ANOMALY_FAST_FIVE_MAX_PLIES and (plies - op_plies) <= mt.ANOMALY_FAST_FIVE_MAX_SEARCH_PLIES:
+                    op_entry[1] += 1
+                    if plies < op_entry[2]:
+                        op_entry[2] = plies
+
+                if is_tour and p1_idx >= 0 and p2_idx >= 0:
+                    loser_idx = p2_idx if cand_won else p1_idx
+                    winner_idx = p1_idx if cand_won else p2_idx
+                    elo_gap = elo_by_idx.get(loser_idx, 0.0) - elo_by_idx.get(winner_idx, 0.0)
+                    if plies <= 30 and (plies - op_plies) <= 22:
+                        fl = tour_fast_loss.setdefault((loser_idx, oid), [0, 0, 999])
+                        fl[0] += 1
+                        if elo_gap >= 50.0:
+                            fl[1] += 1
+                        if plies < fl[2]:
+                            fl[2] = plies
+                    if (
+                        plies <= mt.ANOMALY_FAST_FIVE_MAX_PLIES
+                        and elo_gap >= 250.0
+                        and games_by_idx.get(loser_idx, 0) >= 40
+                        and games_by_idx.get(winner_idx, 0) >= 40
+                    ):
+                        severe_upsets.append(
+                            {
+                                "kind": "fast_upset",
+                                "elo_gap": round(elo_gap, 1),
+                                "strong": str(participants[loser_idx]["label"]),
+                                "weak": str(participants[winner_idx]["label"]),
+                                "opening_id": oid,
+                                "plies": plies,
+                                "task_idx": tidx,
+                            }
+                        )
+            elif end in ("draw_adjudicated_score", "draw_adjudicated_ply", "board_full"):
+                if g_tag == "a":
+                    cand_b_pts = 0.5
+                else:
+                    cand_w_pts = 0.5
+
+        if not is_tour and cand_b_pts is not None and cand_w_pts is not None:
+            color_diffs.append(cand_b_pts - cand_w_pts)
+
+        # Tournament 0-2 sweep upset check (stronger lost both games by >= 200 Elo)
+        if is_tour and p1_idx >= 0 and p2_idx >= 0:
+            if games_by_idx.get(p1_idx, 0) >= 40 and games_by_idx.get(p2_idx, 0) >= 40:
+                diff = elo_by_idx.get(p1_idx, 0.0) - elo_by_idx.get(p2_idx, 0.0)
+                if diff >= 200.0 and int(res.get("losses", 0)) == 2:
+                    severe_upsets.append(
+                        {
+                            "kind": "sweep_0_2",
+                            "elo_gap": round(diff, 1),
+                            "strong": cand_lbl,
+                            "weak": base_lbl,
+                            "opening_id": oid,
+                            "plies": min(x for x in (plies_a, plies_b) if isinstance(x, int))
+                            if any(isinstance(x, int) for x in (plies_a, plies_b))
+                            else None,
+                            "task_idx": tidx,
+                        }
+                    )
+                elif diff <= -200.0 and int(res.get("wins", 0)) == 2:
+                    severe_upsets.append(
+                        {
+                            "kind": "sweep_0_2",
+                            "elo_gap": round(-diff, 1),
+                            "strong": base_lbl,
+                            "weak": cand_lbl,
+                            "opening_id": oid,
+                            "plies": min(x for x in (plies_a, plies_b) if isinstance(x, int))
+                            if any(isinstance(x, int) for x in (plies_a, plies_b))
+                            else None,
+                            "task_idx": tidx,
+                        }
+                    )
+
+        # Per-game tactical anomalies submitted by worker
+        raw_anoms = res.get("anomalies")
+        if isinstance(raw_anoms, list):
+            for ev in raw_anoms:
+                if not isinstance(ev, dict):
+                    continue
+                k = str(ev.get("kind") or "")
+                sev = str(ev.get("severity") or "warn")
+                g_tag = str(ev.get("game") or "a")
+                side = str(ev.get("side") or "black")
+                is_cand = (side == "black") if g_tag == "a" else (side == "white")
+                eng_lbl = cand_lbl if is_cand else base_lbl
+                role = "cand" if is_cand else "base"
+
+                kind_counts[k] = kind_counts.get(k, 0) + 1
+                ke = kind_engine_counts.setdefault(k, {})
+                ke[eng_lbl] = ke.get(eng_lbl, 0) + 1
+                if sev == "high":
+                    engine_high_counts[eng_lbl] = engine_high_counts.get(eng_lbl, 0) + 1
+                    role_high_counts[role] = role_high_counts.get(role, 0) + 1
+
+                rec = dict(ev)
+                rec["task_idx"] = tidx
+                rec["pair_idx"] = int(row["pair_idx"])
+                rec["matchup_id"] = mid
+                rec["opening_id"] = oid
+                rec["engine"] = eng_lbl
+                rec["role"] = role
+                rec["matchup"] = f"{cand_lbl} vs {base_lbl}"
+                mv_key = "anomaly_moves_a" if g_tag == "a" else "anomaly_moves_b"
+                if isinstance(res.get(mv_key), list):
+                    rec["moves"] = res[mv_key]
+                game_events.append(rec)
+
+    game_events.sort(
+        key=lambda e: (
+            0 if e.get("severity") == "high" else 1,
+            mt._ANOMALY_KIND_RANK.get(str(e.get("kind")), 99),
+            -abs(e.get("swing_cp") or 0),
+            int(e.get("task_idx", 0)),
+        )
+    )
+    game_events = game_events[:max_events]
+
+    warnings: list[dict[str, Any]] = []
+
+    # 1. Tactical per-game alerts
+    for k, title in (
+        ("mate_flip", "正负杀反转 (Mate Flip)"),
+        ("phantom_win", "虚报必胜未赢 (Phantom Win)"),
+        ("blunder_to_mate", "优势/均势突遭绝杀 (Blunder to Mate)"),
+    ):
+        cnt = kind_counts.get(k, 0)
+        if cnt > 0:
+            by_eng = kind_engine_counts.get(k, {})
+            eng_txt = ", ".join(f"{el}: {c}" for el, c in sorted(by_eng.items(), key=lambda x: -x[1])[:4])
+            warnings.append(
+                {
+                    "code": k,
+                    "severity": "high",
+                    "title": title,
+                    "count": cnt,
+                    "detail": f"检测到 {cnt} 起 {k}（{eng_txt}），疑似存在战术搜索/剪枝/着法生成盲区。",
+                }
+            )
+
+    if not is_tour:
+        ch, bh = role_high_counts["cand"], role_high_counts["base"]
+        if ch >= bh + 3 and ch >= max(3, bh * 2):
+            warnings.append(
+                {
+                    "code": "asymmetric_blunders",
+                    "severity": "high",
+                    "title": f"{cand_default} 战术漏杀显著偏多",
+                    "count": ch,
+                    "detail": f"{cand_default} 触发 {ch} 次高危战术异常，显著高于 {base_default} 的 {bh} 次。",
+                }
+            )
+    elif engine_high_counts:
+        vals = sorted(engine_high_counts.values())
+        med = vals[len(vals) // 2] if len(vals) >= 3 else 0
+        top_eng, top_cnt = max(engine_high_counts.items(), key=lambda kv: kv[1])
+        if top_cnt >= 4 and top_cnt >= max(4, med * 2):
+            warnings.append(
+                {
+                    "code": "asymmetric_blunders",
+                    "severity": "high",
+                    "title": f"{top_eng} 高危战术异常集中",
+                    "count": top_cnt,
+                    "detail": f"版本 {top_eng} 触发 {top_cnt} 次高危战术异常（显著高于其他参赛版本），建议重点复盘。",
+                }
+            )
+
+    cliff_cnt = kind_counts.get("eval_cliff", 0)
+    if cliff_cnt > 0:
+        warnings.append(
+            {
+                "code": "eval_cliff",
+                "severity": "warn",
+                "title": "评估大幅反转跳变 (Eval Cliff)",
+                "count": cliff_cnt,
+                "detail": f"检测到 {cliff_cnt} 起单步跨零下跌 >= {mt.ANOMALY_EVAL_SWING_CP} cp 的评估断崖。",
+            }
+        )
+
+    lc_cnt = kind_counts.get("low_clock", 0)
+    if lc_cnt >= 3 or (total_games >= 20 and lc_cnt / total_games >= 0.02):
+        warnings.append(
+            {
+                "code": "low_clock",
+                "severity": "warn",
+                "title": "残局低时风险 (Low Clock)",
+                "count": lc_cnt,
+                "detail": f"{lc_cnt} 局剩余时间曾跌破 {int(mt.ANOMALY_LOW_CLOCK_MS)} ms，存在超时判负风险。",
+            }
+        )
+
+    # 2. Opening fast-five concentration
+    fast_ops = []
+    for oid, (g_cnt, ff_cnt, min_p) in opening_stats.items():
+        if ff_cnt >= 4 or (ff_cnt >= 3 and g_cnt > 0 and ff_cnt / g_cnt >= 0.25):
+            fast_ops.append((ff_cnt, g_cnt, min_p, oid))
+    fast_ops.sort(reverse=True)
+    if fast_ops:
+        top_txt = ", ".join(f"{oid} ({ff}/{g}局, 最短{mp}手)" for ff, g, mp, oid in fast_ops[:5])
+        sev = "high" if fast_ops[0][0] >= 10 and fast_ops[0][1] > 0 and fast_ops[0][0] / fast_ops[0][1] >= 0.30 else "warn"
+        warnings.append(
+            {
+                "code": "opening_fast_five",
+                "severity": sev,
+                "title": "开局集中速杀异常",
+                "count": len(fast_ops),
+                "detail": f"{len(fast_ops)} 个开局频繁在 <= {mt.ANOMALY_FAST_FIVE_MAX_PLIES} 手内速决：{top_txt}。",
+                "openings": [
+                    {"opening_id": oid, "fast_five": ff, "games": g, "min_plies": mp, "moves": op_moves_cache.get(oid, [])}
+                    for ff, g, mp, oid in fast_ops[:5]
+                ],
+            }
+        )
+
+    # 3. Tournament fast-loss cluster on top participants
+    if is_tour and tour_fast_loss:
+        clusters = []
+        for (p_idx, oid), (fl_cnt, fl_weaker, min_p) in tour_fast_loss.items():
+            if games_by_idx.get(p_idx, 0) < 20:
+                continue
+            if (p_idx in top_indices and fl_cnt >= 4) or fl_weaker >= 3:
+                clusters.append((fl_cnt, fl_weaker, min_p, str(participants[p_idx]["label"]), oid))
+        clusters.sort(reverse=True)
+        if clusters:
+            top_txt = ", ".join(
+                f"{lbl} 在 {oid} 速败 {fl} 局(最短{mp}手, 负弱版{fw}局)"
+                for fl, fw, mp, lbl, oid in clusters[:4]
+            )
+            sev = "high" if any(c[0] >= 5 and c[1] >= 3 for c in clusters) else "warn"
+            warnings.append(
+                {
+                    "code": "fast_loss_cluster",
+                    "severity": sev,
+                    "title": "高排名版本单开局集中速败",
+                    "count": len(clusters),
+                    "detail": f"检测到强版本在单一开局重复速败：{top_txt}。",
+                }
+            )
+
+    # 4. Tournament severe upsets
+    if is_tour and severe_upsets:
+        severe_upsets.sort(key=lambda u: (-u["elo_gap"], u.get("plies") or 999))
+        top_txt = ", ".join(
+            f"{u['strong']} vs {u['weak']} (差{u['elo_gap']:.0f} Elo, {u['opening_id']}"
+            + (", 0-2)" if u["kind"] == "sweep_0_2" else f", {u['plies']}手速败)")
+            for u in severe_upsets[:4]
+        )
+        warnings.append(
+            {
+                "code": "severe_upset",
+                "severity": "warn",
+                "title": "大 Elo 差异常爆冷",
+                "count": len(severe_upsets),
+                "detail": f"共 {len(severe_upsets)} 起极端爆冷（>=200 Elo 0-2 横扫或 >=250 Elo <=28 手速败）：{top_txt}。",
+            }
+        )
+
+    # 5. SPRT color asymmetry
+    if not is_tour and len(color_diffs) >= mt.ANOMALY_COLOR_ASYM_MIN_PAIRS:
+        n = len(color_diffs)
+        mean_d = sum(color_diffs) / n
+        var_d = sum((x - mean_d) ** 2 for x in color_diffs) / max(1, n - 1)
+        se_d = math.sqrt(var_d / n) if var_d > 0 else 0.0
+        z = (abs(mean_d) / se_d) if se_d > 1e-9 else (99.9 if abs(mean_d) > 0 else 0.0)
+        if z >= mt.ANOMALY_COLOR_ASYM_Z and abs(mean_d) >= mt.ANOMALY_COLOR_ASYM_MIN_DIFF:
+            stronger = "执黑" if mean_d > 0 else "执白"
+            warnings.append(
+                {
+                    "code": "color_asymmetry",
+                    "severity": "warn",
+                    "title": "先后手战绩异常不对称",
+                    "count": 1,
+                    "detail": (
+                        f"{cand_default} {stronger}得分率偏高 {abs(mean_d) * 100:.1f}% "
+                        f"(z={z:.2f}, n={n} 对)，请排查黑白视角/符号逻辑。"
+                    ),
+                }
+            )
+
+    # 6. High draw-by-ply-cap rate
+    if total_games >= 40 and draw_ply_games / total_games > mt.ANOMALY_HIGH_DRAW_PLY_RATE:
+        rate = draw_ply_games / total_games * 100.0
+        warnings.append(
+            {
+                "code": "high_draw_ply_cap",
+                "severity": "warn",
+                "title": "步数上限判和比例偏高",
+                "count": draw_ply_games,
+                "detail": f"{draw_ply_games}/{total_games} 局 ({rate:.1f}%) 触及最大步数判和，可能存在评估尺度漂移。",
+            }
+        )
+
+    # 7. Multi-worker effective NPS skew after TC scaling
+    eligible_w = {
+        wid: sum(vals) / len(vals)
+        for wid, vals in worker_eff_nps.items()
+        if len(vals) >= 10
+    }
+    if len(eligible_w) >= 2:
+        hi_wid, hi_val = max(eligible_w.items(), key=lambda kv: kv[1])
+        lo_wid, lo_val = min(eligible_w.items(), key=lambda kv: kv[1])
+        if lo_val > 0 and hi_val / lo_val > 1.8:
+            wn = worker_names or {}
+            warnings.append(
+                {
+                    "code": "worker_nps_skew",
+                    "severity": "warn",
+                    "title": "多节点等效速度偏差较大",
+                    "count": len(eligible_w),
+                    "detail": (
+                        f"TC 缩放后节点等效 NPS 差距达 {hi_val / lo_val:.2f}x"
+                        f"（{wn.get(hi_wid, hi_wid)} {int(hi_val):,} vs {wn.get(lo_wid, lo_wid)} {int(lo_val):,}），"
+                        "可能存在降频或探针偏差。"
+                    ),
+                }
+            )
+
+    warnings.sort(key=lambda w: (0 if w["severity"] == "high" else 1, -int(w.get("count", 0)), w["code"]))
+    high_n = sum(1 for w in warnings if w["severity"] == "high")
+    warn_n = sum(1 for w in warnings if w["severity"] == "warn")
+    return {
+        "high_count": high_n,
+        "warn_count": warn_n,
+        "total_warnings": len(warnings),
+        "kind_counts": kind_counts,
+        "warnings": warnings,
+        "game_events": game_events,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +1382,32 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
+            # Backfill anomaly_summary once for pre-upgrade jobs that already have completed tasks
+            # so /api/overview warning badges work retroactively on existing cluster DBs.
+            backfill_jobs = self.conn.execute(
+                "SELECT job_id, kind, config_json, summary_json FROM jobs"
+            ).fetchall()
+            for brow in backfill_jobs:
+                try:
+                    bsum = json.loads(brow["summary_json"])
+                    bcfg = json.loads(brow["config_json"])
+                except Exception:
+                    continue
+                if not isinstance(bsum, dict) or "anomaly_summary" in bsum:
+                    continue
+                done_rows = self.conn.execute(
+                    "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
+                    "FROM tasks WHERE job_id=? AND state='done'",
+                    (brow["job_id"],),
+                ).fetchall()
+                if not done_rows:
+                    continue
+                banoms = analyze_cluster_job_anomalies(str(brow["kind"]), bcfg, bsum, done_rows)
+                bsum["anomaly_summary"] = {"high": banoms["high_count"], "warn": banoms["warn_count"]}
+                self.conn.execute(
+                    "UPDATE jobs SET summary_json=? WHERE job_id=?",
+                    (json.dumps(bsum), brow["job_id"]),
+                )
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -2036,11 +2531,14 @@ class ClusterStore:
         if summary.get("prefix_frozen"):
             return self._finalize_draining_if_ready_locked(job_id, now)
 
-        prefix = int(summary.get("prefix_pairs", 0))
+        old_prefix = int(summary.get("prefix_pairs", 0))
+        prefix = old_prefix
         ptnml = list(summary.get("scored_pentanomial") or summary.get("sprt", {}).get("pentanomial") or [0, 0, 0, 0, 0])
         wins = int(summary.get("scored_wins", summary.get("sprt", {}).get("wins", 0)))
         draws = int(summary.get("scored_draws", summary.get("sprt", {}).get("draws", 0)))
         losses = int(summary.get("scored_losses", summary.get("sprt", {}).get("losses", 0)))
+        anom_ev_counts = dict(summary.get("anomaly_event_counts") or {"high": 0, "warn": 0})
+        saw_new_anom = False
 
         min_pairs = max(1, int(cfg.get("min_pairs", 20)))
         max_pairs = int(cfg["max_pairs"])
@@ -2064,6 +2562,12 @@ class ClusterStore:
                 wins += int(res["wins"])
                 draws += int(res["draws"])
                 losses += int(res["losses"])
+                if isinstance(res.get("anomalies"), list):
+                    for ev in res["anomalies"]:
+                        sev = ev.get("severity") if isinstance(ev, dict) else None
+                        if sev in ("high", "warn"):
+                            anom_ev_counts[sev] = int(anom_ev_counts.get(sev, 0)) + 1
+                            saw_new_anom = True
                 prefix += 1
 
                 last_stats = mt.compute_pentanomial_sprt(
@@ -2092,6 +2596,16 @@ class ClusterStore:
             else:
                 decision = "INCONCLUSIVE"
 
+        anom_summary = dict(summary.get("anomaly_summary") or {"high": 0, "warn": 0})
+        if decision is not None or saw_new_anom or (prefix // 50) > (old_prefix // 50):
+            done_rows = self.conn.execute(
+                "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
+                "FROM tasks WHERE job_id=? AND state='done'",
+                (job_id,),
+            ).fetchall()
+            full_anoms = analyze_cluster_job_anomalies("sprt", cfg, summary, done_rows)
+            anom_summary = {"high": full_anoms["high_count"], "warn": full_anoms["warn_count"]}
+
         new_summary = {
             "sprt": dataclasses.asdict(last_stats),
             "prefix_pairs": prefix,
@@ -2100,6 +2614,8 @@ class ClusterStore:
             "scored_wins": wins,
             "scored_draws": draws,
             "scored_losses": losses,
+            "anomaly_event_counts": anom_ev_counts,
+            "anomaly_summary": anom_summary,
         }
 
         if decision is not None:
@@ -2151,14 +2667,18 @@ class ClusterStore:
             }
 
         rows = self.conn.execute(
-            "SELECT matchup_id, state, result_json FROM tasks WHERE job_id=?", (job_id,)
+            "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state, result_json "
+            "FROM tasks WHERE job_id=?",
+            (job_id,),
         ).fetchall()
         total = len(rows)
         done = 0
+        done_rows = []
         for r in rows:
             if r["state"] != "done":
                 continue
             done += 1
+            done_rows.append(r)
             res = json.loads(r["result_json"])
             m = agg[int(r["matchup_id"])]
             m["pairs"] += 1
@@ -2180,7 +2700,9 @@ class ClusterStore:
             matchups_out.append(m)
 
         rankings = compute_bradley_terry(participants, matchups_out)
-        summary = {"rankings": rankings, "matchups": matchups_out}
+        summary: dict[str, Any] = {"rankings": rankings, "matchups": matchups_out}
+        anoms = analyze_cluster_job_anomalies("tournament", cfg, summary, done_rows)
+        summary["anomaly_summary"] = {"high": anoms["high_count"], "warn": anoms["warn_count"]}
         finished = total > 0 and done >= total
         if finished:
             in_flight, unreconciled = self._count_unreconciled_leases_locked(job_id)
@@ -2205,14 +2727,9 @@ class ClusterStore:
 
     # -- Read Views (Dashboard & CLI) --
 
-    def _worker_breakdown_locked(self, job_id: str) -> list[dict[str, Any]]:
-        w_names = {
-            r["worker_id"]: r["name"]
-            for r in self.conn.execute("SELECT worker_id, name FROM workers").fetchall()
-        }
-        rows = self.conn.execute(
-            "SELECT result_json FROM tasks WHERE job_id=? AND state='done'", (job_id,)
-        ).fetchall()
+    def _worker_breakdown_from_rows(
+        self, rows: list[Any], w_names: dict[str, str]
+    ) -> list[dict[str, Any]]:
         by_w: dict[str, dict[str, Any]] = {}
         for r in rows:
             res = json.loads(r["result_json"])
@@ -2265,6 +2782,16 @@ class ClusterStore:
             )
         out.sort(key=lambda x: (-x["pairs"], x["worker_name"]))
         return out
+
+    def _worker_breakdown_locked(self, job_id: str) -> list[dict[str, Any]]:
+        w_names = {
+            r["worker_id"]: r["name"]
+            for r in self.conn.execute("SELECT worker_id, name FROM workers").fetchall()
+        }
+        rows = self.conn.execute(
+            "SELECT result_json FROM tasks WHERE job_id=? AND state='done'", (job_id,)
+        ).fetchall()
+        return self._worker_breakdown_from_rows(rows, w_names)
 
     def get_overview(self) -> dict[str, Any]:
         now = utc_now()
@@ -2361,6 +2888,7 @@ class ClusterStore:
                     "leased_tasks": leased_t,
                     "total_tasks": total_t,
                     "created_at": utc_iso(j["created_at"]),
+                    "anomaly_summary": sm.get("anomaly_summary"),
                 }
                 if j["kind"] == "sprt":
                     entry["sprt"] = sm.get("sprt")
@@ -2401,6 +2929,18 @@ class ClusterStore:
                 "SELECT state, COUNT(*) AS c FROM tasks WHERE job_id=? GROUP BY state", (job_id,)
             ).fetchall()
             cs = {r["state"]: int(r["c"]) for r in cs_rows}
+            w_names = {
+                r["worker_id"]: r["name"]
+                for r in self.conn.execute("SELECT worker_id, name FROM workers").fetchall()
+            }
+            done_rows = self.conn.execute(
+                "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
+                "FROM tasks WHERE job_id=? AND state='done'",
+                (job_id,),
+            ).fetchall()
+            anomalies = analyze_cluster_job_anomalies(
+                str(j["kind"]), cfg, sm, done_rows, worker_names=w_names
+            )
             out: dict[str, Any] = {
                 "job_id": job_id,
                 "name": j["name"],
@@ -2417,7 +2957,9 @@ class ClusterStore:
                 "started_at": utc_iso(j["started_at"]) if j["started_at"] else None,
                 "finished_at": utc_iso(j["finished_at"]) if j["finished_at"] else None,
                 "config": cfg,
-                "worker_breakdown": self._worker_breakdown_locked(job_id),
+                "worker_breakdown": self._worker_breakdown_from_rows(done_rows, w_names),
+                "anomalies": anomalies,
+                "anomaly_summary": {"high": anomalies["high_count"], "warn": anomalies["warn_count"]},
             }
             if j["kind"] == "sprt":
                 trows = self.conn.execute(
@@ -3260,7 +3802,14 @@ class ClusterWorker:
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
             d2, n2 = summarize_game_telemetry(g2)
-            return {
+            pair_anoms = mt.detect_pair_anomalies(pair, max_per_game=3)[:6]
+            for ev in pair_anoms:
+                if ev.get("severity") == "high":
+                    print(
+                        f"[worker:{self.name}] ! {mt.format_anomaly_event(ev)} (job={jid} task={tidx})",
+                        flush=True,
+                    )
+            result_rec: dict[str, Any] = {
                 "task_idx": tidx,
                 "lease_epoch": epoch,
                 "pair_idx": int(task["pair_idx"]),
@@ -3292,6 +3841,13 @@ class ClusterWorker:
                 "cand_nnue_sha256": nnue_sha_b,
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
+            if pair_anoms:
+                result_rec["anomalies"] = pair_anoms
+                if any(ev.get("game") == "a" for ev in pair_anoms) and isinstance(g1.get("moves"), list):
+                    result_rec["anomaly_moves_a"] = list(g1["moves"])
+                if any(ev.get("game") == "b" for ev in pair_anoms) and isinstance(g2.get("moves"), list):
+                    result_rec["anomaly_moves_b"] = list(g2["moves"])
+            return result_rec
         except Exception as e:
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
@@ -3940,6 +4496,103 @@ def cmd_remove_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_anomalies(args: argparse.Namespace) -> int:
+    """Inspect tactical & statistical anomaly warnings from a live coordinator or offline SQLite DB."""
+    reports: list[dict[str, Any]] = []
+    if args.db:
+        db_uri = Path(args.db).expanduser().resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            w_names = {
+                str(r["worker_id"]): str(r["name"])
+                for r in conn.execute("SELECT worker_id, name FROM workers").fetchall()
+            }
+            if args.job_id:
+                jrows = conn.execute("SELECT * FROM jobs WHERE job_id=?", (args.job_id,)).fetchall()
+                if not jrows:
+                    raise SystemExit(f"job not found: {args.job_id}")
+            else:
+                jrows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 50").fetchall()
+            for j in jrows:
+                jid = str(j["job_id"])
+                cfg = json.loads(j["config_json"])
+                sm = json.loads(j["summary_json"])
+                done_rows = conn.execute(
+                    "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
+                    "FROM tasks WHERE job_id=? AND state='done'",
+                    (jid,),
+                ).fetchall()
+                if not done_rows and not args.job_id:
+                    continue
+                anoms = analyze_cluster_job_anomalies(
+                    str(j["kind"]), cfg, sm, done_rows, worker_names=w_names
+                )
+                reports.append(
+                    {
+                        "job_id": jid,
+                        "name": j["name"],
+                        "kind": j["kind"],
+                        "status": j["status"],
+                        "done_tasks": len(done_rows),
+                        "anomalies": anoms,
+                    }
+                )
+        finally:
+            conn.close()
+    else:
+        if args.job_id:
+            d = http_json(args.server, f"/api/jobs/{urlparse.quote(args.job_id)}")
+            reports.append(
+                {
+                    "job_id": d["job_id"],
+                    "name": d["name"],
+                    "kind": d["kind"],
+                    "status": d["status"],
+                    "done_tasks": d.get("done_tasks", 0),
+                    "anomalies": d.get("anomalies") or {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []},
+                }
+            )
+        else:
+            ov = http_json(args.server, "/api/overview")
+            for j in ov.get("jobs") or []:
+                d = http_json(args.server, f"/api/jobs/{urlparse.quote(j['job_id'])}")
+                reports.append(
+                    {
+                        "job_id": d["job_id"],
+                        "name": d["name"],
+                        "kind": d["kind"],
+                        "status": d["status"],
+                        "done_tasks": d.get("done_tasks", 0),
+                        "anomalies": d.get("anomalies") or {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []},
+                    }
+                )
+
+    if args.json:
+        print(json.dumps(reports[0] if args.job_id else reports, ensure_ascii=False, indent=2))
+        return 0
+
+    any_warn = False
+    for r in reports:
+        a = r["anomalies"]
+        if not args.job_id and a.get("total_warnings", 0) == 0:
+            continue
+        any_warn = any_warn or a.get("total_warnings", 0) > 0
+        print(
+            f"\n[{r['kind'].upper()}] {r['job_id']} · {r['name']} ({r['status']}, {r['done_tasks']} pairs) "
+            f"=> {a['high_count']} high, {a['warn_count']} warn"
+        )
+        if not a.get("warnings"):
+            print("  (no anomaly warnings)")
+        for w in a.get("warnings", []):
+            print(f"  [{w['severity'].upper():>4}] {w['code']:<20} {w['detail']}")
+        for ev in a.get("game_events", [])[:8]:
+            print(f"    -> {mt.format_anomaly_event(ev)}")
+    if not any_warn and not args.job_id:
+        print(f"Checked {len(reports)} job(s): no anomaly warnings found.")
+    return 0
+
+
 def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--server", required=True, help="Coordinator URL, e.g. http://127.0.0.1:8765 or https://cluster.example.com")
     p.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
@@ -4061,6 +4714,14 @@ def build_parser() -> argparse.ArgumentParser:
     rmw_grp.add_argument("--worker-id", default=None, help="Single offline/stale worker_id to delete")
     rmw_grp.add_argument("--offline", action="store_true", help="Prune all offline/stale workers with no active leases")
     p_rmw.set_defaults(func=cmd_remove_worker)
+
+    p_an = sub.add_parser("anomalies", help="Inspect tactical & statistical anomaly warnings for SPRT / tournament jobs")
+    an_src = p_an.add_mutually_exclusive_group(required=True)
+    an_src.add_argument("--server", default=None, help="Coordinator URL, e.g. http://127.0.0.1:8765")
+    an_src.add_argument("--db", default=None, help="Read-only local SQLite cluster.db path for offline audit")
+    p_an.add_argument("--job-id", default=None, help="Inspect a specific job (omit to scan recent jobs)")
+    p_an.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_an.set_defaults(func=cmd_anomalies)
 
     return parser
 

@@ -29,6 +29,9 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
 .res-w { color:#4ade80; font-weight:700 } .res-l { color:#f87171; font-weight:700 } .res-d { color:#cbd5e1; font-weight:700 }
 .check { display:grid; grid-template-columns:54px 1fr; gap:8px; padding:6px 0; border-bottom:1px solid #2d3c4e; font-size:.85rem } .check:last-child { border-bottom:0 }
 .ck-pass { color:#4ade80; font-weight:700 } .ck-fail { color:#f87171; font-weight:700 } .ck-skip { color:#94a3b8; font-weight:700 }
+.warn-pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:.75rem; font-weight:700 }
+.sev-high { background:#5b1a1a; color:#fca5a5 } .sev-warn { background:#4a3a10; color:#fcd34d }
+.warn-item { display:grid; grid-template-columns:60px 1fr; gap:8px; padding:6px 0; border-bottom:1px solid #2d3c4e; font-size:.85rem } .warn-item:last-child { border-bottom:0 }
 #filters { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px } #games-table { max-height:520px; overflow:auto } #games-table tr { cursor:pointer } #games-table tbody tr:hover { background:#202d3b } #games-table tr.sel { background:#24364d }
 .live-banner { grid-column:1/-1; background:#1e3a5f; border:1px solid #2f5a8f; padding:10px 14px; border-radius:8px; display:flex; justify-content:space-between; align-items:center; gap:12px }
 /* 15x15 board: same drawing as momolab (wooden grid, stones centred in cells, red ring on last move) */
@@ -62,6 +65,7 @@ code, .mono { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; fon
 <main>
   <div id="live-banner" class="live-banner hidden"><span id="live-text"></span><button id="live-toggle" class="ghost" type="button">暂停自动刷新</button></div>
   <section class="card wide"><h2>结论</h2><div id="summary" class="tiles"></div></section>
+  <section id="anomalies-card" class="card wide hidden"><h2>异常警告 <small id="anomalies-sub"></small></h2><div id="anomalies-body"></div></section>
   <section class="card"><h2>LLR 轨迹（随完成对数）</h2><div id="llr-chart" class="chart"></div><div class="legend"><span><i style="background:#60a5fa"></i>LLR</span><span><i style="background:#4ade80"></i>上界 · 接受 H1</span><span><i style="background:#f87171"></i>下界 · 接受 H0</span></div></section>
   <section class="card"><h2>Elo ± 95% CI 收敛</h2><div id="elo-chart" class="chart"></div><div class="legend"><span><i style="background:#81dfb0"></i>Elo</span><span><i style="background:#81dfb055;height:8px"></i>95% CI</span><span><i style="background:#fbbf24"></i>SPRT [elo0, elo1]</span></div></section>
   <section class="card"><h2>Pentanomial 与执色</h2><div id="ptnml"></div></section>
@@ -254,19 +258,47 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
   $('provenance').innerHTML = `<table><tbody>${rows.map(([k, v]) => `<tr><th style="width:96px">${k}</th><td>${v}</td></tr>`).join('')}</tbody></table>`;
 })();
 
+/* ---------- anomalies ---------- */
+(function anomalies() {
+  const A = D.anomalies;
+  if (!A || (!A.warnings?.length && !A.game_events?.length)) return;
+  $('anomalies-card').classList.remove('hidden');
+  $('anomalies-sub').textContent = `${A.high_count || 0} 高危 · ${A.warn_count || 0} 警告`;
+  let h = (A.warnings || []).map(w =>
+    `<div class="warn-item"><span class="warn-pill sev-${esc(w.severity)}">${w.severity === 'high' ? '高危' : '警告'}</span><div><b>${esc(w.title)}</b> <code>${esc(w.code)}</code><br><small>${esc(w.detail)}</small></div></div>`
+  ).join('');
+  const evs = A.game_events || [];
+  if (evs.length) {
+    const idxByPair = new Map();
+    D.pairs.forEach((pr, i) => idxByPair.set(pr.idx, i));
+    h += `<h3>异常对局定位（点击直接跳至案发手数回放）</h3><table><thead><tr><th>级别</th><th>类型</th><th>开局</th><th>角色</th><th>手数 / 落子</th><th>分数跳变</th><th>回放</th></tr></thead><tbody>` +
+      evs.slice(0, 25).map(e => {
+        const pi = idxByPair.get(e.pair_idx);
+        const sideIdx = e.game === 'b' ? 1 : 0;
+        const delta = e.kind === 'low_clock' ? `剩 ${e.clock_ms} ms` : e.kind === 'phantom_win' ? `${scoreTxt(e.prev_cp)} → 未胜 (${e.end || '?'})` : `${scoreTxt(e.prev_cp)} → ${scoreTxt(e.cur_cp)}`;
+        const btn = pi != null ? `<button type="button" class="ghost" style="padding:3px 8px;font-size:.78rem" data-jump-p="${pi}" data-jump-s="${sideIdx}" data-jump-m="${e.ply || 0}">跳至第 ${e.ply || '?'} 手</button>` : '—';
+        return `<tr><td><span class="warn-pill sev-${esc(e.severity)}">${e.severity === 'high' ? '高危' : '警告'}</span></td><td><code>${esc(e.kind)}</code></td><td><code>${esc(e.opening_id)}</code></td><td>${esc(e.engine)} (${e.side === 'black' ? '黑' : '白'})</td><td>第 ${e.prev_ply ?? e.ply}→${e.ply} 手 <code>${esc(e.move || '')}</code></td><td>${esc(delta)}</td><td>${btn}</td></tr>`;
+      }).join('') + `</tbody></table>`;
+  }
+  $('anomalies-body').innerHTML = h;
+  $('anomalies-body').querySelectorAll('button[data-jump-p]').forEach(b => {
+    b.onclick = () => openGame(+b.dataset.jumpP, +b.dataset.jumpS, +b.dataset.jumpM, true);
+  });
+})();
+
 /* ---------- games table ---------- */
 let filter = 'all';
-const FILTERS = [['all','全部'], ['4','WW'], ['3','WD'], ['2','WL/DD'], ['1','LD'], ['0','LL'], ['draw','含和棋']];
+const FILTERS = [['all','全部'], ['anom','仅看异常'], ['4','WW'], ['3','WD'], ['2','WL/DD'], ['1','LD'], ['0','LL'], ['draw','含和棋']];
 function renderFilters() {
   $('filters').innerHTML = FILTERS.map(([k, t]) => `<button type="button" class="${filter === k ? 'on' : 'ghost'}" data-f="${k}">${t}</button>`).join('');
   $('filters').querySelectorAll('button').forEach(b => b.onclick = () => { filter = b.dataset.f; renderFilters(); renderTable(); });
 }
 const gameCell = g => { const r = candRes(g); const drawTag = g.e === 'draw_adjudicated_score' ? ' · 评和' : g.e === 'draw_adjudicated_ply' ? ' · 步和' : ' · 满盘'; return `<span class="res-${r}">${RES_TXT[r]}</span> <small>${g.mv.length} 手${g.e === 'time_forfeit' ? ' · <b class="res-l">超时</b>' : g.w ? '' : drawTag}</small>`; };
 function renderTable() {
-  const rows = D.pairs.map((pr, i) => ({pr, i})).filter(({pr}) => filter === 'all' || (filter === 'draw' ? pr.g.some(g => g.w == null) : String(pr.bin) === filter));
+  const rows = D.pairs.map((pr, i) => ({pr, i})).filter(({pr}) => filter === 'all' || (filter === 'anom' ? (pr.anom || 0) > 0 : filter === 'draw' ? pr.g.some(g => g.w == null) : String(pr.bin) === filter));
   $('games-count').textContent = `${rows.length} / ${D.pairs.length} 对 · 点击行回放`;
   $('games-table').innerHTML = `<table><thead><tr><th>#</th><th>开局</th><th>配对结果</th><th>Cand 执黑</th><th>Cand 执白</th><th>完成于</th></tr></thead><tbody>` +
-    rows.map(({pr, i}) => `<tr data-i="${i}" class="${view && view.pair === i ? 'sel' : ''}"><td>${pr.seq}</td><td><code>${esc(pr.id)}</code></td><td><span class="pill b${pr.bin}">${BIN[pr.bin]}</span></td><td>${gameCell(pr.g[0])}</td><td>${gameCell(pr.g[1])}</td><td><small>${pr.t != null ? fmt(pr.t, 0) + ' s' : ''}</small></td></tr>`).join('') + '</tbody></table>';
+    rows.map(({pr, i}) => `<tr data-i="${i}" class="${view && view.pair === i ? 'sel' : ''}"><td>${pr.seq}</td><td><code>${esc(pr.id)}</code>${pr.anom === 2 ? ' <span class="warn-pill sev-high">高危</span>' : pr.anom === 1 ? ' <span class="warn-pill sev-warn">异常</span>' : ''}</td><td><span class="pill b${pr.bin}">${BIN[pr.bin]}</span></td><td>${gameCell(pr.g[0])}</td><td>${gameCell(pr.g[1])}</td><td><small>${pr.t != null ? fmt(pr.t, 0) + ' s' : ''}</small></td></tr>`).join('') + '</tbody></table>';
   $('games-table').querySelectorAll('tbody tr').forEach(tr => tr.onclick = () => openGame(+tr.dataset.i, 0, null, true));
 }
 
