@@ -34,10 +34,14 @@ enum PickerMod {
 struct ExtMove {
 	Square sq = Square::NONE;
 	int16_t val = 0;
+	int16_t policyVal = 0;
 	ExtMove() = default;
-	ExtMove(Square sq) : sq(sq), val(0) {};
-	ExtMove(Square sq, int val) : sq(sq), val(static_cast<int16_t>(std::clamp(val, -30000, 30000))) {}
+	ExtMove(Square sq) : sq(sq), val(0), policyVal(0) {};
+	ExtMove(Square sq, int val)
+		: sq(sq), val(static_cast<int16_t>(std::clamp(val, -30000, 30000))),
+		  policyVal(static_cast<int16_t>(std::clamp(val, -30000, 30000))) {}
 };
+static_assert(sizeof(ExtMove) == 8, "ExtMove must stay 8 bytes");
 
 class MovePicker {
 	const Position& pos;
@@ -52,6 +56,7 @@ class MovePicker {
 	int stage;
 	bool hasPolicy;
 	int16_t curScore;
+	int16_t curPolicyScore;
 	ExtMove moves[MAX_MOVE];
 	ExtMove *cur, *end;
 
@@ -71,6 +76,9 @@ class MovePicker {
 	}
 	int curMoveScore() const {
 		return curScore;
+	}
+	int curMovePolicyScore() const {
+		return curPolicyScore;
 	}
 };
 

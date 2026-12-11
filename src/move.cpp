@@ -268,7 +268,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
 					   const ContinuationHistory* c2)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
-	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), cur(moves), end(moves) {
+	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), curPolicyScore(0), cur(moves), end(moves) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -310,6 +310,7 @@ Square MovePicker::nextMove() {
 		if (cur < end) {
 			std::swap(*std::max_element(cur, end, cmp), *cur);
 			curScore = cur->val;
+			curPolicyScore = cur->policyVal;
 			return (*cur++).sq;
 		}
 		/*if (cur < end)
@@ -497,8 +498,10 @@ void MovePicker::extraScore() {
 
 	for (int i = 0; i < count; ++i) {
 		ExtMove* m = cur + i;
-		int score = hasPolicy ? static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight))
-							  : (useNnuePolicy ? scorePolicy(pos, us, m->sq, params) : int(m->val));
+		const int rawPolicy = hasPolicy ? static_cast<int>(nnueLogits[i] * static_cast<float>(params->nnuePolicyWeight))
+										: (useNnuePolicy ? scorePolicy(pos, us, m->sq, params) : int(m->val));
+		m->policyVal = static_cast<int16_t>(std::clamp(rawPolicy, -30000, 30000));
+		int score = rawPolicy;
 
 		const bool isThreat = pos.type(us, m->sq) >= TH3;
 		const int hDiv = isThreat ? threatDiv : quietDiv;

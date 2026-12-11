@@ -720,16 +720,16 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 		// Update move heuristics for ttMove
 		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) < TH3) {
+		if (ttData.value >= beta && ttData.move != Square::NONE && ttData.move.is_ok() && pos[ttData.move] == Empty &&
+			!opT5 && pos.type(us, ttData.move) < TH3) {
 
 			int bonus = statBonus(depth, params);
 
-			const int ttDelta = ttData.value >= beta ? bonus : -bonus;
-			mainHistory[us][ttData.move][HIST_QUIET] << ttDelta;
+			mainHistory[us][ttData.move][HIST_QUIET] << bonus;
 			if (st.move != Square::NONE)
-				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << bonus;
 			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
-				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << bonus;
 		}
 
 		return ttData.value;
@@ -901,8 +901,8 @@ moves_loop:
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = ss->moveFT[us] >= TH3;
 			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMovePolicyScore(),
+									  ss->ttPv, cutNode, improving || opT, givesThreat, params);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
