@@ -350,9 +350,7 @@
 
       appendLog(`Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}`);
       maybeShowPerfHint(msg);
-      initWeightAutoLoad().then((dispatchedWeight) => {
-        if (!dispatchedWeight) triggerEngineForPosition();
-      });
+      initWeightAutoLoad();
       return;
     }
 
@@ -375,8 +373,9 @@
       } else {
         if (!toCache) idbDelete(IDB_KEY);
         if (!state.nnueLoaded) {
-          $("badge-nnue").className = "status-pill pill-err";
-          $("badge-nnue").innerHTML = `<span class="dot"></span><span>权重失败</span>`;
+          setNnueBadge("pill-err", "权重失败");
+        } else {
+          restoreNnueBadge();
         }
         $("weight-status").textContent = `权重加载失败：${msg.error}`;
         showToast(`权重加载失败：${msg.error}`);
@@ -539,8 +538,35 @@
     }
   }
 
-  /* ---------- Weight loading (IndexedDB -> same-origin ./weights/ -> local picker) ---------- */
+  /* ---------- Weight loading (IndexedDB -> 6x Range parallel ./weights/ -> local picker) ---------- */
+  const RANGE_CONCURRENCY = 6;
+  const RANGE_CHUNK_BYTES = 1024 * 1024; // 1 MiB work-stealing chunks (~10 chunks for 9.6 MiB)
+  const RANGE_MAX_RETRIES = 3;
+  const RANGE_CHUNK_STALL_MS = 15000;
+
   let pendingWeightCache = null;
+  let activeWeightDownloadCtrl = null;
+
+  function setNnueBadge(cls, text) {
+    const el = $("badge-nnue");
+    el.className = `status-pill ${cls}`;
+    el.innerHTML = `<span class="dot"></span><span>${esc(text)}</span>`;
+  }
+
+  function restoreNnueBadge() {
+    if (state.nnueLoaded) {
+      setNnueBadge("pill-ok", "NNUE");
+    } else {
+      setNnueBadge("pill-warn", "经典");
+    }
+  }
+
+  function abortActiveWeightDownload() {
+    if (activeWeightDownloadCtrl) {
+      activeWeightDownloadCtrl.abort();
+      activeWeightDownloadCtrl = null;
+    }
+  }
 
   async function sendWeightBuffer(buffer, name, saveToCache = true) {
     if (!state.engineReady) {
@@ -548,9 +574,208 @@
       return false;
     }
     pendingWeightCache = saveToCache ? { name, buffer: buffer.slice(0) } : null;
+    setNnueBadge("pill-info", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化 ${name}…`;
     worker.postMessage({ type: "loadWeight", name, buffer }, [buffer]);
     return true;
+  }
+
+  async function readResponseWithStallTimeout(resp, expectedLen, parentSignal, onBytes) {
+    if (!resp.body || !resp.body.getReader) {
+      const ab = await resp.arrayBuffer();
+      if (parentSignal.aborted) throw new DOMException("Aborted", "AbortError");
+      onBytes(ab.byteLength);
+      return new Uint8Array(ab);
+    }
+    const reader = resp.body.getReader();
+    const out = expectedLen > 0 ? new Uint8Array(expectedLen) : null;
+    const parts = out ? null : [];
+    let offset = 0;
+
+    while (true) {
+      let stallTimer = null;
+      const readPromise = reader.read();
+      const timeoutPromise = new Promise((_, reject) => {
+        stallTimer = setTimeout(() => {
+          reader.cancel().catch(() => {});
+          reject(new Error("Chunk stalled"));
+        }, RANGE_CHUNK_STALL_MS);
+      });
+      let res;
+      try {
+        res = await Promise.race([readPromise, timeoutPromise]);
+      } finally {
+        clearTimeout(stallTimer);
+      }
+      if (parentSignal.aborted) {
+        reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (res.done) break;
+      const chunk = res.value;
+      if (out) {
+        if (offset + chunk.byteLength > out.byteLength) {
+          reader.cancel().catch(() => {});
+          throw new Error(`Chunk overflow (${offset + chunk.byteLength} > ${out.byteLength})`);
+        }
+        out.set(chunk, offset);
+      } else {
+        parts.push(chunk);
+      }
+      offset += chunk.byteLength;
+      onBytes(offset);
+    }
+
+    if (out) {
+      if (offset !== expectedLen) {
+        throw new Error(`Truncated chunk (${offset} / ${expectedLen})`);
+      }
+      return out;
+    }
+    const merged = new Uint8Array(offset);
+    let pos = 0;
+    for (const p of parts) {
+      merged.set(p, pos);
+      pos += p.byteLength;
+    }
+    return merged;
+  }
+
+  async function downloadWeightRangeParallel(url, total, signal, onProgress) {
+    const chunks = [];
+    for (let start = 0; start < total; start += RANGE_CHUNK_BYTES) {
+      const end = Math.min(total - 1, start + RANGE_CHUNK_BYTES - 1);
+      chunks.push({ index: chunks.length, start, end, len: end - start + 1 });
+    }
+
+    const merged = new Uint8Array(total);
+    const chunkProgress = new Array(chunks.length).fill(0);
+    const groupCtrl = new AbortController();
+    const onParentAbort = () => groupCtrl.abort();
+    signal.addEventListener("abort", onParentAbort, { once: true });
+
+    let nextIdx = 0;
+    const reportProgress = () => {
+      let sum = 0;
+      for (let i = 0; i < chunkProgress.length; i++) sum += chunkProgress[i];
+      onProgress(sum, total);
+    };
+
+    const fetchOneChunk = async (chunk) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= RANGE_MAX_RETRIES; attempt++) {
+        if (groupCtrl.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        chunkProgress[chunk.index] = 0;
+        reportProgress();
+
+        const reqCtrl = new AbortController();
+        const linkAbort = () => reqCtrl.abort();
+        groupCtrl.signal.addEventListener("abort", linkAbort, { once: true });
+        let connectTimer = setTimeout(() => reqCtrl.abort(), RANGE_CHUNK_STALL_MS);
+
+        try {
+          const resp = await fetch(url, {
+            headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
+            signal: reqCtrl.signal,
+          });
+          clearTimeout(connectTimer);
+          connectTimer = null;
+
+          if (resp.status === 200) {
+            // Intermediary ignored Range header; fall back cleanly to single-stream download.
+            const err = new Error("Server ignored Range header");
+            err.fallbackSingle = true;
+            throw err;
+          }
+          if (resp.status !== 206) {
+            throw new Error(`HTTP ${resp.status} for range ${chunk.start}-${chunk.end}`);
+          }
+          const contentRange = resp.headers.get("Content-Range");
+          if (contentRange && !contentRange.startsWith(`bytes ${chunk.start}-${chunk.end}/`)) {
+            const err = new Error(`Unexpected Content-Range: ${contentRange}`);
+            err.fallbackSingle = true;
+            throw err;
+          }
+
+          const data = await readResponseWithStallTimeout(resp, chunk.len, reqCtrl.signal, (got) => {
+            chunkProgress[chunk.index] = got;
+            reportProgress();
+          });
+          merged.set(data, chunk.start);
+          chunkProgress[chunk.index] = chunk.len;
+          reportProgress();
+          return;
+        } catch (err) {
+          if (connectTimer) clearTimeout(connectTimer);
+          if (err && err.fallbackSingle) {
+            groupCtrl.abort();
+            throw err;
+          }
+          if (signal.aborted) throw err;
+          lastErr = err;
+          if (attempt < RANGE_MAX_RETRIES) {
+            await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          }
+        } finally {
+          groupCtrl.signal.removeEventListener("abort", linkAbort);
+        }
+      }
+      groupCtrl.abort();
+      throw lastErr || new Error(`Failed chunk ${chunk.index}`);
+    };
+
+    try {
+      const workers = [];
+      const workerCount = Math.min(RANGE_CONCURRENCY, chunks.length);
+      for (let w = 0; w < workerCount; w++) {
+        workers.push(
+          (async () => {
+            while (true) {
+              if (groupCtrl.signal.aborted) return;
+              const idx = nextIdx++;
+              if (idx >= chunks.length) return;
+              await fetchOneChunk(chunks[idx]);
+            }
+          })()
+        );
+      }
+      await Promise.all(workers);
+      return merged.buffer;
+    } finally {
+      signal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  async function downloadWeightSingleStream(url, signal, onProgress) {
+    const resp = await fetch(url, { signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const total = Number(resp.headers.get("Content-Length") || 0);
+    if (!resp.body || !resp.body.getReader) {
+      const buf = await resp.arrayBuffer();
+      onProgress(buf.byteLength, total || buf.byteLength);
+      return buf;
+    }
+    const reader = resp.body.getReader();
+    const parts = [];
+    let loaded = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (signal.aborted) {
+        reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
+      parts.push(value);
+      loaded += value.byteLength;
+      onProgress(loaded, total);
+    }
+    const merged = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of parts) {
+      merged.set(c, off);
+      off += c.byteLength;
+    }
+    return merged.buffer;
   }
 
   async function fetchRemoteWeight() {
@@ -558,43 +783,79 @@
       showToast("引擎正在初始化，请稍候…");
       return false;
     }
-    $("weight-status").textContent = "正在下载 Mix9SVQ NNUE 权重 (~9.6 MB)…";
+    abortActiveWeightDownload();
+    const ctrl = new AbortController();
+    activeWeightDownloadCtrl = ctrl;
+
+    let lastUiUpdate = 0;
+    const onProgress = (loaded, total) => {
+      if (ctrl.signal.aborted) return;
+      const now = performance.now();
+      const finished = total > 0 && loaded >= total;
+      if (!finished && now - lastUiUpdate < 75) return;
+      lastUiUpdate = now;
+
+      if (total > 0) {
+        const pct = Math.min(100, (loaded / total) * 100);
+        const pctInt = Math.floor(pct);
+        $("weight-prog").style.width = `${pct.toFixed(1)}%`;
+        $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pctInt}%)`;
+        setNnueBadge("pill-info", `NNUE ${pctInt}%`);
+      } else {
+        const mb = (loaded / 1048576).toFixed(1);
+        $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${mb} MB`;
+        setNnueBadge("pill-info", `NNUE ${mb}M`);
+      }
+    };
+
+    $("weight-status").textContent = "正在连接并下载 Mix9SVQ NNUE 权重 (~9.6 MB)…";
     $("weight-prog-wrap").classList.remove("hidden");
     $("weight-prog").style.width = "0%";
+    setNnueBadge("pill-info", "NNUE 0%");
+
     try {
-      const resp = await fetch(WEIGHT_URL);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const total = Number(resp.headers.get("Content-Length") || 0);
-      if (!resp.body || !resp.body.getReader) {
-        const buf = await resp.arrayBuffer();
-        return await sendWeightBuffer(buf, WEIGHT_NAME, true);
-      }
-      const reader = resp.body.getReader();
-      const chunks = [];
-      let loaded = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        loaded += value.byteLength;
-        if (total > 0) {
-          const pct = Math.min(100, (loaded / total) * 100);
-          $("weight-prog").style.width = `${pct.toFixed(1)}%`;
-          $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pct.toFixed(0)}%)`;
-        } else {
-          $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} MB`;
+      let total = 0;
+      let supportsRange = false;
+      try {
+        const head = await fetch(WEIGHT_URL, { method: "HEAD", signal: ctrl.signal });
+        if (head.status === 404) throw new Error("HTTP 404");
+        if (head.ok) {
+          total = Number(head.headers.get("Content-Length") || 0);
+          supportsRange = (head.headers.get("Accept-Ranges") || "").toLowerCase().includes("bytes");
         }
+      } catch (headErr) {
+        if (ctrl.signal.aborted || String(headErr).includes("404")) throw headErr;
       }
-      const merged = new Uint8Array(loaded);
-      let off = 0;
-      for (const c of chunks) {
-        merged.set(c, off);
-        off += c.byteLength;
+
+      let buf;
+      if (supportsRange && total > RANGE_CHUNK_BYTES) {
+        appendLog(`Downloading NNUE weight via ${RANGE_CONCURRENCY}x Range chunks (${(total / 1048576).toFixed(2)} MB)`);
+        try {
+          buf = await downloadWeightRangeParallel(WEIGHT_URL, total, ctrl.signal, onProgress);
+        } catch (rangeErr) {
+          if (ctrl.signal.aborted) throw rangeErr;
+          if (rangeErr && rangeErr.fallbackSingle) {
+            appendLog("Range unsupported by proxy; falling back to single stream");
+            buf = await downloadWeightSingleStream(WEIGHT_URL, ctrl.signal, onProgress);
+          } else {
+            throw rangeErr;
+          }
+        }
+      } else {
+        buf = await downloadWeightSingleStream(WEIGHT_URL, ctrl.signal, onProgress);
       }
-      return await sendWeightBuffer(merged.buffer, WEIGHT_NAME, true);
+
+      if (ctrl.signal.aborted) return false;
+      if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
+      return await sendWeightBuffer(buf, WEIGHT_NAME, true);
     } catch (err) {
+      if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
+      if (ctrl.signal.aborted) return false;
       $("weight-prog-wrap").classList.add("hidden");
-      $("weight-status").textContent = "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
+      restoreNnueBadge();
+      $("weight-status").textContent = state.nnueLoaded
+        ? `拉取在线权重失败，继续使用当前 ${state.nnueName}`
+        : "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
       appendLog(`Remote weight unavailable (${WEIGHT_URL}): ${err}`);
       return false;
     }
@@ -604,9 +865,13 @@
     const cached = await idbGet(IDB_KEY);
     if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
       $("weight-status").textContent = `从本地缓存加载 ${cached.name || WEIGHT_NAME}…`;
-      return await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
+      const dispatched = await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
+      if (!dispatched) triggerEngineForPosition();
+      return;
     }
-    return await fetchRemoteWeight();
+    // Start classical analysis immediately while downloading NNUE in parallel in the background.
+    triggerEngineForPosition();
+    fetchRemoteWeight();
   }
 
   /* ---------- In-App Browser / Single-Thread Performance Hint ---------- */
@@ -1468,6 +1733,8 @@
         showToast("引擎正在初始化，请稍候…");
         return;
       }
+      abortActiveWeightDownload();
+      $("weight-prog-wrap").classList.add("hidden");
       const buf = await file.arrayBuffer();
       await sendWeightBuffer(buf, file.name, true);
     };
@@ -1498,6 +1765,8 @@
         showToast("引擎正在初始化，请稍候…");
         return;
       }
+      abortActiveWeightDownload();
+      $("weight-prog-wrap").classList.add("hidden");
       pendingWeightCache = null;
       await idbDelete(IDB_KEY);
       worker.postMessage({ type: "unloadWeight", seq: ++state.seq });
