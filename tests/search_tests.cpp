@@ -693,17 +693,19 @@ class SearchHarness {
 	}
 
 	SearchResult run_clock(const std::vector<Square>& moves, TimePoint btime, TimePoint wtime, TimePoint binc,
-						   TimePoint winc, bool clearBeforeSearch) {
+						   TimePoint winc, bool clearBeforeSearch, TimePoint movetime = 0) {
 		if (clearBeforeSearch)
 			clear();
 		reset_result();
 		check(engine.set_options("nodes_limit", 0), "failed to clear test node limit");
+		check(engine.set_options("timeout_turn", movetime), "failed to set timeout_turn");
 		check(engine.set_options("clock_p1", btime), "failed to set clock_p1");
 		check(engine.set_options("clock_p2", wtime), "failed to set clock_p2");
 		check(engine.set_options("inc_p1", binc), "failed to set inc_p1");
 		check(engine.set_options("inc_p2", winc), "failed to set inc_p2");
 		engine.go(RULE_BOARD_SIZE, moves);
 		engine.wait_for_search_finished();
+		check(engine.set_options("timeout_turn", 0), "failed to reset timeout_turn");
 		check(engine.set_options("clock_p1", 0), "failed to reset clock_p1");
 		check(engine.set_options("clock_p2", 0), "failed to reset clock_p2");
 		check(engine.set_options("inc_p1", 0), "failed to reset inc_p1");
@@ -1034,7 +1036,7 @@ void test_multithread_search_smoke(SearchHarness& harness) {
 		eng.set_options("timeout_turn", 40);
 		eng.go(RULE_BOARD_SIZE, moves);
 		eng.wait_for_search_finished();
-		eng.set_options("timeout_turn", 1000);
+		eng.set_options("timeout_turn", 0);
 	}
 
 	// get_best_thread() contracts: shortest proven win, non-loss over proven loss,
@@ -1776,6 +1778,88 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 5 &&
 			  is_valid(warmClock.lastInfoScore),
 		  "warm-TT single forced move in clock mode must reuse deep TT evaluation at 0 nodes");
+
+	// 5. Guard symmetry: setting timeout_turn alongside clock limits must NOT trigger the clock-only fast path.
+	const SearchResult mixedMovetimeClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, true, 100);
+	check_legal_bestmove(singleDefense, mixedMovetimeClock, "single_forced_mixed_movetime_clock");
+	check(mixedMovetimeClock.bestMove == Square(4, 7) && mixedMovetimeClock.lastInfoDepth >= 2 &&
+			  is_valid(mixedMovetimeClock.lastInfoScore),
+		  "mixed clock + movetime must bypass the 0-node clock fast path and search normally");
+
+	// 6. Child checkMate branch: forced block leaves opponent with an unblocked TH4 -> mated_in(3) at 0 nodes.
+	const std::vector<Square> childMateDefense{
+		Square(0, 7),  Square(14, 0), Square(1, 7),	 Square(14, 2), Square(2, 7),	Square(14, 4), Square(3, 7),
+		Square(14, 6), Square(7, 7),  Square(14, 8), Square(7, 8),	Square(14, 10), Square(7, 9),
+	};
+	{
+		Position childMatePos(RULE_BOARD_SIZE);
+		play(childMatePos, childMateDefense);
+		check(genRootMove(childMatePos) == std::vector<Square>{Square(4, 7)},
+			  "child-mate fixture must have sole forced defense (4,7)");
+	}
+	const SearchResult childMateClock = harness.run_clock(childMateDefense, 60000, 60000, 500, 500, true);
+	check(childMateClock.gotBestmove && !childMateClock.noMoves && childMateClock.bestMove == Square(4, 7) &&
+			  childMateClock.nodes == 0 && childMateClock.lastInfoDepth == 1 &&
+			  childMateClock.lastInfoScore == mated_in(3) && childMateClock.score == mated_in(3),
+		  "clock-mode forced defense leaving opponent TH4 must report mated_in(3) at 0 nodes");
+
+	// 7. Full-board draw branch: 224-stone 5-free board with 1 empty square -> VALUE_DRAW at 0 nodes.
+	// Pattern color(x, y) = ((x / 2) + y) % 2 has max run length 2 in all 4 directions (113 zeros, 112 ones);
+	// omitting (0, 0) leaves 112 P1 + 112 P2 stones with sole non-T5 move (0, 0).
+	std::vector<Square> p1Stones;
+	std::vector<Square> p2Stones;
+	p1Stones.reserve(112);
+	p2Stones.reserve(112);
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x) {
+		for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+			if (x == 0 && y == 0)
+				continue;
+			if (((x / 2) + y) % 2 == 0)
+				p1Stones.emplace_back(x, y);
+			else
+				p2Stones.emplace_back(x, y);
+		}
+	}
+	check(p1Stones.size() == 112 && p2Stones.size() == 112, "224-stone draw fixture stone counts mismatched");
+	std::vector<Square> lastSquareDraw;
+	lastSquareDraw.reserve(224);
+	for (std::size_t i = 0; i < 112; ++i) {
+		lastSquareDraw.push_back(p1Stones[i]);
+		lastSquareDraw.push_back(p2Stones[i]);
+	}
+	{
+		Position drawPos(RULE_BOARD_SIZE);
+		play(drawPos, lastSquareDraw);
+		check(drawPos.type(P1, Square(0, 0)) != T5 && genRootMove(drawPos) == std::vector<Square>{Square(0, 0)},
+			  "224-stone draw fixture must have sole non-winning move (0,0)");
+	}
+	const SearchResult drawClock = harness.run_clock(lastSquareDraw, 60000, 60000, 500, 500, true);
+	check(drawClock.gotBestmove && !drawClock.noMoves && drawClock.bestMove == Square(0, 0) && drawClock.nodes == 0 &&
+			  drawClock.lastInfoDepth == 1 && drawClock.lastInfoScore == VALUE_DRAW && drawClock.score == VALUE_DRAW,
+		  "last-square full-board draw in clock mode must report VALUE_DRAW at 0 nodes");
+
+	// 8. Decisive TT bound inversion: child BOUND_UPPER loss -> root win lowerbound;
+	//    child BOUND_LOWER win -> root loss upperbound.
+	Position childAfterDefense(RULE_BOARD_SIZE);
+	play(childAfterDefense, singleDefense);
+	childAfterDefense.make_move(Square(4, 7));
+	const Key childKey = childAfterDefense.key();
+
+	harness.clear();
+	EngineTestAccess::write_tt(harness.raw_engine(), childKey, mated_in(4), BOUND_UPPER, 8, Square(7, 7));
+	const SearchResult lowerBoundClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
+	check(lowerBoundClock.gotBestmove && lowerBoundClock.bestMove == Square(4, 7) && lowerBoundClock.nodes == 0 &&
+			  lowerBoundClock.lastInfoDepth == 8 && lowerBoundClock.lastInfoScore == mate_in(5) &&
+			  lowerBoundClock.lastInfoBound == "lowerbound" && lowerBoundClock.finalBound == "lowerbound",
+		  "child BOUND_UPPER decisive loss must invert to root win lowerbound at 0 nodes");
+
+	harness.clear();
+	EngineTestAccess::write_tt(harness.raw_engine(), childKey, mate_in(4), BOUND_LOWER, 9, Square(7, 7));
+	const SearchResult upperBoundClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
+	check(upperBoundClock.gotBestmove && upperBoundClock.bestMove == Square(4, 7) && upperBoundClock.nodes == 0 &&
+			  upperBoundClock.lastInfoDepth == 9 && upperBoundClock.lastInfoScore == mated_in(5) &&
+			  upperBoundClock.lastInfoBound == "upperbound" && upperBoundClock.finalBound == "upperbound",
+		  "child BOUND_LOWER decisive win must invert to root loss upperbound at 0 nodes");
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {
