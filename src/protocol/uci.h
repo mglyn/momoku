@@ -30,9 +30,14 @@
 // Host-agnostic UCI protocol session shared by the native CLI and WebAssembly entrypoints.
 class UciSession {
   public:
+	struct Limits {
+		size_t maxHashMb = 8192;
+		size_t maxThreads = 128;
+	};
+
 	using LineEmitter = std::function<void(const std::string&)>;
 
-	explicit UciSession(LineEmitter emitLine);
+	explicit UciSession(LineEmitter emitLine, Limits limits = {8192, 128});
 
 	// Process one UCI command line. Returns false on "quit".
 	// Set blockingStop=false when the caller thread must not wait for search threads to join.
@@ -54,6 +59,7 @@ class UciSession {
 
 	Engine engine_;
 	LineEmitter emitLine_;
+	Limits limits_;
 	mutable std::mutex emitMutex_;
 	int boardSize_ = RULE_BOARD_SIZE;
 	bool swapableOption_ = false;

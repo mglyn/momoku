@@ -28,7 +28,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <optional>
@@ -44,21 +43,6 @@ constexpr int MIN_BOARD_SIZE = RULE_BOARD_SIZE;
 constexpr int MAX_BOARD_SIZE = RULE_BOARD_SIZE;
 constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
 constexpr size_t MIN_HASH_MB = 16;
-#ifdef __EMSCRIPTEN__
-constexpr size_t MAX_HASH_MB = 512;
-#ifdef __EMSCRIPTEN_PTHREADS__
-#ifdef MOMOKU_WASM_MAX_THREADS
-constexpr size_t MAX_THREADS = MOMOKU_WASM_MAX_THREADS;
-#else
-constexpr size_t MAX_THREADS = 4;
-#endif
-#else
-constexpr size_t MAX_THREADS = 1;
-#endif
-#else
-constexpr size_t MAX_HASH_MB = 8192;
-constexpr size_t MAX_THREADS = 128;
-#endif
 constexpr size_t MAX_MULTIPV = 64;
 
 bool command_with_arguments(std::string_view line, std::string_view command) {
@@ -186,8 +170,8 @@ std::optional<Nnue::HugePageMode> parse_huge_page_mode(std::string_view text) {
 	return std::nullopt;
 }
 
-bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std::string& name, const std::string& value,
-				std::string& error) {
+bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize, bool& swapableOption,
+				const std::string& name, const std::string& value, std::string& error) {
 	if (const TuneParamDesc* tune = findTuneParam(name)) {
 		auto parsed = parse_integer<int64_t>(value);
 		if (!parsed || *parsed < tune->minValue || *parsed > tune->maxValue) {
@@ -216,11 +200,11 @@ bool set_option(Engine& engine, int& boardSize, bool& swapableOption, const std:
 	}
 	if (name == "Threads") {
 		auto threads = parse_integer<size_t>(value);
-		return threads && *threads >= 1 && *threads <= MAX_THREADS && engine.set_options("Threads", *threads);
+		return threads && *threads >= 1 && *threads <= limits.maxThreads && engine.set_options("Threads", *threads);
 	}
 	if (name == "Hash") {
 		auto hashMb = parse_integer<size_t>(value);
-		return hashMb && *hashMb >= MIN_HASH_MB && *hashMb <= MAX_HASH_MB &&
+		return hashMb && *hashMb >= MIN_HASH_MB && *hashMb <= limits.maxHashMb &&
 			   engine.set_options("max_memory", *hashMb * MEBIBYTE);
 	}
 	if (name == "MultiPV") {
@@ -350,7 +334,8 @@ bool parse_go(const std::string& line, GoLimits& limits, std::string& error) {
 
 } // namespace
 
-UciSession::UciSession(LineEmitter emitLine) : engine_(), emitLine_(std::move(emitLine)) {
+UciSession::UciSession(LineEmitter emitLine, Limits limits)
+	: engine_(), emitLine_(std::move(emitLine)), limits_(limits) {
 	attach_callbacks();
 }
 
@@ -408,9 +393,9 @@ void UciSession::print_uci_options() const {
 	emit("id author momoku-team");
 	emit(std::string("info string nnue_isa ") + Nnue::isa());
 	emit("option name Threads type spin default " + std::to_string(options["Threads"]) + " min 1 max " +
-		 std::to_string(MAX_THREADS));
+		 std::to_string(limits_.maxThreads));
 	emit("option name Hash type spin default " + std::to_string(options["max_memory"] / MEBIBYTE) + " min " +
-		 std::to_string(MIN_HASH_MB) + " max " + std::to_string(MAX_HASH_MB));
+		 std::to_string(MIN_HASH_MB) + " max " + std::to_string(limits_.maxHashMb));
 	emit("option name MultiPV type spin default " + std::to_string(options["MultiPV"]) + " min 1 max " +
 		 std::to_string(MAX_MULTIPV));
 	emit("option name BoardSize type spin default 15 min " + std::to_string(MIN_BOARD_SIZE) + " max " +
@@ -595,7 +580,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		std::string error;
 		if (!parse_setoption(line, name, value))
 			emit("info string invalid option: " + line);
-		else if (!set_option(engine_, boardSize_, swapableOption_, name, value, error))
+		else if (!set_option(engine_, limits_, boardSize_, swapableOption_, name, value, error))
 			emit("info string " + (error.empty() ? "invalid option: " + line : error));
 	} else if (command_with_arguments(line, "position")) {
 		std::vector<Square> parsedMoves;
