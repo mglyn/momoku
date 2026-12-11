@@ -20,10 +20,8 @@ NNUE 采用按 ISA 独立的算子后端架构：CMake 按 `MOMOKU_NNUE_ISA` 仅
 | `AVX2VNNIINT8` | `backend_avx2.cpp` | `linux-nnue-avx2vnniint8` / `native` | 256-bit 有符号 8-bit 点积 (`vpdpbssd`) | Intel Arrow Lake 等支持 AVX-VNNI-INT8 的 CPU |
 | `AVX512` | `backend_avx512.cpp` | `linux-nnue-avx512` / `native` | AVX-512 F/BW/DQ、融合 `starBlockFused`、16-ZMM 常驻 Policy | 无 VNNI 的 AVX-512 CPU |
 | `AVX512VNNI` | `backend_avx512.cpp` | `linux-nnue-avx512vnni` / `native` | 512-bit AVX-512 VNNI (`vpdpbusd`) + VL | Intel Xeon Ice/Sapphire/Granite Rapids、AMD Zen 4/5 |
-| `NEON` / `NEON_DOTPROD` | `backend_neon.cpp` | `-DMOMOKU_NNUE_ISA=NEON[_DOTPROD]` | ARM64 32 寄存器、4-way 批处理、原生有符号 `vdotq_s32` | Apple Silicon / ARM64 服务器 |
-| `WASM_SIMD` / `WASM_SIMD_RELAXED` | `backend_wasm.cpp` | Emscripten 默认 / `-DMOMOKU_NNUE_ISA=...` | WebAssembly SIMD128（可选 Relaxed SIMD `u7×i8`） | 浏览器 / Wasmtime / Node.js |
-| `SCALAR` / `WASM_SCALAR` | `backend_scalar.cpp` | `-DMOMOKU_NNUE_ISA=SCALAR` | 纯 C++20 参考实现与跨后端单测 Oracle | 无 SIMD 环境 / 跨后端真值对照 |
-| `native` | 自动选择 | `linux-native` / `native` | 按当前宿主机（x86-64 / ARM64 / Emscripten）自动探测最高可用后端 | 仅限本机自用，切勿对外分发 |
+| `SCALAR` | `backend_scalar.cpp` | `-DMOMOKU_NNUE_ISA=SCALAR` | 纯 C++20 参考实现与跨后端单测 Oracle | 无 SIMD 环境 / 跨后端真值对照 |
+| `native` | 自动选择 | `linux-native` / `native` | 按当前宿主机自动探测最高可用 x86-64 后端 | 仅限本机自用，切勿对外分发 |
 
 > Windows 统一使用 MinGW-w64 GCC + Ninja（详见 [构建与运行](BUILD.md)），切勿在 Windows 上使用 `linux-*` 预设。
 
@@ -112,8 +110,6 @@ src/nnue/backends/backend_scalar.cpp  # 纯 C++20 参考后端 + 跨后端单测
 src/nnue/backends/backend_sse41.cpp   # x86-64 原生 SSSE3/SSE4.1 后端（128-bit XMM）
 src/nnue/backends/backend_avx2.cpp    # x86-64 原生 AVX2/FMA/AVX-VNNI/AVX-VNNI-INT8 后端（256-bit YMM）
 src/nnue/backends/backend_avx512.cpp  # x86-64 原生 AVX-512 F/BW/DQ/VNNI/VL 后端（512-bit ZMM）
-src/nnue/backends/backend_neon.cpp    # ARM64 原生 NEON (+ DotProd) 后端（32×128-bit）
-src/nnue/backends/backend_wasm.cpp    # WebAssembly 原生 SIMD128 (+ Relaxed SIMD) 后端
 ```
 
 ### 2. 已落地的核心性能优化机制
@@ -122,7 +118,7 @@ Momoku 的 NNUE 推理链路经过系列严格 NFC（`bench` 节点数与签名�
 
 1. **加载期权重预处理与符号偏置折叠**（`weights.cpp` / `backends/backend_*.cpp`）：
    - 各后端在 `preprocessWeights()` 中独立完成适配本架构微内核的权重布局变换：AVX2/AVX-512 将 `crelu`/`dot2` 零 permute 重排与动态 Policy 打包重排直接预折叠进权重（彻底消除推理期 `vpermq`/`vpermd`）；
-   - 在 `AVX512VNNI` / `AVX2VNNI` 上将无符号输入与有符号权重的 `XOR 0x80` 偏移量预折叠进 `bias`，使核心乘加循环直接用单条 `vpdpbusd` 完成 4 组 8-bit 乘加；`AVX2VNNIINT8` 使用 `vpdpbssd`，`NEON_DOTPROD` 使用原生有符号 `vdotq_s32`。
+   - 在 `AVX512VNNI` / `AVX2VNNI` 上将无符号输入与有符号权重的 `XOR 0x80` 偏移量预折叠进 `bias`，使核心乘加循环直接用单条 `vpdpbusd` 完成 4 组 8-bit 乘加；`AVX2VNNIINT8` 则直接使用有符号 `vpdpbssd`。
 2. **Linux 透明大页与单线表预取**（`network.h` / `nnue_accumulator.cpp`）：
    - 对共享 `Weight`（及单线程 `Evaluator`）使用 2 MiB 对齐 + `MADV_HUGEPAGE` 降低 dTLB 缺失；
    - 在 `Accumulator::move` 更新单线特征前预取 `mapping_index` 对应的权重缓存行，掩盖随机查表延迟。
@@ -134,8 +130,8 @@ Momoku 的 NNUE 推理链路经过系列严格 NFC（`bench` 节点数与签名�
    - `deltaConv` 作为 `Accumulator` 持久化成员在读后原地清零，省去每次 `move` 的全盘 `memset`；
    - `global` 9 组汇总延迟至 `evalValueHead` / `evalPolicyHead` 时按需归约，不在高频 `move/undo` 路径重复维护。
 5. **按后端定制的 `linearBatch`、`starBlock` 与 Policy Head 微内核**（`backends/backend_*.cpp`）：
-   - 每个 ISA 后端按真实物理寄存器数与指令吞吐独立设计分块策略：`AVX-512` 使用 16-ZMM 融合 `starBlockFused` 与 2-tile (`16+17`) 寄存器常驻 Policy Head + 4-way 转置归约；`AVX2VNNI` / `NEON` 采用 4-way `starBlock4` 与 4-way Policy；非 VNNI `AVX2` 与 `WASM_SIMD` 采用 2-way `starBlock4`；`SSE4.1` 保持单路 `starBlock` + 2-way Policy 避免寄存器溢出；
-   - 所有后端对 16 通道 Policy 浮点和采用完全一致的 IEEE-754 归约树并启用 `-ffp-contract=off`，保证 `SCALAR` / `SSE4.1` / `AVX2*` / `AVX512*` / `NEON` / `WASM_SIMD` 输出逐比特相同。
+   - 每个 ISA 后端按真实物理寄存器数与指令吞吐独立设计分块策略：`AVX-512` 使用 16-ZMM 融合 `starBlockFused` 与 2-tile (`16+17`) 寄存器常驻 Policy Head + 4-way 转置归约；`AVX2VNNI` 采用 4-way `starBlock4` 与 4-way Policy；非 VNNI `AVX2` 采用 2-way `starBlock4`；`SSE4.1` 保持单路 `starBlock` + 2-way Policy 避免寄存器溢出；
+   - 所有后端对 16 通道 Policy 浮点和采用完全一致的 IEEE-754 归约树并启用 `-ffp-contract=off`，保证 `SCALAR` / `SSE4.1` / `AVX2*` / `AVX512*` 输出逐比特相同。
 6. **GCC 原生 32-bit 向量累加器 `AccOp`**（`backends/backend_{sse41,avx2,avx512}.cpp`）：
    - GCC 默认将 `__m512i`/`__m256i`/`__m128i` 视为 64-bit 向量模式（`V8DI`/`V4DI`/`V2DI`），在 `vpdpbusd`、`vpmaddwd` 与 `vpaddd` 交替出现时容易触发大量模式转换拷贝与栈溢出；
    - 在 GCC 下引入原生 32-bit `vector_size` 累加器类型：VNNI 路径使用有符号 `int32_t` 向量，非 VNNI x86（`AVX2`/`SSE4.1`/`AVX512`）路径使用无符号 `uint32_t` 向量（避免 `-fsanitize=undefined` 下 32-bit 有符号回绕误报），反汇编验证可将热循环内 14–30 条多余寄存器拷贝与 2 处栈溢出彻底清零。

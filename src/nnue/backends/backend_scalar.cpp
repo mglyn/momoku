@@ -5,7 +5,7 @@
 // This file is part of Momoku.
 
 // Pure C++20 reference backend for Mix9SVQ NNUE (zero SIMD intrinsics).
-// Serves both as the active backend for SCALAR / WASM_SCALAR builds and as the
+// Serves both as the active backend for SCALAR builds and as the
 // golden numerical oracle for cross-checking every SIMD backend in unit tests.
 
 #include "../backend.h"
@@ -158,11 +158,7 @@ inline void accumulateConvAndValue(const Weight& w, int cx, int cy, const int16_
 } // namespace
 
 const char* isaName() {
-#if defined(__wasm__)
-	return "WASM_SCALAR (pure C++ reference)";
-#else
 	return "SCALAR (pure C++ reference)";
-#endif
 }
 
 void preprocessWeights(Weight&) {}

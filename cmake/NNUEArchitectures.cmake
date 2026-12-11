@@ -4,7 +4,7 @@
 include_guard(GLOBAL)
 
 set(MOMOKU_NNUE_ARCHITECTURES AVX512VNNI AVX512 AVX2VNNIINT8 AVX2VNNI AVX2 SSE)
-set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR NEON NEON_DOTPROD WASM_SIMD WASM_SIMD_RELAXED WASM_SCALAR)
+set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR)
 
 # One table owns CPU requirements, kernel definitions, compiler options, and backend source file.
 macro(momoku_arch isa features definitions options backend_source)
@@ -30,30 +30,10 @@ momoku_arch(AVX512 "${avx512}" "USE_AVX2;USE_AVX512" "${avx512_flags}" "src/nnue
 momoku_arch(AVX512VNNI "${avx512};avx512vl;avx512vnni" "USE_AVX2;USE_AVX512;USE_VNNI"
     "${avx512_flags};-mavx512vnni;-mavx512vl" "src/nnue/backends/backend_avx512.cpp")
 
-# Non-x86 and portable backends (selected explicitly via -DMOMOKU_NNUE_ISA=...).
+# Portable scalar reference backend (selected explicitly via -DMOMOKU_NNUE_ISA=SCALAR).
 set(MOMOKU_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
 set(MOMOKU_SCALAR_OPTIONS "")
 set(MOMOKU_SCALAR_BACKEND "src/nnue/backends/backend_scalar.cpp")
-
-set(MOMOKU_NEON_DEFINITIONS "NOMINMAX;USE_NEON")
-set(MOMOKU_NEON_OPTIONS "")
-set(MOMOKU_NEON_BACKEND "src/nnue/backends/backend_neon.cpp")
-
-set(MOMOKU_NEON_DOTPROD_DEFINITIONS "NOMINMAX;USE_NEON;USE_NEON_DOTPROD")
-set(MOMOKU_NEON_DOTPROD_OPTIONS "-march=armv8.2-a+dotprod")
-set(MOMOKU_NEON_DOTPROD_BACKEND "src/nnue/backends/backend_neon.cpp")
-
-set(MOMOKU_WASM_SIMD_DEFINITIONS "NOMINMAX;USE_WASM_SIMD")
-set(MOMOKU_WASM_SIMD_OPTIONS "-msimd128")
-set(MOMOKU_WASM_SIMD_BACKEND "src/nnue/backends/backend_wasm.cpp")
-
-set(MOMOKU_WASM_SIMD_RELAXED_DEFINITIONS "NOMINMAX;USE_WASM_SIMD;USE_WASM_SIMD_RELAXED")
-set(MOMOKU_WASM_SIMD_RELAXED_OPTIONS "-msimd128;-mrelaxed-simd")
-set(MOMOKU_WASM_SIMD_RELAXED_BACKEND "src/nnue/backends/backend_wasm.cpp")
-
-set(MOMOKU_WASM_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_SCALAR;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
-set(MOMOKU_WASM_SCALAR_OPTIONS "")
-set(MOMOKU_WASM_SCALAR_BACKEND "src/nnue/backends/backend_scalar.cpp")
 
 function(momoku_isa_options isa options definitions)
     set(opts "${MOMOKU_${isa}_OPTIONS}")
@@ -107,25 +87,6 @@ function(momoku_host_features output)
 endfunction()
 
 function(momoku_native_isa output)
-    if(CMAKE_CROSSCOMPILING)
-        message(FATAL_ERROR "native NNUE cannot select a cross-compilation target; set MOMOKU_NNUE_ISA explicitly")
-    endif()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-        include(CheckCXXSourceCompiles)
-        set(CMAKE_REQUIRED_FLAGS "-march=native")
-        set(CMAKE_REQUIRED_DEFINITIONS "")
-        set(CMAKE_REQUIRED_INCLUDES "")
-        unset(MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD CACHE)
-        check_cxx_source_compiles(
-            "#include <arm_neon.h>\n#if !defined(__ARM_FEATURE_DOTPROD)\n#error no dotprod\n#endif\nint main(){ int32x4_t a=vdupq_n_s32(0); int8x16_t b=vdupq_n_s8(0); return vgetq_lane_s32(vdotq_s32(a,b,b),0); }"
-            MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD)
-        if(MOMOKU_CAN_BUILD_NATIVE_NEON_DOTPROD)
-            set(${output} "NEON_DOTPROD" PARENT_SCOPE)
-        else()
-            set(${output} "NEON" PARENT_SCOPE)
-        endif()
-        return()
-    endif()
     momoku_host_features(features)
     momoku_cpu_architectures("${features}" candidates)
     include(CheckCXXSourceCompiles)
