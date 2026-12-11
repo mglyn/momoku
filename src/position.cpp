@@ -202,7 +202,8 @@ inline std::pair<FType, FType> classifyThreatsFast(uint32_t packedLines) {
 struct PackedUnit {
 	static_assert(std::endian::native == std::endian::little,
 				  "PackedUnit assumes little-endian byte order matching Unit");
-	static_assert(sizeof(Unit) == sizeof(uint64_t) && offsetof(Unit, line) == 0 && offsetof(Unit, typePair) == 4);
+	static_assert(std::is_trivially_copyable_v<Unit> && sizeof(Unit) == sizeof(uint64_t) && offsetof(Unit, line) == 0 &&
+				  offsetof(Unit, typePair) == 4 && offsetof(Unit, square) == 6);
 
 	static constexpr int TYPE_PAIR_SHIFT = 32;
 	static constexpr uint64_t UPPER_FIELDS_MASK = 0xFFFFFF0000000000ULL;
