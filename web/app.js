@@ -320,7 +320,7 @@
       state.hardwareConcurrency = msg.hardwareConcurrency || 0;
       state.deviceMemory = msg.deviceMemory || null;
       state.threads = Math.max(1, Math.min(state.maxThreads, msg.threads || state.maxThreads));
-      const actualHash = msg.hash || 32;
+      const actualHash = typeof msg.hash === "number" && msg.hash >= 0 ? msg.hash : 32;
       if (!state.userTouchedHash) {
         state.hash = actualHash;
       }
@@ -343,19 +343,20 @@
           : "";
       syncHashControls(hashHint);
 
-      // Sync any user options modified before WASM finished initializing
-      if (state.hash !== actualHash || state.multiPV !== 5 || state.swap1 || state.threads !== (msg.threads || state.maxThreads)) {
+      // Sync only user options actually modified before WASM finished initializing so
+      // tweaking MultiPV/Swap1 never re-sends Hash and clears startup fallback hints.
+      const syncOpts = {};
+      if (state.hash !== actualHash) syncOpts.hash = state.hash;
+      if (state.multiPV !== 5) syncOpts.multiPV = state.multiPV;
+      if (state.swap1) syncOpts.swap1 = state.swap1;
+      if (state.threads !== (msg.threads || state.maxThreads)) syncOpts.threads = state.threads;
+      if (Object.keys(syncOpts).length > 0) {
         const nextSeq = ++state.seq;
-        if (state.hash !== actualHash) state.hashSeq = nextSeq;
+        if (syncOpts.hash != null) state.hashSeq = nextSeq;
         worker.postMessage({
           type: "options",
           seq: nextSeq,
-          options: {
-            hash: state.hash,
-            multiPV: state.multiPV,
-            swap1: state.swap1,
-            threads: state.threads,
-          },
+          options: syncOpts,
         });
       }
 
@@ -369,7 +370,7 @@
 
     if (msg.type === "optionsApplied") {
       if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
-      if (typeof msg.hash === "number" && msg.hash > 0) {
+      if (typeof msg.hash === "number" && msg.hash >= 0) {
         state.hash = msg.hash;
         const hint = msg.hashFallback ? `(内存不足，已回退 ${msg.hash}M)` : "";
         syncHashControls(hint);
@@ -1491,7 +1492,7 @@
   function renderEvalBar() {
     const pv1 = state.pvMap.get(1);
     const hasSearchScore = Boolean(pv1 && pv1.score != null);
-    const showEval = (state.mode === "analyze" && state.analyzing) || hasSearchScore;
+    const showEval = (state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai";
     const wrap = $("eval-bar-wrap");
     if (wrap) {
       wrap.classList.toggle("eval-off", !showEval);
@@ -1897,6 +1898,10 @@
     pvTbody.addEventListener("pointerover", (e) => {
       if (e.pointerType !== "mouse" || !canHoverPv) return;
       const tr = e.target.closest("tr[data-move]");
+      if (tr) {
+        cancelPvUnfreezeTimer();
+        state.pvFrozen = true;
+      }
       const key = tr ? tr.dataset.move || null : null;
       if (key !== state.hoverPvMove) {
         state.hoverPvMove = key;

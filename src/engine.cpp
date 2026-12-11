@@ -223,7 +223,8 @@ int Engine::get_hashfull(int maxAge) const {
 }
 
 size_t Engine::hash_size_mb() const {
-	return tt.size_bytes() / MEBIBYTE;
+	const size_t bytes = tt.size_bytes();
+	return bytes ? std::max<size_t>(1, bytes / MEBIBYTE) : 0;
 }
 
 uint64_t Engine::nodes_searched() const {
