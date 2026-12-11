@@ -255,8 +255,9 @@ class Worker {
 	ContinuationHistory cont2History;
 };
 
-Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params);
+Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int policyScore,
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							int histScore = 0);
 
 Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
 

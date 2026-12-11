@@ -53,6 +53,7 @@ class MovePicker {
 	int stage;
 	bool hasPolicy;
 	int16_t curScore;
+	int16_t curPolicyScore;
 	int curIdx;
 	int endIdx;
 
@@ -66,6 +67,7 @@ class MovePicker {
 	static_assert(std::is_trivially_default_constructible_v<Square>,
 				  "Square must remain trivially default-constructible to avoid per-node zero-fill");
 	alignas(32) int16_t moveVals[MAX_MOVE];
+	alignas(32) int16_t movePolicyVals[MAX_MOVE];
 	Square moveSqs[MAX_MOVE];
 
 	static int16_t clampMoveScore(int score) {
@@ -79,7 +81,7 @@ class MovePicker {
 	void pushUnscoredMove(Square sq) {
 		moveSqs[endIdx++] = sq;
 	}
-	Square popBestMove(int16_t* outScore = nullptr);
+	Square popBestMove(int16_t* outScore = nullptr, int16_t* outPolicyScore = nullptr);
 
 	bool shouldUseNnuePolicy() const;
 	void genMove();
@@ -97,6 +99,9 @@ class MovePicker {
 	}
 	int curMoveScore() const {
 		return curScore;
+	}
+	int curMovePolicyScore() const {
+		return curPolicyScore;
 	}
 };
 
