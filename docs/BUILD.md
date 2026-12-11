@@ -60,11 +60,11 @@ AVX2 为 +2.69%、SSE4.1 为 −1.36%，后两组波动较大，不能宣称所�
 完整条件和逐对数据见[编译器对比报告](benchmarks/windows-mingw.md)。
 
 常规 CI 自动验证 Linux GCC/Clang、Sanitizer 和 Windows GCC Release、native、Debug。
-NNUE 专项检查由 PR 的 `NNUE` 标签触发，配置在 `.github/workflows/nnue.yml`：
+全量构建检查由 PR 的 `all-builds` 标签触发（`NNUE` 标签不再触发 CI），分别配置在 `.github/workflows/nnue.yml` 与 `.github/workflows/wasm.yml`：
 
-- 添加标签后运行 Linux AVX2、AVX2VNNI、AVX2VNNIINT8、AVX512、AVX512VNNI 矩阵，以及 Windows INT8 编译检查。
-- 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的专项检查并跳过新检查。
-- 没有标签的 PR 和合入后的 push 不运行专项检查。
+- 添加 `all-builds` 标签后运行 Linux AVX2、AVX2VNNI、AVX2VNNIINT8、AVX512、AVX512VNNI 矩阵、Windows INT8 编译检查，以及全部 5 个 WASM 变体的编译、SIMD 位精确测试与冒烟测试。
+- 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的全量 PR 检查并跳过新检查。
+- 没有 `all-builds` 标签的 PR 不运行上述专项矩阵与 PR 阶段 WASM 检查；合入 `master` 的 `push` 不运行 `nnue.yml`，但仍按路径自动构建并部署 WASM / Pages。
 - Linux 仅在 runner 支持对应指令集时实际运行 SIMD 测试，否则明确记录 SKIPPED；Windows INT8 仅编译。
 
 CI 不下载 NNUE 权重，本机完整验证需使用已有权重：

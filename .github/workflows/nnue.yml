@@ -4,14 +4,14 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
-# Removing NNUE cancels the old run and leaves both jobs skipped.
+# Removing all-builds cancels the old run and leaves both jobs skipped.
 concurrency:
   group: nnue-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   linux-nnue-build:
-    if: contains(github.event.pull_request.labels.*.name, 'NNUE')
+    if: contains(github.event.pull_request.labels.*.name, 'all-builds')
     name: Linux NNUE (${{ matrix.isa }})
     runs-on: ubuntu-24.04
     strategy:
@@ -72,7 +72,7 @@ jobs:
 
   windows-nnue-int8:
     name: Windows NNUE (avx2vnniint8 compile)
-    if: contains(github.event.pull_request.labels.*.name, 'NNUE')
+    if: contains(github.event.pull_request.labels.*.name, 'all-builds')
     runs-on: windows-2022
     defaults:
       run:
