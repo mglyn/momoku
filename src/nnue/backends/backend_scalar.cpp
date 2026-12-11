@@ -158,7 +158,11 @@ inline void accumulateConvAndValue(const Weight& w, int cx, int cy, const int16_
 } // namespace
 
 const char* isaName() {
+#if defined(__wasm__)
+	return "WASM_SCALAR (pure C++ reference)";
+#else
 	return "SCALAR (pure C++ reference)";
+#endif
 }
 
 void preprocessWeights(Weight&) {}

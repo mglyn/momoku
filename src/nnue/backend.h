@@ -171,7 +171,7 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 					const int* candidates, int count, float* scores);
 
 // Pure C++ scalar reference implementation (linked into backend cross-checks
-// and used as the active backend for SCALAR builds).
+// and used as the active backend for SCALAR / WASM_SCALAR builds).
 namespace scalar {
 
 const char* isaName();
