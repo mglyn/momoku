@@ -10,4 +10,37 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 
 [在线分析 (Web Calculator)](https://mglyn.github.io/momoku/) · [构建与运行](docs/BUILD.md) · [架构与优化历史](docs/ARCHITECTURE.md) · [NNUE 使用与优化](docs/NNUE.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md) · [开发说明](docs/DEVELOPMENT.md)
 
+## 棋力演进
+
+在固定同一份 `Mix9SVQ` NNUE 权重与单线程（`Threads=1`）条件下，对 11 个关键里程碑执行 22,000 局留出集全循环赛（每版本 4,000 局，`15+0.15` 真实时钟，`ltc_validate_256.json`，0 故障 / 0 超时），当前主线相对首个静态 NNUE 基线（PR #24）累计提升 **`+535.1 Elo`**，11 个版本全程严格单调递增：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/elo_progression_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/elo_progression_light.svg">
+    <img src="docs/assets/elo_progression_light.svg" alt="Momoku 单线程 11 里程碑 Elo 演进折线图（PR #24 至 PR #64，累计 +535.1 Elo，22,000 局）" width="100%">
+  </picture>
+</p>
+
+<details>
+<summary>查看 11 里程碑完整循环赛数据（Bradley-Terry MLE · 22,000 局 · 4,000 局/版本）</summary>
+
+| 里程碑 | Commit | 主要变更 | 累计 Elo (相对 #24) | 相对主线 (±95% CI) | 单步增量 | 总胜率 (W / D / L) |
+|---|---|---|---:|---:|---:|---:|
+| **PR #24** `v01-base` | `c0df85c` | 静态链接 Mix9SVQ NNUE 基线（Policy-LMR 之前） | `+0.0` | `-535.1 ± 19.4` | — | `8.75%` (`122 / 456 / 3422`) |
+| **PR #27** `v02-policy-lmr` | `2eb7236` | 跳过经典全局分 + 全深度 NNUE Policy + Policy-LMR 首轮标定 | `+247.8` | `-287.3 ± 12.9` | `+247.8` | `30.23%` (`515 / 1388 / 2097`) |
+| **PR #30** `v03-2dlmr-se` | `2a21fe3` | 二维多因子 Policy-LMR + Singular Extensions / Multi-Cut | `+298.4` | `-236.7 ± 12.3` | `+50.6` | `36.33%` (`655 / 1596 / 1749`) |
+| **PR #36** `v04-nnue-simd` | `646e70d` | Mix9SVQ 全栈 SIMD 提速（HugePages / `starBlock4` / int32 / 射线交错） | `+344.6` | `-190.5 ± 11.9` | `+46.2` | `42.29%` (`741 / 1901 / 1358`) |
+| **PR #42** `v05-prune-tt` | `8de83c5` | TT-move RFP + LMR 涨跌重搜 + 非 PV 精确深度 TT 截断 | `+405.9` | `-129.3 ± 11.6` | `+61.3` | `50.59%` (`1059 / 1929 / 1012`) |
+| **PR #47** `v06-dyn-tm` | `025b01e` | 步数相位曲线 + 搜索稳定性动态时间管理 | `+454.4` | `-80.7 ± 11.7` | `+48.6` | `57.27%` (`1273 / 2036 / 691`) |
+| **PR #49** `v07-spsa-r2` | `064b987` | Round-1 & Round-2 联合 SPSA 参数重标定 | `+473.7` | `-61.5 ± 11.7` | `+19.2` | `59.90%` (`1375 / 2042 / 583`) |
+| **PR #51** `v08-conthist` | `73b291c` | 1-ply + 2-ply 连续历史表 + 16 参 SPSA 重标定 | `+508.5` | `-26.6 ± 11.9` | `+34.8` | `64.58%` (`1581 / 2004 / 415`) |
+| **PR #55** `v09-cutnode` | `3009d05` | `candCol[16]` 马步候选 + `cutNode` 交替修复 + `T4H3` 安全 Razoring | `+509.7` | `-25.4 ± 11.9` | `+1.2` | `64.74%` (`1604 / 1971 / 425`) |
+| **PR #59** `v10-spsa-r3` | `4bce5c9` | 后 PR #55 28 参联合 SPSA 重标定 + PV 回滚修复 | `+529.4` | `-5.7 ± 12.1` | `+19.6` | `67.30%` (`1757 / 1870 / 373`) |
+| **PR #64** `v11-master` | `3469174` | 累加器 25-bit 分组提交提速 + `!opT5` 安静防守历史与 `counterMove` | **`+535.1`** | **`+0.0 ± 12.1`** | `+5.7` | **`68.04%`** (`1799 / 1845 / 356`) |
+
+> 评测参数：`tour-1211-043013-cda8` · 55 组对阵 × 200 换色对 = 11,000 对 / 22,000 局 · 名义时钟 `15+0.15`（按主线 `455k NPS` 缩放）· `Hash=32 MiB` · `Threads=1` · 开局库 `bench/openings/ltc_validate_256.json` · 权重 `mix9svqfreestyle_bsmix.bin.lz4`（`AVX512VNNI`，全程 0 故障 / 0 超时，耗时 3.90 小时）。
+
+</details>
+
 Momoku 以 [GPL-3.0-only](LICENSE) 发布。搜索与调优借鉴了 [Stockfish](https://github.com/official-stockfish/Stockfish)，NNUE 推理移植自 [Rapfi](https://github.com/dhbloo/rapfi)。
