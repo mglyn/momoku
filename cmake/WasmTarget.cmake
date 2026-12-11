@@ -73,7 +73,7 @@ target_link_options(momoku_wasm PRIVATE ${wasm_link_options})
 
 if(MOMOKU_WASM_BUILD_SIMD_TESTS)
     set(wasm_simd_test_sources "${PROJECT_SOURCE_DIR}/tests/nnue_simd_tests.cpp")
-    if(NOT MOMOKU_NNUE_RESOLVED_ISA STREQUAL "WASM_SCALAR")
+    if(NOT MOMOKU_NNUE_RESOLVED_ISA STREQUAL "SCALAR")
         list(APPEND wasm_simd_test_sources "${PROJECT_SOURCE_DIR}/src/nnue/backends/backend_scalar.cpp")
     endif()
     add_executable(momoku_nnue_simd_tests ${wasm_simd_test_sources})
