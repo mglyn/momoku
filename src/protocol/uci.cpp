@@ -20,6 +20,7 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
+#include "opening.h"
 #include "search_params.h"
 
 #include <algorithm>
@@ -494,6 +495,7 @@ void UciSession::print_policy() const {
 		logits.resize(squares.size());
 		Nnue::evaluatePolicy(pos, squares.data(), static_cast<int>(squares.size()), logits.data());
 	} else {
+		Opening::expandBorderCandidates(pos, moves_);
 		squares = genRootMove(pos);
 		if (squares.empty()) {
 			emit(out.str());
