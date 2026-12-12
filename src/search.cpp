@@ -824,18 +824,17 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At non-PV nodes we check for an early TT cutoff
 	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
-		// Update move heuristics for ttMove
-		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) < TH3) {
-
-			int bonus = statBonus(depth, params);
-
-			const int ttDelta = ttData.value >= beta ? bonus : -bonus;
-			mainHistory[us][ttData.move][HIST_QUIET] << ttDelta;
-			if (st.move != Square::NONE)
-				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
-			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
-				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+		// Update move heuristics for ttMove on fail-high only (never penalize BOUND_EXACT / fail-low TT moves)
+		if (ttData.value >= beta && !is_decisive(ttData.value) && ttData.move.is_ok() && pos[ttData.move] == Empty) {
+			const bool isThreat = pos.type(us, ttData.move) >= TH3;
+			if (isThreat || !opT5) {
+				const int bonus = statBonus(depth, params);
+				mainHistory[us][ttData.move][isThreat ? HIST_THREAT : HIST_QUIET] << bonus;
+				if (st.move != Square::NONE)
+					cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << bonus;
+				if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+					cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << bonus;
+			}
 		}
 
 		return ttData.value;
