@@ -86,6 +86,48 @@ let lastInfoString = null;
 let stSliceTimer = null;
 let stSliceTask = null;
 
+// Fallback drain timer for Emscripten pthreads: WebKit/Safari Atomics.waitAsync
+// can occasionally drop a mailbox wakeup during high-frequency info bursts (e.g.
+// rapid proven-loss depths 1..199). Polling momoku_drain_lines() while searching
+// guarantees bestmove/info lines are never stranded in the C++ queue.
+let searchDrainTimer = null;
+
+function drainPendingEngineLines() {
+  if (!mod || !hasPthreads) return;
+  if (typeof mod._momoku_drain_lines === "function") {
+    mod._momoku_drain_lines();
+  }
+}
+
+function startSearchDrainTimer() {
+  if (!hasPthreads || searchDrainTimer !== null) return;
+  searchDrainTimer = setInterval(drainPendingEngineLines, 50);
+}
+
+function stopSearchDrainTimer() {
+  if (searchDrainTimer !== null) {
+    clearInterval(searchDrainTimer);
+    searchDrainTimer = null;
+  }
+}
+
+self.onerror = (event) => {
+  stopSearchDrainTimer();
+  searching = false;
+  activeTask = null;
+  const msg = event?.message || String(event || "Unknown worker error");
+  self.postMessage({ type: "error", error: `引擎线程异常：${msg}` });
+};
+
+self.onunhandledrejection = (event) => {
+  stopSearchDrainTimer();
+  searching = false;
+  activeTask = null;
+  const reason = event?.reason;
+  const msg = reason?.message || String(reason || "Unhandled rejection");
+  self.postMessage({ type: "error", error: `引擎异步异常：${msg}` });
+};
+
 function sendCmd(line) {
   if (!mod) return;
   mod.ccall("momoku_command", null, ["string"], [line]);
@@ -150,7 +192,8 @@ function handleEngineLine(line) {
           if (d > stSliceTask.lastDepth) stSliceTask.lastDepth = d;
         }
       }
-      self.postMessage({ type: "info", seq: activeTask.seq, kind: activeTask.kind, line });
+      const stmIsBlack = Array.isArray(activeTask.moves) ? activeTask.moves.length % 2 === 0 : undefined;
+      self.postMessage({ type: "info", seq: activeTask.seq, kind: activeTask.kind, stmIsBlack, line });
     }
     return;
   }
@@ -166,6 +209,7 @@ function handleEngineLine(line) {
         stSliceTask.lastDepth >= stSliceTask.curDepth
     );
     searching = false;
+    stopSearchDrainTimer();
     activeTask = null;
 
     if (finishedTask && !wasCancelled && !hasMoreSlices) {
@@ -409,6 +453,7 @@ async function executeTask(task) {
       searching = true;
       const goCmd = task.maxDepth > 0 ? `go depth ${task.maxDepth}` : "go infinite";
       sendCmd(goCmd);
+      if (searching) startSearchDrainTimer();
     } else {
       const cap = task.maxDepth > 0 ? Math.min(task.maxDepth, 199) : 199;
       const startDepth = Math.min(4, cap);
@@ -436,6 +481,7 @@ async function executeTask(task) {
       const ms = Math.max(100, Number(task.movetime) || 1000);
       sendCmd(`go movetime ${ms}${swapFlag}`);
     }
+    if (hasPthreads && searching) startSearchDrainTimer();
     return;
   }
 }
