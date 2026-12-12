@@ -296,6 +296,22 @@
     }
   }
 
+  worker.onerror = (event) => {
+    state.thinking = false;
+    const msg = event?.message || "引擎工作线程异常中断";
+    $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
+    $("search-state").textContent = "引擎异常";
+    appendLog("[WORKER ERROR] " + msg);
+    showToast(`引擎异常：${msg}`);
+  };
+
+  worker.onmessageerror = () => {
+    state.thinking = false;
+    $("search-state").textContent = "通信异常";
+    appendLog("[WORKER MESSAGE ERROR]");
+    showToast("引擎消息解析失败");
+  };
+
   worker.onmessage = (event) => {
     const msg = event.data;
     if (!msg) return;
@@ -311,7 +327,9 @@
     }
 
     if (msg.type === "error") {
+      state.thinking = false;
       $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
+      $("search-state").textContent = "引擎错误";
       appendLog("[ERROR] " + msg.error);
       showToast(msg.error);
       return;
@@ -445,7 +463,7 @@
 
     if (msg.type === "info") {
       if (msg.seq !== state.seq) return;
-      parseInfoLine(msg.line);
+      parseInfoLine(msg.line, msg.stmIsBlack);
       scheduleAnalysisRender();
       return;
     }
@@ -508,7 +526,7 @@
     state.policyList = out;
   }
 
-  function parseInfoLine(line) {
+  function parseInfoLine(line, msgStmIsBlack) {
     const ws = line.trim().split(/\s+/);
     const pvIdx = ws.indexOf("pv");
     const limit = pvIdx >= 0 ? pvIdx : ws.length;
@@ -556,7 +574,7 @@
           state.pvMap.delete(r);
         }
       }
-      const stmIsBlack = state.searchStmIsBlack;
+      const stmIsBlack = typeof msgStmIsBlack === "boolean" ? msgStmIsBlack : state.searchStmIsBlack;
       state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack });
       if (multipv === 1) {
         for (const r of state.pvMap.keys()) {
@@ -973,7 +991,8 @@
     const diagEl = $("diag-runtime");
     if (!diagEl || !state.engineReady) return;
     const ramText = state.deviceMemory ? `${state.deviceMemory}GB` : "?";
-    diagEl.textContent = `${state.variant} | ${state.isa} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}`;
+    const verText = ASSET_VERSION ? ` | v=${ASSET_VERSION}` : "";
+    diagEl.textContent = `${state.variant} | ${state.isa} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}${verText}`;
   }
 
   function renderThreadControls() {
@@ -1228,8 +1247,9 @@
 
     syncUrlHash();
     if (fromAi && state.mode === "ai-vs-ai" && !detectFiveInARow(currentMoves())) {
-      // Drop the previous ply's PV/ghosts immediately before rendering the new ply;
-      // renderEvalBar smoothly holds state.lastAiEval (black-perspective) across the 120ms gap.
+      // Advance seq immediately so no stray message from the finished search can land during the 120ms gap,
+      // and drop the previous ply's PV/ghosts before rendering the new ply while holding state.lastAiEval.
+      state.seq += 1;
       clearTransientAnalysis();
       renderAll();
       state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);

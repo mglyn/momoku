@@ -19,33 +19,22 @@
 #include "nnue.h"
 #include "protocol/uci.h"
 
-#include <cstdlib>
-#include <cstring>
 #include <emscripten.h>
 #include <memory>
 #include <string>
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <deque>
+#include <emscripten/threading.h>
+#include <mutex>
+#endif
 
 namespace {
 
 std::unique_ptr<UciSession> gSession;
 
-void emit_to_js(const std::string& line) {
+void deliver_line_js(const std::string& line) {
 	// clang-format off
-#ifdef __EMSCRIPTEN_PTHREADS__
-	char* copy = static_cast<char*>(std::malloc(line.size() + 1));
-	if (!copy)
-		return;
-	std::memcpy(copy, line.c_str(), line.size() + 1);
-	MAIN_THREAD_ASYNC_EM_ASM(
-		{
-			const text = UTF8ToString($0);
-			_free($0);
-			if (typeof Module !== 'undefined' && typeof Module.onLine === 'function') {
-				Module.onLine(text);
-			}
-		},
-		copy);
-#else
 	EM_ASM(
 		{
 			const text = UTF8ToString($0);
@@ -54,8 +43,78 @@ void emit_to_js(const std::string& line) {
 			}
 		},
 		line.c_str());
-#endif
 	// clang-format on
+}
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+std::mutex gLineQueueMutex;
+std::deque<std::string> gLineQueue;
+bool gFlushScheduled = false;
+bool gDrainingLines = false;
+
+void drain_lines_on_main_thread() {
+	if (!emscripten_is_main_runtime_thread() || gDrainingLines)
+		return;
+	struct DrainGuard {
+		bool& flag;
+		explicit DrainGuard(bool& f) : flag(f) {
+			flag = true;
+		}
+		~DrainGuard() {
+			flag = false;
+		}
+	} guard(gDrainingLines);
+
+	while (true) {
+		std::deque<std::string> batch;
+		{
+			std::lock_guard<std::mutex> lock(gLineQueueMutex);
+			if (gLineQueue.empty()) {
+				gFlushScheduled = false;
+				return;
+			}
+			batch.swap(gLineQueue);
+		}
+		for (const std::string& text : batch) {
+			deliver_line_js(text);
+		}
+	}
+}
+#endif
+
+void emit_to_js(const std::string& line) {
+#ifdef __EMSCRIPTEN_PTHREADS__
+	if (emscripten_is_main_runtime_thread()) {
+		// Preserve strict FIFO ordering with any previously queued pthread output,
+		// then deliver synchronous main-thread replies (uciok/readyok/eval/policy) directly.
+		drain_lines_on_main_thread();
+		deliver_line_js(line);
+		return;
+	}
+
+	bool shouldNotify = false;
+	{
+		std::lock_guard<std::mutex> lock(gLineQueueMutex);
+		gLineQueue.push_back(line);
+		if (!gFlushScheduled) {
+			gFlushScheduled = true;
+			shouldNotify = true;
+		}
+	}
+	if (shouldNotify) {
+		// Coalesce bursts (e.g. rapid proven-loss depths 1..199) into a single
+		// async mailbox wakeup; JS also polls momoku_drain_lines() as a WebKit fallback.
+		// clang-format off
+		MAIN_THREAD_ASYNC_EM_ASM({
+			if (typeof Module !== 'undefined' && typeof Module._momoku_drain_lines === 'function') {
+				Module._momoku_drain_lines();
+			}
+		});
+		// clang-format on
+	}
+#else
+	deliver_line_js(line);
+#endif
 }
 
 constexpr size_t WASM_MAX_HASH_MB = 512;
@@ -114,6 +173,13 @@ const char* momoku_isa() {
 EMSCRIPTEN_KEEPALIVE
 int momoku_hash_mb() {
 	return static_cast<int>(ensure_session().hash_size_mb());
+}
+
+EMSCRIPTEN_KEEPALIVE
+void momoku_drain_lines() {
+#ifdef __EMSCRIPTEN_PTHREADS__
+	drain_lines_on_main_thread();
+#endif
 }
 
 } // extern "C"

@@ -78,6 +78,8 @@ async function main() {
   mod.ccall("momoku_init", null, [], []);
   const hasPthreads = mod.ccall("momoku_has_pthreads", "number", [], []);
   const isa = mod.ccall("momoku_isa", "string", [], []);
+  assert(typeof mod._momoku_drain_lines === "function", "missing exported _momoku_drain_lines");
+  mod._momoku_drain_lines();
   console.log(`Loaded ${path.basename(modulePath)}: isa="${isa}", pthreads=${hasPthreads}`);
 
   const send = (cmd) => mod.ccall("momoku_command", null, ["string"], [cmd]);
@@ -168,6 +170,24 @@ async function main() {
     const bmStop = await bmStopP;
     assert(!bmStop.endsWith("none"), `unexpected bestmove after stop: ${bmStop}`);
     console.log(`Pthreads Threads=2 + go infinite + stop OK: ${bmStop}`);
+
+    // Regression test for rapid 199-depth proven-loss info bursts (coalesced queue + drain):
+    // Black threatens open three + jump three (L5 for White), so MultiPV=1 blasts through D=1..199 in ms.
+    send("setoption name MultiPV value 1");
+    const readyBurst = waitFor((l) => l === "readyok", "readyok before burst");
+    send("isready");
+    await readyBurst;
+    send(
+      "position startpos moves 7,7 9,7 8,5 8,4 6,6 9,5 10,6 9,6 9,4 7,6 9,8 8,8 6,9 8,9 8,10 5,10 4,7 6,7 5,8 3,6 4,8 7,8 5,6 9,10 10,11 11,4 3,8 10,5 8,7"
+    );
+    const burstStart = lines.length;
+    const bmBurstP = waitFor((l) => l.startsWith("bestmove "), "bestmove after proven-loss burst", 15000);
+    send("go movetime 500");
+    const bmBurst = await bmBurstP;
+    assert(!bmBurst.endsWith("none"), `unexpected burst bestmove: ${bmBurst}`);
+    const burstInfos = lines.slice(burstStart).filter((l) => l.startsWith("info depth "));
+    assert(burstInfos.length >= 5, `expected multiple info lines during burst, got ${burstInfos.length}`);
+    console.log(`Pthreads proven-loss burst OK: ${bmBurst} (${burstInfos.length} info lines)`);
   }
 
   console.log("ALL WASM SMOKE CHECKS PASSED");

@@ -17,8 +17,15 @@ if (typeof window === "undefined") {
       return;
     }
 
+    // Always revalidate HTML navigations (ETag / 304) so mobile Safari never stays pinned
+    // to a stale index.html referencing an older cache-busted app.js after a Pages deploy.
+    const fetchPromise =
+      req.mode === "navigate"
+        ? fetch(req.url, { cache: "no-cache", credentials: "same-origin" }).catch(() => fetch(req))
+        : fetch(req);
+
     event.respondWith(
-      fetch(req)
+      fetchPromise
         .then((response) => {
           if (response.status === 0) return response;
           const headers = new Headers(response.headers);
