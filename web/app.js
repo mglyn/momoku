@@ -234,7 +234,9 @@
 
     // Live analysis output for current seq
     seq: 0,
-    pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv: [[x,y]...] }
+    searchStmIsBlack: true, // side-to-move captured when current search seq started
+    lastAiEval: null,       // { blackCp, dPct } held across 120ms inter-move gap in ai-vs-ai
+    pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack }
     hoverPvMove: null,     // temporary hover preview ("x,y") on pointer devices
     pinnedPvMove: null,    // click-toggled PV continuation preview ("x,y") on board
     pvFrozen: false,       // freezes PV table row updates while pointer hovers/presses over #pv-tbody
@@ -554,13 +556,21 @@
           state.pvMap.delete(r);
         }
       }
-      state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv });
+      const stmIsBlack = state.searchStmIsBlack;
+      state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack });
       if (multipv === 1) {
         for (const r of state.pvMap.keys()) {
           if (r > state.multiPV) state.pvMap.delete(r);
         }
-        const blackCp = isBlackTurn() ? score : -score;
+        const blackCp = stmIsBlack ? score : -score;
         state.scoresByKey.set(movesKey(currentMoves()), blackCp);
+        if (state.mode === "ai-vs-ai") {
+          const dPct =
+            state.evalInfo && Math.abs(score) < MATE_THRESHOLD && state.evalInfo.d > 0
+              ? Math.min(35, state.evalInfo.d / 10)
+              : 0;
+          state.lastAiEval = { blackCp, dPct };
+        }
       }
     }
   }
@@ -1139,6 +1149,7 @@
     if (!state.engineReady) return;
 
     state.seq += 1;
+    state.searchStmIsBlack = isBlackTurn();
     clearTransientAnalysis();
     const moves = currentMoves();
     const rawMoves = moves.map(([x, y]) => toRawCoord(x, y));
@@ -1217,9 +1228,13 @@
 
     syncUrlHash();
     if (fromAi && state.mode === "ai-vs-ai" && !detectFiveInARow(currentMoves())) {
+      // Drop the previous ply's PV/ghosts immediately before rendering the new ply;
+      // renderEvalBar smoothly holds state.lastAiEval (black-perspective) across the 120ms gap.
+      clearTransientAnalysis();
       renderAll();
       state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);
     } else {
+      if (!fromAi) state.lastAiEval = null;
       triggerEngineForPosition();
     }
   }
@@ -1229,6 +1244,7 @@
     const nextPly = Math.max(0, Math.min(line.length, target));
     if (nextPly === state.ply) return;
     state.ply = nextPly;
+    state.lastAiEval = null;
     syncUrlHash();
     triggerEngineForPosition();
   }
@@ -1245,6 +1261,7 @@
     state.branchMoves = null;
     state.branchOrigin = 0;
     state.ply = state.mainMoves.length;
+    state.lastAiEval = null;
     syncUrlHash();
     triggerEngineForPosition();
   }
@@ -1256,6 +1273,7 @@
     state.branchOrigin = 0;
     state.ply = 0;
     state.scoresByKey.clear();
+    state.lastAiEval = null;
     syncUrlHash();
     if (state.engineReady) {
       worker.postMessage({ type: "newGame", seq: ++state.seq });
@@ -1268,6 +1286,7 @@
 
   function setMode(mode, startAnalyzing = false) {
     state.mode = mode;
+    if (mode !== "ai-vs-ai") state.lastAiEval = null;
     if (mode === "analyze" && startAnalyzing) {
       state.analyzing = true;
     }
@@ -1499,6 +1518,8 @@
   function renderEvalBar() {
     const pv1 = state.pvMap.get(1);
     const hasSearchScore = Boolean(pv1 && pv1.score != null);
+    const fallbackEval = !hasSearchScore && state.mode === "ai-vs-ai" ? state.lastAiEval : null;
+    const hasEval = hasSearchScore || Boolean(fallbackEval);
     const showEval = (state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai";
     const wrap = $("eval-bar-wrap");
     if (wrap) {
@@ -1513,40 +1534,46 @@
       return;
     }
 
-    const stmIsBlack = isBlackTurn();
     let bPct = 50;
     let dPct = 0;
     let wPct = 50;
-    let displayCp = null;
+    let blackCp = null;
 
     if (hasSearchScore) {
-      displayCp = pv1.score;
-      const stmWin = cpToWinPct(pv1.score);
+      const stmIsBlack = pv1.stmIsBlack ?? isBlackTurn();
+      blackCp = stmIsBlack ? pv1.score : -pv1.score;
+      const bWinRaw = cpToWinPct(blackCp);
       if (state.evalInfo && Math.abs(pv1.score) < MATE_THRESHOLD && state.evalInfo.d > 0) {
         // Blend static draw estimate with search score smoothly.
         dPct = Math.min(35, state.evalInfo.d / 10);
         const rem = 100 - dPct;
-        const bWin = (stmIsBlack ? stmWin : 100 - stmWin) * (rem / 100);
-        bPct = bWin;
-        wPct = Math.max(0, rem - bWin);
+        bPct = bWinRaw * (rem / 100);
+        wPct = Math.max(0, rem - bPct);
       } else {
-        bPct = stmIsBlack ? stmWin : 100 - stmWin;
+        bPct = bWinRaw;
         wPct = 100 - bPct;
       }
+    } else if (fallbackEval) {
+      blackCp = fallbackEval.blackCp;
+      dPct = fallbackEval.dPct || 0;
+      const bWinRaw = cpToWinPct(blackCp);
+      const rem = 100 - dPct;
+      bPct = bWinRaw * (rem / 100);
+      wPct = Math.max(0, rem - bPct);
     }
 
     $("bar-b").style.width = `${bPct.toFixed(1)}%`;
     $("bar-d").style.width = `${dPct.toFixed(1)}%`;
     $("bar-w").style.width = `${wPct.toFixed(1)}%`;
-    $("wdl-black").textContent = hasSearchScore ? `${(bPct + dPct / 2).toFixed(1)}%` : "—";
-    $("wdl-white").textContent = hasSearchScore ? `${(wPct + dPct / 2).toFixed(1)}%` : "—";
+    $("wdl-black").textContent = hasEval ? `${(bPct + dPct / 2).toFixed(1)}%` : "—";
+    $("wdl-white").textContent = hasEval ? `${(wPct + dPct / 2).toFixed(1)}%` : "—";
 
     const scoreEl = $("eval-score");
-    scoreEl.textContent = displayCp == null ? "—" : formatScoreLong(displayCp, stmIsBlack);
-    const blackCp = displayCp == null ? 0 : stmIsBlack ? displayCp : -displayCp;
+    scoreEl.textContent = blackCp == null ? "—" : formatScoreLong(blackCp, true);
+    const clsCp = blackCp == null ? 0 : blackCp;
     scoreEl.className =
       "eval-score" +
-      (blackCp >= MATE_THRESHOLD ? " win" : blackCp <= -MATE_THRESHOLD ? " loss" : blackCp < -20 ? " neg" : "");
+      (clsCp >= MATE_THRESHOLD ? " win" : clsCp <= -MATE_THRESHOLD ? " loss" : clsCp < -20 ? " neg" : "");
   }
 
   function createPvRowElement() {
@@ -1866,6 +1893,7 @@
     state.branchOrigin = 0;
     state.ply = parsed.length;
     state.scoresByKey.clear();
+    state.lastAiEval = null;
     syncUrlHash();
     showToast(`已导入 ${parsed.length} 手棋谱`);
     triggerEngineForPosition();
@@ -1896,6 +1924,7 @@
     $("btn-branch-back").onclick = () => {
       state.branchMoves = null;
       state.ply = Math.min(state.ply, state.mainMoves.length);
+      state.lastAiEval = null;
       syncUrlHash();
       triggerEngineForPosition();
     };
