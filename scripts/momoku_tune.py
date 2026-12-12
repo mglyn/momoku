@@ -1424,6 +1424,9 @@ def detect_game_anomalies(
         bound = entry.get("bound")
         depth = entry.get("depth")
         depth_int = int(depth) if isinstance(depth, int) and not isinstance(depth, bool) else None
+        nodes = entry.get("nodes")
+        nodes_int = int(nodes) if isinstance(nodes, int) and not isinstance(nodes, bool) else None
+        is_forced_instant = (depth_int is not None and depth_int <= 1) or (nodes_int is not None and nodes_int == 0)
         clock = entry.get("clock")
         if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < low_clock_ms:
             prev_mc = min_clock.get(side)
@@ -1492,7 +1495,7 @@ def detect_game_anomalies(
                     }
             # 3. eval_cliff: sharp non-mate reversal across zero (>= 1000 cp).
             elif (
-                (depth_int is None or depth_int >= 2)
+                not is_forced_instant
                 and abs(p_score) < MATE_SCORE_THRESHOLD
                 and abs(score) < MATE_SCORE_THRESHOLD
                 and not _is_upper_bound(p_bound)
@@ -1526,9 +1529,10 @@ def detect_game_anomalies(
                 exp_ply = ply + max(0, 32000 - score)
                 if prev_ew is None or exp_ply < prev_ew[0] + max(0, 32000 - prev_ew[2]):
                     exact_win[side] = (ply, move_str, score, depth_int)
-        # Do not let a depth<=1 singleForcedMove shallow static eval overwrite the last real
-        # search baseline: if the side later drops to mated, trace back to the last real choice.
-        if depth_int is None or depth_int >= 2:
+        # Do not let a singleForcedMove instant reply (depth<=1 static eval or nodes==0 warm-TT
+        # reuse) overwrite the last real search baseline: if the side later drops to mated, trace
+        # back to the last real choice so move attribution and effective mate distance stay accurate.
+        if not is_forced_instant:
             prev_entry[side] = (ply, move_str, score, bound, depth_int)
 
     # 4. phantom_win: exact winning mate declared, yet game did not end in a win for that side.

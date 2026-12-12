@@ -703,6 +703,54 @@ class TestMomokuTune(unittest.TestCase):
         }
         self.assertEqual(mt.detect_game_anomalies(g_vcf_equal_two_skipped), [])
 
+        # Warm-TT singleForcedMove (PR #83: depth >= 2, nodes == 0) must also NOT overwrite prev_entry:
+        # reproduces stc-1712-opengen-7ply (ply 69 mv 10,10 -> ply 71 forced 13,9 d=18 nodes=0 -> ply 73 -M11),
+        # attributing the blunder to the real choice (ply 1, 10,10) with effective distance 11+2=13 (warn).
+        g_warm_tt_forced = {
+            "opening_plies": 0,
+            "plies": 5,
+            "winner": "white",
+            "end": "five",
+            "moves": ["10,10", "10,9", "13,9", "12,7", "7,3"],
+            "search": [
+                {"depth": 21, "nodes": 21421, "score": 0, "bound": None},
+                {"depth": 14, "nodes": 12834, "score": 31986, "bound": None},
+                {"depth": 18, "nodes": 0, "score": 0, "bound": None},  # warm-TT forced single move
+                {"depth": 12, "nodes": 4467, "score": 31988, "bound": None},
+                {"depth": 116, "nodes": 78203, "score": -31989, "bound": None},
+            ],
+        }
+        evs_warm_forced = mt.detect_game_anomalies(g_warm_tt_forced)
+        self.assertEqual([(e["kind"], e["severity"]) for e in evs_warm_forced], [("deep_blunder_to_mate", "warn")])
+        self.assertEqual((evs_warm_forced[0]["prev_ply"], evs_warm_forced[0]["ply"], evs_warm_forced[0]["move"]), (1, 5, "10,10"))
+
+        # A warm-TT forced move (nodes == 0) that itself sees a short mate MUST still fire against the prior choice,
+        # while a non-mate warm-TT forced move must NOT trigger a spurious eval_cliff.
+        g_warm_tt_forced_mated = dict(g_warm_tt_forced, search=[
+            {"depth": 21, "nodes": 20000, "score": 400, "bound": None},
+            {"depth": 14, "nodes": 12000, "score": 31994, "bound": None},
+            {"depth": 18, "nodes": 0, "score": -31995, "bound": None},
+            {"depth": 12, "nodes": 5000, "score": 31996, "bound": None},
+            {"depth": 10, "nodes": 1000, "score": -31997, "bound": None},
+        ])
+        evs_wfm = mt.detect_game_anomalies(g_warm_tt_forced_mated)
+        self.assertEqual([(e["kind"], e["severity"]) for e in evs_wfm], [("blunder_to_mate", "high")])
+        self.assertEqual((evs_wfm[0]["prev_ply"], evs_wfm[0]["ply"], evs_wfm[0]["move"]), (1, 3, "10,10"))
+
+        g_warm_tt_forced_cliff = {
+            "opening_plies": 0,
+            "plies": 3,
+            "winner": "white",
+            "end": "five",
+            "moves": ["10,10", "10,9", "13,9"],
+            "search": [
+                {"depth": 21, "nodes": 20000, "score": 400, "bound": None},
+                {"depth": 14, "nodes": 12000, "score": 600, "bound": None},
+                {"depth": 18, "nodes": 0, "score": -800, "bound": None},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_warm_tt_forced_cliff), [])
+
         # 3c. An earlier deep VCT warn must NOT swallow a subsequent high short-mate blunder on the same side,
         #     whereas an earlier high blunder stays high and a second warn does not overwrite the first warn.
         g_warn_then_high = {
