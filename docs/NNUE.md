@@ -112,6 +112,7 @@ src/nnue/backends/backend_scalar.cpp  # 纯 C++20 参考后端 + 跨后端单测
 src/nnue/backends/backend_sse41.cpp   # x86-64 原生 SSSE3/SSE4.1 后端（128-bit XMM）
 src/nnue/backends/backend_avx2.cpp    # x86-64 原生 AVX2/FMA/AVX-VNNI/AVX-VNNI-INT8 后端（256-bit YMM）
 src/nnue/backends/backend_avx512.cpp  # x86-64 原生 AVX-512 F/BW/DQ/VNNI/VL 后端（512-bit ZMM）
+src/nnue/backends/backend_wasm.cpp    # WebAssembly 原生 SIMD128 & Relaxed SIMD 后端（128-bit v128）
 ```
 
 ### 2. 已落地的核心性能优化机制
