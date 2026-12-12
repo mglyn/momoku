@@ -274,12 +274,23 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 	constexpr size_t MAX_COMPLETE_PV_LEN = 64;
 	Position pos(rootPos);
 
+	bool inForcedMateTail = false;
 	size_t validLen = 0;
 	for (Square sq : pv) {
 		if (!sq.is_ok() || pos.notin(sq) || pos[sq] != Empty || pos.full())
-			break;
+			return;
 		const Piece us = pos.side_to_move();
-		const bool winsNow = pos.type(us, sq) == T5;
+		const Piece op = ~us;
+		const StateInfo& st = pos.st();
+		const FType ft = pos.type(us, sq);
+		const bool winsNow = ft == T5;
+		if (!winsNow) {
+			if (st.cntT[T5][op] > 1)
+				inForcedMateTail = true;
+			else if (st.cntT[T5][op] == 0 && (ft == TH4 || ((ft == T4H3 || ft == TDH3) && !st.cntT[T4][op] &&
+															!st.cntT[T4H3][op] && !st.cntT[TH4][op])))
+				inForcedMateTail = true;
+		}
 		pos.make_move(sq);
 		++validLen;
 		if (winsNow) {
@@ -287,9 +298,6 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			return;
 		}
 	}
-	if (validLen == 0)
-		return;
-	pv.resize(validLen);
 
 	auto findSquareOfType = [&](Piece side, FType target) -> Square {
 		const int sz = pos.gameSize();
@@ -320,7 +328,6 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		return true;
 	};
 
-	bool inForcedMateTail = false;
 	while (!pos.full() && pv.size() < MAX_COMPLETE_PV_LEN) {
 		const Piece us = pos.side_to_move();
 		const Piece op = ~us;
@@ -330,8 +337,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		if (st.cntT[T5][us] > 0) {
 			next = findSquareOfType(us, T5);
 		} else if (st.cntT[T5][op] > 0) {
-			const auto [ttHit, ttData, ttWriter] = tt.probe(pos.key());
-			(void)ttWriter;
+			const auto [ttHit, ttData] = tt.probe_readonly(pos.key());
 			if (ttHit && isLegalTtMove(ttData.move))
 				next = ttData.move;
 			else if (st.cntT[T5][op] == 1 && st.move != Square::NONE && !pos.notin(st.T5Square) &&
@@ -349,8 +355,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			next = st.cntT[T4H3][us] > 0 ? findSquareOfType(us, T4H3) : findSquareOfType(us, TDH3);
 			inForcedMateTail = true;
 		} else {
-			const auto [ttHit, ttData, ttWriter] = tt.probe(pos.key());
-			(void)ttWriter;
+			const auto [ttHit, ttData] = tt.probe_readonly(pos.key());
 			if (ttHit && isLegalTtMove(ttData.move)) {
 				next = ttData.move;
 			} else if (st.cntT[TH4][op] > 0 && (inForcedMateTail || (st.cntT[TH4][op] >= 3 && !st.cntT[T4][us] &&
@@ -553,14 +558,17 @@ void Worker::start_searching() {
 	// Send again PV info if we have a new best thread, or if the main thread rolled back
 	// an incomplete iteration's unproven loss to the last completed depth (republish only
 	// the restored primary PV line so untouched completed MultiPV lines keep their depth).
-	if (bestThread != this) {
-		if (!bestThread->rootMoves.empty() && bestThread->rootMoves[0].score != -VALUE_INFINITE)
-			complete_pv_from_tt(bestThread->rootPos, tt, bestThread->rootMoves[0].pv);
+	if (bestThread != this)
 		main_manager()->pv(*bestThread, threads, tt,
 						   std::max<Depth>(1, bestThread->completedDepth.load(std::memory_order_relaxed)));
-	} else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
-			   rootMoves[0].score != -VALUE_INFINITE)
+	else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
+			 rootMoves[0].score != -VALUE_INFINITE)
 		main_manager()->pv(*this, threads, tt, completedDepth.load(std::memory_order_relaxed), 1);
+
+	// Complete the winning thread's final PV only after get_best_thread() has already selected
+	// bestThread using raw search PV lengths, so final bestmove PV matches the last published info PV.
+	if (hasScoredRootMove)
+		complete_pv_from_tt(bestThread->rootPos, tt, bestThread->rootMoves[0].pv);
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
 		if (Opening::shouldSwap1(rootPos, bestThread->completedDepth.load(std::memory_order_relaxed),
@@ -711,10 +719,8 @@ void Worker::iterative_deepening() {
 				}
 
 				// When failing high/low give some update before a re-search.
-				if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta)) {
-					complete_pv_from_tt(rootPos, tt, rootMoves[0].pv);
+				if (mainThread && multiPV == 1 && (bestValue <= alpha || bestValue >= beta))
 					main_manager()->pv(*this, threads, tt, rootDepth);
-				}
 
 				// In case of failing low/high increase aspiration window and re-search,
 				// otherwise exit the loop.
@@ -734,10 +740,6 @@ void Worker::iterative_deepening() {
 
 				assert(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
 			}
-
-			if (mainThread && rootMoves[pvIdx].score != -VALUE_INFINITE &&
-				!(threads.stop && is_loss(rootMoves[pvIdx].score)))
-				complete_pv_from_tt(rootPos, tt, rootMoves[pvIdx].pv);
 
 			// Sort the PV lines searched so far and publish a protocol update
 			std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
@@ -1581,7 +1583,7 @@ void SearchManager::check_time(Worker& worker) {
 	}
 }
 
-void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable&, Depth depth,
+void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable& tt, Depth depth,
 					   size_t maxMultiPV) const {
 
 	const auto nodes = threads.nodes_searched();
@@ -1621,6 +1623,7 @@ void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const Tr
 		info.nodes = nodes;
 		info.nps = nodes * 1000 / time;
 		info.pv = rootMoves[i].pv;
+		complete_pv_from_tt(worker.rootPos, tt, info.pv);
 
 		updates.onUpdateFull(info);
 	}

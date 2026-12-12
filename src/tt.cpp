@@ -268,6 +268,17 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 			TTWriter(replacement)};
 }
 
+std::pair<bool, TTData> TranspositionTable::probe_readonly(Key key) const {
+	const TTEntry* const entries = first_entry(key);
+	const uint32_t key32 = uint32_t(key);
+	for (int slot = 0; slot < TT_BUCKET_ENTRIES; ++slot) {
+		const TTEntrySnapshot snapshot = entries[slot].load();
+		if (snapshot.occupied() && snapshot.key() == key32)
+			return {true, snapshot.read()};
+	}
+	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, DEPTH_ENTRY_OFFSET, BOUND_NONE, false}};
+}
+
 TTEntry* TranspositionTable::first_entry(Key key) const {
 	return table[mulhi64(key, bucketCount)].entry;
 }

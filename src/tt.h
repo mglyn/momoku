@@ -23,6 +23,7 @@
 #include "threads.h"
 
 #include <atomic>
+#include <utility>
 
 struct TTEntry;
 struct TTBucket;
@@ -69,6 +70,7 @@ class TranspositionTable {
 	void new_search();
 	uint8_t generation() const;
 	std::tuple<bool, TTData, TTWriter> probe(Key key) const;
+	std::pair<bool, TTData> probe_readonly(Key key) const;
 };
 
 #endif

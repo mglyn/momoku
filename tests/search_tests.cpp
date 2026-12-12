@@ -340,6 +340,103 @@ class EngineTestAccess {
 		return selected;
 	}
 
+	struct PublishedThreadSelection {
+		size_t publishedPvLen = 0;
+		size_t rawMainPvLen = 0;
+		size_t selectedThreadId = 0;
+	};
+
+	static PublishedThreadSelection publish_and_select_best_thread(Engine& engine, const std::vector<Square>& moves,
+																   const RootMove& mainRm, Depth mainDepth,
+																   const RootMove& helperRm, Depth helperDepth) {
+		engine.set_options("Threads", 2);
+		engine.search_clear();
+		PublishedThreadSelection out{};
+		auto prevCallback = std::move(engine.updateContext.onUpdateFull);
+		engine.set_on_update_full([&](const InfoFull& info) { out.publishedPvLen = info.pv.size(); });
+		engine.threads.run_on_thread(0, [&] {
+			Position pos(RULE_BOARD_SIZE, !Nnue::enabled());
+			for (Square sq : moves)
+				pos.make_move(sq);
+
+			auto it = engine.threads.begin();
+			Worker* w0 = (*it)->worker.get();
+			++it;
+			Worker* w1 = (*it)->worker.get();
+			w0->rootPos = pos;
+			w0->pvIdx = 0;
+			w0->rootMoves.assign(1, mainRm);
+			w0->completedDepth = mainDepth;
+			w1->rootPos = pos;
+			w1->pvIdx = 0;
+			w1->rootMoves.assign(1, helperRm);
+			w1->completedDepth = helperDepth;
+
+			w0->main_manager()->pv(*w0, engine.threads, engine.tt, mainDepth);
+			out.rawMainPvLen = w0->rootMoves[0].pv.size();
+			out.selectedThreadId = engine.threads.get_best_thread()->id();
+		});
+		engine.threads.wait_on_thread(0);
+		engine.updateContext.onUpdateFull = std::move(prevCallback);
+		engine.set_options("Threads", 1);
+		return out;
+	}
+
+	struct ReadonlyProbeResult {
+		bool placedInSample = false;
+		int hashfullAfterNewSearch = -1;
+		bool roHit = false;
+		Square roMove = Square::NONE;
+		Value roValue = VALUE_NONE;
+		int hashfullAfterReadonly = -1;
+		bool rwHit = false;
+		int hashfullAfterMutating = -1;
+	};
+
+	static ReadonlyProbeResult check_probe_readonly_generation(Engine& engine) {
+		engine.search_clear();
+		TranspositionTable& tt = engine.tt;
+		ReadonlyProbeResult res{};
+		std::vector<Key> sampledKeys;
+		const uint8_t oldGen = tt.generation();
+		for (uint64_t k = 1; k < 1000000; ++k) {
+			auto [hit, data, writer] = tt.probe(k);
+			(void)hit;
+			(void)data;
+			writer.write(k, 42, true, BOUND_EXACT, 8, Square(7, 7), 42, oldGen);
+			sampledKeys.push_back(k);
+			if (tt.hashfull(0) > 0)
+				break;
+		}
+		if (tt.hashfull(0) == 0)
+			return res;
+		res.placedInSample = true;
+
+		tt.new_search();
+		res.hashfullAfterNewSearch = tt.hashfull(0);
+
+		res.roHit = true;
+		for (Key k : sampledKeys) {
+			const auto [roHit, roData] = tt.probe_readonly(k);
+			if (!roHit || roData.move != Square(7, 7) || roData.value != 42)
+				res.roHit = false;
+			res.roMove = roData.move;
+			res.roValue = roData.value;
+		}
+		res.hashfullAfterReadonly = tt.hashfull(0);
+
+		res.rwHit = true;
+		for (Key k : sampledKeys) {
+			const auto [rwHit, rwData, rwWriter] = tt.probe(k);
+			(void)rwData;
+			(void)rwWriter;
+			if (!rwHit)
+				res.rwHit = false;
+		}
+		res.hashfullAfterMutating = tt.hashfull(0);
+		return res;
+	}
+
 	static std::pair<Square, PreviousState>
 	run_unscored_aborted_start_searching(Engine& engine, const std::vector<Square>& moves, const RootMove& rootMove) {
 		engine.search_clear();
@@ -2109,6 +2206,52 @@ void test_pv_completion_across_forced_moves_and_tt(SearchHarness& harness) {
 	check_legal_bestmove(ownTDH3, tdh3Res, "pv_complete_tdh3");
 	check(tdh3Res.pv.size() == 5 && tdh3Res.lastInfoPv == tdh3Res.pv && ends_in_five(ownTDH3, tdh3Res.pv),
 		  "TDH3 forced win PV must complete all 5 plies through forced replies to five-in-a-row");
+
+	// 5. Double jump-three (TDH3 producing only 2 TH4 squares after 7,7) must also complete all 5 plies.
+	const std::vector<Square> jumpTDH3{
+		Square(5, 7), Square(0, 0),	 Square(8, 7), Square(14, 0),
+		Square(7, 5), Square(0, 14), Square(7, 8), Square(14, 14),
+	};
+	{
+		Position p(RULE_BOARD_SIZE);
+		play(p, jumpTDH3);
+		check(p.type(P1, Square(7, 7)) == TDH3 && p.st().cntT[T4][P2] == 0 && p.st().cntT[TH4][P1] == 0,
+			  "jumpTDH3 fixture must have unstoppable double jump-three TDH3");
+		p.make_move(Square(7, 7));
+		check(p.st().cntT[TH4][P1] == 2, "double jump-three after (7,7) must leave exactly 2 TH4 squares");
+	}
+	const SearchResult jumpTdh3Res = harness.run_depth(jumpTDH3, 10, true);
+	check_legal_bestmove(jumpTDH3, jumpTdh3Res, "pv_complete_jump_tdh3");
+	check(jumpTdh3Res.pv.size() == 5 && jumpTdh3Res.lastInfoPv == jumpTdh3Res.pv &&
+			  ends_in_five(jumpTDH3, jumpTdh3Res.pv),
+		  "double jump-three TDH3 forced win PV must complete all 5 plies to five-in-a-row");
+
+	// 6. Display-time PV completion must not mutate raw RootMove::pv or bias multi-thread get_best_thread().
+	{
+		RootMove mainRm(Square(6, 7));
+		mainRm.pv = {Square(6, 7)};
+		mainRm.score = mainRm.uciScore = mainRm.previousScore = mate_in(2);
+		RootMove helperRm(Square(6, 7));
+		helperRm.pv = {Square(6, 7), Square(2, 7)};
+		helperRm.score = helperRm.uciScore = helperRm.previousScore = mate_in(2);
+		const auto sel =
+			EngineTestAccess::publish_and_select_best_thread(harness.raw_engine(), ownTH4, mainRm, 6, helperRm, 6);
+		check(sel.publishedPvLen == 3, "published info PV must be completed to 3 plies for ownTH4");
+		check(sel.rawMainPvLen == 1, "publishing info PV must not mutate main thread's raw search PV");
+		check(sel.selectedThreadId == 1,
+			  "display PV completion must not alter get_best_thread() tie-breaking between threads");
+	}
+
+	// 7. Read-only TT probe used by PV completion must never refresh TT entry generation.
+	{
+		const auto ro = EngineTestAccess::check_probe_readonly_generation(harness.raw_engine());
+		check(ro.placedInSample, "failed to place TT entry in sampled hashfull buckets");
+		check(ro.hashfullAfterNewSearch == 0, "new_search must age previous-generation TT entries out of hashfull(0)");
+		check(ro.roHit && ro.roMove == Square(7, 7) && ro.roValue == 42,
+			  "probe_readonly must read stored TT entry accurately");
+		check(ro.hashfullAfterReadonly == 0, "probe_readonly must not refresh TT entry generation");
+		check(ro.rwHit && ro.hashfullAfterMutating > 0, "mutating probe should still refresh TT entry generation");
+	}
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {
