@@ -3287,6 +3287,110 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         filtered = mc.analyze_cluster_job_anomalies("sprt", {"base_ref": "base", "cand_ref": "cand"}, {}, noisy_rows)
         self.assertEqual((filtered["high_count"], filtered["warn_count"], filtered["game_events"]), (0, 0, []))
 
+        # 4c. Coordinator retro-reclassifies stored blunder_to_mate rows by effective mate distance:
+        #     - short mate (<= 12 eff plies) stays high blunder_to_mate
+        #     - deep VCT (> 12 eff plies, prev_cp >= 150 or eff <= 16) downgrades to warn deep_blunder_to_mate
+        #     - cross-turn equal-position mate exceeding 16 eff plies after skipped forced moves is dropped
+        legacy_blunder_rows = [
+            {
+                "task_idx": 0,
+                "matchup_id": 0,
+                "pair_idx": 495,
+                "opening_id": "op-short",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "a",
+                            "side": "black",
+                            "ply": 63,
+                            "prev_ply": 61,
+                            "prev_cp": 9,
+                            "cur_cp": -31989,
+                            "prev_depth": 31,
+                            "cur_depth": 41,
+                        },
+                    ]
+                },
+            },
+            {
+                "task_idx": 1,
+                "matchup_id": 0,
+                "pair_idx": 46,
+                "opening_id": "op-deep-vct",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "a",
+                            "side": "black",
+                            "ply": 19,
+                            "prev_ply": 17,
+                            "prev_cp": 745,
+                            "cur_cp": -31977,
+                            "prev_depth": 23,
+                            "cur_depth": 43,
+                        },
+                    ]
+                },
+            },
+            {
+                "task_idx": 2,
+                "matchup_id": 0,
+                "pair_idx": 211,
+                "opening_id": "op-skipped-forced",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "black",
+                            "ply": 69,
+                            "prev_ply": 65,
+                            "prev_cp": 11,
+                            "cur_cp": -31987,
+                            "prev_depth": 32,
+                            "cur_depth": 43,
+                        },
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "white",
+                            "ply": 71,
+                            "prev_ply": 65,
+                            "prev_cp": 11,
+                            "cur_cp": -31987,
+                            "prev_depth": 32,
+                            "cur_depth": 43,
+                        },
+                    ]
+                },
+            },
+        ]
+        reclassified = mc.analyze_cluster_job_anomalies(
+            "sprt", {"base_ref": "base", "cand_ref": "cand"}, {}, legacy_blunder_rows
+        )
+        self.assertEqual((reclassified["high_count"], reclassified["warn_count"]), (1, 1))
+        self.assertEqual(
+            [(w["code"], w["severity"], w["count"]) for w in reclassified["warnings"]],
+            [("blunder_to_mate", "high", 1), ("deep_blunder_to_mate", "warn", 2)],
+        )
+        self.assertEqual(
+            [(e["pair_idx"], e["kind"], e["severity"]) for e in reclassified["game_events"]],
+            [
+                (495, "blunder_to_mate", "high"),
+                (46, "deep_blunder_to_mate", "warn"),
+                (211, "deep_blunder_to_mate", "warn"),
+            ],
+        )
+
         # 5. Dashboard HTML contains anomaly warning UI & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn('id="job-warnings-card"', html)
