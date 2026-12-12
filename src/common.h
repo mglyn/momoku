@@ -66,7 +66,7 @@ constexpr int RULE_BOARD_SIZE = 15;
 constexpr int MAX_GAME_LENGTH = RULE_BOARD_SIZE;
 constexpr int MAX_MOVE = MAX_GAME_LENGTH * MAX_GAME_LENGTH + 1;
 
-constexpr int CAND_RANGE = 2;
+constexpr int CAND_RANGE = 3;
 
 using Depth = int;
 // Value is used as an alias for int, this is done to differentiate between a search
