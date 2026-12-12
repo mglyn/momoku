@@ -351,6 +351,7 @@ Square MovePicker::popBestMove(int16_t* outScore) {
 		std::swap(moveVals[best], moveVals[curIdx]);
 		std::swap(moveSqs[best], moveSqs[curIdx]);
 	}
+	curIsTop1 = hasPolicy && moveSqs[curIdx] == polTop1Sq;
 	if (outScore)
 		*outScore = moveVals[curIdx];
 	return moveSqs[curIdx++];
@@ -536,6 +537,22 @@ void MovePicker::extraScore() {
 	float nnueLogits[MAX_MOVE];
 	if (useNnuePolicy)
 		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
+	if (hasPolicy && count >= 1) {
+		float maxL = -1e9f, secL = -1e9f;
+		int maxIdx = 0;
+		for (int i = 0; i < count; ++i) {
+			const float v = nnueLogits[i];
+			if (v > maxL) {
+				secL = maxL;
+				maxL = v;
+				maxIdx = i;
+			} else if (v > secL) {
+				secL = v;
+			}
+		}
+		polTop1Sq = moveSqs[curIdx + maxIdx];
+		polTopGap = count >= 2 ? (maxL - secL) : 10.0f;
+	}
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;

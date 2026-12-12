@@ -977,6 +977,9 @@ moves_loop:
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
+		if (!rootNode && !opT5 && mp.hasPolicyScore() && mp.isPolicyTop1() && mp.policyTopGap() >= 3.0f &&
+			(PvNode || depth >= 8) && ss->ply < thisThread->rootDepth * 2)
+			newDepth = std::min<Depth>(newDepth + 1, MAX_PLY - 1);
 
 		// Step 14. Singular extensions & multi-cut pruning
 		if (!rootNode && depth >= 10 && move == ttData.move && excludedMove == Square::NONE && !opT5 && ttHit &&
@@ -1022,7 +1025,10 @@ moves_loop:
 		if (!PvNode || moveCount > 1) {
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
 			// re-search depth from the margin over bestValue and re-search only if deeper.
-			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
+			Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
+			if (!rootNode && !opT && mp.hasPolicyScore() && !mp.isPolicyTop1() && mp.policyTopGap() >= 3.0f &&
+				depth >= 4 && moveCount > 1 && newDepth > 1)
+				baseReduction += 2;
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = ss->moveFT[us] >= TH3;

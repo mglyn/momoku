@@ -67,6 +67,9 @@ class MovePicker {
 				  "Square must remain trivially default-constructible to avoid per-node zero-fill");
 	alignas(32) int16_t moveVals[MAX_MOVE];
 	Square moveSqs[MAX_MOVE];
+	float polTopGap = 0.0f;
+	Square polTop1Sq = Square::NONE;
+	bool curIsTop1 = false;
 
 	static int16_t clampMoveScore(int score) {
 		return static_cast<int16_t>(std::clamp(score, -30000, 30000));
@@ -97,6 +100,12 @@ class MovePicker {
 	}
 	int curMoveScore() const {
 		return curScore;
+	}
+	float policyTopGap() const {
+		return polTopGap;
+	}
+	bool isPolicyTop1() const {
+		return curIsTop1;
 	}
 };
 
