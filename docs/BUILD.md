@@ -66,6 +66,7 @@ AVX2 为 +2.69%、SSE4.1 为 −1.36%，后两组波动较大，不能宣称所�
 - 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的全量 PR 检查并跳过新检查。
 - 没有 `all-builds` 标签的 PR 不运行上述专项矩阵与 PR 阶段 WASM 检查；合入 `master` 的 `push` 不运行 `nnue.yml`，但仍按路径自动构建并部署 WASM / Pages。
 - Linux 仅在 runner 支持对应指令集时实际运行 SIMD 测试，否则明确记录 SKIPPED；Windows INT8 仅编译。
+- 在打开的 PR 下由维护者/协作者单独评论 `/ci`（配置在 `.github/workflows/ci-command.yml`），会自动关闭并重新打开该 PR，按最新 `master` 合并提交重新触发常规 CI；若 PR 带有 `all-builds` 标签，同时重新触发 NNUE 与 WASM 全量检查（需在仓库 Secrets 中配置仅含 `Pull requests: Read and write` 权限的 Fine-grained PAT `CI_TRIGGER_TOKEN`）。
 
 CI 不下载 NNUE 权重，本机完整验证需使用已有权重：
 
