@@ -1350,7 +1350,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
     confirmed_win: dict[str, tuple[int, str, int, int | None]] = {}
     exact_win: dict[str, tuple[int, str, int, int | None]] = {}
     had_mate_flip: dict[str, bool] = {"black": False, "white": False}
-    had_blunder_mate: dict[str, bool] = {"black": False, "white": False}
+    blunder_mate_event: dict[str, dict[str, Any]] = {}
     worst_cliff: dict[str, dict[str, Any]] = {}
     min_clock: dict[str, tuple[float, int, str]] = {}
     events: list[dict[str, Any]] = []
@@ -1403,10 +1403,13 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
         elif side in prev_entry and not had_mate_flip[side]:
             p_ply, p_move, p_score, p_bound, p_depth = prev_entry[side]
             # 2. blunder_to_mate / deep_blunder_to_mate: non-losing/winning -> suddenly mated.
+            #    Keep at most one event per side, but never let an earlier deep VCT warn
+            #    suppress a subsequent high-severity short-mate blunder.
+            prev_blunder = blunder_mate_event.get(side)
             blunder_cls = (
                 classify_blunder_to_mate(p_score, score, p_ply, ply)
                 if (
-                    not had_blunder_mate[side]
+                    (prev_blunder is None or prev_blunder["severity"] != "high")
                     and not _is_upper_bound(p_bound)
                     and not _is_lower_bound(bound)
                 )
@@ -1414,8 +1417,8 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
             )
             if blunder_cls is not None:
                 b_kind, b_sev = blunder_cls
-                events.append(
-                    {
+                if prev_blunder is None or b_sev == "high":
+                    blunder_mate_event[side] = {
                         "kind": b_kind,
                         "severity": b_sev,
                         "side": side,
@@ -1429,8 +1432,6 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                         "prev_depth": p_depth,
                         "cur_depth": depth_int,
                     }
-                )
-                had_blunder_mate[side] = True
             # 3. eval_cliff: sharp non-mate reversal across zero (>= 1000 cp).
             elif (
                 (depth_int is None or depth_int >= 2)
@@ -1497,6 +1498,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                 }
             )
 
+    events.extend(blunder_mate_event.values())
     events.extend(worst_cliff.values())
 
     # 5. low_clock: near-forfeit clock warning (actual forfeits are already hard INVALID faults).

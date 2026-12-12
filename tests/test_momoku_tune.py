@@ -703,6 +703,79 @@ class TestMomokuTune(unittest.TestCase):
         }
         self.assertEqual(mt.detect_game_anomalies(g_vcf_equal_two_skipped), [])
 
+        # 3c. An earlier deep VCT warn must NOT swallow a subsequent high short-mate blunder on the same side,
+        #     whereas an earlier high blunder stays high and a second warn does not overwrite the first warn.
+        g_warn_then_high = {
+            "opening_plies": 0,
+            "plies": 7,
+            "winner": "white",
+            "end": "five",
+            "moves": ["7,7", "8,8", "7,8", "8,7", "6,6", "9,9", "5,5"],
+            "search": [
+                {"depth": 20, "score": 200, "bound": None},
+                {"depth": 20, "score": 0, "bound": None},
+                {"depth": 35, "score": -31977, "bound": None},  # ply 3: deep_blunder_to_mate (-M23, warn)
+                {"depth": 20, "score": 0, "bound": None},
+                {"depth": 20, "score": 20, "bound": None},  # ply 5: opponent lets black recover
+                {"depth": 20, "score": 0, "bound": None},
+                {"depth": 30, "score": -31995, "bound": None},  # ply 7: short mate (-M5, high) must supersede warn
+            ],
+        }
+        evs_w2h = mt.detect_game_anomalies(g_warn_then_high)
+        self.assertEqual([(e["kind"], e["severity"]) for e in evs_w2h], [("blunder_to_mate", "high")])
+        self.assertEqual((evs_w2h[0]["prev_ply"], evs_w2h[0]["ply"], evs_w2h[0]["prev_cp"], evs_w2h[0]["cur_cp"]), (5, 7, 20, -31995))
+
+        # 3 games of (+200 -> -M23 -> +20 -> -M5) on cand must trigger blunder_to_mate AND asymmetric_blunders.
+        tr_w2h = mt.MatchAnomalyTracker(cand_label="cand", base_label="base")
+        g_quiet_ok = {
+            "opening_plies": 0,
+            "plies": 2,
+            "winner": "black",
+            "end": "five",
+            "moves": ["7,7", "8,8"],
+            "search": [{"depth": 14, "score": 50, "bound": None}, {"depth": 14, "score": -50, "bound": None}],
+        }
+        for i in range(3):
+            tr_w2h.add_pair(
+                {
+                    "pair_idx": i,
+                    "opening_id": f"op-{i}",
+                    "opening_moves": [],
+                    "game_cand_black": g_warn_then_high,
+                    "game_cand_white": g_quiet_ok,
+                }
+            )
+        w2h_codes = {w["code"]: w for w in tr_w2h.summarize()["warnings"]}
+        self.assertIn("blunder_to_mate", w2h_codes)
+        self.assertEqual(w2h_codes["blunder_to_mate"]["count"], 3)
+        self.assertIn("asymmetric_blunders", w2h_codes)
+
+        g_high_then_warn = dict(g_warn_then_high, search=[
+            {"depth": 20, "score": 200, "bound": None},
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 30, "score": -31995, "bound": None},  # ply 3: high
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 20, "score": 300, "bound": None},
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 35, "score": -31977, "bound": None},  # ply 7: warn must NOT overwrite earlier high
+        ])
+        evs_h2w = mt.detect_game_anomalies(g_high_then_warn)
+        self.assertEqual([(e["kind"], e["severity"]) for e in evs_h2w], [("blunder_to_mate", "high")])
+        self.assertEqual((evs_h2w[0]["prev_ply"], evs_h2w[0]["ply"]), (1, 3))
+
+        g_warn_then_warn = dict(g_warn_then_high, search=[
+            {"depth": 20, "score": 200, "bound": None},
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 35, "score": -31977, "bound": None},  # ply 3: first warn
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 20, "score": 300, "bound": None},
+            {"depth": 20, "score": 0, "bound": None},
+            {"depth": 35, "score": -31979, "bound": None},  # ply 7: second warn keeps first warn
+        ])
+        evs_w2w = mt.detect_game_anomalies(g_warn_then_warn)
+        self.assertEqual([(e["kind"], e["severity"]) for e in evs_w2w], [("deep_blunder_to_mate", "warn")])
+        self.assertEqual((evs_w2w[0]["prev_ply"], evs_w2w[0]["ply"]), (1, 3))
+
         # 4. eval_cliff + low_clock
         g_cliff = {
             "opening_plies": 0,
