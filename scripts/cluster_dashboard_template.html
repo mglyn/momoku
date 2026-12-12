@@ -591,7 +591,8 @@ function renderJobWarnings(job) {
   if (evs.length) {
     html += `<h3>异常对局定位（最近 / 最严重 ${Math.min(25, evs.length)} 起）</h3><div class="scroll-x scroll-y"><table><thead><tr><th>级别</th><th>类型</th><th>开局</th><th>对阵 / 触发方</th><th>手数 / 落子</th><th>分数跳变</th><th>复现</th></tr></thead><tbody>` +
       evs.slice(0, 25).map((e, idx) => {
-        const delta = e.kind === 'low_clock' ? `剩 ${e.clock_ms} ms`
+        const clkTxt = typeof e.clock_ms === 'number' ? e.clock_ms.toFixed(1) : e.clock_ms;
+        const delta = e.kind === 'low_clock' ? `剩 ${clkTxt} ms`
           : e.kind === 'phantom_win' ? `${fmtCp(e.prev_cp)} → 未胜(${esc(e.end || '?')})`
           : `${fmtCp(e.prev_cp)} → ${fmtCp(e.cur_cp)}`;
         const uciBtn = Array.isArray(e.moves) && e.moves.length

@@ -795,10 +795,13 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual(evs_cl[0]["swing_cp"], -1200)
         self.assertEqual(evs_cl[1]["clock_ms"], 120.5)
 
-        # 4b. TC-scaled low_clock threshold eliminates false positives on fast STC increment pacing
+        # 4b. TC-scaled low_clock threshold eliminates STC false positives AND catches LTC near-forfeits
+        #     (200 ms cap applies to pre-increment remaining time, not post-increment clock).
         self.assertAlmostEqual(mt.low_clock_threshold_ms((4610.0, 46.1)), 66.1, places=3)
         self.assertAlmostEqual(mt.low_clock_threshold_ms((10000.0, 100.0)), 120.0, places=3)
-        self.assertAlmostEqual(mt.low_clock_threshold_ms((27660.0, 276.6)), 200.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((27660.0, 276.6)), 331.92, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((60000.0, 600.0)), 720.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((300000.0, 3000.0)), 3200.0, places=3)
         self.assertAlmostEqual(mt.low_clock_threshold_ms((10000.0, 0.0)), 50.0, places=3)
         self.assertAlmostEqual(mt.low_clock_threshold_ms((60000.0, 0.0)), 200.0, places=3)
         self.assertAlmostEqual(mt.low_clock_threshold_ms(None), 200.0, places=3)
@@ -816,15 +819,42 @@ class TestMomokuTune(unittest.TestCase):
         }
         self.assertEqual(mt.detect_game_anomalies(g_stc_healthy_clk, tc_ms=(4610.0, 46.1)), [])
 
-        g_stc_danger_clk = dict(
+        # Critical boundary (P3): 66.08 < 66.1 must preserve raw precision (not round to 66.1) while formatting as 66.1 ms.
+        g_stc_boundary_clk = dict(
             g_stc_healthy_clk,
             search=[
-                {"depth": 20, "score": 10, "bound": None, "clock": 58.0},
+                {"depth": 20, "score": 10, "bound": None, "clock": 66.08},
                 {"depth": 20, "score": -10, "bound": None, "clock": 95.5},
             ],
         )
-        evs_stc_lc = mt.detect_game_anomalies(g_stc_danger_clk, tc_ms=(4610.0, 46.1))
-        self.assertEqual([(e["kind"], e["clock_ms"]) for e in evs_stc_lc], [("low_clock", 58.0)])
+        evs_stc_lc = mt.detect_game_anomalies(g_stc_boundary_clk, tc_ms=(4610.0, 46.1))
+        self.assertEqual([(e["kind"], e["clock_ms"]) for e in evs_stc_lc], [("low_clock", 66.08)])
+        self.assertIn("clock 66.1 ms", mt.format_anomaly_event(evs_stc_lc[0]))
+
+        # LTC near-forfeit (P2): 1 ms pre-inc -> 277.6 ms (scaled LTC) and 601.0 ms (unscaled LTC) MUST trigger,
+        # while healthy steady-state endgame clocks (360 ms / 770 ms) must NOT trigger.
+        g_ltc_scaled_danger = dict(
+            g_stc_healthy_clk,
+            search=[
+                {"depth": 24, "score": 10, "bound": None, "clock": 277.6},
+                {"depth": 24, "score": -10, "bound": None, "clock": 360.0},
+            ],
+        )
+        self.assertEqual(
+            [(e["kind"], e["side"], e["clock_ms"]) for e in mt.detect_game_anomalies(g_ltc_scaled_danger, tc_ms=(27660.0, 276.6))],
+            [("low_clock", "black", 277.6)],
+        )
+        g_ltc_unscaled_danger = dict(
+            g_stc_healthy_clk,
+            search=[
+                {"depth": 24, "score": 10, "bound": None, "clock": 601.0},
+                {"depth": 24, "score": -10, "bound": None, "clock": 770.0},
+            ],
+        )
+        self.assertEqual(
+            [(e["kind"], e["side"], e["clock_ms"]) for e in mt.detect_game_anomalies(g_ltc_unscaled_danger, tc_ms=(60000.0, 600.0))],
+            [("low_clock", "black", 601.0)],
+        )
 
         tr_stc_lc = mt.MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=(4610.0, 46.1))
         for i in range(3):
@@ -834,7 +864,7 @@ class TestMomokuTune(unittest.TestCase):
                     "opening_id": f"op-lc-{i}",
                     "opening_moves": [],
                     "game_cand_black": g_stc_healthy_clk,
-                    "game_cand_white": g_stc_danger_clk,
+                    "game_cand_white": g_stc_boundary_clk,
                 }
             )
         lc_warns = {w["code"]: w for w in tr_stc_lc.summarize()["warnings"]}

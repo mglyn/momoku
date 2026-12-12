@@ -3484,9 +3484,8 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             ],
         )
 
-        # 4d. Coordinator retro-filters legacy unscaled low_clock warnings on scaled STC jobs:
-        #     under 10+0.1 * 0.461 (threshold = 66.1 ms), 75.3 ms is healthy endgame pacing (dropped),
-        #     while 55.0 ms is genuinely near-forfeit (kept and reported with 66.1 ms threshold).
+        # 4d. Coordinator retro-filters legacy unscaled low_clock warnings on scaled STC jobs,
+        #     preserves unrounded boundary events (66.08 < 66.1), and keeps LTC near-forfeit alerts (277.6 < 331.9).
         stc_lc_cfg = {"base_ref": "base", "cand_ref": "cand", "mode": "clock", "tc": "10+0.1"}
         stc_lc_rows = [
             {
@@ -3499,7 +3498,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                     "tc_scale": 0.461,
                     "anomalies": [
                         {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 90, "clock_ms": 75.3},
-                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 92, "clock_ms": 55.0},
+                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 92, "clock_ms": 66.08},
                     ],
                 },
             }
@@ -3508,9 +3507,33 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         stc_lc_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_lc_rows)
         self.assertEqual(stc_lc_res["kind_counts"].get("low_clock"), 3)
         self.assertEqual(len(stc_lc_res["game_events"]), 3)
-        self.assertTrue(all(e["clock_ms"] == 55.0 for e in stc_lc_res["game_events"]))
+        self.assertTrue(all(e["clock_ms"] == 66.08 for e in stc_lc_res["game_events"]))
         stc_lc_warn = {w["code"]: w for w in stc_lc_res["warnings"]}["low_clock"]
         self.assertIn("66.1 ms", stc_lc_warn["detail"])
+
+        # LTC near-forfeit (1 ms pre-inc -> 277.6 ms post-inc under 60+0.6 * 0.461, threshold 331.9 ms) is kept.
+        ltc_lc_cfg = {"base_ref": "base", "cand_ref": "cand", "mode": "clock", "tc": "60+0.6"}
+        ltc_lc_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-ltc-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 100, "clock_ms": 277.6},
+                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 102, "clock_ms": 360.0},
+                    ],
+                },
+            }
+            for i in range(3)
+        ]
+        ltc_lc_res = mc.analyze_cluster_job_anomalies("sprt", ltc_lc_cfg, {}, ltc_lc_rows)
+        self.assertEqual(ltc_lc_res["kind_counts"].get("low_clock"), 3)
+        self.assertTrue(all(e["clock_ms"] == 277.6 for e in ltc_lc_res["game_events"]))
+        self.assertIn("331.9 ms", {w["code"]: w for w in ltc_lc_res["warnings"]}["low_clock"]["detail"])
 
         # All-healthy STC rows (75.3 ms..198.8 ms) produce zero low_clock warnings.
         stc_healthy_rows = [
