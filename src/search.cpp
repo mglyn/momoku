@@ -532,6 +532,36 @@ void Worker::iterative_deepening() {
 
 	const int maxDepth = limits.depth > 0 ? std::min(limits.depth, 199) : 199;
 	// Iterative deepening loop until requested to stop or the target depth is reached
+	double rootPolEffBranch = 2.8;
+	Square rootPolTop1 = Square::NONE;
+	bool hasRootPolicy = false;
+	if (mainThread && limits.use_time_management() && multiPV == 1 && rootMoves.size() >= 2 && Nnue::enabled()) {
+		Square rootSqs[MAX_MOVE];
+		float rootLogits[MAX_MOVE];
+		const int rc = static_cast<int>(std::min<size_t>(rootMoves.size(), MAX_MOVE));
+		for (int i = 0; i < rc; ++i)
+			rootSqs[i] = rootMoves[i].pv[0];
+		if (Nnue::evaluatePolicy(rootPos, rootSqs, rc, rootLogits)) {
+			float maxL = -1e9f;
+			int maxIdx = 0;
+			for (int i = 0; i < rc; ++i) {
+				if (rootLogits[i] > maxL) {
+					maxL = rootLogits[i];
+					maxIdx = i;
+				}
+			}
+			double sumExp = 0.0;
+			for (int i = 0; i < rc; ++i) {
+				const float rel = rootLogits[i] - maxL;
+				if (rel > -10.0f)
+					sumExp += std::exp(static_cast<double>(rel));
+			}
+			rootPolEffBranch = sumExp;
+			rootPolTop1 = rootSqs[maxIdx];
+			hasRootPolicy = true;
+		}
+	}
+
 	for (rootDepth = 1; rootDepth <= maxDepth && !threads.stop; rootDepth = pick_next_depth(rootDepth)) {
 		// Age out PV variability metric
 		if (mainThread)
@@ -688,7 +718,13 @@ void Worker::iterative_deepening() {
 					effortScale = 0.85;
 				// Center softTarget around 1.20x of the legacy 60% stop threshold (~72% of optimum)
 				// so dynamic reallocation uses the full clock instead of leaving ~48% unused.
-				const double dynamicFactor = 1.20 * fallingEval * instability * reduction * effortScale;
+				double policyScale = 1.0;
+				if (hasRootPolicy) {
+					policyScale = std::clamp(0.60 + 0.115 * std::min(rootPolEffBranch, 5.5), 0.68, 1.22);
+					if (rootPolTop1 != Square::NONE && rootMoves[0].pv[0] != rootPolTop1)
+						policyScale = std::max(policyScale, 1.18);
+				}
+				const double dynamicFactor = 1.20 * fallingEval * instability * reduction * effortScale * policyScale;
 				const TimePoint softTarget =
 					std::clamp<TimePoint>(static_cast<TimePoint>(double(mainThread->tm.optimum()) *
 																 (params.timeIterStopPct / 100.0) * dynamicFactor),
