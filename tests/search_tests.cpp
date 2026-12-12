@@ -2277,6 +2277,39 @@ void test_pv_completion_across_forced_moves_and_tt(SearchHarness& harness) {
 	}
 }
 
+void test_wide_fallback_single_move_policy_consistency() {
+	// On (0,2)-(2,2) at depth 8, SQUARE3_LINE4 \ SQUARE2_LINE3 contains only a single
+	// square (6,2) after exhausting the 48 compact candidates. Both with and without a
+	// prior TT move, lazy wide fallback already follows prior searched moves, so
+	// MovePicker::extraScore() must still evaluate NNUE policy consistently for Policy-LMR.
+	Position pos(RULE_BOARD_SIZE);
+	const std::vector<Square> seq{Square(0, 2), Square(2, 2)};
+	play(pos, seq);
+	Opening::expandBorderCandidates(pos, seq);
+	const SearchParams params{};
+
+	auto runFallback = [&](Square ttMove) -> std::pair<bool, int> {
+		MovePicker mp(P_main, pos, nullptr, nullptr, ttMove, &params, 8, nullptr, nullptr, false);
+		int compactCount = 0;
+		for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+			compactCount++;
+		check(compactCount == 48, "expected 48 compact SQUARE2_LINE3 candidates on (0,2)-(2,2)");
+		check(mp.tryExpandWide(), "lazy wide fallback must expand single remainder (6,2)");
+		const Square wideMove = mp.nextMove();
+		check(wideMove == Square(6, 2), "expected single wide remainder (6,2), got " + square_name(wideMove));
+		const bool hasPol = mp.hasPolicyScore();
+		const int score = mp.curMoveScore();
+		check(mp.nextMove() == Square::NONE, "wide remainder on (0,2)-(2,2) must contain only one move");
+		return {hasPol, score};
+	};
+
+	const auto [hasPolNoTt, scoreNoTt] = runFallback(Square::NONE);
+	const auto [hasPolWithTt, scoreWithTt] = runFallback(Square(1, 2));
+	check(hasPolNoTt && hasPolWithTt,
+		  "single-move lazy wide fallback must evaluate NNUE policy with and without ttMove");
+	check(scoreNoTt == scoreWithTt, "single-move lazy wide fallback policy score must match with and without ttMove");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2329,6 +2362,7 @@ int main(int argc, char** argv) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
+			run_test("wide_fallback_single_move_policy_consistency", test_wide_fallback_single_move_policy_consistency);
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
 				check(matches_nnue_isa(argv[2], Nnue::isa()), "NNUE kernel does not match configured ISA");

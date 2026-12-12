@@ -592,9 +592,11 @@ void MovePicker::extraScore() {
 	// Single-move early exit (common on forced T5 / TH4 replies):
 	// Ordering a 1-element list is a no-op, and `curMoveScore()` is only read by
 	// Policy-LMR when `hasPolicy && searchDepth >= 4 && moveCount > 1 + rootNode`
-	// (which requires a prior TT move). Zero `moveVals[curIdx]` so `popBestMove()`
-	// never reads an uninitialized slot from `pushUnscoredMove()`.
-	if (count == 1 && (!useNnuePolicy || searchDepth < 4 || ttMove == Square::NONE)) {
+	// (which requires either a prior TT move or prior compact-batch moves before
+	// lazy wide fallback). Zero `moveVals[curIdx]` so `popBestMove()` never reads
+	// an uninitialized slot from `pushUnscoredMove()`.
+	const bool hadPriorMoves = ttMove != Square::NONE || (usedCompactCandidates && wideExpanded);
+	if (count == 1 && (!useNnuePolicy || searchDepth < 4 || !hadPriorMoves)) {
 		moveVals[curIdx] = 0;
 		return;
 	}
