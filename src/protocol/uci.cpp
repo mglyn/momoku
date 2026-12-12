@@ -362,9 +362,11 @@ void UciSession::attach_callbacks() {
 			out << " seldepth " << info.selDepth;
 		if (info.multiPV > 0)
 			out << " multipv " << info.multiPV;
-		out << " score cp " << info.score;
-		if (!info.bound.empty())
-			out << ' ' << info.bound;
+		if (is_valid(info.score)) {
+			out << " score cp " << info.score;
+			if (!info.bound.empty())
+				out << ' ' << info.bound;
+		}
 		out << " nodes " << info.nodes << " nps " << info.nps << " time " << info.timeMs << " pv";
 		for (Square move : info.pv)
 			out << ' ' << format_move(move);

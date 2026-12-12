@@ -318,6 +318,92 @@ void Worker::start_searching() {
 		terminalMove.averageScore = terminalScore;
 		terminalMove.uciScore = terminalScore;
 		main_manager()->updates.onUpdateNoMoves({0, terminalScore});
+	} else if (limits.use_time_management() && !limits.depth && !limits.nodes && !limits.movetime && !limits.swapable &&
+			   int(options["MultiPV"]) == 1 && rootMoves.size() == 1) {
+		// In game-clock mode, time carries over to future branch points, so play a single
+		// forced move immediately. Probe immediate terminal status and TT for a real score;
+		// on a TT miss report VALUE_NONE (score omitted in UCI) rather than a noisy depth-1 eval.
+		const Piece us = rootPos.side_to_move();
+		RootMove& rm = rootMoves.front();
+		const Square forcedMove = rm.pv.front();
+		const FType moveFT = rootPos.type(us, forcedMove);
+		Value fastScore = VALUE_NONE;
+		Depth fastDepth = 0;
+		std::string_view fastBound{};
+
+		if (moveFT == T5) {
+			fastScore = mate_in(0);
+			fastDepth = 1;
+		} else {
+			rootPos.make_move(forcedMove);
+			if (rootPos.full()) {
+				fastScore = VALUE_DRAW;
+				fastDepth = 1;
+			} else {
+				Stack miniStack[2] = {};
+				miniStack[0].ply = 0;
+				miniStack[0].moveFT[us] = moveFT;
+				miniStack[1].ply = 1;
+				const Value childMate = checkMate(&miniStack[1], rootPos);
+				if (childMate != VALUE_ZERO) {
+					fastScore = -childMate;
+					fastDepth = 1;
+				} else {
+					const auto [ttHit, ttData, ttWriter] = tt.probe(rootPos.key());
+					(void)ttWriter;
+					if (ttHit && is_valid(ttData.value)) {
+						const Value rootVal = -value_from_tt(ttData.value, 1);
+						if (ttData.bound == BOUND_EXACT && (ttData.depth >= 4 || is_decisive(rootVal))) {
+							fastScore = rootVal;
+							fastDepth = std::max<Depth>(1, ttData.depth);
+						} else if (is_win(rootVal) && (ttData.bound & BOUND_UPPER)) {
+							fastScore = rootVal;
+							fastDepth = std::max<Depth>(1, ttData.depth);
+							fastBound = "lowerbound";
+						} else if (is_loss(rootVal) && (ttData.bound & BOUND_LOWER)) {
+							fastScore = rootVal;
+							fastDepth = std::max<Depth>(1, ttData.depth);
+							fastBound = "upperbound";
+						}
+					}
+				}
+			}
+			rootPos.undo();
+		}
+
+		if (is_valid(fastScore)) {
+			rm.score = fastScore;
+			rm.previousScore = fastScore;
+			rm.averageScore = fastScore;
+			rm.uciScore = fastScore;
+			rm.scoreLowerbound = (fastBound == "lowerbound");
+			rm.scoreUpperbound = (fastBound == "upperbound");
+			completedDepth.store(fastDepth, std::memory_order_relaxed);
+			completedRootScore = fastScore;
+			if (fastBound.empty()) {
+				main_manager()->bestPreviousScore = fastScore;
+				main_manager()->bestPreviousAverageScore = fastScore;
+				recordRootContext();
+			} else {
+				main_manager()->bestPreviousScore = VALUE_INFINITE;
+				main_manager()->bestPreviousAverageScore = VALUE_INFINITE;
+				main_manager()->bestPreviousSide = Empty;
+				main_manager()->previousRootMoves.clear();
+			}
+		} else {
+			rm.score = -VALUE_INFINITE;
+			rm.uciScore = VALUE_NONE;
+			completedDepth.store(0, std::memory_order_relaxed);
+			completedRootScore = VALUE_NONE;
+			main_manager()->bestPreviousScore = VALUE_INFINITE;
+			main_manager()->bestPreviousAverageScore = VALUE_INFINITE;
+			main_manager()->bestPreviousSide = Empty;
+			main_manager()->previousRootMoves.clear();
+		}
+		main_manager()->previousTimeReduction = 1.0;
+		main_manager()->updates.onUpdateFull({fastDepth, fastScore, 0, 1, fastBound, 1, 0, 0, rm.pv});
+		main_manager()->updates.onBestmove(rootMoves);
+		return;
 	} else {
 		threads.start_searching(); // start non-main threads
 		iterative_deepening();	   // main thread start searching
@@ -563,7 +649,6 @@ void Worker::iterative_deepening() {
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
 			const Depth doneDepth = completedDepth.load(std::memory_order_relaxed);
-			const bool singleForcedMove = multiPV == 1 && rootMoves.size() == 1 && doneDepth >= 1;
 			const bool provenWin =
 				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
 			bool softTimeUp = false;
@@ -598,7 +683,7 @@ void Worker::iterative_deepening() {
 										  TimePoint(1), mainThread->tm.maximum());
 				softTimeUp = elapsed_time() > softTarget;
 			}
-			if (singleForcedMove || provenWin || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
+			if (provenWin || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
 				(limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}
