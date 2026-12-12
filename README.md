@@ -6,9 +6,20 @@
 
 <p align="center">15×15 无禁手五子棋搜索引擎</p>
 
+<p align="center">
+  <strong><a href="https://mglyn.github.io/momoku">在线分析与人机对弈：https://mglyn.github.io/momoku</a></strong>
+</p>
+
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
 
-[在线分析 (Web Calculator)](https://mglyn.github.io/momoku/) · [构建与运行](docs/BUILD.md) · [架构与优化历史](docs/ARCHITECTURE.md) · [NNUE 使用与优化](docs/NNUE.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md) · [分布式集群](docs/CLUSTER.md) · [开发说明](docs/DEVELOPMENT.md)
+[在线体验](https://mglyn.github.io/momoku) · [构建与运行](docs/BUILD.md) · [架构与优化历史](docs/ARCHITECTURE.md) · [NNUE 使用与优化](docs/NNUE.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md) · [分布式集群](docs/CLUSTER.md) · [开发说明](docs/DEVELOPMENT.md)
+
+## 在线体验（Web 版）
+
+直接打开 **[https://mglyn.github.io/momoku](https://mglyn.github.io/momoku)** 即可在浏览器本地运行完整 Momoku 引擎（无需下载安装，支持桌面与手机浏览器）：
+
+- **原生 WebAssembly 加速**：自动启用 WASM SIMD128 / Relaxed SIMD 与多线程（`SharedArrayBuffer`，最高 32 核），并自动拉取及本地缓存 Mix9SVQ NNUE 权重。
+- **分析与对弈**：支持自由分析（Multi-PV 实时候选、完整变化预览、胜率走势）、人机对弈（执黑 / 执白 / AI 互搏）、Swap1 一手交换，以及棋谱导入导出与链接分享。
 
 ## 棋力演进
 
