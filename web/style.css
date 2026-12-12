@@ -810,7 +810,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 }
 .pv-table th { color: var(--muted); font-weight: 600; font-size: 0.72rem; }
 .pv-table tbody tr {
-  height: 34px;
+  height: 48px;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -837,9 +837,44 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 0.74rem;
   color: var(--code);
-  white-space: nowrap;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+.pv-line-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.38;
+}
+.pv-detail {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(0, 122, 204, 0.12);
+  border: 1px solid rgba(55, 148, 255, 0.32);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+.pv-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.pv-detail-meta {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.72rem;
+}
+.pv-detail-seq {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--code);
+  word-break: break-word;
 }
 
 /* ---------- Tabbed Display Toggles / Curve / Moves ---------- */
@@ -1288,6 +1323,13 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .ios-seg button { font-size: 0.74rem; padding: 4px 3px; }
 
   .pv-table { font-size: 0.76rem; }
+  .pv-table tbody tr { height: 34px; }
+  .pv-line-text {
+    display: block;
+    -webkit-line-clamp: unset;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
   .pv-table th:nth-child(4), .pv-table td:nth-child(4) { display: none; }
   .cand-badge { inset: 5%; }
   .cand-badge .cb-val { font-size: 7.5px; letter-spacing: -0.04em; }
