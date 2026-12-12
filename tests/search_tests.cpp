@@ -2031,6 +2031,86 @@ void test_shorter_mate_contracts(SearchHarness& harness) {
 		  "timed movetime search on proven win must still stop early once rootDepth proves the mate");
 }
 
+void test_pv_completion_across_forced_moves_and_tt(SearchHarness& harness) {
+	auto ends_in_five = [](const std::vector<Square>& baseMoves, const std::vector<Square>& pv) -> bool {
+		if (pv.empty())
+			return false;
+		Position pos(RULE_BOARD_SIZE);
+		play(pos, baseMoves);
+		for (std::size_t i = 0; i < pv.size(); ++i) {
+			const Square sq = pv[i];
+			if (!sq.is_ok() || pos.notin(sq) || pos[sq] != Empty)
+				return false;
+			const Piece stm = pos.side_to_move();
+			const bool wins = pos.type(stm, sq) == T5;
+			pos.make_move(sq);
+			if (wins)
+				return i + 1 == pv.size();
+		}
+		return false;
+	};
+
+	// 1. Warm-TT singleForcedMove in clock mode must extend its PV from TT at 0 nodes instead of truncating to 1 ply.
+	const std::vector<Square> singleDefense{
+		Square(0, 7), Square(14, 0), Square(1, 7), Square(14, 1), Square(2, 7), Square(14, 2), Square(3, 7),
+	};
+	const SearchResult exactWarm = harness.run_depth(singleDefense, 6, true);
+	check_legal_bestmove(singleDefense, exactWarm, "pv_complete_warm_depth");
+	const SearchResult warmClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
+	check(warmClock.gotBestmove && warmClock.bestMove == Square(4, 7) && warmClock.nodes == 0 &&
+			  warmClock.lastInfoPv == warmClock.pv && warmClock.pv.size() >= 3,
+		  "warm-TT singleForcedMove clock search must extend PV from TT at 0 nodes");
+	{
+		Position pvPos(RULE_BOARD_SIZE);
+		play(pvPos, singleDefense);
+		for (Square sq : warmClock.pv) {
+			check(sq.is_ok() && !pvPos.notin(sq) && pvPos[sq] == Empty, "warm-TT extended PV move must be legal");
+			pvPos.make_move(sq);
+		}
+	}
+
+	// 2. Own TH4 mate (checkMate mate_in(ply + 2)) must complete all 3 plies to five-in-a-row.
+	const std::vector<Square> ownTH4{
+		Square(3, 7), Square(14, 0), Square(4, 7), Square(14, 2), Square(5, 7), Square(14, 4),
+	};
+	const SearchResult th4Res = harness.run_depth(ownTH4, 4, true);
+	check_legal_bestmove(ownTH4, th4Res, "pv_complete_th4");
+	check(th4Res.pv.size() == 3 && th4Res.lastInfoPv == th4Res.pv && ends_in_five(ownTH4, th4Res.pv),
+		  "TH4 forced win PV must complete all 3 plies through forced block to five-in-a-row");
+
+	// 3. Unstoppable T4H3 mate (checkMate mate_in(ply + 4)) must complete all 5 plies to five-in-a-row.
+	const std::vector<Square> ownT4H3{
+		Square(5, 7),  Square(4, 7), Square(6, 7),	Square(14, 2), Square(8, 7),
+		Square(14, 4), Square(7, 6), Square(14, 6), Square(7, 8),  Square(14, 8),
+	};
+	{
+		Position p(RULE_BOARD_SIZE);
+		play(p, ownT4H3);
+		check(p.type(P1, Square(7, 7)) == T4H3 && p.st().cntT[TH4][P1] == 0,
+			  "ownT4H3 fixture must have T4H3 without immediate TH4");
+	}
+	const SearchResult t4h3Res = harness.run_depth(ownT4H3, 6, true);
+	check_legal_bestmove(ownT4H3, t4h3Res, "pv_complete_t4h3");
+	check(t4h3Res.pv.size() == 5 && t4h3Res.lastInfoPv == t4h3Res.pv && ends_in_five(ownT4H3, t4h3Res.pv),
+		  "T4H3 forced win PV must complete all 5 plies through forced replies to five-in-a-row");
+
+	// 4. Unstoppable TDH3 mate (checkMate mate_in(ply + 4)) must also complete all 5 plies to five-in-a-row.
+	const std::vector<Square> ownTDH3{
+		Square(6, 7), Square(0, 0),	 Square(8, 7), Square(14, 0),
+		Square(7, 6), Square(0, 14), Square(7, 8), Square(14, 14),
+	};
+	{
+		Position p(RULE_BOARD_SIZE);
+		play(p, ownTDH3);
+		check(p.type(P1, Square(7, 7)) == TDH3 && p.st().cntT[T4][P2] == 0 && p.st().cntT[TH4][P1] == 0,
+			  "ownTDH3 fixture must have unstoppable TDH3 without opponent counter-four");
+	}
+	const SearchResult tdh3Res = harness.run_depth(ownTDH3, 6, true);
+	check_legal_bestmove(ownTDH3, tdh3Res, "pv_complete_tdh3");
+	check(tdh3Res.pv.size() == 5 && tdh3Res.lastInfoPv == tdh3Res.pv && ends_in_five(ownTDH3, tdh3Res.pv),
+		  "TDH3 forced win PV must complete all 5 plies through forced replies to five-in-a-row");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2073,6 +2153,8 @@ int main(int argc, char** argv) {
 		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
 		run_test("singular_root_clock_stop", [&] { test_singular_root_clock_stop(harness); });
 		run_test("shorter_mate_contracts", [&] { test_shorter_mate_contracts(harness); });
+		run_test("pv_completion_across_forced_moves_and_tt",
+				 [&] { test_pv_completion_across_forced_moves_and_tt(harness); });
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 		run_test("border_opening_candidates_without_swap1_classical",
 				 [&] { test_border_opening_candidates_without_swap1(harness, false); });
