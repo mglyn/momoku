@@ -122,17 +122,44 @@ function stopSearchDrainTimer() {
   }
 }
 
+const EXCEPTION_STOP_TIMEOUT_MS = 1500;
+let exceptionStopTimer = null;
+
+function clearExceptionStopTimer() {
+  if (exceptionStopTimer !== null) {
+    clearTimeout(exceptionStopTimer);
+    exceptionStopTimer = null;
+  }
+}
+
 function handleWorkerException(prefix, detail) {
   pendingSearchTask = null;
   if (hasPthreads && searching) {
     // Stop the in-flight background search without releasing searching/activeTask or
     // stopping the drain timer, so a subsequent search waits for the stale bestmove
-    // to drain and be discarded rather than inheriting it.
+    // to drain and be discarded rather than inheriting it. Arm a bounded stop timeout
+    // so if the underlying engine can no longer emit bestmove, app.js rebuilds the Worker.
     if (activeTask) activeTask.cancelled = true;
     try {
       stopEngineAsync();
     } catch {}
+    if (exceptionStopTimer === null) {
+      exceptionStopTimer = setTimeout(() => {
+        exceptionStopTimer = null;
+        if (!searching) return;
+        stopSearchDrainTimer();
+        searching = false;
+        activeTask = null;
+        pendingSearchTask = null;
+        self.postMessage({
+          type: "error",
+          fatal: true,
+          error: "引擎停止超时，将自动重启引擎",
+        });
+      }, EXCEPTION_STOP_TIMEOUT_MS);
+    }
   } else {
+    clearExceptionStopTimer();
     stopSearchDrainTimer();
     try {
       stopEngineAsync();
@@ -235,6 +262,7 @@ function handleEngineLine(line) {
         stSliceTask.lastDepth >= stSliceTask.curDepth
     );
     searching = false;
+    clearExceptionStopTimer();
     stopSearchDrainTimer();
     activeTask = null;
 
@@ -378,6 +406,7 @@ async function applyOptions(opts, seq = 0) {
 }
 
 function failSearchStartup(err) {
+  clearExceptionStopTimer();
   stopSearchDrainTimer();
   if (stSliceTimer !== null) {
     clearTimeout(stSliceTimer);
