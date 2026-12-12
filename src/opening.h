@@ -24,10 +24,10 @@
 #include <bitset>
 #include <vector>
 
-// Swap1 opening rule helpers modeled on Rapfi's Opening module:
-//   - ply 0: play the canonical 15x15 Freestyle Swap1 equilibrium square (c, 1) = (7, 1).
-//   - ply 1+: expand border/corner root candidates so White can refute edge openings
-//             (e.g. (0, 0)) instead of being trapped inside CAND_RANGE = 2, and mix the
+// Opening rule & border-candidate helpers modeled on Rapfi's Opening module:
+//   - ply 0 (Swap1): play the canonical 15x15 Freestyle equilibrium square (c, 1) = (7, 1).
+//   - ply 1+ (all modes): expand border/corner root candidates so White can refute edge openings
+//             (e.g. (0, 0) or (7, 1)) instead of being trapped inside CAND_RANGE = 2, and mix the
 //             canonical expanded-area hash into the root Zobrist key to isolate TT entries.
 //   - ply 1 (when swapable): swap only if at least one full iteration completed with score < 0.
 namespace Opening {
@@ -64,7 +64,7 @@ inline void markExpansionBox(std::bitset<BOARD_SIZE>& mask, int boardSize, Squar
 	}
 }
 
-inline void expandSwap1Candidates(Position& pos, const std::vector<Square>& seq) {
+inline void expandBorderCandidates(Position& pos, const std::vector<Square>& seq) {
 	const int boardSize = pos.gameSize();
 	const Square center(boardSize / 2, boardSize / 2);
 	std::bitset<BOARD_SIZE> mask;
@@ -79,6 +79,10 @@ inline void expandSwap1Candidates(Position& pos, const std::vector<Square>& seq)
 		}
 	}
 	pos.apply_candidate_expansion(mask);
+}
+
+inline void expandSwap1Candidates(Position& pos, const std::vector<Square>& seq) {
+	expandBorderCandidates(pos, seq);
 }
 
 } // namespace Opening

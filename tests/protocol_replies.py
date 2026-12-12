@@ -106,6 +106,18 @@ def check(engine, weight=None):
             send("go depth 1")
             if receive(b"bestmove ").strip() != b"bestmove 7,7":
                 raise AssertionError("Disabling Swap1 must restore center opening 7,7")
+            if weight:
+                # Border candidate expansion must remain active with Swap1 disabled (7,1 -> 7,4).
+                send("ucinewgame")
+                send("isready")
+                receive(b"readyok")
+                send("position startpos moves 7,1")
+                send("go depth 12")
+                reply_border = receive(b"bestmove ").strip()
+                if reply_border != b"bestmove 7,4":
+                    raise AssertionError(
+                        f"Non-Swap1 NNUE search against border opening (7,1) must find (7,4), got {reply_border!r}"
+                    )
 
             # Analysis protocol extensions: MultiPV info lines, static eval/WDL, and policy distribution.
             send("position startpos moves 7,7 8,8 6,7")
@@ -118,6 +130,25 @@ def check(engine, weight=None):
             policy_line = receive(b"info policy ").decode()
             if (f"nnue {1 if weight else 0} ") not in policy_line or ":" not in policy_line:
                 raise AssertionError(f"unexpected policy reply: {policy_line!r}")
+            if not weight:
+                # Classical policy must apply the same border-opening candidate expansion as Engine::go().
+                send("position startpos moves 0,0")
+                send("policy")
+                corner_policy = receive(b"info policy ").decode()
+                corner_moves = {tok.split(":", 1)[0] for tok in corner_policy.split()[4:] if ":" in tok}
+                if "7,7" not in corner_moves or "4,4" not in corner_moves:
+                    raise AssertionError(
+                        f"classical policy on corner opening (0,0) missed expanded border candidates: {corner_policy!r}"
+                    )
+                send("position startpos moves 7,1")
+                send("policy")
+                edge_policy = receive(b"info policy ").decode()
+                edge_moves = {tok.split(":", 1)[0] for tok in edge_policy.split()[4:] if ":" in tok}
+                if "7,4" not in edge_moves:
+                    raise AssertionError(
+                        f"classical policy on edge opening (7,1) missed expanded border candidate 7,4: {edge_policy!r}"
+                    )
+                send("position startpos moves 7,7 8,8 6,7")
             send("setoption name MultiPV value 3")
             send("isready")
             receive(b"readyok")

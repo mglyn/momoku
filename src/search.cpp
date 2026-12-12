@@ -1176,14 +1176,17 @@ moves_loop:
 	if (bestValue <= alpha)
 		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
 
-	// Write gathered information in transposition table. Note that the
-	// static evaluation is saved as it was before correction history.
-	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx))
+	// Write gathered information in transposition table. Under opT, ss->staticEval
+	// is only a parent-negated proxy rather than a true static evaluation, so never
+	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx)) {
+		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
 		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
 					   bestValue >= beta	? BOUND_LOWER
 					   : PvNode && bestMove ? BOUND_EXACT
 											: BOUND_UPPER,
-					   depth, bestMove, ss->staticEval, tt.generation());
+					   depth, bestMove, ttEval, tt.generation());
+	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
 
