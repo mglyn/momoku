@@ -879,9 +879,14 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// and adding a safety buffer when a TT move is present.
 	{
 		const bool improving = !opT && ss->staticEval > (ss - 2)->staticEval;
-		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
+		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : 24;
+		const int linMargin =
+			std::max(0, 34 * (depth - (improving ? 2 : 0))) * (nnuePruning == 1 ? 2 : 1) * futilityScale / 100 +
+			(ttData.move != Square::NONE ? 40 : 0);
 		const int futMargin =
-			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
+			depth < params.futilityMaxDepth
+				? compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params)
+				: linMargin;
 		if (nnuePruning != 2 && !PvNode && !opT && !ss->ttPv && depth < maxFutDepth && !is_loss(beta) &&
 			!is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
