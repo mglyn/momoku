@@ -141,6 +141,42 @@ class EngineTestAccess {
 		return {result, nodes};
 	}
 
+	static Value search_and_read_tt_eval(Engine& engine, const std::vector<Square>& moves, Value parentEval,
+										 Depth depth) {
+		engine.search_clear();
+		Value storedEval = VALUE_ZERO;
+		engine.threads.run_on_thread(0, [&] {
+			Position position(RULE_BOARD_SIZE);
+			for (Square move : moves)
+				position.make_move(move);
+
+			constexpr int STACK_PREFIX = 7;
+			constexpr int STACK_SUFFIX = 2;
+			std::array<Stack, MAX_PLY + STACK_PREFIX + STACK_SUFFIX> stack{};
+			std::array<std::array<Square, MAX_PLY + 1>, MAX_PLY + STACK_SUFFIX> pvTable{};
+			Stack* ss = stack.data() + STACK_PREFIX;
+			for (int ply = 0; ply <= MAX_PLY + 1; ++ply) {
+				(ss + ply)->ply = ply;
+				(ss + ply)->pv = pvTable[ply].data();
+			}
+			ss->staticEval = parentEval;
+
+			Worker* worker = engine.threads.main_thread()->worker.get();
+			worker->params = SearchParams{};
+			worker->limits = LimitsType{};
+			worker->main_manager()->callsCnt = 512;
+			engine.threads.stop = false;
+			engine.threads.abortedSearch = false;
+			(void)worker->search(NonPV, position, ss + 1, -1, 0, depth, false);
+
+			auto [hit, data, writer] = engine.tt.probe(position.key());
+			(void)writer;
+			storedEval = hit ? data.eval : VALUE_ZERO;
+		});
+		engine.threads.wait_on_thread(0);
+		return storedEval;
+	}
+
 	static bool tt_hits(Engine& engine, Key key) {
 		auto [hit, data, writer] = engine.tt.probe(key);
 		(void)data;
@@ -710,6 +746,22 @@ class SearchHarness {
 		check(engine.set_options("clock_p2", 0), "failed to reset clock_p2");
 		check(engine.set_options("inc_p1", 0), "failed to reset inc_p1");
 		check(engine.set_options("inc_p2", 0), "failed to reset inc_p2");
+
+		std::lock_guard lock(mutex);
+		SearchResult snapshot = result;
+		snapshot.nodes = engine.nodes_searched();
+		return snapshot;
+	}
+
+	SearchResult run_depth(const std::vector<Square>& moves, Depth depthLimit, bool clearBeforeSearch) {
+		if (clearBeforeSearch)
+			clear();
+		reset_result();
+		check(engine.set_options("nodes_limit", 0), "failed to clear test node limit");
+		check(engine.set_options("depth_limit", depthLimit), "failed to set test depth limit");
+		engine.go(RULE_BOARD_SIZE, moves);
+		engine.wait_for_search_finished();
+		check(engine.set_options("depth_limit", 0), "failed to reset test depth limit");
 
 		std::lock_guard lock(mutex);
 		SearchResult snapshot = result;
@@ -1534,6 +1586,16 @@ void test_opt_defense_countermove_ordering() {
 	}
 }
 
+void test_opt_does_not_pollute_tt_eval(SearchHarness& harness) {
+	// P1 has an open three (7,7)-(7,9), so P2 faces opTH4 (opT == true, opT5 == false).
+	// Search must not write -parentEval into TTEntry.eval.
+	const std::vector<Square> opTh4Pos{
+		Square(7, 7), Square(1, 1), Square(7, 8), Square(1, 2), Square(7, 9),
+	};
+	const Value stored = EngineTestAccess::search_and_read_tt_eval(harness.raw_engine(), opTh4Pos, -1234, 2);
+	check(stored == VALUE_NONE, "opT node must store VALUE_NONE rather than parent-negated proxy eval in TT");
+}
+
 void test_tt_cutoff_contracts() {
 	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
 		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
@@ -1772,12 +1834,18 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 			  is_valid(deepNonClock.lastInfoScore),
 		  "non-clock single forced move must search past depth 1 and produce a valid score");
 
-	// 4. Subsequent clock-mode search with warm TT reuses the deep TT score at 0 nodes.
+	// 4. Subsequent clock-mode search with a completed deep TT entry reuses the exact TT score at 0 nodes.
+	//    Use a fixed-depth warm-up rather than a node-budget abort so the child TT entry is guaranteed
+	//    to have resolved its aspiration window (BOUND_EXACT) regardless of minor node-count shifts.
+	const SearchResult exactWarm = harness.run_depth(singleDefense, 6, true);
+	check_legal_bestmove(singleDefense, exactWarm, "single_forced_exact_warm_depth");
+	check(exactWarm.bestMove == Square(4, 7) && exactWarm.lastInfoDepth == 6 && is_valid(exactWarm.lastInfoScore),
+		  "fixed-depth forced move search must complete depth 6 with a valid exact score");
 	const SearchResult warmClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
 	check(warmClock.gotBestmove && !warmClock.noMoves && warmClock.bestMove == Square(4, 7) && !warmClock.pv.empty() &&
-			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 5 &&
-			  is_valid(warmClock.lastInfoScore),
-		  "warm-TT single forced move in clock mode must reuse deep TT evaluation at 0 nodes");
+			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 6 &&
+			  warmClock.lastInfoScore == exactWarm.lastInfoScore && warmClock.lastInfoBound.empty(),
+		  "warm-TT single forced move in clock mode must reuse deep exact TT evaluation at 0 nodes");
 
 	// 5. Guard symmetry: setting timeout_turn alongside clock limits must NOT trigger the clock-only fast path.
 	const SearchResult mixedMovetimeClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, true, 100);
@@ -1939,6 +2007,7 @@ int main(int argc, char** argv) {
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
 		run_test("opt_defense_countermove_ordering", test_opt_defense_countermove_ordering);
+		run_test("opt_does_not_pollute_tt_eval", [&] { test_opt_does_not_pollute_tt_eval(harness); });
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
