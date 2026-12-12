@@ -153,14 +153,11 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 
 int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params) {
-	const int futBase = params.futilityQuad * depth * depth + params.futilityBase;
+	const int perHalfPly = hasTtMove ? 42 : 34;
+	const int effDepth = std::max<int>(0, depth - 2 - (improving ? 1 : 0));
+	const int futBase = params.futilityBase + perHalfPly * effDepth;
 	const int futMul = nnuePruning == 1 ? 2 : 1;
-	int futMargin = futBase * futMul * futilityScale / 100;
-	if (improving)
-		futMargin = futMargin * 3 / 4;
-	if (hasTtMove)
-		futMargin += 40;
-	return futMargin;
+	return futBase * futMul * futilityScale / 100;
 }
 
 PreviousSearchContext resolve_previous_search_context(const Position& currentPos,
@@ -1033,7 +1030,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
-		if (nnuePruning != 2 && !PvNode && !opT && !ss->ttPv && depth < maxFutDepth && !is_loss(beta) &&
+		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
+		if (nnuePruning != 2 && !PvNode && !opT && !ss->ttPv && !contB4 && depth < maxFutDepth && !is_loss(beta) &&
 			!is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
