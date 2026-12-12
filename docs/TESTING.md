@@ -31,11 +31,11 @@ python3 scripts/momoku_tune.py pr-check --base-ref origin/master --verify-report
 python3 scripts/momoku_tune.py review-pr --pr <PR编号> --workers 16 --comment
 ```
 
-每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。正式比赛期间写逐局日志和配对进度，结束后生成全量回放。需要边下边看时，可给 `match` 加 `--live-report`，独立进程最多每 5 秒刷新一次；进程与引擎共享同一 CPU 配额。
+每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、**战术与统计异常告警**（短步漏杀 `blunder_to_mate`、深层视野跳变 `deep_blunder_to_mate`、虚报必胜 `phantom_win`、评估断崖 `eval_cliff` 与按有效时控缩放的低时钟预警 `low_clock`）、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。正式比赛期间写逐局日志和配对进度，结束后生成全量回放。需要边下边看时，可给 `match` 加 `--live-report`，独立进程最多每 5 秒刷新一次；进程与引擎共享同一 CPU 配额。
 
 真实棋钟从裁判发送 `go` 计到其读管道线程观察到 `bestmove`。每步另记队列派发延迟 `dispatch_ms`。同一开局仍换色两盘，先后手顺序按配对编号交替；v3 按预排编号连续入样，首次满足最小样本数且触界时停止计分。
 
-默认先检查本手是否五连获胜。若对局仍在进行，从第 100 手起，只要最近连续 8 手的实际着法都带有精确评分且 `|score| <= 20 cp`，即按评分判和。缺分、`upperbound`、`lowerbound` 或超出阈值都会清零连续计数。第 140 手是判和硬上限。`verify-games` 按开赛规则逐局核验。
+默认先检查本手是否五连获胜。若对局仍在进行，从第 100 手起，只要最近连续 8 手的实际着法都带有精确评分且 `|score| <= 20 cp`，即按评分判和。缺分、`upperbound`、`lowerbound` 或超出阈值都会清零连续计数。第 140 手为非决胜局面的软判和上限；若已进入确证杀棋或确认大优（默认 `--draw-grace-cp 300`），则自动延缓判和（确证杀棋持续至终局，非杀棋大优最高宽限至 `--draw-grace-max-ply 180`）。`verify-games` 按开赛规则逐局核验。
 
 在途完成的额外配对保存在 `unscored.jsonl`，其中的故障也会使整场无效。超时或审计失败返回非零退出码。调查时保留原目录并核对 `audit.json`，复测使用新目录。旧版棋谱继续按原规则复审。
 

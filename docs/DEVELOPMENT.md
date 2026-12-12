@@ -7,11 +7,13 @@
 - `src/position.*`：棋盘状态、落子/悔棋、Zobrist key、列位棋盘候选点 `candCol[16]`、单线模式及增量统计。
 - `src/eval.*`：16 单线棋型、3876 维无序 CombIndex 及独立 value/policy 权重表。
 - `src/nnue.*`：线程级双视角 NNUE 求值器、增量前缀同步与大页分配策略。
-- `src/nnue/`：移植并重构自 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 的 Mix9SVQ 推理。前端 `weights.cpp` / `weight_stream.*` / `nnue_accumulator.*` / `network.*` 与平台完全无关；算子契约定义在 `backend.h`，各架构原生零 SIMDe 算子后端独立维护在 `backends/backend_{scalar,sse41,avx2,avx512}.cpp`（按构建目标仅编译单一后端，跨后端逐比特一致，便于后续按需扩展 WASM/ARM 后端）。LZ4 来自同一上游版本，许可证随源码保留。
+- `src/nnue/`：移植并重构自 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 的 Mix9SVQ 推理。前端 `weights.cpp` / `weight_stream.*` / `nnue_accumulator.*` / `network.*` 与平台完全无关；算子契约定义在 `backend.h`，各架构原生零 SIMDe 算子后端独立维护在 `backends/backend_{scalar,sse41,avx2,avx512,wasm}.cpp`（按构建目标仅编译单一后端，跨后端逐比特一致）。LZ4 来自同一上游版本，许可证随源码保留。
 - `src/search_params.h`：集中式可调参数定义与反射元数据（零热路径 map 查找）。
-- `src/move.*` / `src/history.h`：强制手（含精确 T4H3 防守）、候选点生成、主历史/1-2 ply 连续历史/反手/Policy/NNUE Policy 排序。
-- `src/search.*` / `src/time_management.*` / `src/opening.h`：迭代加深、Aspiration、PVS/剪枝/SE/Policy-LMR、qsearch、动态时间管理、Swap1 开局和 MultiPV。
-- `src/threads.*` / `src/tt.*` / `src/engine.*` / `src/uci.cpp`：线程池、64B 5-slot TT、门面与协议入口（含内置 `bench`）。
+- `src/move.*` / `src/history.h`：强制手（含 `b4Pos` 反防的精确 T4H3 防守）、SoA `MovePicker`、候选点生成、主历史/1-2 ply 连续历史/反手/Policy/NNUE Policy 排序。
+- `src/search.*` / `src/time_management.*` / `src/opening.h`：迭代加深、Aspiration、PVS/剪枝/SE/Policy-LMR、`qsearch`、动态时间管理、`singleForcedMove`/`singularRoot` 提前停机、Swap1 与边缘开局扩框、MultiPV。
+- `src/threads.*` / `src/tt.*` / `src/engine.*` / `src/protocol/{uci.cpp,wasm_entry.cpp}`：Lazy SMP 线程池、无锁原子 64B 5-slot TT、门面、UCI 命令行（含内置 `bench`）与 WebAssembly 入口。
+- `web/`：浏览器端 WebAssembly 多线程分析与对弈计算器（支持 SIMD128 / Relaxed SIMD 与 6 路并发 Range 权重加载）。
+- `scripts/momoku_tune.py` / `scripts/momoku_cluster.py`：本地验证/SPRT/SPSA/审计 CLI 与跨平台分布式评测集群。
 
 ## 提交规范
 

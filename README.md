@@ -8,7 +8,7 @@
 
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
 
-[在线分析 (Web Calculator)](https://mglyn.github.io/momoku/) · [构建与运行](docs/BUILD.md) · [架构与优化历史](docs/ARCHITECTURE.md) · [NNUE 使用与优化](docs/NNUE.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md) · [开发说明](docs/DEVELOPMENT.md)
+[在线分析 (Web Calculator)](https://mglyn.github.io/momoku/) · [构建与运行](docs/BUILD.md) · [架构与优化历史](docs/ARCHITECTURE.md) · [NNUE 使用与优化](docs/NNUE.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md) · [分布式集群](docs/CLUSTER.md) · [开发说明](docs/DEVELOPMENT.md)
 
 ## 棋力演进
 

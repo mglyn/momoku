@@ -4,7 +4,7 @@
 
 1. **分布式 Pentanomial SPRT**（`stc` / `ltc` / `simplify` / 多线程 `Threads=4` 等）：按连续前缀游标增量计分（O(1)/对），租约代次（`lease_epoch`）防串写；触界后进入 `draining` 对账所有在途及历史过期租约，确认零崩溃/零超时后再正式发布最终结论；
 2. **多版本锦标赛**（`round-robin` 循环赛 / `gauntlet` 挑战赛）：遵循 Stockfish Fishtest / OpenBench 的不可变建单原则，创建时即锁定全部参赛版本的完整 40 位 Git commit SHA 与唯一 NNUE 权重 SHA-256，支持同时评测多版本、不同线程数（`1T/2T/4T/8T` 扩展性天梯）或不同 UCI 参数，实时计算 **Bradley-Terry Elo 排行榜 + N×N 交叉胜率矩阵**；
-3. **精简指标同步 + 实时 Web 看板**：仅同步紧凑对局结果指标（~350 B/对），不上传庞大逐手 PV 日志，极低内存/带宽占用，可直接部署在 1–2 核小型云服务器上。
+3. **精简指标同步、异常告警与实时 Web 看板**：仅同步紧凑对局结果指标（~350 B/对）及异常局棋谱切片（`blunder_to_mate` / `deep_blunder_to_mate` / `phantom_win` / `eval_cliff` / 按有效时控缩放的 `low_clock`），支持离线计算节点清理与 `draw_grace` 能力协商，极低内存/带宽占用，可直接部署在 1–2 核小型云服务器上。
 
 ---
 
@@ -75,7 +75,7 @@ python scripts\momoku_cluster.py worker `
 ```bash
 export MOMOKU_NNUE_WEIGHT="/path/to/mix9svqfreestyle_bsmix.bin.lz4"
 
-# 留出集 LTC [0, +15]，4 线程评测（--base-opt/--cand-opt 中不得与 --threads 冲突，且不得覆写 NNUEFile）
+# 留出集 LTC [0, +8]，4 线程评测（--base-opt/--cand-opt 中不得与 --threads 冲突，且不得覆写 NNUEFile）
 python3 scripts/momoku_cluster.py submit-sprt \
   --server https://cluster.example.com \
   --name "smp-fix vs master (LTC 4T)" \

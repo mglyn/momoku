@@ -13,12 +13,12 @@
 
 **目标**：在不改变搜索树结果（`bench` 节点数与签名逐比特一致，即 **NFC / No Functional Change**）的前提下提升每秒搜索节点数（NPS），让同等时间下搜得更深。
 
-- **核心热路径文件**（`master @ 3009d05`，AVX512VNNI `bench d24` 实测占比）：
-  - [src/nnue/nnue_accumulator.cpp](../src/nnue/nnue_accumulator.cpp)（**33.4%**）：Mix9SVQ 增量累加器 `Accumulator::move`（四射线交错更新、持久 `deltaConv`、5×5 分组 commit）。
-  - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/backends/](../src/nnue/backends/)（**29.8%**）：`starBlock4` / `evalValueHead` / `evalPolicyHead` 按 ISA 独立的原生 SIMD 算子内核。
-  - [src/position.cpp](../src/position.cpp)（**9.4%**）：`make_move_impl<false>` 四方向单线棋型更新与 `candCol[16]` 维护。
-  - [src/move.cpp](../src/move.cpp)（**7.7%**）：`MovePicker::nextMove()` 与 `extraScore()` 评分。
-  - [src/tt.cpp](../src/tt.cpp)（**3.4%**）：64B 5-slot 置换表探测与写入（已验证子表预取无效，详见 [bench/experiments.md](../bench/experiments.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+- **核心热路径文件**（`master @ 86003fe`，Zen 5 AVX512VNNI 4s 实战中局 `perf` 实测占比）：
+  - [src/nnue/nnue_accumulator.cpp](../src/nnue/nnue_accumulator.cpp)（**37.1%**）：Mix9SVQ 增量累加器 `Accumulator::move`（四射线交错更新、25-bit 分组提交掩码、持久 `deltaConv`）。
+  - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/backends/](../src/nnue/backends/)（**28.5%**）：`starBlock4` / `evalValueHead`（`19.9%`）与 `evalPolicyHead`（`8.6%`）按 ISA 独立的零 SIMDe 原生 SIMD 算子内核。
+  - [src/position.cpp](../src/position.cpp)（**9.5%**）：`make_move_impl<false>` 四方向单线棋型更新、`PackedUnit` 日志悔棋与 `candCol[16]` 维护。
+  - [src/move.cpp](../src/move.cpp)（**8.8%**）：SoA `MovePicker::nextMove()`、`extraScore()` 与向量化 `popBestMove()`。
+  - [src/tt.cpp](../src/tt.cpp)（**4.6%**）：64B 5-slot 无锁原子置换表探测与写入（已验证子表预取无效，详见 [bench/experiments.md](../bench/experiments.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。
 - **验证标准**：
   ```bash
   # 绑核交替成对测速（要求 non_functional_identical == true 且中位 NPS 增益 >= +1.5%）
@@ -43,7 +43,7 @@
 | **Razoring** | `search.cpp` Step 6 | `RazorMaxDepth`, `RazorBase`, `RazorQuad` | 已保护 `!opT && !st.cntT[T4H3][op]` 与 `qsearch` fail-high 回落主搜索 |
 | **RFP（反向无效剪枝）** | `search.cpp` Step 7 | `FutilityMaxDepth`, `FutilityBase`, `FutilityQuad` | 允许存在 `ttMove`（`+40` 缓冲），`improving` 时收紧至 `3/4` 并 fail-soft |
 | **IIR（内部迭代缩减）** | `search.cpp` Step 9 | `IIRCutDepth`, `IIRReduction` | 无 `ttMove` 时对 PV / 深层 Cut 节点减深 |
-| **LMP / 分散 / 平庸剪枝** | `search.cpp` Step 12 | `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `Dispersed*` | LMP 超限立即 `break`；`trivialMove` 浅层 `continue` 不跳过战术着 |
+| **LMP / 分散 / 平庸剪枝** | `search.cpp` Step 12 | `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `Dispersed*` | 循环前 LMP 守卫超限提前 `break` 跳过选点与 Policy；`trivialMove` 浅层 `continue` 不跳过战术着 |
 | **Singular Extensions** | `search.cpp` Step 14 | — | 支持单延 `+2`、双延 `+4`、Multi-Cut 与负延 `-2` |
 | **二维多因子 Policy-LMR** | `search.cpp` Step 15–16 | `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax` | `0.45*logD*logM` + Policy 偏移 + `ttPv`/`cutNode`/`improving`/`givesThreat` + 涨跌自适应重搜 + 正确 `childCutNode` 交替 |
 | **Aspiration 窗口** | `search.cpp` 根节点循环 | `AspirationMinDepth`, `AspirationDeltaBase`, `AspirationDeltaDiv` | 基于 `meanSquaredScore` 动态伸缩 |
@@ -67,13 +67,13 @@ python3 scripts/momoku_tune.py spsa \
 **代码位置**：[src/move.cpp](../src/move.cpp)（`MovePicker::genMove()`、`extraScore()`、`collectT4H3Defence()`）、[src/position.cpp](../src/position.cpp)（`candCol[16]`）、[src/history.h](../src/history.h)。
 
 - **现有候选与排序体系**：
-  1. **强制手阶梯**：`T5[us]` → `T5[op]`（`T5Square` 缓存）→ `TH4[us]` → `TH4[op]`（`>=T4` 单次扫描）→ `T4H3[op]`（精确防点 + 反冲四）→ `candCol[16]` `(LINE3 ∪ KNIGHT) ∩ Box(±2)`；
+  1. **强制手阶梯**：`T5[us]` → `T5[op]`（`T5Square` 缓存）→ `TH4[us]` → `TH4[op]`（`>=T4` 单次扫描）→ `T4H3[op]`（精确防点 + `b4Pos` 反防牵制 + 反冲四，PR #75）→ `candCol[16]` 未裁切 `SQUARE2_LINE3`（`CAND_RANGE = 3`，`8855f59`）；
   2. **TT 着法（`ttMove`）**：最优先探测；
-  3. **全深度 NNUE Policy Head**：`NNUEPolicyWeight=50`、`NNUEPolicyMinDepth=1`（同时驱动 Policy-LMR）；
-  4. **多层历史与反手启发**：`MainHistory`（`HIST_THREAT` / `HIST_QUIET`）+ 1-ply / 2-ply `ContinuationHistory`（`cont1History` / `cont2History`，405 KiB L2 常驻）+ `CounterMoveHistory`；经典模式回退至 3876 维 `PolicyFile` 表（`PolicySelfWeight` / `PolicyOppWeight`）。
+  3. **全深度 NNUE Policy Head**：`NNUEPolicyWeight=52`、`NNUEPolicyMinDepth=1`（同时驱动 Policy-LMR）；
+  4. **多层历史与反手启发**：`MainHistory`（`HIST_THREAT` / `HIST_QUIET`）+ 1-ply / 2-ply `ContinuationHistory`（`cont1History` / `cont2History`，405 KiB L2 常驻）+ `CounterMoveHistory`（PR #64 已对全部 `!opT5` 局面开放安静防守历史与反手）；经典模式回退至 3876 维 `PolicyFile` 表（`PolicySelfWeight` / `PolicyOppWeight`）。
 - **已验证边界**：
   - `NNUEPolicyMinDepth` 提高到 `3` 虽涨 `+7.4%` NPS 但损失 `-30.6 Elo`（浅层受 LMP 限制极度依赖 Policy 首着精度）；
-  - 4-ply `cont4History` 挤占 L2（`-3.1%` NPS、`-21.7 Elo`）；把杀手着提前到 NNUE Policy 之前会使节点暴涨 `+42%`；但仅作为排序加分的 `2-Slot Killer Moves` 曾测得微正信号（`+6.51 ± 9.47 Elo`, `LOS 91.1%`）。
+  - 4-ply `cont4History` 挤占 L2（`-3.1%` NPS、`-21.7 Elo`）；把杀手着提前到 NNUE Policy 之前会使节点暴涨 `+42%`；`2-Slot Killer Moves` 在 PR #59 重标定后的基线上亦已复测证伪（`-1.87 Elo`）。
 
 ---
 
@@ -93,19 +93,19 @@ python3 scripts/momoku_tune.py spsa \
   - `bench/openings/stc_tune_256.json`（**2,048 个开局**，仅用于 STC 与 SPSA 调参）；
   - `bench/openings/ltc_validate_256.json`（**1,024 个留出开局**，严格仅用于最终 LTC / `simplify` 验收）；
   - 均经 D4 对称去重且互斥，由 Rapfi Mix9SVQ 100 万 + 400 万节点双档验证（评分 `±60` 以内、漂移 `≤45`）。
-- **动态时间管理**（[src/time_management.cpp](../src/time_management.cpp)、[src/search.cpp:486-534](../src/search.cpp#L486-L534)）：
-  - 已实现步数相位 S 型曲线 `phaseScale(ply)` 与 `fallingEval / instability / timeReduction / effortScale` 动态软停机（PR #47，留出集 LTC `+40.77 Elo`），可调参数为 `MoveOverhead` / `TimeMovesToGo` / `TimeOptimumPct` / `TimeMaximumPct` / `TimeIterStopPct`。
+- **动态时间管理**（[src/time_management.cpp](../src/time_management.cpp)、[src/search.cpp](../src/search.cpp)）：
+  - 已实现步数相位 S 型曲线 `phaseScale(ply)` 与 `fallingEval / instability / timeReduction / effortScale` 动态软停机（PR #47，留出集 LTC `+40.77 Elo`），并在纯棋钟模式下支持 `singleForcedMove`（PR #83）与 Rapfi 式 `singularRoot` 提前停机（PR #87）；可调参数为 `MoveOverhead` / `TimeMovesToGo` / `TimeOptimumPct` / `TimeMaximumPct` / `TimeIterStopPct`。
 - **多线程 Lazy SMP 专项**：
-  - 当前门控锁定 `Threads=1`。仓库已有 Lazy SMP 骨架（[src/threads.cpp](../src/threads.cpp)），但开启多核验证前需先修复 [ARCHITECTURE.md 2.8 节](ARCHITECTURE.md) 列出的 4 处并发与投票缺陷（TT 原子读写、`get_best_thread` 必败逻辑、`completedDepth` 竞态及线程多样性），并补齐 TSan 与多核扩展性测试。
+  - PR #68 已修复无锁原子 TT、死锁、原子 `completedDepth` 与 3+ 线程 `get_best_thread` 必败投票缺陷（详见 [ARCHITECTURE.md 2.8 节](ARCHITECTURE.md)）。常规 PR 门控仍默认 `Threads=1`，后续可借助 [docs/CLUSTER.md](CLUSTER.md) 专项推进多核搜索多样性与 `2T/4T/8T` 扩展性验证。
 
 ---
 
 ### 6. 静态搜索（`qsearch`）边界
 
-**代码位置**：[src/search.cpp:1025-1185](../src/search.cpp#L1025-L1185)（`Worker::qsearch`）与 [src/move.cpp:342-375](../src/move.cpp#L342-L375)（`MovePicker::genVCFMove`）。
+**代码位置**：[src/search.cpp](../src/search.cpp)（`Worker::qsearch`）与 [src/move.cpp](../src/move.cpp)（`MovePicker::genVCFMove`）。
 
-- 现状：`opT5` 强制防已跳过 `staticEval`（PR #11），入口已轮询 `check_time()` 并在 `threads.stop` 时由所有 worker 立即中止（PR #53），`genVCFMove` 仅在对手上一手附近 `EXPAND_L4` 生成局部 `>= T4` 冲四着并配合 `QSearchQuietLimit = 4` 收尾。
-- 经验教训：无界全盘 VCF（`-72.6 Elo`）与 Rapfi 式 `selfLast + EXPAND_S2L4` QVCF（`-52.9 / -55.9 Elo`）在当前 `qsearch` 架构下均出现严重组合爆炸或漏防退化；若未来需要长程算杀，应设计独立有界/带杀棋缓存的专用求解器而非扩大 `qsearch`。
+- 现状：`opT5` 强制防已跳过 `staticEval`（PR #11）并对 `opT5 == 1` 单一必应走绕过 `MovePicker` 的直接快路径（PR #80），入口已轮询 `check_time()` 并在 `threads.stop` 时由所有 worker 立即中止（PR #53），`genVCFMove` 仅在对手上一手附近 `EXPAND_L4` 生成局部 `>= T4` 冲四着并配合 `QSearchQuietLimit = 5` 收尾。
+- 经验教训：无界全盘 VCF（`-72.6 Elo`）、Rapfi 式 `selfLast + EXPAND_S2L4` QVCF（`-52.9 / -55.9 Elo`）以及高触发率盲目中层 VCF（`-42.6 Elo`, NPS `-30.2%`）均出现严重退化；若未来需要长程算杀，应设计严格低频门控或 Root 验毒盾牌式的独立无 NNUE 求解器而非扩大 `qsearch`。
 
 ---
 
@@ -114,9 +114,9 @@ python3 scripts/momoku_tune.py spsa \
 ```text
 查 ARCHITECTURE.md 避坑 → 提出单一假设 → [可选 SPSA 寻优 (仅 STC 库)]
     → 写入代码默认值 → verify --asan --strict-format
-    → Stage 1 STC (10+0.1, [0,+20]) → Stage 2 留出 LTC (60+0.6, [0,+15])
+    → Stage 1 STC (10+0.1, [0,+8]) → Stage 2 留出 LTC (60+0.6, [0,+8])
     → verify-games 审计 + report.html 复盘 → pr-check 生成 PR 描述
-    → 开 PR（6 项 CI 全绿 + 维护者私有盲测复核）
+    → 开 PR（CI 全绿 + 维护者私有盲测复核）
 ```
 
 ### 实操命令速查
@@ -154,4 +154,4 @@ python3 scripts/momoku_tune.py pr-check --base-ref origin/master \
   --output /tmp/exp/pr_body.md
 ```
 
-完整历史案例与逐代 Elo 账本（PR #4 → #55）请参见 [ARCHITECTURE.md 第三节](ARCHITECTURE.md)。
+完整历史案例与逐代 Elo 账本（PR #4 → #92）请参见 [ARCHITECTURE.md 第三节](ARCHITECTURE.md)。
