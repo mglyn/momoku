@@ -34,11 +34,22 @@ function detectRelaxedSimd() {
   }
 }
 
+const workerQuery = new URLSearchParams(self.location.search);
+const assetVersion = workerQuery.get("v") || "";
+
+function withAssetVersion(pathOrUrl) {
+  const url = new URL(pathOrUrl, self.location.href);
+  if (assetVersion && !url.searchParams.has("v")) {
+    url.searchParams.set("v", assetVersion);
+  }
+  return url.href;
+}
+
 // Emscripten 7+ pthreads spawns sub-workers using self.location.href (i.e. this worker.js)
 // with worker name "em-pthread". Hand those sub-workers straight over to the matching pthread runtime
 // so it owns self.onmessage without executing our controller bootstrap.
 if (self.name === "em-pthread") {
-  const requested = new URLSearchParams(self.location.search).get("variant") || "auto";
+  const requested = workerQuery.get("variant") || "auto";
   let mtVariant;
   if (requested === "multi-simd128" || requested === "multi-relaxed-simd128") {
     mtVariant = requested;
@@ -46,10 +57,10 @@ if (self.name === "em-pthread") {
     mtVariant = detectRelaxedSimd() ? "multi-relaxed-simd128" : "multi-simd128";
   }
   try {
-    importScripts(new URL(`./wasm/momoku-${mtVariant}.js`, self.location.href).href);
+    importScripts(withAssetVersion(`./wasm/momoku-${mtVariant}.js`));
   } catch (err) {
     if (mtVariant !== "multi-simd128") {
-      importScripts(new URL("./wasm/momoku-multi-simd128.js", self.location.href).href);
+      importScripts(withAssetVersion("./wasm/momoku-multi-simd128.js"));
     } else {
       throw err;
     }
@@ -111,21 +122,36 @@ function stopSearchDrainTimer() {
   }
 }
 
+function handleWorkerException(prefix, detail) {
+  pendingSearchTask = null;
+  if (hasPthreads && searching) {
+    // Stop the in-flight background search without releasing searching/activeTask or
+    // stopping the drain timer, so a subsequent search waits for the stale bestmove
+    // to drain and be discarded rather than inheriting it.
+    if (activeTask) activeTask.cancelled = true;
+    try {
+      stopEngineAsync();
+    } catch {}
+  } else {
+    stopSearchDrainTimer();
+    try {
+      stopEngineAsync();
+    } catch {}
+    searching = false;
+    activeTask = null;
+  }
+  self.postMessage({ type: "error", error: `${prefix}：${detail}` });
+}
+
 self.onerror = (event) => {
-  stopSearchDrainTimer();
-  searching = false;
-  activeTask = null;
   const msg = event?.message || String(event || "Unknown worker error");
-  self.postMessage({ type: "error", error: `引擎线程异常：${msg}` });
+  handleWorkerException("引擎线程异常", msg);
 };
 
 self.onunhandledrejection = (event) => {
-  stopSearchDrainTimer();
-  searching = false;
-  activeTask = null;
   const reason = event?.reason;
   const msg = reason?.message || String(reason || "Unhandled rejection");
-  self.postMessage({ type: "error", error: `引擎异步异常：${msg}` });
+  handleWorkerException("引擎异步异常", msg);
 };
 
 function sendCmd(line) {
@@ -184,7 +210,7 @@ function handleEngineLine(line) {
   }
 
   if (line.startsWith("info depth ")) {
-    if (activeTask) {
+    if (activeTask && !activeTask.cancelled) {
       if (stSliceTask && activeTask === stSliceTask) {
         const m = /^info depth (\d+)/.exec(line);
         if (m) {
@@ -562,7 +588,7 @@ async function initEngine(msg) {
   let lastErr = null;
   for (const variant of order) {
     const scriptName = `momoku-${variant}.js`;
-    const scriptUrl = new URL(`${base}/${scriptName}`, self.location.href).href;
+    const scriptUrl = withAssetVersion(`${base}/${scriptName}`);
     try {
       self.postMessage({ type: "status", text: `正在加载 WASM 引擎 (${variant})…` });
       self.MomokuModule = undefined;
@@ -580,7 +606,7 @@ async function initEngine(msg) {
         mainScriptUrlOrBlob: scriptUrl,
         pthreadPoolSize: targetMaxThreads + 2,
         locateFile(file) {
-          return new URL(`${base}/${file}`, self.location.href).href;
+          return withAssetVersion(`${base}/${file}`);
         },
         onLine(line) {
           handleEngineLine(line);
