@@ -182,6 +182,9 @@ class Position {
 	const uint16_t* candCols() const {
 		return _st[_cntMove].candCol;
 	}
+	// Compute the wider SQUARE3_LINE4 (Box(+-3) U LINE4) empty-square bitmask on demand,
+	// unioned with `candCol` so any border-opening expansion remains preserved.
+	void computeWideCandCols(uint16_t outCols[16]) const;
 	constexpr bool notin(Square sq) const {
 		int x = sq.x(), y = sq.y();
 		return x < 0 || y < 0 || x >= _gameSize || y >= _gameSize;

@@ -1050,8 +1050,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	}
 
 moves_loop:
+	// Dual-range candidate policy: use wider SQUARE3_LINE4 at root and deep PV nodes
+	// (plus lazy expansion on losing-defense fallback), while keeping compact SQUARE2_LINE3
+	// on routine interior nodes to avoid MovePicker/NNUE policy O(N) overhead.
+	const bool wideRange = rootNode || (PvNode && depth >= 10);
 	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
-				  &cont2History);
+				  &cont2History, wideRange);
 
 	value = bestValue;
 
@@ -1079,8 +1083,13 @@ moves_loop:
 			break;
 
 		move = mp.nextMove();
-		if (move == Square::NONE)
-			break;
+		if (move == Square::NONE) {
+			if (!is_loss(bestValue) || bestValue == -VALUE_INFINITE || !mp.tryExpandWide())
+				break;
+			move = mp.nextMove();
+			if (move == Square::NONE)
+				break;
+		}
 
 		if (move == excludedMove)
 			continue;

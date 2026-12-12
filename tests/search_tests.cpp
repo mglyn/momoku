@@ -1473,11 +1473,16 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 		Position pos(RULE_BOARD_SIZE);
 		pos.make_move(Square(0, 0));
 		const auto before = move_set(genRootMove(pos));
-		check(!before.count(Square(4, 4)._sq), "default CAND_RANGE should not emit (4, 4) from corner (0, 0)");
-		check(!before.count(Square(7, 7)._sq), "default CAND_RANGE should not emit center (7, 7) from corner (0, 0)");
+		check(!pos.cand(Square(4, 4)), "compact SQUARE2_LINE3 should not emit (4, 4) from corner (0, 0)");
+		check(before.count(Square(4, 4)._sq), "wide SQUARE3_LINE4 root must emit diagonal LINE4 (4, 4) from (0, 0)");
+		check(!before.count(Square(4, 3)._sq), "wide SQUARE3_LINE4 must not emit non-ray dist=4 (4, 3) from (0, 0)");
+		check(!before.count(Square(7, 7)._sq), "wide SQUARE3_LINE4 must not emit center (7, 7) from corner (0, 0)");
 		Opening::expandSwap1Candidates(pos, {Square(0, 0)});
 		const auto after = move_set(genRootMove(pos));
-		check(after.count(Square(4, 4)._sq), "Swap1 border expansion must emit distance-4 reply (4, 4) from (0, 0)");
+		check(pos.cand(Square(4, 4)) && after.count(Square(4, 4)._sq),
+			  "Swap1 border expansion must emit distance-4 reply (4, 4) in both compact and wide sets");
+		check(after.count(Square(4, 3)._sq),
+			  "Swap1 border expansion must emit non-ray Box(+-4) reply (4, 3) from (0, 0)");
 		check(after.count(Square(7, 7)._sq), "Swap1 border expansion must emit center (7, 7) from (0, 0)");
 		const uint64_t keyBefore = pos.key();
 		pos.make_move(Square(7, 7));
@@ -1523,11 +1528,24 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 		play(posNarrow, narrowHist);
 		Opening::expandSwap1Candidates(posNarrow, narrowHist);
 
-		const auto wideMoves = move_set(genRootMove(posWide));
-		const auto narrowMoves = move_set(genRootMove(posNarrow));
-		check(wideMoves.size() > narrowMoves.size() && wideMoves.count(Square(1, 3)._sq) &&
-				  !narrowMoves.count(Square(1, 3)._sq),
-			  "Swap1 history prefixes must produce distinct wide vs narrow candidate sets");
+		check(posWide.cand(Square(1, 3)) && !posNarrow.cand(Square(1, 3)),
+			  "Swap1 history prefixes must produce distinct compact interior candidate sets");
+		// Also verify distinct root-level wide sets when (4,4) does not already cover Box(+-4) of (0,0).
+		{
+			const std::vector<Square> wideCorner{Square(0, 0), Square(7, 7), Square(8, 8)};
+			const std::vector<Square> narrowCorner{Square(8, 8), Square(7, 7), Square(0, 0)};
+			Position pW(RULE_BOARD_SIZE), pN(RULE_BOARD_SIZE);
+			play(pW, wideCorner);
+			Opening::expandSwap1Candidates(pW, wideCorner);
+			play(pN, narrowCorner);
+			Opening::expandSwap1Candidates(pN, narrowCorner);
+			const auto wideRoot = move_set(genRootMove(pW));
+			const auto narrowRoot = move_set(genRootMove(pN));
+			check(wideRoot.size() > narrowRoot.size() && wideRoot.count(Square(1, 4)._sq) &&
+					  !narrowRoot.count(Square(1, 4)._sq),
+				  "Swap1 history prefixes must produce distinct wide vs narrow root candidate sets");
+			check(pW.key() != pN.key(), "distinct wide vs narrow Swap1 roots must not share a TT key");
+		}
 		check(posWide.key() != posNarrow.key(),
 			  "positions with different Swap1 candidate sets must not share a TT key");
 
@@ -2068,12 +2086,17 @@ void test_border_opening_candidates_without_swap1(SearchHarness& harness, bool n
 	{
 		Position pos(RULE_BOARD_SIZE);
 		pos.make_move(Square(7, 1));
-		const auto before = move_set(genRootMove(pos));
-		check(before.count(Square(7, 4)._sq), "unclipped SQUARE2_LINE3 must emit collinear dist=3 (7, 4) from (7, 1)");
-		check(!before.count(Square(6, 4)._sq) && !before.count(Square(8, 4)._sq),
-			  "default SQUARE2_LINE3 should not emit non-collinear dist=3 corners (6, 4)/(8, 4) from (7, 1)");
+		const auto beforeRoot = move_set(genRootMove(pos));
+		check(pos.cand(Square(7, 4)), "compact SQUARE2_LINE3 must emit collinear dist=3 (7, 4) from (7, 1)");
+		check(!pos.cand(Square(6, 4)) && !pos.cand(Square(8, 4)),
+			  "compact SQUARE2_LINE3 should not emit non-collinear dist=3 corners (6, 4)/(8, 4) from (7, 1)");
+		check(beforeRoot.count(Square(7, 4)._sq) && beforeRoot.count(Square(6, 4)._sq) &&
+				  beforeRoot.count(Square(8, 4)._sq),
+			  "wide SQUARE3_LINE4 root must natively include distance-3 replies (6,4), (7,4), (8,4) from (7,1)");
 		Opening::expandBorderCandidates(pos, {Square(7, 1)});
 		const auto after = move_set(genRootMove(pos));
+		check(pos.cand(Square(6, 4)) && pos.cand(Square(8, 4)),
+			  "border expansion must also propagate distance-3 corners (6,4)/(8,4) into compact interior candCol");
 		check(after.count(Square(7, 4)._sq) && after.count(Square(6, 4)._sq) && after.count(Square(8, 4)._sq),
 			  "border expansion must include distance-3 replies (6,4), (7,4), (8,4) from (7,1)");
 	}

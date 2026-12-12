@@ -36,6 +36,37 @@ namespace {
 // excluding non-collinear dist=3 corners and dist=4 squares.
 alignas(32) uint16_t S2L3_COL_MASK[RULE_BOARD_SIZE * RULE_BOARD_SIZE][16] = {};
 
+// Per-square column bitmask for SQUARE3_LINE4 (Box(+-3) U LINE4): used on demand at
+// root, deep PV, and losing-defense fallback nodes without adding state to StateInfo
+// or per-move overhead to Position::make_move().
+alignas(32) uint16_t S3L4_COL_MASK[RULE_BOARD_SIZE * RULE_BOARD_SIZE][16] = {};
+
+[[maybe_unused]] const bool S3L4_COL_MASK_INIT = [] {
+	static constexpr int rayDx[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+	static constexpr int rayDy[8] = {0, 0, 1, -1, 1, -1, -1, 1};
+	for (int x = 0; x < RULE_BOARD_SIZE; ++x) {
+		for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+			uint16_t* mask = S3L4_COL_MASK[x * RULE_BOARD_SIZE + y];
+			for (int dx = -3; dx <= 3; ++dx) {
+				for (int dy = -3; dy <= 3; ++dy) {
+					if (dx == 0 && dy == 0)
+						continue;
+					const int nx = x + dx, ny = y + dy;
+					if (nx >= 0 && nx < RULE_BOARD_SIZE && ny >= 0 && ny < RULE_BOARD_SIZE)
+						mask[nx] |= static_cast<uint16_t>(1U << ny);
+				}
+			}
+			for (int dir = 0; dir < 8; ++dir) {
+				const int nx = x + rayDx[dir] * 4;
+				const int ny = y + rayDy[dir] * 4;
+				if (nx >= 0 && nx < RULE_BOARD_SIZE && ny >= 0 && ny < RULE_BOARD_SIZE)
+					mask[nx] |= static_cast<uint16_t>(1U << ny);
+			}
+		}
+	}
+	return true;
+}();
+
 [[maybe_unused]] const bool S2L3_COL_MASK_INIT = [] {
 	static constexpr int rayDx[8] = {1, -1, 0, 0, 1, -1, 1, -1};
 	static constexpr int rayDy[8] = {0, 0, 1, -1, 1, -1, -1, 1};
@@ -658,4 +689,18 @@ void Position::apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask) {
 	}
 
 	st.key ^= expansionKey;
+}
+
+void Position::computeWideCandCols(uint16_t outCols[16]) const {
+	const StateInfo& st = _st[_cntMove];
+	for (int col = 0; col < 16; ++col)
+		outCols[col] = st.candCol[col];
+	for (int i = 0; i < _cntMove; ++i) {
+		const Square s = _st[i + 1].move;
+		const uint16_t* __restrict m = S3L4_COL_MASK[s.x() * RULE_BOARD_SIZE + s.y()];
+		for (int col = 0; col < 16; ++col)
+			outCols[col] |= m[col];
+	}
+	for (int col = 0; col < 16; ++col)
+		outCols[col] &= static_cast<uint16_t>(~st.occCol[col]);
 }

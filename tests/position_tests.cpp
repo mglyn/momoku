@@ -834,7 +834,24 @@ std::set<int> move_set(const std::vector<Square>& moves) {
 	return result;
 }
 
-std::vector<Square> expected_candidate_moves(const Position& position) {
+bool is_in_square3_line4(const Position& position, Square square) {
+	if (position.cand(square))
+		return true;
+	const int x = square.x();
+	const int y = square.y();
+	for (int i = 0; i < position.cntMove(); ++i) {
+		const Square stone = position.moveAt(i);
+		const int dx = std::abs(x - stone.x());
+		const int dy = std::abs(y - stone.y());
+		if (std::max(dx, dy) <= 3)
+			return true;
+		if ((dx == 0 && dy == 4) || (dy == 0 && dx == 4) || (dx == 4 && dy == 4))
+			return true;
+	}
+	return false;
+}
+
+std::vector<Square> expected_candidate_moves(const Position& position, bool wide = false) {
 	const StateInfo& state = position.st();
 	const Piece us = position.side_to_move();
 	const Piece opponent = ~us;
@@ -850,6 +867,19 @@ std::vector<Square> expected_candidate_moves(const Position& position) {
 			for (int y = state.range.y1; y <= state.range.y2; ++y) {
 				const Square square(x, y);
 				if (position[square] == Empty && predicate(square))
+					expected.push_back(square);
+			}
+		}
+	};
+	auto collectNormal = [&]() {
+		if (!wide) {
+			collect([&](Square square) { return position.cand(square); });
+			return;
+		}
+		for (int x = 0; x < position.gameSize(); ++x) {
+			for (int y = 0; y < position.gameSize(); ++y) {
+				const Square square(x, y);
+				if (position[square] == Empty && is_in_square3_line4(position, square))
 					expected.push_back(square);
 			}
 		}
@@ -871,9 +901,9 @@ std::vector<Square> expected_candidate_moves(const Position& position) {
 	} else if (state.cntT[T4H3][opponent]) {
 		expected = genT4H3Defence(position);
 		if (expected.empty())
-			collect([&](Square square) { return position.cand(square); });
+			collectNormal();
 	} else {
-		collect([&](Square square) { return position.cand(square); });
+		collectNormal();
 	}
 
 	return expected;
@@ -881,30 +911,61 @@ std::vector<Square> expected_candidate_moves(const Position& position) {
 
 void validate_candidate_contract(const Position& position, std::string_view context) {
 	const std::string prefix(context);
-	const std::vector<Square> expected = expected_candidate_moves(position);
+	const std::vector<Square> expectedCompact = expected_candidate_moves(position, false);
+	const std::vector<Square> expectedWide = expected_candidate_moves(position, true);
 	const std::vector<Square> rootMoves = genRootMove(position);
 
-	MovePicker picker(P_main, position, nullptr, nullptr, Square::NONE);
-	std::vector<Square> pickerMoves;
-	for (Square move = picker.nextMove(); move != Square::NONE; move = picker.nextMove())
-		pickerMoves.push_back(move);
+	MovePicker compactPicker(P_main, position, nullptr, nullptr, Square::NONE, nullptr, 0, nullptr, nullptr, false);
+	std::vector<Square> compactMoves;
+	for (Square move = compactPicker.nextMove(); move != Square::NONE; move = compactPicker.nextMove())
+		compactMoves.push_back(move);
+
+	std::vector<Square> fallbackMoves;
+	if (compactPicker.tryExpandWide()) {
+		for (Square move = compactPicker.nextMove(); move != Square::NONE; move = compactPicker.nextMove())
+			fallbackMoves.push_back(move);
+	}
+	check(!compactPicker.tryExpandWide(), prefix + ": tryExpandWide() must be idempotent");
+
+	MovePicker widePicker(P_main, position, nullptr, nullptr, Square::NONE, nullptr, 0, nullptr, nullptr, true);
+	std::vector<Square> wideMoves;
+	for (Square move = widePicker.nextMove(); move != Square::NONE; move = widePicker.nextMove())
+		wideMoves.push_back(move);
 
 	for (const Square move : rootMoves) {
 		check(!position.notin(move) && position[move] == Empty,
 			  prefix + ": root generator returned invalid move " + square_name(move));
 	}
-	for (const Square move : pickerMoves) {
+	for (const Square move : compactMoves) {
 		check(!position.notin(move) && position[move] == Empty,
-			  prefix + ": MovePicker returned invalid move " + square_name(move));
+			  prefix + ": compact MovePicker returned invalid move " + square_name(move));
+	}
+	for (const Square move : wideMoves) {
+		check(!position.notin(move) && position[move] == Empty,
+			  prefix + ": wide MovePicker returned invalid move " + square_name(move));
 	}
 
-	const std::set<int> expectedSet = move_set(expected);
+	const std::set<int> expectedCompactSet = move_set(expectedCompact);
+	const std::set<int> expectedWideSet = move_set(expectedWide);
 	const std::set<int> rootSet = move_set(rootMoves);
-	const std::set<int> pickerSet = move_set(pickerMoves);
+	const std::set<int> compactSet = move_set(compactMoves);
+	const std::set<int> wideSet = move_set(wideMoves);
+	const std::set<int> fallbackSet = move_set(fallbackMoves);
+
 	check(rootSet.size() == rootMoves.size(), prefix + ": root generator returned duplicate moves");
-	check(pickerSet.size() == pickerMoves.size(), prefix + ": MovePicker returned duplicate moves");
-	check(rootSet == expectedSet, prefix + ": root candidate set violates its tactical contract");
-	check(pickerSet == expectedSet, prefix + ": MovePicker candidate set violates its tactical contract");
+	check(compactSet.size() == compactMoves.size(), prefix + ": compact MovePicker returned duplicate moves");
+	check(wideSet.size() == wideMoves.size(), prefix + ": wide MovePicker returned duplicate moves");
+	check(fallbackSet.size() == fallbackMoves.size(), prefix + ": tryExpandWide() returned duplicate moves");
+	check(rootSet == expectedWideSet, prefix + ": root candidate set violates SQUARE3_LINE4 contract");
+	check(wideSet == expectedWideSet, prefix + ": wide MovePicker violates SQUARE3_LINE4 contract");
+	check(compactSet == expectedCompactSet, prefix + ": compact MovePicker violates SQUARE2_LINE3 contract");
+
+	std::set<int> unionSet = compactSet;
+	for (int sq : fallbackSet) {
+		check(!compactSet.contains(sq), prefix + ": tryExpandWide() overlapped with compact SQUARE2_LINE3 set");
+		unionSet.insert(sq);
+	}
+	check(unionSet == expectedWideSet, prefix + ": compact U tryExpandWide() must equal SQUARE3_LINE4");
 }
 
 void test_opponent_t4h3_defence_generation() {
@@ -1140,17 +1201,39 @@ void test_knight_candidate_geometry() {
 	validate_position(pos, board, "knight candidate geometry 2-ply");
 	validate_candidate_contract(pos, "knight candidate contract 2-ply");
 
-	const auto moves2 = move_set(genRootMove(pos));
-	check(moves2.contains(raw_index(Square(9, 6))), "isolated knight square (9,6) missing on (7,7)-(8,8)");
-	check(moves2.contains(raw_index(Square(6, 9))), "isolated knight square (6,9) missing on (7,7)-(8,8)");
-	check(moves2.contains(raw_index(Square(10, 7))), "inner dist=3 square (10,7) missing");
-	check(moves2.contains(raw_index(Square(4, 7))), "outer dist=3 collinear ray square (4,7) missing");
-	check(moves2.contains(raw_index(Square(11, 8))), "outer dist=3 collinear ray square (11,8) missing");
-	check(!moves2.contains(raw_index(Square(4, 6))), "non-collinear dist=3 corner (4,6) must be excluded");
-	check(!moves2.contains(raw_index(Square(11, 6))), "non-collinear dist=3 corner (11,6) must be excluded");
+	auto collectCompact = [](const Position& p) {
+		MovePicker mp(P_main, p, nullptr, nullptr, Square::NONE, nullptr, 0, nullptr, nullptr, false);
+		std::vector<Square> out;
+		for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+			out.push_back(m);
+		return move_set(out);
+	};
+	const auto compact2 = collectCompact(pos);
+	check(compact2.contains(raw_index(Square(9, 6))),
+		  "isolated knight square (9,6) missing from compact SQUARE2_LINE3");
+	check(compact2.contains(raw_index(Square(6, 9))),
+		  "isolated knight square (6,9) missing from compact SQUARE2_LINE3");
+	check(compact2.contains(raw_index(Square(10, 7))), "inner dist=3 square (10,7) missing from compact SQUARE2_LINE3");
+	check(compact2.contains(raw_index(Square(4, 7))),
+		  "outer dist=3 ray square (4,7) missing from compact SQUARE2_LINE3");
+	check(compact2.contains(raw_index(Square(11, 8))),
+		  "outer dist=3 ray square (11,8) missing from compact SQUARE2_LINE3");
+	check(!compact2.contains(raw_index(Square(4, 6))),
+		  "dist=3 corner (4,6) must stay excluded in compact SQUARE2_LINE3");
+	check(!compact2.contains(raw_index(Square(11, 6))),
+		  "dist=3 corner (11,6) must stay excluded in compact SQUARE2_LINE3");
 
-	// 2. Non-knight dist=4 square inside Box(+-2): stones at (7,7) and (3,11) give
-	// Box(+-2) = [1..9]x[5..13]; (7,11) is dist=4 from both and not knight-adjacent.
+	const auto wide2 = move_set(genRootMove(pos));
+	check(wide2.contains(raw_index(Square(4, 6))), "dist=3 corner (4,6) must be included in wide SQUARE3_LINE4");
+	check(wide2.contains(raw_index(Square(11, 6))), "dist=3 corner (11,6) must be included in wide SQUARE3_LINE4");
+	check(wide2.contains(raw_index(Square(3, 7))), "collinear dist=4 ray (3,7) must be included in wide SQUARE3_LINE4");
+	check(wide2.contains(raw_index(Square(12, 8))),
+		  "collinear dist=4 ray (12,8) must be included in wide SQUARE3_LINE4");
+	check(!wide2.contains(raw_index(Square(3, 6))), "non-collinear dist=4 (3,6) must stay excluded in SQUARE3_LINE4");
+	check(!wide2.contains(raw_index(Square(2, 7))), "dist=5 square (2,7) must stay excluded in SQUARE3_LINE4");
+
+	// 2. Collinear dist=4 square (7,11) on (7,7)-(3,11): excluded in compact SQUARE2_LINE3,
+	// included in wide SQUARE3_LINE4.
 	Position posSpread;
 	ReferenceBoard boardSpread;
 	for (Square sq : {Square(7, 7), Square(3, 11)}) {
@@ -1159,11 +1242,14 @@ void test_knight_candidate_geometry() {
 	}
 	validate_position(posSpread, boardSpread, "knight candidate geometry spread");
 	validate_candidate_contract(posSpread, "knight candidate contract spread");
-	const auto movesSpread = move_set(genRootMove(posSpread));
-	check(!movesSpread.contains(raw_index(Square(7, 11))),
-		  "non-knight dist=4 square (7,11) must be excluded under (LINE3 U KNIGHT) cap Box(+-2)");
-	check(movesSpread.contains(raw_index(Square(7, 10))), "inner dist=3 square (7,10) must be included");
-	check(movesSpread.contains(raw_index(Square(8, 9))), "knight square (8,9) must be included");
+	const auto compactSpread = collectCompact(posSpread);
+	const auto wideSpread = move_set(genRootMove(posSpread));
+	check(!compactSpread.contains(raw_index(Square(7, 11))),
+		  "dist=4 square (7,11) must stay excluded in compact SQUARE2_LINE3");
+	check(wideSpread.contains(raw_index(Square(7, 11))),
+		  "collinear dist=4 square (7,11) must be included in wide SQUARE3_LINE4");
+	check(compactSpread.contains(raw_index(Square(7, 10))), "dist=3 ray (7,10) must be included");
+	check(compactSpread.contains(raw_index(Square(8, 9))), "knight square (8,9) must be included");
 }
 
 void run_test(std::string_view name, void (*test)()) {
