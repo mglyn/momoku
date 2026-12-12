@@ -795,6 +795,53 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual(evs_cl[0]["swing_cp"], -1200)
         self.assertEqual(evs_cl[1]["clock_ms"], 120.5)
 
+        # 4b. TC-scaled low_clock threshold eliminates false positives on fast STC increment pacing
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((4610.0, 46.1)), 66.1, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((10000.0, 100.0)), 120.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((27660.0, 276.6)), 200.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((10000.0, 0.0)), 50.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms((60000.0, 0.0)), 200.0, places=3)
+        self.assertAlmostEqual(mt.low_clock_threshold_ms(None), 200.0, places=3)
+
+        g_stc_healthy_clk = {
+            "opening_plies": 0,
+            "plies": 2,
+            "winner": "black",
+            "end": "five",
+            "moves": ["7,7", "8,8"],
+            "search": [
+                {"depth": 20, "score": 10, "bound": None, "clock": 75.3},
+                {"depth": 20, "score": -10, "bound": None, "clock": 95.5},
+            ],
+        }
+        self.assertEqual(mt.detect_game_anomalies(g_stc_healthy_clk, tc_ms=(4610.0, 46.1)), [])
+
+        g_stc_danger_clk = dict(
+            g_stc_healthy_clk,
+            search=[
+                {"depth": 20, "score": 10, "bound": None, "clock": 58.0},
+                {"depth": 20, "score": -10, "bound": None, "clock": 95.5},
+            ],
+        )
+        evs_stc_lc = mt.detect_game_anomalies(g_stc_danger_clk, tc_ms=(4610.0, 46.1))
+        self.assertEqual([(e["kind"], e["clock_ms"]) for e in evs_stc_lc], [("low_clock", 58.0)])
+
+        tr_stc_lc = mt.MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=(4610.0, 46.1))
+        for i in range(3):
+            tr_stc_lc.add_pair(
+                {
+                    "pair_idx": i,
+                    "opening_id": f"op-lc-{i}",
+                    "opening_moves": [],
+                    "game_cand_black": g_stc_healthy_clk,
+                    "game_cand_white": g_stc_danger_clk,
+                }
+            )
+        lc_warns = {w["code"]: w for w in tr_stc_lc.summarize()["warnings"]}
+        self.assertIn("low_clock", lc_warns)
+        self.assertEqual(lc_warns["low_clock"]["count"], 3)
+        self.assertIn("66.1 ms", lc_warns["low_clock"]["detail"])
+
         # 5. False-positive guards: monotonic win climb, aspiration bounds ('u'/'l'), and time_forfeit
         g_clean = {
             "opening_plies": 0,

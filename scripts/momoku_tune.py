@@ -1226,6 +1226,7 @@ ANOMALY_BLUNDER_TO_MATE_PREV_CP = 150
 ANOMALY_HIGH_MATE_PLIES = 12
 ANOMALY_SHORT_MATE_PLIES = 16
 ANOMALY_LOW_CLOCK_MS = 200.0
+ANOMALY_LOW_CLOCK_PRE_INC_MS = 20.0
 ANOMALY_FAST_FIVE_MAX_PLIES = 28
 ANOMALY_FAST_FIVE_MAX_SEARCH_PLIES = 20
 ANOMALY_HIGH_DRAW_PLY_RATE = 0.10
@@ -1321,7 +1322,41 @@ def classify_blunder_to_mate(
     return None
 
 
-def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[dict[str, Any]]:
+def low_clock_threshold_ms(tc_ms: Any = None) -> float:
+    """Post-increment remaining-clock threshold (ms) for low_clock warnings.
+
+    `play_single_game` records `clock` after adding `inc_ms`, so on NPS-scaled STC
+    (e.g. 10+0.1 * 0.46 -> 4.6s + 46ms) healthy endgame increment pacing stabilizes
+    around ~75 ms (~29 ms pre-increment). When scaled `(base_ms, inc_ms)` is known,
+    warn only below `min(200 ms, max(inc_ms + 20 ms, 0.5% * base_ms))`.
+    """
+    if isinstance(tc_ms, (list, tuple)) and len(tc_ms) == 2:
+        raw_base, raw_inc = tc_ms
+        if (
+            isinstance(raw_base, (int, float))
+            and not isinstance(raw_base, bool)
+            and isinstance(raw_inc, (int, float))
+            and not isinstance(raw_inc, bool)
+            and math.isfinite(float(raw_base))
+            and math.isfinite(float(raw_inc))
+            and float(raw_base) > 0.0
+            and float(raw_inc) >= 0.0
+        ):
+            base_ms = float(raw_base)
+            inc_ms = float(raw_inc)
+            return min(
+                ANOMALY_LOW_CLOCK_MS,
+                max(inc_ms + ANOMALY_LOW_CLOCK_PRE_INC_MS, base_ms * 0.005),
+            )
+    return ANOMALY_LOW_CLOCK_MS
+
+
+def detect_game_anomalies(
+    game: dict[str, Any],
+    *,
+    max_events: int = 3,
+    tc_ms: tuple[float, float] | list[float] | None = None,
+) -> list[dict[str, Any]]:
     """Inspect one completed game's per-move telemetry for tactical or clock anomalies.
 
     All checks are read-only advisory signals (never invalidate a legally completed game):
@@ -1334,7 +1369,8 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
       or from >= 0 cp to a 13-16 ply mate (typical Freestyle VCT horizon jump).
     - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
       in one turn (non-mate scores, aspiration-bound filtered).
-    - `low_clock` (warn): remaining clock drops below 200 ms without forfeiting.
+    - `low_clock` (warn): remaining post-increment clock drops below the TC-scaled near-forfeit
+      threshold (`low_clock_threshold_ms(tc_ms)`, capped at 200 ms) without forfeiting.
     """
     search = game.get("search")
     if not isinstance(search, list) or not search:
@@ -1345,6 +1381,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
     winner = game.get("winner")
     end_reason = game.get("end")
     total_plies = int(game.get("plies", len(moves)))
+    low_clock_ms = low_clock_threshold_ms(tc_ms if tc_ms is not None else game.get("tc_ms"))
 
     prev_entry: dict[str, tuple[int, str, int, Any, int | None]] = {}
     confirmed_win: dict[str, tuple[int, str, int, int | None]] = {}
@@ -1367,7 +1404,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
         depth = entry.get("depth")
         depth_int = int(depth) if isinstance(depth, int) and not isinstance(depth, bool) else None
         clock = entry.get("clock")
-        if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < ANOMALY_LOW_CLOCK_MS:
+        if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < low_clock_ms:
             prev_mc = min_clock.get(side)
             if prev_mc is None or float(clock) < prev_mc[0]:
                 min_clock[side] = (float(clock), ply, move_str)
@@ -1536,7 +1573,12 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
 
 
 def detect_pair_anomalies(
-    pair: dict[str, Any], *, cand_label: str = "cand", base_label: str = "base", max_per_game: int = 3
+    pair: dict[str, Any],
+    *,
+    cand_label: str = "cand",
+    base_label: str = "base",
+    max_per_game: int = 3,
+    tc_ms: tuple[float, float] | list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run detect_game_anomalies on both games of a paired opening and tag engine roles."""
     out: list[dict[str, Any]] = []
@@ -1544,7 +1586,7 @@ def detect_pair_anomalies(
         g = pair.get(key)
         if not isinstance(g, dict):
             continue
-        for ev in detect_game_anomalies(g, max_events=max_per_game):
+        for ev in detect_game_anomalies(g, max_events=max_per_game, tc_ms=tc_ms):
             is_cand = (ev["side"] == "black") == cand_black
             rec = dict(ev)
             rec["game"] = game_tag
@@ -1581,10 +1623,19 @@ def format_anomaly_event(ev: dict[str, Any]) -> str:
 class MatchAnomalyTracker:
     """Streaming tactical & statistical anomaly aggregator for a 2-engine SPRT/match."""
 
-    def __init__(self, *, cand_label: str = "cand", base_label: str = "base", max_events: int = 50):
+    def __init__(
+        self,
+        *,
+        cand_label: str = "cand",
+        base_label: str = "base",
+        max_events: int = 50,
+        tc_ms: tuple[float, float] | list[float] | None = None,
+    ):
         self.cand_label = cand_label
         self.base_label = base_label
         self.max_events = max_events
+        self.tc_ms = tc_ms
+        self.low_clock_ms = low_clock_threshold_ms(tc_ms)
         self.pairs = 0
         self.games = 0
         self.draw_ply_games = 0
@@ -1626,7 +1677,9 @@ class MatchAnomalyTracker:
                 if plies < op_entry[2]:
                     op_entry[2] = plies
 
-        evs = detect_pair_anomalies(pair, cand_label=self.cand_label, base_label=self.base_label)
+        evs = detect_pair_anomalies(
+            pair, cand_label=self.cand_label, base_label=self.base_label, tc_ms=self.tc_ms
+        )
         for ev in evs:
             k = ev["kind"]
             self.kind_counts[k] = self.kind_counts.get(k, 0) + 1
@@ -1734,7 +1787,7 @@ class MatchAnomalyTracker:
                     "severity": "warn",
                     "title": "残局低时风险 (Low Clock)",
                     "count": lc_cnt,
-                    "detail": f"{lc_cnt} 局剩余时间曾跌破 {int(ANOMALY_LOW_CLOCK_MS)} ms，存在超时判负风险。",
+                    "detail": f"{lc_cnt} 局剩余时间曾跌破 {round(self.low_clock_ms, 1):g} ms，存在超时判负风险。",
                 }
             )
 
@@ -1815,9 +1868,13 @@ class MatchAnomalyTracker:
 
 
 def summarize_match_anomalies(
-    pairs: list[dict[str, Any]], *, cand_label: str = "cand", base_label: str = "base"
+    pairs: list[dict[str, Any]],
+    *,
+    cand_label: str = "cand",
+    base_label: str = "base",
+    tc_ms: tuple[float, float] | list[float] | None = None,
 ) -> dict[str, Any]:
-    tracker = MatchAnomalyTracker(cand_label=cand_label, base_label=base_label)
+    tracker = MatchAnomalyTracker(cand_label=cand_label, base_label=base_label, tc_ms=tc_ms)
     for pr in pairs:
         tracker.add_pair(pr)
     return tracker.summarize()
@@ -2087,7 +2144,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
     print(f"[match:{args.preset}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
-    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base")
+    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=tc_ms)
     renderer = None
     last_render = -math.inf
     pending = deque()
@@ -2745,7 +2802,7 @@ def render_match_html(out_dir: Path) -> Path:
     if final and audit_path.exists():
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
 
-    anomalies = summarize_match_anomalies(pairs)
+    anomalies = summarize_match_anomalies(pairs, tc_ms=meta.get("tc_ms"))
     anoms_compact = {
         "high_count": anomalies["high_count"],
         "warn_count": anomalies["warn_count"],
@@ -2805,8 +2862,8 @@ def cmd_verify_games(args: argparse.Namespace) -> int:
     audit = audit_match_dir(out_dir, replay=args.replay, replay_workers=args.workers, watchdog=args.watchdog)
     _print_audit(audit)
     try:
-        _, pairs, _ = load_match_dir(out_dir)
-        _print_anomalies(summarize_match_anomalies(pairs))
+        meta_v, pairs, _ = load_match_dir(out_dir)
+        _print_anomalies(summarize_match_anomalies(pairs, tc_ms=meta_v.get("tc_ms")))
     except Exception:
         pass
     if not args.no_write and (out_dir / "report.json").exists():
