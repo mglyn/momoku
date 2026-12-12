@@ -377,6 +377,20 @@ async function applyOptions(opts, seq = 0) {
   }
 }
 
+function failSearchStartup(err) {
+  stopSearchDrainTimer();
+  if (stSliceTimer !== null) {
+    clearTimeout(stSliceTimer);
+    stSliceTimer = null;
+  }
+  stSliceTask = null;
+  searching = false;
+  activeTask = null;
+  pendingSearchTask = null;
+  const detail = err?.message || String(err || "Unknown search startup error");
+  self.postMessage({ type: "error", fatal: true, error: `启动搜索失败：${detail}` });
+}
+
 function runSingleThreadAnalyzeSlice() {
   if (!stSliceTask || stSliceTask.cancelled) return;
   const task = stSliceTask;
@@ -393,10 +407,15 @@ function runSingleThreadAnalyzeSlice() {
 
   activeTask = task;
   searching = true;
-  sendCmd(`setoption name MultiPV value ${task.multiPV}`);
-  sendCmd(positionCmd(task.moves));
-  // Synchronous in single-thread WASM; info lines stream to main thread during this call.
-  sendCmd(`go depth ${depth}`);
+  try {
+    sendCmd(`setoption name MultiPV value ${task.multiPV}`);
+    sendCmd(positionCmd(task.moves));
+    // Synchronous in single-thread WASM; info lines stream to main thread during this call.
+    sendCmd(`go depth ${depth}`);
+  } catch (err) {
+    failSearchStartup(err);
+    return;
+  }
   searching = false;
 
   if (
@@ -460,9 +479,14 @@ async function executeTask(task) {
 
   if (task.kind === "probe") {
     activeTask = task;
-    sendCmd(positionCmd(task.moves));
-    sendCmd("eval");
-    sendCmd("policy");
+    try {
+      sendCmd(positionCmd(task.moves));
+      sendCmd("eval");
+      sendCmd("policy");
+    } catch (err) {
+      failSearchStartup(err);
+      return;
+    }
     activeTask = null;
     drainTasks();
     return;
@@ -470,44 +494,52 @@ async function executeTask(task) {
 
   if (task.kind === "analyze") {
     activeTask = task;
-    sendCmd(positionCmd(task.moves));
-    sendCmd("eval");
-    sendCmd("policy");
+    try {
+      sendCmd(positionCmd(task.moves));
+      sendCmd("eval");
+      sendCmd("policy");
 
-    if (hasPthreads) {
-      sendCmd(`setoption name MultiPV value ${task.multiPV}`);
-      searching = true;
-      const goCmd = task.maxDepth > 0 ? `go depth ${task.maxDepth}` : "go infinite";
-      sendCmd(goCmd);
-      if (searching) startSearchDrainTimer();
-    } else {
-      const cap = task.maxDepth > 0 ? Math.min(task.maxDepth, 199) : 199;
-      const startDepth = Math.min(4, cap);
-      stSliceTask = { ...task, cap, nextDepth: startDepth, curDepth: 0, lastDepth: 0, cancelled: false };
-      activeTask = null;
-      stSliceTimer = setTimeout(() => {
-        stSliceTimer = null;
-        runSingleThreadAnalyzeSlice();
-      }, 0);
+      if (hasPthreads) {
+        sendCmd(`setoption name MultiPV value ${task.multiPV}`);
+        searching = true;
+        const goCmd = task.maxDepth > 0 ? `go depth ${task.maxDepth}` : "go infinite";
+        sendCmd(goCmd);
+        if (searching) startSearchDrainTimer();
+      } else {
+        const cap = task.maxDepth > 0 ? Math.min(task.maxDepth, 199) : 199;
+        const startDepth = Math.min(4, cap);
+        stSliceTask = { ...task, cap, nextDepth: startDepth, curDepth: 0, lastDepth: 0, cancelled: false };
+        activeTask = null;
+        stSliceTimer = setTimeout(() => {
+          stSliceTimer = null;
+          runSingleThreadAnalyzeSlice();
+        }, 0);
+      }
+    } catch (err) {
+      failSearchStartup(err);
     }
     return;
   }
 
   if (task.kind === "play") {
     activeTask = task;
-    sendCmd(positionCmd(task.moves));
-    sendCmd("eval");
-    sendCmd("policy");
-    sendCmd("setoption name MultiPV value 1");
-    searching = true;
-    const swapFlag = task.swapable ? " swapable" : "";
-    if (task.depth > 0) {
-      sendCmd(`go depth ${task.depth}${swapFlag}`);
-    } else {
-      const ms = Math.max(100, Number(task.movetime) || 1000);
-      sendCmd(`go movetime ${ms}${swapFlag}`);
+    try {
+      sendCmd(positionCmd(task.moves));
+      sendCmd("eval");
+      sendCmd("policy");
+      sendCmd("setoption name MultiPV value 1");
+      searching = true;
+      const swapFlag = task.swapable ? " swapable" : "";
+      if (task.depth > 0) {
+        sendCmd(`go depth ${task.depth}${swapFlag}`);
+      } else {
+        const ms = Math.max(100, Number(task.movetime) || 1000);
+        sendCmd(`go movetime ${ms}${swapFlag}`);
+      }
+      if (hasPthreads && searching) startSearchDrainTimer();
+    } catch (err) {
+      failSearchStartup(err);
     }
-    if (hasPthreads && searching) startSearchDrainTimer();
     return;
   }
 }
