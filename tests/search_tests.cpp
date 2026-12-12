@@ -716,6 +716,22 @@ class SearchHarness {
 		snapshot.nodes = engine.nodes_searched();
 		return snapshot;
 	}
+
+	SearchResult run_depth(const std::vector<Square>& moves, Depth depthLimit, bool clearBeforeSearch) {
+		if (clearBeforeSearch)
+			clear();
+		reset_result();
+		check(engine.set_options("nodes_limit", 0), "failed to clear test node limit");
+		check(engine.set_options("depth_limit", depthLimit), "failed to set test depth limit");
+		engine.go(RULE_BOARD_SIZE, moves);
+		engine.wait_for_search_finished();
+		check(engine.set_options("depth_limit", 0), "failed to reset test depth limit");
+
+		std::lock_guard lock(mutex);
+		SearchResult snapshot = result;
+		snapshot.nodes = engine.nodes_searched();
+		return snapshot;
+	}
 };
 
 void check_legal_bestmove(const std::vector<Square>& moves, const SearchResult& result, std::string_view context) {
@@ -1772,12 +1788,18 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 			  is_valid(deepNonClock.lastInfoScore),
 		  "non-clock single forced move must search past depth 1 and produce a valid score");
 
-	// 4. Subsequent clock-mode search with warm TT reuses the deep TT score at 0 nodes.
+	// 4. Subsequent clock-mode search with a completed deep TT entry reuses the exact TT score at 0 nodes.
+	//    Use a fixed-depth warm-up rather than a node-budget abort so the child TT entry is guaranteed
+	//    to have resolved its aspiration window (BOUND_EXACT) regardless of minor node-count shifts.
+	const SearchResult exactWarm = harness.run_depth(singleDefense, 6, true);
+	check_legal_bestmove(singleDefense, exactWarm, "single_forced_exact_warm_depth");
+	check(exactWarm.bestMove == Square(4, 7) && exactWarm.lastInfoDepth == 6 && is_valid(exactWarm.lastInfoScore),
+		  "fixed-depth forced move search must complete depth 6 with a valid exact score");
 	const SearchResult warmClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, false);
 	check(warmClock.gotBestmove && !warmClock.noMoves && warmClock.bestMove == Square(4, 7) && !warmClock.pv.empty() &&
-			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 5 &&
-			  is_valid(warmClock.lastInfoScore),
-		  "warm-TT single forced move in clock mode must reuse deep TT evaluation at 0 nodes");
+			  warmClock.pv.front() == Square(4, 7) && warmClock.nodes == 0 && warmClock.lastInfoDepth >= 6 &&
+			  warmClock.lastInfoScore == exactWarm.lastInfoScore && warmClock.lastInfoBound.empty(),
+		  "warm-TT single forced move in clock mode must reuse deep exact TT evaluation at 0 nodes");
 
 	// 5. Guard symmetry: setting timeout_turn alongside clock limits must NOT trigger the clock-only fast path.
 	const SearchResult mixedMovetimeClock = harness.run_clock(singleDefense, 60000, 60000, 500, 500, true, 100);
