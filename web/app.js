@@ -284,7 +284,9 @@
   if (variantOverride && variantOverride !== "auto") workerParams.set("variant", variantOverride);
   if (ASSET_VERSION) workerParams.set("v", ASSET_VERSION);
   const workerUrl = workerParams.toString() ? `./worker.js?${workerParams}` : "./worker.js";
-  const worker = new Worker(workerUrl);
+  const MAX_WORKER_RESTARTS = 2;
+  let workerRestartCount = 0;
+  let worker = null;
 
   function appendLog(line) {
     state.logs.push(line);
@@ -296,23 +298,50 @@
     }
   }
 
-  worker.onerror = (event) => {
+  function restartWorker(reason) {
+    if (workerRestartCount >= MAX_WORKER_RESTARTS) return false;
+    workerRestartCount += 1;
+    clearTimeout(state.aiNextTimer);
+    if (worker) {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
+      try {
+        worker.terminate();
+      } catch {}
+    }
+    state.engineReady = false;
     state.thinking = false;
+    state.nnueLoaded = false;
+    state.seq += 1;
+    clearTransientAnalysis();
+    $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>正在重启引擎…</span>`;
+    $("search-state").textContent = "正在重启引擎…";
+    appendLog(`[RESTART ${workerRestartCount}/${MAX_WORKER_RESTARTS}] ${reason}`);
+    showToast(`引擎异常，正在自动重启 (${workerRestartCount}/${MAX_WORKER_RESTARTS})…`);
+    createWorker();
+    worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm" });
+    return true;
+  }
+
+  function handleWorkerError(event) {
     const msg = event?.message || "引擎工作线程异常中断";
+    appendLog("[WORKER ERROR] " + msg);
+    if (state.engineReady && restartWorker(msg)) return;
+    state.thinking = false;
     $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
     $("search-state").textContent = "引擎异常";
-    appendLog("[WORKER ERROR] " + msg);
     showToast(`引擎异常：${msg}`);
-  };
+  }
 
-  worker.onmessageerror = () => {
+  function handleWorkerMessageError() {
     state.thinking = false;
     $("search-state").textContent = "通信异常";
     appendLog("[WORKER MESSAGE ERROR]");
     showToast("引擎消息解析失败");
-  };
+  }
 
-  worker.onmessage = (event) => {
+  function handleWorkerMessage(event) {
     const msg = event.data;
     if (!msg) return;
 
@@ -327,10 +356,11 @@
     }
 
     if (msg.type === "error") {
+      appendLog("[ERROR] " + msg.error);
+      if (msg.fatal && state.engineReady && restartWorker(msg.error)) return;
       state.thinking = false;
       $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
       $("search-state").textContent = "引擎错误";
-      appendLog("[ERROR] " + msg.error);
       showToast(msg.error);
       return;
     }
@@ -495,7 +525,14 @@
       }
       return;
     }
-  };
+  }
+
+  function createWorker() {
+    worker = new Worker(workerUrl);
+    worker.onerror = handleWorkerError;
+    worker.onmessageerror = handleWorkerMessageError;
+    worker.onmessage = handleWorkerMessage;
+  }
 
   /* ---------- Parsing engine output lines ---------- */
   function parseEvalLine(line) {
@@ -2344,5 +2381,6 @@
   updateAnalyzeButton();
   renderAll();
 
+  createWorker();
   worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm" });
 })();
