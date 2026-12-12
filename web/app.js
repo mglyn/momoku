@@ -219,6 +219,7 @@
     movetime: 1000,
     maxDepth: 0,
     threads: 1,
+    userTouchedThreads: false,
     hash: 128,
     userTouchedHash: false,
     hashSeq: 0,
@@ -373,7 +374,12 @@
       state.maxThreads = msg.maxThreads;
       state.hardwareConcurrency = msg.hardwareConcurrency || 0;
       state.deviceMemory = msg.deviceMemory || null;
-      state.threads = Math.max(1, Math.min(state.maxThreads, msg.threads || state.maxThreads));
+      const defaultThreads = Math.max(1, Math.min(state.maxThreads, msg.threads || state.maxThreads));
+      if (!state.userTouchedThreads) {
+        state.threads = defaultThreads;
+      } else {
+        state.threads = Math.max(1, Math.min(state.maxThreads, state.threads));
+      }
       const actualHash = typeof msg.hash === "number" && msg.hash >= 0 ? msg.hash : 32;
       if (!state.userTouchedHash) {
         state.hash = actualHash;
@@ -403,7 +409,7 @@
       if (state.hash !== actualHash) syncOpts.hash = state.hash;
       if (state.multiPV !== 5) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
-      if (state.threads !== (msg.threads || state.maxThreads)) syncOpts.threads = state.threads;
+      if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
       if (Object.keys(syncOpts).length > 0) {
         const nextSeq = ++state.seq;
         if (syncOpts.hash != null) state.hashSeq = nextSeq;
@@ -1082,6 +1088,7 @@
 
   function setThreadCount(nextThreads) {
     const clamped = Math.max(1, Math.min(state.maxThreads, nextThreads));
+    state.userTouchedThreads = true;
     if (clamped === state.threads && state.engineReady) return;
     state.threads = clamped;
     renderThreadControls();
