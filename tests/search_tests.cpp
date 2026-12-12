@@ -716,6 +716,22 @@ class SearchHarness {
 		snapshot.nodes = engine.nodes_searched();
 		return snapshot;
 	}
+
+	SearchResult run_depth(const std::vector<Square>& moves, Depth depthLimit, bool clearBeforeSearch) {
+		if (clearBeforeSearch)
+			clear();
+		reset_result();
+		check(engine.set_options("nodes_limit", 0), "failed to clear test node limit");
+		check(engine.set_options("depth_limit", depthLimit), "failed to set test depth limit");
+		engine.go(RULE_BOARD_SIZE, moves);
+		engine.wait_for_search_finished();
+		check(engine.set_options("depth_limit", 0), "failed to reset test depth limit");
+
+		std::lock_guard lock(mutex);
+		SearchResult snapshot = result;
+		snapshot.nodes = engine.nodes_searched();
+		return snapshot;
+	}
 };
 
 void check_legal_bestmove(const std::vector<Square>& moves, const SearchResult& result, std::string_view context) {
@@ -1862,6 +1878,41 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 		  "child BOUND_LOWER decisive win must invert to root loss upperbound at 0 nodes");
 }
 
+void test_singular_root_clock_stop(SearchHarness& harness) {
+	// 1. Pure guard contracts for should_stop_singular_root.
+	check(!should_stop_singular_root(false, 1, 2, 12, 2, 0), "non-clock mode must never singular-stop");
+	check(!should_stop_singular_root(true, 2, 2, 12, 2, 0), "MultiPV > 1 must never singular-stop");
+	check(!should_stop_singular_root(true, 1, 1, 12, 2, 0), "single root move uses fast path, not singularRoot");
+	check(!should_stop_singular_root(true, 1, 2, 7, 1, 0), "must reach minimum confirmation depth before stopping");
+	check(!should_stop_singular_root(true, 1, 2, 10, 5, 0), "must confirm for required consecutive iterations");
+	check(!should_stop_singular_root(true, 1, 2, 12, 2, mated_in(10)), "proven loss must not singular-stop");
+	check(should_stop_singular_root(true, 1, 2, 12, 2, -40),
+		  "confirmed singular surviving move in clock mode must stop");
+
+	// 2. Live fixture with 4 root defenses {2,7, 3,7, 7,7, 8,7} against White's TH4 (4,7-5,7-6,7):
+	//    blocking anywhere except (7,7) loses immediately to White's TH4/T4H3 at (7,7), leaving (7,7)
+	//    as the sole non-mated defense. Clock mode stops after confirmation depth; fixed-depth ignores it.
+	const std::vector<Square> singularDefense{
+		Square(0, 0), Square(4, 7),	 Square(5, 6), Square(5, 7),   Square(5, 8),
+		Square(6, 7), Square(0, 14), Square(7, 6), Square(14, 14), Square(7, 8),
+	};
+	Position checkPos(RULE_BOARD_SIZE);
+	play(checkPos, singularDefense);
+	check(move_set(genRootMove(checkPos)) == move_set({Square(2, 7), Square(3, 7), Square(7, 7), Square(8, 7)}),
+		  "singularDefense fixture must produce the 4 TH4 defenses {2,7, 3,7, 7,7, 8,7}");
+
+	const SearchResult clockRes = harness.run_clock(singularDefense, 60000, 60000, 500, 500, true);
+	check_legal_bestmove(singularDefense, clockRes, "singular_root_clock");
+	check(clockRes.bestMove == Square(7, 7) && clockRes.lastInfoDepth >= 8 && clockRes.lastInfoDepth <= 14 &&
+			  !is_loss(clockRes.score),
+		  "clock mode with sole non-mated root defense must pick (7,7) and stop early after confirmation");
+
+	const SearchResult depthRes = harness.run_depth(singularDefense, 16, true);
+	check_legal_bestmove(singularDefense, depthRes, "singular_root_depth");
+	check(depthRes.bestMove == Square(7, 7) && depthRes.lastInfoDepth == 16,
+		  "fixed-depth mode must ignore singularRoot clock early-stop and reach requested depth");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1901,6 +1952,7 @@ int main(int argc, char** argv) {
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
 		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
+		run_test("singular_root_clock_stop", [&] { test_singular_root_clock_stop(harness); });
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 
 		if (argc > 1) {

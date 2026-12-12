@@ -216,6 +216,7 @@ class Worker {
 	std::atomic<Depth> completedDepth{0};
 	Value completedRootScore = VALUE_NONE;
 	bool rolledBackBestPv = false;
+	bool iterSingularRoot = false;
 	Value rootDelta;
 
 	size_t threadIdx;
@@ -283,6 +284,9 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 													  double previousTimeReduction);
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
+
+bool should_stop_singular_root(bool clockOnlyMode, size_t multiPV, size_t rootMoveCount, Depth doneDepth,
+							   Depth firstSingularDepth, Value bestScore);
 
 struct CompletedBestRootState {
 	std::vector<Square> pv{Square::NONE};
