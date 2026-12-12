@@ -537,9 +537,17 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   align-items: center;
   justify-content: center;
   font-weight: 750;
+  line-height: 1;
   font-size: clamp(9px, 0.9vw, 11.5px);
   pointer-events: none;
-  border: 2px dashed var(--blue);
+}
+.pv-ghost::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cg fill='none' stroke='%233794ff' stroke-width='8' stroke-linecap='round'%3E%3Cpath d='M92.8 63.91A45 45 0 0 1 63.91 92.8'/%3E%3Cpath d='M36.09 92.8A45 45 0 0 1 7.2 63.91'/%3E%3Cpath d='M7.2 36.09A45 45 0 0 1 36.09 7.2'/%3E%3Cpath d='M63.91 7.2A45 45 0 0 1 92.8 36.09'/%3E%3C/g%3E%3C/svg%3E")
+    center / 100% 100% no-repeat;
 }
 .pv-ghost.black { background: rgba(20, 22, 28, 0.72); color: #dceeff; }
 .pv-ghost.white { background: rgba(242, 244, 248, 0.8); color: #0e4a7b; }
@@ -1176,6 +1184,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .cand-badge { inset: 5%; }
   .cand-badge .cb-val { font-size: 7.5px; letter-spacing: -0.04em; }
   .cand-badge .cb-sub { font-size: 6.5px; }
+  .pv-ghost { inset: 6%; }
 
   /* Mobile iOS Bottom Sheet */
   .sheet {
