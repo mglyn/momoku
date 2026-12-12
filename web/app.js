@@ -1556,7 +1556,7 @@
       "<td><b></b></td>" +
       "<td><b></b> <small></small></td>" +
       '<td class="mono"></td>' +
-      '<td class="pv-line"></td>';
+      '<td class="pv-line"><div class="pv-line-text"></div></td>';
     return tr;
   }
 
@@ -1565,6 +1565,35 @@
     tbody.querySelectorAll("tr[data-move]").forEach((rowEl) => {
       rowEl.classList.toggle("pv-selected", Boolean(state.pinnedPvMove) && rowEl.dataset.move === state.pinnedPvMove);
     });
+  }
+
+  function renderPvDetail() {
+    const el = $("pv-detail");
+    if (!el) return;
+    if (isHumanVsAiMode() || !state.pinnedPvMove) {
+      el.classList.add("hidden");
+      return;
+    }
+    const row = findPvRowByMoveKey(state.pinnedPvMove);
+    if (!row || !row.pv.length) {
+      el.classList.add("hidden");
+      return;
+    }
+    const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    const bestScore = rows.length ? rows[0].score : row.score;
+    const tier = tierClass(row.score, bestScore);
+    const moveTxt = fmtCoord(row.pv[0][0], row.pv[0][1]);
+    const boundTag = row.bound === "lowerbound" ? " ≥" : row.bound === "upperbound" ? " ≤" : "";
+    const winPct = cpToWinPct(row.score).toFixed(1);
+    const fullSeq = row.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
+    el.innerHTML =
+      `<div class="pv-detail-head">` +
+      `<span class="pv-rank ${tier}">#${row.rank}</span>` +
+      `<span>${esc(moveTxt)}</span>` +
+      `<span class="pv-detail-meta">${esc(formatScoreShort(row.score, false))}${boundTag} (${winPct}%) · 共 ${row.pv.length} 手</span>` +
+      `</div>` +
+      `<div class="pv-detail-seq">${esc(fullSeq)}</div>`;
+    el.classList.remove("hidden");
   }
 
   function renderPvTable(forceUpdate = false) {
@@ -1585,6 +1614,7 @@
       } else {
         tbody.firstElementChild.firstElementChild.textContent = emptyMsg;
       }
+      renderPvDetail();
       return;
     }
 
@@ -1616,7 +1646,7 @@
       const moveTxt = first ? fmtCoord(first[0], first[1]) : "—";
       const winPct = cpToWinPct(r.score).toFixed(1);
       const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
-      const pvText = r.pv.slice(0, 10).map(([x, y]) => fmtCoord(x, y)).join(" → ");
+      const pvText = r.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
       const tier = tierClass(r.score, bestScore);
 
       tr.dataset.move = moveKey;
@@ -1635,9 +1665,10 @@
 
       cells[3].textContent = r.depth != null ? String(r.depth) : "—";
 
-      cells[4].textContent = pvText;
+      cells[4].firstElementChild.textContent = pvText;
       cells[4].title = pvText;
     }
+    renderPvDetail();
   }
 
   function renderAnalysisViews() {
@@ -1949,6 +1980,7 @@
       state.hoverPvMove = null;
       state.pinnedPvMove = state.pinnedPvMove === key ? null : key;
       updatePvSelectionClasses();
+      renderPvDetail();
       renderBoard();
       unfreezeIfNotHovered();
     });
