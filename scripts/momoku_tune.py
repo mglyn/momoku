@@ -1322,13 +1322,13 @@ def classify_blunder_to_mate(
     return None
 
 
-def low_clock_threshold_ms(tc_ms: Any = None) -> float:
-    """Post-increment remaining-clock threshold (ms) for low_clock warnings.
+def low_clock_pre_inc_threshold_ms(tc_ms: Any = None) -> float:
+    """Pre-increment remaining-clock threshold (ms) for low_clock warnings.
 
-    `play_single_game` records `clock` after adding `inc_ms`, so on NPS-scaled STC
-    (e.g. 10+0.1 * 0.46 -> 4.6s + 46ms) healthy endgame increment pacing stabilizes
-    around ~75 ms (~29 ms pre-increment). When scaled `(base_ms, inc_ms)` is known,
-    warn only below `min(200 ms, max(inc_ms + 20 ms, 0.5% * base_ms))`.
+    Capped at `ANOMALY_LOW_CLOCK_MS` (200 ms) on pre-increment remaining time so
+    long-increment TCs (such as LTC 60+0.6 where inc_ms > 200 ms) still detect
+    genuine near-forfeits while staying safely below TimeManagement's steady-state
+    floor (~0.25 * inc_ms + 17.5 ms).
     """
     if isinstance(tc_ms, (list, tuple)) and len(tc_ms) == 2:
         raw_base, raw_inc = tc_ms
@@ -1344,10 +1344,31 @@ def low_clock_threshold_ms(tc_ms: Any = None) -> float:
         ):
             base_ms = float(raw_base)
             inc_ms = float(raw_inc)
-            return min(
-                ANOMALY_LOW_CLOCK_MS,
-                max(inc_ms + ANOMALY_LOW_CLOCK_PRE_INC_MS, base_ms * 0.005),
-            )
+            raw_pre = inc_ms * 0.20 if inc_ms > 0.0 else base_ms * 0.005
+            return min(ANOMALY_LOW_CLOCK_MS, max(ANOMALY_LOW_CLOCK_PRE_INC_MS, raw_pre))
+    return ANOMALY_LOW_CLOCK_MS
+
+
+def low_clock_threshold_ms(tc_ms: Any = None) -> float:
+    """Post-increment remaining-clock threshold (ms) for low_clock warnings.
+
+    `play_single_game` records `clock` after adding `inc_ms`, so when scaled
+    `(base_ms, inc_ms)` is known the post-increment threshold is
+    `inc_ms + low_clock_pre_inc_threshold_ms(tc_ms)`.
+    """
+    if isinstance(tc_ms, (list, tuple)) and len(tc_ms) == 2:
+        raw_base, raw_inc = tc_ms
+        if (
+            isinstance(raw_base, (int, float))
+            and not isinstance(raw_base, bool)
+            and isinstance(raw_inc, (int, float))
+            and not isinstance(raw_inc, bool)
+            and math.isfinite(float(raw_base))
+            and math.isfinite(float(raw_inc))
+            and float(raw_base) > 0.0
+            and float(raw_inc) >= 0.0
+        ):
+            return float(raw_inc) + low_clock_pre_inc_threshold_ms(tc_ms)
     return ANOMALY_LOW_CLOCK_MS
 
 
@@ -1370,7 +1391,7 @@ def detect_game_anomalies(
     - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
       in one turn (non-mate scores, aspiration-bound filtered).
     - `low_clock` (warn): remaining post-increment clock drops below the TC-scaled near-forfeit
-      threshold (`low_clock_threshold_ms(tc_ms)`, capped at 200 ms) without forfeiting.
+      threshold (`low_clock_threshold_ms(tc_ms)`, pre-increment margin capped at 200 ms) without forfeiting.
     """
     search = game.get("search")
     if not isinstance(search, list) or not search:
@@ -1557,7 +1578,7 @@ def detect_game_anomalies(
                         "swing_cp": None,
                         "prev_depth": None,
                         "cur_depth": None,
-                        "clock_ms": round(mc, 1),
+                        "clock_ms": mc,
                     }
                 )
 
@@ -1611,7 +1632,9 @@ def format_anomaly_event(ev: dict[str, Any]) -> str:
     pcp_s = f"{pcp:+d}" if isinstance(pcp, int) and not isinstance(pcp, bool) else "?"
     ccp_s = f"{ccp:+d}" if isinstance(ccp, int) and not isinstance(ccp, bool) else "?"
     if kind == "low_clock":
-        return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {ev.get('clock_ms')} ms"
+        clk = ev.get("clock_ms")
+        clk_s = f"{float(clk):.1f}" if isinstance(clk, (int, float)) and not isinstance(clk, bool) else str(clk)
+        return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {clk_s} ms"
     if kind == "phantom_win":
         return (
             f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')} move {mv}: "
