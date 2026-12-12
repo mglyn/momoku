@@ -910,7 +910,8 @@ moves_loop:
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
 	const bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
-	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
+	const Depth originalDepth = depth;
+	float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2;
 
 	while (true) {
@@ -1109,6 +1110,12 @@ moves_loop:
 					break;
 				} else {
 					alpha = value; // Update alpha! Always alpha < beta
+					// Rapfi/Stockfish alpha-improvement reduction: after raising alpha in a PV node,
+					// reduce remaining moves once by 1 full ply (2 half-plies).
+					if (depth == originalDepth && depth > 4 && depth < 24 && std::abs(value) < 2000) {
+						depth -= 2;
+						lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
+					}
 				}
 			}
 		}
@@ -1185,7 +1192,7 @@ moves_loop:
 					   bestValue >= beta	? BOUND_LOWER
 					   : PvNode && bestMove ? BOUND_EXACT
 											: BOUND_UPPER,
-					   depth, bestMove, ttEval, tt.generation());
+					   originalDepth, bestMove, ttEval, tt.generation());
 	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
