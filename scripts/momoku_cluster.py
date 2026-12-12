@@ -64,6 +64,7 @@ DEFAULT_WORKER_STALE_S = 90.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
+ANOMALY_SUMMARY_VERSION = 2
 WORKER_CAPABILITIES = ("draw_grace",)
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -1432,8 +1433,9 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
-            # Backfill anomaly_summary once for pre-upgrade jobs that already have completed tasks
-            # so /api/overview warning badges work retroactively on existing cluster DBs.
+            # Backfill or refresh anomaly_summary once for pre-upgrade jobs whose cached
+            # classification predates ANOMALY_SUMMARY_VERSION so /api/overview stays in
+            # sync with get_job_detail() without re-scanning tasks on subsequent restarts.
             backfill_jobs = self.conn.execute(
                 "SELECT job_id, kind, config_json, summary_json FROM jobs"
             ).fetchall()
@@ -1443,7 +1445,10 @@ class ClusterStore:
                     bcfg = json.loads(brow["config_json"])
                 except Exception:
                     continue
-                if not isinstance(bsum, dict) or "anomaly_summary" in bsum:
+                if not isinstance(bsum, dict) or (
+                    "anomaly_summary" in bsum
+                    and bsum.get("anomaly_summary_version") == ANOMALY_SUMMARY_VERSION
+                ):
                     continue
                 done_rows = self.conn.execute(
                     "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
@@ -1451,9 +1456,17 @@ class ClusterStore:
                     (brow["job_id"],),
                 ).fetchall()
                 if not done_rows:
+                    if "anomaly_summary" in bsum:
+                        bsum["anomaly_summary"] = {"high": 0, "warn": 0}
+                        bsum["anomaly_summary_version"] = ANOMALY_SUMMARY_VERSION
+                        self.conn.execute(
+                            "UPDATE jobs SET summary_json=? WHERE job_id=?",
+                            (json.dumps(bsum), brow["job_id"]),
+                        )
                     continue
                 banoms = analyze_cluster_job_anomalies(str(brow["kind"]), bcfg, bsum, done_rows)
                 bsum["anomaly_summary"] = {"high": banoms["high_count"], "warn": banoms["warn_count"]}
+                bsum["anomaly_summary_version"] = ANOMALY_SUMMARY_VERSION
                 self.conn.execute(
                     "UPDATE jobs SET summary_json=? WHERE job_id=?",
                     (json.dumps(bsum), brow["job_id"]),
@@ -2669,7 +2682,13 @@ class ClusterStore:
                 decision = "INCONCLUSIVE"
 
         anom_summary = dict(summary.get("anomaly_summary") or {"high": 0, "warn": 0})
-        if decision is not None or saw_new_anom or (prefix // 50) > (old_prefix // 50):
+        anom_version = summary.get("anomaly_summary_version")
+        if (
+            decision is not None
+            or saw_new_anom
+            or anom_version != ANOMALY_SUMMARY_VERSION
+            or (prefix // 50) > (old_prefix // 50)
+        ):
             done_rows = self.conn.execute(
                 "SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, result_json "
                 "FROM tasks WHERE job_id=? AND state='done'",
@@ -2688,6 +2707,7 @@ class ClusterStore:
             "scored_losses": losses,
             "anomaly_event_counts": anom_ev_counts,
             "anomaly_summary": anom_summary,
+            "anomaly_summary_version": ANOMALY_SUMMARY_VERSION,
         }
 
         if decision is not None:
@@ -2792,14 +2812,22 @@ class ClusterStore:
         summary: dict[str, Any] = {"rankings": rankings, "matchups": matchups_out}
         finished = total > 0 and done >= total
         prev_anom = prev_summary.get("anomaly_summary") if isinstance(prev_summary, dict) else None
+        prev_anom_ver = prev_summary.get("anomaly_summary_version") if isinstance(prev_summary, dict) else None
         prev_checked = int(prev_summary.get("anomaly_checked_done", 0)) if isinstance(prev_summary, dict) else 0
-        if finished or batch_has_anom or prev_anom is None or (done // 50) > (prev_checked // 50):
+        if (
+            finished
+            or batch_has_anom
+            or prev_anom is None
+            or prev_anom_ver != ANOMALY_SUMMARY_VERSION
+            or (done // 50) > (prev_checked // 50)
+        ):
             anoms = analyze_cluster_job_anomalies("tournament", cfg, summary, parsed_done_rows)
             summary["anomaly_summary"] = {"high": anoms["high_count"], "warn": anoms["warn_count"]}
             summary["anomaly_checked_done"] = done
         else:
             summary["anomaly_summary"] = dict(prev_anom)
             summary["anomaly_checked_done"] = prev_checked
+        summary["anomaly_summary_version"] = ANOMALY_SUMMARY_VERSION
         if finished:
             in_flight, unreconciled = self._count_unreconciled_leases_locked(job_id)
             if in_flight > 0 or unreconciled > 0:

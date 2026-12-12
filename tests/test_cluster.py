@@ -3202,6 +3202,99 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         finally:
             upgraded.close()
 
+        # 3b. Pre-upgrade DB with an unversioned stale `anomaly_summary` (e.g. master cached a 23-ply
+        #     deep VCT blunder as high=1, warn=0) must be refreshed once on startup so /api/overview
+        #     matches get_job_detail() (high=0, warn=1), and skipped on subsequent restarts.
+        stale_db = self.tmp_path / "stale_anom_ver.db"
+        stale_store = mc.ClusterStore(stale_db)
+        try:
+            st_job = stale_store.create_sprt_job(
+                {
+                    "job_id": "sprt-stale-ver",
+                    "name": "stale-summary-upgrade",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            st_jid = st_job["job_id"]
+            stale_store.upsert_worker_heartbeat({"worker_id": "w-stale", "name": "stale-w", "slots": 1})
+            cl_st = stale_store.claim_tasks("w-stale", max_tasks=1, max_threads=1)
+            t0 = cl_st["tasks"][0]
+            rec_st = make_git_result(t0["task_idx"], t0["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1)
+            rec_st.update(
+                plies_a=42,
+                plies_b=40,
+                end_a="five",
+                end_b="five",
+                anomalies=[
+                    {
+                        "kind": "blunder_to_mate",
+                        "severity": "high",
+                        "game": "a",
+                        "side": "black",
+                        "ply": 19,
+                        "prev_ply": 17,
+                        "prev_cp": 745,
+                        "cur_cp": -31977,
+                        "prev_depth": 23,
+                        "cur_depth": 43,
+                    }
+                ],
+            )
+            stale_store.submit_results("w-stale", st_jid, [rec_st])
+            # Simulate pre-upgrade master DB state: cached {"high": 1, "warn": 0} without anomaly_summary_version.
+            with stale_store._tx():
+                sm_raw = json.loads(
+                    stale_store.conn.execute("SELECT summary_json FROM jobs WHERE job_id=?", (st_jid,)).fetchone()[0]
+                )
+                sm_raw["anomaly_summary"] = {"high": 1, "warn": 0}
+                sm_raw.pop("anomaly_summary_version", None)
+                stale_store.conn.execute(
+                    "UPDATE jobs SET summary_json=? WHERE job_id=?",
+                    (json.dumps(sm_raw), st_jid),
+                )
+        finally:
+            stale_store.close()
+
+        # First startup after upgrade refreshes stale cache once and persists ANOMALY_SUMMARY_VERSION.
+        reopened1 = mc.ClusterStore(stale_db)
+        try:
+            ov1 = {j["job_id"]: j for j in reopened1.get_overview()["jobs"]}
+            det1 = reopened1.get_job_detail(st_jid)
+            self.assertEqual(ov1[st_jid]["anomaly_summary"], {"high": 0, "warn": 1})
+            self.assertEqual(det1["anomaly_summary"], {"high": 0, "warn": 1})
+            persisted = json.loads(
+                reopened1.conn.execute("SELECT summary_json FROM jobs WHERE job_id=?", (st_jid,)).fetchone()[0]
+            )
+            self.assertEqual(persisted.get("anomaly_summary_version"), mc.ANOMALY_SUMMARY_VERSION)
+        finally:
+            reopened1.close()
+
+        # Second startup skips already-versioned jobs without re-running analyze_cluster_job_anomalies.
+        orig_analyze = mc.analyze_cluster_job_anomalies
+        analyze_calls = 0
+
+        def _counting_analyze(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)  # type: ignore[arg-type]
+
+        mc.analyze_cluster_job_anomalies = _counting_analyze  # type: ignore[assignment]
+        try:
+            reopened2 = mc.ClusterStore(stale_db)
+            try:
+                self.assertEqual(analyze_calls, 0)
+                ov2 = {j["job_id"]: j for j in reopened2.get_overview()["jobs"]}
+                self.assertEqual(ov2[st_jid]["anomaly_summary"], {"high": 0, "warn": 1})
+            finally:
+                reopened2.close()
+        finally:
+            mc.analyze_cluster_job_anomalies = orig_analyze  # type: ignore[assignment]
+
         # 4. Tournament asymmetric_blunders: tied 2-engine or multi-engine counts must NOT false-positive,
         #    while true single-engine concentration (including 2-player 4 vs 0 and 4-player 5 vs 1) MUST trigger.
         def _mk_tour_anom_rows(counts_by_label: dict[str, int], labels: list[str]) -> dict[str, object]:
