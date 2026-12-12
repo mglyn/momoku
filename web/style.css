@@ -924,6 +924,68 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   gap: 6px;
 }
 
+/* ---------- Repository Link Card ---------- */
+.repo-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  color: var(--text-strong);
+  text-decoration: none;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .repo-card:hover {
+    background: var(--tile);
+    border-color: var(--border-strong);
+    text-decoration: none;
+  }
+}
+.repo-card:active {
+  background: var(--tile);
+  transform: scale(0.99);
+  text-decoration: none;
+}
+.repo-card-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.repo-gh-icon {
+  width: 20px;
+  height: 20px;
+  color: var(--text-strong);
+  flex-shrink: 0;
+}
+.repo-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.repo-name {
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-sub {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.repo-ext-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+  flex-shrink: 0;
+}
+
 /* ---------- Level 3: Settings Drawer / Mobile Bottom Sheet ---------- */
 .sheet-backdrop {
   position: fixed;
