@@ -2009,6 +2009,28 @@ void test_border_opening_candidates_without_swap1(SearchHarness& harness, bool n
 	}
 }
 
+void test_shorter_mate_contracts(SearchHarness& harness) {
+	// Non-timed fixed-depth search (and go infinite analysis) must NOT stop prematurely on provenWin,
+	// while timed clock and movetime searches keep provenWin early-exit intact.
+	const std::vector<Square> ownTH4{
+		Square(3, 7), Square(14, 0), Square(4, 7), Square(14, 2), Square(5, 7), Square(14, 4),
+	};
+	const SearchResult depthRes = harness.run_depth(ownTH4, 10, true);
+	check_legal_bestmove(ownTH4, depthRes, "shorter_mate_non_timed_depth");
+	check(depthRes.lastInfoDepth == 10 && is_win(depthRes.score),
+		  "non-timed fixed-depth search on proven win must continue to requested depth instead of stopping early");
+
+	const SearchResult clockRes = harness.run_clock(ownTH4, 60000, 60000, 500, 500, true);
+	check_legal_bestmove(ownTH4, clockRes, "shorter_mate_timed_clock");
+	check(clockRes.lastInfoDepth <= 4 && is_win(clockRes.score),
+		  "timed clock search on proven win must still stop early once rootDepth proves the mate");
+
+	const SearchResult movetimeRes = harness.run_clock(ownTH4, 0, 0, 0, 0, true, 5000);
+	check_legal_bestmove(ownTH4, movetimeRes, "shorter_mate_timed_movetime");
+	check(movetimeRes.lastInfoDepth <= 4 && is_win(movetimeRes.score),
+		  "timed movetime search on proven win must still stop early once rootDepth proves the mate");
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2050,6 +2072,7 @@ int main(int argc, char** argv) {
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
 		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
 		run_test("singular_root_clock_stop", [&] { test_singular_root_clock_stop(harness); });
+		run_test("shorter_mate_contracts", [&] { test_shorter_mate_contracts(harness); });
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 		run_test("border_opening_candidates_without_swap1_classical",
 				 [&] { test_border_opening_candidates_without_swap1(harness, false); });

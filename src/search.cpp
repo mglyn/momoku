@@ -683,8 +683,9 @@ void Worker::iterative_deepening() {
 		// Do we have time for the next iteration? Can we stop searching now?
 		if (!threads.stop) {
 			const Depth doneDepth = completedDepth.load(std::memory_order_relaxed);
-			const bool provenWin =
-				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
+			const bool timedSearch = limits.use_time_management() || limits.movetime > 0;
+			const bool provenWin = timedSearch && multiPV == 1 && is_win(rootMoves[0].score) &&
+								   rootDepth >= VALUE_MATE - rootMoves[0].score;
 			const bool clockOnlyMode =
 				limits.use_time_management() && !limits.depth && !limits.nodes && !limits.movetime && !limits.swapable;
 			const bool singularRootStop = should_stop_singular_root(clockOnlyMode, multiPV, rootMoves.size(), doneDepth,
@@ -815,14 +816,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY)
 			return VALUE_DRAW;
 
-		// Step 3. Mate distance pruning. Even if we mate at the next move our score
-		// would be at best mate_in(ss->ply + 1), but if alpha is already bigger because
-		// a shorter mate was found upward in the tree then there is no need to search
-		// because we will never beat the current alpha. Same logic but with reversed
-		// signs apply also in the opsite condition of being mated instead of giving
-		// mate. In this case, return a fail-high score.
+		// Step 3. Mate distance pruning. checkMate() already handled immediate T5 wins
+		// at ss->ply, so the fastest remaining win is mate_in(ss->ply + 2). If alpha is
+		// already at least as good because a shorter mate was found upward in the tree,
+		// prune immediately.
 		alpha = std::max(mated_in(ss->ply), alpha);
-		beta = std::min(mate_in(ss->ply + 1), beta);
+		beta = std::min(mate_in(ss->ply + 2), beta);
 		if (alpha >= beta) {
 			return alpha;
 		}
@@ -904,8 +903,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
 		const int razorMargin =
 			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
-		if (nnuePruning != 2 && !opT && !st.cntT[T4H3][op] && !PvNode && depth < maxRazorDepth &&
-			(!is_win(alpha) || !ttHit) && eval + razorMargin < alpha) {
+		if (nnuePruning != 2 && !opT && !st.cntT[T4H3][op] && !PvNode && depth < maxRazorDepth && !is_win(alpha) &&
+			eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
@@ -1290,9 +1289,9 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	if (ss->ply >= MAX_PLY)
 		return staticEval(pos, params);
 
-	// mate distance pruning
+	// mate distance pruning (checkMate already handled immediate T5 at ss->ply)
 	alpha = std::max(mated_in(ss->ply), alpha);
-	beta = std::min(mate_in(ss->ply + 1), beta);
+	beta = std::min(mate_in(ss->ply + 2), beta);
 	if (alpha >= beta)
 		return alpha;
 
