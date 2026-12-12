@@ -266,9 +266,10 @@ inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchPar
 
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
 					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
-					   const ContinuationHistory* c2)
+					   const ContinuationHistory* c2, bool wideRange)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
-	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), curScore(0), curIdx(0), endIdx(0) {
+	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange), wideExpanded(wideRange),
+	  usedCompactCandidates(false), curScore(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -317,6 +318,44 @@ inline int findBestMoveIndex(const int16_t* vals, int start, int end) {
 
 // Visit every empty candidate square in the current bounding box, excluding `ttMove`
 // by clearing its bit once on its column rather than branching on every set bit.
+template <typename Callback>
+inline void forEachMaskSquare(const uint16_t* cols, int x1, int x2, int y1, int y2, Square ttMove,
+							  Callback&& callback) {
+	if (x1 > x2 || y1 > y2)
+		return;
+	const uint32_t yMask = ((1U << (y2 - y1 + 1)) - 1U) << y1;
+	const int ttX = ttMove != Square::NONE ? ttMove.x() : -1;
+	const uint32_t ttBit = ttMove != Square::NONE ? (1U << ttMove.y()) : 0U;
+	for (int x = x1; x <= x2; ++x) {
+		uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
+		if (x == ttX)
+			bits &= ~ttBit;
+		while (bits) {
+			const int y = std::countr_zero(bits);
+			bits &= bits - 1;
+			callback(Square(x, y));
+		}
+	}
+}
+
+template <typename Callback>
+inline void forEachWideCandidateSquare(const Position& pos, Square ttMove, bool subtractCompact, Callback&& callback) {
+	const StateInfo& st = pos.st();
+	alignas(32) uint16_t wideCols[16];
+	pos.computeWideCandCols(wideCols);
+	if (subtractCompact) {
+		const uint16_t* baseCols = pos.candCols();
+		for (int col = 0; col < 16; ++col)
+			wideCols[col] &= static_cast<uint16_t>(~baseCols[col]);
+	}
+	const int maxCoord = pos.gameSize() - 1;
+	const int rx1 = std::max(0, st.range.x1 - 1);
+	const int rx2 = std::min(maxCoord, st.range.x2 + 1);
+	const int ry1 = std::max(0, st.range.y1 - 1);
+	const int ry2 = std::min(maxCoord, st.range.y2 + 1);
+	forEachMaskSquare(wideCols, rx1, rx2, ry1, ry2, ttMove, std::forward<Callback>(callback));
+}
+
 template <typename Callback>
 inline void forEachCandidateSquare(const Position& pos, Square ttMove, Callback&& callback) {
 	const StateInfo& st = pos.st();
@@ -394,6 +433,25 @@ Square MovePicker::nextMove() {
 	return Square::NONE;
 }
 
+bool MovePicker::tryExpandWide() {
+	if (wideExpanded || !usedCompactCandidates || stage != M_main)
+		return false;
+	wideExpanded = true;
+	curIdx = 0;
+	endIdx = 0;
+	const Piece us = pos.side_to_move();
+	const bool useNnue = shouldUseNnuePolicy();
+	if (useNnue)
+		forEachWideCandidateSquare(pos, ttMove, true, [&](Square sq) { pushUnscoredMove(sq); });
+	else
+		forEachWideCandidateSquare(pos, ttMove, true,
+								   [&](Square sq) { pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params))); });
+	if (endIdx == 0)
+		return false;
+	extraScore();
+	return true;
+}
+
 void MovePicker::genMove() {
 
 	Piece us = pos.side_to_move(), op = ~us;
@@ -467,13 +525,24 @@ void MovePicker::genMove() {
 			});
 		}
 		if (!restrictedT4H3) {
-			if (useNnue) {
-				// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
-				// `moveVals` for every generated square before `popBestMove()` reads it.
-				forEachCandidateSquare(pos, ttMove, [&](Square sq) { pushUnscoredMove(sq); });
+			if (wideRange) {
+				if (useNnue)
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) { pushUnscoredMove(sq); });
+				else
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
+						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+					});
 			} else {
-				forEachCandidateSquare(
-					pos, ttMove, [&](Square sq) { pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params))); });
+				usedCompactCandidates = true;
+				if (useNnue) {
+					// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
+					// `moveVals` for every generated square before `popBestMove()` reads it.
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) { pushUnscoredMove(sq); });
+				} else {
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) {
+						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+					});
+				}
 			}
 		}
 	}
@@ -649,12 +718,7 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		if (st.cntT[T4H3][op])
 			restrictedT4H3 = collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
 		if (!restrictedT4H3) {
-			for (int i = st.range.x1; i <= st.range.x2; i++) {
-				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.cand(sq) && pos[sq] == Empty)
-						moves.push_back(sq);
-				}
-			}
+			forEachWideCandidateSquare(pos, Square::NONE, false, [&](Square sq) { moves.push_back(sq); });
 		}
 	}
 

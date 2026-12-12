@@ -52,6 +52,9 @@ class MovePicker {
 	Square ttMove;
 	int stage;
 	bool hasPolicy;
+	bool wideRange;
+	bool wideExpanded;
+	bool usedCompactCandidates;
 	int16_t curScore;
 	int curIdx;
 	int endIdx;
@@ -89,9 +92,12 @@ class MovePicker {
   public:
 	MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch, Square ttMove,
 			   const SearchParams* params = nullptr, Depth depth = 0, const ContinuationHistory* c1 = nullptr,
-			   const ContinuationHistory* c2 = nullptr);
+			   const ContinuationHistory* c2 = nullptr, bool wideRange = false);
 
 	Square nextMove();
+	// Lazily expand the disjoint SQUARE3_LINE4 \ SQUARE2_LINE3 remainder after
+	// compact candidates are exhausted (used on losing-defense fallback nodes).
+	bool tryExpandWide();
 	bool hasPolicyScore() const {
 		return hasPolicy;
 	}
