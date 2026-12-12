@@ -1842,6 +1842,7 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 	//    child BOUND_LOWER win -> root loss upperbound.
 	Position childAfterDefense(RULE_BOARD_SIZE);
 	play(childAfterDefense, singleDefense);
+	Opening::expandBorderCandidates(childAfterDefense, singleDefense);
 	childAfterDefense.make_move(Square(4, 7));
 	const Key childKey = childAfterDefense.key();
 
@@ -1860,6 +1861,47 @@ void test_single_forced_move_modes_and_tt_probe(SearchHarness& harness) {
 			  upperBoundClock.lastInfoDepth == 9 && upperBoundClock.lastInfoScore == mated_in(5) &&
 			  upperBoundClock.lastInfoBound == "upperbound" && upperBoundClock.finalBound == "upperbound",
 		  "child BOUND_LOWER decisive win must invert to root loss upperbound at 0 nodes");
+}
+
+void test_border_opening_candidates_without_swap1(SearchHarness& harness, bool nnueLoaded) {
+	// 1. Border opening (7, 1) expands distance-3 candidates (e.g. 7,4) independent of Swap1.
+	{
+		Position pos(RULE_BOARD_SIZE);
+		pos.make_move(Square(7, 1));
+		const auto before = move_set(genRootMove(pos));
+		check(!before.count(Square(7, 4)._sq), "default CAND_RANGE should not emit (7, 4) from (7, 1)");
+		Opening::expandBorderCandidates(pos, {Square(7, 1)});
+		const auto after = move_set(genRootMove(pos));
+		check(after.count(Square(7, 4)._sq) && after.count(Square(6, 4)._sq) && after.count(Square(8, 4)._sq),
+			  "border expansion must include distance-3 replies (6,4), (7,4), (8,4) from (7,1)");
+	}
+
+	// 2. Interior-first openings must be untouched (zero extra candidates, zero TT key change).
+	{
+		const std::vector<Square> centerFirst{Square(7, 7), Square(7, 1)};
+		Position pos(RULE_BOARD_SIZE);
+		play(pos, centerFirst);
+		const Key keyBefore = pos.key();
+		const auto movesBefore = move_set(genRootMove(pos));
+		Opening::expandBorderCandidates(pos, centerFirst);
+		check(pos.key() == keyBefore && move_set(genRootMove(pos)) == movesBefore,
+			  "interior-first opening must not alter candidates or TT key");
+	}
+
+	// 3. End-to-end with Swap1=false: NNUE must find the distance-3 refutation (7, 4) against (7, 1).
+	if (nnueLoaded) {
+		const SearchParams defaults{};
+		harness.configure("NNUEPolicyWeight", static_cast<size_t>(defaults.nnuePolicyWeight));
+		harness.configure("NNUEPolicyMinDepth", static_cast<size_t>(defaults.nnuePolicyMinDepth));
+		harness.configure("NNUEValueScale", static_cast<size_t>(defaults.nnueValueScale));
+		harness.configure("swap1", 0);
+		harness.configure("swapable", 0);
+		const SearchResult res = harness.run({Square(7, 1)}, 4096, true);
+		check_legal_bestmove({Square(7, 1)}, res, "non_swap1_border_7_1");
+		check(res.bestMove == Square(7, 4),
+			  "non-Swap1 NNUE search against (7,1) must find distance-3 refutation (7,4), got " +
+				  square_name(res.bestMove));
+	}
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {
@@ -1902,6 +1944,8 @@ int main(int argc, char** argv) {
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
 		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
+		run_test("border_opening_candidates_without_swap1_classical",
+				 [&] { test_border_opening_candidates_without_swap1(harness, false); });
 
 		if (argc > 1) {
 			std::string error;
@@ -1945,6 +1989,8 @@ int main(int argc, char** argv) {
 			// Verify multithreaded NNUE evaluator isolation and Swap1 NNUE swap decisions.
 			test_multithread_search_smoke(harness);
 			run_test("swap1_opening_and_decision_nnue", [&] { test_swap1_opening_and_decision(harness, true); });
+			run_test("border_opening_candidates_without_swap1_nnue",
+					 [&] { test_border_opening_candidates_without_swap1(harness, true); });
 			check(Nnue::load("default", error), error);
 		}
 	} catch (const std::exception& error) {
