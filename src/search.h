@@ -50,6 +50,7 @@ struct Stack {
 	Square excludedMove = Square::NONE;
 	FType moveFT[2];
 	bool ttPv;
+	uint8_t cutoffCnt = 0;
 };
 static_assert(sizeof(Stack) <= 24, "Keep Stack compact so adjacent search plies share cache lines");
 
@@ -256,7 +257,8 @@ class Worker {
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params);
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							int childCutoffCnt = 0, bool allNode = false);
 
 Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
 

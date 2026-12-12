@@ -100,7 +100,8 @@ inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int m
 }
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							int childCutoffCnt, bool allNode) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
 	const auto& logTbl = lmr_log_table();
@@ -123,6 +124,12 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 		policyReduction += 1;
 	if (givesThreat)
 		policyReduction -= 2;
+	if (childCutoffCnt > 1) {
+		if (childCutoffCnt > 2)
+			policyReduction += 2;
+		if (allNode)
+			policyReduction += 2;
+	}
 	policyReduction = std::max<Depth>(0, policyReduction);
 	return baseReduction + policyReduction;
 }
@@ -761,8 +768,11 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	bestValue = -VALUE_INFINITE;
 	// A null-window probe can return before visiting children. Never retain a
 	// previous sibling's PV in this reusable stack frame.
-	if (excludedMove == Square::NONE)
+	if (excludedMove == Square::NONE) {
 		ss->pv[0] = Square::NONE;
+		if (ss->ply < MAX_PLY)
+			(ss + 2)->cutoffCnt = 0;
+	}
 
 	ValueList<Square, 32> threatsSearched;
 	ValueList<Square, 32> quietsSearched;
@@ -987,6 +997,7 @@ moves_loop:
 			const bool savedTtPv = ss->ttPv;
 			const FType savedFT0 = ss->moveFT[P1];
 			const FType savedFT1 = ss->moveFT[P2];
+			const uint8_t savedChildCutoffCnt = (ss + 1)->cutoffCnt;
 
 			ss->excludedMove = move;
 			value = search(NonPV, pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
@@ -994,6 +1005,7 @@ moves_loop:
 			ss->ttPv = savedTtPv;
 			ss->moveFT[P1] = savedFT0;
 			ss->moveFT[P2] = savedFT1;
+			(ss + 1)->cutoffCnt = savedChildCutoffCnt;
 
 			if (threads.stop.load(std::memory_order_relaxed))
 				return VALUE_ZERO;
@@ -1028,7 +1040,8 @@ moves_loop:
 			const bool givesThreat = ss->moveFT[us] >= TH3;
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+									  cutNode, improving || opT, givesThreat, params, (ss + 1)->cutoffCnt,
+									  !PvNode && !cutNode);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
@@ -1118,6 +1131,8 @@ moves_loop:
 					updatePV(ss->pv, move, (ss + 1)->pv);
 
 				if (value >= beta) {
+					if (excludedMove == Square::NONE && ss->cutoffCnt < 255)
+						++ss->cutoffCnt;
 					break;
 				} else {
 					alpha = value; // Update alpha! Always alpha < beta
