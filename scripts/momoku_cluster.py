@@ -64,7 +64,7 @@ DEFAULT_WORKER_STALE_S = 90.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
-ANOMALY_SUMMARY_VERSION = 2
+ANOMALY_SUMMARY_VERSION = 3
 WORKER_CAPABILITIES = ("draw_grace",)
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -747,6 +747,13 @@ def analyze_cluster_job_anomalies(
     role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
     game_events: list[dict[str, Any]] = []
     worker_eff_nps: dict[str, list[float]] = {}
+    low_clock_thresholds: list[float] = []
+    nominal_tc_ms: tuple[float, float] | None = None
+    if cfg.get("mode") == "clock" and isinstance(cfg.get("tc"), str) and cfg["tc"].strip():
+        try:
+            nominal_tc_ms = mt.parse_tc(cfg["tc"])
+        except Exception:
+            nominal_tc_ms = None
     total_games = 0
     draw_ply_games = 0
 
@@ -901,6 +908,28 @@ def analyze_cluster_job_anomalies(
                     continue
                 if k == "eval_cliff" and ev.get("cur_depth") == 1:
                     continue
+                if k == "low_clock":
+                    row_tc_ms: tuple[float, float] | None = None
+                    if nominal_tc_ms is not None:
+                        raw_sc = res.get("tc_scale")
+                        sc = (
+                            float(raw_sc)
+                            if isinstance(raw_sc, (int, float))
+                            and not isinstance(raw_sc, bool)
+                            and math.isfinite(float(raw_sc))
+                            and float(raw_sc) > 0.0
+                            else 1.0
+                        )
+                        row_tc_ms = (nominal_tc_ms[0] * sc, nominal_tc_ms[1] * sc)
+                    row_lc_thresh = mt.low_clock_threshold_ms(row_tc_ms)
+                    clk_v = ev.get("clock_ms")
+                    if (
+                        isinstance(clk_v, (int, float))
+                        and not isinstance(clk_v, bool)
+                        and float(clk_v) >= row_lc_thresh
+                    ):
+                        continue
+                    low_clock_thresholds.append(row_lc_thresh)
                 sev = str(ev.get("severity") or "warn")
                 if k in ("blunder_to_mate", "deep_blunder_to_mate") and (
                     isinstance(ev.get("prev_cp"), int)
@@ -1042,13 +1071,19 @@ def analyze_cluster_job_anomalies(
 
     lc_cnt = kind_counts.get("low_clock", 0)
     if lc_cnt >= 3 or (total_games >= 20 and lc_cnt / total_games >= 0.02):
+        if low_clock_thresholds:
+            t_lo = round(min(low_clock_thresholds), 1)
+            t_hi = round(max(low_clock_thresholds), 1)
+            thresh_txt = f"{t_lo:g}" if abs(t_hi - t_lo) < 0.1 else f"{t_lo:g}~{t_hi:g}"
+        else:
+            thresh_txt = f"{int(mt.ANOMALY_LOW_CLOCK_MS)}"
         warnings.append(
             {
                 "code": "low_clock",
                 "severity": "warn",
                 "title": "残局低时风险 (Low Clock)",
                 "count": lc_cnt,
-                "detail": f"{lc_cnt} 局剩余时间曾跌破 {int(mt.ANOMALY_LOW_CLOCK_MS)} ms，存在超时判负风险。",
+                "detail": f"{lc_cnt} 局剩余时间曾跌破 {thresh_txt} ms，存在超时判负风险。",
             }
         )
 
@@ -3942,7 +3977,7 @@ class ClusterWorker:
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
             d2, n2 = summarize_game_telemetry(g2)
-            pair_anoms = mt.detect_pair_anomalies(pair, max_per_game=3)[:6]
+            pair_anoms = mt.detect_pair_anomalies(pair, max_per_game=3, tc_ms=tc_ms)[:6]
             for ev in pair_anoms:
                 if ev.get("severity") == "high":
                     print(

@@ -3484,6 +3484,54 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             ],
         )
 
+        # 4d. Coordinator retro-filters legacy unscaled low_clock warnings on scaled STC jobs:
+        #     under 10+0.1 * 0.461 (threshold = 66.1 ms), 75.3 ms is healthy endgame pacing (dropped),
+        #     while 55.0 ms is genuinely near-forfeit (kept and reported with 66.1 ms threshold).
+        stc_lc_cfg = {"base_ref": "base", "cand_ref": "cand", "mode": "clock", "tc": "10+0.1"}
+        stc_lc_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-stc-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 90, "clock_ms": 75.3},
+                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 92, "clock_ms": 55.0},
+                    ],
+                },
+            }
+            for i in range(3)
+        ]
+        stc_lc_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_lc_rows)
+        self.assertEqual(stc_lc_res["kind_counts"].get("low_clock"), 3)
+        self.assertEqual(len(stc_lc_res["game_events"]), 3)
+        self.assertTrue(all(e["clock_ms"] == 55.0 for e in stc_lc_res["game_events"]))
+        stc_lc_warn = {w["code"]: w for w in stc_lc_res["warnings"]}["low_clock"]
+        self.assertIn("66.1 ms", stc_lc_warn["detail"])
+
+        # All-healthy STC rows (75.3 ms..198.8 ms) produce zero low_clock warnings.
+        stc_healthy_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-stc-ok-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 90, "clock_ms": 75.3 + i * 20.0},
+                    ],
+                },
+            }
+            for i in range(4)
+        ]
+        stc_ok_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_healthy_rows)
+        self.assertEqual((stc_ok_res["high_count"], stc_ok_res["warn_count"], stc_ok_res["game_events"]), (0, 0, []))
+
         # 5. Dashboard HTML contains anomaly warning UI & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn('id="job-warnings-card"', html)
