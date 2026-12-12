@@ -54,4 +54,49 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 
 </details>
 
+## 参与贡献
+
+欢迎人类贡献者与 Coding Agent 参与搜索算法、NNUE 算子、时间管理、Web 界面及测试基础设施优化。
+
+### 1. 动手前先看
+- **了解架构与避坑**：先查阅 [架构与优化历史](docs/ARCHITECTURE.md) 与 [已证伪方案档案](bench/experiments.md)，避免重复验证已淘汰思路；优化方向与切入点见 [调优指南](docs/TUNING_GUIDE.md)。
+- **代码导航与构建**：模块划分见 [开发说明](docs/DEVELOPMENT.md)，Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)。
+- **Coding Agent 入口**：直接遵循 [AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，可通过零依赖 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成端到端编译、基准、SPRT 对局、审计与 PR 报告生成。
+
+### 2. PR 类型与验收门禁（Stockfish 风格）
+
+每个 PR 只验证**单一、可归因的假设**，不要把重构、参数调优与新剪枝混在同一个 PR 中：
+
+| PR 类型 | 提交前缀 | 必需验证门禁 |
+|---|---|---|
+| **棋力 / 参数提升** | `[feature]` / `[tune]` | `verify --asan` PASS → **STC** `[0, +8]` `H1_ACCEPTED` → 留出 **LTC** `[0, +8]` `H1_ACCEPTED`，附新旧 `bench` 节点与签名 |
+| **纯提速（无功能变更）** | `[perf]` | `verify --asan` PASS + `bench-ab --rounds 9`（`bench` 节点与签名严格一致，且中位 NPS 提升 `≥ +1.5%`） |
+| **重构 / 简化** | `[refactor]` | `verify --asan` PASS + 留出 LTC `simplify` `[-8, +2]` `H1_ACCEPTED`（若不改变搜索结果则验 `bench` 签名一致） |
+| **缺陷修复** | `[bugfix]` | 新增 `tests/` 回归测试 + `verify --asan` PASS（若改动搜索输出须补 `simplify` 或 `stc`） |
+| **文档 / 界面 / 工程** | `[docs]` / `[infra]` | 常规 CI 6 项检查全绿（改动 `web/` 或 WASM 建议附带 `all-builds` 全量验证） |
+
+### 3. 本地验证与 CI 说明
+
+```bash
+# 1. 全量编译、单元测试、协议冒烟、确定性 bench 与 ASan/UBSan（权重通过 --nnue 或 MOMOKU_NNUE_WEIGHT 指定）
+python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/verify.json
+
+# 2. 纯速度 A/B 配对测试（[perf] 补丁）
+python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand <cand_bin> --rounds 9 --depth 14 --output /tmp/bench_ab.json
+
+# 3. 两阶段 Pentanomial SPRT（STC 10+0.1 初筛 -> 严格留出 LTC 60+0.6 验收，自动按 NPS 缩放棋钟并审计每局）
+python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand <cand_bin> --output /tmp/stc
+python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand <cand_bin> --output /tmp/ltc
+```
+
+- 完整命令、SPSA 调参、独立裁判审计（`verify-games` + 交互式 `report.html`）与多机并行测试见 [对局与验证](docs/TESTING.md) 和 [分布式集群](docs/CLUSTER.md)。
+- **CI 标签**：普通 PR 默认自动运行 6 项必过检查（`clang-format`、Linux GCC/Clang、ASan+UBSan、Windows MinGW、PR Guardrails）；若修改了 NNUE 后端、SIMD 测试或 WebAssembly，请给 PR 打上 **`all-builds`** 标签，触发全 5 档 x86 NNUE 矩阵（AVX2 / VNNI / INT8 / AVX-512）与全部 5 个 WASM 变体构建测试。
+
+### 4. 基本红线
+- 不削弱或删除 `tests/` 已有测试，不改动 `bench/openings/` 冻结开局库，不手改对局产物；
+- `stc_tune_256.json` 仅用于初筛与 SPSA 调参，`ltc_validate_256.json` 严格留出用于最终 LTC 验收；
+- 权重文件不入库，普通 PR 不修改 `VERSION`；PR 需经维护者复核后合入。
+
+## 开源协议与致谢
+
 Momoku 以 [GPL-3.0-only](LICENSE) 发布。搜索与调优借鉴了 [Stockfish](https://github.com/official-stockfish/Stockfish)，NNUE 推理移植自 [Rapfi](https://github.com/dhbloo/rapfi)。
