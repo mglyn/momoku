@@ -256,7 +256,8 @@ class Worker {
 };
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params);
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							bool ttThreat = false);
 
 Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
 

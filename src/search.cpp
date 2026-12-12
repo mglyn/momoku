@@ -100,7 +100,8 @@ inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int m
 }
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
+							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params,
+							bool ttThreat) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
 	const auto& logTbl = lmr_log_table();
@@ -123,6 +124,8 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 		policyReduction += 1;
 	if (givesThreat)
 		policyReduction -= 2;
+	else if (ttThreat)
+		policyReduction += 2;
 	policyReduction = std::max<Depth>(0, policyReduction);
 	return baseReduction + policyReduction;
 }
@@ -924,6 +927,8 @@ moves_loop:
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2;
+	const bool ttThreat =
+		ttData.move != Square::NONE && pos[ttData.move] == Empty && pos.type(us, ttData.move) >= TH3;
 
 	while (true) {
 		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
@@ -1028,7 +1033,7 @@ moves_loop:
 			const bool givesThreat = ss->moveFT[us] >= TH3;
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+									  cutNode, improving || opT, givesThreat, params, ttThreat);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
