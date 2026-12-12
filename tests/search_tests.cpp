@@ -1937,7 +1937,9 @@ void test_border_opening_candidates_without_swap1(SearchHarness& harness, bool n
 		Position pos(RULE_BOARD_SIZE);
 		pos.make_move(Square(7, 1));
 		const auto before = move_set(genRootMove(pos));
-		check(!before.count(Square(7, 4)._sq), "default CAND_RANGE should not emit (7, 4) from (7, 1)");
+		check(before.count(Square(7, 4)._sq), "unclipped SQUARE2_LINE3 must emit collinear dist=3 (7, 4) from (7, 1)");
+		check(!before.count(Square(6, 4)._sq) && !before.count(Square(8, 4)._sq),
+			  "default SQUARE2_LINE3 should not emit non-collinear dist=3 corners (6, 4)/(8, 4) from (7, 1)");
 		Opening::expandBorderCandidates(pos, {Square(7, 1)});
 		const auto after = move_set(genRootMove(pos));
 		check(after.count(Square(7, 4)._sq) && after.count(Square(6, 4)._sq) && after.count(Square(8, 4)._sq),

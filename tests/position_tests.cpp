@@ -1127,10 +1127,10 @@ void test_multiple_t5_cache_fallback() {
 }
 
 void test_knight_candidate_geometry() {
-	// 1. Diagonal 2-ply opening (7,7)-(8,8) gives Box(+-2) = [5..10]x[5..10]:
-	// isolated knight points (9,6) and (6,9) must be generated, inner dist=3
-	// square (10,7) inside Box(+-2) must be generated, while outer dist=3 squares
-	// outside Box(+-2) such as (4,7) and (11,8) must stay excluded.
+	// 1. Diagonal 2-ply opening (7,7)-(8,8) under unclipped SQUARE2_LINE3 (CAND_RANGE = 3):
+	// isolated knight points (9,6) and (6,9) plus all dist=3 collinear ray squares including
+	// outer (4,7) and (11,8) must be generated, while non-collinear dist=3 corners such as
+	// (4,6) and (11,6) must stay excluded.
 	Position pos;
 	ReferenceBoard board;
 	for (Square sq : {Square(7, 7), Square(8, 8)}) {
@@ -1143,9 +1143,11 @@ void test_knight_candidate_geometry() {
 	const auto moves2 = move_set(genRootMove(pos));
 	check(moves2.contains(raw_index(Square(9, 6))), "isolated knight square (9,6) missing on (7,7)-(8,8)");
 	check(moves2.contains(raw_index(Square(6, 9))), "isolated knight square (6,9) missing on (7,7)-(8,8)");
-	check(moves2.contains(raw_index(Square(10, 7))), "inner dist=3 square (10,7) inside Box(+-2) missing");
-	check(!moves2.contains(raw_index(Square(4, 7))), "outer dist=3 square (4,7) outside Box(+-2) must be excluded");
-	check(!moves2.contains(raw_index(Square(11, 8))), "outer dist=3 square (11,8) outside Box(+-2) must be excluded");
+	check(moves2.contains(raw_index(Square(10, 7))), "inner dist=3 square (10,7) missing");
+	check(moves2.contains(raw_index(Square(4, 7))), "outer dist=3 collinear ray square (4,7) missing");
+	check(moves2.contains(raw_index(Square(11, 8))), "outer dist=3 collinear ray square (11,8) missing");
+	check(!moves2.contains(raw_index(Square(4, 6))), "non-collinear dist=3 corner (4,6) must be excluded");
+	check(!moves2.contains(raw_index(Square(11, 6))), "non-collinear dist=3 corner (11,6) must be excluded");
 
 	// 2. Non-knight dist=4 square inside Box(+-2): stones at (7,7) and (3,11) give
 	// Box(+-2) = [1..9]x[5..13]; (7,11) is dist=4 from both and not knight-adjacent.
