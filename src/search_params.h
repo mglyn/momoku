@@ -24,8 +24,8 @@ struct SearchParams {
 	int razorMaxDepth = 14;
 	int razorBase = 43;
 	int razorQuad = 12;
-	int futilityMaxDepth = 12;
-	int futilityBase = 11;
+	int futilityMaxDepth = 24;
+	int futilityBase = 35;
 	int futilityQuad = 5;
 	int iirCutDepth = 7;
 	int iirReduction = 2;
@@ -88,8 +88,8 @@ inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
 	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning"},
 	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning"},
 	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning"},
-	{"FutilityMaxDepth", 12, 0, 24, 1, &SearchParams::futilityMaxDepth, "pruning"},
-	{"FutilityBase", 11, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
+	{"FutilityMaxDepth", 24, 0, 24, 1, &SearchParams::futilityMaxDepth, "pruning"},
+	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
 	{"FutilityQuad", 5, 0, 100, 2, &SearchParams::futilityQuad, "pruning"},
 	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning"},
 	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning"},
