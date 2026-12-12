@@ -181,8 +181,8 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	limits.swapable = options["swapable"] != 0;
 	limits.startTime = startTime;
 
-	if ((limits.swap1 || limits.swapable) && !seq.empty())
-		Opening::expandSwap1Candidates(pos, seq);
+	if (!seq.empty())
+		Opening::expandBorderCandidates(pos, seq);
 
 	threads.start_thinking(pos, limits);
 }

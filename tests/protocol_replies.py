@@ -106,6 +106,18 @@ def check(engine, weight=None):
             send("go depth 1")
             if receive(b"bestmove ").strip() != b"bestmove 7,7":
                 raise AssertionError("Disabling Swap1 must restore center opening 7,7")
+            if weight:
+                # Border candidate expansion must remain active with Swap1 disabled (7,1 -> 7,4).
+                send("ucinewgame")
+                send("isready")
+                receive(b"readyok")
+                send("position startpos moves 7,1")
+                send("go depth 12")
+                reply_border = receive(b"bestmove ").strip()
+                if reply_border != b"bestmove 7,4":
+                    raise AssertionError(
+                        f"Non-Swap1 NNUE search against border opening (7,1) must find (7,4), got {reply_border!r}"
+                    )
 
             # Analysis protocol extensions: MultiPV info lines, static eval/WDL, and policy distribution.
             send("position startpos moves 7,7 8,8 6,7")
