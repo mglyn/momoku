@@ -29,11 +29,11 @@ uint64_t Zobrist[SIDE_NUM][BOARD_LENGTH * BOARD_LENGTH];
 
 namespace {
 
-// Per-square column bitmask for (LINE3 U KNIGHT): 4-direction rays of distance 1..3
-// plus the 8 knight offsets (+-1,+-2) / (+-2,+-1), bounded to [0..RULE_BOARD_SIZE-1].
-// Combined with StateInfo::range (Box(+-2)) in MovePicker::genMove(), this yields
-// (LINE3 U KNIGHT) cap Box(+-2), covering isolated opening knight moves while excluding
-// dead non-knight dist=4 and outer dist=3 squares.
+// Per-square column bitmask for SQUARE2_LINE3 (LINE3 U KNIGHT): 4-direction rays of
+// distance 1..3 plus the 8 knight offsets (+-1,+-2) / (+-2,+-1), bounded to
+// [0..RULE_BOARD_SIZE-1]. Combined with StateInfo::range (CAND_RANGE = 3), this yields
+// unclipped SQUARE2_LINE3, covering outer dist=3 collinear rays and knight moves while
+// excluding non-collinear dist=3 corners and dist=4 squares.
 alignas(32) uint16_t S2L3_COL_MASK[RULE_BOARD_SIZE * RULE_BOARD_SIZE][16] = {};
 
 [[maybe_unused]] const bool S2L3_COL_MASK_INIT = [] {

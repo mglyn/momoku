@@ -3202,6 +3202,99 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         finally:
             upgraded.close()
 
+        # 3b. Pre-upgrade DB with an unversioned stale `anomaly_summary` (e.g. master cached a 23-ply
+        #     deep VCT blunder as high=1, warn=0) must be refreshed once on startup so /api/overview
+        #     matches get_job_detail() (high=0, warn=1), and skipped on subsequent restarts.
+        stale_db = self.tmp_path / "stale_anom_ver.db"
+        stale_store = mc.ClusterStore(stale_db)
+        try:
+            st_job = stale_store.create_sprt_job(
+                {
+                    "job_id": "sprt-stale-ver",
+                    "name": "stale-summary-upgrade",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            st_jid = st_job["job_id"]
+            stale_store.upsert_worker_heartbeat({"worker_id": "w-stale", "name": "stale-w", "slots": 1})
+            cl_st = stale_store.claim_tasks("w-stale", max_tasks=1, max_threads=1)
+            t0 = cl_st["tasks"][0]
+            rec_st = make_git_result(t0["task_idx"], t0["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1)
+            rec_st.update(
+                plies_a=42,
+                plies_b=40,
+                end_a="five",
+                end_b="five",
+                anomalies=[
+                    {
+                        "kind": "blunder_to_mate",
+                        "severity": "high",
+                        "game": "a",
+                        "side": "black",
+                        "ply": 19,
+                        "prev_ply": 17,
+                        "prev_cp": 745,
+                        "cur_cp": -31977,
+                        "prev_depth": 23,
+                        "cur_depth": 43,
+                    }
+                ],
+            )
+            stale_store.submit_results("w-stale", st_jid, [rec_st])
+            # Simulate pre-upgrade master DB state: cached {"high": 1, "warn": 0} without anomaly_summary_version.
+            with stale_store._tx():
+                sm_raw = json.loads(
+                    stale_store.conn.execute("SELECT summary_json FROM jobs WHERE job_id=?", (st_jid,)).fetchone()[0]
+                )
+                sm_raw["anomaly_summary"] = {"high": 1, "warn": 0}
+                sm_raw.pop("anomaly_summary_version", None)
+                stale_store.conn.execute(
+                    "UPDATE jobs SET summary_json=? WHERE job_id=?",
+                    (json.dumps(sm_raw), st_jid),
+                )
+        finally:
+            stale_store.close()
+
+        # First startup after upgrade refreshes stale cache once and persists ANOMALY_SUMMARY_VERSION.
+        reopened1 = mc.ClusterStore(stale_db)
+        try:
+            ov1 = {j["job_id"]: j for j in reopened1.get_overview()["jobs"]}
+            det1 = reopened1.get_job_detail(st_jid)
+            self.assertEqual(ov1[st_jid]["anomaly_summary"], {"high": 0, "warn": 1})
+            self.assertEqual(det1["anomaly_summary"], {"high": 0, "warn": 1})
+            persisted = json.loads(
+                reopened1.conn.execute("SELECT summary_json FROM jobs WHERE job_id=?", (st_jid,)).fetchone()[0]
+            )
+            self.assertEqual(persisted.get("anomaly_summary_version"), mc.ANOMALY_SUMMARY_VERSION)
+        finally:
+            reopened1.close()
+
+        # Second startup skips already-versioned jobs without re-running analyze_cluster_job_anomalies.
+        orig_analyze = mc.analyze_cluster_job_anomalies
+        analyze_calls = 0
+
+        def _counting_analyze(*args: object, **kwargs: object) -> dict[str, object]:
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return orig_analyze(*args, **kwargs)  # type: ignore[arg-type]
+
+        mc.analyze_cluster_job_anomalies = _counting_analyze  # type: ignore[assignment]
+        try:
+            reopened2 = mc.ClusterStore(stale_db)
+            try:
+                self.assertEqual(analyze_calls, 0)
+                ov2 = {j["job_id"]: j for j in reopened2.get_overview()["jobs"]}
+                self.assertEqual(ov2[st_jid]["anomaly_summary"], {"high": 0, "warn": 1})
+            finally:
+                reopened2.close()
+        finally:
+            mc.analyze_cluster_job_anomalies = orig_analyze  # type: ignore[assignment]
+
         # 4. Tournament asymmetric_blunders: tied 2-engine or multi-engine counts must NOT false-positive,
         #    while true single-engine concentration (including 2-player 4 vs 0 and 4-player 5 vs 1) MUST trigger.
         def _mk_tour_anom_rows(counts_by_label: dict[str, int], labels: list[str]) -> dict[str, object]:
@@ -3286,6 +3379,181 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         ]
         filtered = mc.analyze_cluster_job_anomalies("sprt", {"base_ref": "base", "cand_ref": "cand"}, {}, noisy_rows)
         self.assertEqual((filtered["high_count"], filtered["warn_count"], filtered["game_events"]), (0, 0, []))
+
+        # 4c. Coordinator retro-reclassifies stored blunder_to_mate rows by effective mate distance:
+        #     - short mate (<= 12 eff plies) stays high blunder_to_mate
+        #     - deep VCT (> 12 eff plies, prev_cp >= 150 or eff <= 16) downgrades to warn deep_blunder_to_mate
+        #     - cross-turn equal-position mate exceeding 16 eff plies after skipped forced moves is dropped
+        legacy_blunder_rows = [
+            {
+                "task_idx": 0,
+                "matchup_id": 0,
+                "pair_idx": 495,
+                "opening_id": "op-short",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "a",
+                            "side": "black",
+                            "ply": 63,
+                            "prev_ply": 61,
+                            "prev_cp": 9,
+                            "cur_cp": -31989,
+                            "prev_depth": 31,
+                            "cur_depth": 41,
+                        },
+                    ]
+                },
+            },
+            {
+                "task_idx": 1,
+                "matchup_id": 0,
+                "pair_idx": 46,
+                "opening_id": "op-deep-vct",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "a",
+                            "side": "black",
+                            "ply": 19,
+                            "prev_ply": 17,
+                            "prev_cp": 745,
+                            "cur_cp": -31977,
+                            "prev_depth": 23,
+                            "cur_depth": 43,
+                        },
+                    ]
+                },
+            },
+            {
+                "task_idx": 2,
+                "matchup_id": 0,
+                "pair_idx": 211,
+                "opening_id": "op-skipped-forced",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "anomalies": [
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "black",
+                            "ply": 69,
+                            "prev_ply": 65,
+                            "prev_cp": 11,
+                            "cur_cp": -31987,
+                            "prev_depth": 32,
+                            "cur_depth": 43,
+                        },
+                        {
+                            "kind": "blunder_to_mate",
+                            "severity": "high",
+                            "game": "b",
+                            "side": "white",
+                            "ply": 71,
+                            "prev_ply": 65,
+                            "prev_cp": 11,
+                            "cur_cp": -31987,
+                            "prev_depth": 32,
+                            "cur_depth": 43,
+                        },
+                    ]
+                },
+            },
+        ]
+        reclassified = mc.analyze_cluster_job_anomalies(
+            "sprt", {"base_ref": "base", "cand_ref": "cand"}, {}, legacy_blunder_rows
+        )
+        self.assertEqual((reclassified["high_count"], reclassified["warn_count"]), (1, 1))
+        self.assertEqual(
+            [(w["code"], w["severity"], w["count"]) for w in reclassified["warnings"]],
+            [("blunder_to_mate", "high", 1), ("deep_blunder_to_mate", "warn", 2)],
+        )
+        self.assertEqual(
+            [(e["pair_idx"], e["kind"], e["severity"]) for e in reclassified["game_events"]],
+            [
+                (495, "blunder_to_mate", "high"),
+                (46, "deep_blunder_to_mate", "warn"),
+                (211, "deep_blunder_to_mate", "warn"),
+            ],
+        )
+
+        # 4d. Coordinator retro-filters legacy unscaled low_clock warnings on scaled STC jobs,
+        #     preserves unrounded boundary events (66.08 < 66.1), and keeps LTC near-forfeit alerts (277.6 < 331.9).
+        stc_lc_cfg = {"base_ref": "base", "cand_ref": "cand", "mode": "clock", "tc": "10+0.1"}
+        stc_lc_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-stc-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 90, "clock_ms": 75.3},
+                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 92, "clock_ms": 66.08},
+                    ],
+                },
+            }
+            for i in range(3)
+        ]
+        stc_lc_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_lc_rows)
+        self.assertEqual(stc_lc_res["kind_counts"].get("low_clock"), 3)
+        self.assertEqual(len(stc_lc_res["game_events"]), 3)
+        self.assertTrue(all(e["clock_ms"] == 66.08 for e in stc_lc_res["game_events"]))
+        stc_lc_warn = {w["code"]: w for w in stc_lc_res["warnings"]}["low_clock"]
+        self.assertIn("66.1 ms", stc_lc_warn["detail"])
+
+        # LTC near-forfeit (1 ms pre-inc -> 277.6 ms post-inc under 60+0.6 * 0.461, threshold 331.9 ms) is kept.
+        ltc_lc_cfg = {"base_ref": "base", "cand_ref": "cand", "mode": "clock", "tc": "60+0.6"}
+        ltc_lc_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-ltc-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 100, "clock_ms": 277.6},
+                        {"kind": "low_clock", "severity": "warn", "game": "b", "side": "white", "ply": 102, "clock_ms": 360.0},
+                    ],
+                },
+            }
+            for i in range(3)
+        ]
+        ltc_lc_res = mc.analyze_cluster_job_anomalies("sprt", ltc_lc_cfg, {}, ltc_lc_rows)
+        self.assertEqual(ltc_lc_res["kind_counts"].get("low_clock"), 3)
+        self.assertTrue(all(e["clock_ms"] == 277.6 for e in ltc_lc_res["game_events"]))
+        self.assertIn("331.9 ms", {w["code"]: w for w in ltc_lc_res["warnings"]}["low_clock"]["detail"])
+
+        # All-healthy STC rows (75.3 ms..198.8 ms) produce zero low_clock warnings.
+        stc_healthy_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-stc-ok-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {
+                    "tc_scale": 0.461,
+                    "anomalies": [
+                        {"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "ply": 90, "clock_ms": 75.3 + i * 20.0},
+                    ],
+                },
+            }
+            for i in range(4)
+        ]
+        stc_ok_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_healthy_rows)
+        self.assertEqual((stc_ok_res["high_count"], stc_ok_res["warn_count"], stc_ok_res["game_events"]), (0, 0, []))
 
         # 5. Dashboard HTML contains anomaly warning UI & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")

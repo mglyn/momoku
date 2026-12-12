@@ -1223,8 +1223,10 @@ def play_opening_pair(
 ANOMALY_EVAL_SWING_CP = 1000
 ANOMALY_EVAL_REVERSAL_EDGE_CP = 200
 ANOMALY_BLUNDER_TO_MATE_PREV_CP = 150
+ANOMALY_HIGH_MATE_PLIES = 12
 ANOMALY_SHORT_MATE_PLIES = 16
 ANOMALY_LOW_CLOCK_MS = 200.0
+ANOMALY_LOW_CLOCK_PRE_INC_MS = 20.0
 ANOMALY_FAST_FIVE_MAX_PLIES = 28
 ANOMALY_FAST_FIVE_MAX_SEARCH_PLIES = 20
 ANOMALY_HIGH_DRAW_PLY_RATE = 0.10
@@ -1236,8 +1238,9 @@ _ANOMALY_KIND_RANK = {
     "mate_flip": 0,
     "phantom_win": 1,
     "blunder_to_mate": 2,
-    "eval_cliff": 3,
-    "low_clock": 4,
+    "deep_blunder_to_mate": 3,
+    "eval_cliff": 4,
+    "low_clock": 5,
 }
 
 
@@ -1271,18 +1274,124 @@ def is_ply_cap_truncated_mate(
     return w_ply + max(0, 32000 - w_score) > total_plies
 
 
-def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[dict[str, Any]]:
+def effective_blunder_mate_plies(cur_cp: Any, prev_ply: Any, ply: Any) -> int | None:
+    """Mate distance in plies normalized to the next own turn after prev_ply.
+
+    When intermediate forced single-moves (depth<=1) are skipped, ply - prev_ply > 2;
+    adding (ply - prev_ply - 2) restores the true mate distance right after prev_ply's move.
+    """
+    if not (isinstance(cur_cp, int) and not isinstance(cur_cp, bool)):
+        return None
+    if cur_cp > -MATE_SCORE_THRESHOLD:
+        return None
+    cur_mate_plies = max(0, 32000 + cur_cp)
+    extra_plies = 0
+    if (
+        isinstance(prev_ply, int)
+        and not isinstance(prev_ply, bool)
+        and isinstance(ply, int)
+        and not isinstance(ply, bool)
+        and ply > prev_ply + 2
+    ):
+        extra_plies = ply - prev_ply - 2
+    return cur_mate_plies + extra_plies
+
+
+def classify_blunder_to_mate(
+    prev_cp: Any, cur_cp: Any, prev_ply: Any, ply: Any
+) -> tuple[str, str] | None:
+    """Classify a non-losing/winning -> mated transition into high (short mate) vs warn (deep VCT).
+
+    - Short mate (effective_mate_plies <= ANOMALY_HIGH_MATE_PLIES, prev_cp >= 0):
+      ("blunder_to_mate", "high") — likely a real tactical blunder or search/pruning blind spot.
+    - Deep VCT horizon (effective_mate_plies > ANOMALY_HIGH_MATE_PLIES, with either
+      prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or effective_mate_plies <= ANOMALY_SHORT_MATE_PLIES):
+      ("deep_blunder_to_mate", "warn") — kept for review without triggering false high alerts.
+    """
+    if not (isinstance(prev_cp, int) and not isinstance(prev_cp, bool)):
+        return None
+    if prev_cp < 0 or prev_cp >= MATE_SCORE_THRESHOLD:
+        return None
+    eff_plies = effective_blunder_mate_plies(cur_cp, prev_ply, ply)
+    if eff_plies is None:
+        return None
+    if eff_plies <= ANOMALY_HIGH_MATE_PLIES:
+        return ("blunder_to_mate", "high")
+    if prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or eff_plies <= ANOMALY_SHORT_MATE_PLIES:
+        return ("deep_blunder_to_mate", "warn")
+    return None
+
+
+def low_clock_pre_inc_threshold_ms(tc_ms: Any = None) -> float:
+    """Pre-increment remaining-clock threshold (ms) for low_clock warnings.
+
+    Capped at `ANOMALY_LOW_CLOCK_MS` (200 ms) on pre-increment remaining time so
+    long-increment TCs (such as LTC 60+0.6 where inc_ms > 200 ms) still detect
+    genuine near-forfeits while staying safely below TimeManagement's steady-state
+    floor (~0.25 * inc_ms + 17.5 ms).
+    """
+    if isinstance(tc_ms, (list, tuple)) and len(tc_ms) == 2:
+        raw_base, raw_inc = tc_ms
+        if (
+            isinstance(raw_base, (int, float))
+            and not isinstance(raw_base, bool)
+            and isinstance(raw_inc, (int, float))
+            and not isinstance(raw_inc, bool)
+            and math.isfinite(float(raw_base))
+            and math.isfinite(float(raw_inc))
+            and float(raw_base) > 0.0
+            and float(raw_inc) >= 0.0
+        ):
+            base_ms = float(raw_base)
+            inc_ms = float(raw_inc)
+            raw_pre = inc_ms * 0.20 if inc_ms > 0.0 else base_ms * 0.005
+            return min(ANOMALY_LOW_CLOCK_MS, max(ANOMALY_LOW_CLOCK_PRE_INC_MS, raw_pre))
+    return ANOMALY_LOW_CLOCK_MS
+
+
+def low_clock_threshold_ms(tc_ms: Any = None) -> float:
+    """Post-increment remaining-clock threshold (ms) for low_clock warnings.
+
+    `play_single_game` records `clock` after adding `inc_ms`, so when scaled
+    `(base_ms, inc_ms)` is known the post-increment threshold is
+    `inc_ms + low_clock_pre_inc_threshold_ms(tc_ms)`.
+    """
+    if isinstance(tc_ms, (list, tuple)) and len(tc_ms) == 2:
+        raw_base, raw_inc = tc_ms
+        if (
+            isinstance(raw_base, (int, float))
+            and not isinstance(raw_base, bool)
+            and isinstance(raw_inc, (int, float))
+            and not isinstance(raw_inc, bool)
+            and math.isfinite(float(raw_base))
+            and math.isfinite(float(raw_inc))
+            and float(raw_base) > 0.0
+            and float(raw_inc) >= 0.0
+        ):
+            return float(raw_inc) + low_clock_pre_inc_threshold_ms(tc_ms)
+    return ANOMALY_LOW_CLOCK_MS
+
+
+def detect_game_anomalies(
+    game: dict[str, Any],
+    *,
+    max_events: int = 3,
+    tc_ms: tuple[float, float] | list[float] | None = None,
+) -> list[dict[str, Any]]:
     """Inspect one completed game's per-move telemetry for tactical or clock anomalies.
 
     All checks are read-only advisory signals (never invalidate a legally completed game):
     - `mate_flip` (high): same side claims a confirmed win (>= +30000, non-upperbound)
       and later flips to a confirmed loss (<= -30000, non-lowerbound).
     - `phantom_win` (high): same side claims an exact winning mate score yet fails to win.
-    - `blunder_to_mate` (high): same side drops from >= +150 cp to mated (<= -30000), or
-      from >= 0 cp to a short mate (<= 16 plies) on its very next turn.
+    - `blunder_to_mate` (high): same side drops from >= 0 cp to a short mate (effective distance
+      <= 12 plies from the next own turn, accounting for skipped forced single-moves).
+    - `deep_blunder_to_mate` (warn): same side drops from >= +150 cp to a deeper mate (> 12 plies),
+      or from >= 0 cp to a 13-16 ply mate (typical Freestyle VCT horizon jump).
     - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
       in one turn (non-mate scores, aspiration-bound filtered).
-    - `low_clock` (warn): remaining clock drops below 200 ms without forfeiting.
+    - `low_clock` (warn): remaining post-increment clock drops below the TC-scaled near-forfeit
+      threshold (`low_clock_threshold_ms(tc_ms)`, pre-increment margin capped at 200 ms) without forfeiting.
     """
     search = game.get("search")
     if not isinstance(search, list) or not search:
@@ -1293,13 +1402,13 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
     winner = game.get("winner")
     end_reason = game.get("end")
     total_plies = int(game.get("plies", len(moves)))
-    short_mate_cutoff = -(32000 - ANOMALY_SHORT_MATE_PLIES)
+    low_clock_ms = low_clock_threshold_ms(tc_ms if tc_ms is not None else game.get("tc_ms"))
 
     prev_entry: dict[str, tuple[int, str, int, Any, int | None]] = {}
     confirmed_win: dict[str, tuple[int, str, int, int | None]] = {}
     exact_win: dict[str, tuple[int, str, int, int | None]] = {}
     had_mate_flip: dict[str, bool] = {"black": False, "white": False}
-    had_blunder_mate: dict[str, bool] = {"black": False, "white": False}
+    blunder_mate_event: dict[str, dict[str, Any]] = {}
     worst_cliff: dict[str, dict[str, Any]] = {}
     min_clock: dict[str, tuple[float, int, str]] = {}
     events: list[dict[str, Any]] = []
@@ -1316,7 +1425,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
         depth = entry.get("depth")
         depth_int = int(depth) if isinstance(depth, int) and not isinstance(depth, bool) else None
         clock = entry.get("clock")
-        if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < ANOMALY_LOW_CLOCK_MS:
+        if isinstance(clock, (int, float)) and not isinstance(clock, bool) and clock < low_clock_ms:
             prev_mc = min_clock.get(side)
             if prev_mc is None or float(clock) < prev_mc[0]:
                 min_clock[side] = (float(clock), ply, move_str)
@@ -1351,22 +1460,25 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
             had_mate_flip[side] = True
         elif side in prev_entry and not had_mate_flip[side]:
             p_ply, p_move, p_score, p_bound, p_depth = prev_entry[side]
-            # 2. blunder_to_mate: non-losing/winning -> suddenly mated next own turn.
-            if (
-                not had_blunder_mate[side]
-                and p_score < MATE_SCORE_THRESHOLD
-                and not _is_upper_bound(p_bound)
-                and score <= -MATE_SCORE_THRESHOLD
-                and not _is_lower_bound(bound)
-                and (
-                    p_score >= ANOMALY_BLUNDER_TO_MATE_PREV_CP
-                    or (p_score >= 0 and score <= short_mate_cutoff)
+            # 2. blunder_to_mate / deep_blunder_to_mate: non-losing/winning -> suddenly mated.
+            #    Keep at most one event per side, but never let an earlier deep VCT warn
+            #    suppress a subsequent high-severity short-mate blunder.
+            prev_blunder = blunder_mate_event.get(side)
+            blunder_cls = (
+                classify_blunder_to_mate(p_score, score, p_ply, ply)
+                if (
+                    (prev_blunder is None or prev_blunder["severity"] != "high")
+                    and not _is_upper_bound(p_bound)
+                    and not _is_lower_bound(bound)
                 )
-            ):
-                events.append(
-                    {
-                        "kind": "blunder_to_mate",
-                        "severity": "high",
+                else None
+            )
+            if blunder_cls is not None:
+                b_kind, b_sev = blunder_cls
+                if prev_blunder is None or b_sev == "high":
+                    blunder_mate_event[side] = {
+                        "kind": b_kind,
+                        "severity": b_sev,
                         "side": side,
                         "ply": ply,
                         "prev_ply": p_ply,
@@ -1378,8 +1490,6 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                         "prev_depth": p_depth,
                         "cur_depth": depth_int,
                     }
-                )
-                had_blunder_mate[side] = True
             # 3. eval_cliff: sharp non-mate reversal across zero (>= 1000 cp).
             elif (
                 (depth_int is None or depth_int >= 2)
@@ -1446,6 +1556,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                 }
             )
 
+    events.extend(blunder_mate_event.values())
     events.extend(worst_cliff.values())
 
     # 5. low_clock: near-forfeit clock warning (actual forfeits are already hard INVALID faults).
@@ -1467,7 +1578,7 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
                         "swing_cp": None,
                         "prev_depth": None,
                         "cur_depth": None,
-                        "clock_ms": round(mc, 1),
+                        "clock_ms": mc,
                     }
                 )
 
@@ -1483,7 +1594,12 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
 
 
 def detect_pair_anomalies(
-    pair: dict[str, Any], *, cand_label: str = "cand", base_label: str = "base", max_per_game: int = 3
+    pair: dict[str, Any],
+    *,
+    cand_label: str = "cand",
+    base_label: str = "base",
+    max_per_game: int = 3,
+    tc_ms: tuple[float, float] | list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run detect_game_anomalies on both games of a paired opening and tag engine roles."""
     out: list[dict[str, Any]] = []
@@ -1491,7 +1607,7 @@ def detect_pair_anomalies(
         g = pair.get(key)
         if not isinstance(g, dict):
             continue
-        for ev in detect_game_anomalies(g, max_events=max_per_game):
+        for ev in detect_game_anomalies(g, max_events=max_per_game, tc_ms=tc_ms):
             is_cand = (ev["side"] == "black") == cand_black
             rec = dict(ev)
             rec["game"] = game_tag
@@ -1516,7 +1632,9 @@ def format_anomaly_event(ev: dict[str, Any]) -> str:
     pcp_s = f"{pcp:+d}" if isinstance(pcp, int) and not isinstance(pcp, bool) else "?"
     ccp_s = f"{ccp:+d}" if isinstance(ccp, int) and not isinstance(ccp, bool) else "?"
     if kind == "low_clock":
-        return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {ev.get('clock_ms')} ms"
+        clk = ev.get("clock_ms")
+        clk_s = f"{float(clk):.1f}" if isinstance(clk, (int, float)) and not isinstance(clk, bool) else str(clk)
+        return f"[{sev}] {kind} {oid} {eng}({side}) ply {ply} move {mv}: clock {clk_s} ms"
     if kind == "phantom_win":
         return (
             f"[{sev}] {kind} {oid} {eng}({side}) ply {ev.get('prev_ply')} move {mv}: "
@@ -1528,10 +1646,19 @@ def format_anomaly_event(ev: dict[str, Any]) -> str:
 class MatchAnomalyTracker:
     """Streaming tactical & statistical anomaly aggregator for a 2-engine SPRT/match."""
 
-    def __init__(self, *, cand_label: str = "cand", base_label: str = "base", max_events: int = 50):
+    def __init__(
+        self,
+        *,
+        cand_label: str = "cand",
+        base_label: str = "base",
+        max_events: int = 50,
+        tc_ms: tuple[float, float] | list[float] | None = None,
+    ):
         self.cand_label = cand_label
         self.base_label = base_label
         self.max_events = max_events
+        self.tc_ms = tc_ms
+        self.low_clock_ms = low_clock_threshold_ms(tc_ms)
         self.pairs = 0
         self.games = 0
         self.draw_ply_games = 0
@@ -1573,7 +1700,9 @@ class MatchAnomalyTracker:
                 if plies < op_entry[2]:
                     op_entry[2] = plies
 
-        evs = detect_pair_anomalies(pair, cand_label=self.cand_label, base_label=self.base_label)
+        evs = detect_pair_anomalies(
+            pair, cand_label=self.cand_label, base_label=self.base_label, tc_ms=self.tc_ms
+        )
         for ev in evs:
             k = ev["kind"]
             self.kind_counts[k] = self.kind_counts.get(k, 0) + 1
@@ -1644,7 +1773,24 @@ class MatchAnomalyTracker:
                 }
             )
 
-        # 3. Non-mate eval cliff & low clock warnings
+        # 3. Deep VCT horizon, non-mate eval cliff & low clock warnings
+        deep_cnt = self.kind_counts.get("deep_blunder_to_mate", 0)
+        if deep_cnt > 0:
+            rc = self.kind_role_counts.get("deep_blunder_to_mate", {})
+            c_cnt = int(rc.get("cand", 0))
+            b_cnt = int(rc.get("base", 0))
+            warnings.append(
+                {
+                    "code": "deep_blunder_to_mate",
+                    "severity": "warn",
+                    "title": "长 VCT 地平线被杀 (Deep Blunder to Mate)",
+                    "count": deep_cnt,
+                    "detail": (
+                        f"检测到 {deep_cnt} 起 deep_blunder_to_mate（{self.cand_label}: {c_cnt}, "
+                        f"{self.base_label}: {b_cnt}），属 > {ANOMALY_HIGH_MATE_PLIES} 步长杀地平线跳变。"
+                    ),
+                }
+            )
         cliff_cnt = self.kind_counts.get("eval_cliff", 0)
         if cliff_cnt > 0:
             warnings.append(
@@ -1664,7 +1810,7 @@ class MatchAnomalyTracker:
                     "severity": "warn",
                     "title": "残局低时风险 (Low Clock)",
                     "count": lc_cnt,
-                    "detail": f"{lc_cnt} 局剩余时间曾跌破 {int(ANOMALY_LOW_CLOCK_MS)} ms，存在超时判负风险。",
+                    "detail": f"{lc_cnt} 局剩余时间曾跌破 {round(self.low_clock_ms, 1):g} ms，存在超时判负风险。",
                 }
             )
 
@@ -1745,9 +1891,13 @@ class MatchAnomalyTracker:
 
 
 def summarize_match_anomalies(
-    pairs: list[dict[str, Any]], *, cand_label: str = "cand", base_label: str = "base"
+    pairs: list[dict[str, Any]],
+    *,
+    cand_label: str = "cand",
+    base_label: str = "base",
+    tc_ms: tuple[float, float] | list[float] | None = None,
 ) -> dict[str, Any]:
-    tracker = MatchAnomalyTracker(cand_label=cand_label, base_label=base_label)
+    tracker = MatchAnomalyTracker(cand_label=cand_label, base_label=base_label, tc_ms=tc_ms)
     for pr in pairs:
         tracker.add_pair(pr)
     return tracker.summarize()
@@ -2017,7 +2167,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
     print(f"[match:{args.preset}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
-    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base")
+    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=tc_ms)
     renderer = None
     last_render = -math.inf
     pending = deque()
@@ -2675,7 +2825,7 @@ def render_match_html(out_dir: Path) -> Path:
     if final and audit_path.exists():
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
 
-    anomalies = summarize_match_anomalies(pairs)
+    anomalies = summarize_match_anomalies(pairs, tc_ms=meta.get("tc_ms"))
     anoms_compact = {
         "high_count": anomalies["high_count"],
         "warn_count": anomalies["warn_count"],
@@ -2735,8 +2885,8 @@ def cmd_verify_games(args: argparse.Namespace) -> int:
     audit = audit_match_dir(out_dir, replay=args.replay, replay_workers=args.workers, watchdog=args.watchdog)
     _print_audit(audit)
     try:
-        _, pairs, _ = load_match_dir(out_dir)
-        _print_anomalies(summarize_match_anomalies(pairs))
+        meta_v, pairs, _ = load_match_dir(out_dir)
+        _print_anomalies(summarize_match_anomalies(pairs, tc_ms=meta_v.get("tc_ms")))
     except Exception:
         pass
     if not args.no_write and (out_dir / "report.json").exists():

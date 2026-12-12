@@ -275,7 +275,8 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
       evs.slice(0, 25).map(e => {
         const pi = idxByPair.get(e.pair_idx);
         const sideIdx = e.game === 'b' ? 1 : 0;
-        const delta = e.kind === 'low_clock' ? `剩 ${e.clock_ms} ms` : e.kind === 'phantom_win' ? `${scoreTxt(e.prev_cp)} → 未胜 (${e.end || '?'})` : `${scoreTxt(e.prev_cp)} → ${scoreTxt(e.cur_cp)}`;
+        const clkTxt = typeof e.clock_ms === 'number' ? e.clock_ms.toFixed(1) : e.clock_ms;
+        const delta = e.kind === 'low_clock' ? `剩 ${clkTxt} ms` : e.kind === 'phantom_win' ? `${scoreTxt(e.prev_cp)} → 未胜 (${e.end || '?'})` : `${scoreTxt(e.prev_cp)} → ${scoreTxt(e.cur_cp)}`;
         const jumpPly = e.prev_ply ?? e.ply ?? 0;
         const btn = pi != null ? `<button type="button" class="ghost" style="padding:3px 8px;font-size:.78rem" data-jump-p="${pi}" data-jump-s="${sideIdx}" data-jump-m="${jumpPly}">跳至第 ${jumpPly || '?'} 手</button>` : '—';
         return `<tr><td><span class="warn-pill sev-${esc(e.severity)}">${e.severity === 'high' ? '高危' : '警告'}</span></td><td><code>${esc(e.kind)}</code></td><td><code>${esc(e.opening_id)}</code></td><td>${esc(e.engine)} (${e.side === 'black' ? '黑' : '白'})</td><td>第 ${e.prev_ply ?? e.ply}→${e.ply} 手 <code>${esc(e.move || '')}</code></td><td>${esc(delta)}</td><td>${btn}</td></tr>`;

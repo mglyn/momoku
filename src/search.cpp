@@ -514,9 +514,21 @@ void Worker::iterative_deepening() {
 	std::array<Square, MAX_PLY + 1> pvTable[MAX_PLY + STACK_SUFFIX] = {};
 	Stack* ss = stack + STACK_PREFIX;
 
-	const Value rootStaticEval = staticEval(rootPos, params);
-	for (int i = 1; i <= 2; ++i)
-		(ss - i)->staticEval = rootStaticEval;
+	Value evalMinus1 = VALUE_NONE;
+	Value evalMinus2 = VALUE_NONE;
+	if (rootPos.cntMove() >= 1) {
+		// Evaluate prior plies on a copy so rootPos keeps any root-level candidate
+		// expansion (border openings / Swap1) untouched.
+		Position prevPos(rootPos);
+		prevPos.undo();
+		evalMinus1 = staticEval(prevPos, params);
+		if (prevPos.cntMove() >= 1) {
+			prevPos.undo();
+			evalMinus2 = staticEval(prevPos, params);
+		}
+	}
+	(ss - 1)->staticEval = evalMinus1;
+	(ss - 2)->staticEval = evalMinus2;
 
 	for (int i = 0; i <= MAX_PLY + 1; ++i) {
 		(ss + i)->ply = i;
@@ -904,7 +916,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Allow pruning even when a TT move exists, tightening the margin when improving
 	// and adding a safety buffer when a TT move is present.
 	{
-		const bool improving = !opT && ss->staticEval > (ss - 2)->staticEval;
+		const bool improving = !opT && is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
@@ -938,7 +950,7 @@ moves_loop:
 
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
-	const bool improving = ss->staticEval - (ss - 2)->staticEval > 0;
+	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2;
 
@@ -1212,14 +1224,17 @@ moves_loop:
 	if (bestValue <= alpha)
 		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
 
-	// Write gathered information in transposition table. Note that the
-	// static evaluation is saved as it was before correction history.
-	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx))
+	// Write gathered information in transposition table. Under opT, ss->staticEval
+	// is only a parent-negated proxy rather than a true static evaluation, so never
+	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx)) {
+		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
 		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
 					   bestValue >= beta	? BOUND_LOWER
 					   : PvNode && bestMove ? BOUND_EXACT
 											: BOUND_UPPER,
-					   depth, bestMove, ss->staticEval, tt.generation());
+					   depth, bestMove, ttEval, tt.generation());
+	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
 
