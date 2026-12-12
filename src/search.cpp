@@ -194,6 +194,15 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
+bool should_stop_singular_root(bool clockOnlyMode, size_t multiPV, size_t rootMoveCount, Depth doneDepth,
+							   Depth firstSingularDepth, Value bestScore) {
+	constexpr Depth SINGULAR_ROOT_MIN_DEPTH = 8;
+	constexpr Depth SINGULAR_ROOT_CONFIRM_ITERS = 6;
+	return clockOnlyMode && multiPV == 1 && rootMoveCount > 1 && firstSingularDepth > 0 &&
+		   doneDepth >= SINGULAR_ROOT_MIN_DEPTH && doneDepth - firstSingularDepth >= SINGULAR_ROOT_CONFIRM_ITERS &&
+		   is_valid(bestScore) && !is_loss(bestScore);
+}
+
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,
 								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth) {
 	if (rootMoves.empty())
@@ -531,6 +540,8 @@ void Worker::iterative_deepening() {
 	multiPV = std::min(multiPV, rootMoves.size());
 
 	const int maxDepth = limits.depth > 0 ? std::min(limits.depth, 199) : 199;
+	Depth firstSingularDepth = 0;
+	Square singularMove = Square::NONE;
 	// Iterative deepening loop until requested to stop or the target depth is reached
 	for (rootDepth = 1; rootDepth <= maxDepth && !threads.stop; rootDepth = pick_next_depth(rootDepth)) {
 		// Age out PV variability metric
@@ -643,6 +654,17 @@ void Worker::iterative_deepening() {
 			completedDepth.store(rootDepth, std::memory_order_relaxed);
 			if (!rootMoves.empty())
 				completedRootScore = rootMoves[0].score;
+			if (multiPV == 1 && rootMoves.size() > 1 && iterSingularRoot && !rootMoves[0].pv.empty() &&
+				!is_loss(rootMoves[0].score)) {
+				const Square curBest = rootMoves[0].pv[0];
+				if (firstSingularDepth == 0 || singularMove != curBest) {
+					firstSingularDepth = rootDepth;
+					singularMove = curBest;
+				}
+			} else {
+				firstSingularDepth = 0;
+				singularMove = Square::NONE;
+			}
 		}
 
 		// We make sure not to pick an unproven mated-in score,
@@ -663,6 +685,10 @@ void Worker::iterative_deepening() {
 			const Depth doneDepth = completedDepth.load(std::memory_order_relaxed);
 			const bool provenWin =
 				multiPV == 1 && is_win(rootMoves[0].score) && rootDepth >= VALUE_MATE - rootMoves[0].score;
+			const bool clockOnlyMode =
+				limits.use_time_management() && !limits.depth && !limits.nodes && !limits.movetime && !limits.swapable;
+			const bool singularRootStop = should_stop_singular_root(clockOnlyMode, multiPV, rootMoves.size(), doneDepth,
+																	firstSingularDepth, rootMoves[0].score);
 			bool softTimeUp = false;
 			if (limits.use_time_management()) {
 				double fallingEval = 1.0;
@@ -695,7 +721,7 @@ void Worker::iterative_deepening() {
 										  TimePoint(1), mainThread->tm.maximum());
 				softTimeUp = elapsed_time() > softTarget;
 			}
-			if (provenWin || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
+			if (provenWin || singularRootStop || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
 				(limits.nodes && threads.nodes_searched() >= limits.nodes))
 				threads.stop = true;
 		}
@@ -917,7 +943,10 @@ moves_loop:
 	value = bestValue;
 
 	int moveCount = 0;
+	int nonMatedCount = 0;
 	const bool singleThread = threads.size() == 1;
+	if (rootNode)
+		thisThread->iterSingularRoot = false;
 
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
@@ -1062,6 +1091,9 @@ moves_loop:
 
 		if (rootNode) {
 
+			if (!is_loss(value))
+				++nonMatedCount;
+
 			RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
 
 			rm.effort += nodes - nodeCount;
@@ -1134,6 +1166,10 @@ moves_loop:
 				quietsSearched.push_back(move);
 		}
 	}
+
+	if (rootNode && bestValue < beta && moveCount == static_cast<int>(thisThread->rootMoves.size()) &&
+		nonMatedCount == 1)
+		thisThread->iterSingularRoot = true;
 
 	// Step 20. Check for mate
 	// All legal moves have been searched and if there are no legal moves,
