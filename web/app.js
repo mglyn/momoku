@@ -2173,6 +2173,67 @@
       }
     };
 
+    // Prevent iOS Safari / WebView rapid double-tap zoom while ensuring every rapid tap
+    // (e.g., repeated Undo / Step / Board moves) fires immediately without blocking scroll or pinch.
+    let lastTapEndAt = 0;
+    let tapStartX = 0;
+    let tapStartY = 0;
+    let tapMoved = false;
+    document.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1) {
+          tapMoved = true;
+          return;
+        }
+        tapStartX = e.touches[0].clientX;
+        tapStartY = e.touches[0].clientY;
+        tapMoved = false;
+      },
+      { passive: true }
+    );
+    document.addEventListener(
+      "touchmove",
+      (e) => {
+        if (tapMoved) return;
+        if (e.touches.length !== 1) {
+          tapMoved = true;
+          return;
+        }
+        const dx = e.touches[0].clientX - tapStartX;
+        const dy = e.touches[0].clientY - tapStartY;
+        if (dx * dx + dy * dy > 100) {
+          tapMoved = true;
+        }
+      },
+      { passive: true }
+    );
+    document.addEventListener(
+      "touchcancel",
+      () => {
+        tapMoved = true;
+      },
+      { passive: true }
+    );
+    document.addEventListener(
+      "touchend",
+      (e) => {
+        if (tapMoved || e.touches.length > 0 || e.changedTouches.length !== 1) return;
+        const originEl = e.target instanceof Element ? e.target : e.target?.parentElement || null;
+        if (!originEl || originEl.closest("input, textarea, select, a, label")) return;
+        const now = Date.now();
+        const isRapidTap = now - lastTapEndAt < 350;
+        lastTapEndAt = now;
+        if (!isRapidTap) return;
+        e.preventDefault();
+        const interactive = originEl.closest("button, .cell, tr[data-move], summary");
+        if (interactive && !interactive.disabled) {
+          interactive.click();
+        }
+      },
+      { passive: false }
+    );
+
     // Keyboard navigation
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
