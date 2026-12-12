@@ -1223,6 +1223,7 @@ def play_opening_pair(
 ANOMALY_EVAL_SWING_CP = 1000
 ANOMALY_EVAL_REVERSAL_EDGE_CP = 200
 ANOMALY_BLUNDER_TO_MATE_PREV_CP = 150
+ANOMALY_HIGH_MATE_PLIES = 12
 ANOMALY_SHORT_MATE_PLIES = 16
 ANOMALY_LOW_CLOCK_MS = 200.0
 ANOMALY_FAST_FIVE_MAX_PLIES = 28
@@ -1236,8 +1237,9 @@ _ANOMALY_KIND_RANK = {
     "mate_flip": 0,
     "phantom_win": 1,
     "blunder_to_mate": 2,
-    "eval_cliff": 3,
-    "low_clock": 4,
+    "deep_blunder_to_mate": 3,
+    "eval_cliff": 4,
+    "low_clock": 5,
 }
 
 
@@ -1271,6 +1273,54 @@ def is_ply_cap_truncated_mate(
     return w_ply + max(0, 32000 - w_score) > total_plies
 
 
+def effective_blunder_mate_plies(cur_cp: Any, prev_ply: Any, ply: Any) -> int | None:
+    """Mate distance in plies normalized to the next own turn after prev_ply.
+
+    When intermediate forced single-moves (depth<=1) are skipped, ply - prev_ply > 2;
+    adding (ply - prev_ply - 2) restores the true mate distance right after prev_ply's move.
+    """
+    if not (isinstance(cur_cp, int) and not isinstance(cur_cp, bool)):
+        return None
+    if cur_cp > -MATE_SCORE_THRESHOLD:
+        return None
+    cur_mate_plies = max(0, 32000 + cur_cp)
+    extra_plies = 0
+    if (
+        isinstance(prev_ply, int)
+        and not isinstance(prev_ply, bool)
+        and isinstance(ply, int)
+        and not isinstance(ply, bool)
+        and ply > prev_ply + 2
+    ):
+        extra_plies = ply - prev_ply - 2
+    return cur_mate_plies + extra_plies
+
+
+def classify_blunder_to_mate(
+    prev_cp: Any, cur_cp: Any, prev_ply: Any, ply: Any
+) -> tuple[str, str] | None:
+    """Classify a non-losing/winning -> mated transition into high (short mate) vs warn (deep VCT).
+
+    - Short mate (effective_mate_plies <= ANOMALY_HIGH_MATE_PLIES, prev_cp >= 0):
+      ("blunder_to_mate", "high") — likely a real tactical blunder or search/pruning blind spot.
+    - Deep VCT horizon (effective_mate_plies > ANOMALY_HIGH_MATE_PLIES, with either
+      prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or effective_mate_plies <= ANOMALY_SHORT_MATE_PLIES):
+      ("deep_blunder_to_mate", "warn") — kept for review without triggering false high alerts.
+    """
+    if not (isinstance(prev_cp, int) and not isinstance(prev_cp, bool)):
+        return None
+    if prev_cp < 0 or prev_cp >= MATE_SCORE_THRESHOLD:
+        return None
+    eff_plies = effective_blunder_mate_plies(cur_cp, prev_ply, ply)
+    if eff_plies is None:
+        return None
+    if eff_plies <= ANOMALY_HIGH_MATE_PLIES:
+        return ("blunder_to_mate", "high")
+    if prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or eff_plies <= ANOMALY_SHORT_MATE_PLIES:
+        return ("deep_blunder_to_mate", "warn")
+    return None
+
+
 def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[dict[str, Any]]:
     """Inspect one completed game's per-move telemetry for tactical or clock anomalies.
 
@@ -1278,8 +1328,10 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
     - `mate_flip` (high): same side claims a confirmed win (>= +30000, non-upperbound)
       and later flips to a confirmed loss (<= -30000, non-lowerbound).
     - `phantom_win` (high): same side claims an exact winning mate score yet fails to win.
-    - `blunder_to_mate` (high): same side drops from >= +150 cp to mated (<= -30000), or
-      from >= 0 cp to a short mate (<= 16 plies) on its very next turn.
+    - `blunder_to_mate` (high): same side drops from >= 0 cp to a short mate (effective distance
+      <= 12 plies from the next own turn, accounting for skipped forced single-moves).
+    - `deep_blunder_to_mate` (warn): same side drops from >= +150 cp to a deeper mate (> 12 plies),
+      or from >= 0 cp to a 13-16 ply mate (typical Freestyle VCT horizon jump).
     - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
       in one turn (non-mate scores, aspiration-bound filtered).
     - `low_clock` (warn): remaining clock drops below 200 ms without forfeiting.
@@ -1293,7 +1345,6 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
     winner = game.get("winner")
     end_reason = game.get("end")
     total_plies = int(game.get("plies", len(moves)))
-    short_mate_cutoff = -(32000 - ANOMALY_SHORT_MATE_PLIES)
 
     prev_entry: dict[str, tuple[int, str, int, Any, int | None]] = {}
     confirmed_win: dict[str, tuple[int, str, int, int | None]] = {}
@@ -1351,22 +1402,22 @@ def detect_game_anomalies(game: dict[str, Any], *, max_events: int = 3) -> list[
             had_mate_flip[side] = True
         elif side in prev_entry and not had_mate_flip[side]:
             p_ply, p_move, p_score, p_bound, p_depth = prev_entry[side]
-            # 2. blunder_to_mate: non-losing/winning -> suddenly mated next own turn.
-            if (
-                not had_blunder_mate[side]
-                and p_score < MATE_SCORE_THRESHOLD
-                and not _is_upper_bound(p_bound)
-                and score <= -MATE_SCORE_THRESHOLD
-                and not _is_lower_bound(bound)
-                and (
-                    p_score >= ANOMALY_BLUNDER_TO_MATE_PREV_CP
-                    or (p_score >= 0 and score <= short_mate_cutoff)
+            # 2. blunder_to_mate / deep_blunder_to_mate: non-losing/winning -> suddenly mated.
+            blunder_cls = (
+                classify_blunder_to_mate(p_score, score, p_ply, ply)
+                if (
+                    not had_blunder_mate[side]
+                    and not _is_upper_bound(p_bound)
+                    and not _is_lower_bound(bound)
                 )
-            ):
+                else None
+            )
+            if blunder_cls is not None:
+                b_kind, b_sev = blunder_cls
                 events.append(
                     {
-                        "kind": "blunder_to_mate",
-                        "severity": "high",
+                        "kind": b_kind,
+                        "severity": b_sev,
                         "side": side,
                         "ply": ply,
                         "prev_ply": p_ply,
@@ -1644,7 +1695,24 @@ class MatchAnomalyTracker:
                 }
             )
 
-        # 3. Non-mate eval cliff & low clock warnings
+        # 3. Deep VCT horizon, non-mate eval cliff & low clock warnings
+        deep_cnt = self.kind_counts.get("deep_blunder_to_mate", 0)
+        if deep_cnt > 0:
+            rc = self.kind_role_counts.get("deep_blunder_to_mate", {})
+            c_cnt = int(rc.get("cand", 0))
+            b_cnt = int(rc.get("base", 0))
+            warnings.append(
+                {
+                    "code": "deep_blunder_to_mate",
+                    "severity": "warn",
+                    "title": "长 VCT 地平线被杀 (Deep Blunder to Mate)",
+                    "count": deep_cnt,
+                    "detail": (
+                        f"检测到 {deep_cnt} 起 deep_blunder_to_mate（{self.cand_label}: {c_cnt}, "
+                        f"{self.base_label}: {b_cnt}），属 > {ANOMALY_HIGH_MATE_PLIES} 步长杀地平线跳变。"
+                    ),
+                }
+            )
         cliff_cnt = self.kind_counts.get("eval_cliff", 0)
         if cliff_cnt > 0:
             warnings.append(

@@ -896,11 +896,23 @@ def analyze_cluster_job_anomalies(
                     ev.get("end"), ev.get("prev_ply"), ev.get("prev_cp"), ev.get("ply")
                 ):
                     continue
-                if k in ("blunder_to_mate", "eval_cliff") and ev.get("prev_depth") == 1:
+                if k in ("blunder_to_mate", "deep_blunder_to_mate", "eval_cliff") and ev.get("prev_depth") == 1:
                     continue
                 if k == "eval_cliff" and ev.get("cur_depth") == 1:
                     continue
                 sev = str(ev.get("severity") or "warn")
+                if k in ("blunder_to_mate", "deep_blunder_to_mate") and (
+                    isinstance(ev.get("prev_cp"), int)
+                    and not isinstance(ev.get("prev_cp"), bool)
+                    and isinstance(ev.get("cur_cp"), int)
+                    and not isinstance(ev.get("cur_cp"), bool)
+                ):
+                    reclass = mt.classify_blunder_to_mate(
+                        ev.get("prev_cp"), ev.get("cur_cp"), ev.get("prev_ply"), ev.get("ply")
+                    )
+                    if reclass is None:
+                        continue
+                    k, sev = reclass
                 g_tag = str(ev.get("game") or "a")
                 side = str(ev.get("side") or "black")
                 is_cand = (side == "black") if g_tag == "a" else (side == "white")
@@ -915,6 +927,8 @@ def analyze_cluster_job_anomalies(
                     role_high_counts[role] = role_high_counts.get(role, 0) + 1
 
                 rec = dict(ev)
+                rec["kind"] = k
+                rec["severity"] = sev
                 rec["task_idx"] = tidx
                 rec["pair_idx"] = int(row["pair_idx"])
                 rec["matchup_id"] = mid
@@ -995,6 +1009,23 @@ def analyze_cluster_job_anomalies(
                     "detail": f"版本 {top_eng} 触发 {top_cnt} 次高危战术异常（显著高于其他参赛版本），建议重点复盘。",
                 }
             )
+
+    deep_cnt = kind_counts.get("deep_blunder_to_mate", 0)
+    if deep_cnt > 0:
+        by_eng = kind_engine_counts.get("deep_blunder_to_mate", {})
+        eng_txt = ", ".join(f"{el}: {c}" for el, c in sorted(by_eng.items(), key=lambda x: -x[1])[:4])
+        warnings.append(
+            {
+                "code": "deep_blunder_to_mate",
+                "severity": "warn",
+                "title": "长 VCT 地平线被杀 (Deep Blunder to Mate)",
+                "count": deep_cnt,
+                "detail": (
+                    f"检测到 {deep_cnt} 起 deep_blunder_to_mate（{eng_txt}），"
+                    f"属 > {mt.ANOMALY_HIGH_MATE_PLIES} 步长杀地平线跳变。"
+                ),
+            }
+        )
 
     cliff_cnt = kind_counts.get("eval_cliff", 0)
     if cliff_cnt > 0:
