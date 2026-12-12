@@ -288,6 +288,8 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 bool should_stop_singular_root(bool clockOnlyMode, size_t multiPV, size_t rootMoveCount, Depth doneDepth,
 							   Depth firstSingularDepth, Value bestScore);
 
+void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, std::vector<Square>& pv);
+
 struct CompletedBestRootState {
 	std::vector<Square> pv{Square::NONE};
 	Value score = -VALUE_INFINITE;
