@@ -724,16 +724,19 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
         eng.close()
 
 
+def default_preset(has_nnue: bool) -> str:
+    if platform.system() == "Windows":
+        return "nnue-avx2" if has_nnue else "release"
+    if platform.machine().lower() in {"aarch64", "arm64"}:
+        return "linux-nnue-neon" if has_nnue else "linux-native"
+    return "linux-nnue-avx2" if has_nnue else "linux-release"
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     worktree = Path(args.worktree).resolve() if args.worktree else REPO_ROOT
     nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
 
-    preset = args.preset
-    if not preset:
-        if platform.system() == "Windows":
-            preset = "nnue-avx2" if nnue else "release"
-        else:
-            preset = "linux-nnue-avx2" if nnue else "linux-release"
+    preset = args.preset or default_preset(bool(nnue))
 
     if ("nnue" in preset or args.nnue) and (nnue is None or not nnue.is_file()):
         print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
@@ -3442,7 +3445,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             cand_record = json.loads(args.verify_report.read_text(encoding="utf-8")) if args.verify_report else {}
             ctest_status = "SKIPPED (prebuilt binaries)"
         else:
-            preset = args.preset or ("nnue-avx2" if platform.system() == "Windows" else "linux-nnue-avx2")
+            preset = args.preset or default_preset(True)
             print(f"[review-pr] Creating isolated worktrees: base={base_sha[:10]} cand={cand_sha[:10]}", flush=True)
             subprocess.run(["git", "worktree", "add", "--detach", str(base_wt), base_sha], cwd=REPO_ROOT, check=True)
             created_worktrees.append(base_wt)

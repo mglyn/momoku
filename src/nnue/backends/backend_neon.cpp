@@ -15,7 +15,9 @@
 #if (!defined(__aarch64__) && !defined(_M_ARM64)) || (!defined(__ARM_NEON) && !defined(__ARM_NEON__))
 #error "backend_neon.cpp requires AArch64 NEON (use MOMOKU_NNUE_ISA=SCALAR on non-ARM64)"
 #endif
-#if defined(USE_NEON_I8MM) && (!defined(__ARM_FEATURE_MATMUL_INT8) || !defined(__ARM_FEATURE_DOTPROD))
+#if defined(USE_NEON_I8MM) && !defined(USE_NEON_DOTPROD)
+#error "NEON_I8MM requires USE_NEON_DOTPROD"
+#elif defined(USE_NEON_I8MM) && (!defined(__ARM_FEATURE_MATMUL_INT8) || !defined(__ARM_FEATURE_DOTPROD))
 #error "NEON_I8MM requires -march=armv8.2-a+dotprod+i8mm"
 #elif defined(USE_NEON_DOTPROD) && !defined(__ARM_FEATURE_DOTPROD)
 #error "NEON_DOTPROD requires -march=armv8.2-a+dotprod"
@@ -599,7 +601,7 @@ NNUE_FORCE_INLINE void accumulateConvAndValue(const Weight& w, int cx, int cy, i
 	const uint16_t maxFeat = vmaxvq_u16(vreinterpretq_u16_s16(vorrq_s16(anyOld, anyNew)));
 	const int outerBase = cy * OuterBoardDim + cx;
 
-	if (__builtin_expect(maxFeat < 8192u, 1)) {
+	if (maxFeat < 8192u) [[likely]] {
 		const int16x8_t o0 = slli16<1>(oldFeats[0]);
 		const int16x8_t o1 = slli16<1>(oldFeats[1]);
 		const int16x8_t o2 = slli16<1>(oldFeats[2]);

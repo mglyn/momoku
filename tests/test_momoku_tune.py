@@ -57,6 +57,25 @@ class TestMomokuTune(unittest.TestCase):
                     self.assertNotEqual(mt.cmd_verify(args), 0)
             find_cmake.assert_not_called()
 
+    def test_default_preset_by_platform(self):
+        cases = [
+            ("Windows", "AMD64", True, "nnue-avx2"),
+            ("Windows", "AMD64", False, "release"),
+            ("Linux", "x86_64", True, "linux-nnue-avx2"),
+            ("Linux", "x86_64", False, "linux-release"),
+            ("Linux", "aarch64", True, "linux-nnue-neon"),
+            ("Linux", "aarch64", False, "linux-native"),
+            ("Darwin", "arm64", True, "linux-nnue-neon"),
+            ("Darwin", "arm64", False, "linux-native"),
+        ]
+        for system_name, machine_name, has_nnue, expected in cases:
+            with self.subTest(system=system_name, machine=machine_name, has_nnue=has_nnue):
+                with (
+                    patch.object(mt.platform, "system", return_value=system_name),
+                    patch.object(mt.platform, "machine", return_value=machine_name),
+                ):
+                    self.assertEqual(mt.default_preset(has_nnue), expected)
+
     def test_freestyle_win_detection(self):
         # 5 in a row horizontal for Black
         moves = [(3, 7), (0, 0), (4, 7), (0, 1), (5, 7), (0, 2), (6, 7), (0, 3), (7, 7)]
