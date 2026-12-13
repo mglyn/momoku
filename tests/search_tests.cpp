@@ -1112,6 +1112,25 @@ void test_razoring_skips_opponent_t4h3(SearchHarness& harness) {
 	check(score >= -140, "T4H3 razoring regression failed low instead of finding a defense fail-high");
 }
 
+void test_rfp_skips_opponent_t4h3(SearchHarness& harness) {
+	// Opponent (White) holds dual T4H3 threats at (6,6) and (7,8) while opT (T5/TH4) is zero.
+	// Deep linear RFP must skip this node instead of producing a false fail-high on a forced loss.
+	const std::vector<Square> moves{
+		{1, 0},	 {5, 8}, {1, 12}, {6, 3}, {2, 10},	{6, 4}, {7, 4},	  {7, 5},
+		{7, 11}, {7, 6}, {9, 1},  {8, 8}, {10, 10}, {9, 9}, {13, 14}, {7, 7},
+	};
+	Position pos(RULE_BOARD_SIZE);
+	play(pos, moves);
+	const auto& count = pos.st().cntT;
+	check(pos.side_to_move() == P1, "expected Black to move in T4H3 RFP regression");
+	check(!count[T5][P2] && !count[TH4][P2] && count[T4H3][P2] > 0,
+		  "expected opponent T4H3 without T5/TH4 in RFP regression");
+
+	const auto [score, nodes] = EngineTestAccess::non_pv_search(harness.raw_engine(), moves, -2001, -2000, 14, false);
+	check(nodes > 0, "RFP pruned a node with an active opponent T4H3 without searching defenses");
+	check(is_loss(score), "T4H3 RFP regression failed to recognize forced loss");
+}
+
 void test_t4h3_defence_preserves_own_tdh3_win(SearchHarness& harness) {
 	// Real-game regression: after 19:(5,6), Black threatens T4H3 at (5,7), while
 	// White holds an immediate winning TDH3 at (7,4) whose forced block of Black's
@@ -1637,6 +1656,14 @@ void test_rfp_margin_contracts() {
 	check(mImpNoTt < mNotImpNoTt, "improving positions must have a tighter RFP margin");
 	check(mImpWithTt > mImpNoTt, "present TT move must add a safety buffer to RFP margin");
 	check(mDeep > mNotImpNoTt, "RFP margin must grow monotonically with depth");
+
+	SearchParams steeper = params;
+	steeper.futilitySlope += 10;
+	steeper.futilityTtSlope += 12;
+	check(compute_rfp_margin(6, false, false, 0, 100, steeper) > mNotImpNoTt,
+		  "FutilitySlope must control non-TT RFP margin slope");
+	check(compute_rfp_margin(6, true, true, 0, 100, steeper) > mImpWithTt,
+		  "FutilityTtSlope must control TT RFP margin slope");
 }
 
 void test_lmr_research_depth_contracts() {
@@ -2335,6 +2362,7 @@ int main(int argc, char** argv) {
 		run_test("qsearch_respects_time_limit", [&] { test_qsearch_respects_time_limit(harness); });
 		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
 		run_test("razoring_skips_opponent_t4h3", [&] { test_razoring_skips_opponent_t4h3(harness); });
+		run_test("rfp_skips_opponent_t4h3", [&] { test_rfp_skips_opponent_t4h3(harness); });
 		run_test("t4h3_defence_preserves_own_tdh3_win", [&] { test_t4h3_defence_preserves_own_tdh3_win(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
@@ -2362,6 +2390,7 @@ int main(int argc, char** argv) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
+			run_test("rfp_skips_opponent_t4h3_nnue", [&] { test_rfp_skips_opponent_t4h3(harness); });
 			run_test("wide_fallback_single_move_policy_consistency", test_wide_fallback_single_move_policy_consistency);
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)

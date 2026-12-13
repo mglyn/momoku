@@ -26,7 +26,8 @@ struct SearchParams {
 	int razorQuad = 12;
 	int futilityMaxDepth = 24;
 	int futilityBase = 35;
-	int futilityQuad = 5;
+	int futilitySlope = 34;
+	int futilityTtSlope = 42;
 	int iirCutDepth = 7;
 	int iirReduction = 2;
 	int lmpDepthCoeff = 11; // tenths: 16 -> 1.6
@@ -78,7 +79,7 @@ struct TuneParamDesc {
 	const char* category;
 };
 
-inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
+inline constexpr std::array<TuneParamDesc, 30> TUNE_PARAM_DESCS{{
 	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue"},
 	{"NNUEPruning", 0, 0, 2, 1, &SearchParams::nnuePruning, "nnue"},
 	{"NNUERazorScale", 100, 25, 300, 10, &SearchParams::nnueRazorScale, "nnue"},
@@ -90,7 +91,8 @@ inline constexpr std::array<TuneParamDesc, 29> TUNE_PARAM_DESCS{{
 	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning"},
 	{"FutilityMaxDepth", 24, 0, 24, 1, &SearchParams::futilityMaxDepth, "pruning"},
 	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
-	{"FutilityQuad", 5, 0, 100, 2, &SearchParams::futilityQuad, "pruning"},
+	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning"},
+	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning"},
 	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning"},
 	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning"},
 	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning"},
