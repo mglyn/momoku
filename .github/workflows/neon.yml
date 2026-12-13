@@ -107,9 +107,7 @@ jobs:
         run: |
           cmake -S . -B build/cmake/macos-native -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DMOMOKU_NNUE_ISA=native
           cmake --build build/cmake/macos-native --parallel "$(sysctl -n hw.ncpu)"
-          # Run NNUE, search, and protocol tests on Apple Silicon (excludes unrelated libc++ RNG
-          # ply-222 T5Square edge case in momoku.position until fixed in a dedicated position PR).
-          ctest --test-dir build/cmake/macos-native -R "^(momoku\.nnue\.|momoku\.search|momoku\.protocol\.)" --output-on-failure
+          ctest --test-dir build/cmake/macos-native --output-on-failure
           BIN="$(cat build/cmake/macos-native/engine-path-Release.txt)"
           python3 scripts/momoku_tune.py bench --engine "$BIN" --depth 10
       - name: Verify portable ARMv8.0 NEON build and 0-ULP SIMD tests

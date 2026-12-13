@@ -130,6 +130,10 @@ class PositionTestAccess {
 	static void set_t5_square(Position& position, Square square) {
 		position._st[position._cntMove].T5Square = square;
 	}
+
+	static int previous_t5_count(const Position& position, Piece side) {
+		return position._cntMove > 0 ? position._st[position._cntMove - 1].cntT[T5][side] : 0;
+	}
 };
 
 namespace {
@@ -398,12 +402,13 @@ void validate_position(const Position& position, const ReferenceBoard& board, st
 	}
 
 	const Piece opponent = ~position.side_to_move();
-	// T5Square is a witness cache only for the normal forced-defense path.
-	// If we already have T5, checkMate() returns an immediate win first; if
-	// the opponent has multiple T5s, it returns a forced loss. Neither path
-	// consumes this cache.
+	// T5Square is a single-slot witness cache populated when the move just played
+	// transitions the opponent's T5 count from 0 to 1. If the opponent already
+	// held a T5 before this move (e.g. an un-terminated human blunder or random
+	// round-trip sequence), T5Square may remain stale and consumers scan st.range.
 	const Piece us = position.side_to_move();
-	if (snapshot.state.cntT[T5][us] == 0 && snapshot.state.cntT[T5][opponent] == 1) {
+	if (PositionTestAccess::previous_t5_count(position, opponent) == 0 && snapshot.state.cntT[T5][us] == 0 &&
+		snapshot.state.cntT[T5][opponent] == 1) {
 		const Square cached = snapshot.state.T5Square;
 		check(!position.notin(cached) && position[cached] == Empty && position.type(opponent, cached) == T5,
 			  prefix + ": T5 cache is not a valid opponent winning point");
@@ -1187,6 +1192,54 @@ void test_multiple_t5_cache_fallback() {
 		  "MovePicker fallback set differs from root generator when T5 cache is stale");
 }
 
+void test_blundered_t5_cache_and_vcf_fallback() {
+	// Reproduces a real legal move sequence where an earlier T5 survives a counter-four
+	// blunder: P1 creates T5 at (4,7), P2 ignores it to create counter-T5 at (14,4),
+	// and P1 blocks (14,4) instead of winning at (4,7). T5Square stays on occupied (14,4).
+	Position position(RULE_BOARD_SIZE);
+	ReferenceBoard board;
+	const std::array<Square, 9> sequence{
+		Square(0, 7),  Square(14, 0), Square(1, 7),	 Square(14, 1), Square(2, 7),
+		Square(14, 2), Square(3, 7),  Square(14, 3), Square(14, 4),
+	};
+	for (Square move : sequence) {
+		position.make_move(move);
+		board.play(move);
+	}
+	validate_position(position, board, "counter-four blunder leaving stale T5Square");
+	check(position.side_to_move() == P2, "blunder fixture must leave P2 to move");
+	check(position.st().cntT[T5][P2] == 0 && position.st().cntT[T5][P1] == 1,
+		  "blunder fixture must leave P1 with a single surviving T5");
+	check(position[position.st().T5Square] != Empty,
+		  "blunder fixture must naturally leave T5Square pointing to an occupied square");
+
+	auto checkAllGenerators = [&](const std::string& label) {
+		const std::vector<Square> rootMoves = genRootMove(position);
+		check(move_set(rootMoves) == move_set({Square(4, 7)}), label + ": genRootMove missed true T5");
+
+		for (PickerMod mode : {P_main, P_VCF}) {
+			MovePicker picker(mode, position, nullptr, nullptr, Square::NONE);
+			std::vector<Square> moves;
+			for (Square move = picker.nextMove(); move != Square::NONE; move = picker.nextMove()) {
+				check(!position.notin(move) && position[move] == Empty,
+					  label + ": MovePicker generated occupied/invalid square " + square_name(move));
+				moves.push_back(move);
+			}
+			check(move_set(moves) == move_set({Square(4, 7)}), label + ": MovePicker did not recover the surviving T5");
+
+			MovePicker ttPicker(mode, position, nullptr, nullptr, Square(4, 7));
+			check(ttPicker.nextMove() == Square(4, 7), label + ": TT move must be yielded first");
+			check(ttPicker.nextMove() == Square::NONE, label + ": true T5 equal to TT move must not duplicate");
+		}
+	};
+
+	checkAllGenerators("natural stale T5Square");
+
+	// Also verify Square::NONE boundary in T5Square never reads out of bounds.
+	PositionTestAccess::set_t5_square(position, Square::NONE);
+	checkAllGenerators("Square::NONE T5Square");
+}
+
 void test_knight_candidate_geometry() {
 	// 1. Diagonal 2-ply opening (7,7)-(8,8) under unclipped SQUARE2_LINE3 (CAND_RANGE = 3):
 	// isolated knight points (9,6) and (6,9) plus all dist=3 collinear ray squares including
@@ -1277,6 +1330,7 @@ int main() {
 		run_test("opponent_t4h3_defence_generation", test_opponent_t4h3_defence_generation);
 		run_test("single_t5_cache_contract_and_fallback", test_single_t5_cache_contract_and_fallback);
 		run_test("multiple_t5_cache_fallback", test_multiple_t5_cache_fallback);
+		run_test("blundered_t5_cache_and_vcf_fallback", test_blundered_t5_cache_and_vcf_fallback);
 		run_test("knight_candidate_geometry", test_knight_candidate_geometry);
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';

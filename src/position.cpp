@@ -625,13 +625,14 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	_side_to_move = ~_side_to_move;
 
 #ifndef NDEBUG
-	// T5Square is a witness cache for the normal single-T5 defense path.
-	// checkMate() consumes neither it when we have a T5 nor when the opponent
-	// has multiple T5s; keep the hot release path scan-free and verify only the
-	// cache contract that the picker can actually consume.
+	// T5Square is a single-slot witness cache populated by make_move_impl whenever
+	// the move just played transitions the opponent's T5 count from 0 to 1. If the
+	// opponent already held a T5 before this move (e.g. an un-terminated human
+	// blunder or random board fixture), T5Square may be stale and consumers fall
+	// back to scanning st.range.
 	const Piece us = _side_to_move;
 	const Piece opponent = ~us;
-	if (st.cntT[T5][us] == 0 && st.cntT[T5][opponent] == 1) {
+	if (previous.cntT[T5][opponent] == 0 && st.cntT[T5][us] == 0 && st.cntT[T5][opponent] == 1) {
 		assert(!notin(st.T5Square) && content[st.T5Square] == Empty && type(opponent, st.T5Square) == T5);
 	}
 #endif
