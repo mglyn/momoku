@@ -226,6 +226,7 @@
     hardwareConcurrency: 0,
     deviceMemory: null,
     swap1: false,
+    swap1ResolvedKey: null, // 1-ply movesKey where Swap1 was already exercised (prevents re-swap loops)
     showNumbers: true,
     showCand: true,
     showWinMode: false,
@@ -262,6 +263,14 @@
 
   function movesKey(moves) {
     return moves.map(([x, y]) => `${x},${y}`).join(" ");
+  }
+
+  function isSwap1Available(moves) {
+    return Boolean(
+      state.swap1 &&
+      moves.length === 1 &&
+      state.swap1ResolvedKey !== movesKey(moves)
+    );
   }
 
   function isBlackTurn() {
@@ -520,11 +529,35 @@
       $("search-state").textContent = "落子完成";
       cancelAnalysisRender();
       if (msg.move === "swap") {
-        showToast("AI 选择交换先后手 (Swap1)！");
-        // Flip human/AI color in play mode
-        if (state.mode === "play-black") setMode("play-white", true);
-        else if (state.mode === "play-white") setMode("play-black", true);
-        renderAll();
+        const curMoves = currentMoves();
+        if (curMoves.length === 1) {
+          state.swap1ResolvedKey = movesKey(curMoves);
+        }
+        if (state.mode === "ai-vs-ai") {
+          showToast("白方选择交换先后手 (Swap1)，由原黑方执白继续落子！");
+          $("search-state").textContent = "已换手，白方思考中…";
+          state.seq += 1;
+          clearTransientAnalysis();
+          renderAll();
+          state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);
+          return;
+        }
+        if (state.mode === "play-black") {
+          showToast("AI 选择交换先后手 (Swap1)！已切换为由你执白落子");
+          setMode("play-white", false);
+          return;
+        }
+        if (state.mode === "play-white") {
+          showToast("AI 选择交换先后手 (Swap1)！已切换为由你执黑，AI 执白落子");
+          setMode("play-black", false);
+          return;
+        }
+        showToast("AI 评估黑方占优，选择交换先后手 (Swap1)！再次点击「AI 落子」可由白方落子");
+        if (state.mode === "analyze" && state.analyzing) {
+          triggerEngineForPosition();
+        } else {
+          renderAll();
+        }
         return;
       }
       const parsed = parseCoordToken(msg.move);
@@ -1259,7 +1292,7 @@
     if (forceAiPlay || isAiTurn(moves)) {
       state.thinking = true;
       $("search-state").textContent = "AI 思考中…";
-      const swapable = state.swap1 && moves.length === 1;
+      const swapable = isSwap1Available(moves);
       worker.postMessage({
         type: "play",
         seq: state.seq,
@@ -1296,6 +1329,9 @@
     const cur = currentMoves();
     if (detectFiveInARow(cur)) return;
     if (cur.some(([mx, my]) => mx === x && my === y)) return;
+    if (cur.length === 0) {
+      state.swap1ResolvedKey = null;
+    }
 
     const line = activeLine();
     if (state.ply < line.length) {
@@ -1355,6 +1391,9 @@
     state.branchMoves = null;
     state.branchOrigin = 0;
     state.ply = state.mainMoves.length;
+    if (state.ply === 0) {
+      state.swap1ResolvedKey = null;
+    }
     state.lastAiEval = null;
     syncUrlHash();
     triggerEngineForPosition();
@@ -1366,6 +1405,7 @@
     state.branchMoves = null;
     state.branchOrigin = 0;
     state.ply = 0;
+    state.swap1ResolvedKey = null;
     state.scoresByKey.clear();
     state.lastAiEval = null;
     syncUrlHash();
@@ -1941,7 +1981,7 @@
     }
 
     const swapEl = $("banner-swap");
-    if (state.swap1 && moves.length === 1 && !outcome) {
+    if (isSwap1Available(moves) && !outcome) {
       swapEl.classList.remove("hidden");
     } else {
       swapEl.classList.add("hidden");
@@ -2335,6 +2375,7 @@
     state.branchMoves = null;
     state.branchOrigin = 0;
     state.ply = parsed.length;
+    state.swap1ResolvedKey = null;
     state.scoresByKey.clear();
     state.lastAiEval = null;
     syncUrlHash();
@@ -2598,6 +2639,7 @@
 
     $("opt-swap1").onclick = () => {
       state.swap1 = !state.swap1;
+      state.swap1ResolvedKey = null;
       $("opt-swap1").setAttribute("aria-checked", String(state.swap1));
       renderBoard();
       if (state.engineReady) {
