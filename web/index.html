@@ -270,30 +270,36 @@
         <span class="setting-label">候选数量 (Multi-PV)</span>
         <div class="pill-group" data-opt="multipv">
           <button type="button" data-val="1">1</button>
-          <button type="button" data-val="3">3</button>
-          <button type="button" data-val="5" class="on">5</button>
+          <button type="button" data-val="2">2</button>
+          <button type="button" data-val="4" class="on">4</button>
           <button type="button" data-val="8">8</button>
         </div>
       </div>
 
       <div class="setting-row">
         <span class="setting-label">对弈限时</span>
-        <div class="pill-group" data-opt="movetime">
-          <button type="button" data-val="500">0.5s</button>
-          <button type="button" data-val="1000" class="on">1s</button>
-          <button type="button" data-val="2500">2.5s</button>
-          <button type="button" data-val="5000">5s</button>
+        <div class="pill-group thread-control-stack" id="opt-movetime-group" data-opt="movetime">
+          <div class="thread-stepper">
+            <button type="button" class="step-op" data-step="-1" aria-label="减少限时">−</button>
+            <span class="thread-readout mono" id="movetime-readout">2s</span>
+            <button type="button" class="step-op" data-step="1" aria-label="增加限时">+</button>
+          </div>
+          <div class="pill-group">
+            <button type="button" data-val="1000">1s</button>
+            <button type="button" data-val="2000" class="on">2s</button>
+            <button type="button" data-val="4000">4s</button>
+            <button type="button" data-val="8000">8s</button>
+          </div>
         </div>
       </div>
 
       <div class="setting-row">
         <span class="setting-label">分析深度上限</span>
         <div class="pill-group" data-opt="maxdepth">
+          <button type="button" data-val="8">8</button>
+          <button type="button" data-val="16">16</button>
+          <button type="button" data-val="32">32</button>
           <button type="button" data-val="0" class="on">无限</button>
-          <button type="button" data-val="10">10</button>
-          <button type="button" data-val="14">14</button>
-          <button type="button" data-val="18">18</button>
-          <button type="button" data-val="24">24</button>
         </div>
       </div>
 
@@ -307,10 +313,10 @@
       <div class="setting-row">
         <span class="setting-label">置换表 Hash <small id="hash-hint" class="muted"></small></span>
         <div class="pill-group" id="opt-hash-group" data-opt="hash">
-          <button type="button" data-val="16">16M</button>
           <button type="button" data-val="32">32M</button>
           <button type="button" data-val="64">64M</button>
           <button type="button" data-val="128" class="on">128M</button>
+          <button type="button" data-val="256">256M</button>
         </div>
       </div>
 
