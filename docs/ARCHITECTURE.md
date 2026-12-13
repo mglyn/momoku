@@ -208,7 +208,7 @@ flowchart LR
 | 类别 | 参数与当前默认值（`7b6a49a`，PR #59 28 参联合 SPSA 后） |
 |---|---|
 | **NNUE 控制** | `NNUEValueScale=100`, `NNUEPruning=0`, `NNUERazorScale=100`, `NNUEFutilityScale=100`, `NNUEMoveCountScale=100` |
-| **剪枝** | `RazorMaxDepth=14`, `RazorBase=43`, `RazorQuad=12`, `FutilityMaxDepth=12`, `FutilityBase=11`, `FutilityQuad=5`, `IIRCutDepth=7`, `IIRReduction=2`, `LMPDepthCoeff=11`, `LMPBase=1`, `TrivialPruneDepth=3`, `DispersedPruneDepth=3`, `DispersedDistance=2`, `QSearchQuietLimit=5` |
+| **剪枝** | `RazorMaxDepth=14`, `RazorBase=43`, `RazorQuad=12`, `FutilityMaxDepth=24`, `FutilityBase=35`, `FutilitySlope=34`, `FutilityTtSlope=42`, `IIRCutDepth=7`, `IIRReduction=2`, `LMPDepthCoeff=11`, `LMPBase=1`, `TrivialPruneDepth=3`, `DispersedPruneDepth=3`, `DispersedDistance=2`, `QSearchQuietLimit=5` |
 | **Aspiration** | `AspirationMinDepth=5`, `AspirationDeltaBase=9`, `AspirationDeltaDiv=40483` |
 | **排序与 Policy-LMR** | `PolicySelfWeight=83`, `PolicyOppWeight=101`, `HistoryThreatDiv=161`, `HistoryQuietDiv=266`, `CounterMoveBonus=29`, `HistoryBonusQuad=24`, `HistoryBonusLin=73`, `HistoryBonusBias=107`, `NNUEPolicyWeight=52`, `NNUEPolicyMinDepth=1`, `PolicyLmrBias=486`, `PolicyLmrScale=252`, `PolicyLmrMax=500` |
 | **时间管理** | `MoveOverhead=10`, `TimeMovesToGo=20`, `TimeOptimumPct=100`, `TimeMaximumPct=400`, `TimeIterStopPct=60` |

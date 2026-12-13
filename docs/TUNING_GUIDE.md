@@ -41,7 +41,7 @@
 |---|---|---|---|
 | **TT 截断** | `search.cpp` Step 4 | — | `can_tt_cutoff` 允许非 PV 精确深度截断（不限 `cutNode`） |
 | **Razoring** | `search.cpp` Step 6 | `RazorMaxDepth`, `RazorBase`, `RazorQuad` | 已保护 `!opT && !st.cntT[T4H3][op]` 与 `qsearch` fail-high 回落主搜索 |
-| **RFP（反向无效剪枝）** | `search.cpp` Step 7 | `FutilityMaxDepth`, `FutilityBase`, `FutilityQuad` | 允许存在 `ttMove`（`+40` 缓冲），`improving` 时收紧至 `3/4` 并 fail-soft |
+| **RFP（反向无效剪枝）** | `search.cpp` Step 7 | `FutilityMaxDepth`, `FutilityBase`, `FutilitySlope`, `FutilityTtSlope` | 深层线性边界 `FutilityBase + slope * max(0, depth - 2 - improving)`（`ttMove` 用 `FutilityTtSlope`），保护 `!opT && !st.cntT[T4H3][op] && !ss->ttPv && !contB4` 并 fail-soft 返回 `(eval + beta) / 2` |
 | **IIR（内部迭代缩减）** | `search.cpp` Step 9 | `IIRCutDepth`, `IIRReduction` | 无 `ttMove` 时对 PV / 深层 Cut 节点减深 |
 | **LMP / 分散 / 平庸剪枝** | `search.cpp` Step 12 | `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `Dispersed*` | 循环前 LMP 守卫超限提前 `break` 跳过选点与 Policy；`trivialMove` 浅层 `continue` 不跳过战术着 |
 | **Singular Extensions** | `search.cpp` Step 14 | — | 支持单延 `+2`、双延 `+4`、Multi-Cut 与负延 `-2` |
