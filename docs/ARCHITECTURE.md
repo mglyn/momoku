@@ -217,7 +217,7 @@ flowchart LR
 
 ## 三、已合入主线的优化演进历史（PR #4 → #92）
 
-> 注：所有功能/调优/重构 PR 均经 `verify --asan` + Pentanomial SPRT + `verify-games` 独立审计合入；LTC 数据均来自严格留出集 `ltc_validate_256.json`。完整 11 里程碑（PR #24 → #64，累计 `+535.1 Elo`）22,000 局循环赛折线图见 [README.md](../README.md)。
+> 注：所有功能/调优/重构 PR 均经 `verify --asan` + Pentanomial SPRT + `verify-games` 独立审计合入；LTC 数据均来自严格留出集 `ltc_validate_256.json`。最新 8 里程碑（PR #24 → #105，累计 `+602.8 Elo`）14,000 局循环赛折线图见 [README.md](../README.md)。
 
 ### 第一阶段：NNUE 移植、SIMD 引擎提速与基础搜索（PR #4 – #37）
 | PR / Commit | 类型 | 核心内容 | 实测效果 |
