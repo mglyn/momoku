@@ -100,7 +100,7 @@ jobs:
   macos-arm64-neon:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON') || contains(github.event.pull_request.labels.*.name, 'all-builds')
     name: macOS Apple Silicon (native + NEON)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Configure, build, and test native Apple Silicon NNUE
