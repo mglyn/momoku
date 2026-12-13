@@ -42,6 +42,12 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+  }
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
   touch-action: manipulation;
@@ -333,6 +339,8 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   height: 10px;
   border-radius: 50%;
   display: inline-block;
+  color-scheme: only light;
+  forced-color-adjust: none;
 }
 .mini-stone.b { background: #141416; border: 1px solid #5a5a60; }
 .mini-stone.w { background: #ececec; border: 1px solid #8a8a92; }
@@ -370,6 +378,8 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   display: flex;
   background: var(--track);
   border: 1px solid var(--border);
+  color-scheme: only light;
+  forced-color-adjust: none;
 }
 .wdl-b { background: #141416; transition: width 0.22s ease; }
 .wdl-d { background: #5a5a60; transition: width 0.22s ease; }
@@ -387,6 +397,10 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34);
   user-select: none;
   touch-action: manipulation;
+  /* Prevent Chromium/Android WebView Force-Dark & High-Contrast modes from inverting
+     white stones to black or washing out grid lines/coordinates on the wooden board. */
+  color-scheme: only light;
+  forced-color-adjust: none;
 }
 .board-inner {
   position: relative;
