@@ -5,8 +5,35 @@
 // This file is part of Momoku.
 
 // Compile-time probe used by cmake/NNUEArchitectures.cmake (momoku_native_isa) to verify
-// that the active compiler really supports the selected x86-64 NNUE backend intrinsics.
+// that the active compiler really supports the selected x86-64 or ARM64 NNUE backend intrinsics.
 
+#if defined(USE_NEON)
+#include <arm_neon.h>
+
+int main() {
+#if (!defined(__aarch64__) && !defined(_M_ARM64)) || (!defined(__ARM_NEON) && !defined(__ARM_NEON__))
+#error "NEON NNUE requires AArch64 NEON"
+#endif
+	int32x4_t acc = vdupq_n_s32(0);
+	int8x16_t a = vdupq_n_s8(0);
+#if defined(USE_NEON_I8MM)
+#if !defined(__ARM_FEATURE_MATMUL_INT8) || !defined(__ARM_FEATURE_DOTPROD)
+#error "NEON_I8MM NNUE requires ARMv8.2 DotProd and I8MM"
+#endif
+	acc = vdotq_s32(acc, a, a);
+	acc = vmmlaq_s32(acc, a, a);
+#elif defined(USE_NEON_DOTPROD)
+#if !defined(__ARM_FEATURE_DOTPROD)
+#error "NEON_DOTPROD NNUE requires ARMv8.2 DotProd"
+#endif
+	acc = vdotq_s32(acc, a, a);
+#else
+	acc = vaddq_s32(acc, acc);
+#endif
+	(void)a;
+	return vgetq_lane_s32(acc, 0);
+}
+#else
 #include <immintrin.h>
 
 int main() {
@@ -57,3 +84,4 @@ int main() {
 #endif
 	return 0;
 }
+#endif

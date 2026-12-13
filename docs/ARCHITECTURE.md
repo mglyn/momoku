@@ -30,7 +30,7 @@ flowchart LR
 | 通用类型与棋盘常量 | `src/common.h` | `Square`、`Piece`、`FType`（7 档威胁）、`CAND_RANGE = 3`、`Value` / `VALUE_MATE`、`Depth`（半层刻度） |
 | 棋盘状态与候选集 | `src/position.h`, `src/position.cpp` | 4 向 2-bit 行编码、`Unit`（8B）、`MoveRestore`（256B 日志悔棋）、`candCol[16]` / `occCol[16]`、Zobrist |
 | 经典单线与组合棋型 | `src/eval.h`, `src/eval.cpp` | 16 种单线棋型 `LinePattern`、`LINE_TABLE`、3,876 维无序 `CombIndex`、经典 value/policy 权重表 |
-| NNUE 求值器与原生后端 | `src/nnue.h`, `src/nnue.cpp`, `src/nnue/*` | 线程级双视角 `Evaluator`、Mix9SVQ 增量 `Accumulator`、按 ISA 独立的零 SIMDe 后端（`scalar/sse41/avx2/avx512/wasm`）、流式 LZ4 |
+| NNUE 求值器与原生后端 | `src/nnue.h`, `src/nnue.cpp`, `src/nnue/*` | 线程级双视角 `Evaluator`、Mix9SVQ 增量 `Accumulator`、按 ISA 独立的零 SIMDe 后端（`scalar/sse41/avx2/avx512/neon/wasm`）、流式 LZ4 |
 | 着法生成与排序 | `src/move.h`, `src/move.cpp`, `src/history.h` | 强制手生成（含 `b4Pos` 反防 `collectT4H3Defence`）、SoA `MovePicker`、NNUE Policy / History / ContHist / CounterMove 评分 |
 | 搜索与剪枝核心 | `src/search.h`, `src/search.cpp` | `checkMate`、迭代加深、Aspiration、PVS、TT/Razoring/RFP/IIR/LMP/SE/Policy-LMR、`qsearch`（含 `opT5` 快路径）、`singleForcedMove` / `singularRoot` 与动态 TM 停机 |
 | 可调参数元数据 | `src/search_params.h` | 40 项 POD `SearchParams` 快照与反射表（零热路径 `std::map` 访问） |
@@ -104,7 +104,7 @@ flowchart LR
   - 线程级评估器与同步：`src/nnue.h`、`src/nnue.cpp`（`Evaluator::sync`、`Nnue::evaluate`、`Nnue::evaluatePolicy`）
   - 增量累加器与算子契约：`src/nnue/backend.h`、`src/nnue/nnue_accumulator.h`、`src/nnue/nnue_accumulator.cpp`（`Accumulator::move` / `undo`）
   - 价值与策略头入口与权重流：`src/nnue/network.h`、`src/nnue/network.cpp`、`src/nnue/weight_stream.*`、`src/nnue/weights.cpp`
-  - 按 ISA 独立的原生算子后端（零 SIMDe，PR #67 / #70 / #72）：`src/nnue/backends/backend_{scalar,sse41,avx2,avx512,wasm}.cpp`
+  - 按 ISA 独立的原生算子后端（零 SIMDe）：`src/nnue/backends/backend_{scalar,sse41,avx2,avx512,neon,wasm}.cpp`
 - **关键机制**：
   1. **双视角懒同步**：`Evaluator` 维护 `accumulators[2]`（黑/白视角各一），仅在真正调用 `evaluate` / `evaluatePolicy` 时回退到与 `Position` 的公共前缀并增量 `move()`，跳过所有被剪枝/TT 截断的节点。
   2. **全栈原生 SIMD 优化**（PR #12, #22, #31–#35, #37, #62, #63, #67, #70, #72）：

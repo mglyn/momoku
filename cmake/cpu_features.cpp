@@ -5,9 +5,6 @@
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
-#else
-#error "Native NNUE detection currently supports x86 only"
-#endif
 
 struct Registers {
 	unsigned a = 0, b = 0, c = 0, d = 0;
@@ -59,3 +56,45 @@ int main() {
 	}
 	std::cout << '\n';
 }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1UL << 20)
+#endif
+#ifndef HWCAP2_I8MM
+#define HWCAP2_I8MM (1UL << 13)
+#endif
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+int main() {
+	auto emit = [](bool present, const char* name) {
+		if (present)
+			std::cout << name << ' ';
+	};
+	emit(true, "neon");
+	bool hasDotProd = false;
+	bool hasI8mm = false;
+#if defined(__linux__)
+	const unsigned long hwcap = getauxval(AT_HWCAP);
+	const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+	hasDotProd = (hwcap & HWCAP_ASIMDDP) != 0;
+	hasI8mm = (hwcap2 & HWCAP2_I8MM) != 0;
+#elif defined(__APPLE__)
+	auto sysctlFlag = [](const char* key) -> bool {
+		int val = 0;
+		size_t len = sizeof(val);
+		return sysctlbyname(key, &val, &len, nullptr, 0) == 0 && val != 0;
+	};
+	hasDotProd = sysctlFlag("hw.optional.arm.FEAT_DotProd");
+	hasI8mm = sysctlFlag("hw.optional.arm.FEAT_I8MM");
+#endif
+	emit(hasDotProd, "dotprod");
+	emit(hasI8mm, "i8mm");
+	std::cout << '\n';
+}
+#else
+#error "Native NNUE detection currently supports x86 and ARM64 only"
+#endif

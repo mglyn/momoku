@@ -20,10 +20,13 @@ NNUE 采用按 ISA 独立的算子后端架构：CMake 按 `MOMOKU_NNUE_ISA` 仅
 | `AVX2VNNIINT8` | `backend_avx2.cpp` | `linux-nnue-avx2vnniint8` / `native` | 256-bit 有符号 8-bit 点积 (`vpdpbssd`) | Intel Arrow Lake 等支持 AVX-VNNI-INT8 的 CPU |
 | `AVX512` | `backend_avx512.cpp` | `linux-nnue-avx512` / `native` | AVX-512 F/BW/DQ、融合 `starBlockFused`、16-ZMM 常驻 Policy | 无 VNNI 的 AVX-512 CPU |
 | `AVX512VNNI` | `backend_avx512.cpp` | `linux-nnue-avx512vnni` / `native` | 512-bit AVX-512 VNNI (`vpdpbusd`) + VL | Intel Xeon Ice/Sapphire/Granite Rapids、AMD Zen 4/5 |
+| `NEON` | `backend_neon.cpp` | `linux-nnue-neon` / `native` | ARMv8.0 原生 NEON（`sqdmulh` 卷积快路径、`ChunkSize=2` `vmull+vmlal+vpadalq`、`ChunkSize=1` `smlal` Policy） | 通用 64 位 ARM（树莓派 4/5、老款 Android/Apple ARM64） |
+| `NEON_DOTPROD` | `backend_neon.cpp` | `linux-nnue-neon-dotprod` / `native` | ARMv8.2-A DotProd（索引 `vdotq_laneq_s32` / `sdot`、tile-major 连续权重） | Apple Silicon M1、ARM Cortex-A55/A76+/Graviton2+、主流 Android |
+| `NEON_I8MM` | `backend_neon.cpp` | `linux-nnue-neon-i8mm` / `native` | ARMv8.2-A DotProd + I8MM（2×8×8×2 `vmmlaq_s32` / `smmla` 4-way StarBlock） | ARM Neoverse-N2/V1/V2（倚天 710 / Graviton3+）、Apple M2+/骁龙 8 Gen2+ |
 | `SCALAR` | `backend_scalar.cpp` | `-DMOMOKU_NNUE_ISA=SCALAR` | 纯 C++20 参考实现与跨后端单测 Oracle | 无 SIMD 环境（含旧浏览器 WASM 兜底）/ 跨后端真值对照 |
 | `WASM_SIMD` | `backend_wasm.cpp` | Emscripten (`-DMOMOKU_NNUE_ISA=WASM_SIMD`) | 原生 WebAssembly SIMD128 (`-msimd128`)、2-way `starBlock4` + Policy | 浏览器通用 WASM（Chrome/Edge/Firefox/Safari） |
 | `WASM_SIMD_RELAXED` | `backend_wasm.cpp` | Emscripten (`-DMOMOKU_NNUE_ISA=WASM_SIMD_RELAXED`) | WebAssembly Relaxed SIMD (`i32x4.relaxed_dot_i8x16_i7x16_add_s`) | Chrome 114+ / Edge / Firefox 145+ 高速 WASM |
-| `native` | 自动选择 | `linux-native` / `native` | 按当前宿主机自动探测最高可用 x86-64 后端 | 仅限本机自用，切勿对外分发 |
+| `native` | 自动选择 | `linux-native` / `native` | 按当前宿主机自动探测最高可用 x86-64 或 ARM64 后端 | 仅限本机自用，切勿对外分发 |
 
 > Windows 统一使用 MinGW-w64 GCC + Ninja（详见 [构建与运行](BUILD.md)），切勿在 Windows 上使用 `linux-*` 预设。
 
@@ -112,6 +115,7 @@ src/nnue/backends/backend_scalar.cpp  # 纯 C++20 参考后端 + 跨后端单测
 src/nnue/backends/backend_sse41.cpp   # x86-64 原生 SSSE3/SSE4.1 后端（128-bit XMM）
 src/nnue/backends/backend_avx2.cpp    # x86-64 原生 AVX2/FMA/AVX-VNNI/AVX-VNNI-INT8 后端（256-bit YMM）
 src/nnue/backends/backend_avx512.cpp  # x86-64 原生 AVX-512 F/BW/DQ/VNNI/VL 后端（512-bit ZMM）
+src/nnue/backends/backend_neon.cpp    # ARM64 原生 NEON / DotProd / I8MM 后端（32×128-bit Q 寄存器）
 src/nnue/backends/backend_wasm.cpp    # WebAssembly 原生 SIMD128 & Relaxed SIMD 后端（128-bit v128）
 ```
 
@@ -133,8 +137,8 @@ Momoku 的 NNUE 推理链路经过系列严格 NFC（`bench` 节点数与签名�
    - `deltaConv` 作为 `Accumulator` 持久化成员在读后原地清零，省去每次 `move` 的全盘 `memset`；
    - `global` 9 组汇总延迟至 `evalValueHead` / `evalPolicyHead` 时按需归约，不在高频 `move/undo` 路径重复维护。
 5. **按后端定制的 `linearBatch`、`starBlock` 与 Policy Head 微内核**（`backends/backend_*.cpp`）：
-   - 每个 ISA 后端按真实物理寄存器数与指令吞吐独立设计分块策略：`AVX-512` 使用 16-ZMM 融合 `starBlockFused` 与 2-tile (`16+17`) 寄存器常驻 Policy Head + 4-way 转置归约；`AVX2VNNI` 采用 4-way `starBlock4` 与 4-way Policy；非 VNNI `AVX2` 采用 2-way `starBlock4`；`SSE4.1` 保持单路 `starBlock` + 2-way Policy 避免寄存器溢出；
-   - 所有后端对 16 通道 Policy 浮点和采用完全一致的 IEEE-754 归约树并启用 `-ffp-contract=off`，保证 `SCALAR` / `SSE4.1` / `AVX2*` / `AVX512*` 输出逐比特相同。
+   - 每个 ISA 后端按真实物理寄存器数与指令吞吐独立设计分块策略：`AVX-512` 使用 16-ZMM 融合 `starBlockFused` 与 2-tile (`16+17`) 寄存器常驻 Policy Head + 4-way 转置归约；`AVX2VNNI` 采用 4-way `starBlock4` 与 4-way Policy；非 VNNI `AVX2` 采用 2-way `starBlock4`；`SSE4.1` 保持单路 `starBlock` + 2-way Policy 避免寄存器溢出；`ARM64 NEON` 利用 32 个 128-bit 寄存器实现精确 `sqdmulh` 深度卷积快路径（`maxFeat < 8192` 时单指令等价替换 3 条 `smull+smull2+uzp2`，越界自动走精确回退）、tile-major 连续权重布局、融合 `up2 + dot2U7I8` 与 `starBlockFused`、`NEON` 级 `ChunkSize=2` `vmull+vmlal+vpadalq`（5.33 MACs/op）、`NEON_DOTPROD` 索引 `sdot`、`NEON_I8MM` 4-way `smmla` 以及 `ChunkSize=1` `smlal` Policy；
+   - 所有后端对 16 通道 Policy 浮点和采用完全一致的 IEEE-754 归约树并启用 `-ffp-contract=off`，保证 `SCALAR` / `SSE4.1` / `AVX2*` / `AVX512*` / `NEON*` / `WASM_SIMD*` 输出逐比特相同。
 6. **GCC 原生 32-bit 向量累加器 `AccOp`**（`backends/backend_{sse41,avx2,avx512}.cpp`）：
    - GCC 默认将 `__m512i`/`__m256i`/`__m128i` 视为 64-bit 向量模式（`V8DI`/`V4DI`/`V2DI`），在 `vpdpbusd`、`vpmaddwd` 与 `vpaddd` 交替出现时容易触发大量模式转换拷贝与栈溢出；
    - 在 GCC 下引入原生 32-bit `vector_size` 累加器类型：VNNI 路径使用有符号 `int32_t` 向量，非 VNNI x86（`AVX2`/`SSE4.1`/`AVX512`）路径使用无符号 `uint32_t` 向量（避免 `-fsanitize=undefined` 下 32-bit 有符号回绕误报），反汇编验证可将热循环内 14–30 条多余寄存器拷贝与 2 处栈溢出彻底清零。
@@ -148,6 +152,15 @@ Momoku 的 NNUE 推理链路经过系列严格 NFC（`bench` 节点数与签名�
 | Intel Xeon 6982P-C（Linux, GCC 13） | `+12.46%` | `+14.62%` | — | `+7.63%` | `+5.75%` |
 | Intel Core Ultra 7 270K Plus（WSL2, GCC 15.2） | — | `+12.78%` | `+9.32%` | `+9.70%` | `+6.06%` |
 | AMD Ryzen AI 9 H 365（WSL2, GCC 13.3） | `+9.72%` | — | — | — | — |
+
+ARM64 原生后端实测参考（ARM Neoverse-N2 / 阿里云倚天 710，Ubuntu 26.04，GCC 15.2.0 + LTO，绑核 `cpu=0`，`bench --depth 18`，节点数 `86175` 与签名 `0x3df72cc92186621d` 跨所有后端 0 ULP 逐比特一致）：
+
+| 后端档位 | 中位 NPS（`depth 18`） | 相对 `SCALAR` 加速 | 相对初版 NEON 优化收益（9 轮配对） |
+|---|---|---|---|
+| `SCALAR` | `~67.6k nps` | `1.00×` | — |
+| `NEON`（ARMv8.0） | `124.9k nps` | **`+84.22%`（1.84×）** | **`+15.21%`**（`sqdmulh` + `ChunkSize=2` `vmull+vmlal+vpadalq`） |
+| `NEON_DOTPROD` | `205.8k nps` | **`+201.47%`（3.01×）** | **`+18.61%`**（`sqdmulh` + tile-major + 融合 `up2+dot2` + `starBlockFused`） |
+| `NEON_I8MM` | `209.9k nps` | **`+206.56%`（3.07×）** | **`+17.40%`**（同上 + 2×8×8×2 `smmla` 16B 输入展开） |
 
 ---
 

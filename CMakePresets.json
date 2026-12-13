@@ -213,6 +213,39 @@
             }
         },
         {
+            "name": "linux-nnue-neon",
+            "displayName": "Linux NNUE ARM64 NEON (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE base AArch64 NEON release build.",
+            "inherits": "linux-release",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-neon",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "NEON",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-neon-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-neon-dotprod",
+            "displayName": "Linux NNUE ARM64 NEON+DotProd (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE ARMv8.2 DotProd release build.",
+            "inherits": "linux-nnue-neon",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-neon-dotprod",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "NEON_DOTPROD",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-neon-dotprod-lto"
+            }
+        },
+        {
+            "name": "linux-nnue-neon-i8mm",
+            "displayName": "Linux NNUE ARM64 NEON+I8MM (Ninja + LTO)",
+            "description": "Linux Rapfi Mix9SVQ NNUE ARMv8.6 DotProd+I8MM release build.",
+            "inherits": "linux-nnue-neon",
+            "binaryDir": "${sourceDir}/build/cmake/linux-nnue-neon-i8mm",
+            "cacheVariables": {
+                "MOMOKU_NNUE_ISA": "NEON_I8MM",
+                "MOMOKU_BUILD_LABEL": "linux-nnue-neon-i8mm-lto"
+            }
+        },
+        {
             "name": "linux-native",
             "displayName": "Local native NNUE (GCC/Clang)",
             "description": "Select an NNUE architecture for this CPU/OS and compiler at configure time.",
@@ -312,6 +345,18 @@
         {
             "name": "linux-nnue-avx2vnniint8-build",
             "configurePreset": "linux-nnue-avx2vnniint8"
+        },
+        {
+            "name": "linux-nnue-neon-build",
+            "configurePreset": "linux-nnue-neon"
+        },
+        {
+            "name": "linux-nnue-neon-dotprod-build",
+            "configurePreset": "linux-nnue-neon-dotprod"
+        },
+        {
+            "name": "linux-nnue-neon-i8mm-build",
+            "configurePreset": "linux-nnue-neon-i8mm"
         },
         {
             "name": "linux-native-build",

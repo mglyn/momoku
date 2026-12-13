@@ -60,12 +60,13 @@ AVX2 为 +2.69%、SSE4.1 为 −1.36%，后两组波动较大，不能宣称所�
 完整条件和逐对数据见[编译器对比报告](benchmarks/windows-mingw.md)。
 
 常规 CI 自动验证 Linux GCC/Clang、Sanitizer 和 Windows GCC Release、native、Debug。
-全量构建检查由 PR 的 `all-builds` 标签触发（`NNUE` 标签不再触发 CI），分别配置在 `.github/workflows/nnue.yml` 与 `.github/workflows/wasm.yml`：
+按需专项构建检查由 PR 标签触发（`NNUE` 标签不再触发 CI），分别配置在 `.github/workflows/nnue.yml`、`.github/workflows/wasm.yml` 与 `.github/workflows/neon.yml`：
 
-- 添加 `all-builds` 标签后运行 Linux AVX2、AVX2VNNI、AVX2VNNIINT8、AVX512、AVX512VNNI 矩阵、Windows INT8 编译检查，以及全部 5 个 WASM 变体的编译、SIMD 位精确测试与冒烟测试。
-- 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的全量 PR 检查并跳过新检查。
-- 没有 `all-builds` 标签的 PR 不运行上述专项矩阵与 PR 阶段 WASM 检查；合入 `master` 的 `push` 不运行 `nnue.yml`，但仍按路径自动构建并部署 WASM / Pages。
-- Linux 仅在 runner 支持对应指令集时实际运行 SIMD 测试，否则明确记录 SKIPPED；Windows INT8 仅编译。
+- 添加 **`NEON`** 标签后运行 ARM64 NEON CI（`.github/workflows/neon.yml`）：在 `ubuntu-24.04-arm` 上构建并按 CPU 特性测试 `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang 原生/I8MM 编译与 ARM64 `tests/build_contract.py`，并在 `macos-14`（Apple Silicon）上验证原生探测与 `NEON` 0-ULP SIMD 测试。
+- 添加 **`all-builds`** 标签后运行 Linux x86 AVX2/AVX2VNNI/AVX2VNNIINT8/AVX512/AVX512VNNI 矩阵、Windows INT8 编译检查、全部 5 个 WASM 变体的编译/SIMD/冒烟测试，以及上述全部 ARM64 NEON CI 检查。
+- 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的专项 PR 检查并跳过新检查。
+- 没有对应标签的 PR 不运行上述专项矩阵与 PR 阶段 WASM/NEON 检查；合入 `master` 的 `push` 不运行 `nnue.yml` / `neon.yml`，但仍按路径自动构建并部署 WASM / Pages。
+- Linux（含 ARM64）仅在 runner 支持对应指令集时实际运行原生 SIMD 测试，否则明确记录 SKIPPED；Windows INT8 仅编译。
 
 CI 不下载 NNUE 权重，本机完整验证需使用已有权重：
 
@@ -75,7 +76,7 @@ python scripts/momoku_tune.py verify --preset native --nnue C:/path/to/mix9svqfr
 
 所有预设都编译并静态链接 NNUE，不再提供非 NNUE 构建。默认 `release` / `debug` / `linux-release` 使用 SSE4.1；AVX2 等预设只选择推理指令集。权重在运行时加载：未加载权重或设置 `NNUEFile` 为 `<internal>` 时使用经典棋型评估，无需重新编译。
 
-`MOMOKU_NNUE_ISA` 支持 x86-64 原生后端 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX2VNNI`、`AVX2VNNIINT8`、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），以及纯 C++20 参考后端 `SCALAR`。每个后端直接调用目标平台的原生指令集头文件（零 SIMDe 依赖），编译期校验原生指令集宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
+`MOMOKU_NNUE_ISA` 支持 x86-64 原生后端 `SSE`（SSE4.1）、`AVX2`（含 FMA）、`AVX2VNNI`、`AVX2VNNIINT8`、`AVX512`（F/BW/DQ）与 `AVX512VNNI`（另需 VL 和 VNNI，Linux 构建预设为 `linux-nnue-avx512vnni`），ARM64 原生后端 `NEON`、`NEON_DOTPROD`（`+dotprod`）与 `NEON_I8MM`（`+dotprod+i8mm`，Linux 构建预设为 `linux-nnue-neon` / `linux-nnue-neon-dotprod` / `linux-nnue-neon-i8mm`），WebAssembly 后端 `WASM_SIMD` / `WASM_SIMD_RELAXED`，以及纯 C++20 参考后端 `SCALAR`。每个后端直接调用目标平台的原生指令集头文件（零 SIMDe 依赖），编译期校验原生指令集宏防止静默退回软件模拟。推理源码随仓库构建。配置前设置环境变量 `MOMOKU_NNUE_WEIGHT` 指向本地权重，即可启用 NNUE 回归测试。
 
 权重测试路径也可通过 `-DMOMOKU_NNUE_TEST_WEIGHT=/path/to/weight` 指定。留空允许无权重构建；显式指定不存在的路径或目录会在配置阶段报错。重新配置已有构建目录时，可传 `-DMOMOKU_NNUE_TEST_WEIGHT=` 清除缓存中的权重路径。
 
@@ -140,11 +141,12 @@ Windows 对应 `cmake --preset native`、`cmake --build --preset native-build`�
 采用 [Stockfish 的构建时架构选择方式](https://github.com/official-stockfish/Stockfish/blob/master/scripts/get_native_properties.sh)：
 按优先表选择 CPU、操作系统和编译器共同支持的第一个档位：
 
-`AVX512VNNI → AVX512 → AVX2VNNIINT8 → AVX2VNNI → AVX2 → SSE`
+- x86-64：`AVX512VNNI → AVX512 → AVX2VNNIINT8 → AVX2VNNI → AVX2 → SSE`
+- ARM64：`NEON_I8MM → NEON_DOTPROD → NEON`
 
 表位于 `cmake/NNUEArchitectures.cmake`，统一维护各档位的 CPU 要求、内核宏和编译选项。
-配置时的 CPUID 小程序检查 XCR0，确保操作系统支持对应寄存器状态；编译器探测实际编译 SIMD 定义，
-不支持某档位时向下选择。此顺序沿用 Stockfish 对现有档位的优先关系，并插入本项目的 INT8 档位；
+配置时的特征探测程序在 x86-64 上检查 CPUID/XCR0，在 ARM64 上检查 Linux `getauxval(AT_HWCAP/AT_HWCAP2)` 或 macOS `sysctlbyname("hw.optional.arm.FEAT_*")`，确保操作系统与硬件同时支持；编译器探测实际编译 SIMD 内建函数，
+不支持某档位时向下选择。此顺序沿用 Stockfish 对现有档位的优先关系，并插入本项目的 INT8/ARM64 档位；
 不是启动时测速，也不保证每台机器上绝对最快。
 
 裸 CMake 新构建目录默认 `MOMOKU_NNUE_ISA=native`。已有 `release` / `linux-release` 等固定预设
