@@ -73,7 +73,7 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 | **纯提速（无功能变更）** | `[perf]` | `verify --asan` PASS + `bench-ab --rounds 9`（`bench` 节点与签名严格一致，且中位 NPS 提升 `≥ +1.5%`） |
 | **重构 / 简化** | `[refactor]` | `verify --asan` PASS + 留出 LTC `simplify` `[-8, +2]` `H1_ACCEPTED`（若不改变搜索结果则验 `bench` 签名一致） |
 | **缺陷修复** | `[bugfix]` | 新增 `tests/` 回归测试 + `verify --asan` PASS（若改动搜索输出须补 `simplify` 或 `stc`） |
-| **文档 / 界面 / 工程** | `[docs]` / `[infra]` | 常规 CI 6 项检查全绿（改动 `web/` 或 WASM 建议附带 `all-builds` 全量验证） |
+| **文档 / 界面 / 工程** | `[docs]` / `[infra]` | 常规 CI 6 项检查全绿（改动 `web/` 或 WASM 建议附带 `WASM` 标签验证） |
 
 ### 3. 本地验证与 CI 说明
 
@@ -90,7 +90,10 @@ python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand
 ```
 
 - 完整命令、SPSA 调参、独立裁判审计（`verify-games` + 交互式 `report.html`）与多机并行测试见 [对局与验证](docs/TESTING.md) 和 [分布式集群](docs/CLUSTER.md)。
-- **CI 标签**：普通 PR 默认自动运行 6 项必过检查（`clang-format`、Linux GCC/Clang、ASan+UBSan、Windows MinGW、PR Guardrails）；若修改了 NNUE 后端、SIMD 测试或 WebAssembly，请给 PR 打上 **`all-builds`** 标签，触发全 5 档 x86 NNUE 矩阵（AVX2 / VNNI / INT8 / AVX-512）与全部 5 个 WASM 变体构建测试。
+- **CI 标签**：普通 PR 默认自动运行 6 项必过检查（`clang-format`、Linux GCC/Clang、ASan+UBSan、Windows MinGW、PR Guardrails）；专项平台构建按需通过独立标签触发：
+  - **`AVX`**：触发 x86-64 全 5 档 NNUE 矩阵（AVX2 / AVX2VNNI / AVX2VNNIINT8 / AVX-512 / AVX512VNNI）与 Windows INT8 编译检查；
+  - **`NEON`**：触发 ARM64（Linux `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang + 原生契约）与 macOS Apple Silicon 构建测试；
+  - **`WASM`**：触发全部 5 个 WebAssembly 变体的编译、SIMD 位精确测试与冒烟测试。
 
 ### 4. 基本红线
 - 不削弱或删除 `tests/` 已有测试，不改动 `bench/openings/` 冻结开局库，不手改对局产物；

@@ -5,14 +5,14 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
-# Removing the NEON (and all-builds) label cancels any in-progress PR run cleanly.
+# Removing the NEON label cancels any in-progress PR run cleanly.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('neon-pr-{0}', github.event.pull_request.number) || 'neon-dispatch' }}
   cancel-in-progress: true
 
 jobs:
   linux-arm64-neon:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON') || contains(github.event.pull_request.labels.*.name, 'all-builds')
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON')
     name: Linux ARM64 (${{ matrix.isa }})
     runs-on: ubuntu-24.04-arm
     strategy:
@@ -72,7 +72,7 @@ jobs:
           PY
 
   linux-arm64-clang-and-contract:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON') || contains(github.event.pull_request.labels.*.name, 'all-builds')
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON')
     name: Linux ARM64 (Clang + native contract)
     runs-on: ubuntu-24.04-arm
     steps:
@@ -98,7 +98,7 @@ jobs:
         run: python3 tests/build_contract.py --jobs "$(nproc)"
 
   macos-arm64-neon:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON') || contains(github.event.pull_request.labels.*.name, 'all-builds')
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'NEON')
     name: macOS Apple Silicon (native + NEON)
     runs-on: macos-latest
     steps:
