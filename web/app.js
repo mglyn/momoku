@@ -215,8 +215,8 @@
     mode: "analyze",     // 'analyze' | 'play-black' | 'play-white' | 'ai-vs-ai'
     analyzing: false,
     thinking: false,
-    multiPV: 5,
-    movetime: 1000,
+    multiPV: 4,
+    movetime: 2000,
     maxDepth: 0,
     threads: 1,
     userTouchedThreads: false,
@@ -407,7 +407,7 @@
       // tweaking MultiPV/Swap1 never re-sends Hash and clears startup fallback hints.
       const syncOpts = {};
       if (state.hash !== actualHash) syncOpts.hash = state.hash;
-      if (state.multiPV !== 5) syncOpts.multiPV = state.multiPV;
+      if (state.multiPV !== 4) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
       if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
       if (Object.keys(syncOpts).length > 0) {
@@ -1038,27 +1038,53 @@
     diagEl.textContent = `${state.variant} | ${state.isa} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}${verText}`;
   }
 
+  const MOVETIME_MIN_S = 1;
+  const MOVETIME_MAX_S = 3600;
+
+  function stepMovetimeSec(curSec, dir) {
+    const s = Math.max(MOVETIME_MIN_S, Math.min(MOVETIME_MAX_S, Math.round(curSec)));
+    if (dir > 0) {
+      const step = s < 10 ? 1 : s < 60 ? 5 : s < 300 ? 30 : 60;
+      return Math.min(MOVETIME_MAX_S, s + step);
+    }
+    const step = s <= 10 ? 1 : s <= 60 ? 5 : s <= 300 ? 30 : 60;
+    return Math.max(MOVETIME_MIN_S, s - step);
+  }
+
+  function formatMovetimeSec(sec) {
+    if (sec < 60) return `${sec}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return rem === 0 ? `${sec}s (${mins}m)` : `${sec}s (${mins}m${rem}s)`;
+  }
+
+  function renderMovetimeControls() {
+    const grp = $("opt-movetime-group");
+    if (!grp) return;
+    const sec = Math.max(MOVETIME_MIN_S, Math.min(MOVETIME_MAX_S, Math.round(state.movetime / 1000)));
+    const readout = $("movetime-readout");
+    if (readout) readout.textContent = formatMovetimeSec(sec);
+    const decBtn = grp.querySelector('button[data-step="-1"]');
+    const incBtn = grp.querySelector('button[data-step="1"]');
+    if (decBtn) decBtn.disabled = sec <= MOVETIME_MIN_S;
+    if (incBtn) incBtn.disabled = sec >= MOVETIME_MAX_S;
+    grp.querySelectorAll("button[data-val]").forEach((btn) => {
+      btn.classList.toggle("on", Number(btn.dataset.val) === state.movetime);
+    });
+  }
+
+  function setMovetimeMs(nextMs) {
+    const sec = Math.max(MOVETIME_MIN_S, Math.min(MOVETIME_MAX_S, Math.round(nextMs / 1000)));
+    state.movetime = sec * 1000;
+    renderMovetimeControls();
+  }
+
   function renderThreadControls() {
     const grp = $("opt-threads-group");
     grp.innerHTML = "";
     const max = Math.max(1, state.maxThreads);
     const dis = !state.hasPthreads;
 
-    if (max <= 6) {
-      grp.classList.remove("thread-control-stack");
-      for (let t = 1; t <= max; t++) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.dataset.val = String(t);
-        b.textContent = `${t} 核`;
-        if (t === state.threads) b.classList.add("on");
-        b.disabled = dis;
-        grp.appendChild(b);
-      }
-      return;
-    }
-
-    // For >6 cores, show a fine stepper (- / current / +) plus smart presets up to full hardwareConcurrency.
     grp.classList.add("thread-control-stack");
     const stepper = document.createElement("div");
     stepper.className = "thread-stepper";
@@ -1069,16 +1095,14 @@
     `;
     grp.appendChild(stepper);
 
-    const presets = [...new Set([1, 2, 4, 8, Math.floor(max / 2), max])]
-      .filter((n) => n >= 1 && n <= max)
-      .sort((a, b) => a - b);
+    const presets = [1, 2, 4, 8].filter((n) => n <= max);
     const row = document.createElement("div");
     row.className = "pill-group";
     for (const t of presets) {
       const b = document.createElement("button");
       b.type = "button";
       b.dataset.val = String(t);
-      b.textContent = t === max ? `满核 ${t}` : `${t}`;
+      b.textContent = `${t}`;
       if (t === state.threads) b.classList.add("on");
       b.disabled = dis;
       row.appendChild(b);
@@ -2171,6 +2195,19 @@
           }
           return;
         }
+        if (opt === "movetime") {
+          const stepBtn = e.target.closest("button[data-step]");
+          if (stepBtn && !stepBtn.disabled) {
+            const curSec = Math.round(state.movetime / 1000);
+            setMovetimeMs(stepMovetimeSec(curSec, Number(stepBtn.dataset.step)) * 1000);
+            return;
+          }
+          const valBtn = e.target.closest("button[data-val]");
+          if (valBtn && !valBtn.disabled) {
+            setMovetimeMs(Number(valBtn.dataset.val));
+          }
+          return;
+        }
         const btn = e.target.closest("button[data-val]");
         if (!btn || btn.disabled) return;
         const val = Number(btn.dataset.val);
@@ -2178,8 +2215,6 @@
         if (opt === "multipv") {
           state.multiPV = val;
           triggerEngineForPosition();
-        } else if (opt === "movetime") {
-          state.movetime = val;
         } else if (opt === "maxdepth") {
           state.maxDepth = val;
           triggerEngineForPosition();
@@ -2385,6 +2420,7 @@
   buildBoardChrome();
   loadFromUrlHash();
   bindEvents();
+  renderMovetimeControls();
   updateAnalyzeButton();
   renderAll();
 

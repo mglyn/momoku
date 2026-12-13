@@ -562,7 +562,7 @@ async function executeTask(task) {
       if (task.depth > 0) {
         sendCmd(`go depth ${task.depth}${swapFlag}`);
       } else {
-        const ms = Math.max(100, Number(task.movetime) || 1000);
+        const ms = Math.max(100, Number(task.movetime) || 2000);
         sendCmd(`go movetime ${ms}${swapFlag}`);
       }
       if (hasPthreads && searching) startSearchDrainTimer();
@@ -692,7 +692,7 @@ async function initEngine(msg) {
       if (hasPthreads && maxThreads > 1) {
         sendCmd(`setoption name Threads value ${maxThreads}`);
       }
-      sendCmd("setoption name MultiPV value 5");
+      sendCmd("setoption name MultiPV value 4");
       await waitForReady();
 
       const hashPlan = selectTargetHashPlan(maxThreads);
