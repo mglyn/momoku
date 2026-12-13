@@ -472,7 +472,7 @@ void MovePicker::genMove() {
 	}
 
 	else if (const int opponentT5Count = st.cntT[T5][op]; opponentT5Count) {
-		const bool cachedT5 = pos.type(op, st.T5Square) == T5 && pos[st.T5Square] == Empty;
+		const bool cachedT5 = !pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5;
 		bool scanForT5 = !cachedT5;
 
 		if (cachedT5) {
@@ -567,10 +567,25 @@ void MovePicker::genVCFMove() {
 		}
 	}
 
-	else if (st.cntT[T5][op]) {
-		assert(pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5);
-		if (st.T5Square != ttMove)
-			pushMove(st.T5Square);
+	else if (const int opponentT5Count = st.cntT[T5][op]; opponentT5Count) {
+		const bool cachedT5 = !pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5;
+		bool scanForT5 = !cachedT5;
+
+		if (cachedT5) {
+			if (st.T5Square != ttMove)
+				pushMove(st.T5Square);
+			else
+				scanForT5 = opponentT5Count > 1;
+		}
+
+		if (scanForT5) {
+			for (int i = st.range.x1; i <= st.range.x2; i++) {
+				for (int j = st.range.y1; j <= st.range.y2; j++) {
+					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove)
+						pushMove(sq);
+				}
+			}
+		}
 	}
 
 	else {
@@ -685,7 +700,7 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 	}
 
 	else if (st.cntT[T5][op]) {
-		if (pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5)
+		if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5)
 			moves.push_back(st.T5Square);
 		else {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
