@@ -62,7 +62,7 @@ AVX2 为 +2.69%、SSE4.1 为 −1.36%，后两组波动较大，不能宣称所�
 常规 CI 自动验证 Linux GCC/Clang、Sanitizer 和 Windows GCC Release、native、Debug。
 按需专项构建检查由 PR 标签触发（`NNUE` 标签不再触发 CI），分别配置在 `.github/workflows/nnue.yml`、`.github/workflows/wasm.yml` 与 `.github/workflows/neon.yml`：
 
-- 添加 **`NEON`** 标签后运行 ARM64 NEON CI（`.github/workflows/neon.yml`）：在 `ubuntu-24.04-arm` 上构建并按 CPU 特性测试 `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang 原生/I8MM 编译与 ARM64 `tests/build_contract.py`，并在 `macos-14`（Apple Silicon）上验证原生探测与 `NEON` 0-ULP SIMD 测试。
+- 添加 **`NEON`** 标签后运行 ARM64 NEON CI（`.github/workflows/neon.yml`）：在 `ubuntu-24.04-arm` 上构建并按 CPU 特性测试 `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang 原生/I8MM 编译与 ARM64 `tests/build_contract.py`，并在 `macos-latest`（Apple Silicon）上验证原生探测与 `NEON` 0-ULP SIMD 测试。
 - 添加 **`all-builds`** 标签后运行 Linux x86 AVX2/AVX2VNNI/AVX2VNNIINT8/AVX512/AVX512VNNI 矩阵、Windows INT8 编译检查、全部 5 个 WASM 变体的编译/SIMD/冒烟测试，以及上述全部 ARM64 NEON CI 检查。
 - 保留标签时，新提交和重新打开 PR 会重新运行；标签变更也会重新判断，移除标签会取消未完成的专项 PR 检查并跳过新检查。
 - 没有对应标签的 PR 不运行上述专项矩阵与 PR 阶段 WASM/NEON 检查；合入 `master` 的 `push` 不运行 `nnue.yml` / `neon.yml`，但仍按路径自动构建并部署 WASM / Pages。
