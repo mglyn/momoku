@@ -89,7 +89,7 @@ inline constexpr std::array<TuneParamDesc, 30> TUNE_PARAM_DESCS{{
 	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning"},
 	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning"},
 	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning"},
-	{"FutilityMaxDepth", 24, 0, 24, 1, &SearchParams::futilityMaxDepth, "pruning"},
+	{"FutilityMaxDepth", 24, 0, 32, 1, &SearchParams::futilityMaxDepth, "pruning"},
 	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
 	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning"},
 	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning"},

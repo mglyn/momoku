@@ -42,7 +42,7 @@ Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passin
 
 1. **Pruning & Search Threshold Parameters** (`src/search_params.h`, exposed via UCI `tuneparams` & `setoption`):
    - `NNUEValueScale`, `NNUEPruning`, `NNUERazorScale`, `NNUEFutilityScale`, `NNUEMoveCountScale`
-   - `RazorMaxDepth`, `RazorBase`, `RazorQuad`, `FutilityMaxDepth`, `FutilityBase`, `FutilityQuad`
+   - `RazorMaxDepth`, `RazorBase`, `RazorQuad`, `FutilityMaxDepth`, `FutilityBase`, `FutilitySlope`, `FutilityTtSlope`
    - `IIRCutDepth`, `IIRReduction`, `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `DispersedPruneDepth`, `DispersedDistance`, `QSearchQuietLimit`
    - `AspirationMinDepth`, `AspirationDeltaBase`, `AspirationDeltaDiv`
 2. **Move Ordering & Selection Weights**:
