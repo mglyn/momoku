@@ -1302,17 +1302,29 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .status-pill { height: 32px; padding: 0 9px; font-size: 0.73rem; }
   .icon-btn { width: 34px; height: 34px; }
 
-  .workspace { padding: 6px; gap: 10px; }
-  .perf-hint { margin: 8px 8px 0; padding: 7px 10px; font-size: 0.74rem; }
-  .panel { padding: 10px; border-radius: 14px; }
-  .board-panel { padding: 8px; }
+  .workspace { padding: 6px 0 10px; gap: 10px; }
+  .perf-hint { margin: 6px 0 0; padding: 7px 10px; border-left: 0; border-right: 0; border-radius: 12px; font-size: 0.74rem; }
+  .panel {
+    padding: 10px;
+    border-left: 0;
+    border-right: 0;
+    border-radius: 14px;
+  }
+  .board-panel { padding: 8px 0 10px; }
+  .board-panel > :not(.board-shell) {
+    margin-inline: 10px;
+  }
 
   .board-shell {
-    padding: 12px;
+    width: 100%;
+    max-width: none;
+    padding: 11px;
+    border-left: 0;
+    border-right: 0;
     border-radius: 8px;
   }
-  .coords-bottom { left: 12px; right: 12px; bottom: 0; height: 12px; font-size: 8.5px; }
-  .coords-left, .coords-right { top: 12px; bottom: 12px; width: 12px; font-size: 8.5px; }
+  .coords-bottom { left: 11px; right: 11px; bottom: 0; height: 11px; font-size: 8.5px; }
+  .coords-left, .coords-right { top: 11px; bottom: 11px; width: 11px; font-size: 8.5px; letter-spacing: -0.04em; }
   .coords-left { left: 0; }
   .coords-right { right: 0; }
 
