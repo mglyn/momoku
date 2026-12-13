@@ -4,7 +4,8 @@
 include_guard(GLOBAL)
 
 set(MOMOKU_NNUE_ARCHITECTURES AVX512VNNI AVX512 AVX2VNNIINT8 AVX2VNNI AVX2 SSE)
-set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR WASM_SIMD WASM_SIMD_RELAXED)
+set(MOMOKU_NNUE_ARM64_ARCHITECTURES NEON_I8MM NEON_DOTPROD NEON)
+set(MOMOKU_NNUE_PORTABLE_ARCHITECTURES SCALAR WASM_SIMD WASM_SIMD_RELAXED ${MOMOKU_NNUE_ARM64_ARCHITECTURES})
 
 # One table owns CPU requirements, kernel definitions, compiler options, and backend source file.
 macro(momoku_arch isa features definitions options backend_source)
@@ -29,6 +30,22 @@ momoku_arch(AVX2VNNIINT8 "${avx2};avxvnni;avxvnniint8" "USE_AVX2;USE_VNNI;USE_VN
 momoku_arch(AVX512 "${avx512}" "USE_AVX2;USE_AVX512" "${avx512_flags}" "src/nnue/backends/backend_avx512.cpp")
 momoku_arch(AVX512VNNI "${avx512};avx512vl;avx512vnni" "USE_AVX2;USE_AVX512;USE_VNNI"
     "${avx512_flags};-mavx512vnni;-mavx512vl" "src/nnue/backends/backend_avx512.cpp")
+
+# ARM64 NEON backends (highest supported feature tier wins under native detection).
+set(MOMOKU_NEON_FEATURES "neon")
+set(MOMOKU_NEON_DEFINITIONS "NOMINMAX;USE_NEON")
+set(MOMOKU_NEON_OPTIONS "")
+set(MOMOKU_NEON_BACKEND "src/nnue/backends/backend_neon.cpp")
+
+set(MOMOKU_NEON_DOTPROD_FEATURES "neon;dotprod")
+set(MOMOKU_NEON_DOTPROD_DEFINITIONS "NOMINMAX;USE_NEON;USE_NEON_DOTPROD")
+set(MOMOKU_NEON_DOTPROD_OPTIONS "-march=armv8.2-a+dotprod")
+set(MOMOKU_NEON_DOTPROD_BACKEND "src/nnue/backends/backend_neon.cpp")
+
+set(MOMOKU_NEON_I8MM_FEATURES "neon;dotprod;i8mm")
+set(MOMOKU_NEON_I8MM_DEFINITIONS "NOMINMAX;USE_NEON;USE_NEON_DOTPROD;USE_NEON_I8MM")
+set(MOMOKU_NEON_I8MM_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
+set(MOMOKU_NEON_I8MM_BACKEND "src/nnue/backends/backend_neon.cpp")
 
 # Portable and WebAssembly backends (selected explicitly via -DMOMOKU_NNUE_ISA=...).
 set(MOMOKU_SCALAR_DEFINITIONS "NOMINMAX;MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR")
@@ -62,7 +79,7 @@ endfunction()
 
 function(momoku_cpu_architectures features output)
     set(matches "")
-    foreach(isa IN LISTS MOMOKU_NNUE_ARCHITECTURES)
+    foreach(isa IN LISTS MOMOKU_NNUE_ARCHITECTURES MOMOKU_NNUE_ARM64_ARCHITECTURES)
         set(supported TRUE)
         set(required "${MOMOKU_${isa}_FEATURES}")
         foreach(feature IN LISTS required)
@@ -87,7 +104,7 @@ function(momoku_host_features output)
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cpu_features.cpp"
         RUN_OUTPUT_VARIABLE features)
     if(NOT cpu_compile OR NOT cpu_run EQUAL 0)
-        message(FATAL_ERROR "Cannot detect native x86 CPU features; set MOMOKU_NNUE_ISA explicitly")
+        message(FATAL_ERROR "Cannot detect native CPU features; set MOMOKU_NNUE_ISA explicitly")
     endif()
     string(STRIP "${features}" features)
     string(REPLACE " " ";" features "${features}")
@@ -117,5 +134,5 @@ function(momoku_native_isa output)
         endif()
         message(STATUS "NNUE native: ${isa} unavailable with this compiler; trying next architecture")
     endforeach()
-    message(FATAL_ERROR "No supported native NNUE architecture (at least SSE4.1 is required)")
+    message(FATAL_ERROR "No supported native NNUE architecture (at least SSE4.1 on x86-64 or NEON on ARM64 is required)")
 endfunction()

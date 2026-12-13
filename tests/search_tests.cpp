@@ -1374,10 +1374,10 @@ constexpr bool matches_nnue_isa(std::string_view expected, std::string_view actu
 }
 
 void test_nnue_isa_identity() {
-	constexpr std::array<std::string_view, 6> configured{"SSE",			 "AVX2",   "AVX2VNNI",
-														 "AVX2VNNIINT8", "AVX512", "AVX512VNNI"};
-	constexpr std::array<std::string_view, 6> reported{"SSE4.1",	   "AVX2/FMA", "AVX2VNNI",
-													   "AVX2VNNIINT8", "AVX512",   "AVX512VNNI"};
+	constexpr std::array<std::string_view, 9> configured{"SSE",		   "AVX2", "AVX2VNNI",	   "AVX2VNNIINT8", "AVX512",
+														 "AVX512VNNI", "NEON", "NEON_DOTPROD", "NEON_I8MM"};
+	constexpr std::array<std::string_view, 9> reported{
+		"SSE4.1", "AVX2/FMA", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI", "NEON", "NEON_DOTPROD", "NEON_I8MM"};
 	for (size_t expected = 0; expected < configured.size(); ++expected) {
 		for (size_t actual = 0; actual < reported.size(); ++actual) {
 			const bool same = expected == actual;

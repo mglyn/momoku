@@ -22,4 +22,9 @@ expect("${avx512};avx512vl;avx512vnni;avxvnni"
 expect("${avx512};avx512vl;avx512vnni;avxvnni;avxvnniint8"
     "AVX512VNNI;AVX512;AVX2VNNIINT8;AVX2VNNI;AVX2;SSE")
 
+expect("neon" "NEON")
+expect("neon;dotprod" "NEON_DOTPROD;NEON")
+expect("neon;i8mm" "NEON") # I8MM build also uses DotProd for single-sample layers.
+expect("neon;dotprod;i8mm" "NEON_I8MM;NEON_DOTPROD;NEON")
+
 message(STATUS "NNUE architecture selection cases passed")

@@ -40,7 +40,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_CMAKE_INIT = REPO_ROOT / "scripts" / "verify-cmake-version.cmake"
 NNUE_ISA_NAMES = {"SSE": "SSE4.1", "AVX2": "AVX2/FMA", "AVX2VNNI": "AVX2VNNI",
                   "AVX2VNNIINT8": "AVX2VNNIINT8", "AVX512": "AVX512",
-                  "AVX512VNNI": "AVX512VNNI", "SCALAR": "SCALAR", "disabled": "disabled"}
+                  "AVX512VNNI": "AVX512VNNI", "NEON": "NEON",
+                  "NEON_DOTPROD": "NEON_DOTPROD", "NEON_I8MM": "NEON_I8MM",
+                  "SCALAR": "SCALAR", "disabled": "disabled"}
 OPENINGS_DIR = REPO_ROOT / "bench" / "openings"
 DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"
@@ -3981,7 +3983,9 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--allow-openings", action="store_true")
     pp.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
     pp.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
-                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
+                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI",
+                             "NEON", "NEON_DOTPROD", "NEON_I8MM", "SCALAR"),
+                    help="Declare an intentional NNUE ISA-only comparison")
     pp.set_defaults(func=cmd_pr_check)
 
     pmb = sub.add_parser("make-private-book", help="Generate maintainer-only private blind-test opening book outside repo")
@@ -4028,7 +4032,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--output", default=None)
     pr.add_argument("--base-verify-report", type=Path, help="Verification record for the exact base commit")
     pr.add_argument("--isa-comparison", nargs=2, metavar=("BASE_ISA", "CAND_ISA"),
-                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI"), help="Declare an intentional NNUE ISA-only comparison")
+                    choices=("SSE", "AVX2", "AVX2VNNI", "AVX2VNNIINT8", "AVX512", "AVX512VNNI",
+                             "NEON", "NEON_DOTPROD", "NEON_I8MM", "SCALAR"),
+                    help="Declare an intentional NNUE ISA-only comparison")
     pr.add_argument("--verify-report", type=Path, help="Candidate verification record for prebuilt binaries")
     add_draw_adjudication_args(pr)
     pr.set_defaults(func=cmd_review_pr)
