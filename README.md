@@ -6,9 +6,6 @@
 
 <p align="center">15×15 无禁手五子棋搜索引擎</p>
 
-<p align="center">
-  <strong><a href="https://mglyn.github.io/momoku">在线分析与人机对弈：https://mglyn.github.io/momoku</a></strong>
-</p>
 
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
 
@@ -55,24 +52,11 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 
 欢迎人类贡献者与 Coding Agent 参与搜索算法、NNUE 算子、时间管理、Web 界面及测试基础设施优化。
 
-### 1. 动手前先看
 - **了解架构与避坑**：先查阅 [架构与优化历史](docs/ARCHITECTURE.md) 与 [已证伪方案档案](bench/experiments.md)，避免重复验证已淘汰思路；优化方向与切入点见 [调优指南](docs/TUNING_GUIDE.md)。
 - **代码导航与构建**：模块划分见 [开发说明](docs/DEVELOPMENT.md)，Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)。
 - **Coding Agent 入口**：直接遵循 [AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，可通过零依赖 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成端到端编译、基准、SPRT 对局、审计与 PR 报告生成。
 
-### 2. PR 类型与验收门禁（Stockfish 风格）
-
-每个 PR 只验证**单一、可归因的假设**，不要把重构、参数调优与新剪枝混在同一个 PR 中：
-
-| PR 类型 | 提交前缀 | 必需验证门禁 |
-|---|---|---|
-| **棋力 / 参数提升** | `[feature]` / `[tune]` | `verify --asan` PASS → **STC** `[0, +8]` `H1_ACCEPTED` → 留出 **LTC** `[0, +8]` `H1_ACCEPTED`，附新旧 `bench` 节点与签名 |
-| **纯提速（无功能变更）** | `[perf]` | `verify --asan` PASS + `bench-ab --rounds 9`（`bench` 节点与签名严格一致，且中位 NPS 提升 `≥ +1.5%`） |
-| **重构 / 简化** | `[refactor]` | `verify --asan` PASS + 留出 LTC `simplify` `[-8, +2]` `H1_ACCEPTED`（若不改变搜索结果则验 `bench` 签名一致） |
-| **缺陷修复** | `[bugfix]` | 新增 `tests/` 回归测试 + `verify --asan` PASS（若改动搜索输出须补 `simplify` 或 `stc`） |
-| **文档 / 界面 / 工程** | `[docs]` / `[infra]` | 常规 CI 6 项检查全绿（改动 `web/` 或 WASM 建议附带 `WASM` 标签验证） |
-
-### 3. 本地验证与 CI 说明
+### 本地验证与 CI 说明
 
 ```bash
 # 1. 全量编译、单元测试、协议冒烟、确定性 bench 与 ASan/UBSan（权重通过 --nnue 或 MOMOKU_NNUE_WEIGHT 指定）
@@ -91,11 +75,6 @@ python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand
   - **`AVX`**：触发 x86-64 全 5 档 NNUE 矩阵（AVX2 / AVX2VNNI / AVX2VNNIINT8 / AVX-512 / AVX512VNNI）与 Windows INT8 编译检查；
   - **`NEON`**：触发 ARM64（Linux `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang + 原生契约）与 macOS Apple Silicon 构建测试；
   - **`WASM`**：触发全部 5 个 WebAssembly 变体的编译、SIMD 位精确测试与冒烟测试。
-
-### 4. 基本红线
-- 不削弱或删除 `tests/` 已有测试，不改动 `bench/openings/` 冻结开局库，不手改对局产物；
-- `stc_tune_256.json` 仅用于初筛与 SPSA 调参，`ltc_validate_256.json` 严格留出用于最终 LTC 验收；
-- 权重文件不入库，普通 PR 不修改 `VERSION`；PR 需经维护者复核后合入。
 
 ## 开源协议与致谢
 
