@@ -9,6 +9,20 @@
   <meta name="darkreader-lock">
   <title>Momoku · 五子棋 AI 分析与对弈</title>
   <link rel="icon" type="image/png" href="./assets/momoku.png">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("momoku-theme");
+        if (t === "light") {
+          document.documentElement.dataset.theme = "light";
+          var cs = document.querySelector('meta[name="color-scheme"]');
+          if (cs) cs.setAttribute("content", "light");
+          var tc = document.querySelector('meta[name="theme-color"]');
+          if (tc) tc.setAttribute("content", "#f3f5f8");
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./style.css">
   <!-- Enable Cross-Origin Isolation on static hosts (GitHub Pages) for multi-threaded WASM -->
   <script src="./coi-serviceworker.js"></script>
@@ -27,6 +41,9 @@
   <div class="topbar-actions">
     <button id="badge-nnue" class="status-pill pill-warn" type="button" title="查看或切换 NNUE 权重">
       <span class="dot"></span><span>经典</span>
+    </button>
+    <button id="btn-theme" class="icon-btn" type="button" title="切换浅色主题" aria-label="切换浅色主题">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
     </button>
     <button id="btn-share" class="icon-btn" type="button" title="复制局面链接" aria-label="分享局面">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
@@ -68,15 +85,9 @@
         </div>
       </div>
 
-      <!-- 15x15 Board -->
-      <div class="board-shell">
-        <div id="coords-left" class="coords-left"></div>
-        <div id="coords-right" class="coords-right"></div>
-        <div id="coords-bottom" class="coords-bottom"></div>
-        <div class="board-inner">
-          <svg id="board-svg" class="board-svg" viewBox="0 0 1500 1500" aria-hidden="true"></svg>
-          <div id="board-grid" class="board-grid" role="grid" aria-label="15x15 五子棋棋盘"></div>
-        </div>
+      <!-- 15x15 Full-Board HiDPI Canvas -->
+      <div class="board-shell" id="board-shell">
+        <canvas id="board-canvas" class="board-canvas" role="img" aria-label="15x15 五子棋棋盘"></canvas>
       </div>
 
       <!-- Contextual State Banners (hidden unless triggered) -->
@@ -326,6 +337,14 @@
       <div class="setting-row row-inline">
         <span class="setting-label">Swap1 一手交换规则</span>
         <button id="opt-swap1" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="启用 Swap1 一手交换"></button>
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">界面主题</span>
+        <div class="pill-group" id="opt-theme-group" data-opt="theme">
+          <button type="button" data-val="dark" class="on">深色</button>
+          <button type="button" data-val="light">浅色</button>
+        </div>
       </div>
     </div>
 

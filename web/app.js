@@ -232,6 +232,8 @@
     showPolicy: false,
     showTopPv: false,
     useRawCoords: false,
+    theme: "dark",
+    hoverCell: null,       // [x, y] desktop pointer hover cell on board canvas
 
     // Live analysis output for current seq
     seq: 0,
@@ -1233,7 +1235,11 @@
 
   function triggerEngineForPosition(forceAiPlay = false) {
     clearTimeout(state.aiNextTimer);
-    if (!state.engineReady) return;
+    if (!state.engineReady) {
+      clearTransientAnalysis();
+      renderAll();
+      return;
+    }
 
     state.seq += 1;
     state.searchStmIsBlack = isBlackTurn();
@@ -1401,54 +1407,180 @@
     }
   }
 
-  /* ---------- Static SVG grid + edge coordinate labels ---------- */
-  function buildBoardChrome() {
-    const svg = $("board-svg");
-    let s = "";
-    const step = 100; // 15 * 100 = 1500
-    const first = 50;
-    const last = 1450;
-    for (let i = 0; i < BOARD_SIZE; i++) {
-      const pos = first + i * step;
-      const sw = i === 0 || i === BOARD_SIZE - 1 ? 3.2 : 1.8;
-      s += `<line x1="${first}" y1="${pos}" x2="${last}" y2="${pos}" stroke="#5b3b1b" stroke-width="${sw}"/>`;
-      s += `<line x1="${pos}" y1="${first}" x2="${pos}" y2="${last}" stroke="#5b3b1b" stroke-width="${sw}"/>`;
-    }
-    // Traditional 5 star points (3,3), (11,3), (7,7), (3,11), (11,11)
-    for (const [sx, sy] of [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]]) {
-      s += `<circle cx="${first + sx * step}" cy="${first + sy * step}" r="9.5" fill="#4e3114"/>`;
-    }
-    svg.innerHTML = s;
+  /* ---------- Theme (Dark / Light) ---------- */
+  const THEME_KEY = "momoku-theme";
+  const ICON_SUN = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
+  const ICON_MOON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
 
-    const grid = $("board-grid");
-    grid.innerHTML = "";
-    for (let y = 0; y < BOARD_SIZE; y++) {
-      for (let x = 0; x < BOARD_SIZE; x++) {
-        const cell = document.createElement("div");
-        cell.className = "cell";
-        cell.dataset.x = String(x);
-        cell.dataset.y = String(y);
-        cell.addEventListener("click", () => {
-          if (state.mode === "ai-vs-ai") return;
-          if (isAiTurn(currentMoves()) && state.thinking) return;
-          playMove(x, y, false);
-        });
-        grid.appendChild(cell);
-      }
+  function applyTheme(nextTheme, persist = true) {
+    const theme = nextTheme === "light" ? "light" : "dark";
+    state.theme = theme;
+    if (theme === "light") {
+      document.documentElement.dataset.theme = "light";
+    } else {
+      delete document.documentElement.dataset.theme;
     }
-    renderCoordLabels();
+    const csMeta = document.querySelector('meta[name="color-scheme"]');
+    if (csMeta) csMeta.setAttribute("content", theme);
+    const tcMeta = document.querySelector('meta[name="theme-color"]');
+    if (tcMeta) tcMeta.setAttribute("content", theme === "light" ? "#f3f5f8" : "#1e1e1e");
+
+    const btn = $("btn-theme");
+    if (btn) {
+      btn.innerHTML = theme === "light" ? ICON_MOON : ICON_SUN;
+      const tip = theme === "light" ? "切换深色主题" : "切换浅色主题";
+      btn.title = tip;
+      btn.setAttribute("aria-label", tip);
+    }
+    const grp = $("opt-theme-group");
+    if (grp) {
+      grp.querySelectorAll("button[data-val]").forEach((b) => {
+        b.classList.toggle("on", b.dataset.val === theme);
+      });
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, theme);
+      } catch {}
+    }
+    renderBoard();
+    renderScoreChart();
+  }
+
+  function initTheme() {
+    let saved = "dark";
+    try {
+      if (localStorage.getItem(THEME_KEY) === "light") saved = "light";
+    } catch {}
+    applyTheme(saved, false);
+  }
+
+  /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
+  const CAND_TIER_COLORS = {
+    "cand-tier-best": "rgba(22, 163, 74, 0.92)",
+    "cand-tier-good": "rgba(13, 148, 136, 0.88)",
+    "cand-tier-ok": "rgba(0, 122, 204, 0.88)",
+    "cand-tier-warn": "rgba(202, 138, 4, 0.88)",
+    "cand-tier-bad": "rgba(220, 38, 38, 0.86)",
+  };
+  let cachedBoardFont = null;
+  function getBoardFont() {
+    if (!cachedBoardFont) {
+      let fam = "";
+      try {
+        fam = getComputedStyle(document.documentElement).fontFamily || "";
+      } catch {}
+      // Strip leading vendor-only tokens that Canvas 2D font shorthand may ignore on Windows/Linux
+      const cleaned = fam
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && s !== "-apple-system" && s !== "BlinkMacSystemFont")
+        .join(", ");
+      cachedBoardFont = cleaned
+        ? `system-ui, ${cleaned}`
+        : 'system-ui, "SF Pro Text", "Segoe UI", "Microsoft YaHei", sans-serif';
+    }
+    return cachedBoardFont;
+  }
+
+  function drawCenteredText(ctx, text, cx, cy) {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    const m = ctx.measureText(text);
+    const ascent = m.actualBoundingBoxAscent;
+    const descent = m.actualBoundingBoxDescent;
+    if (Number.isFinite(ascent) && Number.isFinite(descent) && ascent > 0) {
+      const dx =
+        Number.isFinite(m.actualBoundingBoxLeft) && Number.isFinite(m.actualBoundingBoxRight)
+          ? (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2
+          : 0;
+      ctx.fillText(text, cx + dx, cy + (ascent - descent) / 2);
+    } else {
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, cx, cy);
+    }
+  }
+  let boardGeom = { cssSize: 390, pad: 11, inner: 368, cell: 368 / BOARD_SIZE };
+
+  function syncBoardCanvas() {
+    const canvas = $("board-canvas");
+    if (!canvas) return null;
+    const shell = $("board-shell") || canvas.parentElement;
+    const cssSize = Math.max(240, Math.round((shell && shell.clientWidth) || canvas.clientWidth || 390));
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const targetPx = Math.round(cssSize * dpr);
+    if (canvas.width !== targetPx || canvas.height !== targetPx) {
+      canvas.width = targetPx;
+      canvas.height = targetPx;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const scale = targetPx / cssSize;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    const pad = cssSize <= 480 ? 11 : 15;
+    const inner = cssSize - pad * 2;
+    const cell = inner / BOARD_SIZE;
+    boardGeom = { cssSize, pad, inner, cell };
+    return { ctx, cssSize, pad, inner, cell, canvas };
+  }
+
+  function boardHitTest(clientX, clientY) {
+    const canvas = $("board-canvas");
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const px = ((clientX - rect.left) / rect.width) * boardGeom.cssSize;
+    const py = ((clientY - rect.top) / rect.height) * boardGeom.cssSize;
+    const x = Math.floor((px - boardGeom.pad) / boardGeom.cell);
+    const y = Math.floor((py - boardGeom.pad) / boardGeom.cell);
+    if (x < 0 || x >= BOARD_SIZE || y < 0 || y >= BOARD_SIZE) return null;
+    return [x, y];
+  }
+
+  function handleBoardTapAt(clientX, clientY) {
+    if (state.mode === "ai-vs-ai") return;
+    if (isAiTurn(currentMoves()) && state.thinking) return;
+    const xy = boardHitTest(clientX, clientY);
+    if (!xy) return;
+    playMove(xy[0], xy[1], false);
+  }
+
+  function buildBoardChrome() {
+    const canvas = $("board-canvas");
+    if (!canvas) return;
+    canvas.addEventListener("click", (e) => {
+      handleBoardTapAt(e.clientX, e.clientY);
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse") return;
+      const xy = boardHitTest(e.clientX, e.clientY);
+      const prev = state.hoverCell;
+      const changed =
+        (xy == null) !== (prev == null) ||
+        (xy && prev && (xy[0] !== prev[0] || xy[1] !== prev[1]));
+      if (changed) {
+        state.hoverCell = xy;
+        renderBoard();
+      }
+    });
+    canvas.addEventListener("pointerleave", () => {
+      if (state.hoverCell !== null) {
+        state.hoverCell = null;
+        renderBoard();
+      }
+    });
+
+    const shell = $("board-shell") || canvas.parentElement;
+    if (typeof ResizeObserver === "function" && shell) {
+      const ro = new ResizeObserver(() => renderBoard());
+      ro.observe(shell);
+    } else {
+      window.addEventListener("resize", renderBoard);
+    }
   }
 
   function renderCoordLabels() {
-    const bottom = $("coords-bottom");
-    const left = $("coords-left");
-    const right = $("coords-right");
-    const xLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : COLS[i]));
-    const yLabels = Array.from({ length: BOARD_SIZE }, (_, i) => (state.useRawCoords ? String(i) : String(BOARD_SIZE - i)));
-    const yHtml = yLabels.map((r) => `<span>${r}</span>`).join("");
-    bottom.innerHTML = xLabels.map((c) => `<span>${c}</span>`).join("");
-    left.innerHTML = yHtml;
-    right.innerHTML = yHtml;
+    renderBoard();
   }
 
   /* ---------- Rendering Board, Overlays, Eval Bar, Multi-PV, Chart, Moves ---------- */
@@ -1512,57 +1644,279 @@
       });
     }
 
-    // Hover preview stone color reflects side to move
-    $("board-grid").style.setProperty(
-      "--hover-stone",
-      isBlackTurn() ? "rgba(18, 24, 34, .48)" : "rgba(245, 248, 252, .62)"
-    );
+    const geom = syncBoardCanvas();
+    if (geom) {
+      const { ctx, cssSize, pad, cell, canvas } = geom;
+      const fontFamily = getBoardFont();
+      const isLightBoard = state.theme === "light";
+      const cxOf = (x) => pad + (x + 0.5) * cell;
+      const cyOf = (y) => pad + (y + 0.5) * cell;
 
-    const cells = $("board-grid").children;
-    for (let y = 0; y < BOARD_SIZE; y++) {
-      for (let x = 0; x < BOARD_SIZE; x++) {
-        const cell = cells[y * BOARD_SIZE + x];
-        const key = `${x},${y}`;
-        const idx = stoneAt.get(key);
-        const label = `${toStdCoord(x, y)} (${key})`;
+      // 1. Warm wooden board gradient (full-canvas bitmap resists OEM Force-Dark)
+      const woodGrad = ctx.createLinearGradient(0, 0, cssSize * 0.82, cssSize);
+      woodGrad.addColorStop(0, isLightBoard ? "#ecd7b2" : "#d4a668");
+      woodGrad.addColorStop(1, isLightBoard ? "#e0c492" : "#c29150");
+      ctx.fillStyle = woodGrad;
+      ctx.fillRect(0, 0, cssSize, cssSize);
 
-        if (idx != null) {
-          cell.className = "cell occupied";
-          const isB = idx % 2 === 0;
-          const isLast = idx === moves.length - 1;
-          const isWin = winSet.has(key);
-          cell.title = `${label} · 第 ${idx + 1} 手 (${isB ? "黑" : "白"})`;
-          cell.innerHTML = `<div class="stone ${isB ? "black" : "white"}${isLast ? " last" : ""}${isWin ? " win-stone" : ""}">${state.showNumbers ? idx + 1 : ""}</div>`;
-          continue;
-        }
+      // 2. 15x15 Grid lines
+      const firstX = cxOf(0);
+      const lastX = cxOf(BOARD_SIZE - 1);
+      const firstY = cyOf(0);
+      const lastY = cyOf(BOARD_SIZE - 1);
+      ctx.strokeStyle = isLightBoard ? "#7d5d38" : "#5b3b1b";
+      ctx.lineCap = "square";
+      for (let i = 0; i < BOARD_SIZE; i++) {
+        const isEdge = i === 0 || i === BOARD_SIZE - 1;
+        ctx.lineWidth = isEdge ? Math.max(1.2, cell * 0.04) : Math.max(0.75, cell * 0.022);
+        const px = cxOf(i);
+        const py = cyOf(i);
+        ctx.beginPath();
+        ctx.moveTo(firstX, py);
+        ctx.lineTo(lastX, py);
+        ctx.moveTo(px, firstY);
+        ctx.lineTo(px, lastY);
+        ctx.stroke();
+      }
 
-        cell.className = "cell";
-        cell.title = label;
-        let inner = "";
+      // 3. Traditional 5 star points
+      ctx.fillStyle = isLightBoard ? "#6a4c2a" : "#4e3114";
+      const starR = Math.max(2.1, cell * 0.095);
+      for (const [sx, sy] of [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]]) {
+        ctx.beginPath();
+        ctx.arc(cxOf(sx), cyOf(sy), starR, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
-        const pm = policyMap.get(key);
-        if (pm != null) {
+      // 4. Symmetric left, right, and bottom coordinate labels
+      const coordPx = cssSize <= 480 ? 8.5 : 9.5;
+      ctx.fillStyle = isLightBoard ? "rgba(52, 34, 16, 0.72)" : "rgba(24, 16, 8, 0.72)";
+      ctx.font = `500 ${coordPx}px ${fontFamily}`;
+      for (let i = 0; i < BOARD_SIZE; i++) {
+        const xTxt = state.useRawCoords ? String(i) : COLS[i];
+        const yTxt = state.useRawCoords ? String(i) : String(BOARD_SIZE - i);
+        const py = cyOf(i);
+        drawCenteredText(ctx, yTxt, pad * 0.5, py);
+        drawCenteredText(ctx, yTxt, cssSize - pad * 0.5, py);
+        drawCenteredText(ctx, xTxt, cxOf(i), cssSize - pad * 0.5);
+      }
+
+      // 5. Policy heatmap circles
+      if (policyMap.size > 0) {
+        for (const [k, pm] of policyMap.entries()) {
+          if (stoneAt.has(k)) continue;
+          const [x, y] = k.split(",").map(Number);
           const ratio = Math.min(1, pm / 500);
-          const alpha = (0.22 + ratio * 0.65).toFixed(2);
-          const inset = Math.round(28 - ratio * 18);
-          inner += `<div class="policy-dot" style="inset:${inset}%;background:rgba(139,92,246,${alpha})">${pm >= 20 ? `${Math.round(pm / 10)}%` : ""}</div>`;
+          const alpha = 0.22 + ratio * 0.65;
+          const r = cell * (0.22 + ratio * 0.22);
+          const cx = cxOf(x);
+          const cy = cyOf(y);
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(139, 92, 246, ${alpha.toFixed(2)})`;
+          ctx.fill();
+          if (pm >= 20 && !candMap.has(k) && !ghostMap.has(k)) {
+            ctx.fillStyle = "#ffffff";
+            ctx.font = `700 ${Math.max(7.5, cell * 0.27).toFixed(1)}px ${fontFamily}`;
+            drawCenteredText(ctx, `${Math.round(pm / 10)}%`, cx, cy);
+          }
         }
+      }
 
-        const cand = candMap.get(key);
-        if (cand && !ghostMap.has(key)) {
+      // 6. Desktop hover preview stone
+      const canPlayNow = !outcome && state.mode !== "ai-vs-ai" && !(isAiTurn(moves) && state.thinking);
+      let hoverTitle = "15x15 五子棋棋盘";
+      if (state.hoverCell) {
+        const [hx, hy] = state.hoverCell;
+        const hk = `${hx},${hy}`;
+        const label = `${toStdCoord(hx, hy)} (${hk})`;
+        const hIdx = stoneAt.get(hk);
+        if (hIdx != null) {
+          hoverTitle = `${label} · 第 ${hIdx + 1} 手 (${hIdx % 2 === 0 ? "黑" : "白"})`;
+          canvas.style.cursor = "default";
+        } else {
+          const hCand = candMap.get(hk);
+          hoverTitle = hCand
+            ? `${label} · 候选 #${hCand.rank} · 评分 ${hCand.score} (${cpToWinPct(hCand.score).toFixed(1)}%)`
+            : label;
+          canvas.style.cursor = canPlayNow ? "pointer" : "default";
+          if (canPlayNow && !candMap.has(hk) && !ghostMap.has(hk)) {
+            const cx = cxOf(hx);
+            const cy = cyOf(hy);
+            const hr = cell * 0.36;
+            ctx.beginPath();
+            ctx.arc(cx, cy, hr, 0, Math.PI * 2);
+            ctx.fillStyle = isBlackTurn() ? "rgba(18, 24, 34, 0.48)" : "rgba(245, 248, 252, 0.62)";
+            ctx.fill();
+            ctx.lineWidth = 1.6;
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+            ctx.stroke();
+          }
+        }
+      } else {
+        canvas.style.cursor = canPlayNow ? "pointer" : "default";
+      }
+      canvas.title = hoverTitle;
+
+      // 7. Multi-PV candidate badges (skipped where PV ghost occupies the cell)
+      if (candMap.size > 0) {
+        const badgeR = cell * (cssSize <= 480 ? 0.44 : 0.4);
+        for (const [k, cand] of candMap.entries()) {
+          if (ghostMap.has(k)) continue;
+          const [x, y] = k.split(",").map(Number);
+          const cx = cxOf(x);
+          const cy = cyOf(y);
           const tier = tierClass(cand.score, bestScore);
           const valTxt = formatScoreShort(cand.score, state.showWinMode);
           const subTxt = state.showWinMode ? formatScoreShort(cand.score, false) : `#${cand.rank}`;
-          inner += `<div class="cand-badge ${tier}${cand.rank === 1 ? " rank-1" : ""}"><span class="cb-val">${valTxt}</span><span class="cb-sub">${subTxt}</span></div>`;
-          cell.title = `${label} · 候选 #${cand.rank} · 评分 ${cand.score} (${cpToWinPct(cand.score).toFixed(1)}%)`;
+
+          ctx.save();
+          ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
+          ctx.shadowBlur = 4;
+          ctx.shadowOffsetY = 1.5;
+          ctx.beginPath();
+          ctx.arc(cx, cy, badgeR, 0, Math.PI * 2);
+          ctx.fillStyle = CAND_TIER_COLORS[tier] || CAND_TIER_COLORS["cand-tier-ok"];
+          ctx.fill();
+          ctx.restore();
+
+          if (cand.rank === 1) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, badgeR + 1.5, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(34, 197, 94, 0.45)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(cx, cy, badgeR - 0.5, 0, Math.PI * 2);
+            ctx.strokeStyle = "#fef08a";
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = "#ffffff";
+          const valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
+          const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
+          ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
+          drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
+          ctx.globalAlpha = 0.9;
+          ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
+          drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // 8. PV ghost stones with 4 symmetric quadrant blue arcs
+      if (ghostMap.size > 0) {
+        const ghostR = cell * (cssSize <= 480 ? 0.43 : 0.4);
+        const arcR = ghostR * 0.9;
+        const arcW = Math.max(1.8, ghostR * 0.16);
+        const deg = Math.PI / 180;
+        const quadrants = [
+          [18 * deg, 72 * deg],
+          [108 * deg, 162 * deg],
+          [198 * deg, 252 * deg],
+          [288 * deg, 342 * deg],
+        ];
+        for (const [k, ghost] of ghostMap.entries()) {
+          const [x, y] = k.split(",").map(Number);
+          const cx = cxOf(x);
+          const cy = cyOf(y);
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, ghostR, 0, Math.PI * 2);
+          ctx.fillStyle = ghost.isBlack ? "rgba(20, 22, 28, 0.74)" : "rgba(242, 244, 248, 0.84)";
+          ctx.fill();
+
+          ctx.strokeStyle = "#3794ff";
+          ctx.lineWidth = arcW;
+          ctx.lineCap = "round";
+          for (const [a0, a1] of quadrants) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, arcR, a0, a1);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = ghost.isBlack ? "#dceeff" : "#0e4a7b";
+          ctx.font = `700 ${Math.max(8.5, Math.min(11.5, cell * 0.32)).toFixed(1)}px ${fontFamily}`;
+          drawCenteredText(ctx, String(ghost.step), cx, cy);
+        }
+      }
+
+      // 9. Placed stones (Black & White) — exact CSS radial-gradient(farthest-corner) matte dome
+      const stoneR = cell * 0.43;
+      const lastIdx = moves.length - 1;
+      for (let i = 0; i < moves.length; i++) {
+        const [x, y] = moves[i];
+        const key = `${x},${y}`;
+        const cx = cxOf(x);
+        const cy = cyOf(y);
+        const isB = i % 2 === 0;
+        const isLast = i === lastIdx;
+        const isWin = winSet.has(key);
+
+        ctx.save();
+        if (isWin) {
+          ctx.shadowColor = "rgba(250, 204, 21, 0.72)";
+          ctx.shadowBlur = 10;
+        } else {
+          ctx.shadowColor = isB ? "rgba(0, 0, 0, 0.55)" : "rgba(0, 0, 0, 0.4)";
+          ctx.shadowBlur = 3.5;
+          ctx.shadowOffsetX = 1;
+          ctx.shadowOffsetY = 2;
         }
 
-        const ghost = ghostMap.get(key);
-        if (ghost) {
-          inner += `<div class="pv-ghost ${ghost.isBlack ? "black" : "white"}">${ghost.step}</div>`;
+        // CSS radial-gradient(circle at 33% 28% / 32% 26%) uses farthest-corner (~1.97r / 2.02r)
+        // centered on the same upper-left point, producing a smooth velvety matte stone dome.
+        const gx = isB ? cx - stoneR * 0.34 : cx - stoneR * 0.36;
+        const gy = isB ? cy - stoneR * 0.44 : cy - stoneR * 0.48;
+        const grad = ctx.createRadialGradient(gx, gy, 0, gx, gy, stoneR * (isB ? 1.97 : 2.02));
+        if (isB) {
+          grad.addColorStop(0, "#484a52");
+          grad.addColorStop(0.5, "#191a1e");
+          grad.addColorStop(1, "#09090b");
+        } else {
+          grad.addColorStop(0, "#ffffff");
+          grad.addColorStop(0.58, "#efefef");
+          grad.addColorStop(1, "#cfd3da");
         }
 
-        cell.innerHTML = inner;
+        ctx.beginPath();
+        ctx.arc(cx, cy, stoneR, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.restore();
+
+        if (!isB) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, stoneR - 0.5, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(130, 134, 142, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        if (isWin) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, stoneR + 1.2, 0, Math.PI * 2);
+          ctx.strokeStyle = "#facc15";
+          ctx.lineWidth = Math.max(2.2, cell * 0.075);
+          ctx.stroke();
+        } else if (isLast) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, stoneR + 0.9, 0, Math.PI * 2);
+          ctx.strokeStyle = "#f14c4c";
+          ctx.lineWidth = Math.max(2, cell * 0.068);
+          ctx.stroke();
+        }
+
+        if (state.showNumbers) {
+          const numStr = String(i + 1);
+          const scale = numStr.length >= 3 ? 0.31 : 0.36;
+          const fontPx = Math.max(9, Math.min(12.5, cell * scale));
+          ctx.fillStyle = isB ? "#f0f0f2" : "#161618";
+          ctx.font = `700 ${fontPx.toFixed(1)}px ${fontFamily}`;
+          drawCenteredText(ctx, numStr, cx, cy);
+        }
       }
     }
 
@@ -1806,6 +2160,7 @@
       el.innerHTML = '<div class="empty-cell">对弈模式已隐藏评分走势，点击「转分析」可复盘</div>';
       return;
     }
+    const isLight = state.theme === "light";
     const line = activeLine();
     const pts = [];
     for (let p = 0; p <= line.length; p++) {
@@ -1813,7 +2168,7 @@
       if (state.scoresByKey.has(key)) {
         const cp = state.scoresByKey.get(key);
         const y = cp / (Math.abs(cp) + 600);
-        pts.push([p, y, p % 2 === 1 ? "#4ec9b0" : "#9cdcfe"]);
+        pts.push([p, y, p % 2 === 1 ? (isLight ? "#0f7b6c" : "#4ec9b0") : (isLight ? "#388ce8" : "#9cdcfe")]);
       }
     }
 
@@ -1846,14 +2201,14 @@
       s += `<text x="${X(v)}" y="${H - 6}" text-anchor="middle">${v}</text>`;
     }
     s += `<line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}"/>`;
-    s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="#46464a" stroke-width="1.2"/>`;
+    s += `<line x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}" stroke="${isLight ? "#b8bcc6" : "#46464a"}" stroke-width="1.2"/>`;
     if (pts.length >= 2) {
-      s += `<polyline points="${pts.map((p) => `${X(p[0])},${Y(p[1])}`).join(" ")}" fill="none" stroke="#3794ff" stroke-width="2"/>`;
+      s += `<polyline points="${pts.map((p) => `${X(p[0])},${Y(p[1])}`).join(" ")}" fill="none" stroke="${isLight ? "#4b9cf5" : "#3794ff"}" stroke-width="2"/>`;
     }
     for (const p of pts) {
       s += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.8" fill="${p[2]}"/>`;
     }
-    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="#f14c4c" stroke-width="1.6"/>`;
+    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="${isLight ? "#d1242f" : "#f14c4c"}" stroke-width="1.6"/>`;
     s += "</svg>";
     el.innerHTML = s;
     el.style.cursor = "pointer";
@@ -2159,6 +2514,7 @@
       $("sheet-backdrop").classList.add("hidden");
       $("settings-sheet").classList.add("hidden");
     };
+    $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
     $("badge-nnue").onclick = () => openSheet(false);
     $("btn-open-import").onclick = () => openSheet(true);
@@ -2205,6 +2561,13 @@
           const valBtn = e.target.closest("button[data-val]");
           if (valBtn && !valBtn.disabled) {
             setMovetimeMs(Number(valBtn.dataset.val));
+          }
+          return;
+        }
+        if (opt === "theme") {
+          const valBtn = e.target.closest("button[data-val]");
+          if (valBtn && !valBtn.disabled) {
+            applyTheme(valBtn.dataset.val, true);
           }
           return;
         }
@@ -2386,7 +2749,12 @@
         lastTapEndAt = now;
         if (!isRapidTap) return;
         e.preventDefault();
-        const interactive = originEl.closest("button, .cell, tr[data-move], summary");
+        if (originEl === $("board-canvas")) {
+          const t = e.changedTouches[0];
+          handleBoardTapAt(t.clientX, t.clientY);
+          return;
+        }
+        const interactive = originEl.closest("button, tr[data-move], summary");
         if (interactive && !interactive.disabled) {
           interactive.click();
         }
@@ -2417,6 +2785,7 @@
   }
 
   /* ---------- Bootstrap ---------- */
+  initTheme();
   buildBoardChrome();
   loadFromUrlHash();
   bindEvents();
