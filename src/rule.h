@@ -105,6 +105,24 @@ struct RuleProfile {
 	SearchParams defaultParams{};
 };
 
+// SPSA-tuned default search/pruning/ordering parameters for 15x15 Standard Gomoku
+// (tuned strictly on bench/openings/stc_standard_256.json starting from Freestyle defaults).
+constexpr SearchParams makeStandardSearchParams() noexcept {
+	SearchParams p{};
+	p.nnueValueScale = 94;
+	p.razorBase = 63;
+	p.razorQuad = 10;
+	p.futilityBase = 2;
+	p.futilityTtSlope = 53;
+	p.policySelfWeight = 79;
+	p.policyOppWeight = 92;
+	p.nnuePolicyWeight = 57;
+	p.policyLmrBias = 484;
+	p.policyLmrScale = 236;
+	p.policyLmrMax = 534;
+	return p;
+}
+
 inline constexpr std::array<RuleProfile, RULE_NB> RULE_PROFILES{{
 	{
 		Rule::Freestyle,
@@ -122,7 +140,7 @@ inline constexpr std::array<RuleProfile, RULE_NB> RULE_PROFILES{{
 		true,
 		true,
 		0x8c7f3b5a1e6d2409ULL,
-		SearchParams{},
+		makeStandardSearchParams(),
 	},
 	{
 		Rule::Renju,
@@ -155,6 +173,26 @@ static_assert(
 		return true;
 	}(),
 	"Freestyle RuleProfile defaults must match TuneParamDesc::defaultValue");
+
+// Ensure every RuleProfile's default parameters stay within declared [minValue, maxValue] bounds.
+static_assert(
+	[]() constexpr {
+		for (const auto& profile : RULE_PROFILES) {
+			const SearchParams& defaults = profile.defaultParams;
+			for (const auto& desc : TUNE_PARAM_DESCS) {
+				const int v = defaults.*(desc.field);
+				if (v < desc.minValue || v > desc.maxValue)
+					return false;
+			}
+			for (const auto& desc : EXTRA_TUNE_PARAM_DESCS) {
+				const int v = defaults.*(desc.field);
+				if (v < desc.minValue || v > desc.maxValue)
+					return false;
+			}
+		}
+		return true;
+	}(),
+	"All RuleProfile defaults must stay within TuneParamDesc [minValue, maxValue]");
 
 // Resolve effective SearchParams for a rule profile, preserving any explicitly
 // overridden parameter while letting all non-overridden fields inherit the rule's defaults.

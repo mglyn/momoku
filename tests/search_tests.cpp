@@ -2399,17 +2399,30 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(engine.set_rule(Rule::Standard, error) && error.empty(), "setting Standard rule must succeed");
 	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
 		  "switching to Standard must preserve explicit parameter overrides");
+	check(engine.get_options()["NNUEValueScale"] == st.defaultParams.nnueValueScale &&
+			  engine.get_options()["FutilityBase"] == st.defaultParams.futilityBase &&
+			  engine.get_options()["NNUEPolicyWeight"] == st.defaultParams.nnuePolicyWeight,
+		  "switching to Standard must apply Standard defaultParams to non-overridden options");
 	check(engine.set_rule(Rule::Renju, error) && error.empty(), "setting Renju rule must succeed");
 	check(engine.rule() == Rule::Renju && engine.get_options()["RazorBase"] == 77,
 		  "switching to Renju must preserve explicit parameter overrides");
 	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "switching back to Freestyle must succeed");
-	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
-		  "switching back to Freestyle must preserve explicit parameter overrides");
+	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77 &&
+			  engine.get_options()["NNUEValueScale"] == fs.defaultParams.nnueValueScale &&
+			  engine.get_options()["FutilityBase"] == fs.defaultParams.futilityBase,
+		  "switching back to Freestyle must restore Freestyle defaults while preserving explicit overrides");
 
 	engine.clear_tune_param_overrides();
 	check(!engine.has_tune_param_override("RazorBase"), "clear_tune_param_overrides must clear override set");
 	check(engine.get_options()["RazorBase"] == fs.defaultParams.razorBase,
 		  "clear_tune_param_overrides must restore active rule defaults");
+	check(engine.set_rule(Rule::Standard, error) && error.empty(),
+		  "switching to Standard without overrides must succeed");
+	check(engine.get_options()["RazorBase"] == st.defaultParams.razorBase &&
+			  engine.get_options()["FutilityTtSlope"] == st.defaultParams.futilityTtSlope &&
+			  engine.get_options()["PolicyLmrMax"] == st.defaultParams.policyLmrMax,
+		  "unoverridden Standard switch must load all tuned Standard defaults");
+	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "restoring Freestyle rule must succeed");
 
 	// NNUE dual-slot validation without requiring external weight files.
 	check(!Nnue::loadPair("<internal>", "nonexistent-white.bin.lz4", error, Rule::Freestyle),
