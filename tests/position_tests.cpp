@@ -1950,6 +1950,56 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(hasRoot(Square(10, 7)) && !hasRoot(Square(8, 8)),
 				  "P1-04 R3: genRootMove must restrict White to defending masked TH4 (10,7), excluding (8,8)");
 		}
+
+		// 5h. P1-05 (R4): Black's true 4x4 forbidden square (6,7) is White's SOLE common defence
+		// simultaneously eliminating Black's two legal open-fours (10,7) and (6,11).
+		{
+			Position pCommon(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : {Square(7, 7), Square(7, 6), Square(8, 7), Square(0, 2), Square(9, 7), Square(2, 0),
+							  Square(6, 8), Square(14, 14), Square(6, 9), Square(14, 12), Square(6, 10)}) {
+				pCommon.make_move(sq);
+			}
+			check(pCommon.side_to_move() == P2 && pCommon.isForbidden(Square(6, 7)) &&
+					  pCommon.isLegalMove(Square(6, 7)) && pCommon.effectiveTH4Count(P1) == 2,
+				  "P1-05 R4 fixture must leave White facing 2 legal Black TH4s with forbidden common defence (6,7)");
+			const std::vector<Square> rootDefs = genRootMove(pCommon);
+			check(std::find(rootDefs.begin(), rootDefs.end(), Square(6, 7)) != rootDefs.end(),
+				  "P1-05 R4: White genRootMove must retain Black-forbidden common defence (6,7)");
+			MovePicker mp(P_main, pCommon, nullptr, nullptr, Square::NONE);
+			std::vector<Square> picked;
+			for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+				picked.push_back(m);
+			check(std::find(picked.begin(), picked.end(), Square(6, 7)) != picked.end(),
+				  "P1-05 R4: White MovePicker must retain Black-forbidden common defence (6,7)");
+			pCommon.make_move(Square(6, 7));
+			check(pCommon.effectiveTH4Count(P1) == 0,
+				  "P1-05 R4: White occupying (6,7) must eliminate both Black open-four attacks");
+		}
+
+		// 5i. P1-02 (R4): Black's post-attack counter-four at (7,6) has sole F5 (8,5), where White
+		// blocks AND creates a single blocked-four whose sole F5 (4,5) is a Black 3x3 forbidden move.
+		// Counter-four does NOT neutralize White's (7,5) T4H3, so Black must defend (not play (8,7)/(6,9)).
+		{
+			Position pForbidKill(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq :
+				 {Square(7, 7), Square(7, 2), Square(6, 7), Square(7, 3), Square(5, 8),	 Square(7, 4), Square(4, 9),
+				  Square(6, 5), Square(7, 1), Square(5, 5), Square(7, 8), Square(3, 10), Square(7, 9), Square(7, 10),
+				  Square(2, 7), Square(0, 0), Square(5, 4), Square(2, 0), Square(9, 5),	 Square(0, 14)}) {
+				pForbidKill.make_move(sq);
+			}
+			check(pForbidKill.side_to_move() == P1 && pForbidKill.type(P2, Square(7, 5)) == T4H3 &&
+					  pForbidKill.isForbidden(Square(7, 6)),
+				  "P1-02 R4 fixture must have White T4H3 at (7,5) and pre-attack forbidden Black (7,6)");
+			check(!pForbidKill.renjuCounterFourNeutralizesT4H3(P2, Square(7, 5), Square(7, 6)),
+				  "P1-02 R4: counter-four at (7,6) refuted by White single-four forbidden-point kill at (4,5) must not "
+				  "neutralize T4H3");
+			const std::vector<Square> defs = genT4H3Defence(pForbidKill);
+			const auto hasDef = [&](Square target) {
+				return std::find(defs.begin(), defs.end(), target) != defs.end();
+			};
+			check(!defs.empty() && hasDef(Square(7, 5)) && !hasDef(Square(8, 7)) && !hasDef(Square(6, 9)),
+				  "P1-02 R4: genT4H3Defence must preserve (7,5) defence and exclude blunders (8,7) and (6,9)");
+		}
 	}
 
 	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.

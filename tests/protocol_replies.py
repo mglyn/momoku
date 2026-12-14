@@ -469,12 +469,12 @@ def check_hugepages_regressions(engine, weight):
                 raise AssertionError(f"expected active NNUE baseline policy, got {baseline_policy!r}")
 
             bench_cases = [
-                ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing_uci}", "bench failed to load NNUE: Cannot open"),
-                ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}", "bench failed to load NNUE:"),
+                ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing_uci}", f"bench failed to load NNUE: Cannot open NNUE weights: {missing_uci}"),
+                ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}", "bench failed to load NNUE: Mix9SVQ weights do not support rule 'standard'"),
                 ("classical-internal", "bench --depth 1 --rule standard --nnue <internal>", "Rule                : standard"),
                 ("no-nnue-mismatch", "bench --depth 1 --rule standard", "bench: loaded NNUE weight does not support rule 'standard'"),
-                ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing_uci} --nnue-white {missing_uci}", "bench failed to load NNUE pair: Cannot open"),
-                ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}", "bench failed to load NNUE pair:"),
+                ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing_uci} --nnue-white {missing_uci}", f"bench failed to load NNUE pair: Cannot open NNUE weights: {missing_uci}"),
+                ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}", "bench failed to load NNUE pair: Mix9SVQ weights do not support rule 'renju'"),
                 ("renju-classical-internal", "bench --depth 1 --rule renju --nnue <internal>", "Rule                : renju"),
                 ("renju-internal-pair", "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>", "Rule                : renju"),
             ]
@@ -629,9 +629,9 @@ def check_renju_bench_cli(engine):
         if uci_res.returncode != 0:
             raise AssertionError(f"interactive renju dual-weight bench session failed: rc={uci_res.returncode}, err={uci_res.stderr!r}")
         for expected_diag in (
-            "both --nnue-black and --nnue-white must be specified together",
-            "Both black and white NNUE weight paths must be specified",
-            "bench failed to load NNUE pair",
+            "bench: both --nnue-black and --nnue-white must be specified together",
+            "bench failed to load NNUE pair: Both black and white NNUE weight paths must be specified",
+            f"bench failed to load NNUE pair: Cannot open NNUE weights: {uci_missing_b}",
             "Rule                : renju",
         ):
             if expected_diag not in uci_res.stderr:

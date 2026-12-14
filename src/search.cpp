@@ -382,7 +382,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		if (pos.effectiveTH4Count(us) > 0)
 			return pos.hasEffectiveTH4(us, sq);
 		if (pos.effectiveTH4Count(op) > 0)
-			return pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasLegalFourOrHigherThreat(op, sq);
+			return pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq);
 		return true;
 	};
 

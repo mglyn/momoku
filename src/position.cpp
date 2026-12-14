@@ -1021,6 +1021,34 @@ bool Position::renjuCounterFourActiveAfterAttack(Piece attacker, Square b4Square
 		attackerWinSq = soleF5;
 		return false;
 	}
+	// Under Rule::Renju, White blocking Black's sole F5 square can also create a single
+	// blocked-four whose sole five-completing square is a Renju forbidden move for Black
+	// (immediate mate_in(1) since Black has no other T5 square after `soleF5` is blocked).
+	if (attacker == P2 && hasFourOrHigherThreat(P2, soleF5)) {
+		RenjuStoneProbe counterBlockProbe(*this, soleF5, P2);
+		Square wF5 = Square::NONE;
+		int wF5Count = 0;
+		for (int d = 0; d < 4 && wF5Count < 2; ++d) {
+			const int step = Direction4[d];
+			for (int k = -4; k <= 4; ++k) {
+				if (k == 0)
+					continue;
+				Square sq{soleF5._sq + k * step};
+				if (notin(sq) || content[sq] != Empty)
+					continue;
+				if (type(P2, sq) == T5 && sq != wF5) {
+					wF5 = sq;
+					++wF5Count;
+					if (wF5Count >= 2)
+						break;
+				}
+			}
+		}
+		if (wF5Count >= 2 || (wF5Count == 1 && isForbidden(wF5))) {
+			attackerWinSq = soleF5;
+			return false;
+		}
+	}
 	return true;
 }
 
