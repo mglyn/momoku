@@ -311,11 +311,13 @@ class Position {
 	// or invalidating every valid F3 direction whose follow-up relied on a masked Flex4).
 	int collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Square, const int f3Dirs[4], int f3Count,
 											   bool isMaskedAttack, bool checkMaskedFlex4, Square out[MAX_MOVE]) const;
-	// Collect legal Renju Black preparatory moves `bSq` that neutralize a White T4H3 (`attack`,
-	// `b4Square`) by activating Black's counter-four at `b4Square` (e.g. clearing a 4x4/3x3
-	// forbidden move at `b4Square` via overline/pattern change, or neutralizing White's
-	// counter-four refutation at Black's sole F5 square).
-	int collectRenjuBlackCounterUnforbidDefences(Square attack, Square b4Square, Square out[MAX_MOVE]) const;
+	// Collect legal preparatory moves `prepSq` by defender (~opponent) that neutralize an
+	// opponent T4H3 (`attack`, `b4Square`) by activating or un-refuting the defender's
+	// counter-four at `b4Square` (e.g. Black clearing a 4x4/3x3 forbidden move at `b4Square`,
+	// Black breaking a forbidden-point kill refutation, or White weakening Black's refutation
+	// TH4 at `soleF5` into a non-winning single four).
+	int collectRenjuCounterActivationDefences(Piece opponent, Square attack, Square b4Square,
+											  Square out[MAX_MOVE]) const;
 	// True iff under Rule::Renju, after `attacker` plays `attack`, the defender (~attacker)
 	// can legally reply at `b4Square` with a counter-four that actually steals sente (i.e.
 	// is not immediately refuted by `attacker` forming a legal T5/TH4 on the sole F5 square).
