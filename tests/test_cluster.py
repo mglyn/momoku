@@ -3658,7 +3658,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                     "POST",
                     {
                         "kind": kind,
-                        "rule": "renju",
+                        "rule": "caro",
                         "mode": "movetime",
                         "openings": str(self.book),
                         "max_pairs": 2,
@@ -3778,7 +3778,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(cl_chk["job"]["job_id"], "sprt-std-nnue")
         t_chk = cl_chk["tasks"][0]
-        for bad_rule in (None, "freestyle", "renju"):
+        for bad_rule in (None, "freestyle", "renju", "caro"):
             rec = make_git_result(
                 t_chk["task_idx"],
                 t_chk["lease_epoch"],
@@ -4424,7 +4424,9 @@ const runCase = async (job, moves) => {
   if (dup.copied.length !== 0 || dup.alerts.length !== 1) throw new Error('dup moves not blocked');
   const badCoord = await runCase({ rule: 'standard' }, ['7,7\nquit']);
   if (badCoord.copied.length !== 0 || badCoord.alerts.length !== 1) throw new Error('bad coord not blocked');
-  const badRule = await runCase({ rule: 'renju' }, ['7,7', '8,8']);
+  const okRenju = await runCase({ rule: 'renju' }, ['7,7', '8,8']);
+  if (okRenju.copied[0] !== 'setoption name Rule value renju\nposition startpos moves 7,7 8,8') throw new Error('bad renju copy: ' + okRenju.copied[0]);
+  const badRule = await runCase({ rule: 'caro' }, ['7,7', '8,8']);
   if (badRule.copied.length !== 0 || badRule.alerts.length !== 1) throw new Error('unknown rule not blocked');
   console.log('DASHBOARD_JS_OK');
 })().catch(e => { console.error(e); process.exit(1); });
@@ -4609,6 +4611,190 @@ const runCase = async (job, moves) => {
                 )
             finally:
                 ph_store.close()
+
+    def test_renju_rule_dual_weight_capability_gating_and_e2e(self) -> None:
+        # 1. /api/health advertises 'renju_rule' alongside 'standard_rule'.
+        health = mc.http_json(self.url, "/api/health", "GET", None, self.token)
+        self.assertIn("standard_rule", health["capabilities"])
+        self.assertIn("renju_rule", health["capabilities"])
+
+        # 2. normalize_job_nnue_pins & verify_reported_nnue_identity enforce dual-weight invariants.
+        sha_b = "1" * 64
+        sha_w = "2" * 64
+        sha_s = "3" * 64
+        self.assertEqual(mc.normalize_job_nnue_pins(True, None, sha_b, sha_w), (None, sha_b, sha_w))
+        for bad_args in (
+            (False, None, sha_b, sha_w),
+            (True, sha_s, sha_b, sha_w),
+            (True, None, sha_b, None),
+            (True, None, None, sha_w),
+            (True, None, "not-a-sha", sha_w),
+        ):
+            with self.assertRaises(ValueError):
+                mc.normalize_job_nnue_pins(*bad_args)
+
+        mc.verify_reported_nnue_identity(
+            use_nnue=True,
+            required_sha256=None,
+            required_black_sha256=sha_b,
+            required_white_sha256=sha_w,
+            base_mode="nnue",
+            base_sha256=None,
+            base_black_sha256=sha_b,
+            base_white_sha256=sha_w,
+            cand_mode="nnue",
+            cand_sha256=None,
+            cand_black_sha256=sha_b,
+            cand_white_sha256=sha_w,
+            context="dual-ok",
+        )
+        # Swapped black/white, stray single sha, or base!=cand MUST fail!
+        for bad_kwargs in (
+            {"base_black_sha256": sha_w, "base_white_sha256": sha_b, "cand_black_sha256": sha_w, "cand_white_sha256": sha_b},
+            {"base_sha256": sha_s, "base_black_sha256": sha_b, "base_white_sha256": sha_w, "cand_black_sha256": sha_b, "cand_white_sha256": sha_w},
+            {"base_black_sha256": sha_b, "base_white_sha256": sha_w, "cand_black_sha256": sha_b, "cand_white_sha256": sha_s},
+        ):
+            with self.assertRaises(ValueError):
+                mc.verify_reported_nnue_identity(
+                    use_nnue=True,
+                    required_sha256=None,
+                    required_black_sha256=sha_b,
+                    required_white_sha256=sha_w,
+                    base_mode="nnue",
+                    base_sha256=bad_kwargs.get("base_sha256"),
+                    base_black_sha256=bad_kwargs["base_black_sha256"],
+                    base_white_sha256=bad_kwargs["base_white_sha256"],
+                    cand_mode="nnue",
+                    cand_sha256=None,
+                    cand_black_sha256=bad_kwargs["cand_black_sha256"],
+                    cand_white_sha256=bad_kwargs["cand_white_sha256"],
+                    context="dual-bad",
+                )
+
+        # 3. ensure_coordinator_supports_rule blocks Renju & dual-weight submissions against a Standard-only Coordinator!
+        renju_book = self.tmp_path / "renju_cluster_book.json"
+        renju_book.write_text(
+            json.dumps({"rule": "renju", "openings": [{"id": "rj-0", "moves": ["7,7", "7,8", "8,8"]}]}),
+            encoding="utf-8",
+        )
+        wb = self.tmp_path / "renju_b.bin.lz4"
+        ww = self.tmp_path / "renju_w.bin.lz4"
+        wb.write_bytes(b"cluster-renju-black")
+        ww.write_bytes(b"cluster-renju-white")
+        wb_sha = mt.sha256_file(wb).lower()
+        ww_sha = mt.sha256_file(ww).lower()
+
+        orig_http = mc.http_json
+        post_calls: list[str] = []
+
+        def std_only_coord(server, path, method="GET", payload=None, token=None, timeout=30.0):
+            if path == "/api/health":
+                return {"ok": True, "protocol_version": 2, "capabilities": ["standard_rule"]}
+            if method == "POST":
+                post_calls.append(path)
+            return orig_http(server, path, method, payload, token, timeout)
+
+        mc.http_json = std_only_coord  # type: ignore[assignment]
+        try:
+            rj_cli = mc.build_parser().parse_args([
+                "submit-sprt", "--server", self.url, "--token", self.token,
+                "--repo", str(mc.REPO_ROOT), "--rule", "renju",
+                "--nnue-black", str(wb), "--nnue-white", str(ww),
+                "--base-ref", COMMIT_A, "--cand-ref", COMMIT_B,
+                "--openings", str(renju_book), "--mode", "movetime", "--max-pairs", "1",
+            ])
+            with self.assertRaisesRegex(RuntimeError, "renju_rule"):
+                mc.cmd_submit_sprt(rj_cli)
+            self.assertEqual(post_calls, [])
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+
+        # 4. Create dual-weight Renju SPRT job; verify Standard-only worker & partial-weight worker CANNOT claim it,
+        #    while a Renju-capable worker with BOTH weights CAN claim it, execute it, and pass Coordinator verification.
+        jid = self.store.create_sprt_job({
+            "job_id": "sprt-renju-dual",
+            "name": "Renju Dual NNUE SPRT",
+            "rule": "renju",
+            "base_ref": COMMIT_A,
+            "cand_ref": COMMIT_B,
+            "mode": "movetime",
+            "movetime": 50,
+            "openings": str(renju_book),
+            "max_pairs": 1,
+            "min_pairs": 1,
+            "no_nnue": False,
+            "nnue_black_sha256": wb_sha,
+            "nnue_white_sha256": ww_sha,
+        })["job_id"]
+
+        # Re-open DB to verify startup migration does NOT invalidate valid dual-weight jobs!
+        reopened = mc.ClusterStore(self.store.db_path, repo_dir=mc.REPO_ROOT)
+        try:
+            self.assertEqual(reopened.get_job_detail(jid)["status"], "queued")
+        finally:
+            reopened.close()
+
+        # Standard-only worker (lacking 'renju_rule') MUST NOT claim the Renju job.
+        cl_std_only = self.store.claim_tasks(
+            "w-std-only", max_tasks=1, max_threads=1, has_nnue=True,
+            nnue_sha256s=[wb_sha, ww_sha], worker_capabilities=["draw_grace", "standard_rule"],
+        )
+        self.assertIsNone(cl_std_only["job"])
+
+        # Renju worker with ONLY black weight (missing white) MUST NOT claim the dual-weight job.
+        cl_half = self.store.claim_tasks(
+            "w-half", max_tasks=1, max_threads=1, has_nnue=True,
+            nnue_sha256s=[wb_sha], worker_capabilities=list(mc.WORKER_CAPABILITIES),
+        )
+        self.assertIsNone(cl_half["job"])
+
+        # End-to-end ClusterWorker run with `--nnue-black` + `--nnue-white`!
+        seen_play_calls: list[dict] = []
+
+        def fake_play_pair(**kwargs):
+            seen_play_calls.append(dict(kwargs))
+            op = kwargs["opening"]
+            g_nlm = {
+                "winner": "white", "end": "no_legal_moves", "forfeit": None,
+                "plies": len(op["moves"]) + 1, "opening_plies": len(op["moves"]),
+                "moves": list(op["moves"]) + ["14,7"],
+                "search": [{"depth": 6, "score": 31999, "bound": None, "nodes": 50, "ms": 2.0}],
+            }
+            return {
+                "pair_idx": kwargs["pair_idx"], "opening_id": op["id"], "opening_moves": op["moves"],
+                "game_cand_black": g_nlm, "game_cand_white": g_nlm,
+                "cand_wins": 1, "draws": 0, "cand_losses": 1, "pair_bin": 2,
+            }
+
+        w_args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--name", "renju-node", "--worker-id", "w-renju-e2e",
+            "--work-dir", str(self.tmp_path / "w_renju_work"),
+            "--nnue-black", str(wb), "--nnue-white", str(ww),
+            "--max-threads", "1", "--slots", "1", "--poll", "0.05", "--max-loops", "1",
+        ])
+        worker = mc.ClusterWorker(w_args)
+        dummy_bin = self.tmp_path / "dummy_renju_bin"
+        dummy_bin.write_bytes(b"renju-bin")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+        orig_play = mt.play_opening_pair
+        mt.play_opening_pair = fake_play_pair  # type: ignore[assignment]
+        worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        self.assertEqual(len(seen_play_calls), 1)
+        self.assertEqual(seen_play_calls[0]["rule"], "renju")
+        self.assertEqual(seen_play_calls[0]["base_opts"]["Rule"], "renju")
+        self.assertIn("NNUEBlackFile", seen_play_calls[0]["base_opts"])
+        self.assertIn("NNUEWhiteFile", seen_play_calls[0]["base_opts"])
+        self.assertNotIn("NNUEFile", seen_play_calls[0]["base_opts"])
+        det = self.store.get_job_detail(jid)
+        self.assertEqual(det["rule"], "renju")
+        self.assertEqual(det["done_tasks"], 1)
+        self.assertNotEqual(det["status"], "INVALID", det)
 
 
 if __name__ == "__main__":

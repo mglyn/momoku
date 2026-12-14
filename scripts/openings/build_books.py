@@ -34,10 +34,16 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import momoku_tune as _mt  # noqa: E402
 
 try:
     import tomllib
@@ -56,8 +62,8 @@ CENTER = 7
 MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 EVAL_RE = re.compile(r"Eval (-?\d+)")
 MATE_THRESHOLD = 20000
-SUPPORTED_RULES = ("freestyle", "standard")
-RULE_TO_RAPFI_ID = {"freestyle": 0, "standard": 1}
+SUPPORTED_RULES = ("freestyle", "standard", "renju")
+RULE_TO_RAPFI_ID = {"freestyle": 0, "standard": 1, "renju": 4}
 
 Moves = list[tuple[int, int]]
 
@@ -89,16 +95,10 @@ def has_win(moves: Moves, rule: str = "freestyle") -> bool:
     eff_rule = normalize_rule(rule)
     owner: dict[tuple[int, int], int] = {}
     for i, (x, y) in enumerate(moves):
-        owner[(x, y)] = i % 2
-        for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
-            count = 1
-            for s in (-1, 1):
-                xx, yy = x + dx * s, y + dy * s
-                while owner.get((xx, yy)) == i % 2:
-                    count += 1
-                    xx, yy = xx + dx * s, yy + dy * s
-            if count == 5 if eff_rule == "standard" else count >= 5:
-                return True
+        color = i % 2
+        owner[(x, y)] = color
+        if _mt._forms_win(owner, x, y, color, eff_rule):
+            return True
     return False
 
 
@@ -107,12 +107,20 @@ def has_five(moves: Moves) -> bool:
 
 
 def valid(moves: Moves, rule: str = "freestyle") -> bool:
-    return (
-        0 < len(moves) < N * N
-        and len(set(moves)) == len(moves)
-        and all(0 <= x < N and 0 <= y < N for x, y in moves)
-        and not has_win(moves, rule)
-    )
+    eff_rule = normalize_rule(rule)
+    if not (0 < len(moves) < N * N and len(set(moves)) == len(moves) and all(0 <= x < N and 0 <= y < N for x, y in moves)):
+        return False
+    owner: dict[tuple[int, int], int] = {}
+    for i, (x, y) in enumerate(moves):
+        color = i % 2
+        if eff_rule == "renju" and color == 0 and _mt.is_renju_forbidden(owner, x, y):
+            return False
+        owner[(x, y)] = color
+        if _mt._forms_win(owner, x, y, color, eff_rule):
+            return False
+    if eff_rule == "renju" and len(moves) % 2 == 0 and not _mt.has_renju_black_legal_move(owner):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +654,7 @@ def eval_passes(ev: list[int | None] | None, window: int, drift: int) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rule", choices=SUPPORTED_RULES, default="freestyle", help="Game rule (freestyle or standard)")
+    ap.add_argument("--rule", choices=SUPPORTED_RULES, default="freestyle", help="Game rule (freestyle, standard, or renju)")
     ap.add_argument("--rapfi", type=Path, default=DEFAULT_RAPFI)
     ap.add_argument("--rapfi-dir", type=Path, default=DEFAULT_RAPFI_DIR)
     ap.add_argument("--workers", type=int, default=48)

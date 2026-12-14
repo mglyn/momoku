@@ -1020,26 +1020,30 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertIn("grace to 180", mt.format_draw_adjudication(mt.DEFAULT_DRAW_ADJUDICATION))
 
     def test_multi_rule_validation_match_spsa_and_audit(self):
-        # 1. Rule normalization & option validators accept freestyle/standard and reject unsupported/mismatched rules.
+        # 1. Rule normalization & option validators accept freestyle/standard/renju and reject unsupported/mismatched rules.
         self.assertEqual(mt.normalize_rule(None), "freestyle")
         self.assertEqual(mt.normalize_rule("Standard"), "standard")
-        for bad_rule in ("renju", "", "unknown"):
+        self.assertEqual(mt.normalize_rule("Renju"), "renju")
+        for bad_rule in ("caro", "", "unknown"):
             with self.subTest(bad_rule=bad_rule), self.assertRaisesRegex(ValueError, "unsupported rule"):
                 mt.normalize_rule(bad_rule)
 
         for ok in ({}, {"Rule": "freestyle"}, {"rule": "FREESTYLE"}):
             mt.validate_options_for_rule(ok, "freestyle", "test")
         mt.validate_options_for_rule({"Rule": "standard"}, "standard", "test", require_explicit_non_freestyle=True)
+        mt.validate_options_for_rule({"Rule": "renju"}, "renju", "test", require_explicit_non_freestyle=True)
         with self.assertRaisesRegex(ValueError, "missing explicit Rule='standard'"):
             mt.validate_options_for_rule({}, "standard", "test", require_explicit_non_freestyle=True)
+        with self.assertRaisesRegex(ValueError, "missing explicit Rule='renju'"):
+            mt.validate_options_for_rule({}, "renju", "test", require_explicit_non_freestyle=True)
         with self.assertRaisesRegex(ValueError, "duplicate UCI option 'rule'"):
             mt.validate_options_for_rule({"Rule": "standard", "rule": "standard"}, "standard", "test")
-        for bad in ({"Rule": "standard"}, {"rule": "standard"}):
+        for bad in ({"Rule": "standard"}, {"rule": "standard"}, {"Rule": "renju"}):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "does not match freestyle adjudicator"):
                 mt.validate_options_for_rule(bad, "freestyle", "test")
         with self.assertRaisesRegex(ValueError, "does not match standard adjudicator"):
             mt.validate_options_for_rule({"Rule": "freestyle"}, "standard", "test")
-        for bad in ({"RULE": "renju"}, {"Rule": ""}):
+        for bad in ({"RULE": "caro"}, {"Rule": ""}):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unsupported rule"):
                 mt.validate_options_for_rule(bad, "freestyle", "test")
 
@@ -1214,7 +1218,8 @@ class MatchIntegrityTests(unittest.TestCase):
             ("base_opt_mismatch", {"rule": "freestyle", "base_options": {"Threads": 1, "Rule": "standard"}, "cand_options": {"Threads": 1}}),
             ("cand_opt_mismatch", {"rule": "freestyle", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1, "rule": "standard"}}),
             ("std_missing_opt", {"rule": "standard", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
-            ("unsupported_renju", {"rule": "renju", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
+            ("renju_missing_opt", {"rule": "renju", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
+            ("unsupported_caro", {"rule": "caro", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
         ):
             audit_dir = self.root / f"audit_rule_reject_{label}"
             audit_dir.mkdir()
@@ -2195,3 +2200,180 @@ console.log('REPORT_TPL_OK');
         self.assertTrue(seen_priv_opts)
         self.assertNotIn("NNUEFile", seen_priv_opts[0])
         self.assertEqual(seen_priv_opts[0].get("Rule"), "standard")
+
+    def test_renju_dual_weight_match_audit_spsa_and_pr_check(self):
+        # 1. UciEngine.configure orders Rule BEFORE NNUEBlackFile/NNUEWhiteFile BEFORE other options.
+        sent_cmds: list[str] = []
+
+        class RecordingUci(mt.UciEngine):
+            def __init__(self):
+                pass
+
+            def send(self, command: str) -> None:
+                sent_cmds.append(command)
+
+            def wait(self, prefix: str, allow_info_string: bool = False) -> list[str]:
+                return [prefix]
+
+        rec_uci = RecordingUci()
+        rec_uci.configure({
+            "Threads": 1,
+            "NNUEWhiteFile": "/w.lz4",
+            "Hash": 32,
+            "NNUEBlackFile": "/b.lz4",
+            "Rule": "renju",
+        })
+        opt_cmds = [c for c in sent_cmds if c.startswith("setoption name ")]
+        rule_idx = next(i for i, c in enumerate(opt_cmds) if "name Rule value renju" in c)
+        b_idx = next(i for i, c in enumerate(opt_cmds) if "name NNUEBlackFile value /b.lz4" in c)
+        w_idx = next(i for i, c in enumerate(opt_cmds) if "name NNUEWhiteFile value /w.lz4" in c)
+        t_idx = next(i for i, c in enumerate(opt_cmds) if "name Threads value 1" in c)
+        self.assertLess(rule_idx, b_idx)
+        self.assertLess(rule_idx, w_idx)
+        self.assertLess(b_idx, t_idx)
+        self.assertLess(w_idx, t_idx)
+
+        # 2. Fake dual-weight Renju match + audit_match_dir + report.html + tamper rejection.
+        renju_book = self.root / "renju_book.json"
+        renju_book.write_text(
+            json.dumps({
+                "rule": "renju",
+                "openings": [
+                    {"id": "rj-1", "moves": ["7,7", "7,8", "8,8"]},
+                    {"id": "rj-2", "moves": ["7,7", "8,8", "6,7"]},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        bw = self.root / "renju_b.bin.lz4"
+        ww = self.root / "renju_w.bin.lz4"
+        bw.write_bytes(b"renju-black-net")
+        ww.write_bytes(b"renju-white-net")
+        eng = self.root / "fake_renju_eng"
+        eng.write_bytes(b"fake-bin")
+
+        seen_configure: list[dict] = []
+
+        class FakeRenjuUci:
+            def __init__(self, binary, timeout=60.0):
+                self.received_at = 0.0
+                self.moves: list[str] = []
+
+            def configure(self, options):
+                seen_configure.append(dict(options))
+
+            def send(self, command: str) -> None:
+                if command.startswith("position startpos moves "):
+                    self.moves = command.split("moves ", 1)[1].split()
+                elif command == "position startpos":
+                    self.moves = []
+
+            def wait(self, prefix: str, allow_info_string: bool = False) -> list[str]:
+                self.received_at = mt.time.monotonic()
+                if prefix == "bestmove ":
+                    # Deterministic legal Black 5-in-a-row along row 0 / White along row 14.
+                    side = len(self.moves) % 2
+                    row = 0 if side == 0 else 14
+                    used = set(self.moves)
+                    for x in range(15):
+                        mv = f"{x},{row}"
+                        if mv not in used:
+                            return [f"info depth 4 score cp 0 nodes 10 pv {mv}", f"bestmove {mv}"]
+                    return ["bestmove none"]
+                return [prefix]
+
+            def close(self) -> None:
+                pass
+
+        match_out = self.root / "renju_match_out"
+        match_args = self.parser.parse_args([
+            "match", "--preset", "stc", "--rule", "renju",
+            "--base", str(eng), "--cand", str(eng),
+            "--nnue-black", str(bw), "--nnue-white", str(ww),
+            "--openings", str(renju_book), "--mode", "nodes", "--nodes", "100",
+            "--max-pairs", "2", "--min-pairs", "2", "--workers", "1",
+            "--no-draw-adjudication", "--output", str(match_out),
+        ])
+        with patch.object(mt, "UciEngine", FakeRenjuUci), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_match(match_args), 0)
+
+        rep = json.loads((match_out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["rule"], "renju")
+        self.assertIsNone(rep["nnue"])
+        self.assertIsNone(rep["nnue_sha256"])
+        self.assertEqual(rep["nnue_black_sha256"], mt.sha256_file(bw))
+        self.assertEqual(rep["nnue_white_sha256"], mt.sha256_file(ww))
+        self.assertEqual(rep["base_options"]["Rule"], "renju")
+        self.assertEqual(rep["base_options"]["NNUEBlackFile"], str(bw.resolve()))
+        self.assertEqual(rep["base_options"]["NNUEWhiteFile"], str(ww.resolve()))
+        audit = mt.audit_match_dir(match_out)
+        self.assertEqual(audit["status"], "PASS", audit)
+        html = (match_out / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Renju (黑禁手)", html)
+
+        # Tampering with dual-weight report fields MUST fail audit_match_dir!
+        for bad_label, mutate in (
+            ("missing_white_sha", lambda d: d.update({"nnue_white_sha256": None})),
+            ("mixed_single_and_pair", lambda d: d.update({"nnue_sha256": mt.sha256_file(bw)})),
+            ("wrong_black_sha", lambda d: d.update({"nnue_black_sha256": "0" * 64})),
+        ):
+            t_dir = self.root / f"tamper_{bad_label}"
+            shutil.copytree(match_out, t_dir)
+            for fname in ("report.json", "match_meta.json"):
+                fp = t_dir / fname
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                mutate(obj)
+                fp.write_text(json.dumps(obj), encoding="utf-8")
+            bad_audit = mt.audit_match_dir(t_dir)
+            self.assertEqual(bad_audit["status"], "FAIL", (bad_label, bad_audit))
+
+        # 3. play_single_game rejects forbidden Black move in opening BEFORE spawning engines,
+        #    and faults immediately if Black plays a forbidden move mid-game.
+        forbidden_op = [(2, 7), (0, 0), (3, 7), (0, 2), (4, 7), (0, 4), (6, 7), (0, 6), (7, 7), (0, 8), (5, 7)]
+        with self.assertRaisesRegex(ValueError, "Renju forbidden Black move in opening"):
+            mt.play_single_game(forbidden_op, eng, eng, {"Rule": "renju"}, {"Rule": "renju"}, "nodes", 10, 0, 5.0, rule="renju")
+
+        class ForbiddenBlackUci(FakeRenjuUci):
+            def wait(self, prefix: str, allow_info_string: bool = False) -> list[str]:
+                self.received_at = mt.time.monotonic()
+                if prefix == "bestmove ":
+                    return ["info depth 1 score cp 0 nodes 1 pv 5,7", "bestmove 5,7"]
+                return [prefix]
+
+        with patch.object(mt, "UciEngine", ForbiddenBlackUci):
+            with self.assertRaisesRegex(RuntimeError, "black played Renju forbidden move"):
+                mt.play_single_game(
+                    forbidden_op[:-1], eng, eng, {"Rule": "renju"}, {"Rule": "renju"}, "nodes", 10, 0, 5.0, rule="renju"
+                )
+
+        # 4. check_bench_evidence enforces dual-weight black/white SHA-256 parity and rejects swapped pairs.
+        b_sha, w_sha = mt.sha256_file(bw), mt.sha256_file(ww)
+        eng_sha = mt.sha256_file(eng)
+        commit_a, commit_b = "a" * 40, "b" * 40
+        sample_side = {"nodes": 1000, "nps": 500000, "signature": "0x1", "nnue_info": "yes (AVX2/FMA)", "rule": "renju"}
+        base_v = {
+            "rule": "renju", "git_rev": commit_a[:8], "git_commit": commit_a,
+            "engine_sha256": eng_sha, "engine_bridge_sha256": None, "nnue_static_link": True,
+            "engine_isa": "AVX2", "configuration": "Release", "build_settings": {"cc": "g++"},
+            "nnue": None, "nnue_sha256": None,
+            "nnue_black": str(bw), "nnue_white": str(ww),
+            "nnue_black_sha256": b_sha, "nnue_white_sha256": w_sha,
+        }
+        cand_v = {**base_v, "git_rev": commit_b[:8], "git_commit": commit_b}
+        samples = [
+            {"round": i, "order": ["base", "cand"] if i % 2 else ["cand", "base"], "base": dict(sample_side), "cand": dict(sample_side)}
+            for i in range(1, 10)
+        ]
+        ab_ok = {
+            "rule": "renju", "base_sha256": eng_sha, "cand_sha256": eng_sha,
+            "base_bridge_sha256": None, "cand_bridge_sha256": None,
+            "nnue": None, "nnue_sha256": None,
+            "nnue_black": str(bw), "nnue_white": str(ww),
+            "nnue_black_sha256": b_sha, "nnue_white_sha256": w_sha,
+            "samples": samples,
+            **mt.summarize_bench_pairs(samples),
+        }
+        self.assertEqual(mt.check_bench_evidence(ab_ok, base_v, cand_v, commit_a, commit_b, False), [])
+        cand_swapped = {**cand_v, "nnue_black_sha256": w_sha, "nnue_white_sha256": b_sha}
+        errs_swapped = mt.check_bench_evidence(ab_ok, base_v, cand_swapped, commit_a, commit_b, False)
+        self.assertTrue(any("weights differ" in e for e in errs_swapped), errs_swapped)

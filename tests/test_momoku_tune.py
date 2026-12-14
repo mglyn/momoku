@@ -1475,6 +1475,239 @@ class TestMomokuTune(unittest.TestCase):
                     rule="standard",
                 )
 
+    def test_renju_rules_rejudge_dual_nnue_and_build_books(self):
+        # 1. Overline (6-in-a-row): forbidden for Black, winning for White; exact-5 overrides forbiddenness.
+        overline_owner = {(2, 7): 0, (3, 7): 0, (4, 7): 0, (6, 7): 0, (7, 7): 0}
+        self.assertTrue(mt.is_renju_forbidden(overline_owner, 5, 7))
+        # Adding a perpendicular exact-5 at (5,7) overrides the horizontal overline!
+        exact5_override = dict(overline_owner)
+        for y in (3, 4, 5, 6):
+            exact5_override[(5, y)] = 0
+        self.assertFalse(mt.is_renju_forbidden(exact5_override, 5, 7))
+        exact5_override[(5, 7)] = 0
+        self.assertTrue(mt._forms_win(exact5_override, 5, 7, 0, "renju"))
+        # Pure 6-in-a-row: Black does NOT win, White DOES win.
+        b6 = {**overline_owner, (5, 7): 0}
+        self.assertFalse(mt._forms_win(b6, 5, 7, 0, "renju"))
+        w6 = {(2, 7): 1, (3, 7): 1, (4, 7): 1, (5, 7): 1, (6, 7): 1, (7, 7): 1}
+        self.assertTrue(mt._forms_win(w6, 5, 7, 1, "renju"))
+
+        # 2. Orthogonal double-four and in-line double-four (X _ X X * X X _ X) are forbidden for Black.
+        df4_ortho = {
+            (4, 7): 0, (5, 7): 0, (6, 7): 0,
+            (7, 4): 0, (7, 5): 0, (7, 6): 0,
+        }
+        self.assertTrue(mt.is_renju_forbidden(df4_ortho, 7, 7))
+        df4_inline = {(3, 7): 0, (4, 7): 0, (6, 7): 0, (9, 7): 0, (10, 7): 0}
+        self.assertTrue(mt.is_renju_forbidden(df4_inline, 7, 7))
+
+        # 3. Real 3x3 is forbidden; false 3x3 (where the only open-four extension is forbidden) is legal!
+        real_33 = {(5, 7): 0, (6, 7): 0, (7, 5): 0, (7, 6): 0}
+        self.assertTrue(mt.is_renju_forbidden(real_33, 7, 7))
+        # Block one extension (4,7) with White and make the other extension (8,7) an overline (9,7)-(13,7):
+        # horizontal open-three becomes false -> (7,7) is NOT a 3x3!
+        false_33 = {
+            (5, 7): 0, (6, 7): 0, (7, 5): 0, (7, 6): 0,
+            (4, 7): 1, (9, 7): 0, (10, 7): 0, (11, 7): 0, (12, 7): 0,
+        }
+        self.assertFalse(mt.is_renju_forbidden(false_33, 7, 7))
+
+        # 4. rejudge_game under Renju: rejects Black forbidden move, accepts White overline win,
+        #    and strictly validates `end == "no_legal_moves"` zugzwang termination.
+        opening = ["2,7", "0,0", "3,7", "0,2", "4,7", "0,4", "6,7", "0,6", "7,7", "0,8"]
+        bad_black_ol = {
+            "winner": "black",
+            "end": "five",
+            "plies": len(opening) + 1,
+            "moves": opening + ["5,7"],
+        }
+        w_res, probs = mt.rejudge_game(bad_black_ol, opening, draw_adj=None, rule="renju")
+        self.assertIsNone(w_res)
+        self.assertTrue(any("Renju forbidden move" in p for p in probs), probs)
+
+        white_ol_op = ["0,0", "2,7", "0,2", "3,7", "0,4", "4,7", "0,6", "6,7", "0,8", "7,7", "0,10"]
+        white_ol_game = {
+            "winner": "white",
+            "end": "five",
+            "plies": len(white_ol_op) + 1,
+            "moves": white_ol_op + ["5,7"],
+        }
+        w_res, probs = mt.rejudge_game(white_ol_game, white_ol_op, draw_adj=None, rule="renju")
+        self.assertEqual(w_res, "white")
+        self.assertEqual(probs, [])
+
+        # Construct a 223-ply zugzwang finish where White's final move (14,14) leaves only
+        # two empty squares (1,0) and (2,0), both Black overlines (6+ in a row) -> White wins via no_legal_moves.
+        b_stones: list[tuple[int, int]] = []
+        w_stones: list[tuple[int, int]] = []
+        empty_keep = {(1, 0), (2, 0), (14, 14)}
+        for y in range(15):
+            for x in range(15):
+                if (x, y) in empty_keep:
+                    continue
+                if y == 0 and x in (0, 3, 4, 5, 6, 7):
+                    b_stones.append((x, y))
+                elif y == 1 and x in (1, 2):
+                    w_stones.append((x, y))
+                elif (x + (y // 2)) % 2 == 0:
+                    b_stones.append((x, y))
+                else:
+                    w_stones.append((x, y))
+        # Balance counts to 111 Black and 111 White (111+111=222 before White's move? Wait: White moves on ply 222 -> 111B + 110W + W -> 222 total!).
+        # Actually ply index 0=B, 1=W, ..., 220=B (111th B), 221=W (111th W) -> even total 222, Black to move!
+        # Let's make row 0 have Black at (0,0),(3,0),(4,0),(5,0),(6,0),(7,0) and row 1..14 balanced without any 5-in-a-row.
+        owner_z: dict[tuple[int, int], int] = {}
+        # Use a deterministic 2x2-striped non-winning base pattern: (x//2 + y//2) % 2 gives max run 2 in every dir!
+        # Wait: diagonal run of 2x2 blocks can reach length 4, never 5? Check: (0,0),(1,1) are same block -> len 2,
+        # (2,2),(3,3) are SAME parity ((2//2+2//2)%2==0)! So use (x + 2*(y//2)) % 4 < 2 instead!
+        # Check: horizontally runs of 2, vertically runs of 2, diagonally shifted by 2 every 2 rows -> max run <= 3!
+        for y in range(15):
+            for x in range(15):
+                if (x, y) in empty_keep:
+                    continue
+                owner_z[(x, y)] = 0 if ((x + 2 * (y // 2)) % 4) < 2 else 1
+        # Force (1,0) and (2,0) to both be Black vertical overlines (rows 1..5 in cols 1 & 2 = Black -> 6 in a row vertically? No, 5 below + (1,0) = 6!).
+        # Wait: putting 5 Black stones in col 1 rows 1..5 would already form a 5-in-a-row!
+        # Instead put Black at rows (1,2,3) and (5,6) with empty at (4)? No, only 2 empties remain!
+        # Place Black at (0,0), (3,0), (4,0), (5,0), (6,0) -> (2,0) makes 5? Wait: (3,0)-(6,0) is 4 stones, (2,0) makes exact-5 (legal!), NOT overline!
+        # To make BOTH (1,0) and (2,0) forbidden WITHOUT an existing 5-in-a-row:
+        # Make each empty square a Black 4x4 (two orthogonal 3-in-a-rows + empty = 4+4, wait needs open ends for 4!).
+        # Better: a Black 4x4 with NO extra empties is impossible because a 4 needs an F5 point!
+        # Wait: an overline at (1,0) uses Black at (1,1),(1,2),(1,3),(1,4) [4 stones] + (1,0) = 5 (exact 5).
+        # To get 6 stones at (1,0) without an existing 5: put (1,0) in the MIDDLE of 3+3! E.g. empty at (3,0) with Black at (0,0),(1,0),(2,0) AND (4,0),(5,0),(6,0)!
+        # YES! Empty (3,0) has 3 left + 3 right = 7-in-a-row (OVERLINE!) with NO existing 5!
+        # Empty (3,14) has 3 left + 3 right = 7-in-a-row (OVERLINE!) with NO existing 5!
+        # And White's winning move at (14,7) leaves ONLY (3,0) and (3,14) empty!
+        empty_z = {(3, 0), (3, 14), (14, 7)}
+        owner_z = {}
+        for y in range(15):
+            for x in range(15):
+                if (x, y) in empty_z:
+                    continue
+                # Pattern ((x // 2) + y) % 2: horiz max 2, vert max 1, diag max 2 -> guaranteed zero 5-in-a-rows!
+                owner_z[(x, y)] = 0 if ((x // 2) + y) % 2 == 0 else 1
+        for y_bar in (0, 14):
+            for x_b in (0, 1, 2, 4, 5, 6):
+                owner_z[(x_b, y_bar)] = 0
+            owner_z[(7, y_bar)] = 1
+        # Ensure rows 1 and 13 don't accidentally form vertical 5s, and balance Black/White counts to 111B / 111W!
+        # (First clear vertical neighbors below row 0 / above row 14 to White if needed.)
+        for x_b in (0, 1, 2, 4, 5, 6):
+            owner_z[(x_b, 1)] = 1
+            owner_z[(x_b, 13)] = 1
+        # Verify counts and adjust safe interior squares (rows 3..11) to hit exactly 111 Black and 110 White before White's move (14,7).
+        # Wait: after White plays (14,7), total moves = 223? No, White moves on odd 0-indexed ply (ply 222 = 222nd move, 111B + 111W)!
+        # So BEFORE White plays (14,7), we need 111 Black and 111 White? No, 111 Black + 110 White = 221 stones, then White plays 222nd stone -> 111B + 111W = 222 moves, Black to move!
+        #Wait: 225 - 2 empties = 223 stones! 223 stones is ODD (112 Black, 111 White) -> White to move!
+        # For Black to move with 222 stones on board, there must be 3 empties left: (3,0), (3,14), and (11,0)!
+        empty_z = {(3, 0), (11, 0), (3, 14), (14, 7)}
+        owner_z = {}
+        for y in range(15):
+            for x in range(15):
+                if (x, y) in empty_z:
+                    continue
+                owner_z[(x, y)] = 0 if ((x // 2) + y) % 2 == 0 else 1
+        for x_b in (0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14):
+            owner_z[(x_b, 0)] = 0
+            owner_z[(x_b, 1)] = 1
+        owner_z[(7, 0)] = 1
+        for x_b in (0, 1, 2, 4, 5, 6):
+            owner_z[(x_b, 14)] = 0
+            owner_z[(x_b, 13)] = 1
+        owner_z[(7, 14)] = 1
+        # Balance to 111 Black, 110 White (221 stones; White plays (14,7) as move 222 -> 111B, 111W, leaving 3 forbidden empties).
+        bs = [pt for pt, c in owner_z.items() if c == 0]
+        ws = [pt for pt, c in owner_z.items() if c == 1]
+        for pt in list(owner_z.keys()):
+            if len(bs) == 111 and len(ws) == 110:
+                break
+            x, y = pt
+            if y not in (4, 6, 8, 10) or x in (0, 14):
+                continue
+            if len(bs) > 111 and owner_z[pt] == 0:
+                owner_z[pt] = 1
+                if not mt._forms_win(owner_z, x, y, 1, "renju"):
+                    bs.remove(pt)
+                    ws.append(pt)
+                else:
+                    owner_z[pt] = 0
+            elif len(ws) > 110 and owner_z[pt] == 1:
+                owner_z[pt] = 0
+                if not mt._forms_win(owner_z, x, y, 0, "renju") and not mt.is_renju_forbidden({k: v for k, v in owner_z.items() if k != pt}, x, y):
+                    ws.remove(pt)
+                    bs.append(pt)
+                else:
+                    owner_z[pt] = 1
+        self.assertEqual((len(bs), len(ws)), (111, 110))
+        # Build legal alternating sequence by placing all Black stones first only won't trigger forbidden if interleaved carefully:
+        # Place Black stones from rows 2..12 first, then the row 0/14 bars LAST (each bar has <=3 contiguous stones, never forbidden!).
+        bar_b = [pt for pt in bs if pt[1] in (0, 14)]
+        other_b = [pt for pt in bs if pt[1] not in (0, 14)]
+        ordered_b = other_b + bar_b
+        seq_z: list[str] = []
+        for i in range(110):
+            seq_z.append(f"{ordered_b[i][0]},{ordered_b[i][1]}")
+            seq_z.append(f"{ws[i][0]},{ws[i][1]}")
+        seq_z.append(f"{ordered_b[110][0]},{ordered_b[110][1]}")
+        zug_op = list(seq_z)
+        zug_game = {
+            "winner": "white",
+            "end": "no_legal_moves",
+            "plies": len(zug_op) + 1,
+            "moves": zug_op + ["14,7"],
+        }
+        w_zug, probs_zug = mt.rejudge_game(zug_game, zug_op, draw_adj=None, rule="renju")
+        self.assertEqual(w_zug, "white", probs_zug)
+        self.assertEqual(probs_zug, [])
+        # Forged `end="five"` or `winner="black"` on the zugzwang game MUST fail rejudge_game!
+        for bad_patch in ({"end": "five"}, {"end": "board_full"}, {"winner": "black"}):
+            _, bad_p = mt.rejudge_game({**zug_game, **bad_patch}, zug_op, draw_adj=None, rule="renju")
+            self.assertTrue(bad_p, f"forged zugzwang {bad_patch} unexpectedly passed")
+        # Forged `end="no_legal_moves"` when legal moves remain MUST fail rejudge_game!
+        forged_nlm = {"winner": "white", "end": "no_legal_moves", "plies": 2, "moves": ["7,7", "7,8"]}
+        _, nlm_p = mt.rejudge_game(forged_nlm, ["7,7"], draw_adj=None, rule="renju")
+        self.assertTrue(any("no_legal_moves" in p for p in nlm_p), nlm_p)
+
+        # 5. Dual-weight NNUE CLI/UCI/report helpers.
+        with tempfile.TemporaryDirectory() as d:
+            bw = Path(d) / "renju_black.bin.lz4"
+            ww = Path(d) / "renju_white.bin.lz4"
+            bw.write_bytes(b"black-net")
+            ww.write_bytes(b"white-net")
+            s, b, w = mt.resolve_nnue_args("renju", nnue_black=str(bw), nnue_white=str(ww), auto_default=False)
+            self.assertIsNone(s)
+            self.assertEqual((b, w), (bw.resolve(), ww.resolve()))
+            self.assertEqual(mt.nnue_cli_flags(None, b, w), ["--nnue-black", str(b), "--nnue-white", str(w)])
+            self.assertEqual(mt.nnue_uci_options(None, b, w), {"NNUEBlackFile": str(b), "NNUEWhiteFile": str(w)})
+            with self.assertRaises(ValueError):
+                mt.resolve_nnue_args("renju", nnue=str(bw), nnue_black=str(bw), nnue_white=str(ww))
+            with self.assertRaises(ValueError):
+                mt.resolve_nnue_args("renju", nnue_black=str(bw))
+            with self.assertRaises(ValueError):
+                mt.resolve_nnue_args("renju", nnue_black="", nnue_white=str(ww))
+            self.assertEqual(
+                mt.resolve_nnue_args("renju", nnue_black=str(bw), nnue_white=str(ww), no_nnue=True),
+                (None, None, None),
+            )
+            good_rec = {
+                "nnue": None,
+                "nnue_sha256": None,
+                "nnue_black": str(bw),
+                "nnue_white": str(ww),
+                "nnue_black_sha256": mt.sha256_file(bw),
+                "nnue_white_sha256": mt.sha256_file(ww),
+            }
+            self.assertEqual(mt.validate_nnue_report_fields(good_rec), [])
+            self.assertEqual(mt.nnue_digest_key(good_rec), ("pair", mt.sha256_file(bw), mt.sha256_file(ww)))
+            self.assertTrue(mt.validate_nnue_report_fields({**good_rec, "nnue_sha256": mt.sha256_file(bw)}))
+            self.assertTrue(mt.validate_nnue_report_fields({**good_rec, "nnue_white_sha256": None}))
+
+        # 6. build_books Renju support: RULE_TO_RAPFI_ID['renju'] == 4, forbidden Black moves & White overline wins rejected.
+        self.assertEqual(bb.RULE_TO_RAPFI_ID["renju"], 4)
+        self.assertFalse(bb.valid([(2, 7), (0, 0), (3, 7), (0, 2), (4, 7), (0, 4), (6, 7), (0, 6), (7, 7), (0, 8), (5, 7)], "renju"))
+        self.assertTrue(bb.has_win([(0, 0), (2, 7), (0, 2), (3, 7), (0, 4), (4, 7), (0, 6), (6, 7), (0, 8), (7, 7), (0, 10), (5, 7)], "renju"))
+        self.assertTrue(bb.valid([(7, 7), (7, 8), (8, 8)], "renju"))
+
 
 if __name__ == "__main__":
     unittest.main()
