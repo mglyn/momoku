@@ -455,9 +455,18 @@ def check_hugepages_regressions(engine, weight):
                             f"{after_eval!r} != {baseline_eval!r}"
                         )
 
+                # Regression 4: interactive `bench` during an active `go infinite` search must stop
+                # the search first instead of deadlocking the protocol thread waiting for `stop`.
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go infinite")
+                send("bench --depth 1")
+                send("stop")
+                send("isready")
+                receive(b"bestmove ")
+                receive(b"readyok")
                 send("quit")
-                if proc.wait() != 0:
-                    raise AssertionError(f"engine exit {proc.returncode} after cross-rule bench isolation test")
+                if proc.wait(timeout=10) != 0:
+                    raise AssertionError(f"engine exit {proc.returncode} after bench during go infinite")
             finally:
                 if proc.poll() is None:
                     proc.kill()

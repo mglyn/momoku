@@ -581,7 +581,6 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 	} else if (line == "policy") {
 		print_policy();
 	} else if (command_with_arguments(line, "bench")) {
-		engine_.wait_for_search_finished();
 		std::istringstream input(line);
 		std::string cmd;
 		int depthLimit = 12;
@@ -631,6 +630,8 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 				nnuePath = tok;
 			}
 		}
+		engine_.stop();
+		engine_.wait_for_search_finished();
 		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule);
 	} else if (command_with_arguments(line, "setoption")) {
 		std::string name;
