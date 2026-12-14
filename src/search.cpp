@@ -82,7 +82,7 @@ static int checkMate(const Stack* ss, const Position& pos) {
 	if (pos.findRenjuWhiteZugzwangWin() != Square::NONE)
 		return mate_in(ss->ply + 1);
 
-	if (pos.effectiveTH4Count(us) > 0)
+	if (pos.effectiveTH4Count(us) > 0 || (us == P2 && pos.findRenjuWhiteForbiddenPointWin() != Square::NONE))
 		return mate_in(ss->ply + 2);
 
 	// Each square counts only under its strongest threat type.
@@ -333,6 +333,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 				inForcedMateTail = true;
 			else if (st.cntT[T5][op] == 0 &&
 					 (pos.hasEffectiveTH4(us, sq) ||
+					  (pos.rule() == Rule::Renju && us == P2 && pos.isRenjuWhiteForbiddenPointKill(sq)) ||
 					  ((ft == T4H3 || ft == TDH3) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op] &&
 					   (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1])))))
 				inForcedMateTail = true;
@@ -410,6 +411,10 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			inForcedMateTail = true;
 		} else if (pos.effectiveTH4Count(us) > 0) {
 			next = findEffectiveTH4(us);
+			inForcedMateTail = true;
+		} else if (const Square forbidWin = (us == P2) ? pos.findRenjuWhiteForbiddenPointWin() : Square::NONE;
+				   forbidWin != Square::NONE) {
+			next = forbidWin;
 			inForcedMateTail = true;
 		} else if ((st.cntT[T4H3][us] > 0 || st.cntT[TDH3][us] > 0) && !st.cntT[T4][op] && !st.cntT[T4H3][op] &&
 				   !st.cntT[TH4][op] && (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1]))) {
@@ -963,6 +968,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + pos.effectiveTH4Count(op);
 	const bool opHasT4H3 = pos.hasAnyT4H3Candidate(op);
+	const bool opHasRenjuForbidKill =
+		!opT && pos.rule() == Rule::Renju && op == P2 && pos.findRenjuWhiteForbiddenPointWin() != Square::NONE;
 	const bool renjuWhiteZugzwangWin = pos.rule() == Rule::Renju && us == P2 &&
 									   (pos.gameSize() * pos.gameSize() - pos.cntMove()) <= st.cntT[Forbid][P1] + 1;
 	bestValue = -VALUE_INFINITE;
@@ -1084,8 +1091,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
 		const int razorMargin =
 			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
-		if (nnuePruning != 2 && !opT && !opHasT4H3 && !renjuWhiteZugzwangWin && !PvNode && depth < maxRazorDepth &&
-			!is_win(alpha) && eval + razorMargin < alpha) {
+		if (nnuePruning != 2 && !opT && !opHasT4H3 && !opHasRenjuForbidKill && !renjuWhiteZugzwangWin && !PvNode &&
+			depth < maxRazorDepth && !is_win(alpha) && eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
@@ -1101,8 +1108,9 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
-		if (nnuePruning != 2 && !PvNode && !opT && !opHasT4H3 && !renjuWhiteZugzwangWin && !ss->ttPv && !contB4 &&
-			depth < maxFutDepth && !is_loss(beta) && !is_win(eval) && eval - futMargin >= beta) {
+		if (nnuePruning != 2 && !PvNode && !opT && !opHasT4H3 && !opHasRenjuForbidKill && !renjuWhiteZugzwangWin &&
+			!ss->ttPv && !contB4 && depth < maxFutDepth && !is_loss(beta) && !is_win(eval) &&
+			eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
 	}

@@ -3006,12 +3006,19 @@ void test_renju_search_tactics(SearchHarness& harness) {
 			  "P1-02 R4: genT4H3Defence must keep (7,5) defence and exclude blunders (8,7)/(6,9)");
 		for (int d : {2, 4}) {
 			const SearchResult resFK = harness.run_depth(seqForbidKill, d, true);
-			check(resFK.nodes > 0 && contains_move(defsFK, resFK.bestMove) && resFK.bestMove != Square(8, 7) &&
-					  resFK.bestMove != Square(6, 9),
-				  "P1-02 R4: Black depth-" + std::to_string(d) +
-					  " must defend White T4H3 (7,5) instead of blundering (8,7)/(6,9), got " +
-					  square_name(resFK.bestMove));
+			check(resFK.nodes > 0 && !is_loss(resFK.score) &&
+					  (resFK.bestMove == Square(7, 5) || resFK.bestMove == Square(8, 5)),
+				  "P1-02 R4/T-03a: Black depth-" + std::to_string(d) +
+					  " must play winning/holding defence (7,5) or (8,5) and avoid losing (3,5)/(8,7)/(6,9), got " +
+					  square_name(resFK.bestMove) + " score=" + std::to_string(resFK.score));
 		}
+		// T-03a negative control: proven losing attempt (3,5) lets White win via 7,5 -> 7,6 -> 8,5 (4,5 forbidden).
+		std::vector<Square> seqBad35 = seqForbidKill;
+		seqBad35.emplace_back(3, 5);
+		const SearchResult resBad35 = harness.run_depth(seqBad35, 2, true);
+		check(resBad35.nodes > 0 && resBad35.bestMove == Square(7, 5) && is_win(resBad35.score),
+			  "T-03a negative control: after Black (3,5), White must find forced win at (7,5), got " +
+				  square_name(resBad35.bestMove) + " score=" + std::to_string(resBad35.score));
 	}
 
 	// 11. T-03b: Direct Nnue::loadPair("<internal>", "<internal>", ...) unloads cleanly for Renju.
@@ -3022,6 +3029,72 @@ void test_renju_search_tactics(SearchHarness& harness) {
 		check(!Nnue::loadPair("<internal>", "nonexistent_white.lz4", err, Rule::Renju) &&
 				  err.find("Both black and white NNUE weight paths must be specified") != std::string::npos,
 			  "Nnue::loadPair must reject mixing <internal> with an external path");
+	}
+
+	// 12. Regression P1-06 (R5): Normal White single-four forbidden-point kill must be recognized
+	// directly in checkMate() (both search and qsearch) so Black never blunders (7,10) into mate_in(2).
+	{
+		const std::vector<Square> seqSingleFourFK{
+			Square(7, 7),  Square(7, 5),  Square(8, 7),	  Square(10, 8), Square(9, 5), Square(11, 9),  Square(9, 8),
+			Square(14, 2), Square(8, 10), Square(14, 14), Square(6, 9),	 Square(0, 0), Square(10, 10), Square(0, 12),
+		};
+		for (int d : {1, 2, 4}) {
+			const SearchResult res = harness.run_depth(seqSingleFourFK, d, true);
+			check(res.nodes > 0 && res.bestMove != Square(7, 10) && !is_loss(res.score),
+				  "P1-06 R5: Black depth-" + std::to_string(d) +
+					  " must not blunder (7,10) into White single-four forbidden-point kill, got " +
+					  square_name(res.bestMove) + " score=" + std::to_string(res.score));
+		}
+
+		// After Black blunders (7,10), White qsearch immediately sees mate_in(2) and d1 plays (8,6).
+		std::vector<Square> seqAfter710 = seqSingleFourFK;
+		seqAfter710.emplace_back(7, 10);
+		const Value qsWin = harness.qsearch(seqAfter710, -VALUE_INFINITE, VALUE_INFINITE);
+		check(qsWin == mate_in(2),
+			  "P1-06 R5: White qsearch after Black (7,10) must return mate_in(2), got " + std::to_string(qsWin));
+		const SearchResult resW1 = harness.run_depth(seqAfter710, 1, true);
+		check(resW1.nodes > 0 && resW1.bestMove == Square(8, 6) && resW1.score == mate_in(2),
+			  "P1-06 R5: White depth-1 after Black (7,10) must play (8,6) with mate_in(2), got " +
+				  square_name(resW1.bestMove) + " score=" + std::to_string(resW1.score));
+
+		// After Black defends with (8,6), White faces a forced loss (Black retains forced win).
+		std::vector<Square> seqAfter86 = seqSingleFourFK;
+		seqAfter86.emplace_back(8, 6);
+		const SearchResult resAfter86 = harness.run_depth(seqAfter86, 8, true);
+		check(resAfter86.nodes > 0 && is_loss(resAfter86.score),
+			  "P1-06 R5: after Black (8,6), White depth-8 must recognize forced loss, got score=" +
+				  std::to_string(resAfter86.score));
+
+		// Negative control: ordinary White single-four where sole F5 (9,7) is legal must not return mate_in(2).
+		const std::vector<Square> seqLegalBlock{
+			Square(7, 7), Square(7, 5), Square(0, 14), Square(10, 8), Square(2, 14), Square(11, 9), Square(4, 14),
+		};
+		const Value qsNeg = harness.qsearch(seqLegalBlock, -VALUE_INFINITE, VALUE_INFINITE);
+		check(!is_win(qsNeg),
+			  "P1-06 R5 negative control: ordinary White single-four must not score as forced win in qsearch, got " +
+				  std::to_string(qsNeg));
+	}
+
+	// 13. Regression T-03a (R5): Independent 21-ply masked-T4H3 search coverage (cntT[T4H3][P1] == 0).
+	{
+		const std::vector<Square> seqMaskedT4H3{
+			Square(7, 7), Square(6, 7),	 Square(8, 7),	Square(9, 10), Square(9, 7), Square(13, 8),	 Square(10, 4),
+			Square(2, 0), Square(10, 6), Square(10, 0), Square(8, 5),  Square(6, 8), Square(11, 8),	 Square(0, 0),
+			Square(9, 8), Square(8, 3),	 Square(9, 9),	Square(8, 4),  Square(9, 4), Square(14, 14), Square(9, 5),
+		};
+		for (int d : {1, 2, 4}) {
+			const SearchResult resM = harness.run_depth(seqMaskedT4H3, d, true);
+			check(resM.nodes > 0 && resM.bestMove != Square(8, 8) && !is_loss(resM.score),
+				  "T-03a R5: White depth-" + std::to_string(d) +
+					  " must defend masked Black T4H3 (10,7) instead of (8,8), got " + square_name(resM.bestMove) +
+					  " score=" + std::to_string(resM.score));
+		}
+		std::vector<Square> seqAfterBlunder = seqMaskedT4H3;
+		seqAfterBlunder.emplace_back(8, 8);
+		const SearchResult resWin = harness.run_depth(seqAfterBlunder, 4, true);
+		check(resWin.nodes > 0 && resWin.bestMove == Square(10, 7) && is_win(resWin.score),
+			  "T-03a R5: Black depth-4 after White blunder (8,8) must win via masked T4H3 (10,7), got " +
+				  square_name(resWin.bestMove) + " score=" + std::to_string(resWin.score));
 	}
 }
 

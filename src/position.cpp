@@ -1024,30 +1024,9 @@ bool Position::renjuCounterFourActiveAfterAttack(Piece attacker, Square b4Square
 	// Under Rule::Renju, White blocking Black's sole F5 square can also create a single
 	// blocked-four whose sole five-completing square is a Renju forbidden move for Black
 	// (immediate mate_in(1) since Black has no other T5 square after `soleF5` is blocked).
-	if (attacker == P2 && hasFourOrHigherThreat(P2, soleF5)) {
-		RenjuStoneProbe counterBlockProbe(*this, soleF5, P2);
-		Square wF5 = Square::NONE;
-		int wF5Count = 0;
-		for (int d = 0; d < 4 && wF5Count < 2; ++d) {
-			const int step = Direction4[d];
-			for (int k = -4; k <= 4; ++k) {
-				if (k == 0)
-					continue;
-				Square sq{soleF5._sq + k * step};
-				if (notin(sq) || content[sq] != Empty)
-					continue;
-				if (type(P2, sq) == T5 && sq != wF5) {
-					wF5 = sq;
-					++wF5Count;
-					if (wF5Count >= 2)
-						break;
-				}
-			}
-		}
-		if (wF5Count >= 2 || (wF5Count == 1 && isForbidden(wF5))) {
-			attackerWinSq = soleF5;
-			return false;
-		}
+	if (attacker == P2 && isRenjuWhiteForbiddenPointKill(soleF5)) {
+		attackerWinSq = soleF5;
+		return false;
 	}
 	return true;
 }
@@ -1227,6 +1206,70 @@ Square Position::findRenjuWhiteZugzwangWin() const {
 				}
 			}
 			if (!blackHasLegal)
+				return sq;
+		}
+	}
+	return Square::NONE;
+}
+
+bool Position::isRenjuWhiteForbiddenPointKill(Square sq) const {
+	if (rule_ != Rule::Renju || notin(sq) || content[sq] != Empty || !hasFourOrHigherThreat(P2, sq))
+		return false;
+	if (type(P2, sq) == T5)
+		return false;
+	RenjuStoneProbe probe(*this, sq, P2);
+	Square wF5 = Square::NONE;
+	int wF5Count = 0;
+	for (int d = 0; d < 4 && wF5Count < 2; ++d) {
+		const int step = Direction4[d];
+		for (int k = -4; k <= 4; ++k) {
+			if (k == 0)
+				continue;
+			Square f5{sq._sq + k * step};
+			if (notin(f5) || content[f5] != Empty)
+				continue;
+			if (type(P2, f5) == T5 && f5 != wF5) {
+				wF5 = f5;
+				++wF5Count;
+				if (wF5Count >= 2)
+					break;
+			}
+		}
+	}
+	return wF5Count >= 2 || (wF5Count == 1 && isForbidden(wF5));
+}
+
+Square Position::findRenjuWhiteForbiddenPointWin() const {
+	if (rule_ != Rule::Renju)
+		return Square::NONE;
+	const StateInfo& st = _st[_cntMove];
+	if (st.cntT[T5][P2] || st.cntT[T5][P1] || st.cntT[Forbid][P1] == 0)
+		return Square::NONE;
+	if (!st.cntT[T4][P2] && !st.cntT[T4H3][P2] && !st.cntT[TH4][P2])
+		return Square::NONE;
+
+	for (int x = st.range.x1; x <= st.range.x2; ++x) {
+		for (int y = st.range.y1; y <= st.range.y2; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || !hasFourOrHigherThreat(P2, sq))
+				continue;
+			// Necessary pre-filter when cntT[T5][P1] == 0: placing White can never create a
+			// brand-new Black static Forbid, so any winning forbidden F5 square must already
+			// have type(P1, q) == Forbid within +/-4 along one of the 4 lines through `sq`.
+			bool nearForbid = false;
+			for (int d = 0; d < 4 && !nearForbid; ++d) {
+				const int step = Direction4[d];
+				for (int k = -4; k <= 4; ++k) {
+					if (k == 0)
+						continue;
+					Square q{sq._sq + k * step};
+					if (!notin(q) && content[q] == Empty && type(P1, q) == Forbid) {
+						nearForbid = true;
+						break;
+					}
+				}
+			}
+			if (nearForbid && isRenjuWhiteForbiddenPointKill(sq))
 				return sq;
 		}
 	}
