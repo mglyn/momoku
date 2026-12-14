@@ -675,22 +675,31 @@ class ClusterUnitTests(unittest.TestCase):
                 }
             )
 
-        # 2. Forbid ANY NNUEFile override inside per-side UCI options (any casing, internal or file path)
-        for bad_opts in ({"NNUEFile": "<internal>"}, {"nnuefile": str(w2_file)}):
-            with self.assertRaises(ValueError):
-                self.store.create_sprt_job(
-                    {
-                        "name": "nnue-override-forbidden",
-                        "base_ref": COMMIT_A,
-                        "cand_ref": COMMIT_B,
-                        "cand_opts": bad_opts,
-                        "nnue_sha256": w1_sha,
-                        "mode": "movetime",
-                        "openings": str(self.book),
-                        "max_pairs": 2,
-                        "no_nnue": False,
-                    }
-                )
+        # 2. Forbid ANY NNUE weight option override inside per-side UCI options (any casing, internal or file path)
+        for bad_opts in (
+            {"NNUEFile": "<internal>"},
+            {"nnuefile": str(w2_file)},
+            {"NNUEBlackFile": "<internal>"},
+            {"nnueblackfile": str(w2_file)},
+            {"NNUEWhiteFile": "<internal>"},
+            {"nnuewhitefile": str(w2_file)},
+            {"NNUEBlackFile": str(w2_file), "NNUEWhiteFile": str(w2_file)},
+        ):
+            for no_nnue, pinned_sha in ((False, w1_sha), (True, None)):
+                with self.assertRaises(ValueError):
+                    self.store.create_sprt_job(
+                        {
+                            "name": "nnue-override-forbidden",
+                            "base_ref": COMMIT_A,
+                            "cand_ref": COMMIT_B,
+                            "cand_opts": bad_opts,
+                            "nnue_sha256": pinned_sha,
+                            "mode": "movetime",
+                            "openings": str(self.book),
+                            "max_pairs": 2,
+                            "no_nnue": no_nnue,
+                        }
+                    )
 
         # 3. Coordinator pins w1_sha upfront: skips wrong-weight worker on claim AND rejects on submit!
         created = self.store.create_sprt_job(

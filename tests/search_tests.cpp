@@ -18,7 +18,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -2478,6 +2481,42 @@ void test_nnue_dual_slot_and_rule_mask(const char* weightPath) {
 		  "unloadIfIncompatible(Freestyle) must keep Freestyle weight loaded");
 	check(Nnue::unloadIfIncompatible(Rule::Renju) && !Nnue::enabled(),
 		  "unloadIfIncompatible(Renju) must unload Freestyle weight");
+
+	// Overwriting or deleting a weight at the same file path must invalidate the cache
+	// (critical for WebAssembly's fixed `/weights.bin.lz4` virtual path and multi-rule switching).
+	{
+		const auto uniqueTag = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+							   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&error));
+		const std::filesystem::path tmpPath = std::filesystem::temp_directory_path() /
+											  ("momoku_same_path_cache_test_" + std::to_string(uniqueTag) + ".bin.lz4");
+		struct TempFileGuard {
+			std::filesystem::path path;
+			~TempFileGuard() {
+				std::error_code ec;
+				std::filesystem::remove(path, ec);
+			}
+		} guard{tmpPath};
+
+		std::filesystem::copy_file(weightPath, tmpPath, std::filesystem::copy_options::overwrite_existing);
+		check(Nnue::load(tmpPath.string(), error, Rule::Freestyle), error);
+		check(Nnue::enabled() && Nnue::evaluate(posBlack) == baseEvalB,
+			  "loading copied weight must match baseline evaluation");
+
+		// Overwrite in-place with invalid content while the previous Weight is still live in cache.
+		{
+			std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+			out << "corrupted-weight-replacement";
+		}
+		check(!Nnue::load(tmpPath.string(), error, Rule::Freestyle) && !error.empty(),
+			  "reloading an overwritten weight at the same path must not hit stale cache");
+		check(Nnue::enabled() && Nnue::evaluate(posBlack) == baseEvalB,
+			  "failed reload after same-path overwrite must preserve previously active weight");
+
+		// Deleting the file must also fail instead of returning a cached entry.
+		std::filesystem::remove(tmpPath);
+		check(!Nnue::load(tmpPath.string(), error, Rule::Freestyle) && !error.empty(),
+			  "reloading a deleted weight at the same path must fail");
+	}
 
 	// Restore active Freestyle weight for subsequent NNUE tests.
 	check(Nnue::load(weightPath, error, Rule::Freestyle), error);

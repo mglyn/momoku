@@ -1984,6 +1984,22 @@ def load_match_openings(path: Path, draw_adj: dict[str, int] | None) -> list[dic
     return openings
 
 
+WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile")
+
+
+def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) -> bool:
+    seen_nnue = False
+    for raw_key, value in (opts or {}).items():
+        key = str(raw_key).strip().lower()
+        if key == "nnuefile":
+            seen_nnue = True
+            if value != expected_nnue:
+                return False
+        elif key in ("nnueblackfile", "nnuewhitefile"):
+            return False
+    return (expected_nnue is None) or seen_nnue
+
+
 def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_base: Path | None = None) -> list[str]:
     """Check the actual clock and resources, including runs supplied to pr-check."""
     expected = PRESETS[preset]
@@ -2010,7 +2026,7 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
         errors.append("unequal or unsupported search resources")
     probe = report.get("nps_probe") or {}
     nps = probe.get("median_nps", 0)
-    if any(o.get("NNUEFile") != report.get("nnue") for o in opts):
+    if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
         errors.append("NNUE differs from the calibrated network")
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
@@ -2153,11 +2169,12 @@ def cmd_match(args: argparse.Namespace) -> int:
                 meta[f"{side}_bridge_sha256"] = sha256_file(bridge)
                 break
 
+    weight_option_lookup = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
-        for option in ("NNUEFile", "EvalFile", "PolicyFile"):
-            value = opts.get(option)
-            if value and value not in ("<internal>", "default"):
-                asset = Path(value).resolve()
+        for raw_key, value in opts.items():
+            option = weight_option_lookup.get(str(raw_key).strip().lower())
+            if option and value and str(value) not in ("<internal>", "default"):
+                asset = Path(str(value)).resolve()
                 meta[f"{side}_{option}"] = str(asset)
                 meta[f"{side}_{option}_sha256"] = sha256_file(asset)
 
@@ -2514,7 +2531,7 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     hashed = [("base", "base_sha256"), ("cand", "cand_sha256"), ("nnue", "nnue_sha256"), ("openings", "openings_sha256")]
     hashed.extend((f"{side}_bridge", f"{side}_bridge_sha256") for side in ("base", "cand"))
     hashed.extend((f"{side}_{option}", f"{side}_{option}_sha256")
-                  for side in ("base", "cand") for option in ("NNUEFile", "EvalFile", "PolicyFile"))
+                  for side in ("base", "cand") for option in WEIGHT_ASSET_OPTIONS)
     present, missing, mismatched = [], [], []
     for key, sha_key in hashed:
         if not meta.get(key) or not meta.get(sha_key):

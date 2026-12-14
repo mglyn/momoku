@@ -397,17 +397,18 @@ def verify_reported_engine_identity(
 
 
 CLASSICAL_NNUE_VALUES = {"", "<internal>", "none", "off"}
+NNUE_FILE_OPTION_NAMES = frozenset({"nnuefile", "nnueblackfile", "nnuewhitefile"})
 
 
 def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
-    """Fishtest/OpenBench rule: forbid overriding `NNUEFile` inside per-side UCI options.
+    """Fishtest/OpenBench rule: forbid overriding NNUE weight options inside per-side UCI options.
 
     Evaluation mode and NNUE weight SHA-256 are pinned once at job creation (`use_nnue` + `nnue_sha256`).
     """
     for k in (opts or {}).keys():
-        if str(k).strip().lower() == "nnuefile":
+        if str(k).strip().lower() in NNUE_FILE_OPTION_NAMES:
             raise ValueError(
-                f"{context}: overriding NNUEFile via extra UCI options is forbidden; "
+                f"{context}: overriding {k} via extra UCI options is forbidden; "
                 "pin the weight at job creation via --nnue-sha256 / --nnue or use --no-nnue for classical"
             )
 
@@ -1408,7 +1409,7 @@ class ClusterStore:
                     changed = False
                     for opts in options:
                         for name in list(opts or {}):
-                            if name.strip().lower() == "nnuefile":
+                            if name.strip().lower() in NNUE_FILE_OPTION_NAMES:
                                 del opts[name]
                                 changed = True
                     if changed:
