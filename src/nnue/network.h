@@ -180,6 +180,19 @@ static_assert(offsetof(Weight::HeadBucket, value_l1) % 64 == 0);
 static_assert(offsetof(Weight::HeadBucket, policy_output_weight) % 16 == 0);
 static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
 
-std::shared_ptr<const Weight> loadNetwork(const char* path, bool useHugePages = true);
+struct NetworkHeader {
+	uint32_t archHash = 0;
+	uint32_t ruleMask = 0;
+	uint32_t boardSizeMask = 0;
+};
+
+struct LoadedNetwork {
+	std::shared_ptr<const Weight> weight;
+	uint32_t ruleMask = 0;
+	uint32_t boardSizeMask = 0;
+};
+
+NetworkHeader inspectNetworkHeader(const char* path);
+LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask = 0, bool useHugePages = true);
 
 } // namespace Momoku::NNUE

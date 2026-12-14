@@ -70,7 +70,6 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["max_memory"] = normalized_hash_bytes(initialHashBytes); //- transposition-table memory limit in bytes
 	options["time_left"] = 0; //- remaining time limit of a whole match(milliseconds)
 	options["game_type"] = 0; //- 0 = opponent is human, 1 = opponent is brain, 2 = tournament, 3 = network tournament
-	options["rule"] = 0; //- bitmask or sum of 1 = exactly five in a row win, 2 = continuous game, 4 = renju, 8 = caro
 	// options["evaluate"]				//- coordinates X, Y representing current position of the mouse cursor
 	// options["folder"]					//- folder for persistent files
 	options["MultiPV"] = 1;
@@ -82,7 +81,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["inc_p2"] = 0;
 	options["swap1"] = 0;
 	options["swapable"] = 0;
-	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = desc.defaultValue; });
+	sync_rule_default_params();
 
 	// A single thread is the deterministic baseline for correctness tests and
 	// bench signatures. Users can still opt into parallel search through UCI.
@@ -94,6 +93,16 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["max_memory"] = static_cast<int64_t>(tt.size_bytes());
 }
 
+void Engine::sync_rule_default_params() {
+	const SearchParams resolved =
+		resolveSearchParams(ruleProfile(rule_), [&](std::string_view name) -> std::optional<int> {
+			if (auto it = tuneParamOverrides_.find(name); it != tuneParamOverrides_.end())
+				return it->second;
+			return std::nullopt;
+		});
+	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = resolved.*(desc.field); });
+}
+
 bool Engine::set_options(std::string option, size_t value) {
 
 	if (const TuneParamDesc* tune = findTuneParam(option)) {
@@ -101,6 +110,7 @@ bool Engine::set_options(std::string option, size_t value) {
 			return false;
 		wait_for_search_finished();
 		options[tune->name] = static_cast<int64_t>(value);
+		tuneParamOverrides_[tune->name] = static_cast<int>(value);
 		search_clear();
 		return true;
 	}
@@ -124,9 +134,57 @@ bool Engine::set_options(std::string option, size_t value) {
 		return false;
 }
 
+bool Engine::set_rule(Rule rule, std::string& error) {
+	const RuleProfile& profile = ruleProfile(rule);
+	if (!profile.implemented) {
+		error = "Rule '" + std::string(profile.name) + "' is not yet implemented";
+		return false;
+	}
+	wait_for_search_finished();
+	const bool changed = (rule_ != rule);
+	rule_ = rule;
+	sync_rule_default_params();
+	const bool unloadedNnue = Nnue::unloadIfIncompatible(rule_);
+	if (changed || unloadedNnue)
+		search_clear();
+	error.clear();
+	return true;
+}
+
+bool Engine::has_tune_param_override(std::string_view name) const {
+	const TuneParamDesc* tune = findTuneParam(name);
+	return tune != nullptr && tuneParamOverrides_.count(tune->name) != 0;
+}
+
+void Engine::clear_tune_param_overrides() {
+	wait_for_search_finished();
+	if (tuneParamOverrides_.empty())
+		return;
+	tuneParamOverrides_.clear();
+	sync_rule_default_params();
+	search_clear();
+}
+
 bool Engine::load_nnue(const std::filesystem::path& path, std::string& error) {
 	wait_for_search_finished();
-	if (!Nnue::load(path.string(), error))
+	if (!Nnue::load(path.string(), error, rule_))
+		return false;
+	search_clear();
+	return true;
+}
+
+bool Engine::load_nnue_side(Piece side, const std::filesystem::path& path, std::string& error) {
+	wait_for_search_finished();
+	if (!Nnue::loadSide(side, path.string(), error, rule_))
+		return false;
+	search_clear();
+	return true;
+}
+
+bool Engine::load_nnue_pair(const std::filesystem::path& blackPath, const std::filesystem::path& whitePath,
+							std::string& error) {
+	wait_for_search_finished();
+	if (!Nnue::loadPair(blackPath.string(), whitePath.string(), error, rule_))
 		return false;
 	search_clear();
 	return true;
@@ -162,6 +220,10 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	// The caller's deadline begins at the protocol command, not after replaying
 	// the supplied position. Start our clock before doing that setup work.
 	const TimePoint startTime = now();
+
+	// Never silently run an NNUE weight loaded for a different rule.
+	if (Nnue::enabled() && !Nnue::supportsRule(rule_))
+		Nnue::unloadIfIncompatible(rule_);
 
 	// The evaluator is fixed for this search; NNUE never consumes the classical sum.
 	Position pos(gameSize, !Nnue::enabled());

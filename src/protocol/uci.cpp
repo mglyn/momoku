@@ -183,12 +183,28 @@ bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize
 		}
 		return engine.set_options(tune->name, static_cast<size_t>(*parsed));
 	}
+	if (name == "Rule") {
+		auto parsed = parseRule(value);
+		if (!parsed) {
+			error = "Rule must be one of: freestyle, standard, renju";
+			return false;
+		}
+		return engine.set_rule(*parsed, error);
+	}
 	if (name == "NNUEFile") {
 		if (boardSize != 15) {
 			error = "Rapfi NNUE requires BoardSize 15";
 			return false;
 		}
 		return engine.load_nnue(value, error);
+	}
+	if (name == "NNUEBlackFile" || name == "NNUEWhiteFile") {
+		if (boardSize != 15) {
+			error = "Rapfi NNUE requires BoardSize 15";
+			return false;
+		}
+		const Piece side = name == "NNUEBlackFile" ? P1 : P2;
+		return engine.load_nnue_side(side, value, error);
 	}
 	if (name == "NNUEHugePages") {
 		auto mode = parse_huge_page_mode(value);
@@ -403,21 +419,32 @@ void UciSession::print_uci_options() const {
 		 std::to_string(MAX_MULTIPV));
 	emit("option name BoardSize type spin default 15 min " + std::to_string(MIN_BOARD_SIZE) + " max " +
 		 std::to_string(MAX_BOARD_SIZE));
+	const RuleProfile& profile = engine_.rule_profile();
+	std::string ruleOption = "option name Rule type combo default " + std::string(ruleName(Rule::Freestyle));
+	for (const auto& candidate : RULE_PROFILES) {
+		if (candidate.implemented)
+			ruleOption += " var " + std::string(candidate.name);
+	}
+	emit(ruleOption);
 	emit("option name Swap1 type check default false");
 	emit("option name Swapable type check default false");
 	emit("option name NNUEFile type string default <internal>");
+	emit("option name NNUEBlackFile type string default <internal>");
+	emit("option name NNUEWhiteFile type string default <internal>");
 	emit("option name NNUEHugePages type combo default auto var auto var on var off");
 	emit("option name EvalFile type string default <internal>");
 	emit("option name PolicyFile type string default <internal>");
 	forEachTuneParam([&](const TuneParamDesc& desc) {
-		emit("option name " + std::string(desc.name) + " type spin default " + std::to_string(desc.defaultValue) +
-			 " min " + std::to_string(desc.minValue) + " max " + std::to_string(desc.maxValue));
+		emit("option name " + std::string(desc.name) + " type spin default " +
+			 std::to_string(profile.defaultParams.*(desc.field)) + " min " + std::to_string(desc.minValue) + " max " +
+			 std::to_string(desc.maxValue));
 	});
 	emit("uciok");
 }
 
 void UciSession::print_tune_params_json() const {
 	const Options& options = engine_.get_options();
+	const SearchParams& defaults = engine_.rule_profile().defaultParams;
 	std::ostringstream out;
 	out << "[";
 	bool first = true;
@@ -425,16 +452,16 @@ void UciSession::print_tune_params_json() const {
 		if (!first)
 			out << ",";
 		first = false;
-		out << "{\"name\":\"" << desc.name << "\",\"default\":" << desc.defaultValue << ",\"min\":" << desc.minValue
-			<< ",\"max\":" << desc.maxValue << ",\"step\":" << desc.step << ",\"category\":\"" << desc.category
-			<< "\",\"value\":" << options[desc.name] << "}";
+		out << "{\"name\":\"" << desc.name << "\",\"default\":" << defaults.*(desc.field)
+			<< ",\"min\":" << desc.minValue << ",\"max\":" << desc.maxValue << ",\"step\":" << desc.step
+			<< ",\"category\":\"" << desc.category << "\",\"value\":" << options[desc.name] << "}";
 	});
 	out << "]";
 	emit(out.str());
 }
 
 void UciSession::print_eval() const {
-	const bool useNnue = Nnue::enabled();
+	const bool useNnue = Nnue::supportsRule(engine_.rule());
 	Position pos(boardSize_, !useNnue);
 	for (Square sq : moves_)
 		pos.make_move(sq);
@@ -463,7 +490,7 @@ void UciSession::print_eval() const {
 }
 
 void UciSession::print_policy() const {
-	const bool useNnue = Nnue::enabled();
+	const bool useNnue = Nnue::supportsRule(engine_.rule());
 	Position pos(boardSize_, !useNnue);
 	for (Square sq : moves_)
 		pos.make_move(sq);

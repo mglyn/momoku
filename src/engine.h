@@ -21,6 +21,7 @@
 
 #include "nnue.h"
 #include "position.h"
+#include "rule.h"
 #include "search.h"
 #include "threads.h"
 #include "tt.h"
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class Options {
@@ -55,9 +57,13 @@ class Engine {
 	TranspositionTable tt;
 
 	Options options;
+	Rule rule_ = Rule::Freestyle;
+	std::map<std::string_view, int> tuneParamOverrides_;
 	ThreadPool threads;
 
 	SearchManager::UpdateContext updateContext;
+
+	void sync_rule_default_params();
 
 	// Convert the externally promised turn deadline into an internal search
 	// budget. The remainder covers command parsing, position setup, worker
@@ -102,8 +108,20 @@ class Engine {
 	uint64_t nodes_searched() const;
 
 	bool set_options(std::string option, size_t value);
+	Rule rule() const {
+		return rule_;
+	}
+	const RuleProfile& rule_profile() const {
+		return ruleProfile(rule_);
+	}
+	bool set_rule(Rule rule, std::string& error);
+	bool has_tune_param_override(std::string_view name) const;
+	void clear_tune_param_overrides();
 	bool load_weight_table(Eval::WeightTableKind kind, const std::filesystem::path& path, std::string& error);
 	bool load_nnue(const std::filesystem::path& path, std::string& error);
+	bool load_nnue_side(Piece side, const std::filesystem::path& path, std::string& error);
+	bool load_nnue_pair(const std::filesystem::path& blackPath, const std::filesystem::path& whitePath,
+						std::string& error);
 	void set_nnue_huge_pages(Nnue::HugePageMode mode);
 
 	const Options& get_options() const;

@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -32,24 +33,63 @@ namespace Momoku::NNUE {
 namespace {
 constexpr uint32_t ArchHash =
 	ArchHashBase ^ ((FeatDWConvDim / 8) << 20) ^ ((ValueDim / 8) << 14) ^ ((PolicyDim / 8) << 8) ^ (FeatureDim / 8);
+constexpr uint32_t WeightMagic = 0xacd8cc6a;
+constexpr uint32_t BoardSize15Bit = 1u << 14;
 constexpr size_t PackedBytes = sizeof(Weight::codebook) / sizeof(int16_t) * 10 / 8;
 constexpr size_t PayloadBytes = PackedBytes + sizeof(Weight::mapping_index) + sizeof(Weight::feature_dwconv_weight) +
 								sizeof(Weight::feature_dwconv_bias) + sizeof(Weight::buckets);
 using Header = std::array<uint32_t, 5>;
 constexpr size_t MaxDescription = 1 << 20;
 
-std::shared_ptr<const Weight> readNetwork(const char* path, bool useHugePages) {
+std::string formatRuleBits(uint32_t mask) {
+	std::string out;
+	auto append = [&](const char* name) {
+		if (!out.empty())
+			out += ", ";
+		out += name;
+	};
+	if (mask & 0x1u)
+		append("freestyle");
+	if (mask & 0x2u)
+		append("standard");
+	if (mask & 0x4u)
+		append("renju");
+	if (mask & ~0x7u)
+		append("other");
+	return out.empty() ? "none" : out;
+}
+
+void validateRuleCompatibility(uint32_t weightRuleMask, uint32_t requiredRuleMask) {
+	if (requiredRuleMask != 0 && (weightRuleMask & requiredRuleMask) == 0) {
+		throw std::runtime_error("Mix9SVQ weights do not support rule '" + formatRuleBits(requiredRuleMask) +
+								 "' (weight supports: " + formatRuleBits(weightRuleMask) + ")");
+	}
+}
+
+void validateHeaderFields(const Header& header, uint32_t requiredRuleMask) {
+	const auto [magic, arch, rules, sizes, description] = header;
+	if (magic != WeightMagic || arch != ArchHash)
+		throw std::runtime_error("Expected Mix9SVQ weights with matching architecture");
+	if (!(sizes & BoardSize15Bit))
+		throw std::runtime_error("Expected 15x15 Mix9SVQ weights");
+	if (rules == 0)
+		throw std::runtime_error("Mix9SVQ weights declare no supported rules");
+	validateRuleCompatibility(rules, requiredRuleMask);
+	if (description > MaxDescription)
+		throw std::runtime_error("Invalid Mix9SVQ payload size");
+}
+
+LoadedNetwork readNetwork(const char* path, uint32_t requiredRuleMask, bool useHugePages) {
 	std::ifstream file(path, std::ios::binary);
 	if (!file)
 		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
 	WeightFrameReader reader(file, sizeof(Header) + MaxDescription + PayloadBytes);
 	Header header{};
 	reader.readExact(header.data(), sizeof(header));
+	validateHeaderFields(header, requiredRuleMask);
 	const auto [magic, arch, rules, sizes, description] = header;
-	if (magic != 0xacd8cc6a || arch != ArchHash || !(rules & 1) || !(sizes & (1 << 14)))
-		throw std::runtime_error("Expected 15x15 freestyle Mix9SVQ weights");
-	if (description > MaxDescription)
-		throw std::runtime_error("Invalid Mix9SVQ payload size");
+	(void)magic;
+	(void)arch;
 	reader.skip(description);
 
 	// Keep the large allocation separate so weak cache entries cannot retain it.
@@ -82,20 +122,41 @@ std::shared_ptr<const Weight> readNetwork(const char* path, bool useHugePages) {
 	read(w->buckets);
 	reader.finish();
 	backend::preprocessWeights(*w);
-	return w;
+	return {std::move(w), rules, sizes};
 }
+
+struct CachedNetwork {
+	std::weak_ptr<const Weight> weight;
+	uint32_t ruleMask = 0;
+	uint32_t boardSizeMask = 0;
+};
 } // namespace
 
-std::shared_ptr<const Weight> loadNetwork(const char* path, bool useHugePages) {
+NetworkHeader inspectNetworkHeader(const char* path) {
+	std::ifstream file(path, std::ios::binary);
+	if (!file)
+		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
+	WeightFrameReader reader(file, sizeof(Header) + MaxDescription + PayloadBytes);
+	Header header{};
+	reader.readExact(header.data(), sizeof(header));
+	validateHeaderFields(header, 0);
+	return {header[1], header[2], header[3]};
+}
+
+LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask, bool useHugePages) {
 	static std::mutex mutex;
-	static std::map<std::pair<std::string, bool>, std::weak_ptr<const Weight>> cache;
+	static std::map<std::pair<std::string, bool>, CachedNetwork> cache;
 	std::lock_guard lock(mutex);
-	std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
+	std::erase_if(cache, [](const auto& entry) { return entry.second.weight.expired(); });
 	const auto key = std::make_pair(std::string(path), useHugePages);
-	if (auto existing = cache[key].lock())
-		return existing;
-	auto weight = readNetwork(path, useHugePages);
-	cache[key] = weight;
-	return weight;
+	if (auto it = cache.find(key); it != cache.end()) {
+		if (auto existing = it->second.weight.lock()) {
+			validateRuleCompatibility(it->second.ruleMask, requiredRuleMask);
+			return {std::move(existing), it->second.ruleMask, it->second.boardSizeMask};
+		}
+	}
+	auto loaded = readNetwork(path, requiredRuleMask, useHugePages);
+	cache[key] = {loaded.weight, loaded.ruleMask, loaded.boardSizeMask};
+	return loaded;
 }
 } // namespace Momoku::NNUE

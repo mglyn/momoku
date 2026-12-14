@@ -8,13 +8,14 @@
 #include "position.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 
 #include "nnue/nnue_accumulator.h"
-#include <cmath>
 
 namespace {
 
@@ -25,21 +26,27 @@ using Momoku::NNUE::makeLargeSharedIf;
 using Momoku::NNUE::makeLargeUniqueIf;
 using Momoku::NNUE::Weight;
 
-// Each perspective remembers the position it last evaluated. On a search
-// branch, rewind to the common prefix and transform just the new stones.
-struct Evaluator {
-	std::shared_ptr<const Weight> weight;
-	Accumulator accumulators[2];
-	Square moves[2][MAX_MOVE];
-	int lengths[2]{};
+bool isInternalToken(const std::string& path) {
+	return path == "<internal>" || path == "default";
+}
 
-	explicit Evaluator(std::shared_ptr<const Weight> w)
-		: weight(std::move(w)), accumulators{Accumulator(*weight), Accumulator(*weight)} {}
+// Each perspective remembers the position it last evaluated and owns a pointer to
+// its side-to-move weight (shared for symmetric rules, distinct for Renju).
+struct Evaluator {
+	std::array<std::shared_ptr<const Weight>, SIDE_NUM> weights;
+	Accumulator accumulators[SIDE_NUM];
+	Square moves[SIDE_NUM][MAX_MOVE];
+	int lengths[SIDE_NUM]{};
+
+	Evaluator(std::shared_ptr<const Weight> blackWeight, std::shared_ptr<const Weight> whiteWeight)
+		: weights{std::move(blackWeight), std::move(whiteWeight)},
+		  accumulators{Accumulator(*weights[P1]), Accumulator(*weights[P2])} {}
 
 	Accumulator& sync(const Position& pos) {
 		const int count = pos.cntMove();
 		const int side = count & 1;
 		auto& acc = accumulators[side];
+		const Weight& weight = *weights[side];
 		const int limit = std::min(count, lengths[side]);
 		int common = 0;
 		while (common < limit && moves[side][common] == pos.moveAt(common))
@@ -48,7 +55,7 @@ struct Evaluator {
 			acc.undo();
 		for (int ply = common; ply < count; ++ply) {
 			const Square sq = pos.moveAt(ply);
-			acc.move(*weight, (ply & 1) ^ side, sq.x(), sq.y());
+			acc.move(weight, (ply & 1) ^ side, sq.x(), sq.y());
 			moves[side][ply] = sq;
 		}
 		lengths[side] = count;
@@ -57,10 +64,12 @@ struct Evaluator {
 };
 
 std::mutex loadMutex;
-std::shared_ptr<const Weight> activeWeight;
+std::array<std::shared_ptr<const Weight>, SIDE_NUM> activeWeights{};
+std::array<uint32_t, SIDE_NUM> activeWeightRuleMasks{};
 Nnue::HugePageMode hugePageMode = Nnue::HugePageMode::Auto;
 size_t configuredThreads = 1;
 std::atomic<size_t> generation{0};
+std::atomic<uint32_t> activeRuleMask{0};
 std::atomic<bool> active{false};
 
 bool useWeightHugePagesFor(Nnue::HugePageMode mode) {
@@ -71,23 +80,31 @@ bool useEvaluatorHugePagesFor(Nnue::HugePageMode mode, size_t threads) {
 	return mode == Nnue::HugePageMode::On || (mode == Nnue::HugePageMode::Auto && threads <= 1);
 }
 
+void refreshActiveStateLocked() {
+	const bool ready = activeWeights[P1] != nullptr && activeWeights[P2] != nullptr;
+	const uint32_t mask = ready ? (activeWeightRuleMasks[P1] & activeWeightRuleMasks[P2]) : 0u;
+	activeRuleMask.store(mask, std::memory_order_release);
+	active.store(ready, std::memory_order_release);
+	generation.fetch_add(1, std::memory_order_release);
+}
+
 Evaluator& threadEvaluator() {
 	thread_local std::unique_ptr<Evaluator, LargePageDeleter<Evaluator>> evaluator;
 	thread_local size_t loadedGeneration = 0;
 
 	const size_t currentGen = generation.load(std::memory_order_acquire);
 	if (loadedGeneration != currentGen || !evaluator) {
-		std::shared_ptr<const Weight> localWeight;
+		std::array<std::shared_ptr<const Weight>, SIDE_NUM> localWeights{};
 		bool useEvalHp = false;
 		{
 			std::lock_guard<std::mutex> lock(loadMutex);
-			if (!activeWeight)
+			if (!activeWeights[P1] || !activeWeights[P2])
 				throw std::runtime_error("NNUE weights are not loaded");
-			localWeight = activeWeight;
+			localWeights = activeWeights;
 			useEvalHp = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
 		}
 		evaluator.reset();
-		evaluator = makeLargeUniqueIf<Evaluator>(useEvalHp, std::move(localWeight));
+		evaluator = makeLargeUniqueIf<Evaluator>(useEvalHp, std::move(localWeights[P1]), std::move(localWeights[P2]));
 		loadedGeneration = currentGen;
 	}
 	return *evaluator;
@@ -97,6 +114,20 @@ Evaluator& threadEvaluator() {
 
 bool Nnue::enabled() {
 	return active.load(std::memory_order_acquire);
+}
+
+uint32_t Nnue::loadedRuleMask() {
+	return activeRuleMask.load(std::memory_order_acquire);
+}
+
+bool Nnue::supportsRule(Rule rule) {
+	return enabled() && (loadedRuleMask() & ruleMaskBit(rule)) != 0;
+}
+
+bool Nnue::isDualWeight() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	return activeWeights[P1] != nullptr && activeWeights[P2] != nullptr &&
+		   activeWeights[P1].get() != activeWeights[P2].get();
 }
 
 const char* Nnue::isa() {
@@ -109,13 +140,24 @@ void Nnue::setHugePages(HugePageMode mode) {
 	const bool prevEval = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
 	const bool nextWeight = useWeightHugePagesFor(mode);
 	const bool nextEval = useEvaluatorHugePagesFor(mode, configuredThreads);
-	if (activeWeight && prevWeight != nextWeight) {
-		// Clone from the in-memory weight so moving/removing the file on disk
+	const bool hasAnyWeight = activeWeights[P1] != nullptr || activeWeights[P2] != nullptr;
+	if (hasAnyWeight && prevWeight != nextWeight) {
+		// Clone from the in-memory weight(s) so moving/removing the file on disk
 		// cannot fail or abort a running engine when changing allocation mode.
-		activeWeight = makeLargeSharedIf<Weight>(nextWeight, *activeWeight);
+		// Preserve pointer sharing when both sides use the same Weight instance.
+		if (activeWeights[P1] && activeWeights[P1].get() == activeWeights[P2].get()) {
+			auto cloned = makeLargeSharedIf<Weight>(nextWeight, *activeWeights[P1]);
+			activeWeights[P1] = cloned;
+			activeWeights[P2] = std::move(cloned);
+		} else {
+			if (activeWeights[P1])
+				activeWeights[P1] = makeLargeSharedIf<Weight>(nextWeight, *activeWeights[P1]);
+			if (activeWeights[P2])
+				activeWeights[P2] = makeLargeSharedIf<Weight>(nextWeight, *activeWeights[P2]);
+		}
 	}
 	hugePageMode = mode;
-	if (activeWeight && (prevWeight != nextWeight || prevEval != nextEval))
+	if (activeWeights[P1] && activeWeights[P2] && (prevWeight != nextWeight || prevEval != nextEval))
 		generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -130,7 +172,7 @@ void Nnue::setThreadCount(size_t threads) {
 	const bool prevEval = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
 	const bool nextEval = useEvaluatorHugePagesFor(hugePageMode, nextThreads);
 	configuredThreads = nextThreads;
-	if (activeWeight && prevEval != nextEval)
+	if (activeWeights[P1] && activeWeights[P2] && prevEval != nextEval)
 		generation.fetch_add(1, std::memory_order_release);
 }
 
@@ -139,18 +181,20 @@ size_t Nnue::threadCount() {
 	return configuredThreads;
 }
 
-bool Nnue::load(const std::string& path, std::string& error) {
+bool Nnue::load(const std::string& path, std::string& error, Rule rule) {
 	try {
 		std::lock_guard<std::mutex> lock(loadMutex);
-		if (path == "<internal>" || path == "default") {
-			activeWeight.reset();
-			active.store(false, std::memory_order_release);
+		if (isInternalToken(path)) {
+			activeWeights = {};
+			activeWeightRuleMasks = {};
 		} else {
-			auto weight = loadNetwork(path.c_str(), useWeightHugePagesFor(hugePageMode));
-			activeWeight = std::move(weight);
-			active.store(true, std::memory_order_release);
+			auto loaded = loadNetwork(path.c_str(), ruleMaskBit(rule), useWeightHugePagesFor(hugePageMode));
+			activeWeights[P1] = loaded.weight;
+			activeWeights[P2] = std::move(loaded.weight);
+			activeWeightRuleMasks[P1] = loaded.ruleMask;
+			activeWeightRuleMasks[P2] = loaded.ruleMask;
 		}
-		generation.fetch_add(1, std::memory_order_release);
+		refreshActiveStateLocked();
 		error.clear();
 		return true;
 	} catch (const std::exception& e) {
@@ -159,9 +203,98 @@ bool Nnue::load(const std::string& path, std::string& error) {
 	}
 }
 
+bool Nnue::loadSide(Piece side, const std::string& path, std::string& error, Rule rule) {
+	if (side != P1 && side != P2) {
+		error = "Invalid NNUE weight side";
+		return false;
+	}
+	try {
+		std::lock_guard<std::mutex> lock(loadMutex);
+		if (isInternalToken(path)) {
+			activeWeights[side].reset();
+			activeWeightRuleMasks[side] = 0;
+		} else {
+			const uint32_t requiredBit = ruleMaskBit(rule);
+			auto loaded = loadNetwork(path.c_str(), requiredBit, useWeightHugePagesFor(hugePageMode));
+			const Piece other = ~side;
+			if (activeWeights[other] && (activeWeightRuleMasks[other] & requiredBit) == 0) {
+				activeWeights[other].reset();
+				activeWeightRuleMasks[other] = 0;
+			}
+			activeWeights[side] = std::move(loaded.weight);
+			activeWeightRuleMasks[side] = loaded.ruleMask;
+		}
+		refreshActiveStateLocked();
+		error.clear();
+		return true;
+	} catch (const std::exception& e) {
+		error = e.what();
+		return false;
+	}
+}
+
+bool Nnue::loadPair(const std::string& blackPath, const std::string& whitePath, std::string& error, Rule rule) {
+	try {
+		std::lock_guard<std::mutex> lock(loadMutex);
+		const bool blackInternal = isInternalToken(blackPath);
+		const bool whiteInternal = isInternalToken(whitePath);
+		if (blackInternal && whiteInternal) {
+			activeWeights = {};
+			activeWeightRuleMasks = {};
+			refreshActiveStateLocked();
+			error.clear();
+			return true;
+		}
+		if (blackInternal != whiteInternal) {
+			error = "Both black and white NNUE weight paths must be specified";
+			return false;
+		}
+		const uint32_t requiredBit = ruleMaskBit(rule);
+		const bool useHp = useWeightHugePagesFor(hugePageMode);
+		auto loadedBlack = loadNetwork(blackPath.c_str(), requiredBit, useHp);
+		auto loadedWhite = (whitePath == blackPath) ? loadedBlack : loadNetwork(whitePath.c_str(), requiredBit, useHp);
+		activeWeights[P1] = std::move(loadedBlack.weight);
+		activeWeights[P2] = std::move(loadedWhite.weight);
+		activeWeightRuleMasks[P1] = loadedBlack.ruleMask;
+		activeWeightRuleMasks[P2] = loadedWhite.ruleMask;
+		refreshActiveStateLocked();
+		error.clear();
+		return true;
+	} catch (const std::exception& e) {
+		error = e.what();
+		return false;
+	}
+}
+
+void Nnue::unload() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	if (!activeWeights[P1] && !activeWeights[P2])
+		return;
+	activeWeights = {};
+	activeWeightRuleMasks = {};
+	refreshActiveStateLocked();
+}
+
+bool Nnue::unloadIfIncompatible(Rule rule) {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	const uint32_t requiredBit = ruleMaskBit(rule);
+	bool unloaded = false;
+	for (int s = 0; s < SIDE_NUM; ++s) {
+		if (activeWeights[s] && (activeWeightRuleMasks[s] & requiredBit) == 0) {
+			activeWeights[s].reset();
+			activeWeightRuleMasks[s] = 0;
+			unloaded = true;
+		}
+	}
+	if (unloaded)
+		refreshActiveStateLocked();
+	return unloaded;
+}
+
 int Nnue::evaluate(const Position& pos, float* wdl) {
 	auto& evaluator = threadEvaluator();
-	auto [win, loss, draw] = evaluator.sync(pos).evaluateValue(*evaluator.weight);
+	const int side = pos.cntMove() & 1;
+	auto [win, loss, draw] = evaluator.sync(pos).evaluateValue(*evaluator.weights[side]);
 	const float peak = std::max({win, loss, draw});
 	win = std::exp(win - peak);
 	loss = std::exp(loss - peak);
@@ -187,6 +320,7 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 	for (int i = 0; i < count; ++i)
 		candIndices[i] = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
 	auto& evaluator = threadEvaluator();
-	evaluator.sync(pos).evaluatePolicy(*evaluator.weight, candIndices, count, outScores);
+	const int side = pos.cntMove() & 1;
+	evaluator.sync(pos).evaluatePolicy(*evaluator.weights[side], candIndices, count, outScores);
 	return true;
 }

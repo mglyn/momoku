@@ -8,7 +8,9 @@
 #include "misc.h"
 #include "move.h"
 #include "nnue.h"
+#include "nnue/network.h"
 #include "opening.h"
+#include "rule.h"
 #include "time_management.h"
 #include "tt.h"
 #include <future>
@@ -2337,6 +2339,150 @@ void test_wide_fallback_single_move_policy_consistency() {
 	check(scoreNoTt == scoreWithTt, "single-move lazy wide fallback policy score must match with and without ttMove");
 }
 
+void test_rule_profile_and_param_overrides(SearchHarness& harness) {
+	// Rule enum parsing, bitmask alignment with Rapfi headers, and formatting.
+	check(ruleMaskBit(Rule::Freestyle) == 0x1u, "Freestyle rule mask bit must be 0x1");
+	check(ruleMaskBit(Rule::Standard) == 0x2u, "Standard rule mask bit must be 0x2");
+	check(ruleMaskBit(Rule::Renju) == 0x4u, "Renju rule mask bit must be 0x4");
+	check(parseRule("freestyle") == Rule::Freestyle, "parseRule must accept lowercase freestyle");
+	check(parseRule("STANDARD") == Rule::Standard, "parseRule must accept uppercase STANDARD");
+	check(parseRule("Renju") == Rule::Renju, "parseRule must accept mixed-case Renju");
+	check(!parseRule("") && !parseRule("caro"), "parseRule must reject unknown rule names");
+	check(formatRuleMask(0) == "none", "formatRuleMask(0) must be 'none'");
+	check(formatRuleMask(0x1u) == "freestyle", "formatRuleMask(0x1) must be 'freestyle'");
+	check(formatRuleMask(0x3u) == "freestyle, standard", "formatRuleMask(0x3) must list freestyle and standard");
+	check(formatRuleMask(0x7u) == "freestyle, standard, renju", "formatRuleMask(0x7) must list all three rules");
+	check(formatRuleMask(0x8u) == "other", "formatRuleMask(0x8) must report unknown bits as 'other'");
+	check(formatRuleMask(0x9u) == "freestyle, other", "formatRuleMask(0x9) must combine known and unknown bits");
+
+	// RuleProfile metadata invariants.
+	const RuleProfile& fs = ruleProfile(Rule::Freestyle);
+	const RuleProfile& st = ruleProfile(Rule::Standard);
+	const RuleProfile& rj = ruleProfile(Rule::Renju);
+	check(fs.implemented && fs.symmetricWeights && fs.zobristSalt == 0ULL,
+		  "Freestyle profile must be implemented, symmetric, and keep zobristSalt == 0 for NFC");
+	check(!st.implemented && st.symmetricWeights && st.zobristSalt != 0ULL,
+		  "Standard profile must be symmetric with non-zero zobristSalt and gated until implemented");
+	check(!rj.implemented && !rj.symmetricWeights && rj.zobristSalt != 0ULL && rj.zobristSalt != st.zobristSalt,
+		  "Renju profile must be asymmetric with distinct non-zero zobristSalt");
+
+	// Parameter layering: non-overridden params inherit profile defaults; explicit overrides stick.
+	RuleProfile custom = rj;
+	custom.defaultParams.razorBase = 99;
+	custom.defaultParams.policyLmrBias = 320;
+	custom.defaultParams.timeMovesToGo = 28;
+	const SearchParams resolved = resolveSearchParams(custom, [](std::string_view name) -> std::optional<int> {
+		if (name == "RazorBase")
+			return 77;
+		return std::nullopt;
+	});
+	check(resolved.razorBase == 77, "explicit override must take precedence over rule profile default");
+	check(resolved.policyLmrBias == 320 && resolved.timeMovesToGo == 28,
+		  "non-overridden parameters must inherit active rule profile defaults");
+
+	// Engine rule switching, unimplemented-rule rejection, and override tracking.
+	Engine& engine = harness.raw_engine();
+	engine.clear_tune_param_overrides();
+	check(engine.rule() == Rule::Freestyle, "Engine must default to Rule::Freestyle");
+	check(!engine.has_tune_param_override("RazorBase"), "fresh Engine must have no tune param overrides");
+
+	std::string error;
+	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "setting Freestyle rule must succeed");
+	check(engine.set_options("RazorBase", 77), "setting valid tune param RazorBase must succeed");
+	check(engine.has_tune_param_override("RazorBase"), "set_options must record tune param override");
+	check(!engine.has_tune_param_override("FutilityBase"), "untouched param must not be marked overridden");
+	check(engine.get_options()["RazorBase"] == 77, "RazorBase option value must reflect override");
+
+	check(!engine.set_rule(Rule::Standard, error) && !error.empty(),
+		  "unimplemented Standard rule must fail cleanly in PR 0");
+	check(!engine.set_rule(Rule::Renju, error) && !error.empty(), "unimplemented Renju rule must fail cleanly in PR 0");
+	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
+		  "rejected rule change must preserve active rule and parameter overrides");
+
+	engine.clear_tune_param_overrides();
+	check(!engine.has_tune_param_override("RazorBase"), "clear_tune_param_overrides must clear override set");
+	check(engine.get_options()["RazorBase"] == fs.defaultParams.razorBase,
+		  "clear_tune_param_overrides must restore active rule defaults");
+
+	// NNUE dual-slot validation without requiring external weight files.
+	check(!Nnue::loadPair("<internal>", "nonexistent-white.bin.lz4", error, Rule::Freestyle),
+		  "loadPair with only one internal side must fail");
+	check(!Nnue::loadSide(P1, "nonexistent-black.bin.lz4", error, Rule::Freestyle),
+		  "loadSide with missing file must fail");
+	check(Nnue::loadPair("<internal>", "<internal>", error, Rule::Freestyle) && !Nnue::enabled(),
+		  "loadPair with both sides internal must unload cleanly");
+}
+
+void test_nnue_dual_slot_and_rule_mask(const char* weightPath) {
+	const auto hdr = Momoku::NNUE::inspectNetworkHeader(weightPath);
+	check((hdr.ruleMask & ruleMaskBit(Rule::Freestyle)) != 0, "fixture weight must declare Freestyle rule bit");
+	check((hdr.boardSizeMask & (1u << 14)) != 0, "fixture weight must support 15x15 board");
+
+	std::string error;
+	check(Nnue::load(weightPath, error, Rule::Freestyle), error);
+	check(Nnue::enabled(), "single-weight load must enable NNUE");
+	check(Nnue::supportsRule(Rule::Freestyle), "loaded Freestyle weight must support Freestyle");
+	check(!Nnue::supportsRule(Rule::Standard) && !Nnue::supportsRule(Rule::Renju),
+		  "Freestyle-only weight must not report Standard or Renju compatibility");
+	check(!Nnue::isDualWeight(), "single-weight load must share one Weight across both perspectives");
+
+	Position posBlack(RULE_BOARD_SIZE, false);
+	play(posBlack, {Square(7, 7), Square(8, 8), Square(6, 7), Square(8, 7)});
+	Position posWhite(RULE_BOARD_SIZE, false);
+	play(posWhite, {Square(7, 7), Square(8, 8), Square(6, 7)});
+	const Square cands[3] = {Square(7, 6), Square(9, 8), Square(5, 7)};
+
+	const int baseEvalB = Nnue::evaluate(posBlack);
+	const int baseEvalW = Nnue::evaluate(posWhite);
+	float basePolB[3]{}, basePolW[3]{};
+	check(Nnue::evaluatePolicy(posBlack, cands, 3, basePolB), "policy eval must succeed for Black-to-move");
+	check(Nnue::evaluatePolicy(posWhite, cands, 3, basePolW), "policy eval must succeed for White-to-move");
+
+	// Loading a Freestyle weight under Standard or Renju must fail without disturbing active weights.
+	check(!Nnue::load(weightPath, error, Rule::Standard) && !error.empty(),
+		  "loading Freestyle weight for Standard must fail");
+	check(!Nnue::load(weightPath, error, Rule::Renju) && !error.empty(),
+		  "loading Freestyle weight for Renju must fail");
+	check(!Nnue::loadSide(P1, weightPath, error, Rule::Renju) && !error.empty(),
+		  "loadSide with incompatible rule must fail");
+	check(!Nnue::loadPair(weightPath, weightPath, error, Rule::Renju) && !error.empty(),
+		  "loadPair with incompatible rule must fail");
+	check(Nnue::enabled() && Nnue::supportsRule(Rule::Freestyle),
+		  "failed rule-mismatch loads must preserve previously loaded NNUE weights");
+
+	// Staged dual-slot load: active only after both perspectives are loaded.
+	Nnue::unload();
+	check(!Nnue::enabled() && Nnue::loadedRuleMask() == 0, "unload must disable NNUE and clear rule mask");
+	check(Nnue::loadSide(P1, weightPath, error, Rule::Freestyle), error);
+	check(!Nnue::enabled(), "staging only P1 side must leave NNUE inactive until P2 is loaded");
+	check(Nnue::loadSide(P2, weightPath, error, Rule::Freestyle), error);
+	check(Nnue::enabled() && Nnue::supportsRule(Rule::Freestyle), "loading both perspectives must activate NNUE");
+	check(!Nnue::isDualWeight(), "loading identical path into both slots must share cached Weight");
+	check(Nnue::evaluate(posBlack) == baseEvalB && Nnue::evaluate(posWhite) == baseEvalW,
+		  "two-side staged load must produce identical evaluations");
+	float stagedPolB[3]{}, stagedPolW[3]{};
+	check(Nnue::evaluatePolicy(posBlack, cands, 3, stagedPolB) && Nnue::evaluatePolicy(posWhite, cands, 3, stagedPolW),
+		  "staged two-side load must evaluate policy");
+	for (int i = 0; i < 3; ++i)
+		check(stagedPolB[i] == basePolB[i] && stagedPolW[i] == basePolW[i],
+			  "staged two-side policy logits must match single-weight load");
+
+	// Atomic loadPair with identical paths must also share the Weight and match evals.
+	check(Nnue::loadPair(weightPath, weightPath, error, Rule::Freestyle), error);
+	check(Nnue::enabled() && !Nnue::isDualWeight(), "loadPair with identical paths must share one Weight");
+	check(Nnue::evaluate(posBlack) == baseEvalB && Nnue::evaluate(posWhite) == baseEvalW,
+		  "loadPair must produce identical evaluations");
+
+	// unloadIfIncompatible must retain compatible weights and drop incompatible ones.
+	check(!Nnue::unloadIfIncompatible(Rule::Freestyle) && Nnue::enabled(),
+		  "unloadIfIncompatible(Freestyle) must keep Freestyle weight loaded");
+	check(Nnue::unloadIfIncompatible(Rule::Renju) && !Nnue::enabled(),
+		  "unloadIfIncompatible(Renju) must unload Freestyle weight");
+
+	// Restore active Freestyle weight for subsequent NNUE tests.
+	check(Nnue::load(weightPath, error, Rule::Freestyle), error);
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2366,6 +2512,7 @@ int main(int argc, char** argv) {
 		run_test("t4h3_defence_preserves_own_tdh3_win", [&] { test_t4h3_defence_preserves_own_tdh3_win(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
+		run_test("rule_profile_and_param_overrides", [&] { test_rule_profile_and_param_overrides(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
@@ -2389,6 +2536,7 @@ int main(int argc, char** argv) {
 		if (argc > 1) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
+			run_test("nnue_dual_slot_and_rule_mask", [&] { test_nnue_dual_slot_and_rule_mask(argv[1]); });
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
 			run_test("rfp_skips_opponent_t4h3_nnue", [&] { test_rfp_skips_opponent_t4h3(harness); });
 			run_test("wide_fallback_single_move_policy_consistency", test_wide_fallback_single_move_policy_consistency);
