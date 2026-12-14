@@ -216,15 +216,17 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 			}
 
 			// In Renju, verify that a Black T4H3 actually produces a legal (non-forbidden)
-			// open-four follow-up along `f3Dir`, and collect any opposite-side extra defence
-			// squares opened by a forbidden point on the F3 line.
+			// open-four follow-up along `f3Dir` after simulating White's forced block at
+			// `b4Squares[0]`, and collect any opposite-side extra defence squares opened
+			// by a forbidden point on the F3 line.
 			Square renjuExtraDefences[2]{};
 			int renjuExtraCount = 0;
 			if (pos.rule() == Rule::Renju && opponent == P1) {
 				if (f3Dir < 0)
 					continue;
+				const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
 				const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
-				if (!pos.validateRenjuBlackT4H3(attack, f3Dir, f3Mask, renjuExtraDefences, renjuExtraCount))
+				if (!pos.validateRenjuBlackT4H3(attack, b4Square, f3Dir, f3Mask, renjuExtraDefences, renjuExtraCount))
 					continue;
 			}
 
@@ -358,7 +360,10 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
-	stage += !ttValid;
+	if (!ttValid) {
+		this->ttMove = Square::NONE;
+		stage++;
+	}
 }
 
 bool MovePicker::shouldUseNnuePolicy() const {
@@ -536,6 +541,20 @@ bool MovePicker::tryExpandWide() {
 			if (pos.isLegalMove(sq))
 				pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
 		});
+	if (endIdx == 0 && pos.rule() == Rule::Renju && us == P1 && !pos.full()) {
+		const int sz = pos.gameSize();
+		for (int x = 0; x < sz; ++x) {
+			for (int y = 0; y < sz; ++y) {
+				const Square sq(x, y);
+				if (pos[sq] == Empty && sq != ttMove && !pos.isForbidden(sq)) {
+					if (useNnue)
+						pushUnscoredMove(sq);
+					else
+						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+				}
+			}
+		}
+	}
 	if (endIdx == 0)
 		return false;
 	extraScore();
@@ -616,6 +635,8 @@ void MovePicker::genMove() {
 			if (st.T5Square != ttMove) {
 				if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
 					pushMove(st.T5Square);
+				else if (opponentT5Count > 1)
+					scanForT5 = true;
 			} else
 				// ttMove was already returned in M_main_tt. For the normal one-T5
 				// contract there is nothing else to generate.
@@ -703,6 +724,8 @@ void MovePicker::genVCFMove() {
 			if (st.T5Square != ttMove) {
 				if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
 					pushMove(st.T5Square);
+				else if (opponentT5Count > 1)
+					scanForT5 = true;
 			} else
 				scanForT5 = opponentT5Count > 1;
 		}
@@ -831,11 +854,16 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		}
 	}
 
-	else if (st.cntT[T5][op]) {
-		if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5) {
+	else if (const int opponentT5Count = st.cntT[T5][op]; opponentT5Count) {
+		const bool cachedT5 = !pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5;
+		bool scanForT5 = !cachedT5;
+		if (cachedT5) {
 			if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
 				moves.push_back(st.T5Square);
-		} else {
+			else if (opponentT5Count > 1)
+				scanForT5 = true;
+		}
+		if (scanForT5) {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
 					if (Square sq(i, j);

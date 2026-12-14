@@ -42,7 +42,7 @@ class EngineTestAccess {
 
 		Value result = VALUE_NONE;
 		engine.threads.run_on_thread(0, [&] {
-			Position position(RULE_BOARD_SIZE);
+			Position position(RULE_BOARD_SIZE, true, engine.rule());
 			for (Square move : moves)
 				position.make_move(move);
 
@@ -73,7 +73,7 @@ class EngineTestAccess {
 
 		bool stopped = false;
 		engine.threads.run_on_thread(0, [&] {
-			Position position(RULE_BOARD_SIZE);
+			Position position(RULE_BOARD_SIZE, true, engine.rule());
 			for (Square move : moves)
 				position.make_move(move);
 
@@ -117,7 +117,7 @@ class EngineTestAccess {
 		Value result = VALUE_NONE;
 		uint64_t nodes = 0;
 		engine.threads.run_on_thread(0, [&] {
-			Position position(RULE_BOARD_SIZE);
+			Position position(RULE_BOARD_SIZE, true, engine.rule());
 			for (Square move : moves)
 				position.make_move(move);
 
@@ -151,7 +151,7 @@ class EngineTestAccess {
 		engine.search_clear();
 		Value storedEval = VALUE_ZERO;
 		engine.threads.run_on_thread(0, [&] {
-			Position position(RULE_BOARD_SIZE);
+			Position position(RULE_BOARD_SIZE, true, engine.rule());
 			for (Square move : moves)
 				position.make_move(move);
 
@@ -2646,38 +2646,219 @@ void test_renju_search_tactics(SearchHarness& harness) {
 	}
 
 	// 3. Black exact-5 overrides simultaneous overline at (8,7) and wins immediately
-	// (with White blocking (8,2) so (8,7) is the unique exact-5 square).
+	// (with White blocking (8,2) so (8,7) is the unique exact-5 square, and dummy White
+	// stones scattered to avoid premature White lines).
 	{
 		const std::vector<Square> seq{
-			Square(5, 7), Square(8, 2),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 2),
-			Square(9, 7), Square(0, 3),	 Square(10, 7), Square(0, 4),  Square(8, 3), Square(14, 0),
-			Square(8, 4), Square(14, 1), Square(8, 5),	Square(14, 2), Square(8, 6), Square(14, 3),
+			Square(5, 7), Square(8, 2),	 Square(6, 7),	Square(0, 0),  Square(7, 7), Square(0, 2),
+			Square(9, 7), Square(0, 4),	 Square(10, 7), Square(0, 6),  Square(8, 3), Square(14, 0),
+			Square(8, 4), Square(14, 2), Square(8, 5),	Square(14, 4), Square(8, 6), Square(14, 6),
 		};
 		const SearchResult res = harness.run_depth(seq, 4, true);
 		check(res.bestMove == Square(8, 7) && is_win(res.score),
 			  "Renju Black exact-5 must override overline and win at (8,7), got " + square_name(res.bestMove));
 	}
 
-	// 4. White T5 at a Black-forbidden square (7,7) is an unstoppable win for White,
-	// and Black at root still plays a legal non-forbidden move (never `none` or forbidden (7,7)).
+	// 4. Regression P1-01 / T-01: White has a SINGLE T5 at (9,7), which is double-three
+	// forbidden for Black (14,12 blocks White's other end). Root fallback must still search
+	// legal moves (nodes > 0), report proven mated_in(1) (not -VALUE_INFINITE / 0), and play
+	// a legal non-forbidden move.
 	{
-		// Black has double-three at (7,7): (5,7),(6,7) and (7,5),(7,6).
-		// White plays four-in-a-row along main diagonal ending at (7,7): (8,8),(9,9),(10,10),(11,11).
 		const std::vector<Square> seq{
-			Square(5, 7), Square(8, 8),	  Square(6, 7), Square(9, 9),
-			Square(7, 5), Square(10, 10), Square(7, 6), Square(11, 11),
+			Square(7, 7),	Square(10, 8), Square(8, 7), Square(11, 9),	 Square(9, 5),
+			Square(12, 10), Square(9, 6),  Square(0, 0), Square(14, 12), Square(13, 11),
 		};
 		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
-		for (Square sq : seq)
-			pos.make_move(sq);
-		check(pos.side_to_move() == P1 && pos.type(P2, Square(7, 7)) == T5 && pos.isForbidden(Square(7, 7)),
-			  "fixture must leave White T5 on Black-forbidden square (7,7)");
+		play(pos, seq);
+		check(pos.side_to_move() == P1 && pos.st().cntT[T5][P2] == 1 && pos.type(P2, Square(9, 7)) == T5 &&
+				  pos.isForbidden(Square(9, 7)),
+			  "P1-01 fixture must leave White with a unique T5 on Black-forbidden square (9,7)");
 
 		const SearchResult res = harness.run_depth(seq, 4, true);
-		check(res.bestMove != Square::NONE && res.bestMove != Square(7, 7) && pos.isLegalMove(res.bestMove),
-			  "Renju Black faced with forbidden T5 block must play a legal non-forbidden move, got " +
+		check(res.nodes > 0, "P1-01 regression: root fallback searched 0 nodes");
+		check(res.bestMove != Square::NONE && res.bestMove != Square(9, 7) && pos.isLegalMove(res.bestMove),
+			  "P1-01 regression: Renju Black must play a legal non-forbidden move, got " + square_name(res.bestMove));
+		check(res.score != -VALUE_INFINITE && res.score == mated_in(1),
+			  "P1-01 regression: expected proven mated_in(1), got score=" + std::to_string(res.score));
+	}
+
+	// 5. Regression P1-02: Black T4H3 at (8,8) and (7,8) whose F3->F4 follow-up is double-four
+	// BEFORE White's forced block at (7,9) but becomes a LEGAL TH4 AFTER White plays (7,9).
+	// White must validate the threat and defend (never blunder into forced mate).
+	{
+		const std::vector<Square> seq{
+			Square(7, 7), Square(1, 11), Square(7, 5),	Square(2, 11), Square(7, 6),
+			Square(3, 9), Square(6, 8),	 Square(3, 10), Square(9, 7),  Square(7, 4),
+			Square(9, 8), Square(12, 4), Square(10, 6), Square(6, 5),  Square(11, 5),
+		};
+		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(pos, seq);
+		check(pos.side_to_move() == P2 && pos.type(P1, Square(8, 8)) == T4H3 && pos.type(P1, Square(7, 8)) == T4H3,
+			  "P1-02 fixture must leave Black with T4H3 at (8,8) and (7,8)");
+		const std::vector<Square> defs = genT4H3Defence(pos);
+		check(contains_move(defs, Square(8, 8)) && contains_move(defs, Square(7, 8)) &&
+				  contains_move(defs, Square(7, 9)),
+			  "P1-02 regression: genT4H3Defence missed real post-reply Black T4H3 defences");
+
+		const SearchResult res = harness.run_depth(seq, 2, true);
+		check(res.nodes > 0 && contains_move(defs, res.bestMove),
+			  "P1-02 regression: White blundered outside T4H3 defences, got " + square_name(res.bestMove));
+		check(!is_loss(res.score), "P1-02 regression: White defence should not be immediately mated at depth 2");
+	}
+
+	// 6. Regression P1-03: Renju Black with 0 legal moves on a non-full board (only forbidden
+	// empty squares remain) loses immediately (`mated_in(ply)`), NOT draw/static eval.
+	// Build a clean 223-ply non-5-in-a-row tiling with 2 empties: (1,0) is overline-forbidden
+	// for Black (Black at (0,0),(2,0),(3,0),(4,0),(5,0)), and (14,14) is legal.
+	// Playing White (14,14) leaves Black with 0 legal moves -> immediate mate_in(1) for White!
+	{
+		std::array<std::array<Piece, RULE_BOARD_SIZE>, RULE_BOARD_SIZE> grid{};
+		for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+			for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+				grid[x][y] = (((x / 2) + y) & 1) == 0 ? P1 : P2;
+
+		// Place Black's 6-in-a-row overline around empty (1,0), capped by White at (6,0).
+		grid[0][0] = P1;
+		grid[1][0] = Empty;
+		grid[2][0] = P1;
+		grid[3][0] = P1;
+		grid[4][0] = P1;
+		grid[5][0] = P1;
+		grid[6][0] = P2;
+		grid[14][14] = Empty;
+
+		// Balance stone counts to 112 Black and 111 White (223 plies -> White to move) without
+		// introducing any 5-in-a-row.
+		auto countPieces = [&]() {
+			int b = 0, w = 0;
+			for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+				for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+					if (grid[x][y] == P1)
+						++b;
+					else if (grid[x][y] == P2)
+						++w;
+				}
+			return std::pair<int, int>{b, w};
+		};
+		auto [bCnt, wCnt] = countPieces();
+		// Flip well-separated interior cells on rows y=12..13 if needed to match b=112, w=111.
+		for (int x = 1; x < 14 && bCnt != 112; x += 2) {
+			if (bCnt > 112 && grid[x][12] == P1) {
+				grid[x][12] = P2;
+				--bCnt;
+				++wCnt;
+			} else if (bCnt < 112 && grid[x][12] == P2) {
+				grid[x][12] = P1;
+				++bCnt;
+				--wCnt;
+			}
+		}
+		check(bCnt == 112 && wCnt == 111, "P1-03 fixture must balance to 112 Black and 111 White stones");
+
+		std::vector<Square> blacks, whites;
+		for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+			for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+				if (grid[x][y] == P1)
+					blacks.emplace_back(x, y);
+				else if (grid[x][y] == P2)
+					whites.emplace_back(x, y);
+			}
+		std::vector<Square> seq223;
+		seq223.reserve(223);
+		for (size_t i = 0; i < whites.size(); ++i) {
+			seq223.push_back(blacks[i]);
+			seq223.push_back(whites[i]);
+		}
+		seq223.push_back(blacks.back());
+
+		Position pos223(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(pos223, seq223);
+		check(pos223.cntMove() == 223 && pos223.side_to_move() == P2 && pos223.st().cntT[T5][P1] == 0 &&
+				  pos223.st().cntT[T5][P2] == 0 && pos223.isForbidden(Square(1, 0)) &&
+				  !pos223.isForbidden(Square(14, 14)),
+			  "P1-03 fixture setup invalid (expected 0 T5s, (1,0) forbidden, (14,14) legal)");
+
+		// Depth 1 and Depth 4 must both choose (14,14) with mate_in(1) (never (1,0) draw).
+		const SearchResult d1 = harness.run_depth(seq223, 1, true);
+		check(d1.bestMove == Square(14, 14) && d1.score == mate_in(1),
+			  "P1-03 regression (d1): expected (14,14) mate_in(1), got " + square_name(d1.bestMove) +
+				  " score=" + std::to_string(d1.score));
+		const SearchResult d4 = harness.run_depth(seq223, 4, true);
+		check(d4.bestMove == Square(14, 14) && d4.score == mate_in(1),
+			  "P1-03 regression (d4): expected (14,14) mate_in(1), got " + square_name(d4.bestMove) +
+				  " score=" + std::to_string(d4.score));
+
+		// Non-root search at ply=1 with window [mate_in(2)-1, mate_in(2)] must NOT be
+		// pruned by mate-distance pruning (verifies minWinOffset == 1 for Renju White;
+		// without it, beta clamps to mate_in(3) == alpha and returns 0 nodes).
+		const auto [nonPvScore, nonPvNodes] =
+			EngineTestAccess::non_pv_search(engine, seq223, mate_in(2) - 1, mate_in(2), 2, false);
+		check(nonPvNodes > 0 && nonPvScore == mate_in(2),
+			  "P1-03 regression (mate-distance pruning): expected non-PV mate_in(2) with nodes > 0, got " +
+				  std::to_string(nonPvScore) + " nodes=" + std::to_string(nonPvNodes));
+
+		// After White plays (14,14), Black has 0 legal moves on a non-full board:
+		// qsearch must immediately return -VALUE_MATE (mated_in(0)), and root search must
+		// report noMoves with score == -VALUE_MATE (not VALUE_DRAW).
+		std::vector<Square> seq224 = seq223;
+		seq224.push_back(Square(14, 14));
+		check(harness.qsearch(seq224, -VALUE_INFINITE, VALUE_INFINITE) == mated_in(0),
+			  "P1-03 regression (qsearch): 0-legal-move Renju Black must return mated_in(0)");
+		const SearchResult noMoveRes = harness.run_depth(seq224, 2, true);
+		check(noMoveRes.noMoves && noMoveRes.bestMove == Square::NONE && noMoveRes.score == -VALUE_MATE,
+			  "P1-03 regression (root no-moves): expected noMoves with -VALUE_MATE");
+	}
+
+	// 7. Regression P2-01: White has TWO T5 squares — cached st.T5Square=(9,7) is forbidden
+	// for Black while (4,2) is legal. Root generator, MovePicker (main & VCF), and search must
+	// recover (4,2) instead of falling back to non-T5 moves.
+	{
+		const std::vector<Square> seq{
+			Square(7, 7), Square(5, 3), Square(8, 7), Square(6, 4),
+			Square(9, 5), Square(7, 5), Square(9, 6), Square(8, 6),
+		};
+		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(pos, seq);
+		check(pos.side_to_move() == P1 && pos.st().cntT[T5][P2] == 2 && pos.type(P2, Square(4, 2)) == T5 &&
+				  !pos.isForbidden(Square(4, 2)) && pos.type(P2, Square(9, 7)) == T5 && pos.isForbidden(Square(9, 7)),
+			  "P2-01 fixture must have legal White T5 (4,2) and forbidden White T5 (9,7)");
+
+		check(move_set(genRootMove(pos)) == move_set({Square(4, 2)}),
+			  "P2-01 regression: genRootMove missed legal White T5 (4,2) when cached T5 was forbidden");
+		for (PickerMod mode : {P_main, P_VCF}) {
+			MovePicker mp(mode, pos, nullptr, nullptr, Square::NONE);
+			check(mp.nextMove() == Square(4, 2) && mp.nextMove() == Square::NONE,
+				  "P2-01 regression: MovePicker missed legal White T5 (4,2)");
+		}
+		const SearchResult res = harness.run_depth(seq, 2, true);
+		check(res.nodes > 0 && res.bestMove == Square(4, 2) && res.score == mated_in(1),
+			  "P2-01 regression: search must play legal T5 block (4,2) with mated_in(1), got " +
 				  square_name(res.bestMove));
-		check(is_loss(res.score), "Renju Black unable to block White T5 must evaluate as a proven loss");
+	}
+
+	// 8. Regression T-03: White facing Black's TH4 must still retain Black's Forbid-masked
+	// four threats via `hasFourOrHigherThreat` in both `genRootMove` and `MovePicker`.
+	{
+		const std::vector<Square> seq{
+			Square(4, 7),  Square(3, 7),  Square(5, 7),	 Square(7, 3),	Square(6, 7),	Square(0, 0),
+			Square(7, 4),  Square(0, 3),  Square(7, 5),	 Square(0, 6),	Square(7, 6),	Square(14, 0),
+			Square(11, 8), Square(14, 3), Square(11, 9), Square(14, 6), Square(11, 10),
+		};
+		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(pos, seq);
+		check(pos.side_to_move() == P2 && pos.st().cntT[T5][P1] == 0 && pos.st().cntT[T5][P2] == 0 &&
+				  pos.st().cntT[TH4][P2] == 0 && pos.st().cntT[TH4][P1] > 0 && pos.type(P1, Square(7, 7)) == Forbid &&
+				  pos.hasFourOrHigherThreat(P1, Square(7, 7)),
+			  "T-03 fixture must leave White facing Black TH4 plus Forbid-masked four at (7,7)");
+		const auto rootMoves = genRootMove(pos);
+		check(contains_move(rootMoves, Square(7, 7)),
+			  "T-03 regression: genRootMove dropped White defence on Black's Forbid-masked four (7,7)");
+		MovePicker mp(P_main, pos, nullptr, nullptr, Square::NONE);
+		std::vector<Square> picked;
+		for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+			picked.push_back(m);
+		check(contains_move(picked, Square(7, 7)),
+			  "T-03 regression: MovePicker dropped White defence on Black's Forbid-masked four (7,7)");
 	}
 }
 

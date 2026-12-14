@@ -457,6 +457,9 @@ def check_hugepages_regressions(engine, weight):
                     ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}"),
                     ("classical-internal", "bench --depth 1 --rule standard --nnue <internal>"),
                     ("no-nnue-mismatch", "bench --depth 1 --rule standard"),
+                    ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing} --nnue-white {missing}"),
+                    ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}"),
+                    ("renju-classical-internal", "bench --depth 1 --rule renju --nnue <internal>"),
                 ):
                     send(bench_cmd)
                     send("isready")
@@ -486,6 +489,37 @@ def check_hugepages_regressions(engine, weight):
                     proc.kill()
 
 
+def check_renju_bench_cli(engine):
+    with tempfile.TemporaryDirectory() as directory:
+        missing_b = str(Path(directory) / "missing-black.lz4")
+        missing_w = str(Path(directory) / "missing-white.lz4")
+
+        # Classical Renju bench must succeed.
+        ok = subprocess.run(
+            [engine, "bench", "--rule", "renju", "--depth", "1"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if ok.returncode != 0 or "Rule                : renju" not in (ok.stdout + ok.stderr):
+            raise AssertionError(f"classical renju bench failed: rc={ok.returncode}, out={ok.stdout!r}, err={ok.stderr!r}")
+
+        # P2-02 / T-03: empty, partial, conflicting, or missing dual-weight flags must fail non-zero.
+        bad_cases = [
+            ("empty-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", ""]),
+            ("empty-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", ""]),
+            ("both-empty", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", "", "--nnue-white", ""]),
+            ("only-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b]),
+            ("only-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", missing_w]),
+            ("missing-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b, "--nnue-white", missing_w]),
+            ("conflict-nnue-and-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue", missing_b, "--nnue-black", missing_b, "--nnue-white", missing_w]),
+        ]
+        for label, args in bad_cases:
+            res = subprocess.run([engine, *args], capture_output=True, text=True, timeout=30)
+            if res.returncode == 0:
+                raise AssertionError(f"renju bench ({label}) unexpectedly succeeded: out={res.stdout!r}")
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -497,5 +531,6 @@ if __name__ == "__main__":
                 raise AssertionError("engine accepted a missing weight")
     else:
         check(*sys.argv[1:])
+        check_renju_bench_cli(sys.argv[1])
         if len(sys.argv) >= 3 and sys.argv[2]:
             check_hugepages_regressions(sys.argv[1], sys.argv[2])

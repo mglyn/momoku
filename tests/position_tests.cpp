@@ -1609,6 +1609,33 @@ void validate_renju_position(const Position& pos, const ReferenceBoard& board, s
 }
 
 void test_renju_patterns_and_forbidden_moves() {
+	auto play_nonterminal_renju = [](Position& pos, const std::vector<Square>& seq, std::string_view label) {
+		for (size_t i = 0; i < seq.size(); ++i) {
+			const Square sq = seq[i];
+			const Piece side = pos.side_to_move();
+			check(pos.isLegalMove(sq),
+				  std::string(label) + ": illegal/forbidden move at ply " + std::to_string(i) + " " + square_name(sq));
+			check(pos.type(side, sq) != T5,
+				  std::string(label) + ": premature five-in-a-row at ply " + std::to_string(i) + " " + square_name(sq));
+			pos.make_move(sq);
+		}
+	};
+
+	// Independent geometric line run counter (does not call decodeLineRenju/combineRenjuBlack).
+	auto max_run_if_placed = [](const Position& pos, Piece side, Square sq, int dx, int dy) -> int {
+		int len = 1;
+		for (int sign : {-1, 1}) {
+			int x = sq.x() + sign * dx;
+			int y = sq.y() + sign * dy;
+			while (x >= 0 && y >= 0 && x < pos.gameSize() && y < pos.gameSize() && pos[Square(x, y)] == side) {
+				++len;
+				x += sign * dx;
+				y += sign * dy;
+			}
+		}
+		return len;
+	};
+
 	// 1. Zobrist salt isolates Renju from both Freestyle and Standard.
 	Position emptyFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
 	Position emptyStd(RULE_BOARD_SIZE, true, Rule::Standard);
@@ -1624,9 +1651,10 @@ void test_renju_patterns_and_forbidden_moves() {
 			Square(5, 7), Square(5, 9), Square(6, 7), Square(6, 9),	 Square(7, 7),
 			Square(7, 9), Square(9, 7), Square(9, 9), Square(10, 7), Square(10, 9),
 		};
-		for (Square sq : seq)
-			pRenju.make_move(sq);
+		play_nonterminal_renju(pRenju, seq, "renju_asymmetric_overline");
 		check(pRenju.side_to_move() == P1, "expected Black to move");
+		check(max_run_if_placed(pRenju, P1, Square(8, 7), 1, 0) == 6, "geometry check: Black (8,7) must form run 6");
+		check(max_run_if_placed(pRenju, P2, Square(8, 9), 1, 0) == 6, "geometry check: White (8,9) must form run 6");
 		check(pRenju.type(P1, Square(8, 7)) == Forbid && pRenju.isForbidden(Square(8, 7)) &&
 				  !pRenju.isLegalMove(Square(8, 7)),
 			  "Renju Black 6-in-a-row at (8,7) must be forbidden");
@@ -1634,17 +1662,20 @@ void test_renju_patterns_and_forbidden_moves() {
 			  "Renju White 6-in-a-row at (8,9) must be T5");
 	}
 
-	// 3. Exact-5 overrides overline, double-four, and double-three for Black.
+	// 3. Exact-5 overrides overline, double-four, and double-three for Black (zero premature wins).
 	{
 		// Black has horizontal 6-in-a-row at (8,7) AND vertical exact-5 at (8,7): (8,3..6) + [8,7].
+		// Dummy White stones are scattered with spacing >= 2 so White never forms a line.
 		Position pRenju(RULE_BOARD_SIZE, true, Rule::Renju);
 		const std::vector<Square> seq{
-			Square(5, 7), Square(0, 0),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 2),
-			Square(9, 7), Square(0, 3),	 Square(10, 7), Square(0, 4),  Square(8, 3), Square(14, 0),
-			Square(8, 4), Square(14, 1), Square(8, 5),	Square(14, 2), Square(8, 6), Square(14, 3),
+			Square(5, 7), Square(0, 0),	 Square(6, 7),	Square(0, 2),  Square(7, 7), Square(0, 4),
+			Square(9, 7), Square(0, 6),	 Square(10, 7), Square(0, 8),  Square(8, 3), Square(14, 0),
+			Square(8, 4), Square(14, 2), Square(8, 5),	Square(14, 4), Square(8, 6), Square(14, 6),
 		};
-		for (Square sq : seq)
-			pRenju.make_move(sq);
+		play_nonterminal_renju(pRenju, seq, "renju_exact5_override");
+		check(max_run_if_placed(pRenju, P1, Square(8, 7), 1, 0) == 6 &&
+				  max_run_if_placed(pRenju, P1, Square(8, 7), 0, 1) == 5,
+			  "geometry check: (8,7) must simultaneously form run 6 horizontally and exact 5 vertically");
 		check(pRenju.type(P1, Square(8, 7)) == T5 && !pRenju.isForbidden(Square(8, 7)) &&
 				  pRenju.isLegalMove(Square(8, 7)),
 			  "Renju exact-5 must override simultaneous overline at (8,7)");
@@ -1656,10 +1687,9 @@ void test_renju_patterns_and_forbidden_moves() {
 		Position pCross(RULE_BOARD_SIZE, true, Rule::Renju);
 		const std::vector<Square> crossSeq{
 			Square(4, 7), Square(3, 7), Square(5, 7), Square(7, 3), Square(6, 7), Square(0, 0),
-			Square(7, 4), Square(0, 1), Square(7, 5), Square(0, 2), Square(7, 6), Square(0, 3),
+			Square(7, 4), Square(0, 2), Square(7, 5), Square(0, 4), Square(7, 6), Square(0, 6),
 		};
-		for (Square sq : crossSeq)
-			pCross.make_move(sq);
+		play_nonterminal_renju(pCross, crossSeq, "renju_cross_double_four");
 		check(pCross.type(P1, Square(7, 7)) == Forbid && pCross.isForbidden(Square(7, 7)),
 			  "Renju cross-line double-four at (7,7) must be forbidden");
 
@@ -1667,11 +1697,10 @@ void test_renju_patterns_and_forbidden_moves() {
 		// Filling (5,7) makes exact-5 (3..7) and filling (8,7) makes exact-5 (6..10), span 3 < 5.
 		Position pInline(RULE_BOARD_SIZE, true, Rule::Renju);
 		const std::vector<Square> inlineSeq{
-			Square(3, 7), Square(0, 0), Square(4, 7), Square(0, 1),	 Square(6, 7),
-			Square(0, 2), Square(9, 7), Square(0, 3), Square(10, 7), Square(0, 4),
+			Square(3, 7), Square(0, 0), Square(4, 7), Square(0, 2),	 Square(6, 7),
+			Square(0, 4), Square(9, 7), Square(0, 6), Square(10, 7), Square(0, 8),
 		};
-		for (Square sq : inlineSeq)
-			pInline.make_move(sq);
+		play_nonterminal_renju(pInline, inlineSeq, "renju_inline_double_four");
 		check(pInline.linePattern(P1, Square(7, 7), 1) == Eval::L_DOUBLE_FOUR,
 			  "X(3,7)X(4,7)_X(6,7)[7,7]_X(9,7)X(10,7) must classify as L_DOUBLE_FOUR");
 		check(pInline.type(P1, Square(7, 7)) == Forbid && pInline.isForbidden(Square(7, 7)),
@@ -1680,34 +1709,28 @@ void test_renju_patterns_and_forbidden_moves() {
 			  "in-line double-four must still report hasFourOrHigherThreat for White defence");
 	}
 
-	// 5. True double-three vs recursive false double-three (and zero state mutation by isForbidden).
+	// 5. True double-three, 1-level false double-three (44 extension), and true 2-level nested
+	// recursive double-three (both false and true outcomes), verifying bit-exact snapshot restoration.
 	{
 		// True double-three at (7,7): horizontal (5,7),(6,7) + vertical (7,5),(7,6).
 		Position pTrue33(RULE_BOARD_SIZE, true, Rule::Renju);
 		const std::vector<Square> seq33{
-			Square(5, 7), Square(0, 0), Square(6, 7), Square(0, 1),
-			Square(7, 5), Square(0, 2), Square(7, 6), Square(0, 3),
+			Square(5, 7), Square(0, 0), Square(6, 7), Square(0, 2),
+			Square(7, 5), Square(0, 4), Square(7, 6), Square(0, 6),
 		};
-		for (Square sq : seq33)
-			pTrue33.make_move(sq);
+		play_nonterminal_renju(pTrue33, seq33, "renju_true_33");
 		const PositionSnapshot before = PositionTestAccess::snapshot(pTrue33);
 		check(pTrue33.type(P1, Square(7, 7)) == Forbid && pTrue33.isForbidden(Square(7, 7)),
 			  "Renju true double-three at (7,7) must be forbidden");
 		check_snapshot_equal(PositionTestAccess::snapshot(pTrue33), before, "true double-three isForbidden probe");
 
-		// Recursive false double-three at (7,7):
-		// Vertical open three: _(7,4) X(7,5) X(7,6) [7,7] _(7,8) (genuine F3).
-		// Horizontal split three: _(4,7) X(5,7) _(6,7) [7,7] X(8,7) _(9,7) -> its ONLY open-four
-		// completion is (6,7). Give (6,7) a vertical B4 (6,3..5) blocked by White at (6,2), so
-		// after placing Black at (7,7), (6,7) becomes horizontal F4 + vertical B4 = double-four
-		// (FORBIDDEN!). Thus the horizontal three is fake, and (7,7) is a LEGAL false double-three!
+		// 1-level false double-three at (7,7) where extension (6,7) is double-four forbidden.
 		Position pFalse33(RULE_BOARD_SIZE, true, Rule::Renju);
 		const std::vector<Square> falseSeq{
-			Square(7, 5), Square(6, 2), Square(7, 6), Square(0, 0), Square(5, 7), Square(0, 1), Square(8, 7),
-			Square(0, 2), Square(6, 3), Square(0, 3), Square(6, 4), Square(0, 4), Square(6, 5), Square(0, 5),
+			Square(7, 5), Square(6, 2), Square(7, 6), Square(0, 0), Square(5, 7), Square(0, 2), Square(8, 7),
+			Square(0, 4), Square(6, 3), Square(0, 6), Square(6, 4), Square(0, 8), Square(6, 5), Square(14, 0),
 		};
-		for (Square sq : falseSeq)
-			pFalse33.make_move(sq);
+		play_nonterminal_renju(pFalse33, falseSeq, "renju_false_33_via_44");
 		const PositionSnapshot beforeFalse = PositionTestAccess::snapshot(pFalse33);
 		check(pFalse33.type(P1, Square(7, 7)) == Forbid,
 			  "false double-three candidate (7,7) must be flagged Forbid in static CombTable");
@@ -1715,6 +1738,78 @@ void test_renju_patterns_and_forbidden_moves() {
 			  "false double-three at (7,7) must resolve to legal via recursive check");
 		check_snapshot_equal(PositionTestAccess::snapshot(pFalse33), beforeFalse,
 							 "false double-three isForbidden probe");
+
+		// True 2-level nested recursive double-three (false 33 at A=(7,7) because extension
+		// B=(6,7) forms F4 on y=7 + TWO genuine F3s on x=6 and main diagonal -> winByFour==1,
+		// forcing a second nested RenjuStoneProbe at B!).
+		Position pNestedFalse(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> nestedFalseSeq{
+			Square(7, 5), Square(0, 0),	 Square(7, 6), Square(0, 2),  Square(5, 7), Square(0, 4),
+			Square(8, 7), Square(0, 6),	 Square(6, 8), Square(0, 8),  Square(6, 9), Square(14, 0),
+			Square(4, 5), Square(14, 2), Square(5, 6), Square(14, 4),
+		};
+		play_nonterminal_renju(pNestedFalse, nestedFalseSeq, "renju_nested_2level_false_33");
+		const PositionSnapshot beforeNestedFalse = PositionTestAccess::snapshot(pNestedFalse);
+		check(pNestedFalse.type(P1, Square(7, 7)) == Forbid,
+			  "2-level nested candidate (7,7) must be flagged Forbid statically");
+		check(!pNestedFalse.isForbidden(Square(7, 7)) && pNestedFalse.isLegalMove(Square(7, 7)),
+			  "2-level nested false double-three at (7,7) must resolve to legal (B=(6,7) is true 33)");
+		check_snapshot_equal(PositionTestAccess::snapshot(pNestedFalse), beforeNestedFalse,
+							 "2-level nested false double-three probe");
+
+		// Verify independently that after placing Black at (7,7), extension B=(6,7) really has
+		// only ONE four (F4 on y=7) and TWO open threes (requiring nested probe), and is forbidden.
+		{
+			Position afterA(pNestedFalse);
+			afterA.make_move(Square(7, 7));
+			check(afterA.linePattern(P1, Square(6, 7), 1) == Eval::L_OPEN_FOUR &&
+					  afterA.linePattern(P1, Square(6, 7), 0) == Eval::L_OPEN_THREE_STRAIGHT &&
+					  afterA.linePattern(P1, Square(6, 7), 2) == Eval::L_OPEN_THREE_STRAIGHT &&
+					  afterA.type(P1, Square(6, 7)) == Forbid && afterA.isForbidden(Square(6, 7)),
+				  "extension B=(6,7) after A=(7,7) must be a genuine F4 + double-three forbidden point");
+		}
+
+		// True 2-level nested recursive double-three with OPPOSITE outcome (A=(7,7) IS forbidden):
+		// Replace B=(6,7)'s vertical straight three with a split three X(6,9), X(6,10) whose
+		// unique F4 extension (6,8) has a horizontal B4 (X(2,8)..X(4,8) blocked by W(1,8)) ->
+		// (6,8) is 44-forbidden -> B=(6,7)'s vertical three is FAKE -> B=(6,7) is LEGAL ->
+		// A=(7,7)'s horizontal three IS VALID -> A=(7,7) is FORBIDDEN!
+		Position pNestedTrue(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> nestedTrueSeq{
+			Square(7, 5), Square(1, 8),	 Square(7, 6), Square(0, 0),   Square(5, 7),  Square(0, 2),
+			Square(8, 7), Square(0, 4),	 Square(6, 9), Square(0, 6),   Square(6, 10), Square(14, 0),
+			Square(4, 5), Square(14, 2), Square(5, 6), Square(14, 4),  Square(2, 8),  Square(14, 6),
+			Square(3, 8), Square(14, 8), Square(4, 8), Square(14, 10),
+		};
+		play_nonterminal_renju(pNestedTrue, nestedTrueSeq, "renju_nested_2level_true_33");
+		const PositionSnapshot beforeNestedTrue = PositionTestAccess::snapshot(pNestedTrue);
+		check(pNestedTrue.type(P1, Square(7, 7)) == Forbid && pNestedTrue.isForbidden(Square(7, 7)) &&
+				  !pNestedTrue.isLegalMove(Square(7, 7)),
+			  "2-level nested true double-three at (7,7) must resolve to forbidden (B=(6,7) is false 33)");
+		check_snapshot_equal(PositionTestAccess::snapshot(pNestedTrue), beforeNestedTrue,
+							 "2-level nested true double-three probe");
+
+		// 5b. validateRenjuBlackT4H3 must simulate White's forced block at b4Square before
+		// testing the F3->F4 follow-up, and restore the entire PositionSnapshot bit-identically.
+		{
+			Position pT4H3(RULE_BOARD_SIZE, true, Rule::Renju);
+			const std::vector<Square> t4h3Seq{
+				Square(7, 7), Square(1, 11), Square(7, 5),	Square(2, 11), Square(7, 6),
+				Square(3, 9), Square(6, 8),	 Square(3, 10), Square(9, 7),  Square(7, 4),
+				Square(9, 8), Square(12, 4), Square(10, 6), Square(6, 5),  Square(11, 5),
+			};
+			play_nonterminal_renju(pT4H3, t4h3Seq, "renju_t4h3_reply_unforbid");
+			const PositionSnapshot beforeT4H3 = PositionTestAccess::snapshot(pT4H3);
+			check(pT4H3.side_to_move() == P2 && pT4H3.type(P1, Square(8, 8)) == T4H3 &&
+					  pT4H3.type(P1, Square(7, 8)) == T4H3,
+				  "expected Black T4H3 at both (8,8) and (7,8)");
+			const auto defs = move_set(genT4H3Defence(pT4H3));
+			check(!defs.empty() && defs.contains(raw_index(Square(8, 8))) && defs.contains(raw_index(Square(7, 8))) &&
+					  defs.contains(raw_index(Square(7, 9))),
+				  "genT4H3Defence must validate Black T4H3 after White's forced reply at (7,9)");
+			check_snapshot_equal(PositionTestAccess::snapshot(pT4H3), beforeT4H3,
+								 "validateRenjuBlackT4H3 probe restoration");
+		}
 	}
 
 	// 6. Full-board incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.

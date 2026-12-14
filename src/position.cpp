@@ -22,6 +22,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -845,20 +846,21 @@ void Position::undo() {
 	}
 }
 
-// Stack-local RAII probe that places a temporary Black stone under Rule::Renju,
-// incrementally updates empty neighbors' line/typePair caches within ±5, and
-// restores every mutated cell bit-identically on scope exit without touching
-// StateInfo, Zobrist keys, move history, or side-to-move.
-struct Position::RenjuBlackProbe {
+// Stack-local RAII probe that places a temporary stone (`P1` or `P2`) under
+// Rule::Renju, incrementally updates empty neighbors' line/typePair caches within
+// +-5, and restores every mutated cell bit-identically on scope exit without
+// touching StateInfo, Zobrist keys, move history, or side-to-move.
+struct Position::RenjuStoneProbe {
 	const Position& pos;
 	Square sq;
+	Piece side;
 	Unit saved[RESTORE_STRIDE_11];
 	int savedCount = 0;
 
-	RenjuBlackProbe(const Position& position, Square square) : pos(position), sq(square) {
-		assert(pos.rule_ == Rule::Renju && !pos.notin(sq) && pos.content[sq] == Empty);
-		pos.content[sq] = P1;
-		pos.or2Bits(C_P1, sq);
+	RenjuStoneProbe(const Position& position, Square square, Piece piece) : pos(position), sq(square), side(piece) {
+		assert(pos.rule_ == Rule::Renju && (side == P1 || side == P2) && !pos.notin(sq) && pos.content[sq] == Empty);
+		pos.content[sq] = side;
+		pos.or2Bits(static_cast<PieceCode>(side + 1), sq);
 
 		constexpr int d = Eval::HALF_LINE_LEN_11;
 		constexpr uint64_t WINDOW_CENTER_MASK = 0x3ULL << (2 * d);
@@ -895,17 +897,17 @@ struct Position::RenjuBlackProbe {
 		assert(savedCount <= RESTORE_STRIDE_11);
 	}
 
-	~RenjuBlackProbe() {
+	~RenjuStoneProbe() {
 		pos.content[sq] = Empty;
-		pos.xor2Bits(C_P1, sq);
+		pos.xor2Bits(static_cast<PieceCode>(side + 1), sq);
 		for (int i = 0; i < savedCount; ++i) {
 			const Unit& previous = saved[i];
 			pos.units[previous.square] = previous;
 		}
 	}
 
-	RenjuBlackProbe(const RenjuBlackProbe&) = delete;
-	RenjuBlackProbe& operator=(const RenjuBlackProbe&) = delete;
+	RenjuStoneProbe(const RenjuStoneProbe&) = delete;
+	RenjuStoneProbe& operator=(const RenjuStoneProbe&) = delete;
 };
 
 bool Position::isForbidden(Square sq) const {
@@ -931,7 +933,7 @@ bool Position::isForbidden(Square sq) const {
 	// stack-local RAII probe and count directions whose open three can extend to a
 	// legal (non-forbidden) open four or exact five. `units[sq]` stays frozen at its
 	// pre-placement patterns throughout the probe because the neighbor walk skips j==0.
-	RenjuBlackProbe probe(*this, sq);
+	RenjuStoneProbe probe(*this, sq, P1);
 
 	constexpr int MaxFindDist = 4;
 	int winByThree = 0;
@@ -971,17 +973,20 @@ bool Position::isForbidden(Square sq) const {
 	return false;
 }
 
-bool Position::validateRenjuBlackT4H3(Square attack, int f3Dir, uint8_t defenceMask, Square extraOut[2],
-									  int& extraCount) const {
+bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask,
+									  Square extraOut[2], int& extraCount) const {
 	extraCount = 0;
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
 		return false;
 
-	RenjuBlackProbe probe(*this, attack);
+	RenjuStoneProbe attackProbe(*this, attack, P1);
+	std::optional<RenjuStoneProbe> replyProbe;
+	if (b4Square != Square::NONE && b4Square != attack && !notin(b4Square) && content[b4Square] == Empty)
+		replyProbe.emplace(*this, b4Square, P2);
 
-	// Check whether playing Black at `attack` actually creates a legal open-four
-	// follow-up along `f3Dir` (otherwise this Black T4H3 is a fake threat whose
-	// follow-up open four is forbidden).
+	// Check whether playing Black at `attack` (followed by White's forced block at
+	// `b4Square`, which may un-forbid an extension square along `f3Dir`) actually
+	// creates a legal open-four follow-up along `f3Dir`.
 	bool hasLegalFlex4 = false;
 	for (int sign : {-1, 1}) {
 		int posiRaw = attack._sq;
