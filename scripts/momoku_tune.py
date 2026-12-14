@@ -1799,7 +1799,7 @@ def detect_game_anomalies(
                     "ply": total_plies,
                     "prev_ply": w_ply,
                     "move": w_move,
-                    "cur_move": "",
+                    "cur_move": None,
                     "prev_cp": w_score,
                     "cur_cp": None,
                     "swing_cp": None,
@@ -4734,6 +4734,17 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 context="base verify",
             )
             errors.extend(bv_hard + bv_incomplete)
+        if args.verify_report:
+            cv_hard, cv_incomplete = validate_verify_record(
+                vr,
+                expected_rule=ab.get("rule"),
+                expected_nnue_sha256=ab.get("nnue_sha256"),
+                expected_commit=head,
+                require_checks=True,
+                require_asan=True,
+                context="cand verify",
+            )
+            errors.extend(cv_hard + cv_incomplete)
         if git_rev_short().endswith("-dirty"):
             errors.append("candidate working tree is dirty")
         violations.extend(errors)
