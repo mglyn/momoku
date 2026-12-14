@@ -10,6 +10,7 @@ import io
 import json
 from pathlib import Path
 import platform
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -3114,7 +3115,7 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             for t in cl["tasks"]:
                 p1, p2 = m_by_id[int(t["matchup_id"])]
                 oid = t["opening_id"]
-                src_kw = {"base_commit": p_commits[p2], "cand_commit": p_commits[p1]}
+                src_kw = {"base_commit": p_commits[p2], "cand_commit": p_commits[p1], "matchup_id": int(t["matchup_id"])}
                 if oid == "op-trap" and (p1 == 0 or p2 == 0):
                     # v-top1 loses both games in 22/23 plies (even/odd parity so winner matches)
                     if p1 == 0:
@@ -4074,7 +4075,9 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertEqual((nps_free, nps_std, nps_std_cached), (111000, 222000, 222000))
         self.assertEqual(len(w._nps_cache), 2)
 
-        # 6. P2-4: WorkerEngineManager re-verifies cached git binary SHA-256 on hit, and _play_one_task detects mutation.
+        # 6. P2-4 & R2-P1-7 & T-R2-3: WorkerEngineManager persists .meta.json build attestation,
+        #    detects mutation on 2nd resolve (quarantining file), rebuilds cleanly on 3rd resolve (never re-trusting
+        #    tampered bytes), and detects offline tampering on worker restart (cold cache).
         mgr = mc.WorkerEngineManager(
             repo_dir=mc.REPO_ROOT,
             work_dir=self.tmp_path / "work_bin_verify",
@@ -4083,15 +4086,47 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
             build_jobs=1,
         )
         head_sha = subprocess.check_output(["git", "-C", str(mc.REPO_ROOT), "rev-parse", "HEAD"], text=True).strip().lower()
-        cached_bin = mgr.bin_cache_dir / f"momoku_{head_sha}_native{'.exe' if sys.platform == 'win32' else ''}"
-        cached_bin.write_bytes(b"original-built-binary")
+        build_calls = 0
+
+        def stub_build_for_cache(wt: Path) -> Path:
+            nonlocal build_calls
+            build_calls += 1
+            out = wt / ("built_cached.exe" if sys.platform == "win32" else "built_cached")
+            out.write_bytes(b"original-built-binary")
+            return out
+
+        mgr._build_worktree = stub_build_for_cache  # type: ignore[method-assign]
         p1, h1, _ = mgr.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
-        self.assertEqual(p1, cached_bin)
-        self.assertEqual(h1, mt.sha256_file(cached_bin))
-        cached_bin.write_bytes(b"tampered-binary-bytes")
+        self.assertEqual(build_calls, 1)
+        self.assertEqual(h1, hashlib.sha256(b"original-built-binary").hexdigest())
+        # Tamper on disk -> 2nd resolve MUST raise & quarantine tampered binary.
+        p1.write_bytes(b"tampered-binary-bytes")
         with self.assertRaisesRegex(RuntimeError, "mutated on disk"):
             mgr.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
         self.assertNotIn(head_sha, mgr._commit_cache)
+        self.assertFalse(p1.exists(), "tampered cached binary must be quarantined off cache path")
+        # 3rd resolve MUST NOT accept tampered bytes; it must cleanly rebuild original commit!
+        p3, h3, _ = mgr.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
+        self.assertEqual(build_calls, 2)
+        self.assertEqual(h3, h1)
+        # Simulated worker restart (fresh manager, cold cache) after offline tampering MUST fail & quarantine!
+        p3.write_bytes(b"offline-tampered-bytes")
+        mgr_restarted = mc.WorkerEngineManager(
+            repo_dir=mc.REPO_ROOT,
+            work_dir=self.tmp_path / "work_bin_verify",
+            preset="native",
+            local_bins={},
+            build_jobs=1,
+        )
+        mgr_restarted._build_worktree = stub_build_for_cache  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "mutated on disk"):
+            mgr_restarted.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
+        self.assertFalse(p3.exists())
+        # Deleting sidecar on an unattested file MUST NOT trust it; cold cache quarantines and rebuilds cleanly.
+        p3.write_bytes(b"unattested-injected-bytes")
+        p4, h4, _ = mgr_restarted.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
+        self.assertEqual(build_calls, 3)
+        self.assertEqual(h4, h1)
 
         # Post-play binary mutation inside _play_one_task MUST fail closed.
         mut_bin = self.tmp_path / "mutating_bin"
@@ -4123,18 +4158,285 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         finally:
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
 
-        # 7. P2-5: Server-side anomaly validation rejects non-numeric ply/clock_ms and malformed/multiline moves.
+        # 7. P2-5 & R2-P3-2: Server-side anomaly validation rejects non-numeric/out-of-range ply/clock_ms,
+        #    bad cur_move, malformed/multiline moves, and duplicate coordinates.
         base_res = make_git_result(0, 1)
         for bad_patch in (
             {"anomalies": [{"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "clock_ms": "<img src=x>"}]},
+            {"anomalies": [{"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "clock_ms": -1}]},
             {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "ply": "<script>"}]},
+            {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "ply": 0}]},
             {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "prev_ply": 999}]},
             {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "move": "7,7\nquit"}]},
+            {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "cur_move": "bad"}]},
             {"anomaly_moves_a": ["7,7", "8,8\nsetoption name Rule value freestyle"]},
+            {"anomaly_moves_a": ["7,7", "7,7"]},
             {"anomaly_moves_b": ["15,0"]},
         ):
             with self.assertRaises(ValueError):
                 mc.validate_task_result_record({**base_res, **bad_patch})
+
+        # 8. R2-P1-6 & R2-P2-7: SQLite trigger blocks legacy rule-less writes on Standard jobs; startup audit
+        #    invalidates offline-poisoned Standard jobs; submit_results verifies pair_idx/matchup_id/opening_id!
+        rb_db = self.tmp_path / "rollback_guard.db"
+        rb_store = mc.ClusterStore(rb_db)
+        try:
+            rb_job = rb_store.create_sprt_job(
+                {
+                    "job_id": "sprt-rb-std",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "rule": "standard",
+                    "mode": "movetime",
+                    "openings": str(untagged_ov),
+                    "max_pairs": 1,
+                    "min_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            cl_rb = rb_store.claim_tasks("w-rb", max_tasks=1, max_threads=1, worker_capabilities=["standard_rule"])
+            t_rb = cl_rb["tasks"][0]
+            # R2-P2-7: mismatched pair_idx / matchup_id / opening_id or missing fields rejected on Standard!
+            good_std_res = {
+                **make_git_result(t_rb["task_idx"], t_rb["lease_epoch"]),
+                "rule": "standard",
+                "pair_idx": t_rb["pair_idx"],
+                "matchup_id": t_rb["matchup_id"],
+                "opening_id": t_rb["opening_id"],
+            }
+            for bad_id_patch in (
+                {"pair_idx": 99},
+                {"matchup_id": 120},
+                {"opening_id": "WRONG"},
+                {"opening_id": None},
+            ):
+                with self.assertRaises(ValueError):
+                    rb_store.submit_results("w-rb", rb_job["job_id"], [{**good_std_res, **bad_id_patch}])
+
+            # R2-P1-6 layer 1: Raw SQL write simulating an old origin/master Coordinator (no 'rule' key) MUST be aborted by SQLite trigger!
+            legacy_no_rule_json = json.dumps({k: v for k, v in good_std_res.items() if k != "rule"})
+            with self.assertRaises(sqlite3.IntegrityError):
+                rb_store.conn.execute(
+                    "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=?",
+                    (legacy_no_rule_json, rb_job["job_id"], t_rb["task_idx"]),
+                )
+            rb_store.conn.rollback()
+
+            # R2-P1-6 layer 2: Even if an offline tool bypassed the trigger and marked the job H1_ACCEPTED,
+            # reopening ClusterStore MUST audit non-freestyle done tasks and mark the job INVALID!
+            rb_store.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
+            rb_store.conn.execute(
+                "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=?",
+                (legacy_no_rule_json, rb_job["job_id"], t_rb["task_idx"]),
+            )
+            rb_store.conn.execute("UPDATE jobs SET status='H1_ACCEPTED' WHERE job_id=?", (rb_job["job_id"],))
+            rb_store.conn.commit()
+        finally:
+            rb_store.close()
+
+        rb_store_reopened = mc.ClusterStore(rb_db)
+        try:
+            det = rb_store_reopened.get_job_detail("sprt-rb-std")
+            self.assertEqual(det["status"], "INVALID")
+            self.assertIn("without verified rule identity", str(det.get("fault_reason") or ""))
+        finally:
+            rb_store_reopened.close()
+
+        # 9. T-R2-4: Real-protocol multi-weight Worker test running PRODUCTION mt.play_opening_pair() and
+        #    PRODUCTION mt.UciEngine.configure() (mocking only wire send/wait with legal exact-5 play)!
+        pw_dir = self.tmp_path / "proto_weights"
+        pw_dir.mkdir()
+        pw_free = pw_dir / "free.bin.lz4"
+        pw_std = pw_dir / "std.bin.lz4"
+        pw_free.write_bytes(b"real-proto-freestyle-net")
+        pw_std.write_bytes(b"real-proto-standard-net")
+        p_sha_free = mt.sha256_file(pw_free).lower()
+        p_sha_std = mt.sha256_file(pw_std).lower()
+        p_bin = self.tmp_path / "proto_engine"
+        p_bin.write_bytes(b"proto-engine-binary")
+        p_bin_sha = mt.sha256_file(p_bin).lower()
+
+        self.store.create_sprt_job(
+            {
+                "job_id": "sprt-proto-std",
+                "rule": "standard",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "nodes",
+                "nodes": 50,
+                "openings": str(untagged_ov),
+                "max_pairs": 1,
+                "min_pairs": 1,
+                "no_nnue": False,
+                "nnue_sha256": p_sha_std,
+                "no_draw_adjudication": True,
+            }
+        )
+        self.store.create_sprt_job(
+            {
+                "job_id": "sprt-proto-free",
+                "rule": "freestyle",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "nodes",
+                "nodes": 50,
+                "openings": str(self.book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+                "no_nnue": False,
+                "nnue_sha256": p_sha_free,
+                "no_draw_adjudication": True,
+            }
+        )
+        pw_args = mc.build_parser().parse_args(
+            [
+                "worker", "--server", self.url, "--token", self.token,
+                "--worker-id", "w-proto-multi", "--repo", str(mc.REPO_ROOT),
+                "--work-dir", str(self.tmp_path / "work_proto_multi"),
+                "--nnue-dir", str(pw_dir), "--max-threads", "1", "--slots", "1",
+                "--poll", "0.05", "--max-loops", "4",
+            ]
+        )
+        pw_worker = mc.ClusterWorker(pw_args)
+        pw_worker.engine_mgr.resolve = lambda ref, commit=None, label="", **kw: (p_bin, p_bin_sha, f"git:{commit}")  # type: ignore[method-assign]
+        wire_sessions: list[list[str]] = []
+        real_uci = mt.UciEngine
+
+        class WireProtocolEngine(real_uci):
+            def __init__(self, executable, timeout=60.0):
+                self._setopts: list[str] = []
+                self._moves: list[str] = []
+                self.received_at = 0.0
+
+            def send(self, command):
+                mt.validate_uci_line(command)
+                if command.startswith("setoption "):
+                    self._setopts.append(command)
+                elif command == "isready":
+                    wire_sessions.append(list(self._setopts))
+                elif command.startswith("position startpos moves "):
+                    self._moves = command.split("moves ", 1)[1].split()
+                elif command == "position startpos":
+                    self._moves = []
+
+            def wait(self, prefix, allow_info_string=False):
+                self.received_at = time.monotonic()
+                if prefix == "uciok":
+                    return ["uciok"]
+                if prefix == "bestmove ":
+                    used = set(self._moves)
+                    # Black plays (0,14)..(4,14) to form an exact 5; White plays (0,12),(2,12),...
+                    target_line = [f"{x},14" for x in range(5)] if len(self._moves) % 2 == 0 else [f"{x},12" for x in (0, 2, 4, 6, 8, 10)]
+                    mv = next(c for c in target_line if c not in used)
+                    return [f"info depth 6 seldepth 8 score cp 20 nodes 10 pv {mv}", f"bestmove {mv}"]
+                return ["readyok"]
+
+            def close(self):
+                pass
+
+        orig_uci = mt.UciEngine
+        mt.UciEngine = WireProtocolEngine  # type: ignore[assignment]
+        try:
+            pw_worker.run()
+        finally:
+            mt.UciEngine = orig_uci  # type: ignore[assignment]
+
+        self.assertEqual(self.store.get_job_detail("sprt-proto-std")["status"], "INCONCLUSIVE")
+        self.assertEqual(self.store.get_job_detail("sprt-proto-free")["status"], "INCONCLUSIVE")
+        std_wire = [s for s in wire_sessions if "setoption name Rule value standard" in s]
+        free_wire = [s for s in wire_sessions if "setoption name Rule value standard" not in s]
+        self.assertGreaterEqual(len(std_wire), 4)
+        self.assertGreaterEqual(len(free_wire), 4)
+        for sess in std_wire:
+            r_idx = sess.index("setoption name Rule value standard")
+            n_idx = next(i for i, c in enumerate(sess) if c.startswith("setoption name NNUEFile value "))
+            self.assertLess(r_idx, n_idx)
+            self.assertIn(p_sha_std[:16], sess[n_idx])
+        for sess in free_wire:
+            self.assertFalse(any(c.startswith("setoption name Rule ") for c in sess))
+            n_cmd = next(c for c in sess if c.startswith("setoption name NNUEFile value "))
+            self.assertIn(p_sha_free[:16], n_cmd)
+
+        # 10. T-R2-6: Behavioral JavaScript verification of Dashboard UCI copy & HTML escaping (when node is present).
+        node_exe = shutil.which("node")
+        if node_exe:
+            js_test = r"""
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!m) throw new Error('missing script tag');
+const script = m[1];
+const escMatch = script.match(/const esc = [^\n]+;/);
+const renderMatch = script.match(/function renderJobWarnings\(job\) \{[\s\S]*?\n\}/);
+if (!escMatch || !renderMatch) throw new Error('missing dashboard functions');
+let copied = [];
+let alerts = [];
+const els = {
+  'job-warnings-card': { classList: { add(){}, remove(){} } },
+  'job-warnings-title': { textContent: '' },
+  'job-warnings-sub': { textContent: '' },
+  'job-warnings-body': {
+    _html: '',
+    set innerHTML(v) { this._html = v; },
+    get innerHTML() { return this._html; },
+    _btns: [],
+    querySelectorAll() { return this._btns; }
+  },
+};
+const $ = id => els[id];
+const fmtCp = v => String(v);
+const navigator = { clipboard: { writeText: async (t) => { copied.push(t); } } };
+const alert = msg => { alerts.push(msg); };
+const prompt = () => {};
+const setTimeout = () => 0;
+eval(escMatch[0] + '\n' + renderMatch[0]);
+
+const runCase = async (job, moves) => {
+  copied = []; alerts = [];
+  const btn = { dataset: { copyUci: '0' }, textContent: '复制 UCI', onclick: null };
+  els['job-warnings-body']._btns = [btn];
+  renderJobWarnings({
+    name: 't',
+    ...job,
+    anomalies: {
+      high_count: 1, warn_count: 0, warnings: [],
+      game_events: [{
+        severity: 'high', kind: 'low_clock', opening_id: 'op1', task_idx: '<img src=x>',
+        engine: 'A', side: 'black', prev_ply: '<b>1</b>', ply: '<b>2</b>', move: '7,7',
+        clock_ms: '<svg onload=1>', moves
+      }]
+    }
+  });
+  const bodyHtml = els['job-warnings-body'].innerHTML;
+  if (bodyHtml.includes('<img') || bodyHtml.includes('<svg') || bodyHtml.includes('<b>1</b>')) {
+    throw new Error('unescaped HTML in dashboard output: ' + bodyHtml);
+  }
+  await btn.onclick();
+  return { copied, alerts };
+};
+
+(async () => {
+  const okStd = await runCase({ rule: 'standard' }, ['7,7', '8,8']);
+  if (okStd.copied[0] !== 'setoption name Rule value standard\nposition startpos moves 7,7 8,8') throw new Error('bad std copy: ' + okStd.copied[0]);
+  const okFree = await runCase({}, ['7,7', '8,8']);
+  if (okFree.copied[0] !== 'setoption name Rule value freestyle\nposition startpos moves 7,7 8,8') throw new Error('bad free copy: ' + okFree.copied[0]);
+  const dup = await runCase({ rule: 'standard' }, ['7,7', '7,7']);
+  if (dup.copied.length !== 0 || dup.alerts.length !== 1) throw new Error('dup moves not blocked');
+  const badCoord = await runCase({ rule: 'standard' }, ['7,7\nquit']);
+  if (badCoord.copied.length !== 0 || badCoord.alerts.length !== 1) throw new Error('bad coord not blocked');
+  const badRule = await runCase({ rule: 'renju' }, ['7,7', '8,8']);
+  if (badRule.copied.length !== 0 || badRule.alerts.length !== 1) throw new Error('unknown rule not blocked');
+  console.log('DASHBOARD_JS_OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            res = subprocess.run(
+                [node_exe, "-e", js_test, str(mc.DASHBOARD_TEMPLATE)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            self.assertIn("DASHBOARD_JS_OK", res.stdout)
 
 
 if __name__ == "__main__":

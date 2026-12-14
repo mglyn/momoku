@@ -619,12 +619,20 @@ function renderJobWarnings(job) {
       const ev = evs[+btn.dataset.copyUci];
       if (!ev || !Array.isArray(ev.moves)) return;
       const coordRe = /^(?:[0-9]|1[0-4]),(?:[0-9]|1[0-4])$/;
-      if (!ev.moves.length || !ev.moves.every(m => typeof m === 'string' && coordRe.test(m))) {
-        alert('异常棋谱包含非法坐标，已拒绝复制 UCI 指令。');
+      if (!ev.moves.length || !ev.moves.every(m => typeof m === 'string' && coordRe.test(m)) || new Set(ev.moves).size !== ev.moves.length) {
+        alert('异常棋谱包含非法或重复坐标，已拒绝复制 UCI 指令。');
         return;
       }
-      const rawRule = String(job.rule || job.config?.rule || 'freestyle').trim().toLowerCase();
-      const jobRule = (rawRule === 'freestyle' || rawRule === 'standard') ? rawRule : 'freestyle';
+      const rawRuleField = job.rule ?? job.config?.rule;
+      let jobRule = 'freestyle';
+      if (rawRuleField != null && String(rawRuleField).trim() !== '') {
+        const normRule = String(rawRuleField).trim().toLowerCase();
+        if (normRule !== 'freestyle' && normRule !== 'standard') {
+          alert(`不支持的规则 '${normRule}'，已拒绝复制 UCI 指令。`);
+          return;
+        }
+        jobRule = normRule;
+      }
       const cmd = `setoption name Rule value ${jobRule}\nposition startpos moves ${ev.moves.join(' ')}`;
       try {
         await navigator.clipboard.writeText(cmd);
