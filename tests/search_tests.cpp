@@ -2480,6 +2480,37 @@ void test_nnue_dual_slot_and_rule_mask(const char* weightPath) {
 	check(Nnue::evaluate(posBlack) == baseEvalB && Nnue::evaluate(posWhite) == baseEvalW,
 		  "loadPair must produce identical evaluations");
 
+	// T-03b (R6): Direct Nnue::loadPair("<internal>", "<internal>") from an ACTIVE loaded state
+	// must genuinely unload both sides, clear loadedRuleMask & isDualWeight, and leave no residual side.
+	check(Nnue::loadPair("<internal>", "<internal>", error, Rule::Renju) && error.empty(),
+		  "loadPair('<internal>', '<internal>') from active state must succeed");
+	check(!Nnue::enabled() && Nnue::loadedRuleMask() == 0 && !Nnue::isDualWeight(),
+		  "loadPair('<internal>', '<internal>') from active state must disable NNUE and clear metadata");
+	check(Nnue::loadSide(P1, weightPath, error, Rule::Freestyle) && !Nnue::enabled(),
+		  "staging P1 alone after loadPair('<internal>', '<internal>') must stay disabled (no residual P2)");
+	check(Nnue::loadPair(weightPath, weightPath, error, Rule::Freestyle) && Nnue::enabled(),
+		  "reloading Freestyle pair after active-state unload must restore NNUE");
+
+	// If sibling Renju weights are available next to `weightPath`, also verify active dual-weight
+	// Renju loadPair -> loadPair("<internal>", "<internal>") unload clears both distinct perspectives.
+	{
+		const std::filesystem::path wDir = std::filesystem::path(weightPath).parent_path();
+		const std::filesystem::path renjuB = wDir / "mix9svqrenju_bs15_black.bin.lz4";
+		const std::filesystem::path renjuW = wDir / "mix9svqrenju_bs15_white.bin.lz4";
+		if (std::filesystem::is_regular_file(renjuB) && std::filesystem::is_regular_file(renjuW)) {
+			check(Nnue::loadPair(renjuB.string(), renjuW.string(), error, Rule::Renju) && Nnue::enabled() &&
+					  Nnue::isDualWeight() && (Nnue::loadedRuleMask() & ruleMaskBit(Rule::Renju)) != 0,
+				  "active dual-weight Renju loadPair must enable distinct B/W weights");
+			check(Nnue::loadPair("<internal>", "<internal>", error, Rule::Renju) && error.empty() && !Nnue::enabled() &&
+					  Nnue::loadedRuleMask() == 0 && !Nnue::isDualWeight(),
+				  "loadPair('<internal>', '<internal>') must fully unload active dual-weight Renju pair");
+			check(Nnue::loadSide(P2, renjuW.string(), error, Rule::Renju) && !Nnue::enabled(),
+				  "staging P2 alone after dual-weight Renju unload must stay disabled (no residual P1)");
+			check(Nnue::loadPair(weightPath, weightPath, error, Rule::Freestyle) && Nnue::enabled(),
+				  "restoring Freestyle weight after Renju dual-weight unload test must succeed");
+		}
+	}
+
 	// unloadIfIncompatible must retain compatible weights and drop incompatible ones.
 	check(!Nnue::unloadIfIncompatible(Rule::Freestyle) && Nnue::enabled(),
 		  "unloadIfIncompatible(Freestyle) must keep Freestyle weight loaded");
@@ -3075,26 +3106,64 @@ void test_renju_search_tactics(SearchHarness& harness) {
 				  std::to_string(qsNeg));
 	}
 
-	// 13. Regression T-03a (R5): Independent 21-ply masked-T4H3 search coverage (cntT[T4H3][P1] == 0).
+	// 13. Regression T-03a (R5/R6): Independent 21-ply masked-T4H3 search coverage (cntT[T4H3][P1] == 0).
+	// Note: this position is a deeper forced loss for White against perfect play, so shallow search must
+	// pick an active defence to the immediate masked T4H3 (never unrelated blunder (8,8)) without forbidding
+	// a stronger search from reporting the true deep loss score.
 	{
 		const std::vector<Square> seqMaskedT4H3{
 			Square(7, 7), Square(6, 7),	 Square(8, 7),	Square(9, 10), Square(9, 7), Square(13, 8),	 Square(10, 4),
 			Square(2, 0), Square(10, 6), Square(10, 0), Square(8, 5),  Square(6, 8), Square(11, 8),	 Square(0, 0),
 			Square(9, 8), Square(8, 3),	 Square(9, 9),	Square(8, 4),  Square(9, 4), Square(14, 14), Square(9, 5),
 		};
+		Position posMT(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(posMT, seqMaskedT4H3);
+		const std::vector<Square> defsMT = genT4H3Defence(posMT);
+		check(!defsMT.empty() && contains_move(defsMT, Square(10, 7)) && !contains_move(defsMT, Square(8, 8)),
+			  "T-03a R5/R6: masked T4H3 defence list must contain (10,7) and exclude (8,8)");
 		for (int d : {1, 2, 4}) {
 			const SearchResult resM = harness.run_depth(seqMaskedT4H3, d, true);
-			check(resM.nodes > 0 && resM.bestMove != Square(8, 8) && !is_loss(resM.score),
-				  "T-03a R5: White depth-" + std::to_string(d) +
-					  " must defend masked Black T4H3 (10,7) instead of (8,8), got " + square_name(resM.bestMove) +
-					  " score=" + std::to_string(resM.score));
+			check(resM.nodes > 0 && contains_move(defsMT, resM.bestMove) && resM.bestMove != Square(8, 8),
+				  "T-03a R5/R6: White depth-" + std::to_string(d) +
+					  " must play an active defence to masked Black T4H3 (10,7) instead of (8,8), got " +
+					  square_name(resM.bestMove) + " score=" + std::to_string(resM.score));
 		}
 		std::vector<Square> seqAfterBlunder = seqMaskedT4H3;
 		seqAfterBlunder.emplace_back(8, 8);
 		const SearchResult resWin = harness.run_depth(seqAfterBlunder, 4, true);
 		check(resWin.nodes > 0 && resWin.bestMove == Square(10, 7) && is_win(resWin.score),
-			  "T-03a R5: Black depth-4 after White blunder (8,8) must win via masked T4H3 (10,7), got " +
+			  "T-03a R5/R6: Black depth-4 after White blunder (8,8) must win via masked T4H3 (10,7), got " +
 				  square_name(resWin.bestMove) + " score=" + std::to_string(resWin.score));
+	}
+
+	// 14. Regression P1-07 (R6): Recursive forbidden-status winning defence (8,8) in BOTH masked TH4 and
+	// masked T4H3 21-ply positions. White (8,8) flips Black's (7,6) into a true 3x3 forbidden move and
+	// launches a proven forced win (+31994/+31996); previously dropped by defence generation.
+	{
+		const std::vector<Square> seqRecTH4{
+			Square(7, 7),  Square(4, 13), Square(5, 8),	 Square(5, 1),	Square(10, 9), Square(2, 6),  Square(4, 9),
+			Square(5, 11), Square(8, 10), Square(11, 5), Square(7, 5),	Square(6, 13), Square(5, 10), Square(12, 13),
+			Square(6, 9),  Square(6, 10), Square(9, 8),	 Square(10, 6), Square(6, 7),  Square(2, 11), Square(8, 9),
+		};
+		for (int d : {4, 8}) {
+			const SearchResult resTH4 = harness.run_depth(seqRecTH4, d, true);
+			const bool scoreOk = (d >= 8) ? is_win(resTH4.score) : !is_loss(resTH4.score);
+			check(resTH4.nodes > 0 && resTH4.bestMove == Square(8, 8) && scoreOk,
+				  "P1-07 R6 TH4: White depth-" + std::to_string(d) +
+					  " must find winning recursive-forbid defence (8,8), got " + square_name(resTH4.bestMove) +
+					  " score=" + std::to_string(resTH4.score));
+		}
+
+		std::vector<Square> seqRecT4H3 = seqRecTH4;
+		seqRecT4H3[1] = Square(3, 10);
+		for (int d : {4, 8}) {
+			const SearchResult resT4H3 = harness.run_depth(seqRecT4H3, d, true);
+			const bool scoreOk = (d >= 8) ? is_win(resT4H3.score) : !is_loss(resT4H3.score);
+			check(resT4H3.nodes > 0 && resT4H3.bestMove == Square(8, 8) && scoreOk,
+				  "P1-07 R6 T4H3: White depth-" + std::to_string(d) +
+					  " must find winning recursive-forbid defence (8,8), got " + square_name(resT4H3.bestMove) +
+					  " score=" + std::to_string(resT4H3.score));
+		}
 	}
 }
 

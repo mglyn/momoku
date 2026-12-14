@@ -295,8 +295,22 @@ class Position {
 	// (when non-NONE), report via `neutralizedByCounterFour` whether White's forced reply
 	// genuinely steals sente with a counter-four AFTER Black places `attack`, and collect
 	// extra defence squares (opposite-side forbidden-end defences or a counter-four refutation square).
+	// When `usedMaskedFlex4` is non-null, sets `*usedMaskedFlex4 = true` iff `f3Dir`'s only
+	// legal open-four extension was a static-Forbid recursively-unmasked square.
 	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[3],
-								int& extraCount, bool& neutralizedByCounterFour) const;
+								int& extraCount, bool& neutralizedByCounterFour, bool* usedMaskedFlex4 = nullptr) const;
+	// True iff under Rule::Renju, White playing `move` eliminates every Forbid-masked Black TH4
+	// (only applicable when cntT[TH4][P1] == 0 and cntT[Forbid][P1] > 0), e.g. by flipping a
+	// recursive false-three into a true 3x3 forbidden move.
+	bool isRenjuWhiteMaskedTH4Defence(Square move) const;
+	// Collect all empty squares `sq` not already carrying a four-or-higher threat for either side
+	// whose placement by White eliminates every Forbid-masked Black TH4 (when cntT[TH4][P1] == 0).
+	int collectRenjuWhiteMaskedTH4Defences(Square out[MAX_MOVE]) const;
+	// Collect empty squares `wSq` whose placement by White neutralizes a Renju Black T4H3
+	// attack via recursive forbidden-status change (making a masked `attack` truly forbidden,
+	// or invalidating every valid F3 direction whose follow-up relied on a masked Flex4).
+	int collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Square, const int f3Dirs[4], int f3Count,
+											   bool isMaskedAttack, bool checkMaskedFlex4, Square out[MAX_MOVE]) const;
 	// True iff under Rule::Renju, after `attacker` plays `attack`, the defender (~attacker)
 	// can legally reply at `b4Square` with a counter-four that actually steals sente (i.e.
 	// is not immediately refuted by `attacker` forming a legal T5/TH4 on the sole F5 square).

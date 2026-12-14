@@ -1079,9 +1079,12 @@ bool Position::hasRenjuMaskedT4H3() const {
 }
 
 bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask,
-									  Square extraOut[3], int& extraCount, bool& neutralizedByCounterFour) const {
+									  Square extraOut[3], int& extraCount, bool& neutralizedByCounterFour,
+									  bool* usedMaskedFlex4) const {
 	extraCount = 0;
 	neutralizedByCounterFour = false;
+	if (usedMaskedFlex4)
+		*usedMaskedFlex4 = false;
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
 		return false;
 
@@ -1103,7 +1106,8 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 	// Check whether playing Black at `attack` (followed by White's forced block at
 	// `b4Square`, which may un-forbid an extension square along `f3Dir`) actually
 	// creates a legal open-four follow-up along `f3Dir`.
-	bool hasLegalFlex4 = counterRefutationSq != Square::NONE;
+	bool hasPlainFlex4 = counterRefutationSq != Square::NONE;
+	bool hasMaskedFlex4 = false;
 	for (int sign : {-1, 1}) {
 		int posiRaw = attack._sq;
 		for (int i = 0; i < 4; ++i) {
@@ -1113,18 +1117,22 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 			if (piece == Empty) {
 				const FType pt = type(P1, posi);
 				const Eval::LinePattern lp = units[posi].line[f3Dir].p1;
-				if (pt == TH4 || (pt == Forbid && lp == Eval::L_OPEN_FOUR && !isForbidden(posi)))
-					hasLegalFlex4 = true;
+				if (pt == TH4)
+					hasPlainFlex4 = true;
+				else if (pt == Forbid && lp == Eval::L_OPEN_FOUR && !isForbidden(posi))
+					hasMaskedFlex4 = true;
 				break;
 			}
 			if (piece != P1)
 				break;
 		}
-		if (hasLegalFlex4)
+		if (hasPlainFlex4)
 			break;
 	}
-	if (!hasLegalFlex4)
+	if (!hasPlainFlex4 && !hasMaskedFlex4)
 		return false;
+	if (usedMaskedFlex4 && !hasPlainFlex4 && hasMaskedFlex4)
+		*usedMaskedFlex4 = true;
 
 	// If any masked defence square on one side of `f3Dir` is forbidden for Black,
 	// White may defend by blocking the next empty square past the opposite side of
@@ -1172,6 +1180,150 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 		extraOut[extraCount++] = counterRefutationSq;
 
 	return true;
+}
+
+bool Position::isRenjuWhiteMaskedTH4Defence(Square move) const {
+	if (rule_ != Rule::Renju || _side_to_move != P2 || notin(move) || content[move] != Empty)
+		return false;
+	const StateInfo& st = _st[_cntMove];
+	if (st.cntT[TH4][P1] > 0 || st.cntT[Forbid][P1] == 0)
+		return false;
+
+	Square masked[16]{};
+	int maskedCount = 0;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || type(P1, sq) != Forbid)
+				continue;
+			bool hasOpenFour = false;
+			for (int d = 0; d < 4; ++d) {
+				if (units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
+					hasOpenFour = true;
+					break;
+				}
+			}
+			if (hasOpenFour && !isForbidden(sq)) {
+				if (maskedCount < 16)
+					masked[maskedCount++] = sq;
+				else
+					return true;
+			}
+		}
+	}
+	if (maskedCount == 0)
+		return false;
+
+	RenjuStoneProbe probe(*this, move, P2);
+	for (int i = 0; i < maskedCount; ++i) {
+		if (masked[i] != move && hasEffectiveTH4(P1, masked[i]))
+			return false;
+	}
+	return true;
+}
+
+int Position::collectRenjuWhiteMaskedTH4Defences(Square out[MAX_MOVE]) const {
+	if (rule_ != Rule::Renju || _side_to_move != P2)
+		return 0;
+	const StateInfo& st = _st[_cntMove];
+	if (st.cntT[TH4][P1] > 0 || st.cntT[Forbid][P1] == 0)
+		return 0;
+
+	Square masked[16]{};
+	int maskedCount = 0;
+	bool overflow = false;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || type(P1, sq) != Forbid)
+				continue;
+			bool hasOpenFour = false;
+			for (int d = 0; d < 4; ++d) {
+				if (units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
+					hasOpenFour = true;
+					break;
+				}
+			}
+			if (hasOpenFour && !isForbidden(sq)) {
+				if (maskedCount < 16)
+					masked[maskedCount++] = sq;
+				else
+					overflow = true;
+			}
+		}
+	}
+	if (maskedCount == 0 && !overflow)
+		return 0;
+
+	int outCount = 0;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || hasLegalFourOrHigherThreat(P2, sq) || hasFourOrHigherThreat(P1, sq))
+				continue;
+			if (overflow) {
+				out[outCount++] = sq;
+				continue;
+			}
+			RenjuStoneProbe probe(*this, sq, P2);
+			bool allNeutralized = true;
+			for (int i = 0; i < maskedCount; ++i) {
+				if (masked[i] != sq && hasEffectiveTH4(P1, masked[i])) {
+					allNeutralized = false;
+					break;
+				}
+			}
+			if (allNeutralized)
+				out[outCount++] = sq;
+		}
+	}
+	return outCount;
+}
+
+int Position::collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Square, const int f3Dirs[4], int f3Count,
+													 bool isMaskedAttack, bool checkMaskedFlex4,
+													 Square out[MAX_MOVE]) const {
+	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
+		return 0;
+
+	int outCount = 0;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square wSq(x, y);
+			if (content[wSq] != Empty || wSq == attack)
+				continue;
+			RenjuStoneProbe probe(*this, wSq, P2);
+			if (isMaskedAttack && isForbidden(attack)) {
+				out[outCount++] = wSq;
+				continue;
+			}
+			if (checkMaskedFlex4 && f3Count > 0) {
+				if (b4Square != Square::NONE && wSq == b4Square) {
+					out[outCount++] = wSq;
+					continue;
+				}
+				bool anyStillValid = false;
+				for (int fi = 0; fi < f3Count; ++fi) {
+					Square dummyExtra[3]{};
+					int dummyCnt = 0;
+					bool dummyNeut = false;
+					const bool valid =
+						validateRenjuBlackT4H3(attack, b4Square, f3Dirs[fi], 0, dummyExtra, dummyCnt, dummyNeut);
+					if (dummyNeut) {
+						anyStillValid = false;
+						break;
+					}
+					if (valid) {
+						anyStillValid = true;
+						break;
+					}
+				}
+				if (!anyStillValid)
+					out[outCount++] = wSq;
+			}
+		}
+	}
+	return outCount;
 }
 
 bool Position::renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Square b4Square) const {
