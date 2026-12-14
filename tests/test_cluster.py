@@ -3918,10 +3918,223 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             mc.ClusterWorker(empty_args)
 
-        # 8. Dashboard HTML exposes rule pill and Rule option prefix in anomaly UCI copy snippet.
+        # 8. Dashboard HTML exposes rule pill, XSS escaping, coordinate validation, and explicit Rule prefix.
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn("pill rule-std", html)
         self.assertIn("setoption name Rule value", html)
+        self.assertIn("esc(e.task_idx", html)
+        self.assertIn("esc(e.prev_ply", html)
+        self.assertIn("coordRe", html)
+
+    def test_standard_cluster_hardening_upgrade_caps_cache_injection_and_anomalies(self) -> None:
+        # 1. Test Gap 3: Untagged opening book with a 6-stone overline is accepted by Standard
+        #    and rejected by Freestyle PURELY because of the overline (no rule tag mismatch).
+        untagged_ov = self.tmp_path / "untagged_overline.json"
+        untagged_ov.write_text(
+            json.dumps(
+                {
+                    "openings": [
+                        {
+                            "id": "ov-only",
+                            "moves": [
+                                "2,7", "5,3", "3,7", "5,4", "4,7", "5,5",
+                                "6,7", "5,6", "7,7", "0,1", "5,7", "0,3",
+                            ],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "terminal opening"):
+            self.store.create_sprt_job(
+                {
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "rule": "freestyle",
+                    "mode": "movetime",
+                    "openings": str(untagged_ov),
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+        std_job = self.store.create_sprt_job(
+            {
+                "job_id": "sprt-untagged-ov",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "rule": "standard",
+                "mode": "movetime",
+                "openings": str(untagged_ov),
+                "max_pairs": 1,
+                "no_nnue": True,
+            }
+        )
+        self.assertEqual(std_job["rule"], "standard")
+
+        # 2. P3-3: Direct ClusterStore.claim_tasks(..., worker_capabilities=None) MUST NOT claim Standard jobs!
+        direct_none = self.store.claim_tasks("w-direct-none", max_tasks=1, max_threads=1, worker_capabilities=None)
+        self.assertIsNone(direct_none["job"])
+        direct_ok = self.store.claim_tasks(
+            "w-direct-ok", max_tasks=1, max_threads=1, worker_capabilities=["standard_rule"]
+        )
+        self.assertIsNotNone(direct_ok["job"])
+        self.assertEqual(direct_ok["job"]["job_id"], "sprt-untagged-ov")
+        self.store.cancel_job("sprt-untagged-ov")
+
+        # 3. P1-3: Coordinator /api/health advertises protocol_version >= 2 and 'standard_rule' capability;
+        #    CLI submit-sprt / submit-tournament --rule standard MUST fail BEFORE POSTing against an old Coordinator!
+        health = mc.http_json(self.url, "/api/health", "GET")
+        self.assertTrue(health["ok"])
+        self.assertGreaterEqual(health["protocol_version"], mc.COORDINATOR_PROTOCOL_VERSION)
+        self.assertIn("standard_rule", health["capabilities"])
+
+        post_calls: list[str] = []
+        orig_http = mc.http_json
+
+        def legacy_coord_http(server, path, method="GET", payload=None, token=None, timeout=30.0):
+            if path == "/api/health":
+                return {"ok": True, "time": "2026-12-01 00:00:00 UTC"}
+            if method == "POST":
+                post_calls.append(path)
+            return orig_http(server, path, method, payload, token, timeout)
+
+        mc.http_json = legacy_coord_http  # type: ignore[assignment]
+        try:
+            sprt_std_cli = mc.build_parser().parse_args(
+                [
+                    "submit-sprt", "--server", self.url, "--token", self.token,
+                    "--repo", str(mc.REPO_ROOT), "--rule", "standard", "--no-nnue",
+                    "--base-ref", COMMIT_A, "--cand-ref", COMMIT_B,
+                    "--openings", str(untagged_ov), "--mode", "movetime", "--max-pairs", "1",
+                ]
+            )
+            with self.assertRaisesRegex(RuntimeError, "standard_rule"):
+                mc.cmd_submit_sprt(sprt_std_cli)
+
+            tour_std_cli = mc.build_parser().parse_args(
+                [
+                    "submit-tournament", "--server", self.url, "--token", self.token,
+                    "--repo", str(mc.REPO_ROOT), "--rule", "standard", "--no-nnue",
+                    "--participant", f"A|{COMMIT_A}", "--participant", f"B|{COMMIT_B}",
+                    "--openings", str(untagged_ov), "--mode", "movetime", "--pairs-per-matchup", "1",
+                ]
+            )
+            with self.assertRaisesRegex(RuntimeError, "standard_rule"):
+                mc.cmd_submit_tournament(tour_std_cli)
+            self.assertEqual(post_calls, [], "must abort before POSTing /api/jobs to legacy Coordinator")
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+
+        with self.assertRaisesRegex(RuntimeError, "did not confirm rule='standard'"):
+            mc.verify_job_creation_rule({"job_id": "j1", "kind": "sprt"}, "standard")
+
+        # 4. P1-5: Control-character / newline UCI injection is rejected in CLI & store job creation.
+        for bad_opt in ("RazorBase=100\nsetoption name Rule value freestyle", "RazorBase=100\r\nquit", "RazorBase=1\x00"):
+            with self.assertRaises(ValueError):
+                mc.parse_kv_pairs([bad_opt])
+        with self.assertRaises(ValueError):
+            self.store.create_sprt_job(
+                {
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "rule": "standard",
+                    "mode": "movetime",
+                    "openings": str(untagged_ov),
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                    "cand_opts": {"RazorBase": "100\nsetoption name Rule value freestyle"},
+                }
+            )
+
+        # 5. Test Gap 4: _nps_cache separates freestyle vs standard for IDENTICAL binary AND IDENTICAL classical mode!
+        w_args = mc.build_parser().parse_args(
+            [
+                "worker", "--server", self.url, "--token", self.token,
+                "--repo", str(mc.REPO_ROOT), "--work-dir", str(self.tmp_path / "work_nps_rule_sep"),
+                "--max-threads", "1", "--slots", "1",
+            ]
+        )
+        w = mc.ClusterWorker(w_args)
+        probe_calls: list[str] = []
+        orig_probe = mt.measure_concurrent_nps
+
+        def fake_rule_probe(bin_path, nnue_path, concurrency=1, depth=16, rule="freestyle"):
+            probe_calls.append(rule)
+            return {"median_nps": 111000 if rule == "freestyle" else 222000, "nnue_info": "no (AVX2/FMA)"}
+
+        mt.measure_concurrent_nps = fake_rule_probe  # type: ignore[assignment]
+        try:
+            nps_free = w._probe_worker_nps(Path("dummy"), SHA_A, use_nnue=False, load_concurrency=1, rule="freestyle")
+            nps_std = w._probe_worker_nps(Path("dummy"), SHA_A, use_nnue=False, load_concurrency=1, rule="standard")
+            nps_std_cached = w._probe_worker_nps(Path("dummy"), SHA_A, use_nnue=False, load_concurrency=1, rule="standard")
+        finally:
+            mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+        self.assertEqual(probe_calls, ["freestyle", "standard"])
+        self.assertEqual((nps_free, nps_std, nps_std_cached), (111000, 222000, 222000))
+        self.assertEqual(len(w._nps_cache), 2)
+
+        # 6. P2-4: WorkerEngineManager re-verifies cached git binary SHA-256 on hit, and _play_one_task detects mutation.
+        mgr = mc.WorkerEngineManager(
+            repo_dir=mc.REPO_ROOT,
+            work_dir=self.tmp_path / "work_bin_verify",
+            preset="native",
+            local_bins={},
+            build_jobs=1,
+        )
+        head_sha = subprocess.check_output(["git", "-C", str(mc.REPO_ROOT), "rev-parse", "HEAD"], text=True).strip().lower()
+        cached_bin = mgr.bin_cache_dir / f"momoku_{head_sha}_native{'.exe' if sys.platform == 'win32' else ''}"
+        cached_bin.write_bytes(b"original-built-binary")
+        p1, h1, _ = mgr.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
+        self.assertEqual(p1, cached_bin)
+        self.assertEqual(h1, mt.sha256_file(cached_bin))
+        cached_bin.write_bytes(b"tampered-binary-bytes")
+        with self.assertRaisesRegex(RuntimeError, "mutated on disk"):
+            mgr.resolve(head_sha, commit=head_sha, label="base", engine_kind="git")
+        self.assertNotIn(head_sha, mgr._commit_cache)
+
+        # Post-play binary mutation inside _play_one_task MUST fail closed.
+        mut_bin = self.tmp_path / "mutating_bin"
+        mut_bin.write_bytes(b"before-play")
+        mut_sha = mt.sha256_file(mut_bin)
+        orig_play = mt.play_opening_pair
+
+        def mutating_play(**kwargs):
+            mut_bin.write_bytes(b"after-play-tampered")
+            return {
+                "pair_idx": 0, "opening_id": "op0", "opening_moves": ["7,7"],
+                "pair_bin": 2, "cand_wins": 1, "draws": 0, "cand_losses": 1,
+                "game_cand_black": {"winner": "black", "end": "five", "forfeit": None, "plies": 11, "moves": ["7,7"], "search": []},
+                "game_cand_white": {"winner": "black", "end": "five", "forfeit": None, "plies": 11, "moves": ["7,7"], "search": []},
+            }
+
+        mt.play_opening_pair = mutating_play  # type: ignore[assignment]
+        try:
+            mut_res = w._play_one_task(
+                {"job_id": "j-mut", "config": {"mode": "movetime", "rule": "standard", "movetime": 50}},
+                {"task_idx": 0, "pair_idx": 0, "matchup_id": 0, "lease_epoch": 1, "opening_id": "op0", "opening_moves": ["7,7"]},
+                mut_bin, mut_sha, "external:a", "classical", None,
+                mut_bin, mut_sha, "external:b", "classical", None,
+                {"Threads": 1, "Rule": "standard"}, {"Threads": 1, "Rule": "standard"},
+                None, 1.0, 0,
+            )
+            self.assertIsNotNone(mut_res)
+            self.assertIn("mutated on disk", str(mut_res.get("fault") or ""))
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # 7. P2-5: Server-side anomaly validation rejects non-numeric ply/clock_ms and malformed/multiline moves.
+        base_res = make_git_result(0, 1)
+        for bad_patch in (
+            {"anomalies": [{"kind": "low_clock", "severity": "warn", "game": "a", "side": "black", "clock_ms": "<img src=x>"}]},
+            {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "ply": "<script>"}]},
+            {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "prev_ply": 999}]},
+            {"anomalies": [{"kind": "mate_flip", "severity": "high", "game": "a", "side": "black", "move": "7,7\nquit"}]},
+            {"anomaly_moves_a": ["7,7", "8,8\nsetoption name Rule value freestyle"]},
+            {"anomaly_moves_b": ["15,0"]},
+        ):
+            with self.assertRaises(ValueError):
+                mc.validate_task_result_record({**base_res, **bad_patch})
 
 
 if __name__ == "__main__":

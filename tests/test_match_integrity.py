@@ -1095,7 +1095,9 @@ class MatchIntegrityTests(unittest.TestCase):
         spsa_std_out = self.root / "spsa_std_ok"
         spsa_std_args = self.parser.parse_args([
             "spsa", "--engine", str(self.book), "--rule", "standard", "--openings", str(std_book),
-            "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1", "--output", str(spsa_std_out),
+            "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1",
+            "--fixed-opt", "QSearchQuietLimit=2", "--params", "RazorBase",
+            "--output", str(spsa_std_out),
         ])
         fake_params = [{"name": "RazorBase", "category": "pruning", "default": 100, "min": 50, "max": 200, "step": 10}]
         seen_spsa_rules: list[str] = []
@@ -1114,45 +1116,46 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(mt.cmd_spsa(spsa_std_args), 0)
         qtp.assert_called_once_with(self.book.resolve(), rule="standard")
         self.assertEqual(seen_spsa_rules, ["standard"])
-        self.assertTrue(all(o.get("Rule") == "standard" for o in seen_spsa_opts))
+        self.assertTrue(all(o.get("Rule") == "standard" and o.get("QSearchQuietLimit") == "2" for o in seen_spsa_opts))
         spsa_summary = json.loads((spsa_std_out / "best_params.json").read_text(encoding="utf-8"))
         self.assertEqual(spsa_summary["rule"], "standard")
+        self.assertEqual(spsa_summary["fixed_options"], {"QSearchQuietLimit": "2"})
         self.assertIn("--rule standard", spsa_summary["validate_ltc_command"])
+        self.assertIn("--base-opt QSearchQuietLimit=2", spsa_summary["validate_ltc_command"])
+        self.assertIn("--cand-opt QSearchQuietLimit=2", spsa_summary["validate_ltc_command"])
+        self.assertIn("--cand-opt RazorBase=", spsa_summary["validate_ltc_command"])
 
-        # 5. End-to-end Standard match (mocked UciEngine) playing the 6-stone overline continuation:
+        # 5. End-to-end Standard match exercising the REAL production UciEngine.configure() ordering:
         #    Black plays (5,7) forming a 6-in-a-row -> game MUST continue -> White wins with exact 5 along x=0.
-        #    Verifies Rule=standard is sent before NNUEFile, verify-games PASSES with replay=2, and report.html renders Standard.
+        #    Verifies real UciEngine.configure sends Rule=standard before NNUEFile, verify-games PASSES with replay=2,
+        #    and report.html renders Standard.
         fake_weight = self.root / "mix9_std.bin.lz4"
         fake_weight.write_bytes(b"fake-standard-nnue")
-        seen_setoptions: list[list[str]] = []
+        seen_wire_setoptions: list[list[str]] = []
         scripted_moves = ["5,7", "0,0", "14,14", "0,2", "14,13", "0,4"]
+        real_uci_cls = mt.UciEngine
 
-        class ScriptedStandardEngine:
+        class ScriptedStandardEngine(real_uci_cls):
             def __init__(self, executable, timeout=60.0):
-                self.opts_order: list[str] = []
                 self.pos_moves: list[str] = []
                 self.received_at = 0.0
-
-            def configure(self, options):
-                # Mirror UciEngine.configure ordering contract directly so we test real dict ordering too.
-                ordered = sorted(
-                    options.items(),
-                    key=lambda kv: 0 if str(kv[0]).strip().lower() in ("boardsize", "rule") else 1,
-                )
-                self.opts_order = [str(k) for k, _ in ordered]
-                seen_setoptions.append(list(self.opts_order))
-                assert options.get("Rule") == "standard", f"expected Rule=standard, got {options}"
-                if "NNUEFile" in options:
-                    assert self.opts_order.index("Rule") < self.opts_order.index("NNUEFile")
+                self._sent_setoptions: list[str] = []
 
             def send(self, command):
-                if command.startswith("position startpos moves "):
+                mt.validate_uci_line(command)
+                if command.startswith("setoption "):
+                    self._sent_setoptions.append(command)
+                elif command == "isready":
+                    seen_wire_setoptions.append(list(self._sent_setoptions))
+                elif command.startswith("position startpos moves "):
                     self.pos_moves = command.split("moves ", 1)[1].split()
                 elif command == "position startpos":
                     self.pos_moves = []
 
             def wait(self, prefix, allow_info_string=False):
                 self.received_at = mt.time.monotonic()
+                if prefix == "uciok":
+                    return ["uciok"]
                 if prefix == "bestmove ":
                     ply_after_open = len(self.pos_moves) - 12
                     mv = scripted_moves[ply_after_open]
@@ -1161,6 +1164,14 @@ class MatchIntegrityTests(unittest.TestCase):
 
             def close(self):
                 pass
+
+        # Directly verify real UciEngine.configure reorders reverse-order dict (NNUEFile before Rule/BoardSize).
+        probe_eng = ScriptedStandardEngine(self.book)
+        probe_eng.configure({"NNUEFile": str(fake_weight), "Threads": 1, "Rule": "standard", "BoardSize": 15})
+        wire_names = [cmd.split("setoption name ", 1)[1].split(" value ", 1)[0] for cmd in seen_wire_setoptions[-1]]
+        self.assertLess(wire_names.index("Rule"), wire_names.index("NNUEFile"))
+        self.assertLess(wire_names.index("BoardSize"), wire_names.index("NNUEFile"))
+        seen_wire_setoptions.clear()
 
         std_out = self.root / "std_match_e2e"
         std_args = self.parser.parse_args([
@@ -1174,7 +1185,12 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(mt.cmd_match(std_args), 0)
             audit_replay = mt.audit_match_dir(std_out, replay=2, replay_workers=1)
 
-        self.assertGreaterEqual(len(seen_setoptions), 4)
+        self.assertGreaterEqual(len(seen_wire_setoptions), 4)
+        for cmds in seen_wire_setoptions:
+            names = [c.split("setoption name ", 1)[1].split(" value ", 1)[0] for c in cmds]
+            self.assertIn("Rule", names)
+            self.assertIn("NNUEFile", names)
+            self.assertLess(names.index("Rule"), names.index("NNUEFile"))
         self.assertEqual(audit_replay["status"], "PASS")
         checks = {c["name"]: c for c in audit_replay["checks"]}
         self.assertEqual(checks["rule_adjudicator"]["status"], "pass")
@@ -1285,6 +1301,16 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertTrue(mt.gate_configuration(std_gate_report, "stc", std_book, expected_rule="freestyle"))
         bad_probe = {**std_gate_report, "nps_probe": {**std_gate_report["nps_probe"], "rule": "freestyle"}}
         self.assertIn("missing or inconsistent NPS calibration", mt.gate_configuration(bad_probe, "stc", std_book, expected_rule="standard"))
+        # P2-1: Standard MUST reject missing nps_probe.rule (legacy missing rule is only allowed for Freestyle).
+        missing_probe_rule = {**std_gate_report, "nps_probe": {k: v for k, v in std_gate_report["nps_probe"].items() if k != "rule"}}
+        self.assertIn("missing or inconsistent NPS calibration", mt.gate_configuration(missing_probe_rule, "stc", std_book, expected_rule="standard"))
+        # Formal Standard gate requires an explicit rule='standard' tag on the opening book.
+        untagged_book = self.root / "untagged_std.json"
+        untagged_book.write_text(json.dumps({"openings": [{"id": "u-0", "moves": ["7,7", "8,8"]}]}), encoding="utf-8")
+        untagged_rep = {**std_gate_report, "openings_sha256": mt.sha256_file(untagged_book)}
+        self.assertTrue(
+            any("must explicitly declare rule='standard'" in e for e in mt.gate_configuration(untagged_rep, "stc", untagged_book, expected_rule="standard"))
+        )
 
         # 8. run_builtin_bench_once omits --rule for freestyle, passes --rule standard for standard,
         #    and fails closed if a legacy binary does not confirm Rule : standard.
@@ -1325,3 +1351,306 @@ class MatchIntegrityTests(unittest.TestCase):
         with patch.object(mt.subprocess, "run", side_effect=fake_legacy_bench):
             with self.assertRaisesRegex(RuntimeError, "did not confirm requested rule 'standard'"):
                 mt.run_builtin_bench_once(self.book, depth=12, rule="standard")
+
+    def test_standard_security_audit_downgrade_schedule_injection_and_pr_check_hardening(self):
+        # 1. P1-5: UCI control-character and keyword injection MUST be rejected at every entry point.
+        for bad_val in ("100\nsetoption name Rule value freestyle", "100\rsetoption name NNUEFile value x", "100\x00"):
+            with self.assertRaises(ValueError):
+                mt.validate_uci_line(f"setoption name RazorBase value {bad_val}")
+            with self.assertRaises(ValueError):
+                mt.parse_kv_options([f"RazorBase={bad_val}"])
+            with self.assertRaises(ValueError):
+                mt.reject_rule_in_opts({"RazorBase": bad_val}, "test")
+            with self.assertRaises(ValueError):
+                mt.validate_options_for_rule({"Rule": "standard", "RazorBase": bad_val}, "standard", "test")
+        with self.assertRaises(ValueError):
+            mt.validate_uci_option_entry("RazorBase value 10", "20", "test")
+
+        # 2. P1-4: run_protocol_smoke sends Rule=standard before NNUEFile for Standard, and omits Rule for Freestyle;
+        #    _resolve_ctest_freestyle_weight separates Freestyle CTest weight from Standard weight.
+        smoke_cmds: dict[str, list[str]] = {}
+        real_uci = mt.UciEngine
+        for rname in ("freestyle", "standard"):
+            sent: list[str] = []
+
+            class FakeSmokeEngine(real_uci):
+                def __init__(self, binary, timeout=30.0):
+                    self._lines = mt.queue.Queue()
+
+                def send(self, command):
+                    mt.validate_uci_line(command)
+                    sent.append(command)
+                    if command == "tuneparams":
+                        self._lines.put((json.dumps([{"name": f"P{i}"} for i in range(25)]), 0.0))
+                    elif "DefinitelyUnknownOption" in command:
+                        self._lines.put(("info string unknown option", 0.0))
+
+                def wait(self, prefix, allow_info_string=False):
+                    if prefix == "uciok":
+                        return ["id name momoku 0.0.9", "option name NNUEFile type string default <internal>", "uciok"]
+                    if prefix == "bestmove ":
+                        return ["bestmove 7,6"]
+                    return ["readyok"]
+
+                def close(self):
+                    pass
+
+            with patch.object(mt, "UciEngine", FakeSmokeEngine):
+                mt.run_protocol_smoke(self.book, Path("std_net.bin.lz4"), rule=rname)
+            smoke_cmds[rname] = sent
+
+        self.assertFalse(any("setoption name Rule " in c for c in smoke_cmds["freestyle"]))
+        std_rule_idx = smoke_cmds["standard"].index("setoption name Rule value standard")
+        std_nnue_idx = smoke_cmds["standard"].index("setoption name NNUEFile value std_net.bin.lz4")
+        self.assertLess(std_rule_idx, std_nnue_idx)
+
+        free_w = self.root / "free.bin.lz4"
+        std_w = self.root / "std.bin.lz4"
+        free_w.write_bytes(b"free")
+        std_w.write_bytes(b"std")
+        with patch.object(mt, "find_default_nnue", return_value=free_w):
+            self.assertEqual(mt._resolve_ctest_freestyle_weight("standard", std_w), free_w)
+            self.assertEqual(mt._resolve_ctest_freestyle_weight("freestyle", free_w), free_w)
+        with patch.object(mt, "find_default_nnue", return_value=None):
+            self.assertIsNone(mt._resolve_ctest_freestyle_weight("standard", std_w))
+
+        # 3. P2-1: check_bench_evidence rejects Standard bench-ab when sample rule or verify record rule is missing.
+        sha = "a" * 64
+        commit = "1" * 40
+        sample_row = {"nodes": 100, "nps": 1000, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"}
+        samples = [{"order": ["base", "cand"] if i % 2 == 0 else ["cand", "base"], "base": dict(sample_row), "cand": dict(sample_row)} for i in range(9)]
+        ab_missing_sample_rule = {
+            "schema": "momoku-bench-ab-v1",
+            "rule": "standard",
+            "base": str(self.book),
+            "cand": str(self.book),
+            "base_sha256": sha,
+            "cand_sha256": sha,
+            "base_bridge_sha256": None,
+            "cand_bridge_sha256": None,
+            "nnue": None,
+            "nnue_sha256": None,
+            "samples": samples,
+            **mt.summarize_bench_pairs(samples),
+        }
+        v_rec_no_rule = {
+            "git_rev": commit[:7],
+            "git_commit": commit,
+            "configuration": "Release",
+            "build_settings": {"CMAKE_CXX_COMPILER_ID": "GNU"},
+            "engine_isa": "AVX2",
+            "nnue_static_link": True,
+            "engine_sha256": sha,
+            "engine_bridge_sha256": None,
+            "nnue_sha256": None,
+        }
+        errs = mt.check_bench_evidence(ab_missing_sample_rule, v_rec_no_rule, v_rec_no_rule, commit, commit, False)
+        self.assertTrue(any("missing rule for standard bench-ab" in e for e in errs))
+        self.assertTrue(any("verification record missing rule" in e for e in errs))
+        samples_with_rule = [
+            {"order": s["order"], "base": {**s["base"], "rule": "standard"}, "cand": {**s["cand"], "rule": "standard"}}
+            for s in samples
+        ]
+        ab_valid_std = {**ab_missing_sample_rule, "samples": samples_with_rule, **mt.summarize_bench_pairs(samples_with_rule)}
+        v_rec_std = {**v_rec_no_rule, "rule": "standard"}
+        self.assertEqual(mt.check_bench_evidence(ab_valid_std, v_rec_std, v_rec_std, commit, commit, False), [])
+
+        # 4. P1-1, P1-2, P1-6: Build a valid Standard v3 clock match, then test:
+        #    (a) downgrading Standard report to v2 + stripping match_meta/games_sha256/search fails audit & pr-check,
+        #    (b) clearing openings="" with swapped logged openings fails audit(expected_book=...) & pr-check,
+        #    (c) unfrozen local Standard STC/LTC books or identical Standard STC/LTC books fail pr-check.
+        std_stc_book = self.root / "stc_standard_256.json"
+        std_ltc_book = self.root / "ltc_standard_256.json"
+        std_stc_book.write_text(json.dumps({"rule": "standard", "openings": [{"id": "s-1", "moves": ["7,7", "8,8"]}]}), encoding="utf-8")
+        std_ltc_book.write_text(json.dumps({"rule": "standard", "openings": [{"id": "l-1", "moves": ["6,6", "8,8"]}]}), encoding="utf-8")
+
+        def build_std_match_dir(dirname: str, book_path: Path, preset_name: str, opening_id_override: str | None = None) -> Path:
+            out_d = self.root / dirname
+            out_d.mkdir()
+            b_data = json.loads(book_path.read_text(encoding="utf-8"))
+            op = b_data["openings"][0]
+            logged_id = opening_id_override or op["id"]
+            logged_moves = ["7,7", "8,8"] if opening_id_override is None else ["5,5", "8,8"]
+            game_ok = {
+                "winner": "black",
+                "end": "five",
+                "plies": 11,
+                "opening_plies": 2,
+                "moves": logged_moves + ["3,7", "0,0", "4,7", "0,2", "5,7", "0,4", "6,7", "0,6", "7,6"] if False else (
+                    ["7,7", "8,8", "3,7", "0,0", "4,7", "0,2", "5,7", "0,4", "6,7", "0,6", "7,7"]
+                ),
+            }
+            # Construct a clean legal exact-5 game starting from logged_moves.
+            m0, m1 = logged_moves
+            g_moves = [m0, m1, "2,10", "0,0", "3,10", "0,2", "4,10", "0,4", "5,10", "0,6", "6,10"]
+            search_tel = []
+            clk = {"black": 10000.0, "white": 10000.0}
+            for k in range(len(g_moves) - 2):
+                side = "black" if (2 + k) % 2 == 0 else "white"
+                clk[side] = clk[side] - 5.0 + 100.0
+                search_tel.append({"depth": 8, "nodes": 100, "ms": 5.0, "clock": round(clk[side], 1), "score": 50, "bound": None})
+            game_cb = {
+                "winner": "black", "end": "five", "plies": len(g_moves),
+                "opening_plies": 2, "moves": g_moves, "search": search_tel,
+            }
+            game_cw = {
+                "winner": "black", "end": "five", "plies": len(g_moves),
+                "opening_plies": 2, "moves": g_moves, "search": search_tel,
+            }
+            pair_rec = {
+                "seq": 1, "pair_idx": 0, "opening_id": logged_id, "opening_moves": logged_moves,
+                "pair_bin": 2, "cand_wins": 1, "draws": 0, "cand_losses": 1,
+                "game_cand_black": game_cb, "game_cand_white": game_cw,
+            }
+            games_file = out_d / "games.jsonl"
+            games_file.write_text(json.dumps(pair_rec) + "\n", encoding="utf-8")
+            sprt_obj = mt.compute_pentanomial_sprt([0, 0, 1, 0, 0], 1, 0, 1, 0, 8, 0.05, 0.05)
+            sprt_dict = mt.dataclasses.asdict(sprt_obj)
+            sprt_dict["status"] = "INCONCLUSIVE"
+            tc_val = mt.PRESETS[preset_name]["tc"]
+            base_ms, inc_ms = mt.parse_tc(tc_val)
+            # Align telemetry clocks with tc_val for ltc too.
+            if base_ms != 10000.0:
+                clk = {"black": base_ms, "white": base_ms}
+                search_tel = []
+                for k in range(len(g_moves) - 2):
+                    side = "black" if (2 + k) % 2 == 0 else "white"
+                    clk[side] = clk[side] - 5.0 + inc_ms
+                    search_tel.append({"depth": 8, "nodes": 100, "ms": 5.0, "clock": round(clk[side], 1), "score": 50, "bound": None})
+                pair_rec["game_cand_black"]["search"] = search_tel
+                pair_rec["game_cand_white"]["search"] = search_tel
+                games_file.write_text(json.dumps(pair_rec) + "\n", encoding="utf-8")
+            meta_cfg = {
+                "schema": "momoku-sprt-match-v3",
+                "preset": preset_name,
+                "rule": "standard",
+                "mode": "clock",
+                "tc": tc_val,
+                "tc_ms": [base_ms, inc_ms],
+                "tc_scale": 1.0,
+                "reference_nps": mt.REFERENCE_NPS["classical"],
+                "nps_probe": {"rule": "standard", "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 1, "depth": 16},
+                "elo0": 0.0,
+                "elo1": 8.0,
+                "alpha": 0.05,
+                "beta": 0.05,
+                "seed": 1,
+                "min_pairs": 1,
+                "planned_pairs": 1,
+                "workers": 1,
+                "hash_mb": 32,
+                "base": str(self.book),
+                "base_sha256": mt.sha256_file(self.book),
+                "cand": str(self.book),
+                "cand_sha256": mt.sha256_file(self.book),
+                "nnue": None,
+                "nnue_sha256": None,
+                "openings": str(book_path),
+                "openings_sha256": mt.sha256_file(book_path),
+                "base_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
+                "cand_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
+                "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION),
+            }
+            (out_d / "match_meta.json").write_text(json.dumps(meta_cfg), encoding="utf-8")
+            rep = {
+                **meta_cfg,
+                "games_sha256": mt.sha256_file(games_file),
+                "unscored_pairs": 0,
+                "unscored_sha256": None,
+                "run_errors": [],
+                "time_forfeits": 0,
+                "sprt": sprt_dict,
+            }
+            (out_d / "report.json").write_text(json.dumps(rep), encoding="utf-8")
+            return out_d
+
+        # (a) P1-1: Downgrading a Standard match to legacy v2 without match_meta / games_sha256 / telemetry MUST FAIL.
+        v2_dir = build_std_match_dir("std_v2_downgrade", std_stc_book, "stc")
+        (v2_dir / "match_meta.json").unlink()
+        v2_rep = json.loads((v2_dir / "report.json").read_text(encoding="utf-8"))
+        v2_rep["schema"] = "momoku-sprt-match-v2"
+        v2_rep.pop("games_sha256", None)
+        v2_rep.pop("draw_adjudication", None)
+        (v2_dir / "report.json").write_text(json.dumps(v2_rep), encoding="utf-8")
+        v2_pair = json.loads((v2_dir / "games.jsonl").read_text(encoding="utf-8").strip())
+        v2_pair["game_cand_black"].pop("search", None)
+        v2_pair["game_cand_white"].pop("search", None)
+        (v2_dir / "games.jsonl").write_text(json.dumps(v2_pair) + "\n", encoding="utf-8")
+        v2_audit = mt.audit_match_dir(v2_dir, expected_book=std_stc_book)
+        v2_checks = {c["name"]: c["status"] for c in v2_audit["checks"]}
+        self.assertEqual(v2_audit["status"], "FAIL")
+        self.assertEqual(v2_checks["run_integrity"], "fail")
+        self.assertEqual(v2_checks["games_log_integrity"], "fail")
+        self.assertEqual(v2_checks["search_budget"], "fail")
+
+        # (b) P1-2: Clearing openings="" while swapping logged openings MUST FAIL audit(expected_book=...) and pr-check.
+        empty_op_dir = build_std_match_dir("std_empty_openings", std_stc_book, "stc", opening_id_override="cherry-picked-0")
+        for fn in ("match_meta.json", "report.json"):
+            p = empty_op_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["openings"] = ""
+            p.write_text(json.dumps(d), encoding="utf-8")
+        empty_audit = mt.audit_match_dir(empty_op_dir, expected_book=std_stc_book)
+        empty_checks = {c["name"]: c["status"] for c in empty_audit["checks"]}
+        self.assertEqual(empty_audit["status"], "FAIL")
+        self.assertEqual(empty_checks["opening_schedule"], "fail")
+
+        # (c) P1-6: Unfrozen Standard books fail pr-check without --allow-openings; identical STC/LTC books fail EVEN WITH --allow-openings.
+        clean_stc = build_std_match_dir("std_clean_stc", std_stc_book, "stc")
+        pr_args_unfrozen = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(clean_stc / "report.json")])
+        stderr_unfrozen = io.StringIO()
+        with (
+            patch.object(mt, "DEFAULT_STANDARD_STC_OPENINGS", std_stc_book),
+            patch.object(mt, "DEFAULT_STANDARD_LTC_OPENINGS", std_ltc_book),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr_unfrozen),
+        ):
+            self.assertEqual(mt.cmd_pr_check(pr_args_unfrozen), 1)
+        self.assertIn("not frozen", stderr_unfrozen.getvalue())
+
+        # Identical STC & LTC Standard books fail even with --allow-openings!
+        std_ltc_dup = self.root / "ltc_standard_dup.json"
+        std_ltc_dup.write_text(std_stc_book.read_text(encoding="utf-8"), encoding="utf-8")
+        pr_args_dup = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD", "--allow-openings", "--stc-report", str(clean_stc / "report.json"),
+        ])
+        stderr_dup = io.StringIO()
+        with (
+            patch.object(mt, "DEFAULT_STANDARD_STC_OPENINGS", std_stc_book),
+            patch.object(mt, "DEFAULT_STANDARD_LTC_OPENINGS", std_ltc_dup),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr_dup),
+        ):
+            self.assertEqual(mt.cmd_pr_check(pr_args_dup), 1)
+        self.assertIn("isolation failed", stderr_dup.getvalue())
+
+        # 5. P3-2: make-private-book --no-nnue overrides --nnue so NNUEFile is never sent.
+        seen_priv_opts: list[dict] = []
+
+        class FakePrivEngine(real_uci):
+            def __init__(self, binary, timeout=60.0):
+                pass
+
+            def configure(self, options):
+                seen_priv_opts.append(dict(options))
+
+            def send(self, command):
+                pass
+
+            def wait(self, prefix, allow_info_string=False):
+                return ["info depth 4 score cp 0 pv 7,7", "bestmove 7,7"]
+
+            def close(self):
+                pass
+
+        priv_out = self.root / "priv_out.json"
+        priv_args = self.parser.parse_args([
+            "make-private-book", "--engine", str(self.book), "--rule", "standard",
+            "--nnue", str(std_w), "--no-nnue", "--count", "1", "--pool-size", "4",
+            "--workers", "1", "--output", str(priv_out),
+        ])
+        with patch.object(mt, "UciEngine", FakePrivEngine), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_make_private_book(priv_args), 0)
+        self.assertTrue(seen_priv_opts)
+        self.assertNotIn("NNUEFile", seen_priv_opts[0])
+        self.assertEqual(seen_priv_opts[0].get("Rule"), "standard")

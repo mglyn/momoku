@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import sys
@@ -1159,20 +1160,30 @@ class TestMomokuTune(unittest.TestCase):
 
     def test_standard_win_and_rejudge_overline_handling(self):
         # Exact 5 in a row wins under both freestyle and standard.
-        exact5 = [(3, 7), (0, 0), (4, 7), (0, 1), (5, 7), (0, 2), (6, 7), (0, 3), (7, 7)]
+        exact5 = [(3, 7), (0, 0), (4, 7), (0, 2), (5, 7), (0, 4), (6, 7), (0, 6), (7, 7)]
+        for k in range(1, len(exact5)):
+            self.assertFalse(mt.is_rule_win(exact5[:k], "freestyle"))
+            self.assertFalse(mt.is_rule_win(exact5[:k], "standard"))
         self.assertTrue(mt.is_rule_win(exact5, "freestyle"))
         self.assertTrue(mt.is_rule_win(exact5, "standard"))
 
-        # 6 in a row (overline) wins in freestyle, does NOT win in standard.
-        overline6 = [(2, 7), (0, 0), (3, 7), (0, 1), (4, 7), (0, 2), (6, 7), (0, 3), (7, 7), (0, 4), (5, 7)]
+        # 6 in a row (overline) wins in freestyle, does NOT win in standard; White has no prior 5-in-a-row.
+        overline6 = [(2, 7), (0, 0), (3, 7), (0, 2), (4, 7), (0, 4), (6, 7), (0, 6), (7, 7), (0, 8), (5, 7)]
+        for k in range(1, len(overline6)):
+            self.assertFalse(mt.is_rule_win(overline6[:k], "freestyle"))
+            self.assertFalse(mt.is_rule_win(overline6[:k], "standard"))
         self.assertTrue(mt.is_rule_win(overline6, "freestyle"))
         self.assertFalse(mt.is_rule_win(overline6, "standard"))
 
-        # Crossing overline (6 horizontal + exact 5 vertical formed by the SAME move (5,7)) wins in standard.
+        # Crossing overline (6 horizontal + exact 5 vertical formed by the SAME move (5,7)) wins in standard,
+        # with every prefix ply strictly non-winning under both rules.
         cross = [
-            (2, 7), (0, 0), (3, 7), (0, 1), (4, 7), (0, 2), (6, 7), (0, 3), (7, 7), (0, 4),
-            (5, 3), (1, 0), (5, 4), (1, 1), (5, 5), (1, 2), (5, 6), (1, 3), (5, 7),
+            (2, 7), (0, 0), (3, 7), (0, 2), (4, 7), (0, 4), (6, 7), (0, 6), (7, 7), (0, 8),
+            (5, 3), (1, 0), (5, 4), (1, 2), (5, 5), (1, 4), (5, 6), (1, 6), (5, 7),
         ]
+        for k in range(1, len(cross)):
+            self.assertFalse(mt.is_rule_win(cross[:k], "freestyle"))
+            self.assertFalse(mt.is_rule_win(cross[:k], "standard"))
         self.assertTrue(mt.is_rule_win(cross, "standard"))
 
         # Full Standard game: opening sets up the PR #116 review overline position, Black plays (5,7)
@@ -1220,6 +1231,61 @@ class TestMomokuTune(unittest.TestCase):
         self.assertFalse(bb.verification_matches({"verifier": verifier, "nodes": nodes, "rule": "freestyle"}, verifier, nodes, rule="standard"))
         self.assertFalse(bb.verification_matches({"verifier": verifier, "nodes": nodes}, verifier, nodes, rule="standard"))
 
+        # Verify Rapfi driver actually sends INFO rule 1 for standard and INFO rule 0 for freestyle.
+        for rule_name, expected_info in (("freestyle", "INFO rule 0"), ("standard", "INFO rule 1")):
+            sent_lines: list[str] = []
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdin = self
+                    self.stdout = io.StringIO("OK\n")
+
+                def write(self, data: str) -> int:
+                    sent_lines.append(data)
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def terminate(self) -> None:
+                    pass
+
+                def kill(self) -> None:
+                    pass
+
+                def wait(self, timeout=None) -> int:
+                    return 0
+
+            with patch.object(bb.subprocess, "Popen", return_value=FakeProc()):
+                w = bb.Rapfi(Path("rapfi"), Path("."), rule=rule_name)
+                w.close()
+            self.assertIn(f"{expected_info}\n", sent_lines)
+
+        # Verify opengen_candidates passes --rule standard to Rapfi subprocess and surfaces non-zero errors.
+        seen_cmds: list[list[str]] = []
+
+        def fake_opengen_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text("h8 i9\n", encoding="utf-8")
+            return bb.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as og_tmp:
+            og_dir = Path(og_tmp)
+            with patch.object(bb.subprocess, "run", side_effect=fake_opengen_run), patch("builtins.print"):
+                og_res = bb.opengen_candidates(Path("rapfi"), og_dir, 1, 1, 1000, rule="standard")
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn("--rule", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--rule") + 1], "standard")
+            self.assertEqual(len(og_res), 1)
+            with patch.object(
+                bb.subprocess,
+                "run",
+                side_effect=bb.subprocess.CalledProcessError(1, ["rapfi", "opengen"], output="unsupported rule"),
+            ):
+                with self.assertRaises(bb.subprocess.CalledProcessError):
+                    bb.opengen_candidates(Path("rapfi"), og_dir, 1, 1, 1000, rule="standard")
+
         with tempfile.TemporaryDirectory() as dirname, ExitStack() as patches:
             root = Path(dirname)
             books, work, run = root / "bench/openings", root / "cache", root / "run"
@@ -1230,11 +1296,17 @@ class TestMomokuTune(unittest.TestCase):
             exe.write_bytes(b"rapfi-std")
             (run / "config.toml").write_text('[[model.evaluator.weights]]\nweight_file = "net_std"\n', encoding="utf-8")
             (run / "net_std").write_bytes(b"std-weight")
+            # Place a Freestyle LTC opening (1,5) on disk and ensure Standard STC excludes it (P2-2).
+            (books / "ltc_validate_256.json").write_text(
+                json.dumps({"rule": "freestyle", "openings": [{"id": "ltc-free-1", "moves": ["1,5"]}]}),
+                encoding="utf-8",
+            )
             for name in ("dadian_standard_f8_d10.json", "opengen_standard_0.json"):
                 (work / name).write_text("[]", encoding="utf-8")
-            item = {"moves": [(7, 7)], "category": "gomocup", "source": "std-fixture"}
+            leaked_item = {"moves": [(1, 5)], "category": "swap1", "source": "overlap-fixture"}
+            ok_item = {"moves": [(7, 7)], "category": "gomocup", "source": "std-fixture"}
             patches.enter_context(patch.object(bb, "REPO", root))
-            patches.enter_context(patch.object(bb, "gomocup_candidates", return_value=[item]))
+            patches.enter_context(patch.object(bb, "gomocup_candidates", return_value=[leaked_item, ok_item]))
             patches.enter_context(patch.object(bb, "json_candidates", return_value=[]))
             patches.enter_context(patch.object(bb, "swap1_scan_candidates", return_value=[]))
             patches.enter_context(patch("builtins.print"))
@@ -1256,7 +1328,40 @@ class TestMomokuTune(unittest.TestCase):
             payload = json.loads(std_book.read_text(encoding="utf-8"))
             self.assertEqual(payload["rule"], "standard")
             self.assertEqual(payload["verification"]["rule"], "standard")
+            self.assertEqual(payload["openings"][0]["moves"], ["7,7"])
             self.assertEqual(payload["openings"][0]["id"], "stc-standard-001-gomocup-1ply")
+
+            # P2-3: --preserve-existing must reject mismatched top-level rule or terminal opening.
+            bad_rule_book = dict(payload, rule="freestyle")
+            std_book.write_text(json.dumps(bad_rule_book), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "declares rule='freestyle'"):
+                bb.main()
+
+            terminal_book = dict(
+                payload,
+                rule="standard",
+                openings=[{
+                    "id": "bad-term",
+                    "moves": ["3,7", "0,0", "4,7", "0,2", "5,7", "0,4", "6,7", "0,6", "7,7"],
+                    "category": "gomocup",
+                    "source": "bad",
+                    "rapfi_eval": [0, 0],
+                }],
+            )
+            std_book.write_text(json.dumps(terminal_book), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid/terminal standard opening"):
+                bb.main()
+
+            # write_book itself must refuse invalid/terminal openings.
+            with self.assertRaisesRegex(ValueError, "invalid/terminal standard opening"):
+                bb.write_book(
+                    root / "bad_out.json",
+                    "stc-standard",
+                    [{"moves": [(3, 7), (0, 0), (4, 7), (0, 2), (5, 7), (0, 4), (6, 7), (0, 6), (7, 7)], "category": "gomocup", "source": "bad", "eval": [0, 0]}],
+                    "desc",
+                    {},
+                    rule="standard",
+                )
 
 
 if __name__ == "__main__":

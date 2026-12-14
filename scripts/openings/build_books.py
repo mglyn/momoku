@@ -539,10 +539,15 @@ def write_book(
     width = 4 if len(items) >= 1000 else 3
     openings = []
     for i, c in enumerate(items, 1):
+        mv = [tuple(m) for m in c["moves"]]
+        if not valid(mv, rule=eff_rule):
+            raise ValueError(
+                f"refusing to write invalid/terminal {eff_rule} opening #{i} ({c.get('source', '')}): {mv}"
+            )
         openings.append(
             {
-                "id": f"{name}-{i:0{width}d}-{c['category']}-{len(c['moves'])}ply",
-                "moves": [f"{x},{y}" for x, y in c["moves"]],
+                "id": f"{name}-{i:0{width}d}-{c['category']}-{len(mv)}ply",
+                "moves": [f"{x},{y}" for x, y in mv],
                 "category": c["category"],
                 "source": c["source"],
                 "rapfi_eval": c["eval"],
@@ -695,15 +700,54 @@ def main() -> int:
     stc_book_path = out_dir / ("stc_tune_256.json" if rule == "freestyle" else f"stc_{rule}_256.json")
     ltc_book_path = out_dir / ("ltc_validate_256.json" if rule == "freestyle" else f"ltc_{rule}_256.json")
     preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
-    forbidden: dict[str, set[tuple]] = {"stc": set(), "ltc": set(), "private": set()}
+    forbidden: dict[str, set[tuple]] = {"stc": set(), "ltc": set(), "private": set(), "other_rule": set()}
+
+    # Exclude all existing openings from OTHER rules so cross-rule STC/LTC books stay D4-disjoint
+    # and match momoku_tune.py cmd_spsa's strict held-out isolation check.
+    other_rule_books = [
+        out_dir / ("stc_tune_256.json" if r == "freestyle" else f"stc_{r}_256.json")
+        for r in SUPPORTED_RULES
+        if r != rule
+    ] + [
+        out_dir / ("ltc_validate_256.json" if r == "freestyle" else f"ltc_{r}_256.json")
+        for r in SUPPORTED_RULES
+        if r != rule
+    ]
+    for other_path in other_rule_books:
+        if not other_path.is_file():
+            continue
+        other_data = json.loads(other_path.read_text(encoding="utf-8"))
+        for item in other_data.get("openings", []):
+            mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+            forbidden["other_rule"].add(canonical(mv))
+    if forbidden["other_rule"]:
+        print(
+            f"[cross-rule] excluding {len(forbidden['other_rule'])} D4-canonical openings from other-rule books",
+            flush=True,
+        )
+
     if args.preserve_existing:
         for bname, fname in (("stc", stc_book_path), ("ltc", ltc_book_path)):
             if not fname.exists():
                 continue
             existing = json.loads(fname.read_text(encoding="utf-8"))
+            raw_existing_rule = existing.get("rule")
+            if raw_existing_rule is None:
+                if rule != "freestyle":
+                    raise ValueError(f"existing {fname.name} is missing top-level rule={rule!r}")
+            else:
+                existing_rule = normalize_rule(str(raw_existing_rule))
+                if existing_rule != rule:
+                    raise ValueError(
+                        f"existing {fname.name} declares rule={existing_rule!r}, expected {rule!r}"
+                    )
             reuse_eval = verification_matches(existing.get("verification"), verifier, expected_nodes, rule=rule)
             for item in existing.get("openings", []):
                 mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                if not valid(mv, rule=rule):
+                    raise ValueError(
+                        f"existing {fname.name} contains invalid/terminal {rule} opening {item.get('id', '?')}: {item['moves']}"
+                    )
                 key = canonical(mv)
                 forbidden[bname].add(key)
                 preserved[bname].append(
@@ -729,9 +773,12 @@ def main() -> int:
 
     dadian_cache = args.work / f"dadian_{cache_tag}f{args.dadian_fourth}_d{args.dadian_dots}.json"
     if dadian_cache.exists():
-        dad = json.loads(dadian_cache.read_text(encoding="utf-8"))
-        for c in dad:
-            c["moves"] = [tuple(m) for m in c["moves"]]
+        dad = []
+        for c in json.loads(dadian_cache.read_text(encoding="utf-8")):
+            mv = [tuple(m) for m in c["moves"]]
+            if valid(mv, rule=rule):
+                c["moves"] = mv
+                dad.append(c)
     else:
         print(f"[sources] generating 26-opening dadian ({rule}, fourth={args.dadian_fourth}, dots={args.dadian_dots})...", flush=True)
         pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers, rule=rule)
@@ -744,9 +791,12 @@ def main() -> int:
 
     opengen_cache = args.work / f"opengen_{cache_tag}{args.opengen}.json"
     if opengen_cache.exists():
-        og = json.loads(opengen_cache.read_text(encoding="utf-8"))
-        for c in og:
-            c["moves"] = [tuple(m) for m in c["moves"]]
+        og = []
+        for c in json.loads(opengen_cache.read_text(encoding="utf-8")):
+            mv = [tuple(m) for m in c["moves"]]
+            if valid(mv, rule=rule):
+                c["moves"] = mv
+                og.append(c)
     else:
         print(f"[sources] running stratified Rapfi opengen ({rule}) x{args.opengen} across {args.workers} workers...", flush=True)
         og = opengen_candidates(

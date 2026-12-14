@@ -70,7 +70,7 @@ python scripts\momoku_cluster.py worker `
 
 ## 三、提交任务（SPRT / 多版本锦标赛）
 
-所有 NNUE 任务在建单时**强制锁定唯一权重 SHA-256**（通过 `--nnue-sha256`、`--nnue PATH` 或环境变量 `MOMOKU_NNUE_WEIGHT` / `MOMOKU_NNUE_STANDARD_WEIGHT` 自动计算；经典评估请传 `--no-nnue`），且禁止在 `--base-opt`/`--cand-opt` 或参赛者 `opts` 中覆写 `NNUEFile`/`NNUEBlackFile`/`NNUEWhiteFile` 或 `Rule`（规则统一通过顶层 `--rule {freestyle,standard}` 指定）。
+所有 NNUE 任务在建单时**强制锁定唯一权重 SHA-256**（通过 `--nnue-sha256`、`--nnue PATH` 或环境变量 `MOMOKU_NNUE_WEIGHT` / `MOMOKU_NNUE_STANDARD_WEIGHT` 自动计算；经典评估请传 `--no-nnue`），且禁止在 `--base-opt`/`--cand-opt` 或参赛者 `opts` 中覆写 `NNUEFile`/`NNUEBlackFile`/`NNUEWhiteFile` 或 `Rule`（规则统一通过顶层 `--rule {freestyle,standard}` 指定）。滚动升级多规则集群时，**请先升级 Coordinator，再升级 Worker 与提交端**；提交 `--rule standard` 前客户端会通过 `/api/health` 协商 `standard_rule` 能力并核验建单响应回显的规则，避免旧版 Coordinator 静默降级为 Freestyle。
 
 ### 1. 提交分布式 SPRT（支持单线程或多线程）
 ```bash
