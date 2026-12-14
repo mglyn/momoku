@@ -28,6 +28,7 @@
 #include <queue>
 
 #include "eval.h"
+#include "rule.h"
 
 class PositionTestAccess;
 
@@ -62,14 +63,18 @@ struct alignas(uint64_t) Unit {
 };
 static_assert(sizeof(Unit) == sizeof(uint64_t));
 
-// A move visits at most 2 * HALF_LINE_LEN empty cells in each direction. The
-// complete eight-byte unit is journaled for one-load/store restoration; no
-// four-line combination is cached.
-using MoveRestore = std::array<Unit, 4 * 2 * Eval::HALF_LINE_LEN>;
-static_assert(4 * 2 * Eval::HALF_LINE_LEN == 32);
-static_assert(sizeof(MoveRestore) == 256, "move journal must stay compact");
+// A move visits at most 2 * HALF_LINE_LEN empty cells in each direction.
+// Freestyle keeps its compact 32-unit (256 B) per-ply journal stride; 11-cell
+// rules (Standard and future Renju) use a 40-unit (320 B) stride.
+constexpr int RESTORE_STRIDE_FREESTYLE = 4 * 2 * Eval::HALF_LINE_LEN;
+constexpr int RESTORE_STRIDE_11 = 4 * 2 * Eval::HALF_LINE_LEN_11;
+using MoveRestore = std::array<Unit, RESTORE_STRIDE_FREESTYLE>;
+static_assert(RESTORE_STRIDE_FREESTYLE == 32);
+static_assert(RESTORE_STRIDE_11 == 40);
+static_assert(sizeof(MoveRestore) == 256, "freestyle move journal must stay compact");
 
 struct StateInfo {
+	static constexpr Key INITIAL_KEY = 5211314;
 
 	// Copied when making a move //////////////////
 	uint8_t cntT[FTYPE_NUM][SIDE_NUM] = {};
@@ -80,7 +85,7 @@ struct StateInfo {
 	// Not copied when making a move (will be recomputed anyhow)
 	uint8_t restoredNeighbors = 0;
 	Square move = Square::NONE;
-	Key key = 5211314;
+	Key key = INITIAL_KEY;
 	Range range;
 	alignas(32) uint16_t candCol[16] = {};
 	alignas(32) uint16_t occCol[16] = {};
@@ -93,6 +98,8 @@ class Position {
 	int _cntMove;
 	Piece _side_to_move;
 	bool maintainClassicalEval_;
+	Rule rule_;
+	int restoreStride_;
 
 	uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
 	uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
@@ -105,20 +112,24 @@ class Position {
 	Piece content[BOARD_SIZE] = {};
 
 	Unit units[BOARD_SIZE] = {};
-	MoveRestore* moveRestore;
+	Unit* moveRestore;
 
 	StateInfo* _st;
 
-	template <bool MaintainClassicalEval> void make_move_impl(Square sq);
+	template <Rule R> void initUnits();
+	template <Rule R, bool MaintainClassicalEval> void make_move_impl(Square sq);
 
   public:
-	Position(int gameSize = RULE_BOARD_SIZE, bool maintainClassicalEval = true);
+	Position(int gameSize = RULE_BOARD_SIZE, bool maintainClassicalEval = true, Rule rule = Rule::Freestyle);
 	Position(const Position&);
 	Position& operator=(const Position&);
 	~Position() {
 		delete[] moveRestore;
 		delete[] _st;
 	};
+	constexpr Rule rule() const {
+		return rule_;
+	}
 	constexpr const StateInfo& st() const {
 		return _st[_cntMove];
 	}
@@ -159,6 +170,7 @@ class Position {
 		return units[sq].line[direction][p];
 	}
 	uint64_t lineCode(Square sq, int direction) const;
+	uint64_t lineCode11(Square sq, int direction) const;
 	int value(Piece p, Square sq) const {
 		return Eval::emptyPointWeight(comb(p, sq).index());
 	}

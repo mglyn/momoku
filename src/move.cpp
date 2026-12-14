@@ -65,26 +65,75 @@ bool remainsCombinedWin(FType type) {
 	return type == TDH3 || type >= T4H3;
 }
 
+// True iff an 11-bit occupancy mask (with `attack` at bit 5) contains an exact
+// five-in-a-row passing through bit 5 (start index in [1..5]) without forming
+// a 6+ overline.
+constexpr bool hasExactFiveThroughCenter11(uint32_t m) {
+	const uint32_t run5 = m & (m >> 1) & (m >> 2) & (m >> 3) & (m >> 4);
+	const uint32_t exact5 = run5 & ~(run5 << 1) & ~(run5 >> 1);
+	return (exact5 & 0x3Eu) != 0;
+}
+
+static_assert(
+	[]() constexpr {
+		for (uint32_t m = 0; m < (1u << 11); ++m) {
+			bool naive = false;
+			for (int s = 1; s <= 5; ++s) {
+				if (((m >> s) & 0x1Fu) == 0x1Fu && ((m >> (s - 1)) & 1u) == 0 && ((m >> (s + 5)) & 1u) == 0) {
+					naive = true;
+					break;
+				}
+			}
+			if (hasExactFiveThroughCenter11(m) != naive)
+				return false;
+		}
+		return true;
+	}(),
+	"hasExactFiveThroughCenter11 must match exact-5 run check across all 11-bit masks");
+
 // Find all five-completing empty squares on an opponent L_BLOCK_FOUR line through `attack`.
 // Returns 1 for every standard block four (and >= 2 only for degenerate double-four
 // patterns such as X_XXX_X classified as L_BLOCK_FOUR).
 int findB4CompletionSquares(const Position& pos, Piece opponent, Square attack, int direction, Square out[8]) {
-	const uint64_t code = pos.lineCode(attack, direction);
 	const uint64_t oppCode = static_cast<uint64_t>(opponent) + 1ULL; // C_P1 = 1, C_P2 = 2
-	uint32_t occ = 1U << 4; // `attack` itself sits at the 9-cell window centre (slot 4)
-	for (int bit = 0; bit < 8; ++bit) {
-		const int idx = bit < 4 ? bit : bit + 1;
+	int count = 0;
+
+	if (pos.rule() == Rule::Freestyle) {
+		const uint64_t code = pos.lineCode(attack, direction);
+		uint32_t occ = 1U << 4; // `attack` itself sits at the 9-cell window centre (slot 4)
+		for (int bit = 0; bit < 8; ++bit) {
+			const int idx = bit < 4 ? bit : bit + 1;
+			if (((code >> (2 * idx)) & 0b11ULL) == oppCode)
+				occ |= 1U << idx;
+		}
+
+		for (int bit = 0; bit < 8; ++bit) {
+			const int idx = bit < 4 ? bit : bit + 1;
+			if (((code >> (2 * idx)) & 0b11ULL) != C_Empty)
+				continue;
+			const uint32_t m = occ | (1U << idx);
+			if ((m & (m >> 1) & (m >> 2) & (m >> 3) & (m >> 4)) != 0)
+				out[count++] = Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]);
+		}
+		return count;
+	}
+
+	// Exact-5 rules (Standard): inspect the 11-cell window (-5..+5, `attack` at slot 5)
+	// so overline-completing squares are excluded from five-completing squares.
+	const uint64_t code = pos.lineCode11(attack, direction);
+	uint32_t occ = 1U << 5;
+	for (int idx = 0; idx < 11; ++idx) {
+		if (idx == 5)
+			continue;
 		if (((code >> (2 * idx)) & 0b11ULL) == oppCode)
 			occ |= 1U << idx;
 	}
 
-	int count = 0;
 	for (int bit = 0; bit < 8; ++bit) {
-		const int idx = bit < 4 ? bit : bit + 1;
+		const int idx = bit < 4 ? (bit + 1) : (bit + 2); // offsets -4..-1, +1..+4 inside 11-cell window
 		if (((code >> (2 * idx)) & 0b11ULL) != C_Empty)
 			continue;
-		const uint32_t m = occ | (1U << idx);
-		if ((m & (m >> 1) & (m >> 2) & (m >> 3) & (m >> 4)) != 0)
+		if (hasExactFiveThroughCenter11(occ | (1U << idx)))
 			out[count++] = Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]);
 	}
 	return count;
@@ -184,7 +233,9 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 				if (remainsCombinedWin(Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type()))
 					continue;
 
-				const uint8_t mask = Eval::lineDefenceMask(pos.lineCode(attack, direction), opponent);
+				const uint8_t mask = pos.rule() == Rule::Freestyle
+										 ? Eval::lineDefenceMask(pos.lineCode(attack, direction), opponent)
+										 : Eval::lineDefenceMaskStandard(pos.lineCode11(attack, direction), opponent);
 				for (int bit = 0; bit < 8; ++bit) {
 					if (mask & (1U << bit))
 						append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));

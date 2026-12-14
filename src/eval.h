@@ -33,6 +33,55 @@ namespace Eval {
 constexpr int HALF_LINE_LEN = 4;
 constexpr int LINE_CODE_NB = 1 << (4 * HALF_LINE_LEN);
 
+// 11-cell (±5) dense half-line tables shared by exact-5 rules (Standard, and
+// future Renju). Each 5-cell half-line has at most one contiguous visible run
+// of Empty/P1/P2 before the board edge, yielding (3^6 - 1)/2 = 364 valid states
+// and 364^2 = 132,496 full-line entries (~129 KiB, L2-resident).
+constexpr int HALF_LINE_LEN_11 = 5;
+constexpr int DENSE_HALF_11_NB = 364;
+constexpr int LINE_CODE_11_NB = DENSE_HALF_11_NB * DENSE_HALF_11_NB;
+
+namespace detail {
+
+template <bool NearAtLowBits> constexpr int denseHalfCode11(uint32_t half) {
+	int code = 0;
+	int pow3 = 1;
+	bool wallSeen = false;
+	for (int i = 0; i < HALF_LINE_LEN_11; ++i) {
+		const int shift = NearAtLowBits ? (2 * i) : (2 * (HALF_LINE_LEN_11 - 1 - i));
+		const uint32_t cell = (half >> shift) & 0b11u;
+		if (cell == C_Invalid) {
+			wallSeen = true;
+			continue;
+		}
+		if (wallSeen)
+			return -1;
+		code += static_cast<int>(cell) * pow3;
+		pow3 *= 3;
+	}
+	return (pow3 - 1) / 2 + code;
+}
+
+template <bool NearAtLowBits, typename T, int Scale> constexpr auto makeHalfCodeTable11() {
+	std::array<T, 1 << (2 * HALF_LINE_LEN_11)> table{};
+	for (uint32_t half = 0; half < static_cast<uint32_t>(table.size()); ++half) {
+		const int code = denseHalfCode11<NearAtLowBits>(half);
+		table[half] = code < 0 ? T(0) : static_cast<T>(code * Scale);
+	}
+	return table;
+}
+
+} // namespace detail
+
+alignas(64) inline constexpr auto HALF_CODE_LO_11 = detail::makeHalfCodeTable11<false, uint32_t, DENSE_HALF_11_NB>();
+alignas(64) inline constexpr auto HALF_CODE_HI_11 = detail::makeHalfCodeTable11<true, uint16_t, 1>();
+
+inline uint32_t denseLineIndex11(uint64_t code) {
+	const uint32_t lo = static_cast<uint32_t>(code) & 0x3FFu;
+	const uint32_t hi = static_cast<uint32_t>(code >> (2 * (HALF_LINE_LEN_11 + 1))) & 0x3FFu;
+	return HALF_CODE_LO_11[lo] + HALF_CODE_HI_11[hi];
+}
+
 // Stable single-line feature indices. The names describe the current
 // freestyle matcher; changing their numeric order changes every CombIndex and
 // therefore requires a new weight-table format version.
@@ -133,16 +182,22 @@ struct CombEntry {
 static_assert(sizeof(CombEntry) == sizeof(uint16_t));
 
 alignas(64) extern LinePatternPair LINE_TABLE[LINE_CODE_NB];
+alignas(64) extern LinePatternPair LINE_TABLE_STANDARD[LINE_CODE_11_NB];
 alignas(64) extern CombEntry COMB_TABLE[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
 alignas(64) extern std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
 alignas(64) extern std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
 
 LinePatternPair decodeLine(uint64_t code);
+inline LinePatternPair decodeLineStandard(uint64_t code) {
+	return LINE_TABLE_STANDARD[denseLineIndex11(code)];
+}
 
 // Return an eight-neighbour mask (-4..-1,+1..+4) of defender stones that
 // reduce the attacker's hypothetical centre move below an open-three threat.
 // The table is indexed by the same raw nine-cell window as decodeLine().
 uint8_t lineDefenceMask(uint64_t code, Piece attacker);
+// Exact-5 Standard rule equivalent indexed by a raw eleven-cell window (-5..+5).
+uint8_t lineDefenceMaskStandard(uint64_t code, Piece attacker);
 
 inline CombEntry combine(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
 	return COMB_TABLE[a][b][c][d];

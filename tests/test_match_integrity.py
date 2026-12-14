@@ -430,6 +430,10 @@ class MatchIntegrityTests(unittest.TestCase):
             bad_report = {**report, "cand_options": {**report["cand_options"], **bad_opt}}
             self.assertIn("NNUE differs from the calibrated network",
                           mt.gate_configuration(bad_report, "simplify", cfg["openings"]))
+        # Non-freestyle Rule option must be rejected by freestyle gate calibration.
+        std_rule_report = {**report, "cand_options": {**report["cand_options"], "Rule": "standard"}}
+        self.assertIn("non-freestyle Rule option does not match freestyle adjudicator",
+                      mt.gate_configuration(std_rule_report, "simplify", cfg["openings"]))
         # Audit must verify hashes of side-specific NNUE assets when present in match_meta.json.
         side_asset = self.root / "side_weight.bin.lz4"
         side_asset.write_bytes(b"side-weight-v1")

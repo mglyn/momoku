@@ -401,15 +401,22 @@ NNUE_FILE_OPTION_NAMES = frozenset({"nnuefile", "nnueblackfile", "nnuewhitefile"
 
 
 def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
-    """Fishtest/OpenBench rule: forbid overriding NNUE weight options inside per-side UCI options.
+    """Fishtest/OpenBench rule: forbid overriding match-wide weight/rule options inside per-side UCI options.
 
-    Evaluation mode and NNUE weight SHA-256 are pinned once at job creation (`use_nnue` + `nnue_sha256`).
+    Evaluation mode and NNUE weight SHA-256 are pinned once at job creation (`use_nnue` + `nnue_sha256`),
+    and game rule is a match-wide invariant rather than a per-side engine option.
     """
     for k in (opts or {}).keys():
-        if str(k).strip().lower() in NNUE_FILE_OPTION_NAMES:
+        lk = str(k).strip().lower()
+        if lk in NNUE_FILE_OPTION_NAMES:
             raise ValueError(
                 f"{context}: overriding {k} via extra UCI options is forbidden; "
                 "pin the weight at job creation via --nnue-sha256 / --nnue or use --no-nnue for classical"
+            )
+        if lk == "rule":
+            raise ValueError(
+                f"{context}: overriding {k} via per-side extra UCI options is forbidden; "
+                "game rule must match the cluster adjudicator"
             )
 
 

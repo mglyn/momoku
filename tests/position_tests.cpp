@@ -1305,6 +1305,248 @@ void test_knight_candidate_geometry() {
 	check(compactSpread.contains(raw_index(Square(8, 9))), "knight square (8,9) must be included");
 }
 
+void validate_standard_position(const Position& pos, const ReferenceBoard& board, std::string_view label) {
+	check(pos.rule() == Rule::Standard, std::string(label) + ": expected Rule::Standard");
+	const PositionSnapshot snap = PositionTestAccess::snapshot(pos);
+	check(snap.moveCount == board.move_count(), std::string(label) + ": moveCount mismatch");
+	check(snap.sideToMove == board.side_to_move(), std::string(label) + ": sideToMove mismatch");
+
+	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Standard).zobristSalt;
+	for (int i = 0; i < board.move_count(); ++i)
+		expectedKey ^= Zobrist[i & 1][raw_index(board.history()[i])];
+	check(snap.state.key == expectedKey, std::string(label) + ": Standard Zobrist key mismatch");
+
+	constexpr std::array<std::array<int, 2>, 4> dirs{{{{0, 1}}, {{1, 0}}, {{1, 1}}, {{-1, 1}}}};
+	std::array<std::array<int, SIDE_NUM>, FTYPE_NUM> expectedCnt{};
+	int64_t expectedValueP1 = 0;
+
+	for (int x = 0; x < board.size(); ++x) {
+		for (int y = 0; y < board.size(); ++y) {
+			const Square sq(x, y);
+			check(pos[sq] == board.at(x, y), std::string(label) + ": cell mismatch at " + square_name(sq));
+			if (board.at(x, y) != Empty)
+				continue;
+
+			Eval::LinePatternPair expectedLines[4]{};
+			for (int d = 0; d < 4; ++d) {
+				uint64_t code = 0;
+				for (int offset = -5; offset <= 5; ++offset) {
+					if (offset == 0)
+						continue;
+					code |= piece_code(board.at(x + offset * dirs[d][0], y + offset * dirs[d][1]))
+							<< (2 * (offset + 5));
+				}
+				expectedLines[d] = Eval::decodeLineStandard(code);
+				check(pos.linePattern(P1, sq, d) == expectedLines[d].p1 &&
+						  pos.linePattern(P2, sq, d) == expectedLines[d].p2,
+					  std::string(label) + ": line pattern mismatch at " + square_name(sq));
+			}
+
+			const Eval::CombEntry c1 =
+				Eval::combine(expectedLines[0].p1, expectedLines[1].p1, expectedLines[2].p1, expectedLines[3].p1);
+			const Eval::CombEntry c2 =
+				Eval::combine(expectedLines[0].p2, expectedLines[1].p2, expectedLines[2].p2, expectedLines[3].p2);
+			check(pos.type(P1, sq) == c1.type() && pos.type(P2, sq) == c2.type(),
+				  std::string(label) + ": FType mismatch at " + square_name(sq));
+			expectedCnt[c1.type()][P1]++;
+			expectedCnt[c2.type()][P2]++;
+			expectedValueP1 += Eval::emptyPointWeight(c1.index());
+			expectedValueP1 -= Eval::emptyPointWeight(c2.index());
+		}
+	}
+
+	for (int t = 0; t < FTYPE_NUM; ++t) {
+		for (int s = 0; s < SIDE_NUM; ++s) {
+			check(snap.state.cntT[t][s] == expectedCnt[t][s],
+				  std::string(label) + ": cntT mismatch for type=" + std::to_string(t));
+		}
+	}
+	check(snap.state.valueP1 == expectedValueP1, std::string(label) + ": valueP1 mismatch");
+}
+
+void test_standard_exact_five_and_overline_patterns() {
+	// 1. Zobrist salt isolates Standard keys from Freestyle keys even on empty boards.
+	Position emptyFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
+	Position emptyStd(RULE_BOARD_SIZE, true, Rule::Standard);
+	check(emptyFree.key() == StateInfo::INITIAL_KEY, "Freestyle empty key must stay unchanged");
+	check(emptyStd.key() == (StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Standard).zobristSalt) &&
+			  emptyStd.key() != emptyFree.key(),
+		  "Standard empty key must mix its non-zero Zobrist salt");
+
+	// 2. Overline (6-in-a-row) is T5 in Freestyle but TNone in Standard for both colors.
+	{
+		const std::vector<Square> seq{
+			Square(5, 7), Square(5, 9), Square(6, 7), Square(6, 9),	 Square(7, 7),
+			Square(7, 9), Square(9, 7), Square(9, 9), Square(10, 7), Square(10, 9),
+		};
+		Position pFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		Position pStd(RULE_BOARD_SIZE, true, Rule::Standard);
+		for (Square sq : seq) {
+			pFree.make_move(sq);
+			pStd.make_move(sq);
+		}
+		check(pFree.type(P1, Square(8, 7)) == T5 && pFree.type(P2, Square(8, 9)) == T5,
+			  "Freestyle must classify 6-in-a-row completion as T5 for both sides");
+		check(pStd.type(P1, Square(8, 7)) == TNone && pStd.type(P2, Square(8, 9)) == TNone,
+			  "Standard must classify 6-in-a-row completion as TNone for both sides");
+		check(pStd.st().cntT[T5][P1] == 0 && pStd.st().cntT[T5][P2] == 0,
+			  "Standard must have zero T5 counts when only overlines exist");
+	}
+
+	// 3. Distance-5 sliding-window update and 40-unit undo restoration.
+	{
+		Position pStd(RULE_BOARD_SIZE, true, Rule::Standard);
+		Position pStdNnue(RULE_BOARD_SIZE, false, Rule::Standard);
+		const std::vector<Square> seq{
+			Square(4, 7), Square(0, 0), Square(5, 7), Square(0, 1),
+			Square(6, 7), Square(0, 2), Square(7, 7), Square(0, 3),
+		};
+		for (Square sq : seq) {
+			pStd.make_move(sq);
+			pStdNnue.make_move(sq);
+		}
+		check(pStd.type(P1, Square(8, 7)) == T5 && pStdNnue.type(P1, Square(8, 7)) == T5,
+			  "exact-5 completion (8,7) must be T5 before distance-5 stone is played");
+		// Playing (3,7) sits at distance 5 from (8,7), turning (8,7) into a 6-stone overline.
+		pStd.make_move(Square(3, 7));
+		pStdNnue.make_move(Square(3, 7));
+		check(pStd.type(P1, Square(8, 7)) == TNone && pStdNnue.type(P1, Square(8, 7)) == TNone,
+			  "distance-5 move (3,7) must downgrade (8,7) from T5 to TNone in Standard");
+		pStd.undo();
+		pStdNnue.undo();
+		check(pStd.type(P1, Square(8, 7)) == T5 && pStdNnue.type(P1, Square(8, 7)) == T5,
+			  "undo of distance-5 move (3,7) must restore (8,7) back to T5");
+	}
+
+	// 4. Overline-blocked open four -> T4 (one end makes 6); double-blocked -> TNone.
+	{
+		Position pFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		Position pStd(RULE_BOARD_SIZE, true, Rule::Standard);
+		const std::vector<Square> seq{
+			Square(3, 7), Square(0, 0), Square(5, 7), Square(0, 1),
+			Square(6, 7), Square(0, 2), Square(7, 7), Square(0, 3),
+		};
+		for (Square sq : seq) {
+			pFree.make_move(sq);
+			pStd.make_move(sq);
+		}
+		check(pFree.type(P1, Square(8, 7)) == TH4, "Freestyle must treat X_XXX[_]_ as TH4");
+		check(pStd.type(P1, Square(8, 7)) == T4, "Standard must downgrade X_XXX[_]_ to T4 (left end is overline)");
+
+		pFree.make_move(Square(10, 7));
+		pStd.make_move(Square(10, 7));
+		check(pFree.type(P1, Square(8, 7)) == TH4, "Freestyle must still treat X_XXX[_]_X as TH4");
+		check(pStd.type(P1, Square(8, 7)) == TNone,
+			  "Standard must downgrade X_XXX[_]_X to TNone (both ends are overlines)");
+	}
+
+	// 5. Overline-blocked open three (X__X_X__X) must NOT classify as TH3 in Standard.
+	{
+		Position pFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		Position pStd(RULE_BOARD_SIZE, true, Rule::Standard);
+		const std::vector<Square> seq{
+			Square(3, 7), Square(0, 0), Square(6, 7),  Square(0, 1),
+			Square(8, 7), Square(0, 2), Square(11, 7), Square(0, 3),
+		};
+		for (Square sq : seq) {
+			pFree.make_move(sq);
+			pStd.make_move(sq);
+		}
+		check(pFree.type(P1, Square(7, 7)) == TH3, "Freestyle must classify X__X[_]X__X as TH3");
+		check(pStd.type(P1, Square(7, 7)) == TNone && pStd.linePattern(P1, Square(7, 7), 1) == Eval::L_THREE_STRAIGHT,
+			  "Standard must downgrade X__X[_]X__X to L_THREE_STRAIGHT (TNone)");
+	}
+
+	// 6. Standard T4H3 defence must exclude overline endpoints from findB4CompletionSquares.
+	{
+		// P1 builds Standard T4H3 at (7,7): dir 1 is X(3,7)_(4,7)X(5,7)X(6,7)[7,7]X(8,7)_(9,7) (unique exact-5
+		// completion is (9,7), since (4,7) makes 6), and dir 0 is _(7,5)X(7,6)[7,7]X(7,8)_(7,9) (open three).
+		// Neither side has any T5 or TH4 on the board. P2 holds a counter-T4 at (9,7) via P1(9,3) + P2(9,4..6).
+		Position pStd(RULE_BOARD_SIZE, true, Rule::Standard);
+		const std::vector<Square> seq{
+			Square(3, 7), Square(9, 4), Square(5, 7), Square(9, 5), Square(6, 7),  Square(9, 6), Square(8, 7),
+			Square(0, 0), Square(7, 6), Square(0, 2), Square(7, 8), Square(14, 0), Square(9, 3),
+		};
+		for (Square sq : seq)
+			pStd.make_move(sq);
+		check(pStd.side_to_move() == P2, "expected P2 to defend against P1 Standard T4H3");
+		check(pStd.st().cntT[T5][P1] == 0 && pStd.st().cntT[TH4][P1] == 0 && pStd.st().cntT[TH4][P2] == 0,
+			  "Standard T4H3 fixture must have no T5 or TH4 on board");
+		check(pStd.type(P1, Square(7, 7)) == T4H3, "expected P1 Standard T4H3 at (7,7)");
+		check(pStd.type(P2, Square(9, 7)) == T4, "expected P2 counter-T4 at unique exact-5 square (9,7)");
+		check(genT4H3Defence(pStd).empty(),
+			  "Standard T4H3 must be neutralized when defender holds T4 at the unique exact-5 completion square");
+
+		// Without the counter-T4 at (9,7), defence generation must restrict and include (7,7) and (9,7).
+		Position pStdNoCounter(RULE_BOARD_SIZE, true, Rule::Standard);
+		const std::vector<Square> seqNoCounter{
+			Square(3, 7), Square(0, 4), Square(5, 7), Square(14, 2), Square(6, 7),	Square(14, 4), Square(8, 7),
+			Square(0, 0), Square(7, 6), Square(0, 2), Square(7, 8),	 Square(14, 0), Square(9, 3),
+		};
+		for (Square sq : seqNoCounter)
+			pStdNoCounter.make_move(sq);
+		const auto defs = move_set(genT4H3Defence(pStdNoCounter));
+		check(!defs.empty() && defs.contains(raw_index(Square(7, 7))) && defs.contains(raw_index(Square(9, 7))),
+			  "unneutralized Standard T4H3 defence must include attack (7,7) and exact-5 completion (9,7)");
+	}
+
+	// 7. Full-board incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Standard.
+	{
+		std::vector<Square> order;
+		order.reserve(RULE_BOARD_SIZE * RULE_BOARD_SIZE);
+		for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+			for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+				order.emplace_back(x, y);
+		std::mt19937 rng(0x57A1D4D0u);
+		std::shuffle(order.begin(), order.end(), rng);
+		// Ensure all 4 board corners are exercised early in the sequence.
+		const std::array<Square, 4> corners{Square(0, 0), Square(0, 14), Square(14, 0), Square(14, 14)};
+		for (size_t i = 0; i < corners.size(); ++i) {
+			auto it = std::find(order.begin(), order.end(), corners[i]);
+			std::iter_swap(order.begin() + i, it);
+		}
+
+		Position pClass(RULE_BOARD_SIZE, true, Rule::Standard);
+		Position pNnue(RULE_BOARD_SIZE, false, Rule::Standard);
+		ReferenceBoard refBoard(RULE_BOARD_SIZE);
+		validate_standard_position(pClass, refBoard, "standard_empty");
+
+		for (size_t i = 0; i < 120; ++i) {
+			pClass.make_move(order[i]);
+			pNnue.make_move(order[i]);
+			refBoard.play(order[i]);
+			if (i < 16 || i % 15 == 0 || i == 119) {
+				validate_standard_position(pClass, refBoard, "standard_fwd_" + std::to_string(i));
+				// Verify NNUE-mode Position matches Classical-mode FTypes and cntT on every cell.
+				for (int t = 0; t < FTYPE_NUM; ++t)
+					for (int s = 0; s < SIDE_NUM; ++s)
+						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s],
+							  "Standard NNUE vs Classical cntT mismatch");
+				check(pNnue.key() == pClass.key(), "Standard NNUE vs Classical key mismatch");
+			}
+		}
+
+		// Copy construction and cross-rule copy assignment (Freestyle <- Standard -> Freestyle).
+		Position copied(pClass);
+		validate_standard_position(copied, refBoard, "standard_copy_ctor");
+		Position assigned(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		assigned = pClass;
+		validate_standard_position(assigned, refBoard, "standard_copy_assign_from_freestyle");
+		Position freeEmpty(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		assigned = freeEmpty;
+		check(assigned.rule() == Rule::Freestyle && assigned.key() == StateInfo::INITIAL_KEY,
+			  "cross-rule copy assignment Standard <- Freestyle must restore Freestyle state");
+
+		for (int i = 119; i >= 0; --i) {
+			pClass.undo();
+			pNnue.undo();
+			refBoard.undo();
+			if (i % 20 == 0 || i == 0)
+				validate_standard_position(pClass, refBoard, "standard_undo_" + std::to_string(i));
+		}
+	}
+}
+
 void run_test(std::string_view name, void (*test)()) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1332,6 +1574,7 @@ int main() {
 		run_test("multiple_t5_cache_fallback", test_multiple_t5_cache_fallback);
 		run_test("blundered_t5_cache_and_vcf_fallback", test_blundered_t5_cache_and_vcf_fallback);
 		run_test("knight_candidate_geometry", test_knight_candidate_geometry);
+		run_test("standard_exact_five_and_overline_patterns", test_standard_exact_five_and_overline_patterns);
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;

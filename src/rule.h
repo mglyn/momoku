@@ -120,7 +120,7 @@ inline constexpr std::array<RuleProfile, RULE_NB> RULE_PROFILES{{
 		"standard",
 		ruleMaskBit(Rule::Standard),
 		true,
-		false,
+		true,
 		0x8c7f3b5a1e6d2409ULL,
 		SearchParams{},
 	},
