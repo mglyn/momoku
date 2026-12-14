@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -1501,16 +1502,42 @@ class TestMomokuTune(unittest.TestCase):
         df4_inline = {(3, 7): 0, (4, 7): 0, (6, 7): 0, (9, 7): 0, (10, 7): 0}
         self.assertTrue(mt.is_renju_forbidden(df4_inline, 7, 7))
 
-        # 3. Real 3x3 is forbidden; false 3x3 (where the only open-four extension is forbidden) is legal!
+        # 3. Real 3x3 + genuine 1-level & 2-level nested recursive double-three fixtures
+        #    matching tests/position_tests.cpp:1734-1794 (assert recursion call_count > 1 and
+        #    zero mutation of `owner`!).
         real_33 = {(5, 7): 0, (6, 7): 0, (7, 5): 0, (7, 6): 0}
         self.assertTrue(mt.is_renju_forbidden(real_33, 7, 7))
-        # Block one extension (4,7) with White and make the other extension (8,7) an overline (9,7)-(13,7):
-        # horizontal open-three becomes false -> (7,7) is NOT a 3x3!
-        false_33 = {
-            (5, 7): 0, (6, 7): 0, (7, 5): 0, (7, 6): 0,
-            (4, 7): 1, (9, 7): 0, (10, 7): 0, (11, 7): 0, (12, 7): 0,
-        }
-        self.assertFalse(mt.is_renju_forbidden(false_33, 7, 7))
+
+        def owner_from_seq(seq: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
+            return {pt: idx % 2 for idx, pt in enumerate(seq)}
+
+        # (a) 1-level false 3x3 at (7,7): extension (6,7) is 4x4 forbidden.
+        false_33_via_44 = owner_from_seq([
+            (7, 5), (6, 2), (7, 6), (0, 0), (5, 7), (0, 2), (8, 7),
+            (0, 4), (6, 3), (0, 6), (6, 4), (0, 8), (6, 5), (14, 0),
+        ])
+        # (b) 2-level nested false 3x3 at (7,7): extension (6,7) is a genuine 3x3 forbidden point.
+        nested_2level_false_33 = owner_from_seq([
+            (7, 5), (0, 0), (7, 6), (0, 2), (5, 7), (0, 4), (8, 7), (0, 6),
+            (6, 8), (0, 8), (6, 9), (14, 0), (4, 5), (14, 2), (5, 6), (14, 4),
+        ])
+        # (c) 2-level nested true 3x3 at (7,7): extension (6,7) is a FALSE 3x3 -> legal -> (7,7) IS forbidden.
+        nested_2level_true_33 = owner_from_seq([
+            (7, 5), (1, 8), (7, 6), (0, 0), (5, 7), (0, 2), (8, 7), (0, 4),
+            (6, 9), (0, 6), (6, 10), (14, 0), (4, 5), (14, 2), (5, 6), (14, 4),
+            (2, 8), (14, 6), (3, 8), (14, 8), (4, 8), (14, 10),
+        ])
+        for label, board_owner, expected_forbid in (
+            ("1-level-false-33-via-44", false_33_via_44, False),
+            ("2-level-nested-false-33", nested_2level_false_33, False),
+            ("2-level-nested-true-33", nested_2level_true_33, True),
+        ):
+            snap = dict(board_owner)
+            with patch.object(mt, "is_renju_forbidden", wraps=mt.is_renju_forbidden) as spy:
+                got = mt.is_renju_forbidden(board_owner, 7, 7)
+                self.assertEqual(got, expected_forbid, label)
+                self.assertGreater(spy.call_count, 1, f"{label} must trigger recursive is_renju_forbidden")
+            self.assertEqual(board_owner, snap, f"{label} mutated owner board")
 
         # 4. rejudge_game under Renju: rejects Black forbidden move, accepts White overline win,
         #    and strictly validates `end == "no_legal_moves"` zugzwang termination.
@@ -1536,77 +1563,15 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual(w_res, "white")
         self.assertEqual(probs, [])
 
-        # Construct a 223-ply zugzwang finish where White's final move (14,14) leaves only
-        # two empty squares (1,0) and (2,0), both Black overlines (6+ in a row) -> White wins via no_legal_moves.
-        b_stones: list[tuple[int, int]] = []
-        w_stones: list[tuple[int, int]] = []
-        empty_keep = {(1, 0), (2, 0), (14, 14)}
-        for y in range(15):
-            for x in range(15):
-                if (x, y) in empty_keep:
-                    continue
-                if y == 0 and x in (0, 3, 4, 5, 6, 7):
-                    b_stones.append((x, y))
-                elif y == 1 and x in (1, 2):
-                    w_stones.append((x, y))
-                elif (x + (y // 2)) % 2 == 0:
-                    b_stones.append((x, y))
-                else:
-                    w_stones.append((x, y))
-        # Balance counts to 111 Black and 111 White (111+111=222 before White's move? Wait: White moves on ply 222 -> 111B + 110W + W -> 222 total!).
-        # Actually ply index 0=B, 1=W, ..., 220=B (111th B), 221=W (111th W) -> even total 222, Black to move!
-        # Let's make row 0 have Black at (0,0),(3,0),(4,0),(5,0),(6,0),(7,0) and row 1..14 balanced without any 5-in-a-row.
-        owner_z: dict[tuple[int, int], int] = {}
-        # Use a deterministic 2x2-striped non-winning base pattern: (x//2 + y//2) % 2 gives max run 2 in every dir!
-        # Wait: diagonal run of 2x2 blocks can reach length 4, never 5? Check: (0,0),(1,1) are same block -> len 2,
-        # (2,2),(3,3) are SAME parity ((2//2+2//2)%2==0)! So use (x + 2*(y//2)) % 4 < 2 instead!
-        # Check: horizontally runs of 2, vertically runs of 2, diagonally shifted by 2 every 2 rows -> max run <= 3!
-        for y in range(15):
-            for x in range(15):
-                if (x, y) in empty_keep:
-                    continue
-                owner_z[(x, y)] = 0 if ((x + 2 * (y // 2)) % 4) < 2 else 1
-        # Force (1,0) and (2,0) to both be Black vertical overlines (rows 1..5 in cols 1 & 2 = Black -> 6 in a row vertically? No, 5 below + (1,0) = 6!).
-        # Wait: putting 5 Black stones in col 1 rows 1..5 would already form a 5-in-a-row!
-        # Instead put Black at rows (1,2,3) and (5,6) with empty at (4)? No, only 2 empties remain!
-        # Place Black at (0,0), (3,0), (4,0), (5,0), (6,0) -> (2,0) makes 5? Wait: (3,0)-(6,0) is 4 stones, (2,0) makes exact-5 (legal!), NOT overline!
-        # To make BOTH (1,0) and (2,0) forbidden WITHOUT an existing 5-in-a-row:
-        # Make each empty square a Black 4x4 (two orthogonal 3-in-a-rows + empty = 4+4, wait needs open ends for 4!).
-        # Better: a Black 4x4 with NO extra empties is impossible because a 4 needs an F5 point!
-        # Wait: an overline at (1,0) uses Black at (1,1),(1,2),(1,3),(1,4) [4 stones] + (1,0) = 5 (exact 5).
-        # To get 6 stones at (1,0) without an existing 5: put (1,0) in the MIDDLE of 3+3! E.g. empty at (3,0) with Black at (0,0),(1,0),(2,0) AND (4,0),(5,0),(6,0)!
-        # YES! Empty (3,0) has 3 left + 3 right = 7-in-a-row (OVERLINE!) with NO existing 5!
-        # Empty (3,14) has 3 left + 3 right = 7-in-a-row (OVERLINE!) with NO existing 5!
-        # And White's winning move at (14,7) leaves ONLY (3,0) and (3,14) empty!
-        empty_z = {(3, 0), (3, 14), (14, 7)}
-        owner_z = {}
-        for y in range(15):
-            for x in range(15):
-                if (x, y) in empty_z:
-                    continue
-                # Pattern ((x // 2) + y) % 2: horiz max 2, vert max 1, diag max 2 -> guaranteed zero 5-in-a-rows!
-                owner_z[(x, y)] = 0 if ((x // 2) + y) % 2 == 0 else 1
-        for y_bar in (0, 14):
-            for x_b in (0, 1, 2, 4, 5, 6):
-                owner_z[(x_b, y_bar)] = 0
-            owner_z[(7, y_bar)] = 1
-        # Ensure rows 1 and 13 don't accidentally form vertical 5s, and balance Black/White counts to 111B / 111W!
-        # (First clear vertical neighbors below row 0 / above row 14 to White if needed.)
-        for x_b in (0, 1, 2, 4, 5, 6):
-            owner_z[(x_b, 1)] = 1
-            owner_z[(x_b, 13)] = 1
-        # Verify counts and adjust safe interior squares (rows 3..11) to hit exactly 111 Black and 110 White before White's move (14,7).
-        # Wait: after White plays (14,7), total moves = 223? No, White moves on odd 0-indexed ply (ply 222 = 222nd move, 111B + 111W)!
-        # So BEFORE White plays (14,7), we need 111 Black and 111 White? No, 111 Black + 110 White = 221 stones, then White plays 222nd stone -> 111B + 111W = 222 moves, Black to move!
-        #Wait: 225 - 2 empties = 223 stones! 223 stones is ODD (112 Black, 111 White) -> White to move!
-        # For Black to move with 222 stones on board, there must be 3 empties left: (3,0), (3,14), and (11,0)!
+        # Clean 222-ply zugzwang finish: White's 222nd move (14,7) leaves only 3 empty squares
+        # {(3,0), (11,0), (3,14)}, each a 7-in-a-row Black overline -> White wins via `no_legal_moves`.
         empty_z = {(3, 0), (11, 0), (3, 14), (14, 7)}
-        owner_z = {}
-        for y in range(15):
-            for x in range(15):
-                if (x, y) in empty_z:
-                    continue
-                owner_z[(x, y)] = 0 if ((x // 2) + y) % 2 == 0 else 1
+        owner_z: dict[tuple[int, int], int] = {
+            (x, y): (0 if ((x // 2) + y) % 2 == 0 else 1)
+            for y in range(15)
+            for x in range(15)
+            if (x, y) not in empty_z
+        }
         for x_b in (0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14):
             owner_z[(x_b, 0)] = 0
             owner_z[(x_b, 1)] = 1
@@ -1615,7 +1580,6 @@ class TestMomokuTune(unittest.TestCase):
             owner_z[(x_b, 14)] = 0
             owner_z[(x_b, 13)] = 1
         owner_z[(7, 14)] = 1
-        # Balance to 111 Black, 110 White (221 stones; White plays (14,7) as move 222 -> 111B, 111W, leaving 3 forbidden empties).
         bs = [pt for pt, c in owner_z.items() if c == 0]
         ws = [pt for pt, c in owner_z.items() if c == 1]
         for pt in list(owner_z.keys()):
@@ -1633,23 +1597,20 @@ class TestMomokuTune(unittest.TestCase):
                     owner_z[pt] = 0
             elif len(ws) > 110 and owner_z[pt] == 1:
                 owner_z[pt] = 0
-                if not mt._forms_win(owner_z, x, y, 0, "renju") and not mt.is_renju_forbidden({k: v for k, v in owner_z.items() if k != pt}, x, y):
+                if not mt._forms_win(owner_z, x, y, 0, "renju") and not mt.is_renju_forbidden(
+                    {k: v for k, v in owner_z.items() if k != pt}, x, y
+                ):
                     ws.remove(pt)
                     bs.append(pt)
                 else:
                     owner_z[pt] = 1
         self.assertEqual((len(bs), len(ws)), (111, 110))
-        # Build legal alternating sequence by placing all Black stones first only won't trigger forbidden if interleaved carefully:
-        # Place Black stones from rows 2..12 first, then the row 0/14 bars LAST (each bar has <=3 contiguous stones, never forbidden!).
-        bar_b = [pt for pt in bs if pt[1] in (0, 14)]
-        other_b = [pt for pt in bs if pt[1] not in (0, 14)]
-        ordered_b = other_b + bar_b
-        seq_z: list[str] = []
+        ordered_b = [pt for pt in bs if pt[1] not in (0, 14)] + [pt for pt in bs if pt[1] in (0, 14)]
+        zug_op: list[str] = []
         for i in range(110):
-            seq_z.append(f"{ordered_b[i][0]},{ordered_b[i][1]}")
-            seq_z.append(f"{ws[i][0]},{ws[i][1]}")
-        seq_z.append(f"{ordered_b[110][0]},{ordered_b[110][1]}")
-        zug_op = list(seq_z)
+            zug_op.append(f"{ordered_b[i][0]},{ordered_b[i][1]}")
+            zug_op.append(f"{ws[i][0]},{ws[i][1]}")
+        zug_op.append(f"{ordered_b[110][0]},{ordered_b[110][1]}")
         zug_game = {
             "winner": "white",
             "end": "no_legal_moves",
@@ -1668,12 +1629,17 @@ class TestMomokuTune(unittest.TestCase):
         _, nlm_p = mt.rejudge_game(forged_nlm, ["7,7"], draw_adj=None, rule="renju")
         self.assertTrue(any("no_legal_moves" in p for p in nlm_p), nlm_p)
 
-        # 5. Dual-weight NNUE CLI/UCI/report helpers.
+        # 5. Dual-weight NNUE CLI/UCI/report helpers + env-over-disk precedence (R1-P3-01)
+        #    + Freestyle dual-weight CTest fixture selection (R1-P2-01).
         with tempfile.TemporaryDirectory() as d:
             bw = Path(d) / "renju_black.bin.lz4"
             ww = Path(d) / "renju_white.bin.lz4"
+            sw = Path(d) / "renju_single.bin.lz4"
+            fw = Path(d) / "freestyle_default.bin.lz4"
             bw.write_bytes(b"black-net")
             ww.write_bytes(b"white-net")
+            sw.write_bytes(b"single-net")
+            fw.write_bytes(b"freestyle-net")
             s, b, w = mt.resolve_nnue_args("renju", nnue_black=str(bw), nnue_white=str(ww), auto_default=False)
             self.assertIsNone(s)
             self.assertEqual((b, w), (bw.resolve(), ww.resolve()))
@@ -1689,6 +1655,27 @@ class TestMomokuTune(unittest.TestCase):
                 mt.resolve_nnue_args("renju", nnue_black=str(bw), nnue_white=str(ww), no_nnue=True),
                 (None, None, None),
             )
+            # R1-P3-01: explicit MOMOKU_NNUE_RENJU_WEIGHT env var beats auto-discovered disk pair!
+            with (
+                patch.dict(os.environ, {"MOMOKU_NNUE_RENJU_WEIGHT": str(sw)}, clear=False),
+                patch.dict(mt.DEFAULT_NNUE_PAIR_CANDIDATES_BY_RULE, {"renju": [(bw, ww)]}),
+            ):
+                os.environ.pop("MOMOKU_NNUE_RENJU_BLACK_WEIGHT", None)
+                os.environ.pop("MOMOKU_NNUE_RENJU_WHITE_WEIGHT", None)
+                self.assertEqual(mt.resolve_nnue_args("renju", auto_default=True), (sw.resolve(), None, None))
+            # R1-P2-01: Freestyle dual-weight keeps CTest NNUE search enabled via default Freestyle fixture (or nnue_black).
+            with patch.object(mt, "find_default_nnue", return_value=fw.resolve()):
+                self.assertEqual(
+                    mt._resolve_ctest_freestyle_weight("freestyle", None, nnue_black=bw, nnue_white=ww),
+                    fw.resolve(),
+                )
+            with patch.object(mt, "find_default_nnue", return_value=None):
+                self.assertEqual(
+                    mt._resolve_ctest_freestyle_weight("freestyle", None, nnue_black=bw, nnue_white=ww),
+                    bw,
+                )
+            self.assertIsNone(mt._resolve_ctest_freestyle_weight("freestyle", None))
+
             good_rec = {
                 "nnue": None,
                 "nnue_sha256": None,

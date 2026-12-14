@@ -2310,6 +2310,13 @@ console.log('REPORT_TPL_OK');
         self.assertEqual(audit["status"], "PASS", audit)
         html = (match_out / "report.html").read_text(encoding="utf-8")
         self.assertIn("Renju (黑禁手)", html)
+        marker = '<script id="report-data" type="application/json">'
+        start = html.index(marker) + len(marker)
+        end = html.index("</script>", start)
+        embedded = json.loads(html[start:end])
+        self.assertEqual(embedded["meta"]["rule"], "renju")
+        self.assertEqual(embedded["meta"]["nnue_black_sha256"], mt.sha256_file(bw))
+        self.assertEqual(embedded["meta"]["nnue_white_sha256"], mt.sha256_file(ww))
 
         # Tampering with dual-weight report fields MUST fail audit_match_dir!
         for bad_label, mutate in (
@@ -2377,3 +2384,90 @@ console.log('REPORT_TPL_OK');
         cand_swapped = {**cand_v, "nnue_black_sha256": w_sha, "nnue_white_sha256": b_sha}
         errs_swapped = mt.check_bench_evidence(ab_ok, base_v, cand_swapped, commit_a, commit_b, False)
         self.assertTrue(any("weights differ" in e for e in errs_swapped), errs_swapped)
+
+        # 5. R1-P1-01: Legacy pre-PR#118 binary (positional fallback accepts `--nnue-black <internal>` with rc=0)
+        #    MUST be rejected by run_builtin_bench_once, measure_concurrent_nps, and cmd_bench_ab!
+        legacy_bin = self.root / "legacy_engine_f4a3f21"
+        legacy_bin.write_bytes(b"legacy-pre-pr118")
+        modern_bin = self.root / "modern_engine_pr118"
+        modern_bin.write_bytes(b"modern-pr118")
+        bench_ok_txt = (
+            "Rule                : standard\n"
+            "NNUE enabled        : yes (AVX2/FMA native)\n"
+            "Total time (ms)     : 10\n"
+            "Nodes searched      : 1000\n"
+            "Nodes/second        : 100000\n"
+            "Bench signature     : 0x1234abcd\n"
+        )
+
+        def fake_bench_subproc(cmd, **kwargs):
+            bin_arg = str(cmd[0])
+            if "--nnue-black" in cmd and "--nnue-white" not in cmd:
+                if "legacy_engine" in bin_arg:
+                    # Simulate f4a3f21 positional fallback silently running classical bench (rc=0).
+                    return mt.subprocess.CompletedProcess(cmd, 0, stdout="", stderr=bench_ok_txt)
+                return mt.subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="bench: both --nnue-black and --nnue-white must be specified together\n"
+                )
+            return mt.subprocess.CompletedProcess(cmd, 0, stdout="", stderr=bench_ok_txt)
+
+        mt._DUAL_NNUE_BENCH_CACHE.clear()
+        with patch.object(mt.subprocess, "run", side_effect=fake_bench_subproc):
+            with self.assertRaisesRegex(RuntimeError, "does not support dual-weight"):
+                mt.run_builtin_bench_once(legacy_bin, depth=1, rule="standard", nnue_black=bw, nnue_white=ww)
+            with self.assertRaisesRegex(RuntimeError, "does not support dual-weight"):
+                mt.measure_concurrent_nps(legacy_bin, None, 1, depth=1, rule="standard", nnue_black=bw, nnue_white=ww)
+            ab_args = self.parser.parse_args([
+                "bench-ab", "--base", str(legacy_bin), "--cand", str(modern_bin),
+                "--rule", "standard", "--depth", "1", "--rounds", "1",
+                "--nnue-black", str(bw), "--nnue-white", str(ww),
+            ])
+            with self.assertRaisesRegex(RuntimeError, "does not support dual-weight"):
+                mt.cmd_bench_ab(ab_args)
+            # Modern PR#118+ binary passes capability probe and runs dual-weight bench + NPS probe cleanly.
+            res_mod = mt.run_builtin_bench_once(modern_bin, depth=1, rule="standard", nnue_black=bw, nnue_white=ww)
+            self.assertEqual(res_mod["nodes"], 1000)
+            nps_mod = mt.measure_concurrent_nps(modern_bin, None, 1, depth=1, rule="standard", nnue_black=bw, nnue_white=ww)
+            self.assertEqual(nps_mod["median_nps"], 100000)
+
+        # 6. T-03: Actually exercise cmd_spsa & cmd_pr_check with dual-weight Renju config!
+        class FakeSpsaUci(FakeRenjuUci):
+            def __init__(self, binary, timeout=60.0):
+                super().__init__(binary, timeout=timeout)
+                self._lines = mt.queue.Queue()
+
+            def send(self, command: str) -> None:
+                if command == "tuneparams":
+                    payload = json.dumps([
+                        {"name": "RazorBase", "default": 43, "min": 0, "max": 500, "step": 12, "category": "pruning"}
+                    ])
+                    self._lines.put((payload, mt.time.monotonic()))
+                    return
+                super().send(command)
+
+        spsa_out = self.root / "renju_spsa_out"
+        spsa_args = self.parser.parse_args([
+            "spsa", "--engine", str(eng), "--rule", "renju",
+            "--nnue-black", str(bw), "--nnue-white", str(ww),
+            "--openings", str(renju_book), "--category", "pruning",
+            "--mode", "nodes", "--nodes", "100", "--iterations", "1", "--pairs-per-iter", "1",
+            "--workers", "1", "--no-draw-adjudication", "--output", str(spsa_out),
+        ])
+        with patch.object(mt, "UciEngine", FakeSpsaUci), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_spsa(spsa_args), 0)
+        spsa_summary = json.loads((spsa_out / "best_params.json").read_text(encoding="utf-8"))
+        self.assertEqual(spsa_summary["rule"], "renju")
+        self.assertEqual(spsa_summary["nnue_black"], str(bw.resolve()))
+        self.assertEqual(spsa_summary["nnue_white"], str(ww.resolve()))
+        self.assertIn("--rule renju", spsa_summary["validate_ltc_command"])
+        self.assertIn("--nnue-black", spsa_summary["validate_ltc_command"])
+        self.assertIn("--nnue-white", spsa_summary["validate_ltc_command"])
+
+        # cmd_pr_check rejects a Renju match report when frozen official Renju books do not exist yet.
+        pr_args = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD", "--stc-report", str(match_out / "report.json"),
+        ])
+        pr_err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(pr_err):
+            self.assertEqual(mt.cmd_pr_check(pr_args), 1)
+        self.assertTrue(pr_err.getvalue().strip())

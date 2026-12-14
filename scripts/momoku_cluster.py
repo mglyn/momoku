@@ -2482,7 +2482,9 @@ class ClusterStore:
                 )
                 if s
             ]
-            if req_shas and (has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None):
+            if req_shas and (
+                has_dual_nnue or has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None
+            ):
                 worker_shas: set[str] = set()
                 if nnue_sha256:
                     worker_shas.add(str(nnue_sha256).strip().lower())
@@ -4423,11 +4425,19 @@ class ClusterWorker:
     ) -> int:
         eff_rule = mt.normalize_rule(rule, context="NPS probe rule")
         is_dual = bool(use_nnue and nnue_black_path is not None and nnue_white_path is not None)
+        can_cache = True
         if not use_nnue:
             nnue_key = "classical"
             nnue_arg: Path | None = None
         elif is_dual:
-            nnue_key = f"pair:{nnue_black_sha256 or 'none'}:{nnue_white_sha256 or 'none'}"
+            eff_b_sha = (nnue_black_sha256 or "").strip().lower() or (
+                mt.sha256_file(nnue_black_path).lower() if nnue_black_path and nnue_black_path.is_file() else ""
+            )
+            eff_w_sha = (nnue_white_sha256 or "").strip().lower() or (
+                mt.sha256_file(nnue_white_path).lower() if nnue_white_path and nnue_white_path.is_file() else ""
+            )
+            can_cache = bool(eff_b_sha and eff_w_sha)
+            nnue_key = f"pair:{eff_b_sha}:{eff_w_sha}" if can_cache else "pair:uncached"
             nnue_arg = None
         else:
             eff_path = nnue_path if nnue_path is not None else self.nnue_path
@@ -4435,7 +4445,7 @@ class ClusterWorker:
             nnue_key = eff_sha or "none"
             nnue_arg = eff_path
         key = (bin_sha, nnue_key, eff_rule, max(1, load_concurrency))
-        if key in self._nps_cache:
+        if can_cache and key in self._nps_cache:
             return self._nps_cache[key]
         probe_kwargs: dict[str, Any] = {
             "concurrency": max(1, load_concurrency),
@@ -4448,7 +4458,8 @@ class ClusterWorker:
             probe_kwargs["nnue_white"] = nnue_white_path
         probe = mt.measure_concurrent_nps(bin_path, nnue_arg, **probe_kwargs)
         median_nps = int(probe["median_nps"])
-        self._nps_cache[key] = median_nps
+        if can_cache:
+            self._nps_cache[key] = median_nps
         self.last_nps = median_nps
         if probe.get("nnue_info"):
             m = re.search(r"\(([^ )]+)", str(probe["nnue_info"]))
@@ -5191,12 +5202,11 @@ def resolve_cli_nnue_pins(args: argparse.Namespace) -> tuple[str | None, str | N
         return normalize_job_nnue_pins(True, s_sha)
 
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
-    pair = mt.find_default_nnue_pair(rule)
-    if pair is not None:
-        return None, mt.sha256_file(pair[0]).lower(), mt.sha256_file(pair[1]).lower()
-    weight_path = mt.find_default_nnue(rule)
-    if weight_path and weight_path.is_file():
-        return mt.sha256_file(weight_path).lower(), None, None
+    def_single, def_black, def_white = mt.find_default_nnue_resolved(rule)
+    if def_black is not None and def_white is not None:
+        return None, mt.sha256_file(def_black).lower(), mt.sha256_file(def_white).lower()
+    if def_single is not None and def_single.is_file():
+        return mt.sha256_file(def_single).lower(), None, None
     env_hint = {
         "freestyle": "MOMOKU_NNUE_WEIGHT",
         "standard": "MOMOKU_NNUE_STANDARD_WEIGHT",
