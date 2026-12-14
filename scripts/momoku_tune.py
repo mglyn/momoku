@@ -312,6 +312,7 @@ class UciEngine:
         threading.Thread(target=_read_stderr, daemon=True).start()
 
     def send(self, command: str) -> None:
+        validate_uci_line(command)
         if self.proc.poll() is not None:
             raise RuntimeError(f"engine exited unexpectedly ({self.proc.returncode}): {self._stderr_lines[-5:]}")
         assert self.proc.stdin is not None
@@ -342,6 +343,7 @@ class UciEngine:
                 return collected
 
     def configure(self, options: dict[str, str | int]) -> None:
+        validate_uci_options_map(options, "UciEngine.configure")
         self.send("uci")
         self.wait("uciok", allow_info_string=True)
         # Apply BoardSize and Rule before NNUE weights and tunable parameters so rule_mask
@@ -351,7 +353,8 @@ class UciEngine:
             key=lambda kv: 0 if str(kv[0]).strip().lower() in ("boardsize", "rule") else 1,
         )
         for key, value in ordered:
-            self.send(f"setoption name {key} value {value}")
+            k_clean, v_clean = validate_uci_option_entry(key, value, "UciEngine.configure")
+            self.send(f"setoption name {k_clean} value {v_clean}")
         self.send("isready")
         self.wait("readyok")
 
@@ -367,13 +370,52 @@ class UciEngine:
             self.proc.wait()
 
 
+def validate_uci_line(line: str, context: str = "UCI command") -> str:
+    """Reject CR/LF/NUL and other ASCII control chars so each send() emits exactly one UCI line."""
+    if not isinstance(line, str):
+        raise ValueError(f"{context}: expected string, got {type(line).__name__}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in line):
+        raise ValueError(f"{context}: control characters are forbidden in UCI line {line!r}")
+    return line
+
+
+def validate_uci_option_entry(key: Any, value: Any, context: str = "UCI option") -> tuple[str, str]:
+    """Validate a single UCI option key/value pair against protocol line-boundary and keyword injection."""
+    if not isinstance(key, str):
+        raise ValueError(f"{context}: option name must be a string, got {type(key).__name__}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise ValueError(f"{context}: control characters are forbidden in option name {key!r}")
+    k = key.strip()
+    if not k:
+        raise ValueError(f"{context}: empty option name")
+    if re.search(r"(?:^|\s)value(?:\s|$)", k, re.IGNORECASE):
+        raise ValueError(f"{context}: option name {key!r} must not contain the UCI 'value' delimiter")
+    if value is None:
+        raise ValueError(f"{context}: option {k!r} has None value")
+    v = str(value)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+        raise ValueError(f"{context}: control characters are forbidden in option {k!r} value {v!r}")
+    return k, v
+
+
+def validate_uci_options_map(opts: dict[str, Any] | None, context: str = "UCI options") -> None:
+    """Validate every key/value entry in a UCI option dict."""
+    if opts is None:
+        return
+    if not isinstance(opts, dict):
+        raise ValueError(f"{context}: expected option mapping, got {type(opts).__name__}")
+    for key, value in opts.items():
+        validate_uci_option_entry(key, value, context)
+
+
 def parse_kv_options(items: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items:
         if "=" not in item:
             raise ValueError(f"Invalid option '{item}', expected KEY=VALUE")
         k, v = item.split("=", 1)
-        out[k.strip()] = v.strip()
+        k_clean, v_clean = validate_uci_option_entry(k, v.strip(), "CLI option")
+        out[k_clean] = v_clean
     return out
 
 
@@ -388,6 +430,7 @@ def _find_rule_options(opts: dict[str, Any] | None) -> list[tuple[str, str]]:
 
 def reject_rule_in_opts(opts: dict[str, Any] | None, context: str) -> None:
     """Forbid configuring Rule inside per-side UCI options; use top-level --rule instead."""
+    validate_uci_options_map(opts, context)
     found = _find_rule_options(opts)
     if found:
         key, val = found[0]
@@ -404,7 +447,8 @@ def validate_options_for_rule(
     *,
     require_explicit_non_freestyle: bool = False,
 ) -> None:
-    """Verify an engine's UCI option map is consistent with `expected_rule`."""
+    """Verify an engine's UCI option map is well-formed and consistent with `expected_rule`."""
+    validate_uci_options_map(opts, context)
     eff_rule = normalize_rule(expected_rule, context=f"{context} expected rule")
     found = _find_rule_options(opts)
     if len(found) > 1:
@@ -814,6 +858,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print("\n=== Paired A/B Bench Summary ===")
+    print(f"Rule: {rule} | Eval mode: {'NNUE (' + nnue.name + ')' if nnue else 'classical'}")
     for tag in ("base", "cand"):
         print(f"{tag}: {report[f'{tag}_median_nps']:,} nps, nodes={report[f'{tag}_nodes']}, sig={report[f'{tag}_signature']}")
     print(f"Paired median: {report['median_delta_pct']:+.2f}% (range [{report['min_delta_pct']:+.2f}%, {report['max_delta_pct']:+.2f}%])")
@@ -826,7 +871,8 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
+def run_protocol_smoke(binary: Path, nnue: Path | None = None, rule: str = DEFAULT_RULE) -> None:
+    eff_rule = normalize_rule(rule, context="protocol smoke rule")
     eng = UciEngine(binary, timeout=30.0)
     try:
         eng.send("uci")
@@ -834,18 +880,20 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None) -> None:
         assert any(l.startswith("id name momoku") for l in uci_lines), "missing id name"
         assert any("option name NNUEFile" in l for l in uci_lines), "missing NNUEFile option"
 
+        eng.send("setoption name Threads value 1")
+        eng.send("setoption name Hash value 16")
+        if eff_rule != "freestyle":
+            eng.send(f"setoption name Rule value {eff_rule}")
+        if nnue is not None:
+            eng.send(f"setoption name NNUEFile value {nnue}")
+        eng.send("isready")
+        eng.wait("readyok")
+
         eng.send("tuneparams")
         tp_line = eng._lines.get(timeout=5.0)[0]
         assert tp_line is not None
         params = json.loads(tp_line)
         assert isinstance(params, list) and len(params) >= 20, "unexpected tuneparams payload"
-
-        eng.send("setoption name Threads value 1")
-        eng.send("setoption name Hash value 16")
-        if nnue is not None:
-            eng.send(f"setoption name NNUEFile value {nnue}")
-        eng.send("isready")
-        eng.wait("readyok")
 
         # Invalid option must report info string and keep engine alive
         eng.send("setoption name DefinitelyUnknownOption value 42")
@@ -881,20 +929,34 @@ def default_preset(has_nnue: bool) -> str:
     return "linux-nnue-avx2" if has_nnue else "linux-release"
 
 
+def _resolve_ctest_freestyle_weight(rule: str, nnue: Path | None) -> Path | None:
+    """CTest's momoku.nnue.search fixture requires a Freestyle weight; keep it separate from Standard weights."""
+    if rule == "freestyle":
+        return nnue
+    try:
+        return find_default_nnue("freestyle")
+    except FileNotFoundError:
+        return None
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     worktree = Path(args.worktree).resolve() if args.worktree else REPO_ROOT
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue()
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
+    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule)
 
     preset = args.preset or default_preset(bool(nnue))
 
     if ("nnue" in preset or args.nnue) and (nnue is None or not nnue.is_file()):
-        print(f"Preset {preset} requires a local NNUE weight file. Set --nnue PATH or MOMOKU_NNUE_WEIGHT.", file=sys.stderr)
+        env_hint = "MOMOKU_NNUE_WEIGHT" if rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
+        print(f"Preset {preset} ({rule}) requires a local NNUE weight file. Set --nnue PATH or {env_hint}.", file=sys.stderr)
         return 1
 
+    ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue)
     cmake = find_cmake()
     ctest = find_ctest(cmake)
     summary: dict[str, Any] = {
         "schema": "momoku-verify-v1",
+        "rule": rule,
         "preset": preset,
         "nnue": None,
         "checks": {},
@@ -921,10 +983,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         summary["checks"]["clang_format"] = "SKIPPED"
 
     # 2. Configure & build target preset
-    print(f"[verify] Configuring & building preset '{preset}'...", flush=True)
+    print(f"[verify:{rule}] Configuring & building preset '{preset}'...", flush=True)
     cfg_cmd = [cmake, "--preset", preset, "-C", str(VERIFY_CMAKE_INIT)]
-    if nnue is not None:
-        cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+    if ctest_nnue is not None:
+        cfg_cmd.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={ctest_nnue}")
+    else:
+        cfg_cmd.append("-DMOMOKU_NNUE_TEST_WEIGHT=")
     if "nnue" in preset:
         rapfi_root = REPO_ROOT.parent / "third_party" / "rapfi" / "Rapfi"
         if not (worktree / "src" / "nnue" / "network.h").exists() and rapfi_root.is_dir():
@@ -938,30 +1002,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
     run_build_tests(ctest, worktree, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
     engine_bin = built_engine_path(worktree, preset, configuration)
-    summary.update(build_record(worktree, preset, engine_bin, nnue))
+    summary.update(build_record(worktree, preset, engine_bin, nnue, rule=rule))
     weight = verification_weight(summary, nnue)
     summary["nnue"] = str(weight) if weight else None
 
-    print(f"[verify] Protocol smoke test on {engine_bin.name}...", flush=True)
-    run_protocol_smoke(engine_bin, weight)
+    print(f"[verify:{rule}] Protocol smoke test on {engine_bin.name}...", flush=True)
+    run_protocol_smoke(engine_bin, weight, rule=rule)
     summary["checks"]["protocol_smoke"] = "PASS"
 
-    print(f"[verify] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
-    bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None)
+    print(f"[verify:{rule}] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
+    bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None, rule=rule)
     verify_bench_identity(summary, bench_classical, enabled=False)
     summary["bench_classical"] = bench_classical
     if weight is not None:
-        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight)
+        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight, rule=rule)
         verify_bench_identity(summary, bench_nnue, enabled=True)
         summary["bench_nnue"] = bench_nnue
     summary["checks"]["engine_isa"] = "PASS"
 
     # 5. Optional ASan + UBSan check on Linux
     if args.asan and platform.system() == "Linux":
-        print("[verify] Running ASan + UBSan suite (linux-asan)...", flush=True)
+        print(f"[verify:{rule}] Running ASan + UBSan suite (linux-asan)...", flush=True)
         asan_cfg = [cmake, "--preset", "linux-asan"]
-        if nnue is not None:
-            asan_cfg.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={nnue}")
+        if ctest_nnue is not None:
+            asan_cfg.append(f"-DMOMOKU_NNUE_TEST_WEIGHT={ctest_nnue}")
+        else:
+            asan_cfg.append("-DMOMOKU_NNUE_TEST_WEIGHT=")
         subprocess.run(asan_cfg, cwd=worktree, check=True)
         subprocess.run([cmake, "--build", "--preset", "linux-asan-build", "-j", str(args.jobs)], cwd=worktree, check=True)
         subprocess.run(
@@ -2124,12 +2190,19 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
 
 
 def load_match_openings(
-    path: Path, draw_adj: dict[str, int] | None, rule: str = DEFAULT_RULE
+    path: Path,
+    draw_adj: dict[str, int] | None,
+    rule: str = DEFAULT_RULE,
+    *,
+    require_explicit_non_freestyle: bool = False,
 ) -> list[dict[str, Any]]:
     eff_rule = normalize_rule(rule, context="openings rule")
     data = json.loads(path.read_text(encoding="utf-8"))
     raw_book_rule = data.get("rule")
-    if raw_book_rule is not None:
+    if raw_book_rule is None:
+        if require_explicit_non_freestyle and eff_rule != "freestyle":
+            raise ValueError(f"opening book {path.name} must explicitly declare rule={eff_rule!r}")
+    else:
         book_rule = normalize_rule(raw_book_rule, context=f"opening book {path.name} rule")
         if book_rule != eff_rule:
             raise ValueError(f"opening book {path.name} declares rule={book_rule!r}, expected {eff_rule!r}")
@@ -2201,7 +2274,12 @@ def gate_configuration(
         if raw is not None and draw_adj not in (DEFAULT_DRAW_ADJUDICATION, LEGACY_DEFAULT_DRAW_ADJUDICATION):
             errors.append("non-standard draw adjudication")
         if book_matches and report_rule is not None and (draw_adj is not None or report_rule != "freestyle"):
-            load_match_openings(book, draw_adj, rule=report_rule)
+            load_match_openings(
+                book,
+                draw_adj,
+                rule=report_rule,
+                require_explicit_non_freestyle=True,
+            )
     except (KeyError, TypeError, ValueError) as exc:
         errors.append(str(exc))
     opts = [report[key] for key in ("base_options", "cand_options")]
@@ -2235,11 +2313,17 @@ def gate_configuration(
         return errors
     nps_ref = REFERENCE_NPS["nnue" if report.get("nnue_sha256") else "classical"]
     probe_rule = probe.get("rule")
+    probe_rule_invalid = False
+    if report_rule is not None:
+        if probe_rule is None:
+            probe_rule_invalid = report_rule != "freestyle"
+        else:
+            probe_rule_invalid = str(probe_rule).strip().lower() != report_rule
     if (
         nps <= 0
         or probe.get("concurrency") != report["workers"]
         or report.get("reference_nps") != nps_ref
-        or (probe_rule is not None and report_rule is not None and str(probe_rule).strip().lower() != report_rule)
+        or probe_rule_invalid
     ):
         errors.append("missing or inconsistent NPS calibration")
     else:
@@ -2257,7 +2341,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     base_bin = Path(args.base).resolve()
     cand_bin = Path(args.cand).resolve() if args.cand else base_bin
     openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule(args.preset, rule)
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
 
     raw_base_extra = parse_kv_options(args.base_opt or [])
     raw_cand_extra = parse_kv_options(args.cand_opt or [])
@@ -2705,47 +2789,22 @@ def _replay_one(
     return fresh["moves"], fresh["end"]
 
 
-def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, watchdog: float = 120.0) -> dict[str, Any]:
+def audit_match_dir(
+    out_dir: Path,
+    replay: int = 0,
+    replay_workers: int = 4,
+    watchdog: float = 120.0,
+    expected_book: Path | None = None,
+) -> dict[str, Any]:
     """Independently re-derives every number of a match from the raw per-game move logs."""
     out_dir = Path(out_dir).resolve()
     meta, pairs, final = load_match_dir(out_dir)
     initial_path = out_dir / "match_meta.json"
     initial = json.loads(initial_path.read_text(encoding="utf-8")) if initial_path.exists() else {}
-    ordered = "momoku-sprt-match-v3" in (meta.get("schema"), initial.get("schema"))
     checks: list[dict[str, str]] = []
 
     def add(name: str, status: str, detail: str) -> None:
         checks.append({"name": name, "status": status, "detail": detail})
-
-    if ordered and final:
-        # Older v3 headers omitted draw_adjudication / rule (implicitly freestyle).
-        config_keys = initial.keys() | {"draw_adjudication", "rule"}
-        discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
-        errors = list(meta["run_errors"])
-        if not initial:
-            errors.append("missing original match configuration")
-        if discrepancies:
-            errors.append(f"configuration changed: {discrepancies}")
-        extra = out_dir / "unscored.jsonl"
-        if extra.exists():
-            if sha256_file(extra) != meta["unscored_sha256"]:
-                errors.append("unscored log hash mismatch")
-            with extra.open(encoding="utf-8") as f:
-                count = 0
-                for line in f:
-                    pair = json.loads(line)
-                    if pair["pair_idx"] < len(pairs) or any(pair[k]["end"] == "time_forfeit"
-                            for k in ("game_cand_black", "game_cand_white")):
-                        errors.append(f"invalid unscored pair {pair['pair_idx']}")
-                    count += 1
-                if count != meta["unscored_pairs"]:
-                    errors.append("unscored pair count mismatch")
-        elif meta["unscored_pairs"] or meta["unscored_sha256"]:
-            errors.append("missing unscored log")
-        add("run_integrity", "fail" if errors else "pass", "; ".join(errors) or "configuration and run outcomes verified")
-
-    if ordered and final and not pairs:
-        add("scored_games", "fail", "no completed pairs")
 
     rule_errors: list[str] = []
     parsed_rules: dict[str, str] = {}
@@ -2761,7 +2820,45 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         rule_errors.append(
             f"report rule {parsed_rules['report']!r} != match_meta rule {parsed_rules['match_meta']!r}"
         )
+    # Non-freestyle rules were introduced with momoku-sprt-match-v3; never allow downgrading them to legacy v2.
+    is_non_freestyle = any(r != "freestyle" for r in parsed_rules.values())
+    ordered = ("momoku-sprt-match-v3" in (meta.get("schema"), initial.get("schema"))) or is_non_freestyle
     match_rule = parsed_rules.get("match_meta") if (ordered and final and "match_meta" in parsed_rules) else parsed_rules.get("report", DEFAULT_RULE)
+
+    if ordered and final:
+        # Older v3 headers omitted draw_adjudication / rule (implicitly freestyle).
+        config_keys = initial.keys() | {"draw_adjudication", "rule"}
+        discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
+        errors = list(meta.get("run_errors") or [])
+        if is_non_freestyle and meta.get("schema") != "momoku-sprt-match-v3":
+            errors.append(f"{match_rule} match requires momoku-sprt-match-v3 schema, got {meta.get('schema')!r}")
+        if not initial:
+            errors.append("missing original match configuration")
+        elif is_non_freestyle and initial.get("schema") != "momoku-sprt-match-v3":
+            errors.append(f"{match_rule} match_meta requires momoku-sprt-match-v3 schema, got {initial.get('schema')!r}")
+        if discrepancies:
+            errors.append(f"configuration changed: {discrepancies}")
+        extra = out_dir / "unscored.jsonl"
+        if extra.exists():
+            if sha256_file(extra) != meta.get("unscored_sha256"):
+                errors.append("unscored log hash mismatch")
+            with extra.open(encoding="utf-8") as f:
+                count = 0
+                for line in f:
+                    pair = json.loads(line)
+                    if pair["pair_idx"] < len(pairs) or any(pair[k]["end"] == "time_forfeit"
+                            for k in ("game_cand_black", "game_cand_white")):
+                        errors.append(f"invalid unscored pair {pair['pair_idx']}")
+                    count += 1
+                if count != meta.get("unscored_pairs"):
+                    errors.append("unscored pair count mismatch")
+        elif meta.get("unscored_pairs") or meta.get("unscored_sha256"):
+            errors.append("missing unscored log")
+        add("run_integrity", "fail" if errors else "pass", "; ".join(errors) or "configuration and run outcomes verified")
+
+    if ordered and final and not pairs:
+        add("scored_games", "fail", "no completed pairs")
+
     for source_name, payload in (("report", meta), ("match_meta", initial)):
         if not payload:
             continue
@@ -2820,7 +2917,18 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
 
     # 3. Opening provenance: the seeded schedule must reproduce every logged opening (no cherry-picking)
     book_path = Path(meta["openings"]) if meta.get("openings") else None
-    if book_path and not book_path.exists():
+    schedule: list[dict[str, Any]] | None = None
+    schedule_errors: list[str] = []
+    if expected_book is not None:
+        if not expected_book.is_file():
+            schedule_errors.append(f"expected opening book unavailable: {expected_book}")
+            book_path = None
+        elif sha256_file(expected_book) != meta.get("openings_sha256"):
+            schedule_errors.append(f"openings_sha256 does not match expected book {expected_book.name}")
+            book_path = None
+        else:
+            book_path = expected_book
+    elif (not book_path or not book_path.exists()) and meta.get("openings_sha256"):
         for public in (
             DEFAULT_STC_OPENINGS,
             DEFAULT_LTC_OPENINGS,
@@ -2830,12 +2938,15 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
                 book_path = public
                 break
-    schedule: list[dict[str, Any]] | None = None
-    schedule_errors: list[str] = []
     if book_path and book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256"):
         book_data = json.loads(book_path.read_text(encoding="utf-8"))
         raw_book_rule = book_data.get("rule")
-        if raw_book_rule is not None:
+        if raw_book_rule is None:
+            if expected_book is not None and match_rule != "freestyle":
+                schedule_errors.append(
+                    f"opening book {book_path.name} must explicitly declare rule={match_rule!r}"
+                )
+        else:
             try:
                 book_rule = normalize_rule(raw_book_rule, context=f"opening book {book_path.name} rule")
                 if book_rule != match_rule:
@@ -2869,11 +2980,15 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     workers = int(meta.get("workers") or 1)
     if ordered:
         count = len(pairs)
-        planned = int(meta["planned_pairs"])
-        complete = 0 < count <= planned and all(p["pair_idx"] == i and p.get("seq") == i + 1 for i, p in enumerate(pairs))
-        if final and meta["sprt"]["status"] == "INCONCLUSIVE":
-            complete = complete and count == planned
-        add("pair_completeness", "pass" if complete else "fail", f"{count} pairs checked against the scheduled prefix of {planned}")
+        raw_planned = meta.get("planned_pairs")
+        if type(raw_planned) is not int or raw_planned <= 0:
+            add("pair_completeness", "fail", f"missing or invalid planned_pairs ({raw_planned!r})")
+        else:
+            planned = int(raw_planned)
+            complete = 0 < count <= planned and all(p.get("pair_idx") == i and p.get("seq") == i + 1 for i, p in enumerate(pairs))
+            if final and meta["sprt"]["status"] == "INCONCLUSIVE":
+                complete = complete and count == planned
+            add("pair_completeness", "pass" if complete else "fail", f"{count} pairs checked against the scheduled prefix of {planned}")
     elif seen_idx:
         gap_count = max(seen_idx) + 1 - len(seen_idx)
         planned = int(meta.get("planned_pairs") or 0)
@@ -2995,13 +3110,18 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     if final:
         rep = meta["sprt"]
         expected_status = recomputed.status if recomputed.status != "running" else "INCONCLUSIVE"
-        if ordered and recomputed.pairs < meta["min_pairs"]:
+        if ordered and recomputed.pairs < int(meta.get("min_pairs") or 0):
             expected_status = "INCONCLUSIVE"
         if ordered and (forfeits or meta.get("run_errors")):
             expected_status = "INVALID"
         diffs = []
-        if ordered and (rep["games"] != n_games or rep["pairs"] != len(pairs) or meta["time_forfeits"] != len(forfeits)):
-            diffs.append("reported sample or time-forfeit count mismatch")
+        if ordered and (
+            rep["games"] != n_games
+            or rep["pairs"] != len(pairs)
+            or meta.get("time_forfeits") != len(forfeits)
+            or "min_pairs" not in meta
+        ):
+            diffs.append("reported sample, min_pairs, or time-forfeit count mismatch")
         if rep["pentanomial"] != pentanomial or [rep["wins"], rep["draws"], rep["losses"]] != [wins, draws, losses]:
             diffs.append(f"counts {rep['pentanomial']} vs {pentanomial}")
         for key in ("llr", "elo", "elo_err95", "los", "score", "nelo", "lower_bound", "upper_bound"):
@@ -3251,7 +3371,7 @@ def check_disjoint_openings(openings: list[dict[str, Any]], other: Path) -> None
 def cmd_spsa(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
     openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule("stc", rule)
     draw_adj = resolve_draw_adjudication(args)
     openings = load_match_openings(openings_path, draw_adj, rule=rule)
@@ -3388,14 +3508,26 @@ def cmd_spsa(args: argparse.Namespace) -> int:
             return "'" + str(path).replace("'", "''") + "'"
         return shlex.quote(str(path))
 
-    opt_flags = " ".join(f"--cand-opt {k}={v}" for k, v in best_params.items())
+    def quote_arg(val: Any) -> str:
+        text = str(val)
+        if os.name == "nt":
+            if re.fullmatch(r"[A-Za-z0-9_./:=+-]+", text):
+                return text
+            return "'" + text.replace("'", "''") + "'"
+        return shlex.quote(text)
+
+    base_opt_flags = [f"--base-opt {quote_arg(f'{k}={v}')}" for k, v in fixed_opts.items()]
+    cand_effective_opts: dict[str, Any] = {**fixed_opts, **best_params}
+    cand_opt_flags = [f"--cand-opt {quote_arg(f'{k}={v}')}" for k, v in cand_effective_opts.items()]
+    opt_flags = " ".join(base_opt_flags + cand_opt_flags)
     interpreter = quote_path(Path(sys.executable))
     if os.name == "nt":
         interpreter = "& " + interpreter
     validate_cmd = (
         f"{interpreter} {quote_path(Path(__file__).resolve())} match --preset ltc --mode clock "
         + (f"--rule {rule} " if rule != "freestyle" else "")
-        + f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)} {opt_flags}"
+        + f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)}"
+        + (f" {opt_flags}" if opt_flags else "")
     )
     if nnue and not args.no_nnue:
         validate_cmd += f" --nnue {quote_path(nnue)}"
@@ -3413,6 +3545,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         "iterations": args.iterations,
         "pairs_per_iter": args.pairs_per_iter,
         "draw_adjudication": draw_adj,
+        "fixed_options": fixed_opts,
         "best_params": best_params,
         "validate_ltc_command": validate_cmd,
     }
@@ -3430,7 +3563,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
 def cmd_make_private_book(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
     default_out = DEFAULT_PRIVATE_OPENINGS if rule == "freestyle" else DEFAULT_STANDARD_PRIVATE_OPENINGS
     out_path = Path(args.output).resolve() if args.output else default_out.resolve()
     if REPO_ROOT in out_path.parents:
@@ -3599,7 +3732,15 @@ def verify_bench_identity(record: dict[str, Any], bench: dict[str, Any], *, enab
                          f"{'yes' if enabled else 'no'} ({expected}), got {info!r}")
 
 
-def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None) -> dict[str, Any]:
+def build_record(
+    worktree: Path,
+    preset: str,
+    binary: Path,
+    weight: Path | None,
+    *,
+    rule: str = DEFAULT_RULE,
+) -> dict[str, Any]:
+    eff_rule = normalize_rule(rule, context="build record rule")
     build = worktree / "build" / "cmake" / preset
     configuration = build_configuration(worktree, preset)
     cache = dict(re.findall(r"^([A-Za-z_0-9]+):[A-Z_]+=(.*)$", (build / "CMakeCache.txt").read_text(encoding="utf-8"), re.M))
@@ -3627,6 +3768,7 @@ def build_record(worktree: Path, preset: str, binary: Path, weight: Path | None)
         if isa not in NNUE_ISA_NAMES or isa == "disabled":
             raise ValueError("native NNUE build has no valid resolved ISA")
     return {
+        "rule": eff_rule,
         "git_rev": revision,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
                       if revision != "unknown" else None,
@@ -3716,7 +3858,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     book_used = private_book if private_book else default_openings_for_rule("ltc", rule)
     book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
     if private_book:
-        blind = load_match_openings(private_book, None, rule=rule)
+        blind = load_match_openings(private_book, None, rule=rule, require_explicit_non_freestyle=True)
         for public in (
             DEFAULT_STC_OPENINGS,
             DEFAULT_LTC_OPENINGS,
@@ -3789,19 +3931,20 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             subprocess.run(["git", "worktree", "add", "--detach", str(cand_wt), cand_sha], cwd=REPO_ROOT, check=True)
             created_worktrees.append(cand_wt)
 
-            print(f"[review-pr] Building baseline ({preset})...", flush=True)
-            base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=nnue)
-            print(f"[review-pr] Building & testing candidate ({preset})...", flush=True)
-            cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=nnue)
-            base_record = build_record(base_wt, preset, base_bin, nnue)
-            cand_record = build_record(cand_wt, preset, cand_bin, nnue)
+            ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue)
+            print(f"[review-pr:{rule}] Building baseline ({preset})...", flush=True)
+            base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=ctest_nnue)
+            print(f"[review-pr:{rule}] Building & testing candidate ({preset})...", flush=True)
+            cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=ctest_nnue)
+            base_record = build_record(base_wt, preset, base_bin, nnue, rule=rule)
+            cand_record = build_record(cand_wt, preset, cand_bin, nnue, rule=rule)
             base_weight = verification_weight(base_record, nnue)
             cand_weight = verification_weight(cand_record, nnue)
             if base_weight != cand_weight:
                 raise ValueError("NNUE capability differs between base and candidate; use --no-nnue "
                                  "for a classical comparison or select a preset supporting NNUE on both")
             nnue = cand_weight
-            run_protocol_smoke(cand_bin, cand_weight)
+            run_protocol_smoke(cand_bin, cand_weight, rule=rule)
             ctest_status = "PASS (ctest + protocol_smoke)"
 
         # Paired A/B bench
@@ -3986,7 +4129,11 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         for i, sample in enumerate(ab["samples"], 1):
             for side in ("base", "cand"):
                 s_rule = sample[side].get("rule")
-                if s_rule is not None and str(s_rule).strip().lower() != ab_rule:
+                if s_rule is None:
+                    if ab_rule != "freestyle":
+                        errors.append(f"{side} round {i}: missing rule for {ab_rule} bench-ab")
+                        break
+                elif str(s_rule).strip().lower() != ab_rule:
                     errors.append(f"{side} round {i}: rule {s_rule!r} differs from bench-ab rule {ab_rule!r}")
                     break
     isa_names = NNUE_ISA_NAMES
@@ -3994,6 +4141,13 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         if not record:
             errors.append(f"insufficient evidence: missing {side} verification record")
             continue
+        if ab_rule is not None:
+            rec_rule = record.get("rule")
+            if rec_rule is None:
+                if ab_rule != "freestyle":
+                    errors.append(f"{side} verification record missing rule for {ab_rule} bench-ab")
+            elif str(rec_rule).strip().lower() != ab_rule:
+                errors.append(f"{side} verification rule {rec_rule!r} differs from bench-ab rule {ab_rule!r}")
         short = record.get("git_rev") or ""
         if (not re.fullmatch(r"[0-9a-f]{7,40}", short) or not commit.startswith(short)
                 or record.get("git_commit") != commit):
@@ -4036,6 +4190,54 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
     if performance_gate and (derived["rounds"] < 9 or not derived["non_functional_identical"]
                              or derived["median_delta_pct"] < 1.5):
         errors.append("performance gate requires 9+ matching rounds and median gain >= 1.5%")
+    return errors
+
+
+def _verify_frozen_gate_book(
+    book: Path,
+    base_ref: str,
+    rule: str,
+    *,
+    allow_unfrozen: bool = False,
+) -> list[str]:
+    """Verify an official gate opening book's rule tag, D4 uniqueness, and frozen git provenance."""
+    errors: list[str] = []
+    if not book.is_file():
+        return [f"opening book does not exist: {book}"]
+    if not allow_unfrozen:
+        try:
+            rel_posix = book.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        except ValueError:
+            errors.append(f"opening book {book} is outside repository and not frozen in {base_ref}")
+            rel_posix = None
+        if rel_posix is not None:
+            proc = subprocess.run(
+                ["git", "show", f"{base_ref}:{rel_posix}"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+            )
+            if proc.returncode != 0:
+                errors.append(
+                    f"opening book {rel_posix} is not frozen in {base_ref} "
+                    f"(official {rule} gates require maintainer-frozen opening books)"
+                )
+            else:
+                disk_norm = book.read_bytes().replace(b"\r\n", b"\n")
+                blob_norm = proc.stdout.replace(b"\r\n", b"\n")
+                if disk_norm != blob_norm:
+                    errors.append(f"opening book {rel_posix} differs from frozen version in {base_ref}")
+    try:
+        openings = load_match_openings(book, None, rule=rule, require_explicit_non_freestyle=True)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        errors.append(str(exc))
+        return errors
+    keys: set[Any] = set()
+    for op in openings:
+        key = d4_canonical_key([tuple(map(int, move.split(","))) for move in op["moves"]])
+        if key in keys:
+            errors.append(f"opening book {book.name} contains duplicate D4 openings")
+            break
+        keys.add(key)
     return errors
 
 
@@ -4123,25 +4325,65 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             if args.bench_ab_report and str(mr.get("rule") or DEFAULT_RULE).strip().lower() != str(ab.get("rule") or DEFAULT_RULE).strip().lower():
                 violations.append(f"{label}: match rule differs from bench-ab")
             preset = "simplify" if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify" else label.lower()
+            mr_rule: str | None = None
+            expected_book: Path | None = None
             try:
                 mr_rule = normalize_rule(mr.get("rule"), context=f"{label} rule")
                 expected_book = default_openings_for_rule(preset, mr_rule)
                 issues = gate_configuration(mr, preset, expected_book, args.legacy_clock_base, expected_rule=mr_rule)
+                issues.extend(
+                    _verify_frozen_gate_book(
+                        expected_book, base_ref, mr_rule, allow_unfrozen=args.allow_openings
+                    )
+                )
+                other_preset = "ltc" if preset == "stc" else "stc"
+                try:
+                    paired_book = default_openings_for_rule(other_preset, mr_rule)
+                except FileNotFoundError:
+                    paired_book = None
+                if paired_book is not None and paired_book.is_file():
+                    if expected_book.resolve() == paired_book.resolve():
+                        issues.append(f"{expected_book.name} must not alias {paired_book.name}")
+                    else:
+                        try:
+                            cur_openings = load_match_openings(expected_book, None, rule=mr_rule)
+                            check_disjoint_openings(cur_openings, paired_book)
+                        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                            issues.append(f"STC/LTC opening book isolation failed: {exc}")
             except (ValueError, FileNotFoundError) as exc:
                 issues = [str(exc)]
             if mr["sprt"]["status"] != "H1_ACCEPTED":
                 issues.append("SPRT did not pass")
             violations.extend(f"{label}: {issue}" for issue in issues)
             sections.append(render_pr_match_markdown(mr).rstrip())
-            audit = audit_match_dir(report_path.parent) if (report_path.parent / "games.jsonl").exists() else None
+            audit = (
+                audit_match_dir(report_path.parent, expected_book=expected_book)
+                if (report_path.parent / "games.jsonl").exists()
+                else None
+            )
             if audit is None:
                 violations.append(f"{label}: games.jsonl missing next to {report_path.name}; the match cannot be audited.")
             else:
                 sections.append(f"- **Independent audit (`verify-games`)**: `{audit['status']}` — {audit['summary']}")
-                if audit["status"] != "PASS":
+                check_status = {c["name"]: c["status"] for c in audit["checks"]}
+                required_checks = [
+                    "rule_adjudicator",
+                    "opening_schedule",
+                    "pair_completeness",
+                    "game_rejudge",
+                    "sprt_recompute",
+                    "stopping_rule",
+                ]
+                if (mr_rule is not None and mr_rule != "freestyle") or mr.get("schema") == "momoku-sprt-match-v3":
+                    required_checks.extend(["run_integrity", "games_log_integrity", "search_budget"])
+                    if mr.get("mode") == "clock":
+                        required_checks.append("time_forfeits")
+                unpassed_required = [name for name in required_checks if check_status.get(name) != "pass"]
+                if audit["status"] != "PASS" or unpassed_required:
                     failed = [c for c in audit["checks"] if c["status"] == "fail"]
                     sections.extend(f"  - `{c['name']}` — {c['detail']}" for c in failed)
-                    violations.append(f"{label}: games.jsonl audit FAILED ({', '.join(c['name'] for c in failed)}).")
+                    detail_names = sorted({c["name"] for c in failed} | set(unpassed_required))
+                    violations.append(f"{label}: games.jsonl audit FAILED ({', '.join(detail_names)}).")
             sections.append(
                 "- **Interactive report**: attach `report.html` from the match directory (LLR/Elo curves + replay of every game)."
             )
@@ -4183,6 +4425,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv = sub.add_parser("verify", help="Build, run unit/NNUE tests, protocol smoke, bench, and optional ASan")
     pv.add_argument("--worktree", type=Path, help="Build and verify this checkout, recording its commit and product hashes")
     pv.add_argument("--preset", help="CMake configure preset (auto-detected if omitted)")
+    pv.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Rule for protocol smoke and deterministic bench")
     pv.add_argument("--nnue", help="Path to Rapfi Mix9SVQ weight file")
     pv.add_argument("--jobs", type=int, default=min(16, available_cpus()))
     pv.add_argument("--bench-depth", type=int, default=12)
@@ -4197,7 +4440,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pb.add_argument("--depth", type=int, default=12)
     pb.add_argument("--nodes", type=int, default=None)
-    pb.add_argument("--nnue", default=None)
+    pb.add_argument("--nnue", default=None, help="Explicit NNUE weight path (omit for classical eval; does not auto-load env weights)")
     pb.add_argument("--cpu", type=int, default=None)
     pb.set_defaults(func=cmd_bench)
 
@@ -4208,7 +4451,7 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--rounds", type=int, default=9)
     pab.add_argument("--depth", type=int, default=14)
     pab.add_argument("--nodes", type=int, default=None)
-    pab.add_argument("--nnue", default=None)
+    pab.add_argument("--nnue", default=None, help="Explicit NNUE weight path (omit for classical eval; does not auto-load env weights)")
     pab.add_argument("--cpu", type=int, default=None)
     pab.add_argument("--output", default=None)
     pab.set_defaults(func=cmd_bench_ab)

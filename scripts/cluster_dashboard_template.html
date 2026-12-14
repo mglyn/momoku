@@ -595,18 +595,19 @@ function renderJobWarnings(job) {
   if (evs.length) {
     html += `<h3>异常对局定位（最近 / 最严重 ${Math.min(25, evs.length)} 起）</h3><div class="scroll-x scroll-y"><table><thead><tr><th>级别</th><th>类型</th><th>开局</th><th>对阵 / 触发方</th><th>手数 / 落子</th><th>分数跳变</th><th>复现</th></tr></thead><tbody>` +
       evs.slice(0, 25).map((e, idx) => {
-        const clkTxt = typeof e.clock_ms === 'number' ? e.clock_ms.toFixed(1) : e.clock_ms;
+        const clkTxt = typeof e.clock_ms === 'number' && Number.isFinite(e.clock_ms)
+          ? e.clock_ms.toFixed(1) : esc(e.clock_ms ?? '?');
         const delta = e.kind === 'low_clock' ? `剩 ${clkTxt} ms`
-          : e.kind === 'phantom_win' ? `${fmtCp(e.prev_cp)} → 未胜(${esc(e.end || '?')})`
-          : `${fmtCp(e.prev_cp)} → ${fmtCp(e.cur_cp)}`;
+          : e.kind === 'phantom_win' ? `${esc(fmtCp(e.prev_cp))} → 未胜(${esc(e.end || '?')})`
+          : `${esc(fmtCp(e.prev_cp))} → ${esc(fmtCp(e.cur_cp))}`;
         const uciBtn = Array.isArray(e.moves) && e.moves.length
           ? `<button class="ghost sm" type="button" data-copy-uci="${idx}">复制 UCI</button>` : '—';
         return `<tr>
           <td><span class="badge ${e.severity === 'high' ? 'st-INVALID' : 'st-INCONCLUSIVE'}">${e.severity === 'high' ? '高危' : '警告'}</span></td>
           <td><code>${esc(e.kind)}</code></td>
-          <td><code>${esc(e.opening_id)}</code> <small>#${e.task_idx}</small></td>
+          <td><code>${esc(e.opening_id)}</code> <small>#${esc(e.task_idx ?? '?')}</small></td>
           <td><strong>${esc(e.engine)}</strong> (${e.side === 'black' ? '黑' : '白'}) <small>${esc(e.matchup || '')}</small></td>
-          <td>第 ${e.prev_ply ?? e.ply}→${e.ply} 手 <code>${esc(e.move || '')}</code></td>
+          <td>第 ${esc(e.prev_ply ?? e.ply ?? '?')}→${esc(e.ply ?? '?')} 手 <code>${esc(e.move || '')}</code></td>
           <td>${delta}</td>
           <td>${uciBtn}</td>
         </tr>`;
@@ -617,9 +618,14 @@ function renderJobWarnings(job) {
     btn.onclick = async () => {
       const ev = evs[+btn.dataset.copyUci];
       if (!ev || !Array.isArray(ev.moves)) return;
-      const jobRule = String(job.rule || job.config?.rule || 'freestyle').toLowerCase();
-      const prefix = jobRule !== 'freestyle' ? `setoption name Rule value ${jobRule}\n` : '';
-      const cmd = `${prefix}position startpos moves ${ev.moves.join(' ')}`;
+      const coordRe = /^(?:[0-9]|1[0-4]),(?:[0-9]|1[0-4])$/;
+      if (!ev.moves.length || !ev.moves.every(m => typeof m === 'string' && coordRe.test(m))) {
+        alert('异常棋谱包含非法坐标，已拒绝复制 UCI 指令。');
+        return;
+      }
+      const rawRule = String(job.rule || job.config?.rule || 'freestyle').trim().toLowerCase();
+      const jobRule = (rawRule === 'freestyle' || rawRule === 'standard') ? rawRule : 'freestyle';
+      const cmd = `setoption name Rule value ${jobRule}\nposition startpos moves ${ev.moves.join(' ')}`;
       try {
         await navigator.clipboard.writeText(cmd);
         btn.textContent = '已复制';

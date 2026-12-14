@@ -65,9 +65,12 @@ DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
+COORDINATOR_PROTOCOL_VERSION = 2
+COORDINATOR_CAPABILITIES = ("standard_rule",)
 WORKER_CAPABILITIES = ("draw_grace", "standard_rule")
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+COORD_RE = re.compile(r"^(?:[0-9]|1[0-4]),(?:[0-9]|1[0-4])$")
 
 
 def utc_now() -> float:
@@ -141,11 +144,8 @@ def parse_kv_list(items: list[str] | None) -> list[tuple[str, str]]:
         if "=" not in raw:
             raise ValueError(f"invalid KEY=VALUE option: {raw!r}")
         k, v = raw.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if not k:
-            raise ValueError(f"empty key in option: {raw!r}")
-        out.append((k, v))
+        k_clean, v_clean = mt.validate_uci_option_entry(k, v.strip(), "CLI option")
+        out.append((k_clean, v_clean))
     return out
 
 
@@ -167,7 +167,8 @@ def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
 def sanitize_and_validate_threads(
     opts: dict[str, Any] | None, expected_threads: int, context: str
 ) -> dict[str, str | int]:
-    """Ensure no case-variant of `Threads` in extra UCI options conflicts with `expected_threads`."""
+    """Ensure extra UCI options are well-formed and no case-variant of `Threads` conflicts."""
+    mt.validate_uci_options_map(opts, context)
     clean: dict[str, str | int] = {}
     for k, v in (opts or {}).items():
         if str(k).strip().lower() == "threads":
@@ -406,6 +407,7 @@ def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
     Evaluation mode and NNUE weight SHA-256 are pinned once at job creation (`use_nnue` + `nnue_sha256`),
     and game rule is a match-wide invariant rather than a per-side engine option.
     """
+    mt.validate_uci_options_map(opts, context)
     for k in (opts or {}).keys():
         lk = str(k).strip().lower()
         if lk in NNUE_FILE_OPTION_NAMES:
@@ -561,18 +563,49 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
         for ev in anomalies:
             if not isinstance(ev, dict):
                 raise ValueError(f"task {res['task_idx']}: each anomaly item must be a JSON object")
-            if not isinstance(ev.get("kind"), str) or not ev["kind"]:
-                raise ValueError(f"task {res['task_idx']}: anomaly missing kind")
+            if not isinstance(ev.get("kind"), str) or not ev["kind"] or len(ev["kind"]) > 64:
+                raise ValueError(f"task {res['task_idx']}: anomaly missing or invalid kind")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in ev["kind"]):
+                raise ValueError(f"task {res['task_idx']}: anomaly kind contains control characters")
             if ev.get("severity") not in ("high", "warn"):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly severity {ev.get('severity')!r}")
             if ev.get("game") not in ("a", "b"):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly game {ev.get('game')!r}")
             if ev.get("side") not in ("black", "white"):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly side {ev.get('side')!r}")
+            for ply_key in ("ply", "prev_ply"):
+                val = ev.get(ply_key)
+                if val is not None and (not is_exact_int(val) or not 0 <= int(val) <= 225):
+                    raise ValueError(f"task {res['task_idx']}: invalid anomaly {ply_key} {val!r}")
+            for cp_key in ("prev_cp", "cur_cp", "swing_cp"):
+                val = ev.get(cp_key)
+                if val is not None and not is_exact_int(val):
+                    raise ValueError(f"task {res['task_idx']}: invalid anomaly {cp_key} {val!r}")
+            clk_val = ev.get("clock_ms")
+            if clk_val is not None and (
+                isinstance(clk_val, bool)
+                or not isinstance(clk_val, (int, float))
+                or not math.isfinite(float(clk_val))
+            ):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly clock_ms {clk_val!r}")
+            mv_val = ev.get("move")
+            if mv_val is not None and (not isinstance(mv_val, str) or not COORD_RE.fullmatch(mv_val)):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly move {mv_val!r}")
+            end_val = ev.get("end")
+            if end_val is not None and (
+                not isinstance(end_val, str)
+                or len(end_val) > 64
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in end_val)
+            ):
+                raise ValueError(f"task {res['task_idx']}: invalid anomaly end {end_val!r}")
     for mv_key in ("anomaly_moves_a", "anomaly_moves_b"):
         mvs = res.get(mv_key)
         if mvs is not None:
-            if not isinstance(mvs, list) or len(mvs) > 225 or not all(isinstance(x, str) for x in mvs):
+            if (
+                not isinstance(mvs, list)
+                or len(mvs) > 225
+                or not all(isinstance(x, str) and COORD_RE.fullmatch(x) for x in mvs)
+            ):
                 raise ValueError(f"task {res['task_idx']}: invalid {mv_key}")
     return res
 
@@ -2141,8 +2174,8 @@ class ClusterStore:
         worker_capabilities: list[str] | set[str] | None = None,
     ) -> bool:
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
-        if job_rule != "freestyle" and worker_capabilities is not None:
-            if "standard_rule" not in worker_capabilities:
+        if job_rule != "freestyle":
+            if not worker_capabilities or "standard_rule" not in worker_capabilities:
                 return False
 
         draw_adj = cfg.get("draw_adjudication")
@@ -3303,7 +3336,15 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 self._send_html(self.server.dashboard_html)
             elif path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "time": utc_iso()})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "time": utc_iso(),
+                        "protocol_version": COORDINATOR_PROTOCOL_VERSION,
+                        "capabilities": list(COORDINATOR_CAPABILITIES),
+                    },
+                )
             elif path == "/api/overview":
                 self._send_json(HTTPStatus.OK, self.server.store.get_overview())
             elif path.startswith("/api/jobs/"):
@@ -3542,9 +3583,17 @@ class WorkerEngineManager:
             if commit and sha != commit.lower():
                 raise RuntimeError(f"resolved commit {sha} does not match pinned commit {commit}")
 
-            if sha in self._commit_cache and self._commit_cache[sha][0].is_file():
+            if sha in self._commit_cache:
                 p_cached, h_cached = self._commit_cache[sha]
-                return p_cached, h_cached, f"git:{sha}"
+                if p_cached.is_file():
+                    actual_cached = mt.sha256_file(p_cached)
+                    if actual_cached != h_cached:
+                        self._commit_cache.pop(sha, None)
+                        raise RuntimeError(
+                            f"cached git binary {p_cached} mutated on disk for {sha} ({h_cached} -> {actual_cached})"
+                        )
+                    return p_cached, h_cached, f"git:{sha}"
+                self._commit_cache.pop(sha, None)
 
             ext = ".exe" if sys.platform == "win32" else ""
             safe_preset = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.preset)
@@ -3960,6 +4009,16 @@ class ClusterWorker:
                 all_ok = False
         return all_ok
 
+    @staticmethod
+    def _verify_binary_digest(bin_path: Path, expected_sha: str, context: str) -> None:
+        if not expected_sha or not SHA256_RE.fullmatch(expected_sha):
+            return
+        if not bin_path.is_file():
+            raise RuntimeError(f"{context}: engine binary missing on disk: {bin_path}")
+        actual = mt.sha256_file(bin_path).lower()
+        if actual != expected_sha.lower():
+            raise RuntimeError(f"{context}: engine binary mutated on disk ({expected_sha} -> {actual})")
+
     def _probe_worker_nps(
         self,
         bin_path: Path,
@@ -4061,6 +4120,9 @@ class ClusterWorker:
             watchdog = float(cfg.get("watchdog_s", 60.0))
             if tc_ms is not None:
                 watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+            self._verify_binary_digest(bin_a, sha_a, "pre-play base")
+            if bin_b != bin_a or sha_b != sha_a:
+                self._verify_binary_digest(bin_b, sha_b, "pre-play cand")
             pair = mt.play_opening_pair(
                 pair_idx=int(task["pair_idx"]),
                 opening=opening,
@@ -4076,6 +4138,9 @@ class ClusterWorker:
                 draw_adj=cfg.get("draw_adjudication"),
                 rule=job_rule,
             )
+            self._verify_binary_digest(bin_a, sha_a, "post-play base")
+            if bin_b != bin_a or sha_b != sha_a:
+                self._verify_binary_digest(bin_b, sha_b, "post-play cand")
             if staged_nnue_path is not None and nnue_sha_a:
                 post_sha = mt.sha256_file(staged_nnue_path).lower()
                 if post_sha != nnue_sha_a.lower():
@@ -4386,6 +4451,7 @@ class ClusterWorker:
             if cfg["mode"] == "clock":
                 base_ms, inc_ms = mt.parse_tc(cfg["tc"])
                 if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
+                    self._verify_binary_digest(probe_bin, probe_sha, "NPS probe")
                     worker_nps = self._probe_worker_nps(
                         probe_bin,
                         probe_sha,
@@ -4628,10 +4694,45 @@ def resolve_cli_nnue_sha256(args: argparse.Namespace) -> str | None:
     )
 
 
+def ensure_coordinator_supports_rule(server_url: str, rule: str, token: str | None) -> None:
+    """Fail fast before POST /api/jobs if an older Coordinator lacks non-freestyle rule support."""
+    eff_rule = mt.normalize_rule(rule, context="--rule")
+    if eff_rule == "freestyle":
+        return
+    health = http_json(server_url, "/api/health", "GET", None, token)
+    caps = health.get("capabilities")
+    proto_ver = health.get("protocol_version")
+    if (
+        not isinstance(proto_ver, int)
+        or isinstance(proto_ver, bool)
+        or proto_ver < COORDINATOR_PROTOCOL_VERSION
+        or not isinstance(caps, list)
+        or "standard_rule" not in caps
+    ):
+        raise RuntimeError(
+            f"Coordinator at {server_url} does not advertise 'standard_rule' capability "
+            f"(protocol_version={proto_ver!r}, capabilities={caps!r}); "
+            f"upgrade Coordinator before submitting {eff_rule} jobs"
+        )
+
+
+def verify_job_creation_rule(resp: dict[str, Any], rule: str) -> None:
+    eff_rule = mt.normalize_rule(rule, context="--rule")
+    if eff_rule == "freestyle":
+        return
+    got = resp.get("rule")
+    if str(got or "").strip().lower() != eff_rule:
+        raise RuntimeError(
+            f"Coordinator response did not confirm rule={eff_rule!r} (got {got!r}); "
+            "job may have been silently downgraded on an older Coordinator"
+        )
+
+
 def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
+    ensure_coordinator_supports_rule(args.server, rule, token)
     nnue_sha256 = resolve_cli_nnue_sha256(args)
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -4695,6 +4796,7 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "draw_adjudication": draw_adj,
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
+    verify_job_creation_rule(resp, rule)
     print(json.dumps(resp, ensure_ascii=False, indent=2))
     return 0
 
@@ -4703,6 +4805,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
+    ensure_coordinator_supports_rule(args.server, rule, token)
     nnue_sha256 = resolve_cli_nnue_sha256(args)
     participants = []
     for s in args.participant:
@@ -4745,6 +4848,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         "draw_adjudication": draw_adj,
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
+    verify_job_creation_rule(resp, rule)
     print(json.dumps(resp, ensure_ascii=False, indent=2))
     return 0
 
