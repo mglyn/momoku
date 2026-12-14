@@ -56,8 +56,17 @@ CENTER = 7
 MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 EVAL_RE = re.compile(r"Eval (-?\d+)")
 MATE_THRESHOLD = 20000
+SUPPORTED_RULES = ("freestyle", "standard")
+RULE_TO_RAPFI_ID = {"freestyle": 0, "standard": 1}
 
 Moves = list[tuple[int, int]]
+
+
+def normalize_rule(rule: str | None) -> str:
+    val = "freestyle" if rule is None else str(rule).strip().lower()
+    if val not in SUPPORTED_RULES:
+        raise ValueError(f"unsupported rule {rule!r}; expected one of: {', '.join(SUPPORTED_RULES)}")
+    return val
 
 
 def canonical(moves: Moves) -> tuple:
@@ -76,7 +85,8 @@ def canonical(moves: Moves) -> tuple:
     return (len(moves), min(variants))
 
 
-def has_five(moves: Moves) -> bool:
+def has_win(moves: Moves, rule: str = "freestyle") -> bool:
+    eff_rule = normalize_rule(rule)
     owner: dict[tuple[int, int], int] = {}
     for i, (x, y) in enumerate(moves):
         owner[(x, y)] = i % 2
@@ -87,17 +97,21 @@ def has_five(moves: Moves) -> bool:
                 while owner.get((xx, yy)) == i % 2:
                     count += 1
                     xx, yy = xx + dx * s, yy + dy * s
-            if count >= 5:
+            if count == 5 if eff_rule == "standard" else count >= 5:
                 return True
     return False
 
 
-def valid(moves: Moves) -> bool:
+def has_five(moves: Moves) -> bool:
+    return has_win(moves, "freestyle")
+
+
+def valid(moves: Moves, rule: str = "freestyle") -> bool:
     return (
         bool(moves)
         and len(set(moves)) == len(moves)
         and all(0 <= x < N and 0 <= y < N for x, y in moves)
-        and not has_five(moves)
+        and not has_win(moves, rule)
     )
 
 
@@ -107,7 +121,8 @@ def valid(moves: Moves) -> bool:
 
 
 class Rapfi:
-    def __init__(self, exe: Path, workdir: Path):
+    def __init__(self, exe: Path, workdir: Path, rule: str = "freestyle"):
+        self.rule = normalize_rule(rule)
         self.p = subprocess.Popen(
             [str(exe), "--config", str(workdir / "config.toml")],
             cwd=workdir,
@@ -121,7 +136,14 @@ class Rapfi:
         threading.Thread(target=self._read, daemon=True).start()
         self.send("START 15")
         self._until(lambda ln: ln == "OK")
-        for cmd in ("INFO rule 0", "INFO THREAD_NUM 1", "INFO timeout_turn 0", "INFO timeout_match 0", "INFO max_memory 268435456"):
+        rapfi_rule = RULE_TO_RAPFI_ID[self.rule]
+        for cmd in (
+            f"INFO rule {rapfi_rule}",
+            "INFO THREAD_NUM 1",
+            "INFO timeout_turn 0",
+            "INFO timeout_match 0",
+            "INFO max_memory 268435456",
+        ):
             self.send(cmd)
 
     def _read(self) -> None:
@@ -193,10 +215,10 @@ class Rapfi:
 
 
 class RapfiPool:
-    def __init__(self, exe: Path, workdir: Path, size: int):
+    def __init__(self, exe: Path, workdir: Path, size: int, rule: str = "freestyle"):
         self.engines: queue.Queue[Rapfi] = queue.Queue()
         for _ in range(size):
-            self.engines.put(Rapfi(exe, workdir))
+            self.engines.put(Rapfi(exe, workdir, rule=rule))
         self.size = size
 
     def run(self, fn, items: list, label: str) -> list:
@@ -230,7 +252,8 @@ class RapfiPool:
 # ---------------------------------------------------------------------------
 
 
-def gomocup_candidates(max_stones: int) -> list[dict[str, Any]]:
+def gomocup_candidates(max_stones: int, rule: str = "freestyle") -> list[dict[str, Any]]:
+    eff_rule = normalize_rule(rule)
     out = []
     for path in sorted((SRC / "gomocup").glob("*.txt")):
         year, kind = path.stem.split("_openings_")
@@ -240,7 +263,7 @@ def gomocup_candidates(max_stones: int) -> list[dict[str, Any]]:
             if len(nums) < 2 or len(nums) % 2:
                 continue
             moves = [(CENTER + nums[i], CENTER + nums[i + 1]) for i in range(0, len(nums), 2)]
-            if len(moves) > max_stones or not valid(moves):
+            if len(moves) > max_stones or not valid(moves, eff_rule):
                 continue
             out.append(
                 {
@@ -253,12 +276,13 @@ def gomocup_candidates(max_stones: int) -> list[dict[str, Any]]:
     return out
 
 
-def json_candidates(name: str, category: str) -> list[dict[str, Any]]:
+def json_candidates(name: str, category: str, rule: str = "freestyle") -> list[dict[str, Any]]:
+    eff_rule = normalize_rule(rule)
     data = json.loads((SRC / name).read_text(encoding="utf-8"))
     out = []
     for item in data["openings"]:
         moves = [tuple(map(int, m.split(","))) for m in item["moves"]]
-        if valid(moves):
+        if valid(moves, eff_rule):
             out.append({"moves": moves, "category": category, "source": f"{data['id']}:{item['id']}", "note": item.get("name", "")})
     return out
 
@@ -324,8 +348,15 @@ def dadian_candidates(pool: RapfiPool, nodes: int, fourth_k: int, dots: int) -> 
 
 
 def opengen_candidates(
-    exe: Path, workdir: Path, count: int, workers: int, nodes: int, balance_window: int = 50
+    exe: Path,
+    workdir: Path,
+    count: int,
+    workers: int,
+    nodes: int,
+    balance_window: int = 50,
+    rule: str = "freestyle",
 ) -> list[dict[str, Any]]:
+    eff_rule = normalize_rule(rule)
     if count <= 0:
         return []
     # Stratified ply bands so books cover early layout, midgame entry, and deep sharp positions.
@@ -351,11 +382,11 @@ def opengen_candidates(
 
     def run_shard(task: tuple[int, int, int, int]) -> list[dict[str, Any]]:
         bid, min_m, max_m, n = task
-        out_file = workdir / f"opengen_b{bid}_{min_m}_{max_m}.txt"
+        out_file = workdir / f"opengen_{eff_rule}_b{bid}_{min_m}_{max_m}.txt"
         out_file.unlink(missing_ok=True)
         cmd = [
             str(exe), "--mode", "opengen", "--config", str(workdir / "config.toml"),
-            "-n", str(n), "-o", str(out_file), "--rule", "freestyle", "--boardsize", "15",
+            "-n", str(n), "-o", str(out_file), "--rule", eff_rule, "--boardsize", "15",
             "--thread", "1", "--hashsize", "64", "--min-move", str(min_m), "--max-move", str(max_m),
             "--balance1-node", str(nodes), "--balance2-node", str(nodes * 2),
             "--balance-window", str(balance_window), "-q",
@@ -365,13 +396,13 @@ def opengen_candidates(
         for idx, line in enumerate(out_file.read_text(encoding="utf-8").splitlines(), 1):
             coords = re.findall(r"([a-o])(\d{1,2})", line.strip())
             moves = [(ord(c) - ord("a"), int(r) - 1) for c, r in coords]
-            if valid(moves):
+            if valid(moves, eff_rule):
                 items.append(
                     {
                         "moves": moves,
                         "category": "opengen",
-                        "source": f"rapfi-opengen-{min_m}to{max_m}#b{bid}-{idx}",
-                        "note": f"Rapfi balanced random opening ({min_m}-{max_m} ply)",
+                        "source": f"rapfi-opengen-{eff_rule}-{min_m}to{max_m}#b{bid}-{idx}",
+                        "note": f"Rapfi balanced random {eff_rule} opening ({min_m}-{max_m} ply)",
                     }
                 )
         out_file.unlink(missing_ok=True)
@@ -496,7 +527,15 @@ def assemble(
     return books
 
 
-def write_book(path: Path, name: str, items: list[dict[str, Any]], description: str, meta: dict[str, Any]) -> None:
+def write_book(
+    path: Path,
+    name: str,
+    items: list[dict[str, Any]],
+    description: str,
+    meta: dict[str, Any],
+    rule: str = "freestyle",
+) -> None:
+    eff_rule = normalize_rule(rule)
     width = 4 if len(items) >= 1000 else 3
     openings = []
     for i, c in enumerate(items, 1):
@@ -515,7 +554,7 @@ def write_book(path: Path, name: str, items: list[dict[str, Any]], description: 
     book = {
         "schema": "momoku-opening-book-v2",
         "board_size": 15,
-        "rule": "freestyle",
+        "rule": eff_rule,
         "coordinate_system": "gomocup-zero-based",
         "description": description,
         "count": len(openings),
@@ -563,12 +602,19 @@ def verifier_identity(exe: Path, workdir: Path) -> dict[str, Any] | None:
     }
 
 
-def verification_matches(book_meta: dict[str, Any] | None, verifier: dict[str, Any] | None, nodes: list[int]) -> bool:
+def verification_matches(
+    book_meta: dict[str, Any] | None,
+    verifier: dict[str, Any] | None,
+    nodes: list[int],
+    rule: str = "freestyle",
+) -> bool:
+    eff_rule = normalize_rule(rule)
     return (
         verifier is not None
         and isinstance(book_meta, dict)
         and book_meta.get("verifier") == verifier
         and book_meta.get("nodes") == nodes
+        and str(book_meta.get("rule") or "freestyle").strip().lower() == eff_rule
     )
 
 
@@ -587,6 +633,7 @@ def eval_passes(ev: list[int | None] | None, window: int, drift: int) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rule", choices=SUPPORTED_RULES, default="freestyle", help="Game rule (freestyle or standard)")
     ap.add_argument("--rapfi", type=Path, default=DEFAULT_RAPFI)
     ap.add_argument("--rapfi-dir", type=Path, default=DEFAULT_RAPFI_DIR)
     ap.add_argument("--workers", type=int, default=48)
@@ -605,9 +652,17 @@ def main() -> int:
     ap.add_argument("--private", type=int, default=0)
     ap.add_argument("--preserve-existing", action="store_true", default=True, help="Keep passing existing STC/LTC openings in their original book to prevent leakage")
     ap.add_argument("--no-preserve-existing", dest="preserve_existing", action="store_false")
-    ap.add_argument("--private-out", type=Path, default=REPO.parent / "data" / "momoku-private" / "blind_review_256.json")
+    ap.add_argument("--private-out", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=20261208)
     args = ap.parse_args()
+    rule = normalize_rule(args.rule)
+    if args.private_out is None:
+        args.private_out = (
+            REPO.parent
+            / "data"
+            / "momoku-private"
+            / ("blind_review_256.json" if rule == "freestyle" else f"blind_review_{rule}_256.json")
+        )
     args.rapfi_dir = args.rapfi_dir.resolve()
     executable = args.rapfi_dir / args.rapfi
     if args.rapfi.parent == Path(".") or not executable.is_file():
@@ -615,19 +670,20 @@ def main() -> int:
     args.rapfi = executable.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
 
-    cand_path = args.work / "candidates.json"
-    ver_path = args.work / f"verified_{args.nodes1}_{args.nodes2}.json"
+    cache_tag = "" if rule == "freestyle" else f"{rule}_"
+    cand_path = args.work / f"candidates{'' if rule == 'freestyle' else f'_{rule}'}.json"
+    ver_path = args.work / f"verified_{cache_tag}{args.nodes1}_{args.nodes2}.json"
     expected_nodes = [args.nodes1, args.nodes2]
     verifier = verifier_identity(args.rapfi, args.rapfi_dir)
     if verifier is None:
         print("[verify] Cannot fingerprint the TOML model configuration; scores will be recomputed.", flush=True)
-    ver_meta = {"engine": "Rapfi, 1 thread", "nodes": expected_nodes, "verifier": verifier}
+    ver_meta = {"engine": "Rapfi, 1 thread", "rule": rule, "nodes": expected_nodes, "verifier": verifier}
 
     # Load any previously verified results for the exact same node budgets so reruns are incremental.
     cache: dict[tuple, list[int | None]] = {}
     if ver_path.exists():
         raw_ver = json.loads(ver_path.read_text(encoding="utf-8"))
-        if isinstance(raw_ver, dict) and verification_matches(raw_ver.get("verification"), verifier, expected_nodes):
+        if isinstance(raw_ver, dict) and verification_matches(raw_ver.get("verification"), verifier, expected_nodes, rule=rule):
             for prev in raw_ver["results"]:
                 mv = [tuple(m) for m in prev["moves"]]
                 cache[canonical(mv)] = prev["eval"]
@@ -636,14 +692,16 @@ def main() -> int:
     # Reuse stored rapfi_eval scores ONLY when the existing book's engine/weight and node budgets match;
     # otherwise keep membership locked but re-evaluate under the newly requested budgets.
     out_dir = REPO / "bench" / "openings"
+    stc_book_path = out_dir / ("stc_tune_256.json" if rule == "freestyle" else f"stc_{rule}_256.json")
+    ltc_book_path = out_dir / ("ltc_validate_256.json" if rule == "freestyle" else f"ltc_{rule}_256.json")
     preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": [], "private": []}
     forbidden: dict[str, set[tuple]] = {"stc": set(), "ltc": set(), "private": set()}
     if args.preserve_existing:
-        for bname, fname in (("stc", out_dir / "stc_tune_256.json"), ("ltc", out_dir / "ltc_validate_256.json")):
+        for bname, fname in (("stc", stc_book_path), ("ltc", ltc_book_path)):
             if not fname.exists():
                 continue
             existing = json.loads(fname.read_text(encoding="utf-8"))
-            reuse_eval = verification_matches(existing.get("verification"), verifier, expected_nodes)
+            reuse_eval = verification_matches(existing.get("verification"), verifier, expected_nodes, rule=rule)
             for item in existing.get("openings", []):
                 mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
                 key = canonical(mv)
@@ -664,19 +722,19 @@ def main() -> int:
                 flush=True,
             )
 
-    cands = gomocup_candidates(args.max_stones)
-    cands += json_candidates("classic-balanced.json", "swap1")
+    cands = gomocup_candidates(args.max_stones, rule=rule)
+    cands += json_candidates("classic-balanced.json", "swap1", rule=rule)
     cands += swap1_scan_candidates()
-    cands += json_candidates("rapfi-balanced-29-v1.json", "rapfi29")
+    cands += json_candidates("rapfi-balanced-29-v1.json", "rapfi29", rule=rule)
 
-    dadian_cache = args.work / f"dadian_f{args.dadian_fourth}_d{args.dadian_dots}.json"
+    dadian_cache = args.work / f"dadian_{cache_tag}f{args.dadian_fourth}_d{args.dadian_dots}.json"
     if dadian_cache.exists():
         dad = json.loads(dadian_cache.read_text(encoding="utf-8"))
         for c in dad:
             c["moves"] = [tuple(m) for m in c["moves"]]
     else:
-        print(f"[sources] generating 26-opening dadian (fourth={args.dadian_fourth}, dots={args.dadian_dots})...", flush=True)
-        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers)
+        print(f"[sources] generating 26-opening dadian ({rule}, fourth={args.dadian_fourth}, dots={args.dadian_dots})...", flush=True)
+        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers, rule=rule)
         try:
             dad = dadian_candidates(pool, args.gen_nodes, fourth_k=args.dadian_fourth, dots=args.dadian_dots)
         finally:
@@ -684,15 +742,21 @@ def main() -> int:
         dadian_cache.write_text(json.dumps(dad), encoding="utf-8")
     cands += dad
 
-    opengen_cache = args.work / f"opengen_{args.opengen}.json"
+    opengen_cache = args.work / f"opengen_{cache_tag}{args.opengen}.json"
     if opengen_cache.exists():
         og = json.loads(opengen_cache.read_text(encoding="utf-8"))
         for c in og:
             c["moves"] = [tuple(m) for m in c["moves"]]
     else:
-        print(f"[sources] running stratified Rapfi opengen x{args.opengen} across {args.workers} workers...", flush=True)
+        print(f"[sources] running stratified Rapfi opengen ({rule}) x{args.opengen} across {args.workers} workers...", flush=True)
         og = opengen_candidates(
-            args.rapfi, args.rapfi_dir, args.opengen, args.workers, args.gen_nodes, balance_window=min(50, args.window)
+            args.rapfi,
+            args.rapfi_dir,
+            args.opengen,
+            args.workers,
+            args.gen_nodes,
+            balance_window=min(50, args.window),
+            rule=rule,
         )
         opengen_cache.write_text(json.dumps(og), encoding="utf-8")
     cands += og
@@ -722,8 +786,8 @@ def main() -> int:
             need_verify_keys.add(key)
             need_verify.append(c)
     if need_verify:
-        print(f"[verify] Verifying {len(need_verify)} positions...", flush=True)
-        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers)
+        print(f"[verify] Verifying {len(need_verify)} {rule} positions...", flush=True)
+        pool = RapfiPool(args.rapfi, args.rapfi_dir, args.workers, rule=rule)
         try:
             fresh = verify(pool, need_verify, args.nodes1, args.nodes2, args.window, args.drift)
         finally:
@@ -774,18 +838,21 @@ def main() -> int:
         "preserve_existing": args.preserve_existing,
     }
     common = (
-        "Balanced 15x15 freestyle openings from public sources (Gomocup tournament openings, Swap1 balance points, "
+        f"Balanced 15x15 {rule} openings from public sources (Gomocup tournament openings, Swap1 balance points, "
         "26 standard openings + balanced 5th-move dots, Rapfi deep-search set, stratified Rapfi opengen filler), each verified "
         f"by Rapfi at {args.nodes1:,} and {args.nodes2:,} nodes within +/-{args.window} (drift <= {args.drift}). "
         "D4-deduplicated and disjoint across books."
     )
+    stc_id = "stc" if rule == "freestyle" else f"stc-{rule}"
+    ltc_id = "ltc" if rule == "freestyle" else f"ltc-{rule}"
+    priv_id = "private-blind" if rule == "freestyle" else f"private-blind-{rule}"
     if args.stc > 0:
-        write_book(out_dir / "stc_tune_256.json", "stc", books["stc"], "STC SPRT + SPSA tuning book. " + common, meta)
+        write_book(stc_book_path, stc_id, books["stc"], "STC SPRT + SPSA tuning book. " + common, meta, rule=rule)
     if args.ltc > 0:
-        write_book(out_dir / "ltc_validate_256.json", "ltc", books["ltc"], "HELD-OUT LTC / simplify validation book (never tune on it). " + common, meta)
+        write_book(ltc_book_path, ltc_id, books["ltc"], "HELD-OUT LTC / simplify validation book (never tune on it). " + common, meta, rule=rule)
     if args.private > 0:
         args.private_out.parent.mkdir(parents=True, exist_ok=True)
-        write_book(args.private_out, "private-blind", books["private"], "Maintainer-only blind review book (keep outside git). " + common, meta)
+        write_book(args.private_out, priv_id, books["private"], "Maintainer-only blind review book (keep outside git). " + common, meta, rule=rule)
     for name, items in books.items():
         if not items:
             continue

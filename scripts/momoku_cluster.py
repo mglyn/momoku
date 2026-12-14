@@ -65,7 +65,7 @@ DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
-WORKER_CAPABILITIES = ("draw_grace",)
+WORKER_CAPABILITIES = ("draw_grace", "standard_rule")
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -416,7 +416,7 @@ def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
         if lk == "rule":
             raise ValueError(
                 f"{context}: overriding {k} via per-side extra UCI options is forbidden; "
-                "game rule must match the cluster adjudicator"
+                "pass top-level --rule {freestyle,standard} at job creation instead"
             )
 
 
@@ -475,6 +475,23 @@ def verify_reported_nnue_identity(
         raise ValueError(
             f"{context}: reported NNUE sha256 {bs} != job pinned {required_sha256!r}"
         )
+
+
+def verify_reported_rule_identity(
+    *,
+    expected_rule: str,
+    reported_rule: Any,
+    context: str,
+) -> None:
+    """Verify a submitted task result's rule matches the job's immutable rule."""
+    exp = mt.normalize_rule(expected_rule, context=f"{context} expected rule")
+    if reported_rule is None or str(reported_rule).strip() == "":
+        if exp == "freestyle":
+            return  # Backward compatibility with pre-multi-rule Freestyle workers.
+        raise ValueError(f"{context}: {exp} job requires reported rule={exp!r}, got {reported_rule!r}")
+    rep = mt.normalize_rule(reported_rule, context=f"{context} reported rule")
+    if rep != exp:
+        raise ValueError(f"{context}: reported rule {rep!r} != job rule {exp!r}")
 
 
 def _require_positive_int(val: Any, name: str) -> int:
@@ -560,12 +577,17 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
     return res
 
 
-def resolve_openings_file(spec: str) -> Path:
+def resolve_openings_file(spec: str, rule: str = mt.DEFAULT_RULE) -> Path:
+    eff_rule = mt.normalize_rule(rule, context="openings rule")
     low = spec.strip().lower()
     if low in ("stc", "stc_tune", "stc_tune_256"):
-        return mt.DEFAULT_STC_OPENINGS
+        return mt.default_openings_for_rule("stc", eff_rule)
     if low in ("ltc", "ltc_validate", "ltc_validate_256"):
-        return mt.DEFAULT_LTC_OPENINGS
+        return mt.default_openings_for_rule("ltc", eff_rule)
+    if low in ("stc_standard", "stc_standard_256"):
+        return mt.default_openings_for_rule("stc", "standard")
+    if low in ("ltc_standard", "ltc_standard_256"):
+        return mt.default_openings_for_rule("ltc", "standard")
     p = Path(spec).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"openings file not found: {p}")
@@ -573,9 +595,14 @@ def resolve_openings_file(spec: str) -> Path:
 
 
 def build_scheduled_openings(
-    openings_path: Path, count: int, seed: int, mode: str, draw_adj: dict[str, int] | None
+    openings_path: Path,
+    count: int,
+    seed: int,
+    mode: str,
+    draw_adj: dict[str, int] | None,
+    rule: str = mt.DEFAULT_RULE,
 ) -> list[dict[str, Any]]:
-    openings = mt.load_match_openings(openings_path, draw_adj)
+    openings = mt.load_match_openings(openings_path, draw_adj, rule=rule)
     rng = random.Random(seed)
     rng.shuffle(openings)
     if count > len(openings):
@@ -1720,6 +1747,7 @@ class ClusterStore:
         )
         if lease_ttl_s < 30.0:
             raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
+        rule = mt.normalize_rule(spec.get("rule"), context="SPRT rule")
         use_nnue = not bool(spec.get("no_nnue", False))
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
@@ -1749,14 +1777,15 @@ class ClusterStore:
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "simplify") else "stc"))
-        openings_path = resolve_openings_file(openings_spec)
-        scheduled = build_scheduled_openings(openings_path, max_pairs, seed, mode, draw_adj)
+        openings_path = resolve_openings_file(openings_spec, rule=rule)
+        scheduled = build_scheduled_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
         max_pairs = len(scheduled)
 
         job_id = str(spec.get("job_id") or make_job_id("sprt"))
         name = str(spec.get("name") or f"{cand_ref} vs {base_ref} ({preset.upper()})")
         cfg = {
             "preset": preset,
+            "rule": rule,
             "base_kind": base_kind,
             "base_ref": base_ref,
             "base_commit": base_commit,
@@ -1822,6 +1851,7 @@ class ClusterStore:
             "job_id": job_id,
             "name": name,
             "kind": "sprt",
+            "rule": rule,
             "total_tasks": max_pairs,
             "base_kind": base_kind,
             "base_commit": base_commit,
@@ -1837,6 +1867,7 @@ class ClusterStore:
         if fmt not in ("round-robin", "gauntlet"):
             raise ValueError(f"unsupported tournament format: {fmt!r}")
 
+        rule = mt.normalize_rule(spec.get("rule"), context="tournament rule")
         use_nnue = not bool(spec.get("no_nnue", False))
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
@@ -1899,8 +1930,8 @@ class ClusterStore:
             raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or "stc")
-        openings_path = resolve_openings_file(openings_spec)
-        scheduled = build_scheduled_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj)
+        openings_path = resolve_openings_file(openings_spec, rule=rule)
+        scheduled = build_scheduled_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
         pairs_per_matchup = len(scheduled)
 
         matchups: list[dict[str, Any]] = []
@@ -1917,6 +1948,7 @@ class ClusterStore:
         name = str(spec.get("name") or f"Tournament ({len(participants)} engines, {fmt})")
         cfg = {
             "format": fmt,
+            "rule": rule,
             "participants": participants,
             "matchups": matchups,
             "pairs_per_matchup": pairs_per_matchup,
@@ -1984,7 +2016,7 @@ class ClusterStore:
                 """,
                 task_rows,
             )
-        return {"job_id": job_id, "name": name, "kind": "tournament", "total_tasks": len(task_rows)}
+        return {"job_id": job_id, "name": name, "kind": "tournament", "rule": rule, "total_tasks": len(task_rows)}
 
     # -- Lease Reclamation & Draining Finalization --
 
@@ -2104,9 +2136,15 @@ class ClusterStore:
         worker_platform: str | None,
         has_nnue: bool | None,
         nnue_sha256: str | None,
+        nnue_sha256s: list[str] | set[str] | None = None,
         local_bin_digests: dict[str, str] | None,
         worker_capabilities: list[str] | set[str] | None = None,
     ) -> bool:
+        job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
+        if job_rule != "freestyle" and worker_capabilities is not None:
+            if "standard_rule" not in worker_capabilities:
+                return False
+
         draw_adj = cfg.get("draw_adjudication")
         needs_draw_grace = (
             isinstance(draw_adj, dict)
@@ -2121,8 +2159,14 @@ class ClusterStore:
             if has_nnue is False:
                 return False
             req_sha = (cfg.get("nnue_sha256") or "").strip().lower()
-            if req_sha and (has_nnue is not None or nnue_sha256 is not None):
-                if (nnue_sha256 or "").strip().lower() != req_sha:
+            if req_sha and (has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None):
+                worker_shas: set[str] = set()
+                if nnue_sha256:
+                    worker_shas.add(str(nnue_sha256).strip().lower())
+                for item in nnue_sha256s or ():
+                    if item:
+                        worker_shas.add(str(item).strip().lower())
+                if req_sha not in worker_shas:
                     return False
 
         if local_bin_digests is not None:
@@ -2150,6 +2194,7 @@ class ClusterStore:
         worker_platform: str | None = None,
         has_nnue: bool | None = None,
         nnue_sha256: str | None = None,
+        nnue_sha256s: list[str] | set[str] | None = None,
         local_bin_digests: dict[str, str] | None = None,
         skip_job_ids: list[str] | None = None,
         worker_capabilities: list[str] | set[str] | None = None,
@@ -2181,6 +2226,7 @@ class ClusterStore:
                     worker_platform=worker_platform,
                     has_nnue=has_nnue,
                     nnue_sha256=nnue_sha256,
+                    nnue_sha256s=nnue_sha256s,
                     local_bin_digests=local_bin_digests,
                     worker_capabilities=worker_capabilities,
                 ):
@@ -2373,6 +2419,7 @@ class ClusterStore:
             matchup_by_id = (
                 {int(m["matchup_id"]): m for m in cfg.get("matchups", [])} if job["kind"] == "tournament" else {}
             )
+            job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             use_nnue = bool(cfg.get("use_nnue", True))
             pinned_nnue_sha: str | None = cfg.get("nnue_sha256")
             job_active = job["status"] in ("running", "queued", "draining")
@@ -2546,6 +2593,11 @@ class ClusterStore:
                     cand_mode=res.get("cand_nnue_mode"),
                     cand_sha256=res.get("cand_nnue_sha256"),
                     context=f"task {tidx} nnue",
+                )
+                verify_reported_rule_identity(
+                    expected_rule=job_rule,
+                    reported_rule=res.get("rule"),
+                    context=f"task {tidx} rule",
                 )
 
             to_apply: list[tuple[dict[str, Any], int, int]] = []
@@ -3049,6 +3101,7 @@ class ClusterStore:
                     "job_id": jid,
                     "name": j["name"],
                     "kind": j["kind"],
+                    "rule": mt.normalize_rule(cfg.get("rule")),
                     "status": j["status"],
                     "budget_label": format_budget_label(cfg),
                     "threads_label": t_label,
@@ -3125,6 +3178,7 @@ class ClusterStore:
                 "job_id": job_id,
                 "name": j["name"],
                 "kind": j["kind"],
+                "rule": mt.normalize_rule(cfg.get("rule")),
                 "status": j["status"],
                 "pending_decision": j["pending_decision"],
                 "fault_reason": j["fault_reason"],
@@ -3295,6 +3349,8 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/tasks/claim":
                 raw_caps = payload.get("capabilities")
                 worker_caps = [str(c) for c in raw_caps] if isinstance(raw_caps, list) else []
+                raw_shas = payload.get("nnue_sha256s")
+                worker_shas = [str(s) for s in raw_shas] if isinstance(raw_shas, list) else None
                 out = self.server.store.claim_tasks(
                     worker_id=str(payload["worker_id"]),
                     max_tasks=int(payload.get("max_tasks", 2)),
@@ -3302,6 +3358,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     worker_platform=payload.get("worker_platform"),
                     has_nnue=payload.get("has_nnue"),
                     nnue_sha256=payload.get("nnue_sha256"),
+                    nnue_sha256s=worker_shas,
                     local_bin_digests=payload.get("local_bin_digests"),
                     skip_job_ids=payload.get("skip_job_ids"),
                     worker_capabilities=worker_caps,
@@ -3564,23 +3621,59 @@ class ClusterWorker:
         self.rejected_dir = self.pending_dir / "rejected"
         self.pending_dir.mkdir(parents=True, exist_ok=True)
         self._source_nnue_path: Path | None = None
-        if args.nnue is not None and str(args.nnue).strip().lower() in CLASSICAL_NNUE_VALUES:
-            self.nnue_path: Path | None = None
-            self.nnue_sha256: str | None = None
-        elif args.nnue:
-            p_nnue = Path(args.nnue).expanduser().resolve()
-            if not p_nnue.is_file():
-                raise FileNotFoundError(f"NNUE weight file not found: {p_nnue}")
-            self._source_nnue_path = p_nnue
-            self.nnue_path, self.nnue_sha256 = self._stage_verified_nnue(p_nnue)
+        self.nnue_by_sha: dict[str, Path] = {}
+        self.nnue_path: Path | None = None
+        self.nnue_sha256: str | None = None
+        raw_nnue_arg = getattr(args, "nnue", None)
+        if raw_nnue_arg is None:
+            raw_nnue_items: list[str] = []
+        elif isinstance(raw_nnue_arg, (list, tuple)):
+            raw_nnue_items = [str(x) for x in raw_nnue_arg]
         else:
-            default_nnue = mt.find_default_nnue()
-            if default_nnue and default_nnue.is_file():
-                self._source_nnue_path = default_nnue
-                self.nnue_path, self.nnue_sha256 = self._stage_verified_nnue(default_nnue)
+            raw_nnue_items = [str(raw_nnue_arg)]
+        raw_nnue_dirs = [str(d) for d in (getattr(args, "nnue_dir", None) or [])]
+
+        explicit_classical = (
+            bool(raw_nnue_items)
+            and all(item.strip().lower() in CLASSICAL_NNUE_VALUES for item in raw_nnue_items)
+            and not raw_nnue_dirs
+        )
+        source_nnue_paths: list[Path] = []
+        if not explicit_classical:
+            if raw_nnue_items or raw_nnue_dirs:
+                for item in raw_nnue_items:
+                    if item.strip().lower() in CLASSICAL_NNUE_VALUES:
+                        raise ValueError(f"cannot combine classical sentinel {item!r} with NNUE weight paths")
+                    p_nnue = Path(item).expanduser().resolve()
+                    if not p_nnue.is_file():
+                        raise FileNotFoundError(f"NNUE weight file not found: {p_nnue}")
+                    if p_nnue not in source_nnue_paths:
+                        source_nnue_paths.append(p_nnue)
+                for raw_dir in raw_nnue_dirs:
+                    d_path = Path(raw_dir).expanduser().resolve()
+                    if not d_path.is_dir():
+                        raise FileNotFoundError(f"NNUE weight directory not found: {d_path}")
+                    found_in_dir = 0
+                    for cand in sorted(d_path.iterdir()):
+                        if cand.is_file() and (cand.name.endswith(".bin.lz4") or cand.name.endswith(".bin")):
+                            rc = cand.resolve()
+                            found_in_dir += 1
+                            if rc not in source_nnue_paths:
+                                source_nnue_paths.append(rc)
+                    if found_in_dir == 0:
+                        raise FileNotFoundError(f"no .bin/.bin.lz4 NNUE weights found in --nnue-dir: {d_path}")
             else:
-                self.nnue_path = None
-                self.nnue_sha256 = None
+                for rule_name in mt.SUPPORTED_RULES:
+                    default_nnue = mt.find_default_nnue(rule_name)
+                    if default_nnue and default_nnue.is_file() and default_nnue not in source_nnue_paths:
+                        source_nnue_paths.append(default_nnue)
+            for src_path in source_nnue_paths:
+                staged_p, staged_sha = self._stage_verified_nnue(src_path)
+                self.nnue_by_sha.setdefault(staged_sha, staged_p)
+                if self.nnue_path is None:
+                    self._source_nnue_path = src_path
+                    self.nnue_path = staged_p
+                    self.nnue_sha256 = staged_sha
         self.local_bins: dict[str, Path] = {}
         self.local_bin_digests: dict[str, str] = {}
         for spec in args.local_bin or []:
@@ -3605,7 +3698,7 @@ class ClusterWorker:
         )
         self.isa = ""
         self.last_nps = 0
-        self._nps_cache: dict[tuple[str, str, int], int] = {}
+        self._nps_cache: dict[tuple[str, str, str, int], int] = {}
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._cancel_jobs: set[str] = set()
@@ -3876,17 +3969,23 @@ class ClusterWorker:
         *,
         nnue_path: Path | None = None,
         nnue_sha256: str | None = None,
+        rule: str = mt.DEFAULT_RULE,
     ) -> int:
+        eff_rule = mt.normalize_rule(rule, context="NPS probe rule")
         eff_path = nnue_path if nnue_path is not None else self.nnue_path
         eff_sha = nnue_sha256 if nnue_sha256 is not None else self.nnue_sha256
         nnue_key = (eff_sha or "none") if use_nnue else "classical"
-        key = (bin_sha, nnue_key, max(1, load_concurrency))
+        key = (bin_sha, nnue_key, eff_rule, max(1, load_concurrency))
         if key in self._nps_cache:
             return self._nps_cache[key]
         nnue_arg = eff_path if use_nnue else None
-        probe = mt.measure_concurrent_nps(
-            bin_path, nnue_arg, concurrency=max(1, load_concurrency), depth=mt.NPS_PROBE_DEPTH
-        )
+        probe_kwargs: dict[str, Any] = {
+            "concurrency": max(1, load_concurrency),
+            "depth": mt.NPS_PROBE_DEPTH,
+        }
+        if eff_rule != "freestyle":
+            probe_kwargs["rule"] = eff_rule
+        probe = mt.measure_concurrent_nps(bin_path, nnue_arg, **probe_kwargs)
         median_nps = int(probe["median_nps"])
         self._nps_cache[key] = median_nps
         self.last_nps = median_nps
@@ -3958,6 +4057,7 @@ class ClusterWorker:
         try:
             opening = {"id": task["opening_id"], "moves": task["opening_moves"]}
             mode = cfg["mode"]
+            job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             watchdog = float(cfg.get("watchdog_s", 60.0))
             if tc_ms is not None:
                 watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
@@ -3974,6 +4074,7 @@ class ClusterWorker:
                 watchdog_s=watchdog,
                 tc_ms=tc_ms,
                 draw_adj=cfg.get("draw_adjudication"),
+                rule=job_rule,
             )
             if staged_nnue_path is not None and nnue_sha_a:
                 post_sha = mt.sha256_file(staged_nnue_path).lower()
@@ -3998,6 +4099,7 @@ class ClusterWorker:
                 "pair_idx": int(task["pair_idx"]),
                 "matchup_id": int(task["matchup_id"]),
                 "opening_id": task["opening_id"],
+                "rule": job_rule,
                 "pair_bin": int(pair["pair_bin"]),
                 "wins": int(pair["cand_wins"]),
                 "draws": int(pair["draws"]),
@@ -4172,19 +4274,26 @@ class ClusterWorker:
         pending_submit: list[dict[str, Any]] = []
         setup_complete = False
         try:
+            job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             use_nnue = bool(cfg.get("use_nnue", True))
             required_nnue_sha = (cfg.get("nnue_sha256") or "").strip().lower() or None
             run_nnue_path: Path | None = None
             if use_nnue:
-                if not self.nnue_path or not self.nnue_path.is_file() or not self.nnue_sha256:
-                    raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
-                if not required_nnue_sha or self.nnue_sha256 != required_nnue_sha:
+                if not required_nnue_sha:
+                    raise RuntimeError("NNUE job missing pinned nnue_sha256")
+                candidate_nnue = self.nnue_by_sha.get(required_nnue_sha)
+                if candidate_nnue is None and self.nnue_sha256 == required_nnue_sha and self.nnue_path:
+                    candidate_nnue = self.nnue_path
+                if not candidate_nnue or not candidate_nnue.is_file():
+                    if not self.nnue_by_sha and not self.nnue_path:
+                        raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
+                    have = sorted(self.nnue_by_sha.keys()) or ([self.nnue_sha256] if self.nnue_sha256 else [])
                     raise RuntimeError(
-                        f"NNUE weight sha256 mismatch: worker={self.nnue_sha256} != job={required_nnue_sha}"
+                        f"NNUE weight sha256 mismatch: worker={have} does not have job={required_nnue_sha}"
                     )
                 # Always verify the digest-isolated staged copy right before probe & play (eliminates TOCTOU)
                 run_nnue_path, verified_sha = self._stage_verified_nnue(
-                    self.nnue_path, expected_sha256=required_nnue_sha
+                    candidate_nnue, expected_sha256=required_nnue_sha
                 )
                 eff_nnue_mode = "nnue"
                 eff_nnue_sha: str | None = verified_sha
@@ -4198,8 +4307,12 @@ class ClusterWorker:
                 opts: dict[str, str | int] = {
                     "Threads": threads,
                     "Hash": int(cfg.get("hash_mb", 32)),
-                    "NNUEFile": str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>",
                 }
+                # Set Rule BEFORE NNUEFile so Engine::load_nnue checks the target rule's mask.
+                # Omit Rule for Freestyle to preserve compatibility with pre-PR#115 binaries.
+                if job_rule != "freestyle":
+                    opts["Rule"] = job_rule
+                opts["NNUEFile"] = str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>"
                 opts.update(clean_extra)
                 return opts
 
@@ -4280,6 +4393,7 @@ class ClusterWorker:
                         probe_concurrency,
                         nnue_path=run_nnue_path,
                         nnue_sha256=eff_nnue_sha,
+                        rule=job_rule,
                     )
                     ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
                     tc_scale = ref_nps / max(1, worker_nps)
@@ -4413,8 +4527,9 @@ class ClusterWorker:
                             "max_tasks": max(1, min(self.slots * 2, 32)),
                             "max_threads": self.max_threads,
                             "worker_platform": f"{platform.system()}/{platform.machine()}",
-                            "has_nnue": bool(self.nnue_path and self.nnue_path.is_file()),
+                            "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
                             "nnue_sha256": self.nnue_sha256,
+                            "nnue_sha256s": sorted(self.nnue_by_sha.keys()) if self.nnue_by_sha else ([self.nnue_sha256] if self.nnue_sha256 else []),
                             "local_bin_digests": self.local_bin_digests,
                             "skip_job_ids": skip_ids,
                             "capabilities": list(WORKER_CAPABILITIES),
@@ -4502,18 +4617,21 @@ def resolve_cli_nnue_sha256(args: argparse.Namespace) -> str | None:
         return None
     if args.nnue_sha256:
         return normalize_job_nnue_spec(True, args.nnue_sha256)
-    weight_path = Path(args.nnue).expanduser().resolve() if args.nnue else mt.find_default_nnue()
+    rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
+    weight_path = Path(args.nnue).expanduser().resolve() if args.nnue else mt.find_default_nnue(rule)
     if weight_path and weight_path.is_file():
         return mt.sha256_file(weight_path).lower()
+    env_hint = "MOMOKU_NNUE_WEIGHT" if rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
     raise ValueError(
-        "NNUE jobs require a pinned weight digest at submission: pass --nnue-sha256, --nnue PATH, "
-        "set MOMOKU_NNUE_WEIGHT, or pass --no-nnue for classical"
+        f"NNUE jobs ({rule}) require a pinned weight digest at submission: pass --nnue-sha256, --nnue PATH, "
+        f"set {env_hint}, or pass --no-nnue for classical"
     )
 
 
 def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
+    rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256 = resolve_cli_nnue_sha256(args)
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -4542,6 +4660,7 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "kind": "sprt",
         "name": args.name,
         "preset": args.preset,
+        "rule": rule,
         "base_kind": base_kind,
         "base_ref": args.base_ref,
         "base_commit": base_commit,
@@ -4583,6 +4702,7 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
 def cmd_submit_tournament(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
+    rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256 = resolve_cli_nnue_sha256(args)
     participants = []
     for s in args.participant:
@@ -4605,6 +4725,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         "kind": "tournament",
         "name": args.name,
         "format": args.format,
+        "rule": rule,
         "participants": participants,
         "pairs_per_matchup": args.pairs_per_matchup,
         "mode": args.mode,
@@ -4707,6 +4828,7 @@ def cmd_anomalies(args: argparse.Namespace) -> int:
                         "job_id": jid,
                         "name": j["name"],
                         "kind": j["kind"],
+                        "rule": mt.normalize_rule(cfg.get("rule")),
                         "status": j["status"],
                         "done_tasks": len(done_rows),
                         "anomalies": anoms,
@@ -4722,6 +4844,7 @@ def cmd_anomalies(args: argparse.Namespace) -> int:
                     "job_id": d["job_id"],
                     "name": d["name"],
                     "kind": d["kind"],
+                    "rule": d.get("rule") or mt.DEFAULT_RULE,
                     "status": d["status"],
                     "done_tasks": d.get("done_tasks", 0),
                     "anomalies": d.get("anomalies") or {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []},
@@ -4736,6 +4859,7 @@ def cmd_anomalies(args: argparse.Namespace) -> int:
                         "job_id": d["job_id"],
                         "name": d["name"],
                         "kind": d["kind"],
+                        "rule": d.get("rule") or mt.DEFAULT_RULE,
                         "status": d["status"],
                         "done_tasks": d.get("done_tasks", 0),
                         "anomalies": d.get("anomalies") or {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []},
@@ -4752,8 +4876,9 @@ def cmd_anomalies(args: argparse.Namespace) -> int:
         if not args.job_id and a.get("total_warnings", 0) == 0:
             continue
         any_warn = any_warn or a.get("total_warnings", 0) > 0
+        rule_tag = f" [{r['rule']}]" if r.get("rule") and r["rule"] != mt.DEFAULT_RULE else ""
         print(
-            f"\n[{r['kind'].upper()}] {r['job_id']} · {r['name']} ({r['status']}, {r['done_tasks']} pairs) "
+            f"\n[{r['kind'].upper()}]{rule_tag} {r['job_id']} · {r['name']} ({r['status']}, {r['done_tasks']} pairs) "
             f"=> {a['high_count']} high, {a['warn_count']} warn"
         )
         if not a.get("warnings"):
@@ -4772,6 +4897,7 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
     p.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository used to pin refs to full commits")
     p.add_argument("--name", default=None, help="Human-readable job name")
+    p.add_argument("--rule", choices=mt.SUPPORTED_RULES, default=mt.DEFAULT_RULE, help="Game rule (freestyle or standard)")
     p.add_argument("--mode", choices=("clock", "movetime", "nodes"), default="clock")
     p.add_argument("--tc", default=None, help="Nominal clock BASE+INC in seconds, e.g. 10+0.1 or 60+0.6")
     p.add_argument("--nodes", type=int, default=None, help="Node budget per move in --mode nodes (default: preset or 10000)")
@@ -4872,7 +4998,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--repo", default=str(REPO_ROOT), help="Local Momoku git repository")
     p_w.add_argument("--work-dir", default=str(REPO_ROOT / "build" / "cluster-worker"))
     p_w.add_argument("--preset", default="auto", help="CMake preset (default: auto -> native on Win, linux-native on Linux)")
-    p_w.add_argument("--nnue", default=None, help="Path to local Mix9SVQ weight (or MOMOKU_NNUE_WEIGHT)")
+    p_w.add_argument("--nnue", action="append", default=None, help="Path to local Mix9SVQ weight (repeatable for multi-rule clusters; '<internal>' disables NNUE)")
+    p_w.add_argument("--nnue-dir", action="append", default=[], help="Directory containing Mix9SVQ .bin/.bin.lz4 weights to stage on this worker (repeatable)")
     p_w.add_argument("--local-bin", action="append", default=[], help="Override 'label_or_ref=/path/to/engine'")
     p_w.add_argument("--max-threads", type=int, default=None, help="Usable CPU threads budget (default: nproc//2)")
     p_w.add_argument("--slots", type=int, default=None, help="Max concurrent 1T pairs (default: max-threads)")

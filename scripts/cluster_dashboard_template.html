@@ -222,6 +222,7 @@ code, .mono {
 .b2 { background: #2d2d30; border-color: #3c3c3c; color: var(--text) }
 .b3 { background: #1d3326; border-color: #2e5c42; color: var(--green) }
 .b4 { background: #173d2b; border-color: #2f7351; color: #89d185 }
+.pill.rule-std { background: #1c2d42; border-color: #2f557f; color: #75beff; margin-left: 4px }
 .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); margin-top: 4px }
 .legend i { display: inline-block; width: 10px; height: 2px; margin-right: 4px; vertical-align: middle }
 .xtable td, .xtable th { text-align: center; border: 1px solid var(--border-subtle); padding: 3px 5px }
@@ -478,10 +479,13 @@ function renderOverview(ov) {
           ? `<span class="badge anom-high" title="检测到高危异常警告">高危 ${j.anomaly_summary.high}${j.anomaly_summary.warn ? ` · 警 ${j.anomaly_summary.warn}` : ''}</span>`
           : `<span class="badge anom-warn" title="检测到统计/搜索警告">警告 ${j.anomaly_summary.warn}</span>`)
         : '';
+      const rulePill = j.rule && j.rule !== 'freestyle'
+        ? `<span class="pill rule-std" title="规则：${esc(j.rule)}">${esc(j.rule)}</span>`
+        : '';
       return `<tr class="clickable${j.job_id === selectedJobId ? ' sel' : ''}" data-id="${esc(j.job_id)}">
         <td><code>${esc(j.job_id)}</code></td>
         <td><strong>${esc(j.name)}</strong></td>
-        <td><span class="pill b2">${j.kind === 'sprt' ? 'SPRT' : '锦标赛'}</span></td>
+        <td><span class="pill b2">${j.kind === 'sprt' ? 'SPRT' : '锦标赛'}</span>${rulePill}</td>
         <td><small>${esc(j.budget_label)} · ${esc(j.threads_label)}</small></td>
         <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
@@ -613,7 +617,9 @@ function renderJobWarnings(job) {
     btn.onclick = async () => {
       const ev = evs[+btn.dataset.copyUci];
       if (!ev || !Array.isArray(ev.moves)) return;
-      const cmd = `position startpos moves ${ev.moves.join(' ')}`;
+      const jobRule = String(job.rule || job.config?.rule || 'freestyle').toLowerCase();
+      const prefix = jobRule !== 'freestyle' ? `setoption name Rule value ${jobRule}\n` : '';
+      const cmd = `${prefix}position startpos moves ${ev.moves.join(' ')}`;
       try {
         await navigator.clipboard.writeText(cmd);
         btn.textContent = '已复制';
@@ -629,10 +635,11 @@ function renderSprtJob(job) {
   hideDetailCards();
   ['sprt-summary-card','sprt-llr-card','sprt-elo-card','sprt-ptnml-card','sprt-meta-card'].forEach(id => $(id).classList.remove('hidden'));
   const cfg = job.config, S = job.sprt;
+  const jobRule = job.rule || cfg.rule || 'freestyle';
   $('sprt-title').textContent = `SPRT · ${job.name} (${job.job_id})`;
   $('sprt-badge').textContent = STATUS_CN[job.status] || job.status;
   $('sprt-badge').className = `badge st-${job.status}`;
-  $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref} · ${job.budget_label} · ${cfg.threads}T Hash=${cfg.hash_mb}M · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
+  $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref} · 规则 ${jobRule} · ${job.budget_label} · ${cfg.threads}T Hash=${cfg.hash_mb}M · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
   if (job.fault_reason) { $('sprt-fault').textContent = `故障终止：${job.fault_reason}`; $('sprt-fault').classList.remove('hidden'); }
   else { $('sprt-fault').classList.add('hidden'); }
 
@@ -682,7 +689,8 @@ function renderSprtJob(job) {
 
   // Worker breakdown & provenance
   const wb = job.worker_breakdown || [];
-  let html = `<table><tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
+  let html = `<table><tr><th>规则</th><td><code>${esc(jobRule)}</code></td></tr>
+    <tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
     <tr><th>选项</th><td><code>B: ${esc(JSON.stringify(cfg.base_opts || {}))}</code> · <code>C: ${esc(JSON.stringify(cfg.cand_opts || {}))}</code></td></tr>
     <tr><th>判和 / 种子</th><td><code>${esc(job.draw_label)}</code> · seed <code>${cfg.seed}</code></td></tr></table>`;
   if (wb.length) {
@@ -697,10 +705,11 @@ function renderTournamentJob(job) {
   hideDetailCards();
   ['tour-summary-card','tour-rank-card','tour-cross-card','tour-matchups-card'].forEach(id => $(id).classList.remove('hidden'));
   const cfg = job.config, T = job.tournament;
+  const jobRule = job.rule || cfg.rule || 'freestyle';
   $('tour-title').textContent = `锦标赛 · ${job.name} (${job.job_id})`;
   $('tour-badge').textContent = STATUS_CN[job.status] || job.status;
   $('tour-badge').className = `badge st-${job.status}`;
-  $('tour-sub').textContent = `${cfg.format === 'gauntlet' ? 'Gauntlet' : 'Round-Robin'} · ${cfg.participants.length} 版本 · ${job.budget_label} · ${cfg.openings_name} · ${cfg.pairs_per_matchup} 对/组`;
+  $('tour-sub').textContent = `${cfg.format === 'gauntlet' ? 'Gauntlet' : 'Round-Robin'} · 规则 ${jobRule} · ${cfg.participants.length} 版本 · ${job.budget_label} · ${cfg.openings_name} · ${cfg.pairs_per_matchup} 对/组`;
   if (job.fault_reason) { $('tour-fault').textContent = `故障终止：${job.fault_reason}`; $('tour-fault').classList.remove('hidden'); }
   else { $('tour-fault').classList.add('hidden'); }
 

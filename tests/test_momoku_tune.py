@@ -1157,6 +1157,107 @@ class TestMomokuTune(unittest.TestCase):
             self.assertIn('"anom":2', html)
             self.assertIn("e.prev_ply ?? e.ply", html)
 
+    def test_standard_win_and_rejudge_overline_handling(self):
+        # Exact 5 in a row wins under both freestyle and standard.
+        exact5 = [(3, 7), (0, 0), (4, 7), (0, 1), (5, 7), (0, 2), (6, 7), (0, 3), (7, 7)]
+        self.assertTrue(mt.is_rule_win(exact5, "freestyle"))
+        self.assertTrue(mt.is_rule_win(exact5, "standard"))
+
+        # 6 in a row (overline) wins in freestyle, does NOT win in standard.
+        overline6 = [(2, 7), (0, 0), (3, 7), (0, 1), (4, 7), (0, 2), (6, 7), (0, 3), (7, 7), (0, 4), (5, 7)]
+        self.assertTrue(mt.is_rule_win(overline6, "freestyle"))
+        self.assertFalse(mt.is_rule_win(overline6, "standard"))
+
+        # Crossing overline (6 horizontal + exact 5 vertical formed by the SAME move (5,7)) wins in standard.
+        cross = [
+            (2, 7), (0, 0), (3, 7), (0, 1), (4, 7), (0, 2), (6, 7), (0, 3), (7, 7), (0, 4),
+            (5, 3), (1, 0), (5, 4), (1, 1), (5, 5), (1, 2), (5, 6), (1, 3), (5, 7),
+        ]
+        self.assertTrue(mt.is_rule_win(cross, "standard"))
+
+        # Full Standard game: opening sets up the PR #116 review overline position, Black plays (5,7)
+        # forming a 6-stone overline (game MUST continue), then White completes an exact 5 along y=0.
+        opening = ["2,7", "5,3", "3,7", "5,4", "4,7", "5,5", "6,7", "5,6", "7,7", "0,1", "5,2", "0,3"]
+        moves = opening + ["5,7", "0,0", "14,14", "0,2", "14,13", "0,4"]
+        game_std_white_wins = {
+            "winner": "white",
+            "end": "five",
+            "plies": len(moves),
+            "opening_plies": len(opening),
+            "moves": moves,
+        }
+        w_std, probs_std = mt.rejudge_game(game_std_white_wins, opening, draw_adj=None, rule="standard")
+        self.assertEqual((w_std, probs_std), ("white", []))
+        # The same move sequence fails under Freestyle because ply 13 (5,7) ended the game with 6-in-a-row.
+        w_free, probs_free = mt.rejudge_game(game_std_white_wins, opening, draw_adj=None, rule="freestyle")
+        self.assertEqual(w_free, "black")
+        self.assertTrue(any("game continued" in p for p in probs_free))
+
+        # Forged Standard game claiming Black won on the 6-stone overline must be rejected!
+        forged_overline = {
+            "winner": "black",
+            "end": "five",
+            "plies": len(opening) + 1,
+            "opening_plies": len(opening),
+            "moves": opening + ["5,7"],
+        }
+        w_bad, probs_bad = mt.rejudge_game(forged_overline, opening, draw_adj=None, rule="standard")
+        self.assertIsNone(w_bad)
+        self.assertTrue(any("without five in a row" in p for p in probs_bad))
+
+    @unittest.skipIf(bb.tomllib is None, "TOML parser unavailable")
+    def test_build_books_standard_rule_support(self):
+        # Standard exact-5 check vs Freestyle overline check in build_books.
+        overline6 = [(2, 7), (0, 0), (3, 7), (0, 2), (4, 7), (0, 4), (6, 7), (0, 6), (7, 7), (0, 8), (5, 7)]
+        self.assertTrue(bb.has_win(overline6, "freestyle"))
+        self.assertFalse(bb.has_win(overline6, "standard"))
+        self.assertFalse(bb.valid(overline6, "freestyle"))
+        self.assertTrue(bb.valid(overline6, "standard"))
+
+        verifier = {"executable_sha256": "a", "config_sha256": "b", "model_sha256": ["c"]}
+        nodes = [1_000_000, 4_000_000]
+        self.assertTrue(bb.verification_matches({"verifier": verifier, "nodes": nodes, "rule": "standard"}, verifier, nodes, rule="standard"))
+        self.assertFalse(bb.verification_matches({"verifier": verifier, "nodes": nodes, "rule": "freestyle"}, verifier, nodes, rule="standard"))
+        self.assertFalse(bb.verification_matches({"verifier": verifier, "nodes": nodes}, verifier, nodes, rule="standard"))
+
+        with tempfile.TemporaryDirectory() as dirname, ExitStack() as patches:
+            root = Path(dirname)
+            books, work, run = root / "bench/openings", root / "cache", root / "run"
+            books.mkdir(parents=True)
+            work.mkdir()
+            run.mkdir()
+            exe = root / "rapfi"
+            exe.write_bytes(b"rapfi-std")
+            (run / "config.toml").write_text('[[model.evaluator.weights]]\nweight_file = "net_std"\n', encoding="utf-8")
+            (run / "net_std").write_bytes(b"std-weight")
+            for name in ("dadian_standard_f8_d10.json", "opengen_standard_0.json"):
+                (work / name).write_text("[]", encoding="utf-8")
+            item = {"moves": [(7, 7)], "category": "gomocup", "source": "std-fixture"}
+            patches.enter_context(patch.object(bb, "REPO", root))
+            patches.enter_context(patch.object(bb, "gomocup_candidates", return_value=[item]))
+            patches.enter_context(patch.object(bb, "json_candidates", return_value=[]))
+            patches.enter_context(patch.object(bb, "swap1_scan_candidates", return_value=[]))
+            patches.enter_context(patch("builtins.print"))
+            pool = patches.enter_context(patch.object(bb, "RapfiPool"))
+            engine = Mock()
+            engine.search.return_value = (12, (7, 8))
+            pool.return_value.run.side_effect = lambda fn, items, label: [fn(engine, c) for c in items]
+            argv = [
+                "build_books.py", "--rule", "standard", "--rapfi", str(exe), "--rapfi-dir", str(run),
+                "--work", str(work), "--opengen", "0", "--stc", "1", "--ltc", "0",
+            ]
+            patches.enter_context(patch.object(sys, "argv", argv))
+            self.assertEqual(bb.main(), 0)
+            pool.assert_called_once_with(exe.resolve(), run.resolve(), 48, rule="standard")
+            std_book = books / "stc_standard_256.json"
+            self.assertTrue(std_book.is_file())
+            self.assertFalse((books / "stc_tune_256.json").exists())
+            self.assertTrue((work / "verified_standard_1000000_4000000.json").is_file())
+            payload = json.loads(std_book.read_text(encoding="utf-8"))
+            self.assertEqual(payload["rule"], "standard")
+            self.assertEqual(payload["verification"]["rule"], "standard")
+            self.assertEqual(payload["openings"][0]["id"], "stc-standard-001-gomocup-1ply")
+
 
 if __name__ == "__main__":
     unittest.main()

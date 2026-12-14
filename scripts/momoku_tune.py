@@ -46,11 +46,23 @@ NNUE_ISA_NAMES = {"SSE": "SSE4.1", "AVX2": "AVX2/FMA", "AVX2VNNI": "AVX2VNNI",
 OPENINGS_DIR = REPO_ROOT / "bench" / "openings"
 DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"
+DEFAULT_STANDARD_STC_OPENINGS = OPENINGS_DIR / "stc_standard_256.json"
+DEFAULT_STANDARD_LTC_OPENINGS = OPENINGS_DIR / "ltc_standard_256.json"
 DEFAULT_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_256.json"
-DEFAULT_NNUE_CANDIDATES = [
-    REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqfreestyle_bsmix.bin.lz4",
-    REPO_ROOT / "weights" / "mix9svqfreestyle_bsmix.bin.lz4",
-]
+DEFAULT_STANDARD_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_standard_256.json"
+SUPPORTED_RULES = ("freestyle", "standard")
+DEFAULT_RULE = "freestyle"
+DEFAULT_NNUE_CANDIDATES_BY_RULE: dict[str, list[Path]] = {
+    "freestyle": [
+        REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqfreestyle_bsmix.bin.lz4",
+        REPO_ROOT / "weights" / "mix9svqfreestyle_bsmix.bin.lz4",
+    ],
+    "standard": [
+        REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqstandard_bs15.bin.lz4",
+        REPO_ROOT / "weights" / "mix9svqstandard_bs15.bin.lz4",
+    ],
+}
+DEFAULT_NNUE_CANDIDATES = DEFAULT_NNUE_CANDIDATES_BY_RULE["freestyle"]
 
 PRESETS: dict[str, dict[str, Any]] = {
     "quick": {
@@ -135,28 +147,61 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def find_default_nnue() -> Path | None:
-    env = os.environ.get("MOMOKU_NNUE_WEIGHT")
+def normalize_rule(raw: Any, *, context: str = "rule") -> str:
+    if raw is None:
+        return DEFAULT_RULE
+    val = str(raw).strip().lower()
+    if val not in SUPPORTED_RULES:
+        raise ValueError(
+            f"{context}: unsupported rule {raw!r}; expected one of: {', '.join(SUPPORTED_RULES)}"
+        )
+    return val
+
+
+def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
+    eff_rule = normalize_rule(rule, context="openings rule")
+    if eff_rule == "freestyle":
+        return DEFAULT_LTC_OPENINGS if preset in ("ltc", "simplify") else DEFAULT_STC_OPENINGS
+    if preset in ("ltc", "simplify"):
+        path = DEFAULT_STANDARD_LTC_OPENINGS
+    else:
+        path = DEFAULT_STANDARD_STC_OPENINGS
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"default {eff_rule} opening book not found: {path}; "
+            f"pass --openings PATH or generate it with scripts/openings/build_books.py --rule {eff_rule}"
+        )
+    return path
+
+
+def find_default_nnue(rule: str = DEFAULT_RULE) -> Path | None:
+    eff_rule = normalize_rule(rule, context="NNUE rule")
+    env_name = "MOMOKU_NNUE_WEIGHT" if eff_rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
+    env = os.environ.get(env_name)
     if env:
         p = Path(env)
         if not p.is_file():
-            raise FileNotFoundError(f"MOMOKU_NNUE_WEIGHT: {p}")
+            raise FileNotFoundError(f"{env_name}: {p}")
         return p.resolve()
-    for cand in DEFAULT_NNUE_CANDIDATES:
+    candidates = DEFAULT_NNUE_CANDIDATES if eff_rule == "freestyle" else DEFAULT_NNUE_CANDIDATES_BY_RULE[eff_rule]
+    for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     return None
 
 
-def find_private_openings() -> Path | None:
-    env = os.environ.get("MOMOKU_PRIVATE_OPENINGS")
+def find_private_openings(rule: str = DEFAULT_RULE) -> Path | None:
+    eff_rule = normalize_rule(rule, context="private openings rule")
+    env_name = "MOMOKU_PRIVATE_OPENINGS" if eff_rule == "freestyle" else "MOMOKU_PRIVATE_STANDARD_OPENINGS"
+    env = os.environ.get(env_name)
     if env:
         p = Path(env)
         if not p.is_file():
-            raise FileNotFoundError(f"MOMOKU_PRIVATE_OPENINGS: {p}")
+            raise FileNotFoundError(f"{env_name}: {p}")
         return p.resolve()
-    if DEFAULT_PRIVATE_OPENINGS.is_file():
-        return DEFAULT_PRIVATE_OPENINGS.resolve()
+    default_path = DEFAULT_PRIVATE_OPENINGS if eff_rule == "freestyle" else DEFAULT_STANDARD_PRIVATE_OPENINGS
+    if default_path.is_file():
+        return default_path.resolve()
     return None
 
 
@@ -217,26 +262,22 @@ def git_rev_short(worktree: Path | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gomoku rules (15x15 freestyle) & UCI process wrapper
+# Gomoku rules (15x15 freestyle / standard) & UCI process wrapper
 # ---------------------------------------------------------------------------
 
 
-def is_freestyle_win(moves: list[tuple[int, int]]) -> bool:
+def is_rule_win(moves: list[tuple[int, int]], rule: str = DEFAULT_RULE) -> bool:
+    eff_rule = normalize_rule(rule)
     if len(moves) < 9:
         return False
     x, y = moves[-1]
-    stones = set(moves[(len(moves) - 1) % 2 :: 2])
-    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
-        count = 1
-        for sign in (-1, 1):
-            xx, yy = x + dx * sign, y + dy * sign
-            while (xx, yy) in stones:
-                count += 1
-                xx += dx * sign
-                yy += dy * sign
-        if count >= 5:
-            return True
-    return False
+    color = (len(moves) - 1) % 2
+    owner = {pt: idx % 2 for idx, pt in enumerate(moves)}
+    return _forms_win(owner, x, y, color, eff_rule)
+
+
+def is_freestyle_win(moves: list[tuple[int, int]]) -> bool:
+    return is_rule_win(moves, "freestyle")
 
 
 class UciEngine:
@@ -303,7 +344,13 @@ class UciEngine:
     def configure(self, options: dict[str, str | int]) -> None:
         self.send("uci")
         self.wait("uciok", allow_info_string=True)
-        for key, value in options.items():
+        # Apply BoardSize and Rule before NNUE weights and tunable parameters so rule_mask
+        # validation and rule-profile defaults apply cleanly regardless of dict order.
+        ordered = sorted(
+            options.items(),
+            key=lambda kv: 0 if str(kv[0]).strip().lower() in ("boardsize", "rule") else 1,
+        )
+        for key, value in ordered:
             self.send(f"setoption name {key} value {value}")
         self.send("isready")
         self.wait("readyok")
@@ -330,25 +377,74 @@ def parse_kv_options(items: list[str]) -> dict[str, str]:
     return out
 
 
-def _find_non_freestyle_rule_option(opts: dict[str, Any] | None) -> tuple[str, str] | None:
-    """Return (key, value) if opts configures a non-freestyle Rule option, else None."""
+def _find_rule_options(opts: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """Return all (key, value) entries configuring the UCI Rule option (any casing)."""
+    out: list[tuple[str, str]] = []
     for key, value in (opts or {}).items():
         if str(key).strip().lower() == "rule":
-            val = str(value).strip()
-            if val.lower() != "freestyle":
-                return str(key), val
+            out.append((str(key), str(value).strip()))
+    return out
+
+
+def reject_rule_in_opts(opts: dict[str, Any] | None, context: str) -> None:
+    """Forbid configuring Rule inside per-side UCI options; use top-level --rule instead."""
+    found = _find_rule_options(opts)
+    if found:
+        key, val = found[0]
+        raise ValueError(
+            f"{context}: overriding {key}={val!r} via per-side UCI options is forbidden; "
+            "pass top-level --rule {freestyle,standard} instead"
+        )
+
+
+def validate_options_for_rule(
+    opts: dict[str, Any] | None,
+    expected_rule: str,
+    context: str,
+    *,
+    require_explicit_non_freestyle: bool = False,
+) -> None:
+    """Verify an engine's UCI option map is consistent with `expected_rule`."""
+    eff_rule = normalize_rule(expected_rule, context=f"{context} expected rule")
+    found = _find_rule_options(opts)
+    if len(found) > 1:
+        raise ValueError(f"{context}: duplicate Rule options {found!r}")
+    if not found:
+        if require_explicit_non_freestyle and eff_rule != "freestyle":
+            raise ValueError(f"{context}: missing explicit Rule={eff_rule!r} option for {eff_rule} match")
+        return
+    key, val = found[0]
+    parsed = normalize_rule(val, context=f"{context} {key}")
+    if parsed != eff_rule:
+        raise ValueError(
+            f"{context}: {key}={val!r} does not match {eff_rule} adjudicator"
+        )
+
+
+def options_with_rule(opts: dict[str, str | int], rule: str) -> dict[str, str | int]:
+    """Return effective engine options, ensuring Rule is set first when rule != freestyle."""
+    eff_rule = normalize_rule(rule)
+    validate_options_for_rule(opts, eff_rule, "engine options")
+    if eff_rule == "freestyle":
+        return dict(opts)
+    out: dict[str, str | int] = {"Rule": eff_rule}
+    for key, value in opts.items():
+        if str(key).strip().lower() != "rule":
+            out[key] = value
+    return out
+
+
+def _find_non_freestyle_rule_option(opts: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Return (key, value) if opts configures a non-freestyle Rule option, else None."""
+    for key, val in _find_rule_options(opts):
+        if val.lower() != "freestyle":
+            return key, val
     return None
 
 
 def validate_freestyle_rule_options(opts: dict[str, Any] | None, context: str) -> None:
-    """Reject non-freestyle Rule options while the local adjudicator only implements Freestyle."""
-    bad = _find_non_freestyle_rule_option(opts)
-    if bad is not None:
-        key, val = bad
-        raise ValueError(
-            f"{context}: unsupported {key}={val!r}; local match/SPSA adjudicator currently supports "
-            "freestyle only (multi-rule referee is not enabled yet)"
-        )
+    """Verify opts is compatible with the Freestyle adjudicator."""
+    validate_options_for_rule(opts, "freestyle", context)
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +598,9 @@ def run_builtin_bench_once(
     nodes: int | None = None,
     nnue: Path | None = None,
     cpu: int | None = None,
+    rule: str = DEFAULT_RULE,
 ) -> dict[str, Any]:
+    eff_rule = normalize_rule(rule, context="bench rule")
     cmd: list[str] = []
     if cpu is not None and hasattr(os, "sched_getaffinity") and cpu not in os.sched_getaffinity(0):
         raise ValueError(f"bench CPU {cpu} is outside the process affinity")
@@ -513,6 +611,8 @@ def run_builtin_bench_once(
         cmd.extend(["--nodes", str(nodes)])
     elif depth is not None:
         cmd.extend(["--depth", str(depth)])
+    if eff_rule != "freestyle":
+        cmd.extend(["--rule", eff_rule])
     if nnue is not None:
         cmd.extend(["--nnue", str(nnue)])
 
@@ -525,7 +625,19 @@ def run_builtin_bench_once(
             raise RuntimeError(f"Could not parse '{pattern}' from bench output:\n{text}")
         return m.group(1).strip()
 
+    rule_match = re.search(r"Rule\s*:\s*(\S+)", text)
+    if eff_rule != "freestyle":
+        if not rule_match or rule_match.group(1).strip().lower() != eff_rule:
+            raise RuntimeError(
+                f"Bench binary {binary} did not confirm requested rule '{eff_rule}':\n{text}"
+            )
+    elif rule_match and rule_match.group(1).strip().lower() != "freestyle":
+        raise RuntimeError(
+            f"Bench binary {binary} reported unexpected rule '{rule_match.group(1)}':\n{text}"
+        )
+
     return {
+        "rule": eff_rule,
         "nnue_info": grab(r"NNUE enabled\s*:\s*(.+)"),
         "time_ms": int(grab(r"Total time \(ms\)\s*:\s*(\d+)")),
         "nodes": int(grab(r"Nodes searched\s*:\s*(\d+)")),
@@ -534,15 +646,28 @@ def run_builtin_bench_once(
     }
 
 
-def measure_concurrent_nps(binary: Path, nnue: Path | None, concurrency: int, depth: int = NPS_PROBE_DEPTH) -> dict[str, Any]:
+def measure_concurrent_nps(
+    binary: Path,
+    nnue: Path | None,
+    concurrency: int,
+    depth: int = NPS_PROBE_DEPTH,
+    rule: str = DEFAULT_RULE,
+) -> dict[str, Any]:
     """Single-thread NPS of `binary` while `concurrency` copies run at once (fishtest-style probe)."""
+    eff_rule = normalize_rule(rule, context="NPS probe rule")
     concurrency = max(1, concurrency)
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        runs = list(pool.map(lambda _: run_builtin_bench_once(binary, depth=depth, nnue=nnue), range(concurrency)))
+        runs = list(
+            pool.map(
+                lambda _: run_builtin_bench_once(binary, depth=depth, nnue=nnue, rule=eff_rule),
+                range(concurrency),
+            )
+        )
     if len({(r["signature"], r["nodes"]) for r in runs}) != 1 or any(r["nps"] <= 0 for r in runs):
         raise ValueError("speed probe produced inconsistent search signatures or invalid NPS")
     samples = sorted(r["nps"] for r in runs)
     return {
+        "rule": eff_rule,
         "median_nps": int(statistics.median(samples)),
         "min_nps": samples[0],
         "max_nps": samples[-1],
@@ -585,8 +710,9 @@ def budget_label(report: dict[str, Any]) -> str:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     binary = Path(args.engine).resolve()
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
     nnue = Path(args.nnue).resolve() if args.nnue else None
-    result = run_builtin_bench_once(binary, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
+    result = run_builtin_bench_once(binary, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
     result["engine"] = str(binary)
     result["engine_sha256"] = sha256_file(binary)
     result["nnue"] = str(nnue) if nnue else None
@@ -639,14 +765,15 @@ def summarize_bench_pairs(samples: list[dict[str, Any]]) -> dict[str, Any]:
 def cmd_bench_ab(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     cand = Path(args.cand).resolve()
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
     nnue = Path(args.nnue).resolve() if args.nnue else None
 
     if args.rounds < 1:
         raise ValueError("bench-ab requires at least one paired round")
 
     # Warmup
-    run_builtin_bench_once(base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
-    run_builtin_bench_once(cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
+    run_builtin_bench_once(base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
+    run_builtin_bench_once(cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
 
     samples = []
     for r in range(args.rounds):
@@ -654,7 +781,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         res: dict[str, dict[str, Any]] = {}
         for tag in order:
             b = base if tag == "base" else cand
-            res[tag] = run_builtin_bench_once(b, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu)
+            res[tag] = run_builtin_bench_once(b, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
 
         b_nps = res["base"]["nps"]
         c_nps = res["cand"]["nps"]
@@ -667,6 +794,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
 
     report = {
         "schema": "momoku-bench-ab-v1",
+        "rule": rule,
         "base": str(base),
         "cand": str(cand),
         "base_sha256": sha256_file(base),
@@ -1067,8 +1195,9 @@ def play_single_game(
     watchdog_s: float,
     tc_ms: tuple[float, float] | None = None,
     draw_adj: dict[str, int] | None = None,
+    rule: str = DEFAULT_RULE,
 ) -> dict[str, Any]:
-    """Plays one 15x15 freestyle game with strict legality, timeout, and node-budget checks.
+    """Plays one 15x15 Gomoku game (freestyle or standard) with strict legality, timeout, and node-budget checks.
 
     mode="clock" plays a sudden-death game clock (`tc_ms` = (base, increment) in ms) exactly like
     cutechess/fishtest: the harness owns both clocks, charges the full wall time of every `go`
@@ -1078,15 +1207,18 @@ def play_single_game(
     Every engine move is recorded with its search telemetry so the game can be replayed,
     audited (`verify-games`) and visualised (`report.html`) after the fact.
     """
+    eff_rule = normalize_rule(rule, context="play_single_game rule")
     if draw_adj is not None and len(opening_moves) > draw_adj["max_ply"]:
         raise ValueError(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
-    validate_freestyle_rule_options(black_opts, "black engine options")
-    validate_freestyle_rule_options(white_opts, "white engine options")
+    validate_options_for_rule(black_opts, eff_rule, "black engine options")
+    validate_options_for_rule(white_opts, eff_rule, "white engine options")
+    eff_black_opts = options_with_rule(black_opts, eff_rule)
+    eff_white_opts = options_with_rule(white_opts, eff_rule)
     with ExitStack() as engines:
         black_eng = engines.enter_context(closing(UciEngine(black_bin, timeout=watchdog_s)))
         white_eng = engines.enter_context(closing(UciEngine(white_bin, timeout=watchdog_s)))
-        black_eng.configure(black_opts)
-        white_eng.configure(white_opts)
+        black_eng.configure(eff_black_opts)
+        white_eng.configure(eff_white_opts)
         black_eng.send("ucinewgame")
         white_eng.send("ucinewgame")
         black_eng.send("isready")
@@ -1168,7 +1300,7 @@ def play_single_game(
             )
             moves.append(move)
             occupied.add(move)
-            if is_freestyle_win(moves):
+            if is_rule_win(moves, eff_rule):
                 winner = side
                 end_reason = "five"
                 break
@@ -1212,9 +1344,11 @@ def play_opening_pair(
     watchdog_s: float,
     tc_ms: tuple[float, float] | None = None,
     draw_adj: dict[str, int] | None = None,
+    rule: str = DEFAULT_RULE,
 ) -> dict[str, Any]:
+    eff_rule = normalize_rule(rule, context="play_opening_pair rule")
     coords = [tuple(map(int, m.split(","))) for m in opening["moves"]]
-    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms, draw_adj)
+    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms, draw_adj, eff_rule)
 
     # Alternate which color assignment runs first, keeping result keys stable.
     games = {}
@@ -1950,9 +2084,11 @@ def _print_anomalies(anomalies: dict[str, Any]) -> None:
 def render_pr_match_markdown(report: dict[str, Any]) -> str:
     s = report["sprt"]
     p = s["pentanomial"]
+    rule = str(report.get("rule") or DEFAULT_RULE)
     lines = [
-        f"### Verification Match ({report['preset'].upper()} · {report['mode']})",
+        f"### Verification Match ({report['preset'].upper()} · {report['mode']} · {rule})",
         "",
+        f"- **Rule**: `{rule}`",
         f"- **Status**: `{s['status']}` (`LLR = {s['llr']:+.3f}` in `[{s['lower_bound']:.2f}, {s['upper_bound']:.2f}]`, bounds `[{report['elo0']:+.1f}, {report['elo1']:+.1f}]`)",
         f"- **Elo**: `{s['elo']:+.2f} ± {s['elo_err95']:.2f}` (95% CI), `nElo = {s['nelo']:+.2f}`, `LOS = {s['los']*100:.1f}%`",
         f"- **Score**: `{s['score']*100:.2f}%` over **{s['games']} games** ({s['pairs']} pairs) — `W/D/L = {s['wins']}/{s['draws']}/{s['losses']}`",
@@ -1987,8 +2123,17 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load_match_openings(path: Path, draw_adj: dict[str, int] | None) -> list[dict[str, Any]]:
-    openings = json.loads(path.read_text(encoding="utf-8"))["openings"]
+def load_match_openings(
+    path: Path, draw_adj: dict[str, int] | None, rule: str = DEFAULT_RULE
+) -> list[dict[str, Any]]:
+    eff_rule = normalize_rule(rule, context="openings rule")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_book_rule = data.get("rule")
+    if raw_book_rule is not None:
+        book_rule = normalize_rule(raw_book_rule, context=f"opening book {path.name} rule")
+        if book_rule != eff_rule:
+            raise ValueError(f"opening book {path.name} declares rule={book_rule!r}, expected {eff_rule!r}")
+    openings = data["openings"]
     if not openings:
         raise ValueError("opening book is empty")
     for opening in openings:
@@ -2002,7 +2147,7 @@ def load_match_openings(path: Path, draw_adj: dict[str, int] | None) -> list[dic
             if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in moves:
                 raise ValueError(f"illegal opening {opening['id']}: {token}")
             moves.append((x, y))
-            if is_freestyle_win(moves) or len(moves) == 225:
+            if is_rule_win(moves, eff_rule) or len(moves) == 225:
                 raise ValueError(f"terminal opening {opening['id']}")
     return openings
 
@@ -2023,10 +2168,25 @@ def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) ->
     return (expected_nnue is None) or seen_nnue
 
 
-def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_base: Path | None = None) -> list[str]:
+def gate_configuration(
+    report: dict[str, Any],
+    preset: str,
+    book: Path,
+    legacy_base: Path | None = None,
+    expected_rule: str | None = None,
+) -> list[str]:
     """Check the actual clock and resources, including runs supplied to pr-check."""
     expected = PRESETS[preset]
     errors = []
+    report_rule: str | None = None
+    try:
+        report_rule = normalize_rule(report.get("rule"), context="report rule")
+    except ValueError as exc:
+        errors.append(str(exc))
+    if expected_rule is not None:
+        exp_rule = normalize_rule(expected_rule, context="expected rule")
+        if report_rule is not None and report_rule != exp_rule:
+            errors.append(f"report rule {report_rule!r} != expected {exp_rule!r}")
     fixed_legacy = preset == "simplify" and report["mode"] == "movetime"
     if report["preset"] != preset or (not fixed_legacy and (report["mode"] != "clock" or report.get("tc") != expected["tc"])):
         errors.append("incorrect preset, mode or clock")
@@ -2040,8 +2200,8 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
         draw_adj = normalize_draw_adjudication(raw)
         if raw is not None and draw_adj not in (DEFAULT_DRAW_ADJUDICATION, LEGACY_DEFAULT_DRAW_ADJUDICATION):
             errors.append("non-standard draw adjudication")
-        if book_matches and draw_adj is not None:
-            load_match_openings(book, draw_adj)
+        if book_matches and report_rule is not None and (draw_adj is not None or report_rule != "freestyle"):
+            load_match_openings(book, draw_adj, rule=report_rule)
     except (KeyError, TypeError, ValueError) as exc:
         errors.append(str(exc))
     opts = [report[key] for key in ("base_options", "cand_options")]
@@ -2051,8 +2211,18 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
     nps = probe.get("median_nps", 0)
     if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
         errors.append("NNUE differs from the calibrated network")
-    if any(_find_non_freestyle_rule_option(o) is not None for o in opts):
-        errors.append("non-freestyle Rule option does not match freestyle adjudicator")
+    if report_rule is not None:
+        for side_key, side_opts in zip(("base_options", "cand_options"), opts):
+            try:
+                validate_options_for_rule(
+                    side_opts,
+                    report_rule,
+                    side_key,
+                    require_explicit_non_freestyle=True,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+                break
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
         if "base_supports_game_clock" not in report and legacy_base is not None:
@@ -2064,7 +2234,13 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
             errors.append("simplify movetime requires a verified clock-unsupported baseline and 250 ms per move")
         return errors
     nps_ref = REFERENCE_NPS["nnue" if report.get("nnue_sha256") else "classical"]
-    if nps <= 0 or probe.get("concurrency") != report["workers"] or report.get("reference_nps") != nps_ref:
+    probe_rule = probe.get("rule")
+    if (
+        nps <= 0
+        or probe.get("concurrency") != report["workers"]
+        or report.get("reference_nps") != nps_ref
+        or (probe_rule is not None and report_rule is not None and str(probe_rule).strip().lower() != report_rule)
+    ):
         errors.append("missing or inconsistent NPS calibration")
     else:
         actual = report.get("tc_ms") or []
@@ -2077,10 +2253,19 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
 
 def cmd_match(args: argparse.Namespace) -> int:
     preset_cfg = PRESETS[args.preset]
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
     base_bin = Path(args.base).resolve()
     cand_bin = Path(args.cand).resolve() if args.cand else base_bin
-    openings_path = Path(args.openings).resolve() if args.openings else preset_cfg["openings"]
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
+    openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule(args.preset, rule)
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+
+    raw_base_extra = parse_kv_options(args.base_opt or [])
+    raw_cand_extra = parse_kv_options(args.cand_opt or [])
+    for side, extra in (("base", raw_base_extra), ("cand", raw_cand_extra)):
+        try:
+            reject_rule_in_opts(extra, f"--{side}-opt")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
     mode = args.mode
     nodes_budget = args.nodes if args.nodes is not None else preset_cfg["nodes"]
@@ -2104,12 +2289,12 @@ def cmd_match(args: argparse.Namespace) -> int:
     if not math.isfinite(watchdog) or watchdog <= 0:
         raise ValueError("watchdog must be finite and positive")
     draw_adj = resolve_draw_adjudication(args)
-    openings = load_match_openings(openings_path, draw_adj)
+    openings = load_match_openings(openings_path, draw_adj, rule=rule)
     if mode == "clock":
         base_ms, inc_ms = parse_tc(tc_nominal)
         if not getattr(args, "no_tc_scaling", False):
-            print(f"[match] measuring base NPS with {args.workers} concurrent bench runs...", flush=True)
-            nps_probe = measure_concurrent_nps(base_bin, nnue if use_nnue else None, args.workers)
+            print(f"[match] measuring base NPS ({rule}) with {args.workers} concurrent bench runs...", flush=True)
+            nps_probe = measure_concurrent_nps(base_bin, nnue if use_nnue else None, args.workers, rule=rule)
             if reference_nps > 0:
                 tc_scale = reference_nps / max(1, nps_probe["median_nps"])
         tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
@@ -2133,17 +2318,15 @@ def cmd_match(args: argparse.Namespace) -> int:
         openings = openings[:max_pairs]
 
     common_opts: dict[str, str | int] = {"Threads": 1, "Hash": args.hash_mb}
+    if rule != "freestyle":
+        common_opts["Rule"] = rule
     if nnue is not None and not args.no_nnue:
         common_opts["NNUEFile"] = str(nnue)
-    base_opts = {**common_opts, **parse_kv_options(args.base_opt or [])}
-    cand_opts = {**common_opts, **parse_kv_options(args.cand_opt or [])}
+    base_opts = {**common_opts, **raw_base_extra}
+    cand_opts = {**common_opts, **raw_cand_extra}
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         if str(opts.get("Threads", 1)) != "1":
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
-        try:
-            validate_freestyle_rule_options(opts, f"--{side}-opt")
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
     if mode == "clock":
         probe_clock_support(base_bin, base_opts)
         if cand_bin != base_bin or cand_opts != base_opts:
@@ -2154,6 +2337,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         "schema": "momoku-sprt-match-v3",
         "git_rev": git_rev_short(),
         "preset": args.preset,
+        "rule": rule,
         "mode": mode,
         "nodes": nodes_budget,
         "movetime": movetime_ms,
@@ -2221,7 +2405,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     errors: list[str] = []
     stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
     t_start = time.monotonic()
-    print(f"[match:{args.preset}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
+    print(f"[match:{args.preset}:{rule}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
     anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=tc_ms)
     renderer = None
     last_render = -math.inf
@@ -2234,7 +2418,7 @@ def cmd_match(args: argparse.Namespace) -> int:
                 while not stopped and len(pending) < args.workers and next_idx < len(openings):
                     future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
                                          base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms,
-                                         draw_adj)
+                                         draw_adj, rule)
                     pending.append((next_idx, future))
                     next_idx += 1
                 idx, future = pending.popleft()
@@ -2359,7 +2543,14 @@ def load_match_dir(out_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]],
     return meta, pairs, final
 
 
-def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -> bool:
+def _forms_win(
+    owner: dict[tuple[int, int], int],
+    x: int,
+    y: int,
+    color: int,
+    rule: str = DEFAULT_RULE,
+) -> bool:
+    eff_rule = normalize_rule(rule)
     for dx, dy in _FIVE_DIRS:
         count = 1
         for sign in (-1, 1):
@@ -2368,20 +2559,26 @@ def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -
                 count += 1
                 xx += dx * sign
                 yy += dy * sign
-        if count >= 5:
+        if count == 5 if eff_rule == "standard" else count >= 5:
             return True
     return False
+
+
+def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -> bool:
+    return _forms_win(owner, x, y, color, "freestyle")
 
 
 def rejudge_game(
     game: dict[str, Any],
     opening_moves: list[str],
     draw_adj: dict[str, int] | None = None,
+    rule: str = DEFAULT_RULE,
 ) -> tuple[str | None, list[str]]:
     """Re-plays a recorded game from its raw move list and independently decides the result.
 
     Returns (winner, problems). The recorded `winner` field is never trusted.
     """
+    eff_rule = normalize_rule(rule, context="rejudge rule")
     problems: list[str] = []
     raw = list(game.get("moves") or [])
     if raw[: len(opening_moves)] != list(opening_moves):
@@ -2403,7 +2600,7 @@ def rejudge_game(
             return None, problems
         color = ply % 2
         owner[(x, y)] = color
-        if _forms_five(owner, x, y, color):
+        if _forms_win(owner, x, y, color, eff_rule):
             if ply < len(opening_moves):
                 problems.append(f"ply {ply + 1}: opening already contains five in a row")
             elif ply != len(raw) - 1:
@@ -2488,7 +2685,12 @@ def rejudge_game(
 
 
 def _replay_one(
-    game: dict[str, Any], cand_black: bool, meta: dict[str, Any], watchdog: float, draw_adj: dict[str, int] | None
+    game: dict[str, Any],
+    cand_black: bool,
+    meta: dict[str, Any],
+    watchdog: float,
+    draw_adj: dict[str, int] | None,
+    rule: str = DEFAULT_RULE,
 ) -> tuple[list[str], str]:
     base_bin, cand_bin = Path(meta["base"]), Path(meta["cand"])
     opening = [tuple(map(int, m.split(","))) for m in game["moves"][: game["opening_plies"]]]
@@ -2497,7 +2699,8 @@ def _replay_one(
         (meta["cand_options"], meta["base_options"]) if cand_black else (meta["base_options"], meta["cand_options"])
     )
     fresh = play_single_game(
-        opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog, draw_adj=draw_adj
+        opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog,
+        draw_adj=draw_adj, rule=rule,
     )
     return fresh["moves"], fresh["end"]
 
@@ -2515,8 +2718,8 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         checks.append({"name": name, "status": status, "detail": detail})
 
     if ordered and final:
-        # Older v3 headers omitted draw_adjudication when play continued to a full board.
-        config_keys = initial.keys() | {"draw_adjudication"}
+        # Older v3 headers omitted draw_adjudication / rule (implicitly freestyle).
+        config_keys = initial.keys() | {"draw_adjudication", "rule"}
         discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
         errors = list(meta["run_errors"])
         if not initial:
@@ -2545,25 +2748,39 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         add("scored_games", "fail", "no completed pairs")
 
     rule_errors: list[str] = []
+    parsed_rules: dict[str, str] = {}
     for source_name, payload in (("report", meta), ("match_meta", initial)):
         if not payload:
             continue
-        raw_rule = payload.get("rule")
-        if raw_rule is not None and str(raw_rule).strip().lower() != "freestyle":
-            msg = f"{source_name} rule={raw_rule!r} (freestyle adjudicator only)"
-            if msg not in rule_errors:
-                rule_errors.append(msg)
+        try:
+            parsed_rules[source_name] = normalize_rule(payload.get("rule"), context=f"{source_name} rule")
+        except ValueError as exc:
+            if str(exc) not in rule_errors:
+                rule_errors.append(str(exc))
+    if "report" in parsed_rules and "match_meta" in parsed_rules and parsed_rules["report"] != parsed_rules["match_meta"]:
+        rule_errors.append(
+            f"report rule {parsed_rules['report']!r} != match_meta rule {parsed_rules['match_meta']!r}"
+        )
+    match_rule = parsed_rules.get("match_meta") if (ordered and final and "match_meta" in parsed_rules) else parsed_rules.get("report", DEFAULT_RULE)
+    for source_name, payload in (("report", meta), ("match_meta", initial)):
+        if not payload:
+            continue
+        src_rule = parsed_rules.get(source_name, match_rule)
         for side_key in ("base_options", "cand_options"):
-            bad = _find_non_freestyle_rule_option(payload.get(side_key))
-            if bad is not None:
-                key, val = bad
-                msg = f"{source_name} {side_key} sets {key}={val!r} (freestyle adjudicator only)"
-                if msg not in rule_errors:
-                    rule_errors.append(msg)
+            try:
+                validate_options_for_rule(
+                    payload.get(side_key),
+                    src_rule,
+                    f"{source_name} {side_key}",
+                    require_explicit_non_freestyle=True,
+                )
+            except ValueError as exc:
+                if str(exc) not in rule_errors:
+                    rule_errors.append(str(exc))
     add(
         "rule_adjudicator",
         "fail" if rule_errors else "pass",
-        "; ".join(rule_errors) or "options match freestyle adjudicator",
+        "; ".join(rule_errors) or f"options match {match_rule} adjudicator",
     )
 
     # 1. Integrity of the raw log against the frozen summary
@@ -2604,17 +2821,33 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
     # 3. Opening provenance: the seeded schedule must reproduce every logged opening (no cherry-picking)
     book_path = Path(meta["openings"]) if meta.get("openings") else None
     if book_path and not book_path.exists():
-        for public in (DEFAULT_STC_OPENINGS, DEFAULT_LTC_OPENINGS):
+        for public in (
+            DEFAULT_STC_OPENINGS,
+            DEFAULT_LTC_OPENINGS,
+            DEFAULT_STANDARD_STC_OPENINGS,
+            DEFAULT_STANDARD_LTC_OPENINGS,
+        ):
             if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
                 book_path = public
                 break
     schedule: list[dict[str, Any]] | None = None
+    schedule_errors: list[str] = []
     if book_path and book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256"):
-        book_openings = list(json.loads(book_path.read_text(encoding="utf-8"))["openings"])
+        book_data = json.loads(book_path.read_text(encoding="utf-8"))
+        raw_book_rule = book_data.get("rule")
+        if raw_book_rule is not None:
+            try:
+                book_rule = normalize_rule(raw_book_rule, context=f"opening book {book_path.name} rule")
+                if book_rule != match_rule:
+                    schedule_errors.append(
+                        f"opening book {book_path.name} declares rule={book_rule!r} != match rule {match_rule!r}"
+                    )
+            except ValueError as exc:
+                schedule_errors.append(str(exc))
+        book_openings = list(book_data["openings"])
         random.Random(meta["seed"]).shuffle(book_openings)
         schedule = book_openings
     seen_idx: set[int] = set()
-    schedule_errors: list[str] = []
     for pr in pairs:
         idx = pr["pair_idx"]
         if idx in seen_idx:
@@ -2679,7 +2912,7 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
         pts: list[int] = []
         for key, cand_color in (("game_cand_black", "black"), ("game_cand_white", "white")):
             game = pr[key]
-            winner, problems = rejudge_game(game, pr["opening_moves"], draw_adj=draw_adj)
+            winner, problems = rejudge_game(game, pr["opening_moves"], draw_adj=draw_adj, rule=match_rule)
             if winner is None and len(game["moves"]) == len(pr["opening_moves"]):
                 problems.append("scored draw without an engine move after the opening")
             game_errors.extend(f"pair {pr['pair_idx']} {key}: {p}" for p in problems)
@@ -2818,7 +3051,16 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
             sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
             mismatches: list[str] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
-                futs = {pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj): (pr, cb, g) for pr, cb, g in sample}
+                if match_rule == "freestyle":
+                    futs = {
+                        pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj): (pr, cb, g)
+                        for pr, cb, g in sample
+                    }
+                else:
+                    futs = {
+                        pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj, rule=match_rule): (pr, cb, g)
+                        for pr, cb, g in sample
+                    }
                 for fut in concurrent.futures.as_completed(futs):
                     pr, cb, g = futs[fut]
                     label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
@@ -2983,9 +3225,12 @@ def cmd_render_report(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def query_tuneparams(binary: Path) -> list[dict[str, Any]]:
+def query_tuneparams(binary: Path, rule: str = DEFAULT_RULE) -> list[dict[str, Any]]:
+    eff_rule = normalize_rule(rule, context="tuneparams rule")
     eng = UciEngine(binary, timeout=15.0)
     try:
+        if eff_rule != "freestyle":
+            eng.configure({"Rule": eff_rule})
         eng.send("tuneparams")
         line = eng._lines.get(timeout=5.0)[0]
         assert line is not None
@@ -3005,17 +3250,21 @@ def check_disjoint_openings(openings: list[dict[str, Any]], other: Path) -> None
 
 def cmd_spsa(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
-    openings_path = Path(args.openings).resolve() if args.openings else DEFAULT_STC_OPENINGS
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+    openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule("stc", rule)
     draw_adj = resolve_draw_adjudication(args)
-    openings = load_match_openings(openings_path, draw_adj)
+    openings = load_match_openings(openings_path, draw_adj, rule=rule)
 
-    for held_out in (DEFAULT_LTC_OPENINGS, find_private_openings()):
-        if held_out:
+    held_out_books = [DEFAULT_LTC_OPENINGS, DEFAULT_STANDARD_LTC_OPENINGS, find_private_openings(rule)]
+    for held_out in held_out_books:
+        if held_out and held_out.is_file():
             check_disjoint_openings(openings, held_out)
     if min(args.iterations, args.pairs_per_iter, args.workers) < 1:
         raise ValueError("SPSA requires positive iterations, pairs and workers")
-    all_params = query_tuneparams(engine_bin)
+    fixed_opts = parse_kv_options(args.fixed_opt or [])
+    reject_rule_in_opts(fixed_opts, "SPSA --fixed-opt")
+    all_params = query_tuneparams(engine_bin, rule=rule)
     by_name = {p["name"]: p for p in all_params}
 
     if args.params:
@@ -3032,14 +3281,14 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     else:
         tuned_defs = [p for p in all_params if p["category"] in ("pruning", "ordering")]
 
-    fixed_opts = parse_kv_options(args.fixed_opt or [])
     common_opts: dict[str, str | int] = {"Threads": 1, "Hash": args.hash_mb}
+    if rule != "freestyle":
+        common_opts["Rule"] = rule
     if nnue is not None and not args.no_nnue:
         common_opts["NNUEFile"] = str(nnue)
     common_opts.update(fixed_opts)
     if str(common_opts["Threads"]) != "1":
         raise ValueError("SPSA requires Threads=1")
-    validate_freestyle_rule_options(common_opts, "SPSA --fixed-opt")
 
     theta = {p["name"]: float(fixed_opts.get(p["name"], p["default"])) for p in tuned_defs}
     out_dir = Path(args.output).resolve()
@@ -3052,7 +3301,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     gamma_exp = 0.101
 
     print(
-        f"[spsa] tuning {len(tuned_defs)} params over {args.iterations} iters "
+        f"[spsa:{rule}] tuning {len(tuned_defs)} params over {args.iterations} iters "
         f"({args.pairs_per_iter} pairs/iter, mode={args.mode}, budget={args.nodes if args.mode == 'nodes' else f'{args.movetime}ms'})",
         flush=True,
     )
@@ -3096,6 +3345,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                         args.watchdog,
                         None,
                         draw_adj,
+                        rule,
                     )
                     for idx, op in enumerate(batch_openings)
                 ]
@@ -3144,7 +3394,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         interpreter = "& " + interpreter
     validate_cmd = (
         f"{interpreter} {quote_path(Path(__file__).resolve())} match --preset ltc --mode clock "
-        f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)} {opt_flags}"
+        + (f"--rule {rule} " if rule != "freestyle" else "")
+        + f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)} {opt_flags}"
     )
     if nnue and not args.no_nnue:
         validate_cmd += f" --nnue {quote_path(nnue)}"
@@ -3156,6 +3407,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     summary = {
         "schema": "momoku-spsa-v1",
         "git_rev": git_rev_short(),
+        "rule": rule,
         "engine": str(engine_bin),
         "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
         "iterations": args.iterations,
@@ -3177,13 +3429,20 @@ def cmd_spsa(args: argparse.Namespace) -> int:
 
 def cmd_make_private_book(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
-    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue())
-    out_path = Path(args.output).resolve()
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
+    nnue = Path(args.nnue).resolve() if args.nnue else (None if getattr(args, "no_nnue", False) else find_default_nnue(rule))
+    default_out = DEFAULT_PRIVATE_OPENINGS if rule == "freestyle" else DEFAULT_STANDARD_PRIVATE_OPENINGS
+    out_path = Path(args.output).resolve() if args.output else default_out.resolve()
     if REPO_ROOT in out_path.parents:
         raise ValueError(f"Private blind book must live OUTSIDE the git repo (got {out_path})")
 
     seen: set[Any] = set()
-    for pub in (DEFAULT_STC_OPENINGS, DEFAULT_LTC_OPENINGS):
+    for pub in (
+        DEFAULT_STC_OPENINGS,
+        DEFAULT_LTC_OPENINGS,
+        DEFAULT_STANDARD_STC_OPENINGS,
+        DEFAULT_STANDARD_LTC_OPENINGS,
+    ):
         if pub.is_file():
             data = json.loads(pub.read_text(encoding="utf-8"))
             for item in data["openings"]:
@@ -3215,7 +3474,7 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
                     moves.append((nx, ny))
                     used.add((nx, ny))
                     break
-        if len(moves) != ply:
+        if len(moves) != ply or is_rule_win(moves, rule):
             continue
         key = d4_canonical_key(moves)
         if key in cand_keys:
@@ -3227,6 +3486,8 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
         eng = UciEngine(engine_bin, timeout=60.0)
         try:
             opts: dict[str, str | int] = {"Threads": 1, "Hash": 16}
+            if rule != "freestyle":
+                opts["Rule"] = rule
             if nnue is not None:
                 opts["NNUEFile"] = str(nnue)
             eng.configure(opts)
@@ -3276,9 +3537,9 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
     payload = {
         "schema": "momoku-opening-book-v1",
         "board_size": 15,
-        "rule": "freestyle",
+        "rule": rule,
         "coordinate_system": "gomocup-zero-based",
-        "description": "Maintainer-only private blind-test opening book (D4-disjoint from public STC and LTC books).",
+        "description": f"Maintainer-only private blind-test {rule} opening book (D4-disjoint from public STC and LTC books).",
         "count": len(items),
         "openings": items,
     }
@@ -3447,16 +3708,23 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     if not args.pr and not args.cand_ref and not (args.base_bin and args.cand_bin):
         raise ValueError("Provide --pr <NUM>, --cand-ref <REF>, or both --base-bin and --cand-bin")
 
-    nnue = None if args.no_nnue else (Path(args.nnue).resolve() if args.nnue else find_default_nnue())
+    rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
+    nnue = None if args.no_nnue else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
     if nnue is not None and not nnue.is_file():
         raise FileNotFoundError(f"NNUE weight: {nnue}")
-    private_book = Path(args.openings).resolve() if args.openings else find_private_openings()
-    book_used = private_book if private_book else DEFAULT_LTC_OPENINGS
+    private_book = Path(args.openings).resolve() if args.openings else find_private_openings(rule)
+    book_used = private_book if private_book else default_openings_for_rule("ltc", rule)
     book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
     if private_book:
-        blind = json.loads(private_book.read_text(encoding="utf-8"))["openings"]
-        for public in (DEFAULT_STC_OPENINGS, DEFAULT_LTC_OPENINGS):
-            check_disjoint_openings(blind, public)
+        blind = load_match_openings(private_book, None, rule=rule)
+        for public in (
+            DEFAULT_STC_OPENINGS,
+            DEFAULT_LTC_OPENINGS,
+            DEFAULT_STANDARD_STC_OPENINGS,
+            DEFAULT_STANDARD_LTC_OPENINGS,
+        ):
+            if public.is_file():
+                check_disjoint_openings(blind, public)
 
     out_dir = Path(args.output).resolve() if args.output else Path(tempfile.mkdtemp(prefix="momoku-review-"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3541,6 +3809,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         ab_args = argparse.Namespace(
             base=str(base_bin),
             cand=str(cand_bin),
+            rule=rule,
             rounds=args.bench_rounds,
             depth=args.bench_depth,
             nodes=None,
@@ -3559,6 +3828,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 base=str(base_bin),
                 cand=str(cand_bin),
                 preset=args.preset_match,
+                rule=rule,
                 mode=args.mode,
                 nodes=args.nodes,
                 movetime=args.movetime,
@@ -3598,7 +3868,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
 
         verdict, reason = evaluate_review_verdict(guardrail_errors, bench_ab, match_report)
         if match_report and verdict == "APPROVE_SPRT_PASS":
-            issues = gate_configuration(match_report, args.preset_match, book_used)
+            issues = gate_configuration(match_report, args.preset_match, book_used, expected_rule=rule)
             if not private_book or args.preset_match not in ("ltc", "simplify"):
                 issues.append("authoritative review requires a private LTC or simplify gate")
             if issues:
@@ -3697,6 +3967,11 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
                          base_commit: str, cand_commit: str, performance_gate: bool,
                          isa_comparison: list[str] | None = None) -> list[str]:
     errors = []
+    ab_rule: str | None = None
+    try:
+        ab_rule = normalize_rule(ab.get("rule"), context="bench-ab rule")
+    except ValueError as exc:
+        errors.append(str(exc))
     weight = ab.get("nnue_sha256")
     hash_pattern = r"[0-9a-f]{64}"
     if ("nnue_sha256" not in ab or bool(ab.get("nnue")) != (weight is not None)
@@ -3707,6 +3982,13 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         derived = summarize_bench_pairs(ab.get("samples"))
     except (KeyError, TypeError, ValueError) as exc:
         return errors + [f"insufficient bench evidence: {exc}"]
+    if ab_rule is not None:
+        for i, sample in enumerate(ab["samples"], 1):
+            for side in ("base", "cand"):
+                s_rule = sample[side].get("rule")
+                if s_rule is not None and str(s_rule).strip().lower() != ab_rule:
+                    errors.append(f"{side} round {i}: rule {s_rule!r} differs from bench-ab rule {ab_rule!r}")
+                    break
     isa_names = NNUE_ISA_NAMES
     for side, record, commit in (("base", base, base_commit), ("cand", cand, cand_commit)):
         if not record:
@@ -3838,8 +4120,15 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 violations.append(f"{label}: candidate differs from verified binary")
             if args.bench_ab_report and any(mr.get(k) != ab.get(k) for k in ("base_sha256", "cand_sha256")):
                 violations.append(f"{label}: match binaries differ from bench")
+            if args.bench_ab_report and str(mr.get("rule") or DEFAULT_RULE).strip().lower() != str(ab.get("rule") or DEFAULT_RULE).strip().lower():
+                violations.append(f"{label}: match rule differs from bench-ab")
             preset = "simplify" if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify" else label.lower()
-            issues = gate_configuration(mr, preset, PRESETS[preset]["openings"], args.legacy_clock_base)
+            try:
+                mr_rule = normalize_rule(mr.get("rule"), context=f"{label} rule")
+                expected_book = default_openings_for_rule(preset, mr_rule)
+                issues = gate_configuration(mr, preset, expected_book, args.legacy_clock_base, expected_rule=mr_rule)
+            except (ValueError, FileNotFoundError) as exc:
+                issues = [str(exc)]
             if mr["sprt"]["status"] != "H1_ACCEPTED":
                 issues.append("SPRT did not pass")
             violations.extend(f"{label}: {issue}" for issue in issues)
@@ -3862,6 +4151,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
         for key in ("base_sha256", "cand_sha256", "base_bridge_sha256", "cand_bridge_sha256", "nnue_sha256", "base_options", "cand_options"):
             if stage_reports[0].get(key) != stage_reports[1].get(key):
                 violations.append(f"STC and LTC disagree on {key}")
+        if str(stage_reports[0].get("rule") or DEFAULT_RULE).strip().lower() != str(stage_reports[1].get("rule") or DEFAULT_RULE).strip().lower():
+            violations.append("STC and LTC disagree on rule")
 
     body = "\n".join(sections) + "\n"
     if args.output:
@@ -3903,6 +4194,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pb = sub.add_parser("bench", help="Run Stockfish-style deterministic builtin bench")
     pb.add_argument("--engine", required=True)
+    pb.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pb.add_argument("--depth", type=int, default=12)
     pb.add_argument("--nodes", type=int, default=None)
     pb.add_argument("--nnue", default=None)
@@ -3912,6 +4204,7 @@ def build_parser() -> argparse.ArgumentParser:
     pab = sub.add_parser("bench-ab", help="Alternating paired A/B NPS benchmark")
     pab.add_argument("--base", required=True)
     pab.add_argument("--cand", required=True)
+    pab.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pab.add_argument("--rounds", type=int, default=9)
     pab.add_argument("--depth", type=int, default=14)
     pab.add_argument("--nodes", type=int, default=None)
@@ -3924,6 +4217,7 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--base", required=True, help="Baseline engine binary")
     pm.add_argument("--cand", default=None, help="Candidate engine binary (defaults to --base for option-only tests)")
     pm.add_argument("--preset", choices=sorted(PRESETS.keys()), default="stc")
+    pm.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle or standard)")
     pm.add_argument(
         "--mode",
         choices=("clock", "nodes", "movetime"),
@@ -4022,6 +4316,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("spsa", help="Run SPSA parameter tuning on STC opening book")
     ps.add_argument("--engine", required=True)
+    ps.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle or standard)")
     ps.add_argument("--nnue", default=None)
     ps.add_argument("--no-nnue", action="store_true")
     ps.add_argument("--openings", default=None)
@@ -4062,8 +4357,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     pmb = sub.add_parser("make-private-book", help="Generate maintainer-only private blind-test opening book outside repo")
     pmb.add_argument("--engine", required=True)
+    pmb.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pmb.add_argument("--nnue", default=None)
-    pmb.add_argument("--output", default=str(DEFAULT_PRIVATE_OPENINGS))
+    pmb.add_argument("--no-nnue", action="store_true")
+    pmb.add_argument("--output", default=None)
     pmb.add_argument("--count", type=int, default=256)
     pmb.add_argument("--pool-size", type=int, default=12000)
     pmb.add_argument("--screen-nodes", type=int, default=4000)
@@ -4080,6 +4377,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--cand-bin", default=None, help="Prebuilt candidate binary (skips worktree build)")
     pr.add_argument("--preset", default=None, help="CMake build preset (default: linux-nnue-avx2 / nnue-avx2)")
     pr.add_argument("--preset-match", choices=sorted(PRESETS.keys()), default="ltc")
+    pr.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pr.add_argument("--mode", choices=("clock", "nodes", "movetime"), default="clock")
     pr.add_argument("--nodes", type=int, default=None)
     pr.add_argument("--movetime", type=int, default=None)
