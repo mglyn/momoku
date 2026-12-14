@@ -46,11 +46,25 @@ int main(int argc, char** argv) {
 		int depthLimit = 12;
 		size_t nodesPerPos = 0;
 		std::string nnuePath;
+		std::string nnueBlackPath;
+		std::string nnueWhitePath;
 		Rule rule = Rule::Freestyle;
 		for (int i = 2; i < argc; ++i) {
 			std::string_view arg(argv[i]);
 			if (arg == "--nnue" && i + 1 < argc) {
 				nnuePath = argv[++i];
+			} else if (arg == "--nnue-black") {
+				if (i + 1 >= argc) {
+					std::cerr << "bench: missing value for --nnue-black\n";
+					return 1;
+				}
+				nnueBlackPath = argv[++i];
+			} else if (arg == "--nnue-white") {
+				if (i + 1 >= argc) {
+					std::cerr << "bench: missing value for --nnue-white\n";
+					return 1;
+				}
+				nnueWhitePath = argv[++i];
 			} else if (arg == "--rule" && i + 1 < argc) {
 				auto parsed = parseRule(argv[++i]);
 				if (!parsed) {
@@ -73,7 +87,8 @@ int main(int argc, char** argv) {
 				nnuePath = std::string(arg);
 			}
 		}
-		return UciSession::run_builtin_bench(nullptr, depthLimit, nodesPerPos, nnuePath, rule);
+		return UciSession::run_builtin_bench(nullptr, depthLimit, nodesPerPos, nnuePath, rule, nnueBlackPath,
+											 nnueWhitePath);
 	}
 
 	UciSession session([](const std::string& line) { sync_cout << line << sync_endl; });

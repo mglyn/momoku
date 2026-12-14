@@ -37,7 +37,7 @@ def check(engine, weight=None):
                     break
             else:
                 raise AssertionError("EOF waiting for b'uciok'")
-            if "option name Rule type combo default freestyle var freestyle var standard" not in uci_lines:
+            if "option name Rule type combo default freestyle var freestyle var standard var renju" not in uci_lines:
                 raise AssertionError(f"missing Rule combo option in uci output: {uci_lines!r}")
             if "option name NNUEBlackFile type string default <internal>" not in uci_lines:
                 raise AssertionError(f"missing NNUEBlackFile option in uci output: {uci_lines!r}")
@@ -56,12 +56,26 @@ def check(engine, weight=None):
             if receive(b"bestmove ").strip() != b"bestmove 7,10":
                 raise AssertionError("Standard rule must play exact-5 (7,10) over 6-in-a-row overline (8,7)")
 
+            # Renju rule tactical smoke: Black picks exact-5 (7,10) over forbidden overline (8,7),
+            # while White wins with 6-in-a-row overline (8,7).
+            send("setoption name Rule value renju")
+            send("isready")
+            receive(b"readyok")
+            send("position startpos moves 5,7 7,5 6,7 0,1 7,7 0,3 9,7 14,0 10,7 14,2 7,6 14,4 7,8 0,6 7,9 0,8")
+            send("go depth 4")
+            if receive(b"bestmove ").strip() != b"bestmove 7,10":
+                raise AssertionError("Renju Black must play exact-5 (7,10) over forbidden overline (8,7)")
+            send("position startpos moves 0,0 5,7 0,2 6,7 0,4 7,7 0,6 9,7 0,8 10,7 14,0")
+            send("go depth 4")
+            if receive(b"bestmove ").strip() != b"bestmove 8,7":
+                raise AssertionError("Renju White must win with 6-in-a-row overline (8,7)")
+
             send("setoption name Rule value freestyle")
             send("isready")
             receive(b"readyok")
 
-            # Unimplemented rules must report an error diagnostic without corrupting the session.
-            send("setoption name Rule value renju")
+            # Unknown rules must report an error diagnostic without corrupting the session.
+            send("setoption name Rule value caro")
             send("isready")
             seen_rule_error = False
             for line in iter(proc.stdout.readline, b""):
@@ -70,7 +84,7 @@ def check(engine, weight=None):
                 elif line.startswith(b"readyok"):
                     break
             if not seen_rule_error:
-                raise AssertionError("expected diagnostic info string for unimplemented Rule=renju")
+                raise AssertionError("expected diagnostic info string for unknown Rule=caro")
 
             if weight:
                 send("setoption name NNUEHugePages value off")

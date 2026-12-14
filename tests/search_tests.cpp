@@ -2366,8 +2366,8 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 		  "Freestyle profile must be implemented, symmetric, and keep zobristSalt == 0 for NFC");
 	check(st.implemented && st.symmetricWeights && st.zobristSalt != 0ULL,
 		  "Standard profile must be implemented, symmetric, and have non-zero zobristSalt");
-	check(!rj.implemented && !rj.symmetricWeights && rj.zobristSalt != 0ULL && rj.zobristSalt != st.zobristSalt,
-		  "Renju profile must be asymmetric with distinct non-zero zobristSalt");
+	check(rj.implemented && !rj.symmetricWeights && rj.zobristSalt != 0ULL && rj.zobristSalt != st.zobristSalt,
+		  "Renju profile must be implemented, asymmetric, and have distinct non-zero zobristSalt");
 
 	// Parameter layering: non-overridden params inherit profile defaults; explicit overrides stick.
 	RuleProfile custom = rj;
@@ -2399,9 +2399,9 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(engine.set_rule(Rule::Standard, error) && error.empty(), "setting Standard rule must succeed");
 	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
 		  "switching to Standard must preserve explicit parameter overrides");
-	check(!engine.set_rule(Rule::Renju, error) && !error.empty(), "unimplemented Renju rule must fail cleanly");
-	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
-		  "rejected rule change must preserve active Standard rule and parameter overrides");
+	check(engine.set_rule(Rule::Renju, error) && error.empty(), "setting Renju rule must succeed");
+	check(engine.rule() == Rule::Renju && engine.get_options()["RazorBase"] == 77,
+		  "switching to Renju must preserve explicit parameter overrides");
 	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "switching back to Freestyle must succeed");
 	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
 		  "switching back to Freestyle must preserve explicit parameter overrides");
@@ -2608,6 +2608,79 @@ void test_standard_exact_five_search_tactics(SearchHarness& harness) {
 	}
 }
 
+void test_renju_search_tactics(SearchHarness& harness) {
+	Engine& engine = harness.raw_engine();
+	std::string error;
+	struct RuleResetGuard {
+		Engine& eng;
+		~RuleResetGuard() {
+			std::string err;
+			eng.set_rule(Rule::Freestyle, err);
+		}
+	} resetGuard{engine};
+
+	check(engine.set_rule(Rule::Renju, error) && error.empty(), error);
+
+	// 1. Black must choose legal exact-5 win (7,10) over forbidden 6-in-a-row overline (8,7).
+	{
+		const std::vector<Square> seq{
+			Square(5, 7), Square(7, 5),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 3),
+			Square(9, 7), Square(14, 0), Square(10, 7), Square(14, 2), Square(7, 6), Square(14, 4),
+			Square(7, 8), Square(0, 6),	 Square(7, 9),	Square(0, 8),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(7, 10) && is_win(res.score),
+			  "Renju Black must pick exact-5 win (7,10) over forbidden overline (8,7), got " +
+				  square_name(res.bestMove));
+	}
+
+	// 2. White wins immediately with a 6-in-a-row overline at (8,7) (asymmetric Renju rule).
+	{
+		const std::vector<Square> seq{
+			Square(0, 0), Square(5, 7), Square(0, 2), Square(6, 7),	 Square(0, 4),	Square(7, 7),
+			Square(0, 6), Square(9, 7), Square(0, 8), Square(10, 7), Square(14, 0),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(8, 7) && is_win(res.score),
+			  "Renju White must win immediately with 6-in-a-row overline at (8,7), got " + square_name(res.bestMove));
+	}
+
+	// 3. Black exact-5 overrides simultaneous overline at (8,7) and wins immediately
+	// (with White blocking (8,2) so (8,7) is the unique exact-5 square).
+	{
+		const std::vector<Square> seq{
+			Square(5, 7), Square(8, 2),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 2),
+			Square(9, 7), Square(0, 3),	 Square(10, 7), Square(0, 4),  Square(8, 3), Square(14, 0),
+			Square(8, 4), Square(14, 1), Square(8, 5),	Square(14, 2), Square(8, 6), Square(14, 3),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(8, 7) && is_win(res.score),
+			  "Renju Black exact-5 must override overline and win at (8,7), got " + square_name(res.bestMove));
+	}
+
+	// 4. White T5 at a Black-forbidden square (7,7) is an unstoppable win for White,
+	// and Black at root still plays a legal non-forbidden move (never `none` or forbidden (7,7)).
+	{
+		// Black has double-three at (7,7): (5,7),(6,7) and (7,5),(7,6).
+		// White plays four-in-a-row along main diagonal ending at (7,7): (8,8),(9,9),(10,10),(11,11).
+		const std::vector<Square> seq{
+			Square(5, 7), Square(8, 8),	  Square(6, 7), Square(9, 9),
+			Square(7, 5), Square(10, 10), Square(7, 6), Square(11, 11),
+		};
+		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
+		for (Square sq : seq)
+			pos.make_move(sq);
+		check(pos.side_to_move() == P1 && pos.type(P2, Square(7, 7)) == T5 && pos.isForbidden(Square(7, 7)),
+			  "fixture must leave White T5 on Black-forbidden square (7,7)");
+
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove != Square::NONE && res.bestMove != Square(7, 7) && pos.isLegalMove(res.bestMove),
+			  "Renju Black faced with forbidden T5 block must play a legal non-forbidden move, got " +
+				  square_name(res.bestMove));
+		check(is_loss(res.score), "Renju Black unable to block White T5 must evaluate as a proven loss");
+	}
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2639,6 +2712,7 @@ int main(int argc, char** argv) {
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("rule_profile_and_param_overrides", [&] { test_rule_profile_and_param_overrides(harness); });
 		run_test("standard_exact_five_search_tactics", [&] { test_standard_exact_five_search_tactics(harness); });
+		run_test("renju_search_tactics", [&] { test_renju_search_tactics(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);

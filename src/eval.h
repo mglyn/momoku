@@ -33,8 +33,8 @@ namespace Eval {
 constexpr int HALF_LINE_LEN = 4;
 constexpr int LINE_CODE_NB = 1 << (4 * HALF_LINE_LEN);
 
-// 11-cell (±5) dense half-line tables shared by exact-5 rules (Standard, and
-// future Renju). Each 5-cell half-line has at most one contiguous visible run
+// 11-cell (±5) dense half-line tables shared by exact-5 rules (Standard and
+// Renju). Each 5-cell half-line has at most one contiguous visible run
 // of Empty/P1/P2 before the board edge, yielding (3^6 - 1)/2 = 364 valid states
 // and 364^2 = 132,496 full-line entries (~129 KiB, L2-resident).
 constexpr int HALF_LINE_LEN_11 = 5;
@@ -183,13 +183,18 @@ static_assert(sizeof(CombEntry) == sizeof(uint16_t));
 
 alignas(64) extern LinePatternPair LINE_TABLE[LINE_CODE_NB];
 alignas(64) extern LinePatternPair LINE_TABLE_STANDARD[LINE_CODE_11_NB];
+alignas(64) extern LinePatternPair LINE_TABLE_RENJU[LINE_CODE_11_NB];
 alignas(64) extern CombEntry COMB_TABLE[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
+alignas(64) extern CombEntry COMB_TABLE_RENJU_BLACK[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
 alignas(64) extern std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
 alignas(64) extern std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
 
 LinePatternPair decodeLine(uint64_t code);
 inline LinePatternPair decodeLineStandard(uint64_t code) {
 	return LINE_TABLE_STANDARD[denseLineIndex11(code)];
+}
+inline LinePatternPair decodeLineRenju(uint64_t code) {
+	return LINE_TABLE_RENJU[denseLineIndex11(code)];
 }
 
 // Return an eight-neighbour mask (-4..-1,+1..+4) of defender stones that
@@ -198,6 +203,8 @@ inline LinePatternPair decodeLineStandard(uint64_t code) {
 uint8_t lineDefenceMask(uint64_t code, Piece attacker);
 // Exact-5 Standard rule equivalent indexed by a raw eleven-cell window (-5..+5).
 uint8_t lineDefenceMaskStandard(uint64_t code, Piece attacker);
+// Renju rule equivalent indexed by a raw eleven-cell window (-5..+5).
+uint8_t lineDefenceMaskRenju(uint64_t code, Piece attacker);
 
 inline CombEntry combine(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
 	return COMB_TABLE[a][b][c][d];
@@ -205,6 +212,14 @@ inline CombEntry combine(LinePattern a, LinePattern b, LinePattern c, LinePatter
 
 inline const CombEntry* combineRow(LinePattern a, LinePattern b, LinePattern c) {
 	return COMB_TABLE[a][b][c];
+}
+
+inline CombEntry combineRenjuBlack(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
+	return COMB_TABLE_RENJU_BLACK[a][b][c][d];
+}
+
+inline const CombEntry* combineRowRenjuBlack(LinePattern a, LinePattern b, LinePattern c) {
+	return COMB_TABLE_RENJU_BLACK[a][b][c];
 }
 
 inline Weight emptyPointWeight(CombIndex index) {
