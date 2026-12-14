@@ -133,7 +133,7 @@ class Position {
 
 	StateInfo* _st;
 
-	struct RenjuBlackProbe;
+	struct RenjuStoneProbe;
 	template <Rule R> void initUnits();
 	template <Rule R, bool MaintainClassicalEval> void make_move_impl(Square sq);
 
@@ -245,9 +245,10 @@ class Position {
 		return false;
 	}
 	// Validate that a Renju Black T4H3 square `attack` produces a genuine (non-forbidden)
-	// open-four follow-up along `f3Dir`, and collect up to two opposite-side extra defence
-	// squares when one end of `defenceMask` is forbidden for Black.
-	bool validateRenjuBlackT4H3(Square attack, int f3Dir, uint8_t defenceMask, Square extraOut[2],
+	// open-four follow-up along `f3Dir` after simulating White's forced reply at `b4Square`
+	// (when non-NONE), and collect up to two opposite-side extra defence squares when one
+	// end of `defenceMask` is forbidden for Black.
+	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[2],
 								int& extraCount) const;
 	void make_move(Square sq);
 	void undo();

@@ -54,13 +54,13 @@ int main(int argc, char** argv) {
 			if (arg == "--nnue" && i + 1 < argc) {
 				nnuePath = argv[++i];
 			} else if (arg == "--nnue-black") {
-				if (i + 1 >= argc) {
+				if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
 					std::cerr << "bench: missing value for --nnue-black\n";
 					return 1;
 				}
 				nnueBlackPath = argv[++i];
 			} else if (arg == "--nnue-white") {
-				if (i + 1 >= argc) {
+				if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
 					std::cerr << "bench: missing value for --nnue-white\n";
 					return 1;
 				}

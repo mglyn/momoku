@@ -25,6 +25,23 @@
 
 #include <cmath>
 
+static bool hasNoRenjuBlackLegalMove(const Position& pos) {
+	if (pos.rule() != Rule::Renju || pos.side_to_move() != P1)
+		return false;
+	const int sz = pos.gameSize();
+	const int remaining = sz * sz - pos.cntMove();
+	if (remaining <= 0 || pos.st().cntT[Forbid][P1] < remaining)
+		return false;
+	for (int x = 0; x < sz; ++x) {
+		for (int y = 0; y < sz; ++y) {
+			const Square sq(x, y);
+			if (pos[sq] == Empty && !pos.isForbidden(sq))
+				return false;
+		}
+	}
+	return true;
+}
+
 static int checkMate(const Stack* ss, const Position& pos) {
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
@@ -34,6 +51,9 @@ static int checkMate(const Stack* ss, const Position& pos) {
 
 	if (st.cntT[T5][us])
 		return mate_in(ss->ply);
+
+	if (hasNoRenjuBlackLegalMove(pos))
+		return mated_in(ss->ply);
 
 	int op5 = st.cntT[T5][op];
 	if (op5) {
@@ -924,6 +944,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	Piece us = pos.side_to_move(), op = ~us;
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + st.cntT[TH4][op];
+	const bool renjuWhiteZugzwangWin = pos.rule() == Rule::Renju && us == P2 &&
+									   (pos.gameSize() * pos.gameSize() - pos.cntMove()) <= st.cntT[Forbid][P1] + 1;
 	bestValue = -VALUE_INFINITE;
 	// A null-window probe can return before visiting children. Never retain a
 	// previous sibling's PV in this reusable stack frame.
@@ -956,11 +978,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 			return VALUE_DRAW;
 
 		// Step 3. Mate distance pruning. checkMate() already handled immediate T5 wins
-		// at ss->ply, so the fastest remaining win is mate_in(ss->ply + 2). If alpha is
-		// already at least as good because a shorter mate was found upward in the tree,
-		// prune immediately.
+		// at ss->ply, so normally the fastest remaining win is mate_in(ss->ply + 2).
+		// Under Rule::Renju, White can also win in 1 ply by leaving Black with zero
+		// legal moves (mated_in(ss->ply + 1) at the child => mate_in(ss->ply + 1)).
+		const int minWinOffset = (pos.rule() == Rule::Renju && us == P2) ? 1 : 2;
 		alpha = std::max(mated_in(ss->ply), alpha);
-		beta = std::min(mate_in(ss->ply + 2), beta);
+		beta = std::min(mate_in(ss->ply + minWinOffset), beta);
 		if (alpha >= beta) {
 			return alpha;
 		}
@@ -1042,8 +1065,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
 		const int razorMargin =
 			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
-		if (nnuePruning != 2 && !opT && !st.cntT[T4H3][op] && !PvNode && depth < maxRazorDepth && !is_win(alpha) &&
-			eval + razorMargin < alpha) {
+		if (nnuePruning != 2 && !opT && !st.cntT[T4H3][op] && !renjuWhiteZugzwangWin && !PvNode &&
+			depth < maxRazorDepth && !is_win(alpha) && eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
@@ -1059,16 +1082,16 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
-		if (nnuePruning != 2 && !PvNode && !opT && !st.cntT[T4H3][op] && !ss->ttPv && !contB4 && depth < maxFutDepth &&
-			!is_loss(beta) && !is_win(eval) && eval - futMargin >= beta) {
+		if (nnuePruning != 2 && !PvNode && !opT && !st.cntT[T4H3][op] && !renjuWhiteZugzwangWin && !ss->ttPv &&
+			!contB4 && depth < maxFutDepth && !is_loss(beta) && !is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
 	}
 
 	// Step 9. Internal iterative reductions
 	// For PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
-	if (nnuePruning != 2 && params.iirReduction > 0 && (PvNode || (cutNode && depth >= params.iirCutDepth)) &&
-		!ttData.move) {
+	if (nnuePruning != 2 && !renjuWhiteZugzwangWin && params.iirReduction > 0 &&
+		(PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
 		depth -= params.iirReduction;
 		// Use qsearch if depth <= 0
 		if (depth <= 0)
@@ -1095,7 +1118,7 @@ moves_loop:
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
-	const bool canPruneLoop = !rootNode && nnuePruning != 2;
+	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !renjuWhiteZugzwangWin;
 
 	while (true) {
 		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
@@ -1444,9 +1467,11 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	if (ss->ply >= MAX_PLY)
 		return staticEval(pos, params);
 
-	// mate distance pruning (checkMate already handled immediate T5 at ss->ply)
+	// mate distance pruning (checkMate already handled immediate T5 at ss->ply;
+	// Renju White can still win in 1 ply by leaving Black with zero legal moves)
+	const int minWinOffset = (pos.rule() == Rule::Renju && us == P2) ? 1 : 2;
 	alpha = std::max(mated_in(ss->ply), alpha);
-	beta = std::min(mate_in(ss->ply + 2), beta);
+	beta = std::min(mate_in(ss->ply + minWinOffset), beta);
 	if (alpha >= beta)
 		return alpha;
 
