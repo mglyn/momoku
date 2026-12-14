@@ -1547,6 +1547,225 @@ void test_standard_exact_five_and_overline_patterns() {
 	}
 }
 
+void validate_renju_position(const Position& pos, const ReferenceBoard& board, std::string_view label) {
+	check(pos.rule() == Rule::Renju, std::string(label) + ": expected Rule::Renju");
+	const PositionSnapshot snap = PositionTestAccess::snapshot(pos);
+	check(snap.moveCount == board.move_count(), std::string(label) + ": moveCount mismatch");
+	check(snap.sideToMove == board.side_to_move(), std::string(label) + ": sideToMove mismatch");
+
+	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Renju).zobristSalt;
+	for (int i = 0; i < board.move_count(); ++i)
+		expectedKey ^= Zobrist[i & 1][raw_index(board.history()[i])];
+	check(snap.state.key == expectedKey, std::string(label) + ": Renju Zobrist key mismatch");
+
+	constexpr std::array<std::array<int, 2>, 4> dirs{{{{0, 1}}, {{1, 0}}, {{1, 1}}, {{-1, 1}}}};
+	std::array<std::array<int, SIDE_NUM>, FTYPE_NUM> expectedCnt{};
+	int64_t expectedValueP1 = 0;
+
+	for (int x = 0; x < board.size(); ++x) {
+		for (int y = 0; y < board.size(); ++y) {
+			const Square sq(x, y);
+			check(pos[sq] == board.at(x, y), std::string(label) + ": cell mismatch at " + square_name(sq));
+			if (board.at(x, y) != Empty)
+				continue;
+
+			Eval::LinePatternPair expectedLines[4]{};
+			for (int d = 0; d < 4; ++d) {
+				uint64_t code = 0;
+				for (int offset = -5; offset <= 5; ++offset) {
+					if (offset == 0)
+						continue;
+					code |= piece_code(board.at(x + offset * dirs[d][0], y + offset * dirs[d][1]))
+							<< (2 * (offset + 5));
+				}
+				expectedLines[d] = Eval::decodeLineRenju(code);
+				check(pos.linePattern(P1, sq, d) == expectedLines[d].p1 &&
+						  pos.linePattern(P2, sq, d) == expectedLines[d].p2,
+					  std::string(label) + ": Renju line pattern mismatch at " + square_name(sq));
+			}
+
+			const Eval::CombEntry c1 = Eval::combineRenjuBlack(expectedLines[0].p1, expectedLines[1].p1,
+															   expectedLines[2].p1, expectedLines[3].p1);
+			const Eval::CombEntry c2 =
+				Eval::combine(expectedLines[0].p2, expectedLines[1].p2, expectedLines[2].p2, expectedLines[3].p2);
+			check(pos.type(P1, sq) == c1.type() && pos.type(P2, sq) == c2.type(),
+				  std::string(label) + ": Renju FType mismatch at " + square_name(sq));
+			check(pos.comb(P1, sq).raw == c1.raw && pos.comb(P2, sq).raw == c2.raw,
+				  std::string(label) + ": Renju comb() mismatch at " + square_name(sq));
+			expectedCnt[c1.type()][P1]++;
+			expectedCnt[c2.type()][P2]++;
+			expectedValueP1 += Eval::emptyPointWeight(c1.index());
+			expectedValueP1 -= Eval::emptyPointWeight(c2.index());
+		}
+	}
+
+	for (int t = 0; t < FTYPE_NUM; ++t) {
+		for (int s = 0; s < SIDE_NUM; ++s) {
+			check(snap.state.cntT[t][s] == expectedCnt[t][s],
+				  std::string(label) + ": Renju cntT mismatch for type=" + std::to_string(t));
+		}
+	}
+	check(snap.state.valueP1 == expectedValueP1, std::string(label) + ": Renju valueP1 mismatch");
+}
+
+void test_renju_patterns_and_forbidden_moves() {
+	// 1. Zobrist salt isolates Renju from both Freestyle and Standard.
+	Position emptyFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
+	Position emptyStd(RULE_BOARD_SIZE, true, Rule::Standard);
+	Position emptyRenju(RULE_BOARD_SIZE, true, Rule::Renju);
+	check(emptyRenju.key() == (StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Renju).zobristSalt) &&
+			  emptyRenju.key() != emptyFree.key() && emptyRenju.key() != emptyStd.key(),
+		  "Renju empty key must mix its distinct non-zero Zobrist salt");
+
+	// 2. Asymmetric overline: 6-in-a-row is Forbid for Black, T5 (winning) for White.
+	{
+		Position pRenju(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> seq{
+			Square(5, 7), Square(5, 9), Square(6, 7), Square(6, 9),	 Square(7, 7),
+			Square(7, 9), Square(9, 7), Square(9, 9), Square(10, 7), Square(10, 9),
+		};
+		for (Square sq : seq)
+			pRenju.make_move(sq);
+		check(pRenju.side_to_move() == P1, "expected Black to move");
+		check(pRenju.type(P1, Square(8, 7)) == Forbid && pRenju.isForbidden(Square(8, 7)) &&
+				  !pRenju.isLegalMove(Square(8, 7)),
+			  "Renju Black 6-in-a-row at (8,7) must be forbidden");
+		check(pRenju.type(P2, Square(8, 9)) == T5 && !pRenju.isForbidden(Square(8, 9)),
+			  "Renju White 6-in-a-row at (8,9) must be T5");
+	}
+
+	// 3. Exact-5 overrides overline, double-four, and double-three for Black.
+	{
+		// Black has horizontal 6-in-a-row at (8,7) AND vertical exact-5 at (8,7): (8,3..6) + [8,7].
+		Position pRenju(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> seq{
+			Square(5, 7), Square(0, 0),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 2),
+			Square(9, 7), Square(0, 3),	 Square(10, 7), Square(0, 4),  Square(8, 3), Square(14, 0),
+			Square(8, 4), Square(14, 1), Square(8, 5),	Square(14, 2), Square(8, 6), Square(14, 3),
+		};
+		for (Square sq : seq)
+			pRenju.make_move(sq);
+		check(pRenju.type(P1, Square(8, 7)) == T5 && !pRenju.isForbidden(Square(8, 7)) &&
+				  pRenju.isLegalMove(Square(8, 7)),
+			  "Renju exact-5 must override simultaneous overline at (8,7)");
+	}
+
+	// 4. Cross-line double-four AND in-line double-four (XX_X*_XX) are forbidden for Black.
+	{
+		// Cross-line B4 + B4 at (7,7).
+		Position pCross(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> crossSeq{
+			Square(4, 7), Square(3, 7), Square(5, 7), Square(7, 3), Square(6, 7), Square(0, 0),
+			Square(7, 4), Square(0, 1), Square(7, 5), Square(0, 2), Square(7, 6), Square(0, 3),
+		};
+		for (Square sq : crossSeq)
+			pCross.make_move(sq);
+		check(pCross.type(P1, Square(7, 7)) == Forbid && pCross.isForbidden(Square(7, 7)),
+			  "Renju cross-line double-four at (7,7) must be forbidden");
+
+		// In-line double-four: X(3,7) X(4,7) _(5,7) X(6,7) [7,7] _(8,7) X(9,7) X(10,7).
+		// Filling (5,7) makes exact-5 (3..7) and filling (8,7) makes exact-5 (6..10), span 3 < 5.
+		Position pInline(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> inlineSeq{
+			Square(3, 7), Square(0, 0), Square(4, 7), Square(0, 1),	 Square(6, 7),
+			Square(0, 2), Square(9, 7), Square(0, 3), Square(10, 7), Square(0, 4),
+		};
+		for (Square sq : inlineSeq)
+			pInline.make_move(sq);
+		check(pInline.linePattern(P1, Square(7, 7), 1) == Eval::L_DOUBLE_FOUR,
+			  "X(3,7)X(4,7)_X(6,7)[7,7]_X(9,7)X(10,7) must classify as L_DOUBLE_FOUR");
+		check(pInline.type(P1, Square(7, 7)) == Forbid && pInline.isForbidden(Square(7, 7)),
+			  "Renju in-line double-four at (7,7) must be forbidden");
+		check(pInline.hasFourOrHigherThreat(P1, Square(7, 7)),
+			  "in-line double-four must still report hasFourOrHigherThreat for White defence");
+	}
+
+	// 5. True double-three vs recursive false double-three (and zero state mutation by isForbidden).
+	{
+		// True double-three at (7,7): horizontal (5,7),(6,7) + vertical (7,5),(7,6).
+		Position pTrue33(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> seq33{
+			Square(5, 7), Square(0, 0), Square(6, 7), Square(0, 1),
+			Square(7, 5), Square(0, 2), Square(7, 6), Square(0, 3),
+		};
+		for (Square sq : seq33)
+			pTrue33.make_move(sq);
+		const PositionSnapshot before = PositionTestAccess::snapshot(pTrue33);
+		check(pTrue33.type(P1, Square(7, 7)) == Forbid && pTrue33.isForbidden(Square(7, 7)),
+			  "Renju true double-three at (7,7) must be forbidden");
+		check_snapshot_equal(PositionTestAccess::snapshot(pTrue33), before, "true double-three isForbidden probe");
+
+		// Recursive false double-three at (7,7):
+		// Vertical open three: _(7,4) X(7,5) X(7,6) [7,7] _(7,8) (genuine F3).
+		// Horizontal split three: _(4,7) X(5,7) _(6,7) [7,7] X(8,7) _(9,7) -> its ONLY open-four
+		// completion is (6,7). Give (6,7) a vertical B4 (6,3..5) blocked by White at (6,2), so
+		// after placing Black at (7,7), (6,7) becomes horizontal F4 + vertical B4 = double-four
+		// (FORBIDDEN!). Thus the horizontal three is fake, and (7,7) is a LEGAL false double-three!
+		Position pFalse33(RULE_BOARD_SIZE, true, Rule::Renju);
+		const std::vector<Square> falseSeq{
+			Square(7, 5), Square(6, 2), Square(7, 6), Square(0, 0), Square(5, 7), Square(0, 1), Square(8, 7),
+			Square(0, 2), Square(6, 3), Square(0, 3), Square(6, 4), Square(0, 4), Square(6, 5), Square(0, 5),
+		};
+		for (Square sq : falseSeq)
+			pFalse33.make_move(sq);
+		const PositionSnapshot beforeFalse = PositionTestAccess::snapshot(pFalse33);
+		check(pFalse33.type(P1, Square(7, 7)) == Forbid,
+			  "false double-three candidate (7,7) must be flagged Forbid in static CombTable");
+		check(!pFalse33.isForbidden(Square(7, 7)) && pFalse33.isLegalMove(Square(7, 7)),
+			  "false double-three at (7,7) must resolve to legal via recursive check");
+		check_snapshot_equal(PositionTestAccess::snapshot(pFalse33), beforeFalse,
+							 "false double-three isForbidden probe");
+	}
+
+	// 6. Full-board incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.
+	{
+		std::vector<Square> order;
+		order.reserve(RULE_BOARD_SIZE * RULE_BOARD_SIZE);
+		for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+			for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+				order.emplace_back(x, y);
+		std::mt19937 rng(0x4E11A055u);
+		std::shuffle(order.begin(), order.end(), rng);
+		const std::array<Square, 4> corners{Square(0, 0), Square(0, 14), Square(14, 0), Square(14, 14)};
+		for (size_t i = 0; i < corners.size(); ++i) {
+			auto it = std::find(order.begin(), order.end(), corners[i]);
+			std::iter_swap(order.begin() + i, it);
+		}
+
+		Position pClass(RULE_BOARD_SIZE, true, Rule::Renju);
+		Position pNnue(RULE_BOARD_SIZE, false, Rule::Renju);
+		ReferenceBoard refBoard(RULE_BOARD_SIZE);
+		validate_renju_position(pClass, refBoard, "renju_empty");
+
+		for (size_t i = 0; i < 120; ++i) {
+			pClass.make_move(order[i]);
+			pNnue.make_move(order[i]);
+			refBoard.play(order[i]);
+			if (i < 16 || i % 15 == 0 || i == 119) {
+				validate_renju_position(pClass, refBoard, "renju_fwd_" + std::to_string(i));
+				for (int t = 0; t < FTYPE_NUM; ++t)
+					for (int s = 0; s < SIDE_NUM; ++s)
+						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s], "Renju NNUE vs Classical cntT mismatch");
+				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical key mismatch");
+			}
+		}
+
+		Position copied(pClass);
+		validate_renju_position(copied, refBoard, "renju_copy_ctor");
+		Position assigned(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		assigned = pClass;
+		validate_renju_position(assigned, refBoard, "renju_copy_assign_from_freestyle");
+
+		for (int i = 119; i >= 0; --i) {
+			pClass.undo();
+			pNnue.undo();
+			refBoard.undo();
+			if (i % 20 == 0 || i == 0)
+				validate_renju_position(pClass, refBoard, "renju_undo_" + std::to_string(i));
+		}
+	}
+}
+
 void run_test(std::string_view name, void (*test)()) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -1575,6 +1794,7 @@ int main() {
 		run_test("blundered_t5_cache_and_vcf_fallback", test_blundered_t5_cache_and_vcf_fallback);
 		run_test("knight_candidate_geometry", test_knight_candidate_geometry);
 		run_test("standard_exact_five_and_overline_patterns", test_standard_exact_five_and_overline_patterns);
+		run_test("renju_patterns_and_forbidden_moves", test_renju_patterns_and_forbidden_moves);
 	} catch (const std::exception& error) {
 		std::cerr << "[  FAILED  ] " << error.what() << '\n';
 		return 1;

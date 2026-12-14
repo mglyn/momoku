@@ -129,7 +129,7 @@ inline constexpr std::array<RuleProfile, RULE_NB> RULE_PROFILES{{
 		"renju",
 		ruleMaskBit(Rule::Renju),
 		false,
-		false,
+		true,
 		0x4a9e6d2c71f853b1ULL,
 		SearchParams{},
 	},

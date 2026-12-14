@@ -31,7 +31,9 @@ namespace Eval {
 
 alignas(64) LinePatternPair LINE_TABLE[LINE_CODE_NB];
 alignas(64) LinePatternPair LINE_TABLE_STANDARD[LINE_CODE_11_NB];
+alignas(64) LinePatternPair LINE_TABLE_RENJU[LINE_CODE_11_NB];
 alignas(64) CombEntry COMB_TABLE[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
+alignas(64) CombEntry COMB_TABLE_RENJU_BLACK[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
 alignas(64) std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
 alignas(64) std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
 
@@ -111,6 +113,7 @@ std::array<Weight, COMB_NB> DEFAULT_EMPTY_POINT_WEIGHTS{};
 std::array<PolicyWeightPair, COMB_NB> DEFAULT_POLICY_WEIGHTS{};
 alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_NB> LINE_DEFENCE_TABLE{};
 alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_11_NB> LINE_DEFENCE_TABLE_STANDARD{};
+alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_11_NB> LINE_DEFENCE_TABLE_RENJU{};
 
 constexpr uint16_t compactLineCode(uint64_t code) {
 	return static_cast<uint16_t>(((code >> 2) & 0xFF00ULL) | (code & 0x00FFULL));
@@ -155,6 +158,55 @@ FType classifyComb(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
 	if (count[TH3] >= 2)
 		return TDH3;
 	if (count[TH3])
+		return TH3;
+	return TNone;
+}
+
+FType classifyCombRenjuBlack(LinePattern a, LinePattern b, LinePattern c, LinePattern d) {
+	const LinePattern pats[4] = {a, b, c, d};
+	int cntFive = 0;
+	int cntOverline = 0;
+	int cntFour = 0;
+	int cntOpenFour = 0;
+	int cntOpenThree = 0;
+	for (LinePattern p : pats) {
+		switch (p) {
+		case L_FIVE:
+			++cntFive;
+			break;
+		case L_OVERLINE:
+		case L_DOUBLE_FOUR:
+			++cntOverline;
+			break;
+		case L_OPEN_FOUR:
+			++cntOpenFour;
+			++cntFour;
+			break;
+		case L_BLOCK_FOUR:
+			++cntFour;
+			break;
+		case L_OPEN_THREE_STRAIGHT:
+		case L_OPEN_THREE_SPLIT:
+			++cntOpenThree;
+			break;
+		default:
+			break;
+		}
+	}
+
+	// In Renju, an exact five overrides every forbidden condition (overline,
+	// double-four, double-three) on perpendicular lines.
+	if (cntFive >= 1)
+		return T5;
+	if (cntOverline >= 1 || cntFour >= 2 || cntOpenThree >= 2)
+		return Forbid;
+	if (cntOpenFour >= 1)
+		return TH4;
+	if (cntFour == 1 && cntOpenThree == 1)
+		return T4H3;
+	if (cntFour == 1)
+		return T4;
+	if (cntOpenThree == 1)
 		return TH3;
 	return TNone;
 }
@@ -252,6 +304,7 @@ enum StdPat : uint8_t {
 	SP_B4,
 	SP_F4,
 	SP_F5,
+	SP_DF4,
 	SP_OL,
 	SP_NB,
 	SP_NIL = 0xFF
@@ -351,6 +404,155 @@ StdPat classifyStandardDP(std::vector<uint8_t>& memo, const std::array<StdColor,
 	return pat;
 }
 
+// Renju Black 11-cell DP (matching Rapfi's getPattern<RENJU, BLACK>):
+//   - realLen >= 6 -> SP_OL (forbidden overline)
+//   - realLen == 5 -> SP_F5 (exact five, wins and overrides forbidden)
+//   - >= 2 F5 points with span < 5 -> SP_DF4 (in-line double-four, forbidden;
+//     treated like SP_OL by parent DP states so it never upgrades a two-stone
+//     line into an open three, while remaining distinguishable from realLen>=6
+//     for White four-defence generation).
+StdPat classifyRenjuBlackDP(std::vector<uint8_t>& memo, const std::array<StdColor, LINE_LEN_11>& line) {
+	uint32_t key = 0;
+	for (int i = 0; i < LINE_LEN_11; ++i)
+		key = key * 3u + static_cast<uint32_t>(line[i]);
+	if (memo[key] != SP_NIL)
+		return static_cast<StdPat>(memo[key]);
+
+	const auto [realLen, fullLen, start, end] = countLine11(line);
+	StdPat pat = SP_DEAD;
+	if (realLen >= 6) {
+		pat = SP_OL;
+	} else if (realLen == 5) {
+		pat = SP_F5;
+	} else if (fullLen < 5) {
+		pat = SP_DEAD;
+	} else {
+		int cnt[SP_NB]{};
+		int f5Idx[2]{};
+		for (int i = start; i <= end; ++i) {
+			if (line[i] != SC_EMPT)
+				continue;
+			auto shifted = shiftLine11(line, i);
+			shifted[HALF_LINE_LEN_11] = SC_SELF;
+			const StdPat slp = classifyRenjuBlackDP(memo, shifted);
+			if (slp == SP_F5 && cnt[SP_F5] < 2)
+				f5Idx[cnt[SP_F5]] = i;
+			++cnt[slp];
+		}
+
+		if (cnt[SP_F5] >= 2) {
+			// Two exact-5 completions spaced < 5 apart form an in-line double-four
+			// (e.g. X_XX*XX_X, XXX_*_XXX), which is forbidden for Renju Black.
+			pat = (cnt[SP_F5] >= 3 || (f5Idx[1] - f5Idx[0] < 5)) ? SP_DF4 : SP_F4;
+		} else if (cnt[SP_F5] == 1) {
+			pat = SP_B4;
+		} else if (cnt[SP_F4] >= 2) {
+			pat = SP_F3S;
+		} else if (cnt[SP_F4] == 1) {
+			pat = SP_F3;
+		} else if (cnt[SP_B4] >= 1) {
+			pat = SP_B3;
+		} else if (cnt[SP_F3S] + cnt[SP_F3] >= 4) {
+			pat = SP_F2B;
+		} else if (cnt[SP_F3S] + cnt[SP_F3] >= 3) {
+			pat = SP_F2A;
+		} else if (cnt[SP_F3S] + cnt[SP_F3] >= 1) {
+			pat = SP_F2;
+		} else if (cnt[SP_B3] >= 1) {
+			pat = SP_B2;
+		}
+	}
+
+	memo[key] = static_cast<uint8_t>(pat);
+	return pat;
+}
+
+// Renju White 11-cell Freestyle DP (matching Rapfi's getPattern<RENJU, WHITE>):
+// White wins with 5 or more in a row and has no forbidden moves.
+StdPat classifyFreestyle11DP(std::vector<uint8_t>& memo, const std::array<StdColor, LINE_LEN_11>& line) {
+	uint32_t key = 0;
+	for (int i = 0; i < LINE_LEN_11; ++i)
+		key = key * 3u + static_cast<uint32_t>(line[i]);
+	if (memo[key] != SP_NIL)
+		return static_cast<StdPat>(memo[key]);
+
+	const auto [realLen, fullLen, start, end] = countLine11(line);
+	StdPat pat = SP_DEAD;
+	if (realLen >= 5) {
+		pat = SP_F5;
+	} else if (fullLen < 5) {
+		pat = SP_DEAD;
+	} else {
+		int cnt[SP_NB]{};
+		for (int i = start; i <= end; ++i) {
+			if (line[i] != SC_EMPT)
+				continue;
+			auto shifted = shiftLine11(line, i);
+			shifted[HALF_LINE_LEN_11] = SC_SELF;
+			++cnt[classifyFreestyle11DP(memo, shifted)];
+		}
+
+		if (cnt[SP_F5] >= 2)
+			pat = SP_F4;
+		else if (cnt[SP_F5] == 1)
+			pat = SP_B4;
+		else if (cnt[SP_F4] >= 2)
+			pat = SP_F3S;
+		else if (cnt[SP_F4] == 1)
+			pat = SP_F3;
+		else if (cnt[SP_B4] >= 1)
+			pat = SP_B3;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 4)
+			pat = SP_F2B;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 3)
+			pat = SP_F2A;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 1)
+			pat = SP_F2;
+		else if (cnt[SP_B3] >= 1)
+			pat = SP_B2;
+	}
+
+	memo[key] = static_cast<uint8_t>(pat);
+	return pat;
+}
+
+constexpr LinePattern projectRenjuPattern(StdPat pat) {
+	switch (pat) {
+	case SP_OL:
+		return L_OVERLINE;
+	case SP_DF4:
+		return L_DOUBLE_FOUR;
+	case SP_F5:
+		return L_FIVE;
+	case SP_F4:
+		return L_OPEN_FOUR;
+	case SP_B4:
+		return L_BLOCK_FOUR;
+	case SP_F3S:
+		return L_OPEN_THREE_STRAIGHT;
+	case SP_F3:
+		return L_OPEN_THREE_SPLIT;
+	case SP_B3:
+		return L_THREE_STRAIGHT;
+	case SP_F2B:
+		return L_OPEN_TWO_ADJACENT;
+	case SP_F2A:
+		return L_OPEN_TWO_SPLIT;
+	case SP_F2:
+		return L_OPEN_TWO_WIDE;
+	case SP_B2:
+		return L_TWO_ADJACENT;
+	default:
+		return L_NONE;
+	}
+}
+
+constexpr bool isRenjuLineThreat(LinePattern pattern, Piece attacker) {
+	if (attacker == P1 && (pattern == L_OVERLINE || pattern == L_DOUBLE_FOUR))
+		return false;
+	return lineThreat(pattern) >= TH3;
+}
+
 constexpr LinePattern projectStandardPattern(StdPat pat) {
 	switch (pat) {
 	case SP_OL:
@@ -446,6 +648,70 @@ void initializeStandardLineTables() {
 	}
 }
 
+void initializeRenjuLineTables() {
+	std::vector<uint8_t> memoBlack(POW3_11, SP_NIL);
+	std::vector<uint8_t> memoWhite(POW3_11, SP_NIL);
+
+	auto decodeRelative = [](uint64_t windowCode, PieceCode self) {
+		std::array<StdColor, LINE_LEN_11> line{};
+		for (int i = 0; i < LINE_LEN_11; ++i) {
+			if (i == HALF_LINE_LEN_11) {
+				line[i] = SC_SELF;
+			} else {
+				const PieceCode cell = static_cast<PieceCode>((windowCode >> (2 * i)) & 0b11ULL);
+				line[i] = (cell == C_Empty) ? SC_EMPT : (cell == self ? SC_SELF : SC_OPPO);
+			}
+		}
+		return line;
+	};
+
+	for (int lo = 0; lo < DENSE_HALF_11_NB; ++lo) {
+		const uint64_t loHalf = rawHalfFromDense11<false>(lo);
+		for (int hi = 0; hi < DENSE_HALF_11_NB; ++hi) {
+			const uint64_t hiHalf = rawHalfFromDense11<true>(hi);
+			const uint64_t windowCode = loHalf | (hiHalf << (2 * (HALF_LINE_LEN_11 + 1)));
+			const uint32_t idx = static_cast<uint32_t>(lo) * DENSE_HALF_11_NB + static_cast<uint32_t>(hi);
+			assert(idx == denseLineIndex11(windowCode));
+
+			LINE_TABLE_RENJU[idx].p1 =
+				projectRenjuPattern(classifyRenjuBlackDP(memoBlack, decodeRelative(windowCode, C_P1)));
+			LINE_TABLE_RENJU[idx].p2 =
+				projectRenjuPattern(classifyFreestyle11DP(memoWhite, decodeRelative(windowCode, C_P2)));
+		}
+	}
+
+	// Build Renju defence masks: probe every empty neighbour cell and mark those
+	// where a defender stone drops the attacker's legal threat below TH3.
+	for (int lo = 0; lo < DENSE_HALF_11_NB; ++lo) {
+		const uint64_t loHalf = rawHalfFromDense11<false>(lo);
+		for (int hi = 0; hi < DENSE_HALF_11_NB; ++hi) {
+			const uint64_t hiHalf = rawHalfFromDense11<true>(hi);
+			const uint64_t windowCode = loHalf | (hiHalf << (2 * (HALF_LINE_LEN_11 + 1)));
+			const uint32_t idx = static_cast<uint32_t>(lo) * DENSE_HALF_11_NB + static_cast<uint32_t>(hi);
+
+			for (Piece attacker : {P1, P2}) {
+				if (!isRenjuLineThreat(LINE_TABLE_RENJU[idx][attacker], attacker))
+					continue;
+
+				const uint64_t defender = static_cast<uint64_t>((~attacker) + 1);
+				uint32_t rawMask = 0;
+				for (int bit = 0; bit < 2 * HALF_LINE_LEN_11; ++bit) {
+					const int slot = bit < HALF_LINE_LEN_11 ? bit : bit + 1;
+					const int shift = 2 * slot;
+					if (((windowCode >> shift) & 0b11ULL) != C_Empty)
+						continue;
+
+					const uint64_t defendedCode = windowCode | (defender << shift);
+					if (!isRenjuLineThreat(LINE_TABLE_RENJU[denseLineIndex11(defendedCode)][attacker], attacker))
+						rawMask |= 1u << bit;
+				}
+				assert((rawMask & ~0x1FEu) == 0);
+				LINE_DEFENCE_TABLE_RENJU[idx][attacker] = static_cast<uint8_t>((rawMask >> 1) & 0xFFu);
+			}
+		}
+	}
+}
+
 void initializeCombTable() {
 	CombIndex index = 0;
 	for (int a = 0; a < LINE_PATTERN_NB; ++a) {
@@ -454,11 +720,17 @@ void initializeCombTable() {
 				for (int d = c; d < LINE_PATTERN_NB; ++d) {
 					const FType type = classifyComb(static_cast<LinePattern>(a), static_cast<LinePattern>(b),
 													static_cast<LinePattern>(c), static_cast<LinePattern>(d));
+					const FType renjuBlackType =
+						classifyCombRenjuBlack(static_cast<LinePattern>(a), static_cast<LinePattern>(b),
+											   static_cast<LinePattern>(c), static_cast<LinePattern>(d));
 					const int value = std::clamp(DEFAULT_LINE_WEIGHTS[a] + DEFAULT_LINE_WEIGHTS[b] +
 													 DEFAULT_LINE_WEIGHTS[c] + DEFAULT_LINE_WEIGHTS[d],
 												 0, 255);
 					CombEntry& entry = COMB_TABLE[a][b][c][d];
 					entry.raw = static_cast<uint16_t>(index | (static_cast<uint16_t>(type) << COMB_INDEX_BITS));
+					CombEntry& renjuEntry = COMB_TABLE_RENJU_BLACK[a][b][c][d];
+					renjuEntry.raw =
+						static_cast<uint16_t>(index | (static_cast<uint16_t>(renjuBlackType) << COMB_INDEX_BITS));
 					DEFAULT_EMPTY_POINT_WEIGHTS[index] = static_cast<Weight>(value);
 					DEFAULT_POLICY_WEIGHTS[index] = {static_cast<Weight>(value), static_cast<Weight>(value)};
 					++index;
@@ -475,6 +747,7 @@ void initializeCombTable() {
 					int a = i, b = j, c = k, d = l;
 					sortFour(a, b, c, d);
 					COMB_TABLE[i][j][k][l] = COMB_TABLE[a][b][c][d];
+					COMB_TABLE_RENJU_BLACK[i][j][k][l] = COMB_TABLE_RENJU_BLACK[a][b][c][d];
 				}
 			}
 		}
@@ -485,6 +758,7 @@ void initializeCombTable() {
 	initializeLineTable();
 	initializeLineDefenceTable();
 	initializeStandardLineTables();
+	initializeRenjuLineTables();
 	initializeCombTable();
 	EMPTY_POINT_WEIGHTS = DEFAULT_EMPTY_POINT_WEIGHTS;
 	POLICY_WEIGHTS = DEFAULT_POLICY_WEIGHTS;
@@ -507,6 +781,11 @@ uint8_t lineDefenceMask(uint64_t code, Piece attacker) {
 uint8_t lineDefenceMaskStandard(uint64_t code, Piece attacker) {
 	assert(attacker == P1 || attacker == P2);
 	return LINE_DEFENCE_TABLE_STANDARD[denseLineIndex11(code)][attacker];
+}
+
+uint8_t lineDefenceMaskRenju(uint64_t code, Piece attacker) {
+	assert(attacker == P1 || attacker == P2);
+	return LINE_DEFENCE_TABLE_RENJU[denseLineIndex11(code)][attacker];
 }
 
 std::string_view weightTableKindName(WeightTableKind kind) {

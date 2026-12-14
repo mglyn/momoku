@@ -511,7 +511,7 @@ void UciSession::print_policy() const {
 		for (int y = 0; y < boardSize_; ++y) {
 			for (int x = 0; x < boardSize_; ++x) {
 				Square sq(x, y);
-				if (pos[sq] == Empty)
+				if (pos.isLegalMove(sq))
 					squares.push_back(sq);
 			}
 		}
@@ -586,6 +586,8 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		int depthLimit = 12;
 		size_t nodesPerPos = 0;
 		std::string nnuePath;
+		std::string nnueBlackPath;
+		std::string nnueWhitePath;
 		Rule benchRule = engine_.rule();
 		input >> cmd;
 		std::string tok;
@@ -621,6 +623,18 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 					return true;
 				}
 				nnuePath = tok;
+			} else if (tok == "--nnue-black") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --nnue-black");
+					return true;
+				}
+				nnueBlackPath = tok;
+			} else if (tok == "--nnue-white") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --nnue-white");
+					return true;
+				}
+				nnueWhitePath = tok;
 			} else if (auto v = parse_integer<int>(tok); v && *v > 0) {
 				if (*v <= 30)
 					depthLimit = *v;
@@ -632,7 +646,8 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		}
 		engine_.stop();
 		engine_.wait_for_search_finished();
-		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule);
+		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule, nnueBlackPath,
+						  nnueWhitePath);
 	} else if (command_with_arguments(line, "setoption")) {
 		std::string name;
 		std::string value;
@@ -683,14 +698,24 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 // Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
 // that immediately detects any functional change in search, pruning, ordering, or eval.
 int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
-								  const std::string& nnuePath, Rule rule) {
+								  const std::string& nnuePath, Rule rule, const std::string& nnueBlackPath,
+								  const std::string& nnueWhitePath) {
 	// Snapshot and restore process-global NNUE weights, rule masks, huge-page mode,
 	// and thread count so cross-rule or custom-weight `bench` (including failures)
 	// never alters the parent UCI session's active NNUE state.
 	const Nnue::ScopedState restoreNnue;
-	if (nnuePath.empty() && Nnue::enabled() && !Nnue::supportsRule(rule)) {
+	const bool hasPairPaths = !nnueBlackPath.empty() || !nnueWhitePath.empty();
+	if (hasPairPaths && !nnuePath.empty()) {
+		std::cerr << "bench: --nnue cannot be combined with --nnue-black / --nnue-white\n";
+		return 1;
+	}
+	if (nnueBlackPath.empty() != nnueWhitePath.empty()) {
+		std::cerr << "bench: both --nnue-black and --nnue-white must be specified together\n";
+		return 1;
+	}
+	if (nnuePath.empty() && !hasPairPaths && Nnue::enabled() && !Nnue::supportsRule(rule)) {
 		std::cerr << "bench: loaded NNUE weight does not support rule '" << ruleName(rule)
-				  << "'; pass --nnue or unload NNUE first\n";
+				  << "'; pass --nnue (or --nnue-black/--nnue-white) or unload NNUE first\n";
 		return 1;
 	}
 	Engine benchEngine(16ULL * MEBIBYTE);
@@ -706,7 +731,13 @@ int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimi
 			benchEngine.set_options(desc.name, static_cast<size_t>((*inheritedOptions)[desc.name]));
 		});
 	}
-	if (!nnuePath.empty()) {
+	if (hasPairPaths) {
+		std::string error;
+		if (!benchEngine.load_nnue_pair(nnueBlackPath, nnueWhitePath, error)) {
+			std::cerr << "bench failed to load NNUE pair: " << error << '\n';
+			return 1;
+		}
+	} else if (!nnuePath.empty()) {
 		std::string error;
 		if (!benchEngine.load_nnue(nnuePath, error)) {
 			std::cerr << "bench failed to load NNUE: " << error << '\n';

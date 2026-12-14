@@ -98,7 +98,10 @@ int findB4CompletionSquares(const Position& pos, Piece opponent, Square attack, 
 	const uint64_t oppCode = static_cast<uint64_t>(opponent) + 1ULL; // C_P1 = 1, C_P2 = 2
 	int count = 0;
 
-	if (pos.rule() == Rule::Freestyle) {
+	// Freestyle (both sides) and Renju White win on 5-or-more in a row;
+	// Standard (both sides) and Renju Black require exact 5 in a row.
+	const bool exactFive = pos.rule() == Rule::Standard || (pos.rule() == Rule::Renju && opponent == P1);
+	if (!exactFive) {
 		const uint64_t code = pos.lineCode(attack, direction);
 		uint32_t occ = 1U << 4; // `attack` itself sits at the 9-cell window centre (slot 4)
 		for (int bit = 0; bit < 8; ++bit) {
@@ -118,7 +121,7 @@ int findB4CompletionSquares(const Position& pos, Piece opponent, Square attack, 
 		return count;
 	}
 
-	// Exact-5 rules (Standard): inspect the 11-cell window (-5..+5, `attack` at slot 5)
+	// Exact-5 rules (Standard, Renju Black): inspect the 11-cell window (-5..+5, `attack` at slot 5)
 	// so overline-completing squares are excluded from five-completing squares.
 	const uint64_t code = pos.lineCode11(attack, direction);
 	uint32_t occ = 1U << 5;
@@ -177,11 +180,15 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 	const StateInfo& state = pos.st();
 	std::bitset<BOARD_SIZE> emitted;
 	bool hasUnneutralizedT4H3 = false;
+	int emittedCount = 0;
 
 	auto append = [&](Square square) {
 		assert(!pos.notin(square) && pos[square] == Empty);
+		if (!pos.isLegalMove(square))
+			return;
 		if (!emitted.test(square._sq)) {
 			emitted.set(square._sq);
+			++emittedCount;
 			emit(square);
 		}
 	};
@@ -194,26 +201,45 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 
 			std::array<Eval::LinePattern, 4> patterns{};
 			int b4Dir = -1;
+			int f3Dir = -1;
 			Square b4Squares[8]{};
 			int b4Count = 0;
 			for (int direction = 0; direction < 4; ++direction) {
 				patterns[direction] = pos.linePattern(opponent, attack, direction);
-				if (Eval::lineThreat(patterns[direction]) == T4) {
+				const FType lt = Eval::lineThreat(patterns[direction]);
+				if (lt == T4) {
 					b4Dir = direction;
 					b4Count = findB4CompletionSquares(pos, opponent, attack, direction, b4Squares);
+				} else if (lt == TH3) {
+					f3Dir = direction;
 				}
+			}
+
+			// In Renju, verify that a Black T4H3 actually produces a legal (non-forbidden)
+			// open-four follow-up along `f3Dir`, and collect any opposite-side extra defence
+			// squares opened by a forbidden point on the F3 line.
+			Square renjuExtraDefences[2]{};
+			int renjuExtraCount = 0;
+			if (pos.rule() == Rule::Renju && opponent == P1) {
+				if (f3Dir < 0)
+					continue;
+				const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
+				if (!pos.validateRenjuBlackT4H3(attack, f3Dir, f3Mask, renjuExtraDefences, renjuExtraCount))
+					continue;
 			}
 
 			// If we already hold >= T4 at the opponent's unique five-completing
 			// square, our forced reply counters with a T5 on tempo, neutralizing
 			// this T4H3 without requiring direct defence.
-			if (b4Count == 1 && pos.type(us, b4Squares[0]) >= T4)
+			if (b4Count == 1 && pos.hasFourOrHigherThreat(us, b4Squares[0]) && pos.isLegalMove(b4Squares[0]))
 				continue;
 
 			hasUnneutralizedT4H3 = true;
 
 			// Occupying the attack square always prevents the combined threat.
 			append(attack);
+			for (int i = 0; i < renjuExtraCount; ++i)
+				append(renjuExtraDefences[i]);
 
 			// Any own B3+ move along the 4 lines through `b4Pos` arms `b4Pos`
 			// into a counter-T4 (covering B3, TH3, and TDH3 refutations).
@@ -230,12 +256,18 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 				// line would still leave a double-three or four-three forced win.
 				auto reduced = patterns;
 				reduced[direction] = Eval::L_NONE;
-				if (remainsCombinedWin(Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type()))
+				const FType reducedType =
+					(pos.rule() == Rule::Renju && opponent == P1)
+						? Eval::combineRenjuBlack(reduced[0], reduced[1], reduced[2], reduced[3]).type()
+						: Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type();
+				if (remainsCombinedWin(reducedType))
 					continue;
 
 				const uint8_t mask = pos.rule() == Rule::Freestyle
 										 ? Eval::lineDefenceMask(pos.lineCode(attack, direction), opponent)
-										 : Eval::lineDefenceMaskStandard(pos.lineCode11(attack, direction), opponent);
+									 : pos.rule() == Rule::Standard
+										 ? Eval::lineDefenceMaskStandard(pos.lineCode11(attack, direction), opponent)
+										 : Eval::lineDefenceMaskRenju(pos.lineCode11(attack, direction), opponent);
 				for (int bit = 0; bit < 8; ++bit) {
 					if (mask & (1U << bit))
 						append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));
@@ -253,16 +285,18 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 
 	// A forcing counter-threat can answer on tempo and must not be pruned by
 	// the direct-defence generator. This matches Momoku's VCF move contract.
-	if (state.cntT[T4][us] || state.cntT[T4H3][us] || state.cntT[TH4][us] || state.cntT[T5][us]) {
+	const bool hasOwnForcing = state.cntT[T4][us] || state.cntT[T4H3][us] || state.cntT[TH4][us] ||
+							   state.cntT[T5][us] || (pos.rule() == Rule::Renju && us == P1 && state.cntT[Forbid][P1]);
+	if (hasOwnForcing) {
 		for (int x = state.range.x1; x <= state.range.x2; ++x) {
 			for (int y = state.range.y1; y <= state.range.y2; ++y) {
 				const Square square(x, y);
-				if (pos[square] == Empty && pos.type(us, square) >= T4)
+				if (pos[square] == Empty && pos.hasFourOrHigherThreat(us, square))
 					append(square);
 			}
 		}
 	}
-	return true;
+	return emittedCount > 0;
 }
 
 bool isT4H3Defence(const Position& pos, Square move) {
@@ -273,7 +307,7 @@ bool isT4H3Defence(const Position& pos, Square move) {
 }
 
 bool isValidMainTTMove(const Position& pos, Square move) {
-	if (!move.is_ok() || pos[move] != Empty)
+	if (!move.is_ok() || !pos.isLegalMove(move))
 		return false;
 	if (pos.cntMove() == 0)
 		return move == Square(pos.gameSize() / 2, pos.gameSize() / 2);
@@ -287,14 +321,14 @@ bool isValidMainTTMove(const Position& pos, Square move) {
 	if (st.cntT[TH4][us])
 		return pos.type(us, move) == TH4;
 	if (st.cntT[TH4][op])
-		return pos.type(us, move) >= T4 || pos.type(op, move) >= T4;
+		return pos.hasFourOrHigherThreat(us, move) || pos.hasFourOrHigherThreat(op, move);
 	if (st.cntT[T4H3][op])
 		return isT4H3Defence(pos, move);
 	return true;
 }
 
 bool isValidVCFTTMove(const Position& pos, Square move) {
-	if (!move.is_ok() || pos[move] != Empty)
+	if (!move.is_ok() || !pos.isLegalMove(move))
 		return false;
 	const Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
@@ -304,7 +338,7 @@ bool isValidVCFTTMove(const Position& pos, Square move) {
 		return pos.type(us, move) == T5;
 	if (st.cntT[T5][op])
 		return pos.type(op, move) == T5;
-	return pos.type(us, move) >= T4;
+	return pos.hasFourOrHigherThreat(us, move);
 }
 
 inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchParams* params) {
@@ -493,10 +527,15 @@ bool MovePicker::tryExpandWide() {
 	const Piece us = pos.side_to_move();
 	const bool useNnue = shouldUseNnuePolicy();
 	if (useNnue)
-		forEachWideCandidateSquare(pos, ttMove, true, [&](Square sq) { pushUnscoredMove(sq); });
+		forEachWideCandidateSquare(pos, ttMove, true, [&](Square sq) {
+			if (pos.isLegalMove(sq))
+				pushUnscoredMove(sq);
+		});
 	else
-		forEachWideCandidateSquare(pos, ttMove, true,
-								   [&](Square sq) { pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params))); });
+		forEachWideCandidateSquare(pos, ttMove, true, [&](Square sq) {
+			if (pos.isLegalMove(sq))
+				pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+		});
 	if (endIdx == 0)
 		return false;
 	extraScore();
@@ -507,6 +546,53 @@ void MovePicker::genMove() {
 
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
+	const bool checkRenjuBlack = pos.rule() == Rule::Renju && us == P1;
+
+	auto generateFallbackCandidates = [&](bool useNnue) {
+		if (wideRange) {
+			if (useNnue)
+				forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
+					if (!checkRenjuBlack || !pos.isForbidden(sq))
+						pushUnscoredMove(sq);
+				});
+			else
+				forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
+					if (!checkRenjuBlack || !pos.isForbidden(sq))
+						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+				});
+			// On a crowded Renju board where every neighborhood candidate is forbidden
+			// for Black, fall back to a full-board scan for any legal non-forbidden move.
+			if (checkRenjuBlack && endIdx == curIdx && ttMove == Square::NONE && !pos.full()) {
+				const int sz = pos.gameSize();
+				for (int x = 0; x < sz; ++x) {
+					for (int y = 0; y < sz; ++y) {
+						const Square sq(x, y);
+						if (pos[sq] == Empty && !pos.isForbidden(sq)) {
+							if (useNnue)
+								pushUnscoredMove(sq);
+							else
+								pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+						}
+					}
+				}
+			}
+		} else {
+			usedCompactCandidates = true;
+			if (useNnue) {
+				// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
+				// `moveVals` for every generated square before `popBestMove()` reads it.
+				forEachCandidateSquare(pos, ttMove, [&](Square sq) {
+					if (!checkRenjuBlack || !pos.isForbidden(sq))
+						pushUnscoredMove(sq);
+				});
+			} else {
+				forEachCandidateSquare(pos, ttMove, [&](Square sq) {
+					if (!checkRenjuBlack || !pos.isForbidden(sq))
+						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+				});
+			}
+		}
+	};
 
 	[[unlikely]] if (pos.cntMove() == 0) { // first move
 		if (Square sq(pos.gameSize() / 2, pos.gameSize() / 2); sq != ttMove)
@@ -527,9 +613,10 @@ void MovePicker::genMove() {
 		bool scanForT5 = !cachedT5;
 
 		if (cachedT5) {
-			if (st.T5Square != ttMove)
-				pushMove(st.T5Square);
-			else
+			if (st.T5Square != ttMove) {
+				if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
+					pushMove(st.T5Square);
+			} else
 				// ttMove was already returned in M_main_tt. For the normal one-T5
 				// contract there is nothing else to generate.
 				scanForT5 = opponentT5Count > 1;
@@ -538,11 +625,17 @@ void MovePicker::genMove() {
 		if (scanForT5) {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove)
+					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove &&
+										 (!checkRenjuBlack || !pos.isForbidden(sq)))
 						pushMove(sq);
 				}
 			}
 		}
+
+		// At root (wideRange == true), if every White T5 square is forbidden for Renju
+		// Black, fall back to legal moves so the engine still plays a legal losing reply.
+		if (checkRenjuBlack && wideRange && endIdx == curIdx && ttMove == Square::NONE)
+			generateFallbackCandidates(shouldUseNnuePolicy());
 	}
 
 	else if (st.cntT[TH4][us]) {
@@ -558,12 +651,14 @@ void MovePicker::genMove() {
 		const bool useNnue = shouldUseNnuePolicy();
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j);
-					(pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty && sq != ttMove) {
+				if (Square sq(i, j); (pos.hasFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq)) &&
+									 pos[sq] == Empty && sq != ttMove && (!checkRenjuBlack || !pos.isForbidden(sq))) {
 					pushMove(sq, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, sq, params)));
 				}
 			}
 		}
+		if (checkRenjuBlack && endIdx == curIdx && ttMove == Square::NONE)
+			generateFallbackCandidates(useNnue);
 	}
 
 	else {
@@ -575,27 +670,8 @@ void MovePicker::genMove() {
 					pushMove(square, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, square, params)));
 			});
 		}
-		if (!restrictedT4H3) {
-			if (wideRange) {
-				if (useNnue)
-					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) { pushUnscoredMove(sq); });
-				else
-					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
-						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
-					});
-			} else {
-				usedCompactCandidates = true;
-				if (useNnue) {
-					// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
-					// `moveVals` for every generated square before `popBestMove()` reads it.
-					forEachCandidateSquare(pos, ttMove, [&](Square sq) { pushUnscoredMove(sq); });
-				} else {
-					forEachCandidateSquare(pos, ttMove, [&](Square sq) {
-						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
-					});
-				}
-			}
-		}
+		if (!restrictedT4H3)
+			generateFallbackCandidates(useNnue);
 	}
 }
 
@@ -603,6 +679,7 @@ void MovePicker::genVCFMove() {
 
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
+	const bool checkRenjuBlack = pos.rule() == Rule::Renju && us == P1;
 
 	Square lastMove = st.move;
 
@@ -623,16 +700,18 @@ void MovePicker::genVCFMove() {
 		bool scanForT5 = !cachedT5;
 
 		if (cachedT5) {
-			if (st.T5Square != ttMove)
-				pushMove(st.T5Square);
-			else
+			if (st.T5Square != ttMove) {
+				if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
+					pushMove(st.T5Square);
+			} else
 				scanForT5 = opponentT5Count > 1;
 		}
 
 		if (scanForT5) {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove)
+					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty && sq != ttMove &&
+										 (!checkRenjuBlack || !pos.isForbidden(sq)))
 						pushMove(sq);
 				}
 			}
@@ -642,7 +721,8 @@ void MovePicker::genVCFMove() {
 	else {
 		constexpr int len = arrLen(EXPAND_L4);
 		for (int i = 0; i < len; i++) {
-			if (Square sq{lastMove + EXPAND_L4[i]}; pos.type(us, sq) >= T4 && pos[sq] == Empty && sq != ttMove)
+			if (Square sq{lastMove + EXPAND_L4[i]}; pos[sq] == Empty && pos.hasFourOrHigherThreat(us, sq) &&
+													sq != ttMove && (!checkRenjuBlack || !pos.isForbidden(sq)))
 				pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
 		}
 	}
@@ -704,7 +784,7 @@ void MovePicker::extraScore() {
 							  : (useNnuePolicy ? scorePolicy(pos, us, sq, params) : int(vals[i]));
 
 		const FType usType = pos.type(us, sq);
-		const bool isThreat = usType >= TH3;
+		const bool isThreat = usType >= TH3 || (pos.rule() == Rule::Renju && us == P1 && usType == Forbid);
 		const int moveIdx = sq.moveIndex();
 		if (pow2Divisors) {
 			const int shift = isThreat ? threatShift : quietShift;
@@ -736,6 +816,7 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 	std::vector<Square> moves;
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
+	const bool checkRenjuBlack = pos.rule() == Rule::Renju && us == P1;
 
 	if (pos.cntMove() == 0) { // first move
 		moves.push_back(Square(pos.gameSize() / 2, pos.gameSize() / 2));
@@ -751,12 +832,14 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 	}
 
 	else if (st.cntT[T5][op]) {
-		if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5)
-			moves.push_back(st.T5Square);
-		else {
+		if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5) {
+			if (!checkRenjuBlack || !pos.isForbidden(st.T5Square))
+				moves.push_back(st.T5Square);
+		} else {
 			for (int i = st.range.x1; i <= st.range.x2; i++) {
 				for (int j = st.range.y1; j <= st.range.y2; j++) {
-					if (Square sq(i, j); pos.type(op, sq) == T5 && pos[sq] == Empty)
+					if (Square sq(i, j);
+						pos.type(op, sq) == T5 && pos[sq] == Empty && (!checkRenjuBlack || !pos.isForbidden(sq)))
 						moves.push_back(sq);
 				}
 			}
@@ -775,7 +858,8 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 	else if (st.cntT[TH4][op]) {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j); (pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4) && pos[sq] == Empty)
+				if (Square sq(i, j); (pos.hasFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq)) &&
+									 pos[sq] == Empty && (!checkRenjuBlack || !pos.isForbidden(sq)))
 					moves.push_back(sq);
 			}
 		}
@@ -786,7 +870,30 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 		if (st.cntT[T4H3][op])
 			restrictedT4H3 = collectT4H3Defence(pos, [&](Square square) { moves.push_back(square); });
 		if (!restrictedT4H3) {
-			forEachWideCandidateSquare(pos, Square::NONE, false, [&](Square sq) { moves.push_back(sq); });
+			forEachWideCandidateSquare(pos, Square::NONE, false, [&](Square sq) {
+				if (!checkRenjuBlack || !pos.isForbidden(sq))
+					moves.push_back(sq);
+			});
+		}
+	}
+
+	// In Renju, if Black's tactical defence squares or local candidates are all
+	// forbidden, fall back to wide candidates and finally a full-board scan so the
+	// engine never emits `bestmove none` while legal non-forbidden moves exist.
+	if (checkRenjuBlack && moves.empty() && !pos.full()) {
+		forEachWideCandidateSquare(pos, Square::NONE, false, [&](Square sq) {
+			if (!pos.isForbidden(sq))
+				moves.push_back(sq);
+		});
+		if (moves.empty()) {
+			const int sz = pos.gameSize();
+			for (int x = 0; x < sz; ++x) {
+				for (int y = 0; y < sz; ++y) {
+					const Square sq(x, y);
+					if (pos[sq] == Empty && !pos.isForbidden(sq))
+						moves.push_back(sq);
+				}
+			}
 		}
 	}
 

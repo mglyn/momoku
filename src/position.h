@@ -50,6 +50,9 @@ struct alignas(uint64_t) Unit {
 	inline Eval::CombEntry comb(Piece side) const {
 		return Eval::combine(line[0][side], line[1][side], line[2][side], line[3][side]);
 	}
+	inline Eval::CombEntry combRenjuBlack() const {
+		return Eval::combineRenjuBlack(line[0].p1, line[1].p1, line[2].p1, line[3].p1);
+	}
 	inline std::array<Eval::CombEntry, SIDE_NUM> combPair() const {
 		// Load the four direction bytes once, then reuse them for both sides.
 		std::array<uint8_t, 4> raw;
@@ -60,12 +63,22 @@ struct alignas(uint64_t) Unit {
 			Eval::combine(static_cast<Eval::LinePattern>(raw[0] >> 4), static_cast<Eval::LinePattern>(raw[1] >> 4),
 						  static_cast<Eval::LinePattern>(raw[2] >> 4), static_cast<Eval::LinePattern>(raw[3] >> 4))};
 	}
+	inline std::array<Eval::CombEntry, SIDE_NUM> combPairRenju() const {
+		std::array<uint8_t, 4> raw;
+		std::memcpy(raw.data(), line, raw.size());
+		return {Eval::combineRenjuBlack(
+					static_cast<Eval::LinePattern>(raw[0] & 0xF), static_cast<Eval::LinePattern>(raw[1] & 0xF),
+					static_cast<Eval::LinePattern>(raw[2] & 0xF), static_cast<Eval::LinePattern>(raw[3] & 0xF)),
+				Eval::combine(static_cast<Eval::LinePattern>(raw[0] >> 4), static_cast<Eval::LinePattern>(raw[1] >> 4),
+							  static_cast<Eval::LinePattern>(raw[2] >> 4),
+							  static_cast<Eval::LinePattern>(raw[3] >> 4))};
+	}
 };
 static_assert(sizeof(Unit) == sizeof(uint64_t));
 
 // A move visits at most 2 * HALF_LINE_LEN empty cells in each direction.
 // Freestyle keeps its compact 32-unit (256 B) per-ply journal stride; 11-cell
-// rules (Standard and future Renju) use a 40-unit (320 B) stride.
+// rules (Standard and Renju) use a 40-unit (320 B) stride.
 constexpr int RESTORE_STRIDE_FREESTYLE = 4 * 2 * Eval::HALF_LINE_LEN;
 constexpr int RESTORE_STRIDE_11 = 4 * 2 * Eval::HALF_LINE_LEN_11;
 using MoveRestore = std::array<Unit, RESTORE_STRIDE_FREESTYLE>;
@@ -101,21 +114,26 @@ class Position {
 	Rule rule_;
 	int restoreStride_;
 
-	uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
-	uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
-	uint64_t codeMain[2 * BOARD_LENGTH - 1] = {}; // x = y
-	uint64_t codeVice[2 * BOARD_LENGTH - 1] = {}; // x = -y
-	void or2Bits(PieceCode p, Square sq);
-	void xor2Bits(PieceCode p, Square sq);
+	// Board bitlines, occupancy, and per-cell patterns are marked mutable strictly
+	// for Position::isForbidden() / validateRenjuBlackT4H3() recursive Renju probes,
+	// which place a temporary Black stone and restore every mutated cell via a
+	// stack-local RAII guard before returning (Position is single-thread owned).
+	mutable uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
+	mutable uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
+	mutable uint64_t codeMain[2 * BOARD_LENGTH - 1] = {}; // x = y
+	mutable uint64_t codeVice[2 * BOARD_LENGTH - 1] = {}; // x = -y
+	void or2Bits(PieceCode p, Square sq) const;
+	void xor2Bits(PieceCode p, Square sq) const;
 	void and2Bits(PieceCode p, Square sq);
 
-	Piece content[BOARD_SIZE] = {};
+	mutable Piece content[BOARD_SIZE] = {};
 
-	Unit units[BOARD_SIZE] = {};
+	mutable Unit units[BOARD_SIZE] = {};
 	Unit* moveRestore;
 
 	StateInfo* _st;
 
+	struct RenjuBlackProbe;
 	template <Rule R> void initUnits();
 	template <Rule R, bool MaintainClassicalEval> void make_move_impl(Square sq);
 
@@ -159,7 +177,7 @@ class Position {
 		return content[sq];
 	}
 	Eval::CombEntry comb(Piece p, Square sq) const {
-		return units[sq].comb(p);
+		return (rule_ == Rule::Renju && p == P1) ? units[sq].combRenjuBlack() : units[sq].comb(p);
 	}
 	FType type(Piece p, Square sq) const {
 		const uint8_t pair = units[sq].typePair;
@@ -201,6 +219,36 @@ class Position {
 		int x = sq.x(), y = sq.y();
 		return x < 0 || y < 0 || x >= _gameSize || y >= _gameSize;
 	}
+	// True iff `sq` is an empty square that is a Renju forbidden move for Black
+	// (overline, double-four, or verified recursive double-three; exact five overrides).
+	// Always false for non-Renju rules and non-empty / out-of-bounds squares.
+	bool isForbidden(Square sq) const;
+	// True iff `sq` is an empty legal move for the current side to move under `rule_`.
+	bool isLegalMove(Square sq) const {
+		if (notin(sq) || content[sq] != Empty)
+			return false;
+		return rule_ != Rule::Renju || _side_to_move != P1 || !isForbidden(sq);
+	}
+	// True iff `sq` holds a four-or-higher threat for `side`, including Renju Black
+	// squares flagged as Forbid that still carry a B4 / F4 / in-line double-four line.
+	bool hasFourOrHigherThreat(Piece side, Square sq) const {
+		const FType t = type(side, sq);
+		if (t >= T4)
+			return true;
+		if (rule_ == Rule::Renju && side == P1 && t == Forbid) {
+			for (int d = 0; d < 4; ++d) {
+				const Eval::LinePattern lp = units[sq].line[d].p1;
+				if (lp == Eval::L_BLOCK_FOUR || lp == Eval::L_OPEN_FOUR || lp == Eval::L_DOUBLE_FOUR)
+					return true;
+			}
+		}
+		return false;
+	}
+	// Validate that a Renju Black T4H3 square `attack` produces a genuine (non-forbidden)
+	// open-four follow-up along `f3Dir`, and collect up to two opposite-side extra defence
+	// squares when one end of `defenceMask` is forbidden for Black.
+	bool validateRenjuBlackT4H3(Square attack, int f3Dir, uint8_t defenceMask, Square extraOut[2],
+								int& extraCount) const;
 	void make_move(Square sq);
 	void undo();
 	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);

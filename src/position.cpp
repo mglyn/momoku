@@ -222,6 +222,126 @@ inline std::pair<FType, FType> classifyThreatsFast(uint32_t packedLines) {
 	return {SUM_TO_FTYPE[sum & 0xFFu], SUM_TO_FTYPE[sum >> 8]};
 }
 
+// Additive threat encoding for Renju NNUE-mode make_move_impl<Rule::Renju, false>
+// and RenjuBlackProbe.
+//
+// For Renju Black (low 16 bits): {TH3=1, T4=5, TH4=21, OL/DF4=42, T5=200}.
+//   - Max without T5: 4*42 = 168 < 200  => sum >= 200 iff T5
+//   - >= 1 OL/DF4 or >= 2 TH4           => sum >= 42 -> Forbid
+//   - 1 TH4 + >=1 T4 (26..36) or >=2 TH3 (23..24) -> Forbid; 1 TH4 + <=1 TH3 (21..22) -> TH4
+//   - 0 TH4: >=2 T4 (10..20) or 1 T4 + >=2 TH3 (7..8) or >=2 TH3 (2..4) -> Forbid
+//            1 T4 + 1 TH3 (6) -> T4H3, 1 T4 (5) -> T4, 1 TH3 (1) -> TH3, 0 -> TNone
+// For Renju White (high 16 bits): exact Freestyle weights via SUM_TO_FTYPE.
+constexpr uint16_t renjuBlackLineWeight(Eval::LinePattern pattern) {
+	switch (pattern) {
+	case Eval::L_OPEN_THREE_SPLIT:
+	case Eval::L_OPEN_THREE_STRAIGHT:
+		return 1;
+	case Eval::L_BLOCK_FOUR:
+		return 5;
+	case Eval::L_OPEN_FOUR:
+		return 21;
+	case Eval::L_DOUBLE_FOUR:
+	case Eval::L_OVERLINE:
+		return 42;
+	case Eval::L_FIVE:
+		return 200;
+	default:
+		return 0;
+	}
+}
+
+alignas(64) constexpr std::array<uint32_t, 256> LINE_PAIR_THREAT_RENJU = []() {
+	std::array<uint32_t, 256> tbl{};
+	for (int b = 0; b < 256; ++b) {
+		const uint32_t w1 = renjuBlackLineWeight(static_cast<Eval::LinePattern>(b & 0xF));
+		const uint32_t w2 = lineThreatWeight(static_cast<Eval::LinePattern>(b >> 4));
+		tbl[b] = w1 | (w2 << 16);
+	}
+	return tbl;
+}();
+
+alignas(64) constexpr std::array<FType, 201> RENJU_BLACK_SUM_TO_FTYPE = []() {
+	std::array<FType, 201> tbl{};
+	for (int sum = 0; sum <= 200; ++sum) {
+		if (sum >= 200)
+			tbl[sum] = T5;
+		else if (sum >= 23)
+			tbl[sum] = Forbid;
+		else if (sum >= 21)
+			tbl[sum] = TH4;
+		else if (sum >= 7)
+			tbl[sum] = Forbid;
+		else if (sum == 6)
+			tbl[sum] = T4H3;
+		else if (sum == 5)
+			tbl[sum] = T4;
+		else if (sum >= 2)
+			tbl[sum] = Forbid;
+		else if (sum == 1)
+			tbl[sum] = TH3;
+		else
+			tbl[sum] = TNone;
+	}
+	return tbl;
+}();
+
+static_assert(
+	[]() {
+		for (int a = 0; a < Eval::LINE_PATTERN_NB; ++a)
+			for (int b = a; b < Eval::LINE_PATTERN_NB; ++b)
+				for (int c = b; c < Eval::LINE_PATTERN_NB; ++c)
+					for (int d = c; d < Eval::LINE_PATTERN_NB; ++d) {
+						const Eval::LinePattern pats[4] = {
+							static_cast<Eval::LinePattern>(a), static_cast<Eval::LinePattern>(b),
+							static_cast<Eval::LinePattern>(c), static_cast<Eval::LinePattern>(d)};
+						int c5 = 0, col = 0, cf4 = 0, c4 = 0, c3 = 0;
+						for (Eval::LinePattern p : pats) {
+							if (p == Eval::L_FIVE)
+								++c5;
+							else if (p == Eval::L_OVERLINE || p == Eval::L_DOUBLE_FOUR)
+								++col;
+							else if (p == Eval::L_OPEN_FOUR) {
+								++cf4;
+								++c4;
+							} else if (p == Eval::L_BLOCK_FOUR)
+								++c4;
+							else if (p == Eval::L_OPEN_THREE_STRAIGHT || p == Eval::L_OPEN_THREE_SPLIT)
+								++c3;
+						}
+						FType expectedBlack = TNone;
+						if (c5)
+							expectedBlack = T5;
+						else if (col || c4 >= 2 || c3 >= 2)
+							expectedBlack = Forbid;
+						else if (cf4)
+							expectedBlack = TH4;
+						else if (c4 && c3)
+							expectedBlack = T4H3;
+						else if (c4)
+							expectedBlack = T4;
+						else if (c3)
+							expectedBlack = TH3;
+
+						const uint32_t sum = LINE_PAIR_THREAT_RENJU[a] + LINE_PAIR_THREAT_RENJU[b] +
+											 LINE_PAIR_THREAT_RENJU[c] + LINE_PAIR_THREAT_RENJU[d];
+						const uint32_t bSum = sum & 0xFFFFu;
+						const FType actualBlack = RENJU_BLACK_SUM_TO_FTYPE[bSum < 200u ? bSum : 200u];
+						if (actualBlack != expectedBlack)
+							return false;
+					}
+		return true;
+	}(),
+	"LINE_PAIR_THREAT_RENJU / RENJU_BLACK_SUM_TO_FTYPE must match Renju Black classification for every 4-line tuple");
+
+inline std::pair<FType, FType> classifyThreatsRenjuFast(uint32_t packedLines) {
+	const uint32_t sum =
+		LINE_PAIR_THREAT_RENJU[packedLines & 0xFFu] + LINE_PAIR_THREAT_RENJU[(packedLines >> 8) & 0xFFu] +
+		LINE_PAIR_THREAT_RENJU[(packedLines >> 16) & 0xFFu] + LINE_PAIR_THREAT_RENJU[packedLines >> 24];
+	const uint32_t bSum = sum & 0xFFFFu;
+	return {RENJU_BLACK_SUM_TO_FTYPE[bSum < 200u ? bSum : 200u], SUM_TO_FTYPE[sum >> 16]};
+}
+
 // Single-register view of the 8-byte Unit layout on little-endian targets:
 //   bits [ 0..31] : line[0..3] (four LinePatternPair bytes)
 //   bits [32..39] : typePair   (P1 FType in low nibble, P2 FType in high nibble)
@@ -290,7 +410,7 @@ bool init = []() -> bool {
 	return true;
 }();
 
-void Position::or2Bits(PieceCode k, Square sq) {
+void Position::or2Bits(PieceCode k, Square sq) const {
 	int x = sq.abx(), y = sq.aby();
 	codeLR[x] |= k << 2 * y;
 	codeUD[y] |= k << 2 * x;
@@ -298,7 +418,7 @@ void Position::or2Bits(PieceCode k, Square sq) {
 	codeVice[x + y] |= k << 2 * y;
 }
 
-void Position::xor2Bits(PieceCode k, Square sq) {
+void Position::xor2Bits(PieceCode k, Square sq) const {
 	int x = sq.abx(), y = sq.aby();
 	codeLR[x] ^= k << 2 * y;
 	codeUD[y] ^= k << 2 * x;
@@ -383,10 +503,12 @@ template <Rule R> void Position::initUnits() {
 			for (int i = 0; i < 4; ++i) {
 				if constexpr (R == Rule::Freestyle)
 					v.line[i] = Eval::decodeLine(lineCode(sq, i));
-				else
+				else if constexpr (R == Rule::Standard)
 					v.line[i] = Eval::decodeLineStandard(lineCode11(sq, i));
+				else
+					v.line[i] = Eval::decodeLineRenju(lineCode11(sq, i));
 			}
-			const auto pair = v.combPair();
+			const auto pair = (R == Rule::Renju) ? v.combPairRenju() : v.combPair();
 			addEmptyPoint(st, pair[P1], pair[P2]);
 			v.typePair = packTypes(pair[P1].type(), pair[P2].type());
 		}
@@ -398,7 +520,7 @@ Position::Position(int gameSize, bool maintainClassicalEval, Rule rule)
 	: maintainClassicalEval_(maintainClassicalEval), rule_(rule),
 	  restoreStride_(rule == Rule::Freestyle ? RESTORE_STRIDE_FREESTYLE : RESTORE_STRIDE_11) {
 	assert(gameSize == RULE_BOARD_SIZE);
-	assert(rule == Rule::Freestyle || rule == Rule::Standard);
+	assert(rule == Rule::Freestyle || rule == Rule::Standard || rule == Rule::Renju);
 	(void)gameSize;
 	_gameSize = RULE_BOARD_SIZE;
 
@@ -422,8 +544,10 @@ Position::Position(int gameSize, bool maintainClassicalEval, Rule rule)
 	}
 	if (rule_ == Rule::Freestyle)
 		initUnits<Rule::Freestyle>();
-	else
+	else if (rule_ == Rule::Standard)
 		initUnits<Rule::Standard>();
+	else
+		initUnits<Rule::Renju>();
 }
 
 Position::Position(const Position& cpos) {
@@ -511,11 +635,16 @@ void Position::make_move(Square sq) {
 			make_move_impl<Rule::Freestyle, true>(sq);
 		else
 			make_move_impl<Rule::Freestyle, false>(sq);
-	} else {
+	} else if (rule_ == Rule::Standard) {
 		if (maintainClassicalEval_)
 			make_move_impl<Rule::Standard, true>(sq);
 		else
 			make_move_impl<Rule::Standard, false>(sq);
+	} else {
+		if (maintainClassicalEval_)
+			make_move_impl<Rule::Renju, true>(sq);
+		else
+			make_move_impl<Rule::Renju, false>(sq);
 	}
 }
 
@@ -585,8 +714,10 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 	auto decodeWindow = [](uint64_t window) -> Eval::LinePatternPair {
 		if constexpr (R == Rule::Freestyle)
 			return Eval::decodeLine(window);
-		else
+		else if constexpr (R == Rule::Standard)
 			return Eval::decodeLineStandard(window);
+		else
+			return Eval::decodeLineRenju(window);
 	};
 
 	forEachDirection([&](auto dirTag) {
@@ -625,7 +756,9 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 				constexpr int d1 = (Dir + 1) & 3;
 				constexpr int d2 = (Dir + 2) & 3;
 				constexpr int d3 = (Dir + 3) & 3;
-				const Eval::CombEntry* rowP1 = Eval::combineRow(v.line[d1][P1], v.line[d2][P1], v.line[d3][P1]);
+				const Eval::CombEntry* rowP1 =
+					(R == Rule::Renju) ? Eval::combineRowRenjuBlack(v.line[d1][P1], v.line[d2][P1], v.line[d3][P1])
+									   : Eval::combineRow(v.line[d1][P1], v.line[d2][P1], v.line[d3][P1]);
 				const Eval::CombEntry* rowP2 = Eval::combineRow(v.line[d1][P2], v.line[d2][P2], v.line[d3][P2]);
 				const Eval::CombEntry newP1 = rowP1[newLine[P1]];
 				const Eval::CombEntry newP2 = rowP2[newLine[P2]];
@@ -657,7 +790,8 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 				// Only journal neighbors whose line pattern actually changed, shrinking undo().
 				unit.store(restore[restoreIndex++]);
 				const uint32_t newLines = unit.withLine<Dir>(newLineByte);
-				const auto [newP1Type, newP2Type] = classifyThreatsFast(newLines);
+				const auto [newP1Type, newP2Type] =
+					(R == Rule::Renju) ? classifyThreatsRenjuFast(newLines) : classifyThreatsFast(newLines);
 
 				const uint8_t oldTypePair = unit.typePair();
 				const uint8_t newTypePair = packTypes(newP1Type, newP2Type);
@@ -709,6 +843,212 @@ void Position::undo() {
 		const Unit& previous = restore[i];
 		units[previous.square] = previous;
 	}
+}
+
+// Stack-local RAII probe that places a temporary Black stone under Rule::Renju,
+// incrementally updates empty neighbors' line/typePair caches within ±5, and
+// restores every mutated cell bit-identically on scope exit without touching
+// StateInfo, Zobrist keys, move history, or side-to-move.
+struct Position::RenjuBlackProbe {
+	const Position& pos;
+	Square sq;
+	Unit saved[RESTORE_STRIDE_11];
+	int savedCount = 0;
+
+	RenjuBlackProbe(const Position& position, Square square) : pos(position), sq(square) {
+		assert(pos.rule_ == Rule::Renju && !pos.notin(sq) && pos.content[sq] == Empty);
+		pos.content[sq] = P1;
+		pos.or2Bits(C_P1, sq);
+
+		constexpr int d = Eval::HALF_LINE_LEN_11;
+		constexpr uint64_t WINDOW_CENTER_MASK = 0x3ULL << (2 * d);
+		const int x = sq.abx(), y = sq.aby();
+		const uint64_t code[4] = {(y - 2 * d) < 0 ? pos.codeLR[x] << 2 * (2 * d - y) : pos.codeLR[x] >> 2 * (y - 2 * d),
+								  (x - 2 * d) < 0 ? pos.codeUD[y] << 2 * (2 * d - x) : pos.codeUD[y] >> 2 * (x - 2 * d),
+								  (y - 2 * d) < 0 ? pos.codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y)
+												  : pos.codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
+								  (y - 2 * d) < 0 ? pos.codeVice[x + y] << 2 * (2 * d - y)
+												  : pos.codeVice[x + y] >> 2 * (y - 2 * d)};
+
+		forEachDirection([&](auto dirTag) {
+			constexpr int Dir = dirTag.value;
+			constexpr int step = Direction4[Dir];
+			uint64_t c = code[Dir];
+			int nposRaw = sq._sq - d * step;
+
+			for (int j = -d; j <= d; c >>= 2, nposRaw += step, ++j) {
+				if ((c & WINDOW_CENTER_MASK) != 0)
+					continue;
+				Square npos{nposRaw};
+				Unit& v = pos.units[npos];
+				const PackedUnit unit = PackedUnit::load(v);
+				const uint8_t newLineByte = linePatternByte(Eval::decodeLineRenju(c));
+				if (unit.lineByte<Dir>() == newLineByte)
+					continue;
+
+				unit.store(saved[savedCount++]);
+				const uint32_t newLines = unit.withLine<Dir>(newLineByte);
+				const auto [newP1Type, newP2Type] = classifyThreatsRenjuFast(newLines);
+				unit.withUpdated(newLines, packTypes(newP1Type, newP2Type)).store(v);
+			}
+		});
+		assert(savedCount <= RESTORE_STRIDE_11);
+	}
+
+	~RenjuBlackProbe() {
+		pos.content[sq] = Empty;
+		pos.xor2Bits(C_P1, sq);
+		for (int i = 0; i < savedCount; ++i) {
+			const Unit& previous = saved[i];
+			pos.units[previous.square] = previous;
+		}
+	}
+
+	RenjuBlackProbe(const RenjuBlackProbe&) = delete;
+	RenjuBlackProbe& operator=(const RenjuBlackProbe&) = delete;
+};
+
+bool Position::isForbidden(Square sq) const {
+	if (rule_ != Rule::Renju || notin(sq) || content[sq] != Empty)
+		return false;
+	if (type(P1, sq) != Forbid)
+		return false;
+
+	int winByFour = 0;
+	for (int dir = 0; dir < 4; ++dir) {
+		const Eval::LinePattern p = units[sq].line[dir].p1;
+		// Overline or in-line double-four is unconditionally forbidden (exact-5
+		// already overrides Forbid in COMB_TABLE_RENJU_BLACK).
+		if (p == Eval::L_OVERLINE || p == Eval::L_DOUBLE_FOUR)
+			return true;
+		if (p == Eval::L_BLOCK_FOUR || p == Eval::L_OPEN_FOUR) {
+			if (++winByFour >= 2)
+				return true;
+		}
+	}
+
+	// Remaining candidate forbidden case: double-three. Place Black at `sq` via a
+	// stack-local RAII probe and count directions whose open three can extend to a
+	// legal (non-forbidden) open four or exact five. `units[sq]` stays frozen at its
+	// pre-placement patterns throughout the probe because the neighbor walk skips j==0.
+	RenjuBlackProbe probe(*this, sq);
+
+	constexpr int MaxFindDist = 4;
+	int winByThree = 0;
+
+	for (int dir = 0; dir < 4; ++dir) {
+		const Eval::LinePattern p = units[sq].line[dir].p1;
+		if (p != Eval::L_OPEN_THREE_SPLIT && p != Eval::L_OPEN_THREE_STRAIGHT)
+			continue;
+
+		bool validThree = false;
+		for (int sign : {-1, 1}) {
+			int posiRaw = sq._sq;
+			for (int i = 0; i < MaxFindDist; ++i) {
+				posiRaw += sign * Direction4[dir];
+				Square posi{posiRaw};
+				const Piece piece = content[posi];
+				if (piece == Empty) {
+					const FType pt = type(P1, posi);
+					const Eval::LinePattern lp = units[posi].line[dir].p1;
+					if (pt == TH4 || lp == Eval::L_FIVE ||
+						(pt == Forbid && lp == Eval::L_OPEN_FOUR && !isForbidden(posi))) {
+						validThree = true;
+					}
+					break;
+				}
+				if (piece != P1)
+					break;
+			}
+			if (validThree)
+				break;
+		}
+
+		if (validThree && ++winByThree >= 2)
+			return true;
+	}
+
+	return false;
+}
+
+bool Position::validateRenjuBlackT4H3(Square attack, int f3Dir, uint8_t defenceMask, Square extraOut[2],
+									  int& extraCount) const {
+	extraCount = 0;
+	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
+		return false;
+
+	RenjuBlackProbe probe(*this, attack);
+
+	// Check whether playing Black at `attack` actually creates a legal open-four
+	// follow-up along `f3Dir` (otherwise this Black T4H3 is a fake threat whose
+	// follow-up open four is forbidden).
+	bool hasLegalFlex4 = false;
+	for (int sign : {-1, 1}) {
+		int posiRaw = attack._sq;
+		for (int i = 0; i < 4; ++i) {
+			posiRaw += sign * Direction4[f3Dir];
+			Square posi{posiRaw};
+			const Piece piece = content[posi];
+			if (piece == Empty) {
+				const FType pt = type(P1, posi);
+				const Eval::LinePattern lp = units[posi].line[f3Dir].p1;
+				if (pt == TH4 || (pt == Forbid && lp == Eval::L_OPEN_FOUR && !isForbidden(posi)))
+					hasLegalFlex4 = true;
+				break;
+			}
+			if (piece != P1)
+				break;
+		}
+		if (hasLegalFlex4)
+			break;
+	}
+	if (!hasLegalFlex4)
+		return false;
+
+	// If any masked defence square on one side of `f3Dir` is forbidden for Black,
+	// White may defend by blocking the next empty square past the opposite side of
+	// the defence mask (matching Rapfi's findF3LineDefence).
+	Square leftRenjuDefence = Square::NONE;
+	Square rightRenjuDefence = Square::NONE;
+	bool foundLeftForbidden = false;
+	bool foundRightForbidden = false;
+
+	bool prevFound = false;
+	int posiRaw = attack._sq;
+	for (int i = 0; i < 4; ++i) {
+		posiRaw -= Direction4[f3Dir];
+		Square posi{posiRaw};
+		if ((defenceMask >> (3 - i)) & 1U) {
+			prevFound = true;
+			if (isForbidden(posi))
+				foundLeftForbidden = true;
+		} else if (prevFound && !notin(posi) && content[posi] == Empty) {
+			leftRenjuDefence = posi;
+			prevFound = false;
+		}
+	}
+
+	prevFound = false;
+	posiRaw = attack._sq;
+	for (int i = 0; i < 4; ++i) {
+		posiRaw += Direction4[f3Dir];
+		Square posi{posiRaw};
+		if ((defenceMask >> (4 + i)) & 1U) {
+			prevFound = true;
+			if (isForbidden(posi))
+				foundRightForbidden = true;
+		} else if (prevFound && !notin(posi) && content[posi] == Empty) {
+			rightRenjuDefence = posi;
+			prevFound = false;
+		}
+	}
+
+	if (foundLeftForbidden && rightRenjuDefence != Square::NONE)
+		extraOut[extraCount++] = rightRenjuDefence;
+	if (foundRightForbidden && leftRenjuDefence != Square::NONE)
+		extraOut[extraCount++] = leftRenjuDefence;
+
+	return true;
 }
 
 void Position::apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask) {

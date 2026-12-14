@@ -25,7 +25,7 @@
 
 #include <cmath>
 
-static constexpr int checkMate(const Stack* ss, const Position& pos) {
+static int checkMate(const Stack* ss, const Position& pos) {
 	Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();
 
@@ -36,15 +36,39 @@ static constexpr int checkMate(const Stack* ss, const Position& pos) {
 		return mate_in(ss->ply);
 
 	int op5 = st.cntT[T5][op];
-	if (op5)
-		return op5 > 1 ? mated_in(ss->ply + 1) : 0;
+	if (op5) {
+		if (op5 > 1)
+			return mated_in(ss->ply + 1);
+		if (pos.rule() == Rule::Renju && us == P1) {
+			Square defSq = Square::NONE;
+			if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5) {
+				defSq = st.T5Square;
+			} else {
+				for (int i = st.range.x1; i <= st.range.x2 && defSq == Square::NONE; ++i) {
+					for (int j = st.range.y1; j <= st.range.y2; ++j) {
+						if (Square sq(i, j); pos[sq] == Empty && pos.type(op, sq) == T5) {
+							defSq = sq;
+							break;
+						}
+					}
+				}
+			}
+			if (defSq != Square::NONE && pos.isForbidden(defSq))
+				return mated_in(ss->ply + 1);
+		}
+		return 0;
+	}
 
 	if (st.cntT[TH4][us])
 		return mate_in(ss->ply + 2);
 
 	// Each square counts only under its strongest threat type.
+	// In Renju, Black's T4H3 can fail if its open-four follow-up is forbidden,
+	// and White's TDH3/T4H3 can be interrupted if Black holds a false-forbidden
+	// counter-four (tracked under cntT[Forbid][P1]).
 	if ((st.cntT[TDH3][us] || st.cntT[T4H3][us]) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op]) {
-		return mate_in(ss->ply + 4);
+		if (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1]))
+			return mate_in(ss->ply + 4);
 	}
 
 	return VALUE_ZERO;
@@ -274,7 +298,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 	bool inForcedMateTail = false;
 	size_t validLen = 0;
 	for (Square sq : pv) {
-		if (!sq.is_ok() || pos.notin(sq) || pos[sq] != Empty || pos.full())
+		if (!sq.is_ok() || !pos.isLegalMove(sq) || pos.full())
 			return;
 		const Piece us = pos.side_to_move();
 		const Piece op = ~us;
@@ -284,8 +308,10 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		if (!winsNow) {
 			if (st.cntT[T5][op] > 1)
 				inForcedMateTail = true;
-			else if (st.cntT[T5][op] == 0 && (ft == TH4 || ((ft == T4H3 || ft == TDH3) && !st.cntT[T4][op] &&
-															!st.cntT[T4H3][op] && !st.cntT[TH4][op])))
+			else if (st.cntT[T5][op] == 0 &&
+					 (ft == TH4 ||
+					  ((ft == T4H3 || ft == TDH3) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op] &&
+					   (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1])))))
 				inForcedMateTail = true;
 		}
 		pos.make_move(sq);
@@ -301,7 +327,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		for (int x = 0; x < sz; ++x) {
 			for (int y = 0; y < sz; ++y) {
 				const Square sq(x, y);
-				if (pos[sq] == Empty && pos.type(side, sq) == target)
+				if (pos.isLegalMove(sq) && pos.type(side, sq) == target)
 					return sq;
 			}
 		}
@@ -309,7 +335,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 	};
 
 	auto isLegalTtMove = [&](Square sq) -> bool {
-		if (!sq.is_ok() || pos.notin(sq) || pos[sq] != Empty)
+		if (!sq.is_ok() || !pos.isLegalMove(sq))
 			return false;
 		const Piece us = pos.side_to_move();
 		const Piece op = ~us;
@@ -321,7 +347,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 		if (st.cntT[TH4][us])
 			return pos.type(us, sq) == TH4;
 		if (st.cntT[TH4][op])
-			return pos.type(us, sq) >= T4 || pos.type(op, sq) >= T4;
+			return pos.hasFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq);
 		return true;
 	};
 
@@ -337,8 +363,8 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			const auto [ttHit, ttData] = tt.probe_readonly(pos.key());
 			if (ttHit && isLegalTtMove(ttData.move))
 				next = ttData.move;
-			else if (st.cntT[T5][op] == 1 && st.move != Square::NONE && !pos.notin(st.T5Square) &&
-					 pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5)
+			else if (st.cntT[T5][op] == 1 && st.move != Square::NONE && pos.isLegalMove(st.T5Square) &&
+					 pos.type(op, st.T5Square) == T5)
 				next = st.T5Square;
 			else
 				next = findSquareOfType(op, T5);
@@ -348,21 +374,23 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			next = findSquareOfType(us, TH4);
 			inForcedMateTail = true;
 		} else if ((st.cntT[T4H3][us] > 0 || st.cntT[TDH3][us] > 0) && !st.cntT[T4][op] && !st.cntT[T4H3][op] &&
-				   !st.cntT[TH4][op]) {
+				   !st.cntT[TH4][op] && (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1]))) {
 			next = st.cntT[T4H3][us] > 0 ? findSquareOfType(us, T4H3) : findSquareOfType(us, TDH3);
 			inForcedMateTail = true;
 		} else {
 			const auto [ttHit, ttData] = tt.probe_readonly(pos.key());
 			if (ttHit && isLegalTtMove(ttData.move)) {
 				next = ttData.move;
-			} else if (st.cntT[TH4][op] > 0 && (inForcedMateTail || (st.cntT[TH4][op] >= 3 && !st.cntT[T4][us] &&
-																	 !st.cntT[T4H3][us] && !st.cntT[TH4][us]))) {
+			} else if (st.cntT[TH4][op] > 0 &&
+					   (inForcedMateTail ||
+						(st.cntT[TH4][op] >= 3 && !st.cntT[T4][us] && !st.cntT[T4H3][us] && !st.cntT[TH4][us] &&
+						 (pos.rule() != Rule::Renju || us != P1 || !st.cntT[Forbid][P1])))) {
 				next = findSquareOfType(op, TH4);
 				inForcedMateTail = true;
 			}
 		}
 
-		if (!next.is_ok() || pos.notin(next) || pos[next] != Empty)
+		if (!next.is_ok() || !pos.isLegalMove(next))
 			break;
 		const bool winsNow = pos.type(us, next) == T5;
 		pv.push_back(next);
@@ -974,7 +1002,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 		// Update move heuristics for ttMove
 		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) < TH3) {
+		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) == TNone) {
 
 			int bonus = statBonus(depth, params);
 
@@ -1082,7 +1110,11 @@ moves_loop:
 
 		move = mp.nextMove();
 		if (move == Square::NONE) {
-			if (!is_loss(bestValue) || bestValue == -VALUE_INFINITE || !mp.tryExpandWide())
+			const bool allowRenjuEmptyExpand =
+				pos.rule() == Rule::Renju && us == P1 && excludedMove == Square::NONE && moveCount == 0;
+			if (!allowRenjuEmptyExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
+				break;
+			if (!mp.tryExpandWide())
 				break;
 			move = mp.nextMove();
 			if (move == Square::NONE)
@@ -1174,7 +1206,8 @@ moves_loop:
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
-			const bool givesThreat = ss->moveFT[us] >= TH3;
+			const bool givesThreat =
+				ss->moveFT[us] >= TH3 || (pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid);
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
 									  cutNode, improving || opT, givesThreat, params);
@@ -1280,7 +1313,7 @@ moves_loop:
 		// If the move is worse than some previously searched move,
 		// remember it, to update its stats later.
 		if (move != bestMove && moveCount <= 32) {
-			if (ss->moveFT[us] >= TH3)
+			if (ss->moveFT[us] >= TH3 || (pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid))
 				threatsSearched.push_back(move);
 			else if (!opT5)
 				quietsSearched.push_back(move);
@@ -1313,7 +1346,8 @@ moves_loop:
 			if (prev2Idx >= 0)
 				cont2History[us][prev2Idx][sqIdx] << delta;
 		};
-		if (pos.type(us, bestMove) >= TH3) {
+		const FType bestFT = pos.type(us, bestMove);
+		if (bestFT >= TH3 || (pos.rule() == Rule::Renju && us == P1 && bestFT == Forbid)) {
 
 			mainHistory[us][bestMove][HIST_THREAT] << bonus;
 			updateCont(bestMove, bonus);
@@ -1482,7 +1516,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	// synthetic positions with no prior move. Bypassing `MovePicker` avoids VCF generation
 	// and selection overhead for this single legal block.
 	const bool hasForcedT5Reply = opT5 == 1 && st.move != Square::NONE && !pos.notin(st.T5Square) &&
-								  pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5;
+								  pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5 &&
+								  pos.isLegalMove(st.T5Square);
 	if (hasForcedT5Reply) {
 		move = st.T5Square;
 		ss->moveFT[P1] = pos.type(P1, move);
@@ -1518,7 +1553,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		ss->moveFT[P2] = pos.type(P2, move);
 
 		// Futility pruning and moveCount pruning
-		if (!is_loss(bestValue) && ss->moveFT[us] < T4) {
+		if (!is_loss(bestValue) && ss->moveFT[us] < T4 &&
+			!(pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid)) {
 			if (!disableQsQuietPrune && moveCount > params.qsearchQuietLimit)
 				continue;
 		}
