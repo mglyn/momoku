@@ -1131,7 +1131,8 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 	}
 	if (!hasPlainFlex4 && !hasMaskedFlex4)
 		return false;
-	if (usedMaskedFlex4 && !hasPlainFlex4 && hasMaskedFlex4)
+	if (usedMaskedFlex4 && ((!hasPlainFlex4 && hasMaskedFlex4) ||
+							(counterRefutationSq != Square::NONE && type(P1, counterRefutationSq) == Forbid)))
 		*usedMaskedFlex4 = true;
 
 	// If any masked defence square on one side of `f3Dir` is forbidden for Black,
@@ -1321,6 +1322,25 @@ int Position::collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Squ
 				if (!anyStillValid)
 					out[outCount++] = wSq;
 			}
+		}
+	}
+	return outCount;
+}
+
+int Position::collectRenjuBlackCounterUnforbidDefences(Square attack, Square b4Square, Square out[MAX_MOVE]) const {
+	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty || b4Square == Square::NONE ||
+		b4Square == attack || notin(b4Square) || content[b4Square] != Empty)
+		return 0;
+
+	int outCount = 0;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square bSq(x, y);
+			if (content[bSq] != Empty || bSq == attack || bSq == b4Square || isForbidden(bSq))
+				continue;
+			RenjuStoneProbe prepProbe(*this, bSq, P1);
+			if (renjuCounterFourNeutralizesT4H3(P2, attack, b4Square))
+				out[outCount++] = bSq;
 		}
 	}
 	return outCount;

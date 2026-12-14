@@ -559,8 +559,12 @@ def check_hugepages_regressions(engine, weight):
                 + "eval\npolicy\nquit\n"
             )
             r = subprocess.run([engine], input=script, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0 or r.stderr.strip():
-                raise AssertionError(f"renju query failed: rc={r.returncode}, err={r.stderr!r}")
+            info_errs = [
+                ln.strip() for ln in r.stdout.splitlines()
+                if ln.startswith("info string ") and not ln.startswith("info string nnue_isa ")
+            ]
+            if r.returncode != 0 or r.stderr.strip() or info_errs:
+                raise AssertionError(f"renju query failed: rc={r.returncode}, err={r.stderr!r}, info={info_errs!r}")
             evs = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("info eval ")]
             pls = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("info policy ")]
             if len(evs) != 1 or len(pls) != 1:
@@ -590,6 +594,12 @@ def check_hugepages_regressions(engine, weight):
             "eval\npolicy\n"
             f"position startpos moves {white_pos}\n"
             "eval\npolicy\n"
+            # T-03b: from ACTIVE dual-weight Renju state, interactive dual-<internal> bench must disable NNUE
+            # inside the bench and restore the parent dual-weight session identically afterward.
+            "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>\n"
+            "isready\n"
+            f"position startpos moves {black_pos}\n"
+            "eval\npolicy\n"
             # Active-state unload via dual-<internal> options (T-03b): must disable NNUE cleanly.
             "setoption name NNUEBlackFile value <internal>\n"
             "setoption name NNUEWhiteFile value <internal>\n"
@@ -599,20 +609,28 @@ def check_hugepages_regressions(engine, weight):
             "quit\n"
         )
         ds = subprocess.run([engine], input=dual_script, capture_output=True, text=True, timeout=30)
-        if ds.returncode != 0 or ds.stderr.strip():
-            raise AssertionError(f"dual-weight Renju UCI session failed: rc={ds.returncode}, err={ds.stderr!r}")
+        ds_info_errs = [
+            ln.strip() for ln in ds.stdout.splitlines()
+            if ln.startswith("info string ") and not ln.startswith("info string nnue_isa ")
+        ]
+        if ds.returncode != 0 or ds_info_errs:
+            raise AssertionError(f"dual-weight Renju UCI session failed: rc={ds.returncode}, info={ds_info_errs!r}, err={ds.stderr!r}")
+        if "Rule                : renju" not in ds.stderr or "NNUE enabled        : no" not in ds.stderr:
+            raise AssertionError(f"dual-<internal> bench from active Renju NNUE did not run classical renju bench: err={ds.stderr!r}")
         d_evals = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info eval ")]
         d_pols = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info policy ")]
-        if len(d_evals) != 3 or len(d_pols) != 3:
-            raise AssertionError(f"dual-weight Renju expected 3 eval+policy pairs, got {d_evals!r} / {d_pols!r}")
+        if len(d_evals) != 4 or len(d_pols) != 4:
+            raise AssertionError(f"dual-weight Renju expected 4 eval+policy pairs, got {d_evals!r} / {d_pols!r}")
         if not (d_evals[0].endswith("nnue 1") and "nnue 1 " in d_pols[0] and d_evals[1].endswith("nnue 1") and "nnue 1 " in d_pols[1]):
             raise AssertionError(f"dual-weight Renju expected nnue 1 for both perspectives, got {d_evals[:2]!r} / {d_pols[:2]!r}")
         if (d_evals[0], d_pols[0]) != ref_b_on_b:
             raise AssertionError(f"dual-weight Renju Black perspective mismatch: {(d_evals[0], d_pols[0])!r} != {ref_b_on_b!r}")
         if (d_evals[1], d_pols[1]) != ref_w_on_w:
             raise AssertionError(f"dual-weight Renju White perspective mismatch: {(d_evals[1], d_pols[1])!r} != {ref_w_on_w!r}")
-        if not d_evals[2].endswith("nnue 0") or "nnue 0 " not in d_pols[2]:
-            raise AssertionError(f"dual-<internal> unload from active Renju NNUE did not disable NNUE: {d_evals[2]!r} / {d_pols[2]!r}")
+        if (d_evals[2], d_pols[2]) != ref_b_on_b:
+            raise AssertionError(f"dual-<internal> bench altered restored parent Renju dual-weight session: {(d_evals[2], d_pols[2])!r} != {ref_b_on_b!r}")
+        if not d_evals[3].endswith("nnue 0") or "nnue 0 " not in d_pols[3]:
+            raise AssertionError(f"dual-<internal> unload from active Renju NNUE did not disable NNUE: {d_evals[3]!r} / {d_pols[3]!r}")
 
 
 def check_renju_bench_cli(engine):

@@ -2114,6 +2114,42 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(pRecT4H3.isForbidden(Square(7, 6)),
 				  "P1-07 R6 T4H3: after White (8,8), Black (7,6) must flip to true forbidden");
 		}
+
+		// 5m. P1-08 (R7): Black preparatory move (7,8) turns one arm of Black's 4x4 forbidden square
+		// (10,5) into an overline, un-forbidding (10,5) into a legal TH4 counter-four against White's
+		// (7,5) T4H3 while simultaneously blocking White's (7,8)->(5,6) forbidden-point kill.
+		{
+			const std::vector<Square> seqUnforbid{
+				Square(7, 7),  Square(0, 0),   Square(1, 6),  Square(0, 6),	  Square(2, 6),	 Square(1, 13),
+				Square(3, 6),  Square(4, 5),   Square(4, 6),  Square(6, 4),	  Square(6, 6),	 Square(6, 7),
+				Square(7, 6),  Square(7, 10),  Square(8, 3),  Square(8, 5),	  Square(8, 7),	 Square(8, 9),
+				Square(9, 4),  Square(9, 5),   Square(11, 4), Square(9, 7),	  Square(11, 6), Square(11, 5),
+				Square(12, 3), Square(11, 14), Square(12, 5), Square(14, 11),
+			};
+			Position pUF(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : seqUnforbid)
+				pUF.make_move(sq);
+			check(pUF.side_to_move() == P1 && pUF.type(P2, Square(7, 5)) == T4H3 && pUF.isForbidden(Square(10, 5)) &&
+					  pUF.isLegalMove(Square(7, 8)),
+				  "P1-08 R7 fixture: White T4H3 at (7,5), forbidden Black counter (10,5), legal winning prep (7,8)");
+			const std::vector<Square> defsUF = genT4H3Defence(pUF);
+			const std::vector<Square> rootUF = genRootMove(pUF);
+			MovePicker mpUF(P_main, pUF, nullptr, nullptr, Square::NONE);
+			std::vector<Square> mainUF;
+			for (Square m = mpUF.nextMove(); m != Square::NONE; m = mpUF.nextMove())
+				mainUF.push_back(m);
+			MovePicker mpUFTT(P_main, pUF, nullptr, nullptr, Square(7, 8));
+			const auto hasIn = [](const std::vector<Square>& v, Square s) {
+				return std::find(v.begin(), v.end(), s) != v.end();
+			};
+			check(hasIn(defsUF, Square(7, 8)) && hasIn(rootUF, Square(7, 8)) && hasIn(mainUF, Square(7, 8)) &&
+					  mpUFTT.nextMove() == Square(7, 8),
+				  "P1-08 R7: genT4H3Defence/genRootMove/MovePicker/TT-move must retain counter-unforbid move (7,8)");
+			pUF.make_move(Square(7, 8));
+			check(!pUF.isForbidden(Square(10, 5)) && pUF.hasEffectiveTH4(P1, Square(10, 5)) &&
+					  pUF.hasEffectiveTH4(P1, Square(7, 5)),
+				  "P1-08 R7: after Black (7,8), (10,5) must un-forbid into legal TH4 alongside TH4 (7,5)");
+		}
 	}
 
 	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.
