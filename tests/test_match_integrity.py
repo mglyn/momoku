@@ -1660,9 +1660,14 @@ class MatchIntegrityTests(unittest.TestCase):
         clean_free_ltc = build_clean_match_dir("free_clean_h1_ltc", mt.DEFAULT_LTC_OPENINGS, "ltc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
         self.assertEqual(mt.audit_match_dir(clean_free_stc, expected_book=mt.DEFAULT_STC_OPENINGS)["status"], "PASS")
         self.assertEqual(mt.audit_match_dir(clean_free_ltc, expected_book=mt.DEFAULT_LTC_OPENINGS)["status"], "PASS")
+        head_commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=mt.REPO_ROOT, text=True
+        ).strip()
         vr_free = {
             "schema": "momoku-verify-v1",
             "rule": "freestyle",
+            "git_commit": head_commit,
+            "git_rev": head_commit[:7],
             "engine_sha256": mt.sha256_file(self.book),
             "nnue_sha256": None,
             "checks": {"build": "PASS", "ctest": "PASS", "protocol_smoke": "PASS", "asan_ubsan": "PASS"},
@@ -1678,6 +1683,19 @@ class MatchIntegrityTests(unittest.TestCase):
         ])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(mt.cmd_pr_check(pr_clean_args), 0)
+
+        # Mismatched git_commit on verify-report fails pr-check.
+        vr_wrong_commit_path = self.root / "vr_wrong_commit.json"
+        vr_wrong_commit_path.write_text(json.dumps({**vr_free, "git_commit": "0" * 40}), encoding="utf-8")
+        pr_wrong_commit = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(vr_wrong_commit_path),
+            "--stc-report", str(clean_free_stc / "report.json"),
+        ])
+        stderr_wc = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_wc):
+            self.assertEqual(mt.cmd_pr_check(pr_wrong_commit), 1)
+        self.assertIn("git_commit", stderr_wc.getvalue())
 
         # (a) R2-P1-1: H0-at-first-bound then H1-reversal with min_pairs deleted from match_meta OR inflated MUST FAIL audit/pr-check!
         h0_h1_del = build_clean_match_dir(
@@ -1730,54 +1748,90 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(mt.cmd_pr_check(pr_xrule), 1)
         self.assertIn("differs from expected 'freestyle'", stderr_xrule.getvalue())
 
-        # (d) R2-P1-4: review-pr with failing prebuilt verify-report MUST return BLOCKED_VERIFY_FAIL (rc=1), NEVER APPROVE_NFC_PERF!
-        vr_fail = {
+        # (d) R2-P1-4 & R3-P1-2 & T-R3-2: Prebuilt review-pr positive control (APPROVE_NFC_PERF) vs
+        # missing checks / missing sanitizer (NEEDS_MANUAL_REVIEW) vs explicit FAIL (BLOCKED_VERIFY_FAIL).
+        fake_base_bin = self.root / "fake_prebuilt_base_bin"
+        fake_cand_bin = self.root / "fake_prebuilt_cand_bin"
+        fake_base_bin.write_bytes(b"prebuilt-base-bin")
+        fake_cand_bin.write_bytes(b"prebuilt-cand-bin")
+        vr_base_ok = {
             **v_rec_std,
-            "checks": {"build": "PASS", "ctest": "FAIL", "protocol_smoke": "FAIL", "asan_ubsan": "FAIL"},
-            "bench_classical": {"rule": "freestyle", "nodes": 100, "nps": 1000, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"},
+            "git_commit": head_commit,
+            "git_rev": head_commit[:7],
+            "engine_sha256": mt.sha256_file(fake_base_bin),
+            "checks": {"build": "PASS", "ctest": "PASS", "protocol_smoke": "PASS", "asan_ubsan": "SKIPPED"},
+            "bench_classical": {"rule": "standard", "nodes": 100, "nps": 10000, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"},
         }
-        vr_fail_path = self.root / "vr_fail.json"
-        vr_fail_path.write_text(json.dumps(vr_fail), encoding="utf-8")
-        rev_out = self.root / "rev_fail_verify"
-        fake_bin = self.root / "fake_prebuilt_bin"
-        fake_bin.write_bytes(b"prebuilt-bin")
-        vr_fail["engine_sha256"] = mt.sha256_file(fake_bin)
-        vr_fail["git_commit"] = "prebuilt"
-        vr_fail["git_rev"] = "prebuilt"
-        vr_fail_path.write_text(json.dumps(vr_fail), encoding="utf-8")
-        rev_args = self.parser.parse_args([
-            "review-pr", "--rule", "standard", "--no-nnue",
-            "--base-bin", str(fake_bin), "--cand-bin", str(fake_bin),
-            "--base-verify-report", str(vr_fail_path), "--verify-report", str(vr_fail_path),
-            "--openings", str(std_stc_book), "--bench-rounds", "9", "--output", str(rev_out),
-        ])
+        vr_cand_ok = {
+            **v_rec_std,
+            "git_commit": head_commit,
+            "git_rev": head_commit[:7],
+            "engine_sha256": mt.sha256_file(fake_cand_bin),
+            "checks": {"build": "PASS", "ctest": "PASS", "protocol_smoke": "PASS", "asan_ubsan": "PASS"},
+            "bench_classical": {"rule": "standard", "nodes": 100, "nps": 10500, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"},
+        }
         def fast_cand_bench(binary, **kwargs):
-            # Cand is 5% faster with identical signature so NFC perf gate would otherwise try to APPROVE_NFC_PERF.
-            call_n = getattr(fast_cand_bench, "n", 0)
-            fast_cand_bench.n = call_n + 1
-            nps_val = 10500 if call_n % 2 == 1 else 10000
-            return {"rule": "standard", "nodes": 100, "nps": nps_val, "signature": "0x1", "time_ms": 10, "nnue_info": "no (AVX2/FMA)"}
-        with patch.object(mt, "run_builtin_bench_once", side_effect=fast_cand_bench), contextlib.redirect_stdout(io.StringIO()):
-            rc_rev = mt.cmd_review_pr(rev_args)
-        rev_json = json.loads((rev_out / "review.json").read_text(encoding="utf-8"))
-        self.assertEqual(rc_rev, 1)
-        self.assertEqual(rev_json["verdict"], "BLOCKED_VERIFY_FAIL")
+            is_cand = Path(binary).resolve() == fake_cand_bin.resolve()
+            return {"rule": "standard", "nodes": 100, "nps": 10500 if is_cand else 10000, "signature": "0x1", "time_ms": 10, "nnue_info": "no (AVX2/FMA)"}
 
-        # (e) R2-P1-5: Whitespace-aliased Threads/Hash in UciEngine.configure and frozen Freestyle pr-check MUST FAIL!
+        def run_prebuilt_review(tag: str, b_rec: dict, c_rec: dict) -> tuple[int, dict]:
+            bp = self.root / f"vr_base_{tag}.json"
+            cp = self.root / f"vr_cand_{tag}.json"
+            bp.write_text(json.dumps(b_rec), encoding="utf-8")
+            cp.write_text(json.dumps(c_rec), encoding="utf-8")
+            out_r = self.root / f"rev_{tag}"
+            args_r = self.parser.parse_args([
+                "review-pr", "--rule", "standard", "--no-nnue",
+                "--base-ref", head_commit, "--cand-ref", head_commit,
+                "--base-bin", str(fake_base_bin), "--cand-bin", str(fake_cand_bin),
+                "--base-verify-report", str(bp), "--verify-report", str(cp),
+                "--openings", str(std_stc_book), "--bench-rounds", "9", "--output", str(out_r),
+            ])
+            with patch.object(mt, "run_builtin_bench_once", side_effect=fast_cand_bench), contextlib.redirect_stdout(io.StringIO()):
+                rc_r = mt.cmd_review_pr(args_r)
+            return rc_r, json.loads((out_r / "review.json").read_text(encoding="utf-8"))
+
+        rc_ok, rj_ok = run_prebuilt_review("clean_ok", vr_base_ok, vr_cand_ok)
+        self.assertEqual((rc_ok, rj_ok["verdict"]), (0, "APPROVE_NFC_PERF"), rj_ok)
+        rc_noasan, rj_noasan = run_prebuilt_review("cand_noasan", vr_base_ok, {**vr_cand_ok, "checks": {**vr_cand_ok["checks"], "asan_ubsan": "SKIPPED"}})
+        self.assertEqual(rj_noasan["verdict"], "NEEDS_MANUAL_REVIEW", rj_noasan)
+        rc_nobs, rj_nobs = run_prebuilt_review("base_empty_checks", {**vr_base_ok, "checks": {}}, vr_cand_ok)
+        self.assertEqual(rj_nobs["verdict"], "NEEDS_MANUAL_REVIEW", rj_nobs)
+        rc_fail, rj_fail = run_prebuilt_review("cand_fail", vr_base_ok, {**vr_cand_ok, "checks": {**vr_cand_ok["checks"], "ctest": "FAIL"}})
+        self.assertEqual((rc_fail, rj_fail["verdict"]), (1, "BLOCKED_VERIFY_FAIL"), rj_fail)
+
+        # Also verify pr-check --bench-ab-report rejects failing base_verify (R3-P1-2).
+        ab_json_path = self.root / "rev_clean_ok" / "bench_ab.json"
+        vr_base_fail_path = self.root / "vr_base_fail_ab.json"
+        vr_base_fail_path.write_text(json.dumps({**vr_base_ok, "checks": {**vr_base_ok["checks"], "ctest": "FAIL"}}), encoding="utf-8")
+        pr_ab_fail = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(self.root / "vr_cand_clean_ok.json"),
+            "--base-verify-report", str(vr_base_fail_path),
+            "--bench-ab-report", str(ab_json_path),
+        ])
+        stderr_ab = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_ab):
+            self.assertEqual(mt.cmd_pr_check(pr_ab_fail), 1)
+        self.assertIn("base verify: verification check(s) FAILED", stderr_ab.getvalue())
+
+        # (e) R2-P1-5 & T-R3-1: Whitespace-aliased Threads/Hash in UciEngine.configure and frozen Freestyle pr-check MUST FAIL!
         with self.assertRaises(ValueError):
             mt.canonicalize_uci_options({"Threads": 1, "Threads ": 4}, "alias-test")
-        alias_dir = build_clean_match_dir("free_alias_opts", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * 127)
+        alias_dir = build_clean_match_dir("free_alias_opts", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
         for fn in ("match_meta.json", "report.json"):
             p = alias_dir / fn
             d = json.loads(p.read_text(encoding="utf-8"))
             d["cand_options"]["Threads "] = 4
             p.write_text(json.dumps(d), encoding="utf-8")
         pr_alias = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(alias_dir / "report.json")])
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        stderr_alias = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_alias):
             self.assertEqual(mt.cmd_pr_check(pr_alias), 1)
+        self.assertIn("leading or trailing whitespace", stderr_alias.getvalue())
 
-        # (f) P1-1: Downgrading a Standard match to legacy v2 without match_meta / games_sha256 / telemetry MUST FAIL audit & pr-check.
-        v2_dir = build_clean_match_dir("std_v2_downgrade", std_stc_book, "stc", rule="standard", bin_sequence=[4] * 127)
+        # (f) P1-1: Downgrading a Standard match to legacy v2 without match_meta / games_sha256 / telemetry MUST FAIL audit.
+        v2_dir = build_clean_match_dir("std_v2_downgrade", std_stc_book, "stc", rule="standard", bin_sequence=[4] * h1_ww_n)
         (v2_dir / "match_meta.json").unlink()
         v2_rep = json.loads((v2_dir / "report.json").read_text(encoding="utf-8"))
         v2_rep["schema"] = "momoku-sprt-match-v2"
@@ -1798,8 +1852,8 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(v2_checks["games_log_integrity"], "fail")
         self.assertEqual(v2_checks["search_budget"], "fail")
 
-        # (g) P1-2: Clearing openings="" while swapping logged openings MUST FAIL audit(expected_book=...) and pr-check.
-        empty_op_dir = build_clean_match_dir("free_empty_openings", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * 127, opening_id_override="cherry-picked-0")
+        # (g) P1-2 & T-R3-1: Clearing openings="" while swapping logged openings MUST FAIL audit(expected_book=...) and pr-check.
+        empty_op_dir = build_clean_match_dir("free_empty_openings", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n, opening_id_override="cherry-picked-0")
         for fn in ("match_meta.json", "report.json"):
             p = empty_op_dir / fn
             d = json.loads(p.read_text(encoding="utf-8"))
@@ -1809,8 +1863,101 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(empty_audit["status"], "FAIL")
         self.assertEqual({c["name"]: c["status"] for c in empty_audit["checks"]}["opening_schedule"], "fail")
         pr_empty = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(empty_op_dir / "report.json")])
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        stderr_empty = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_empty):
             self.assertEqual(mt.cmd_pr_check(pr_empty), 1)
+        self.assertIn("opening_schedule", stderr_empty.getvalue())
+
+        # (j) R3-P2-5: Classical NNUEFile=<internal> and NNUEFile=default MUST pass audit & gate_configuration!
+        for sentinel in ("<internal>", "default"):
+            int_dir = build_clean_match_dir(f"free_internal_{sentinel.strip('<>')}", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+            for fn in ("match_meta.json", "report.json"):
+                p = int_dir / fn
+                d = json.loads(p.read_text(encoding="utf-8"))
+                d["cand_options"]["NNUEFile"] = sentinel
+                p.write_text(json.dumps(d), encoding="utf-8")
+            int_audit = mt.audit_match_dir(int_dir, expected_book=mt.DEFAULT_STC_OPENINGS)
+            self.assertEqual(int_audit["status"], "PASS", int_audit)
+            int_rep = json.loads((int_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(mt.gate_configuration(int_rep, "stc", mt.DEFAULT_STC_OPENINGS, expected_rule="freestyle"), [])
+
+        # (k) R3-P1-3: nnue=None + non-empty nnue_sha256 (contradictory classical/NNUE calibration) MUST FAIL audit & pr-check!
+        contra_dir = build_clean_match_dir("free_contra_nnue", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+        for fn in ("match_meta.json", "report.json"):
+            p = contra_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["nnue"] = None
+            d["nnue_sha256"] = "a" * 64
+            d["reference_nps"] = mt.REFERENCE_NPS["nnue"]
+            p.write_text(json.dumps(d), encoding="utf-8")
+        contra_audit = mt.audit_match_dir(contra_dir, expected_book=mt.DEFAULT_STC_OPENINGS)
+        self.assertEqual(contra_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in contra_audit["checks"]}["artifact_hashes"], "fail")
+        contra_rep = json.loads((contra_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("inconsistent nnue" in e for e in mt.gate_configuration(contra_rep, "stc", mt.DEFAULT_STC_OPENINGS)))
+
+        # (l) R3-P1-4: Cand configuring EvalFile without cand_EvalFile_sha256 fails artifact_hashes & blocks determinism_replay!
+        eval_dir = build_clean_match_dir("std_unverified_eval", std_stc_book, "stc", rule="standard", mode="nodes", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+        for fn in ("match_meta.json", "report.json"):
+            p = eval_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["cand_options"]["EvalFile"] = str(self.root / "extra_eval.bin")
+            p.write_text(json.dumps(d), encoding="utf-8")
+        with patch.object(mt, "play_single_game") as eval_replay_spy:
+            eval_audit = mt.audit_match_dir(eval_dir, replay=2, expected_book=std_stc_book)
+        eval_replay_spy.assert_not_called()
+        self.assertEqual(eval_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in eval_audit["checks"]}["artifact_hashes"], "fail")
+        self.assertEqual({c["name"]: c["status"] for c in eval_audit["checks"]}["determinism_replay"], "skip")
+
+        # (m) R3-P2-1: Missing seed/elo0 or non-int nodes returns structured FAIL instead of raising KeyError/TypeError!
+        for bad_label, mutator in (
+            ("missing_seed", lambda d: d.pop("seed", None)),
+            ("missing_elo0", lambda d: d.pop("elo0", None)),
+            ("str_workers", lambda d: d.__setitem__("workers", "bad")),
+        ):
+            m_dir = build_clean_match_dir(f"std_{bad_label}", std_stc_book, "stc", rule="standard", mode="nodes", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+            rep_p = m_dir / "report.json"
+            rep_d = json.loads(rep_p.read_text(encoding="utf-8"))
+            mutator(rep_d)
+            rep_p.write_text(json.dumps(rep_d), encoding="utf-8")
+            m_audit = mt.audit_match_dir(m_dir, expected_book=std_stc_book)
+            self.assertEqual(m_audit["status"], "FAIL", (bad_label, m_audit))
+        str_nodes_dir = build_clean_match_dir("std_str_nodes", std_stc_book, "stc", rule="standard", mode="nodes", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+        gl = json.loads((str_nodes_dir / "games.jsonl").read_text(encoding="utf-8").strip())
+        gl["game_cand_black"]["search"][0]["nodes"] = "50"
+        (str_nodes_dir / "games.jsonl").write_text(json.dumps(gl) + "\n", encoding="utf-8")
+        sn_audit = mt.audit_match_dir(str_nodes_dir, expected_book=std_stc_book)
+        self.assertEqual(sn_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in sn_audit["checks"]}["search_budget"], "fail")
+
+        # (n) R3-P2-4: SPSA --fixed-opt rejects reserved resource / weight options (Hash, Threads, NNUEFile).
+        for bad_opt in ("Hash=64", "Threads=2", f"NNUEFile={std_w}"):
+            spsa_bad = self.parser.parse_args([
+                "spsa", "--engine", str(self.book), "--rule", "standard", "--no-nnue",
+                "--openings", str(std_stc_book), "--iterations", "1", "--pairs-per-iter", "1",
+                "--fixed-opt", bad_opt, "--output", str(self.root / "spsa_bad_opt"),
+            ])
+            with self.assertRaisesRegex(ValueError, "must not override reserved option"):
+                mt.cmd_spsa(spsa_bad)
+
+        # (o) R3-P3-1: Offline match_report_template.html budget formatter handles missing tc_ms cleanly (when node exists).
+        node_bin = mt.shutil.which("node")
+        if node_bin:
+            rep_js_probe = r"""
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
+const m = html.match(/const secs =[\s\S]*?const base =[^\n]+;/);
+if (!m) throw new Error('missing budget snippet');
+const fmt = (v, d=2) => Number(v).toFixed(d);
+const M = { mode: 'clock', tc: '10+0.1', tc_scale: 1.2 };
+const budget = new Function('M', 'fmt', m[0] + '\nreturn budget;')(M, fmt);
+if (budget !== '棋钟 10+0.1') throw new Error('unexpected budget: ' + budget);
+console.log('REPORT_TPL_OK');
+"""
+            res_tpl = subprocess.run([node_bin, "-e", rep_js_probe, str(mt.REPORT_TEMPLATE)], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(res_tpl.returncode, 0, res_tpl.stderr or res_tpl.stdout)
+            self.assertIn("REPORT_TPL_OK", res_tpl.stdout)
 
         # (h) R2-P2-5: Non-numeric search.depth MUST fail audit_match_dir, and offline template escapes dynamic fields.
         bad_tel_dir = build_clean_match_dir("std_bad_depth", std_stc_book, "stc", rule="standard", bin_sequence=[4], min_pairs=1, planned_pairs=1)

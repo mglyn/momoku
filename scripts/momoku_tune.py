@@ -2211,23 +2211,23 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def load_match_openings(
-    path: Path,
+def load_match_openings_from_data(
+    data: dict[str, Any],
+    source_name: str,
     draw_adj: dict[str, int] | None,
     rule: str = DEFAULT_RULE,
     *,
     require_explicit_non_freestyle: bool = False,
 ) -> list[dict[str, Any]]:
     eff_rule = normalize_rule(rule, context="openings rule")
-    data = json.loads(path.read_text(encoding="utf-8"))
     raw_book_rule = data.get("rule")
     if raw_book_rule is None:
         if require_explicit_non_freestyle and eff_rule != "freestyle":
-            raise ValueError(f"opening book {path.name} must explicitly declare rule={eff_rule!r}")
+            raise ValueError(f"opening book {source_name} must explicitly declare rule={eff_rule!r}")
     else:
-        book_rule = normalize_rule(raw_book_rule, context=f"opening book {path.name} rule")
+        book_rule = normalize_rule(raw_book_rule, context=f"opening book {source_name} rule")
         if book_rule != eff_rule:
-            raise ValueError(f"opening book {path.name} declares rule={book_rule!r}, expected {eff_rule!r}")
+            raise ValueError(f"opening book {source_name} declares rule={book_rule!r}, expected {eff_rule!r}")
     openings = data["openings"]
     if not openings:
         raise ValueError("opening book is empty")
@@ -2245,6 +2245,23 @@ def load_match_openings(
             if is_rule_win(moves, eff_rule) or len(moves) == 225:
                 raise ValueError(f"terminal opening {opening['id']}")
     return openings
+
+
+def load_match_openings(
+    path: Path,
+    draw_adj: dict[str, int] | None,
+    rule: str = DEFAULT_RULE,
+    *,
+    require_explicit_non_freestyle: bool = False,
+) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return load_match_openings_from_data(
+        data,
+        path.name,
+        draw_adj,
+        rule=rule,
+        require_explicit_non_freestyle=require_explicit_non_freestyle,
+    )
 
 
 WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile")
@@ -2276,6 +2293,10 @@ def _is_valid_sha256(val: Any) -> bool:
     return isinstance(val, str) and bool(SHA256_HEX_RE.fullmatch(val.strip().lower()))
 
 
+def _is_internal_nnue_value(val: Any) -> bool:
+    return val is None or str(val).strip().lower() in ("", "<internal>", "default")
+
+
 def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) -> bool:
     try:
         canonical = canonicalize_uci_options(opts, "NNUE calibration options")
@@ -2285,8 +2306,12 @@ def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) ->
         return False
     nnue_entry = canonical.get("nnuefile")
     if expected_nnue is None:
-        return nnue_entry is None
-    return nnue_entry is not None and nnue_entry[1] == str(expected_nnue)
+        return nnue_entry is None or _is_internal_nnue_value(nnue_entry[1])
+    return (
+        nnue_entry is not None
+        and not _is_internal_nnue_value(nnue_entry[1])
+        and nnue_entry[1] == str(expected_nnue)
+    )
 
 
 def gate_configuration(
@@ -2335,6 +2360,8 @@ def gate_configuration(
                 errors.append(f"missing or invalid {sha_field}")
         if report.get("nnue") and "nnue_sha256" in report and not _is_valid_sha256(report.get("nnue_sha256")):
             errors.append("missing or invalid nnue_sha256")
+    if bool(report.get("nnue")) != bool(report.get("nnue_sha256")):
+        errors.append("inconsistent nnue path and nnue_sha256")
     book_matches = report.get("openings_sha256") == sha256_file(book)
     if not book_matches:
         errors.append("wrong opening book")
@@ -2394,7 +2421,7 @@ def gate_configuration(
                 or report.get("tc") is not None or report.get("tc_ms") is not None or probe):
             errors.append("simplify movetime requires a verified clock-unsupported baseline and 250 ms per move")
         return errors
-    nps_ref = REFERENCE_NPS["nnue" if report.get("nnue_sha256") else "classical"]
+    nps_ref = REFERENCE_NPS["nnue" if (report.get("nnue") and report.get("nnue_sha256")) else "classical"]
     probe_rule = probe.get("rule")
     probe_rule_invalid = False
     if report_rule is not None:
@@ -2561,7 +2588,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         for raw_key, value in opts.items():
             option = weight_option_lookup.get(str(raw_key).strip().lower())
-            if option and value and str(value) not in ("<internal>", "default"):
+            if option and not _is_internal_nnue_value(value):
                 asset = Path(str(value)).resolve()
                 meta[f"{side}_{option}"] = str(asset)
                 meta[f"{side}_{option}_sha256"] = sha256_file(asset)
@@ -3010,19 +3037,40 @@ def audit_match_dir(
     hashed.extend((f"{side}_{option}", f"{side}_{option}_sha256")
                   for side in ("base", "cand") for option in WEIGHT_ASSET_OPTIONS)
     required_id_keys = [("base", "base_sha256"), ("cand", "cand_sha256"), ("openings", "openings_sha256")]
-    uses_nnue = bool(meta.get("nnue") or meta.get("nnue_sha256"))
-    if not uses_nnue:
-        for side_opts in (meta.get("base_options"), meta.get("cand_options")):
-            if isinstance(side_opts, dict) and any(str(k).strip().lower() == "nnuefile" for k in side_opts):
-                uses_nnue = True
-                break
+    weight_opt_map = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
+    top_nnue_path = bool(meta.get("nnue"))
+    top_nnue_sha = bool(meta.get("nnue_sha256"))
+    side_asset_keys_required: set[str] = set()
+    side_nnue_non_internal = False
+    for side_name, side_opts in (("base", meta.get("base_options")), ("cand", meta.get("cand_options"))):
+        if not isinstance(side_opts, dict):
+            continue
+        for raw_k, raw_v in side_opts.items():
+            opt_name = weight_opt_map.get(str(raw_k).strip().lower())
+            if not opt_name or _is_internal_nnue_value(raw_v):
+                continue
+            if opt_name == "NNUEFile":
+                side_nnue_non_internal = True
+                if not top_nnue_path or str(raw_v) != str(meta.get("nnue")):
+                    side_asset_keys_required.add(f"{side_name}_{opt_name}")
+            else:
+                side_asset_keys_required.add(f"{side_name}_{opt_name}")
+    uses_nnue = top_nnue_path or top_nnue_sha or side_nnue_non_internal
     if uses_nnue:
         required_id_keys.append(("nnue", "nnue_sha256"))
     missing_identity: list[str] = []
+    if top_nnue_path != top_nnue_sha:
+        missing_identity.append("nnue/nnue_sha256 mismatch")
     if ordered:
         for key, sha_key in required_id_keys:
             if not _is_valid_sha256(meta.get(sha_key)):
-                missing_identity.append(sha_key)
+                if sha_key not in missing_identity:
+                    missing_identity.append(sha_key)
+        for asset_key in sorted(side_asset_keys_required):
+            asset_sha_key = f"{asset_key}_sha256"
+            if not meta.get(asset_key) or not _is_valid_sha256(meta.get(asset_sha_key)):
+                if asset_sha_key not in missing_identity:
+                    missing_identity.append(asset_sha_key)
     present, missing, mismatched = [], [], []
     verified_keys: set[str] = set()
     for key, sha_key in hashed:
@@ -3093,8 +3141,15 @@ def audit_match_dir(
             except ValueError as exc:
                 schedule_errors.append(str(exc))
         book_openings = list(book_data["openings"])
-        random.Random(meta["seed"]).shuffle(book_openings)
-        schedule = book_openings
+        raw_seed = meta.get("seed")
+        if "seed" not in meta or isinstance(raw_seed, (list, dict, set)) or raw_seed is None:
+            schedule_errors.append(f"missing or invalid seed ({raw_seed!r})")
+        else:
+            try:
+                random.Random(raw_seed).shuffle(book_openings)
+                schedule = book_openings
+            except TypeError:
+                schedule_errors.append(f"invalid seed ({raw_seed!r})")
     seen_idx: set[int] = set()
     for pr in pairs:
         idx = pr["pair_idx"]
@@ -3105,8 +3160,12 @@ def audit_match_dir(
             expected = schedule[idx % len(schedule)]
             if pr["opening_id"] != expected["id"] or list(pr["opening_moves"]) != list(expected["moves"]):
                 schedule_errors.append(f"pair_idx {idx}: opening {pr['opening_id']} != seeded schedule {expected['id']}")
-    if "planned_pairs" in meta and any(type(idx) is not int or not 0 <= idx < meta["planned_pairs"] for idx in seen_idx):
-        schedule_errors.append("pair index outside planned schedule")
+    raw_planned_sched = meta.get("planned_pairs")
+    if "planned_pairs" in meta:
+        if type(raw_planned_sched) is not int or raw_planned_sched <= 0:
+            schedule_errors.append(f"invalid planned_pairs ({raw_planned_sched!r})")
+        elif any(type(idx) is not int or not 0 <= idx < raw_planned_sched for idx in seen_idx):
+            schedule_errors.append("pair index outside planned schedule")
     if schedule_errors:
         add("opening_schedule", "fail", "; ".join(schedule_errors[:5]))
     elif schedule is not None:
@@ -3114,28 +3173,38 @@ def audit_match_dir(
     else:
         add("opening_schedule", "skip", "opening book unavailable on this host; only the duplicate check was performed")
 
-    workers = int(meta.get("workers") or 1)
-    if ordered:
-        count = len(pairs)
-        raw_planned = meta.get("planned_pairs")
-        if type(raw_planned) is not int or raw_planned <= 0:
-            add("pair_completeness", "fail", f"missing or invalid planned_pairs ({raw_planned!r})")
-        else:
-            planned = int(raw_planned)
-            complete = 0 < count <= planned and all(p.get("pair_idx") == i and p.get("seq") == i + 1 for i, p in enumerate(pairs))
-            if final and meta["sprt"]["status"] == "INCONCLUSIVE":
-                complete = complete and count == planned
-            add("pair_completeness", "pass" if complete else "fail", f"{count} pairs checked against the scheduled prefix of {planned}")
-    elif seen_idx:
-        gap_count = max(seen_idx) + 1 - len(seen_idx)
-        planned = int(meta.get("planned_pairs") or 0)
-        ran_to_end = final and meta["sprt"]["status"] == "INCONCLUSIVE" and planned > 0
-        if gap_count > max(0, workers - 1) or (ran_to_end and len(seen_idx) != planned):
-            add("pair_completeness", "fail", f"{gap_count} scheduled pairs missing from the log")
-        else:
-            add("pair_completeness", "pass", f"{len(seen_idx)} pairs logged; {gap_count} in-flight pairs dropped at the stop point (<= workers-1)")
+    raw_workers = meta.get("workers")
+    if raw_workers is None:
+        workers = 1
+    elif type(raw_workers) is int and raw_workers > 0:
+        workers = raw_workers
     else:
-        add("pair_completeness", "skip", "no pairs logged yet")
+        workers = 1
+        add("pair_completeness", "fail", f"invalid workers ({raw_workers!r})")
+        raw_workers = None
+    if not any(c["name"] == "pair_completeness" for c in checks):
+        if ordered:
+            count = len(pairs)
+            raw_planned = meta.get("planned_pairs")
+            if type(raw_planned) is not int or raw_planned <= 0:
+                add("pair_completeness", "fail", f"missing or invalid planned_pairs ({raw_planned!r})")
+            else:
+                planned = int(raw_planned)
+                complete = 0 < count <= planned and all(p.get("pair_idx") == i and p.get("seq") == i + 1 for i, p in enumerate(pairs))
+                if final and isinstance(meta.get("sprt"), dict) and meta["sprt"].get("status") == "INCONCLUSIVE":
+                    complete = complete and count == planned
+                add("pair_completeness", "pass" if complete else "fail", f"{count} pairs checked against the scheduled prefix of {planned}")
+        elif seen_idx:
+            gap_count = max(seen_idx) + 1 - len(seen_idx)
+            raw_planned = meta.get("planned_pairs")
+            planned = raw_planned if type(raw_planned) is int and raw_planned > 0 else 0
+            ran_to_end = final and isinstance(meta.get("sprt"), dict) and meta["sprt"].get("status") == "INCONCLUSIVE" and planned > 0
+            if gap_count > max(0, workers - 1) or (ran_to_end and len(seen_idx) != planned):
+                add("pair_completeness", "fail", f"{gap_count} scheduled pairs missing from the log")
+            else:
+                add("pair_completeness", "pass", f"{len(seen_idx)} pairs logged; {gap_count} in-flight pairs dropped at the stop point (<= workers-1)")
+        else:
+            add("pair_completeness", "skip", "no pairs logged yet")
 
     # 4. Re-judge every game from raw moves & recompute pentanomial / W-D-L
     pentanomial = [0, 0, 0, 0, 0]
@@ -3204,10 +3273,17 @@ def audit_match_dir(
                         clk[side] += tc_inc
                         if s.get("clock") is not None and abs(float(s["clock"]) - clk[side]) > tolerance:
                             budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: logged clock {s['clock']} != replayed {clk[side]:.1f}")
-                    if nodes_mode and (s.get("nodes") is None or not 0 <= s["nodes"] <= meta["nodes"]):
-                        budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: nodes {s.get('nodes')} > {meta['nodes']}")
-                    if meta.get("mode") == "movetime" and s.get("ms", 0) > limit_ms:
-                        budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: {s['ms']} ms > {limit_ms:.0f} ms")
+                    if nodes_mode:
+                        meta_nodes = meta.get("nodes")
+                        node_val = s.get("nodes")
+                        if type(meta_nodes) is not int or meta_nodes <= 0:
+                            budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid nodes budget {meta_nodes!r}")
+                        elif type(node_val) is not int or not 0 <= node_val <= meta_nodes:
+                            budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: nodes {node_val!r} > {meta_nodes}")
+                    if meta.get("mode") == "movetime":
+                        ms_check = s.get("ms", 0)
+                        if isinstance(ms_check, bool) or not isinstance(ms_check, (int, float)) or ms_check > limit_ms:
+                            budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: {ms_check!r} ms > {limit_ms:.0f} ms")
             if game.get("end") == "time_forfeit":
                 ff = game.get("forfeit") or {}
                 forfeits.append(f"pair {pr['pair_idx']} {key}: {ff.get('side')} flagged ({ff.get('ms')} ms used, {ff.get('clock_before')} ms left)")
@@ -3249,61 +3325,84 @@ def audit_match_dir(
             add("time_forfeits", "pass" if pairs else "skip", f"no time forfeits in {n_games} games")
 
     # 5. Recompute SPRT statistics & the stopping rule from the re-judged results
-    elo0, elo1, alpha, beta = meta["elo0"], meta["elo1"], meta["alpha"], meta["beta"]
-    recomputed = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
-    if final:
-        rep = meta["sprt"]
-        expected_status = recomputed.status if recomputed.status != "running" else "INCONCLUSIVE"
-        if ordered and recomputed.pairs < int(meta.get("min_pairs") or 0):
-            expected_status = "INCONCLUSIVE"
-        if ordered and (forfeits or meta.get("run_errors")):
-            expected_status = "INVALID"
-        diffs = []
-        if ordered and (
-            rep["games"] != n_games
-            or rep["pairs"] != len(pairs)
-            or meta.get("time_forfeits") != len(forfeits)
-            or "min_pairs" not in meta
-        ):
-            diffs.append("reported sample, min_pairs, or time-forfeit count mismatch")
-        if rep["pentanomial"] != pentanomial or [rep["wins"], rep["draws"], rep["losses"]] != [wins, draws, losses]:
-            diffs.append(f"counts {rep['pentanomial']} vs {pentanomial}")
-        for key in ("llr", "elo", "elo_err95", "los", "score", "nelo", "lower_bound", "upper_bound"):
-            if not math.isclose(float(rep[key]), float(getattr(recomputed, key)), rel_tol=0, abs_tol=1e-6):
-                diffs.append(f"{key} {rep[key]:.6f} vs {getattr(recomputed, key):.6f}")
-        if rep["status"] != expected_status:
-            diffs.append(f"status {rep['status']} vs {expected_status}")
-        if diffs:
-            add("sprt_recompute", "fail", "; ".join(diffs))
-        else:
-            add("sprt_recompute", "pass", f"LLR {recomputed.llr:+.3f}, Elo {recomputed.elo:+.2f} ± {recomputed.elo_err95:.2f}, status {expected_status} reproduced exactly")
-    else:
-        add("sprt_recompute", "skip", f"match running: LLR {recomputed.llr:+.3f} after {recomputed.pairs} pairs")
+    def _is_finite_num(v: Any) -> bool:
+        return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
 
-    first_cross = None
-    run_p, run_w, run_d, run_l = [0, 0, 0, 0, 0], 0, 0, 0
-    for k, pr in enumerate(pairs):
-        run_p[pr["pair_bin"]] += 1
-        run_w += pr["cand_wins"]
-        run_d += pr["draws"]
-        run_l += pr["cand_losses"]
-        st = compute_pentanomial_sprt(run_p, run_w, run_d, run_l, elo0, elo1, alpha, beta)
-        if st.status != "running" and st.pairs >= int(meta.get("min_pairs") or 0):
-            first_cross = k + 1
-            break
-    if first_cross is None:
-        add("stopping_rule", "pass" if pairs else "skip", "LLR never crossed a bound; no early stop taken")
-    elif ordered:
-        add("stopping_rule", "pass" if first_cross == len(pairs) else "fail", f"first crossing at {first_cross}, logged {len(pairs)}")
-    elif len(pairs) - first_cross < workers:
-        add("stopping_rule", "pass", f"first bound crossing at pair {first_cross}; stopped within the same completion batch")
+    sprt_param_errors: list[str] = []
+    for k in ("elo0", "elo1", "alpha", "beta"):
+        if k not in meta or not _is_finite_num(meta.get(k)):
+            sprt_param_errors.append(f"missing or invalid {k} ({meta.get(k)!r})")
+    raw_min_pairs = meta.get("min_pairs")
+    if raw_min_pairs is None:
+        min_pairs_int = 0
+        if ordered:
+            sprt_param_errors.append("missing min_pairs")
+    elif type(raw_min_pairs) is int and raw_min_pairs >= 0:
+        min_pairs_int = raw_min_pairs
     else:
-        add("stopping_rule", "fail", f"LLR crossed a bound at pair {first_cross} but {len(pairs) - first_cross} more pairs were logged")
+        min_pairs_int = 0
+        sprt_param_errors.append(f"invalid min_pairs ({raw_min_pairs!r})")
+
+    recomputed = None
+    if sprt_param_errors:
+        add("sprt_recompute", "fail", "; ".join(sprt_param_errors))
+        add("stopping_rule", "fail", "cannot verify stopping rule without valid SPRT parameters")
+    else:
+        elo0, elo1, alpha, beta = float(meta["elo0"]), float(meta["elo1"]), float(meta["alpha"]), float(meta["beta"])
+        recomputed = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
+        if final:
+            rep = meta.get("sprt") if isinstance(meta.get("sprt"), dict) else {}
+            expected_status = recomputed.status if recomputed.status != "running" else "INCONCLUSIVE"
+            if ordered and recomputed.pairs < min_pairs_int:
+                expected_status = "INCONCLUSIVE"
+            if ordered and (forfeits or meta.get("run_errors")):
+                expected_status = "INVALID"
+            diffs = []
+            if ordered and (
+                rep.get("games") != n_games
+                or rep.get("pairs") != len(pairs)
+                or meta.get("time_forfeits") != len(forfeits)
+                or "min_pairs" not in meta
+            ):
+                diffs.append("reported sample, min_pairs, or time-forfeit count mismatch")
+            if rep.get("pentanomial") != pentanomial or [rep.get("wins"), rep.get("draws"), rep.get("losses")] != [wins, draws, losses]:
+                diffs.append(f"counts {rep.get('pentanomial')} vs {pentanomial}")
+            for key in ("llr", "elo", "elo_err95", "los", "score", "nelo", "lower_bound", "upper_bound"):
+                if not _is_finite_num(rep.get(key)) or not math.isclose(float(rep[key]), float(getattr(recomputed, key)), rel_tol=0, abs_tol=1e-6):
+                    diffs.append(f"{key} {rep.get(key)!r} vs {getattr(recomputed, key):.6f}")
+            if rep.get("status") != expected_status:
+                diffs.append(f"status {rep.get('status')} vs {expected_status}")
+            if diffs:
+                add("sprt_recompute", "fail", "; ".join(diffs))
+            else:
+                add("sprt_recompute", "pass", f"LLR {recomputed.llr:+.3f}, Elo {recomputed.elo:+.2f} ± {recomputed.elo_err95:.2f}, status {expected_status} reproduced exactly")
+        else:
+            add("sprt_recompute", "skip", f"match running: LLR {recomputed.llr:+.3f} after {recomputed.pairs} pairs")
+
+        first_cross = None
+        run_p, run_w, run_d, run_l = [0, 0, 0, 0, 0], 0, 0, 0
+        for k, pr in enumerate(pairs):
+            run_p[pr["pair_bin"]] += 1
+            run_w += pr["cand_wins"]
+            run_d += pr["draws"]
+            run_l += pr["cand_losses"]
+            st = compute_pentanomial_sprt(run_p, run_w, run_d, run_l, elo0, elo1, alpha, beta)
+            if st.status != "running" and st.pairs >= min_pairs_int:
+                first_cross = k + 1
+                break
+        if first_cross is None:
+            add("stopping_rule", "pass" if pairs else "skip", "LLR never crossed a bound; no early stop taken")
+        elif ordered:
+            add("stopping_rule", "pass" if first_cross == len(pairs) else "fail", f"first crossing at {first_cross}, logged {len(pairs)}")
+        elif len(pairs) - first_cross < workers:
+            add("stopping_rule", "pass", f"first bound crossing at pair {first_cross}; stopped within the same completion batch")
+        else:
+            add("stopping_rule", "fail", f"LLR crossed a bound at pair {first_cross} but {len(pairs) - first_cross} more pairs were logged")
 
     # 6. Optional determinism replay: fixed-node games must be bit-exact reproducible by the hashed binaries
     replayed = 0
     if replay > 0:
-        required_verified = {"base", "cand", "openings"} | ({"nnue"} if uses_nnue else set())
+        required_verified = {"base", "cand", "openings"} | ({"nnue"} if uses_nnue else set()) | side_asset_keys_required
         artifacts_ok = (
             "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"}
             and not missing
@@ -3368,7 +3467,7 @@ def audit_match_dir(
         "games_sha256": sha256_file(out_dir / "games.jsonl") if (out_dir / "games.jsonl").exists() else None,
         "games_replayed": replayed,
         "checks": checks,
-        "recomputed": dataclasses.asdict(recomputed),
+        "recomputed": dataclasses.asdict(recomputed) if recomputed is not None else None,
     }
 
 
@@ -3535,6 +3634,14 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         raise ValueError("SPSA requires positive iterations, pairs and workers")
     fixed_opts = parse_kv_options(args.fixed_opt or [])
     reject_rule_in_opts(fixed_opts, "SPSA --fixed-opt")
+    fixed_canon = canonicalize_uci_options(fixed_opts, "SPSA --fixed-opt")
+    reserved_spsa = {"threads", "hash"} | {o.lower() for o in WEIGHT_ASSET_OPTIONS}
+    for kl, (orig_k, _) in fixed_canon.items():
+        if kl in reserved_spsa:
+            raise ValueError(
+                f"SPSA --fixed-opt must not override reserved option {orig_k!r}; "
+                "use dedicated flags (--hash-mb / --nnue / --no-nnue)"
+            )
     all_params = query_tuneparams(engine_bin, rule=rule)
     by_name = {p["name"]: p for p in all_params}
 
@@ -3913,6 +4020,7 @@ def validate_verify_record(
     *,
     expected_rule: str | None = None,
     expected_nnue_sha256: Any = _UNSET,
+    expected_commit: str | None = None,
     require_checks: bool = True,
     require_asan: bool = True,
     context: str = "verify",
@@ -3936,6 +4044,10 @@ def validate_verify_record(
     elif require_checks:
         incomplete_errors.append(f"{context}: missing verification checks")
 
+    if expected_commit is not None and record.get("git_commit") is not None:
+        if record.get("git_commit") != expected_commit:
+            hard_errors.append(f"{context}: git_commit {record.get('git_commit')!r} != expected {expected_commit!r}")
+
     rec_rule_raw = record.get("rule")
     rec_rule: str | None = None
     if rec_rule_raw is not None:
@@ -3954,6 +4066,10 @@ def validate_verify_record(
             hard_errors.append(f"{context}: rule {rec_rule!r} differs from expected {target_rule!r}")
 
     eff_rule = target_rule or rec_rule or DEFAULT_RULE
+    if require_checks and not isinstance(record.get("bench_classical"), dict):
+        incomplete_errors.append(f"{context}: missing bench_classical summary")
+    if require_checks and expected_nnue_sha256 not in (_UNSET, None) and not isinstance(record.get("bench_nnue"), dict):
+        incomplete_errors.append(f"{context}: missing bench_nnue summary")
     for bench_key in ("bench_classical", "bench_nnue"):
         bench_obj = record.get(bench_key)
         if not isinstance(bench_obj, dict):
@@ -4277,7 +4393,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                     expected_rule=rule,
                     expected_nnue_sha256=expected_nnue_digest,
                     require_checks=True,
-                    require_asan=False,
+                    require_asan=True,
                     context="cand verify",
                 )
                 verify_hard.extend(h_err)
@@ -4289,7 +4405,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                     base_record,
                     expected_rule=rule,
                     expected_nnue_sha256=expected_nnue_digest,
-                    require_checks=False,
+                    require_checks=True,
                     require_asan=False,
                     context="base verify",
                 )
@@ -4550,8 +4666,12 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
     vr: dict[str, Any] = {}
     if args.verify_report:
         vr = json.loads(Path(args.verify_report).read_text(encoding="utf-8"))
+        head_commit_vr = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=REPO_ROOT, text=True
+        ).strip()
         vr_hard, vr_incomplete = validate_verify_record(
             vr,
+            expected_commit=head_commit_vr,
             require_checks=True,
             require_asan=True,
             context="verify",
@@ -4580,6 +4700,17 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
         )
         errors = check_bench_evidence(ab, base_verify, vr if args.verify_report else {}, base_commit, head,
                                       not (args.stc_report or args.ltc_report), args.isa_comparison)
+        if base_verify:
+            bv_hard, bv_incomplete = validate_verify_record(
+                base_verify,
+                expected_rule=ab.get("rule"),
+                expected_nnue_sha256=ab.get("nnue_sha256"),
+                expected_commit=base_commit,
+                require_checks=True,
+                require_asan=False,
+                context="base verify",
+            )
+            errors.extend(bv_hard + bv_incomplete)
         if git_rev_short().endswith("-dirty"):
             errors.append("candidate working tree is dirty")
         violations.extend(errors)
