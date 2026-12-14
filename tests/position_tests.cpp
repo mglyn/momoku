@@ -80,6 +80,8 @@ uint64_t piece_code(Piece piece) {
 }
 
 bool same_unit(const Unit& lhs, const Unit& rhs) {
+	if (lhs.typePair != rhs.typePair || lhs.square != rhs.square)
+		return false;
 	for (int direction = 0; direction < 4; ++direction) {
 		if (lhs.line[direction].p1 != rhs.line[direction].p1 || lhs.line[direction].p2 != rhs.line[direction].p2)
 			return false;
@@ -97,7 +99,8 @@ bool same_state(const StateInfo& lhs, const StateInfo& rhs) {
 		if (lhs.candCol[col] != rhs.candCol[col] || lhs.occCol[col] != rhs.occCol[col])
 			return false;
 
-	return lhs.valueP1 == rhs.valueP1 && lhs.T5Square == rhs.T5Square && lhs.move == rhs.move && lhs.key == rhs.key &&
+	return lhs.valueP1 == rhs.valueP1 && lhs.T5Square == rhs.T5Square &&
+		   lhs.restoredNeighbors == rhs.restoredNeighbors && lhs.move == rhs.move && lhs.key == rhs.key &&
 		   lhs.range.x1 == rhs.range.x1 && lhs.range.y1 == rhs.range.y1 && lhs.range.x2 == rhs.range.x2 &&
 		   lhs.range.y2 == rhs.range.y2;
 }
@@ -125,6 +128,10 @@ class PositionTestAccess {
 			result.typePairs[raw] = position.units[raw].typePair;
 		result.state = position._st[position._cntMove];
 		return result;
+	}
+
+	static const Unit& unit_at(const Position& position, int x, int y) {
+		return position.units[raw_index(Square(x, y))];
 	}
 
 	static void set_t5_square(Position& position, Square square) {
@@ -1895,9 +1902,57 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(!mp.tryExpandWide(),
 				  "P2-04 regression: tryExpandWide() must return false without duplicating compact Renju candidates");
 		}
+
+		// 5f. P1-02 (R3): Black's forced reply at (7,6) transitions from forbidden to a legal
+		// counter-four after White's T4H3 attack at (7,5), BUT its sole F5 square (8,5)
+		// simultaneously extends White's live-3 into an open-four -> counter-four does NOT
+		// neutralize White's T4H3, so genT4H3Defence must preserve defence and exclude (6,8).
+		{
+			Position pRefute(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq :
+				 {Square(7, 7), Square(7, 2), Square(6, 7), Square(7, 3), Square(5, 8), Square(7, 4), Square(4, 9),
+				  Square(6, 5), Square(7, 1), Square(9, 5), Square(7, 8), Square(3, 10), Square(7, 9), Square(7, 10)}) {
+				pRefute.make_move(sq);
+			}
+			check(pRefute.side_to_move() == P1 && pRefute.type(P2, Square(7, 5)) == T4H3 &&
+					  pRefute.isForbidden(Square(7, 6)),
+				  "P1-02 R3 fixture must have White T4H3 at (7,5) and pre-attack forbidden Black (7,6)");
+			check(!pRefute.renjuCounterFourNeutralizesT4H3(P2, Square(7, 5), Square(7, 6)),
+				  "P1-02 R3: counter-four at (7,6) refuted by White TH4 at sole F5 (8,5) must not neutralize T4H3");
+			const std::vector<Square> defs = genT4H3Defence(pRefute);
+			const auto hasDef = [&](Square target) {
+				return std::find(defs.begin(), defs.end(), target) != defs.end();
+			};
+			check(!defs.empty() && hasDef(Square(7, 5)) && !hasDef(Square(6, 8)),
+				  "P1-02 R3: genT4H3Defence must keep White (7,5) T4H3 defence and exclude blunder (6,8)");
+		}
+
+		// 5g. P1-04 (R3): Black's sole open-four at (10,7) is statically classified as Forbid
+		// due to a false jump-three, yet passes recursive !isForbidden(). Effective TH4 helpers
+		// must surface (10,7) even when cntT[TH4][P1] == 0.
+		{
+			Position pMasked(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : {Square(7, 7), Square(5, 7), Square(8, 7), Square(9, 10), Square(9, 7), Square(13, 8),
+							  Square(10, 4), Square(6, 11), Square(10, 6), Square(10, 0), Square(8, 5), Square(6, 8),
+							  Square(11, 8), Square(0, 0), Square(9, 8), Square(8, 3), Square(9, 9)}) {
+				pMasked.make_move(sq);
+			}
+			check(pMasked.side_to_move() == P2 && pMasked.st().cntT[TH4][P1] == 0 &&
+					  pMasked.type(P1, Square(10, 7)) == Forbid && !pMasked.isForbidden(Square(10, 7)),
+				  "P1-04 R3 fixture must have recursively legal Forbid-masked Black TH4 at (10,7)");
+			check(pMasked.hasEffectiveTH4(P1, Square(10, 7)) && pMasked.effectiveTH4Count(P1) == 1 &&
+					  pMasked.hasLegalFourOrHigherThreat(P1, Square(10, 7)),
+				  "P1-04 R3: effectiveTH4 helpers must detect legal Forbid-masked Black TH4 at (10,7)");
+			const std::vector<Square> rootDefs = genRootMove(pMasked);
+			const auto hasRoot = [&](Square target) {
+				return std::find(rootDefs.begin(), rootDefs.end(), target) != rootDefs.end();
+			};
+			check(hasRoot(Square(10, 7)) && !hasRoot(Square(8, 8)),
+				  "P1-04 R3: genRootMove must restrict White to defending masked TH4 (10,7), excluding (8,8)");
+		}
 	}
 
-	// 6. Full-board incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.
+	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.
 	{
 		std::vector<Square> order;
 		order.reserve(RULE_BOARD_SIZE * RULE_BOARD_SIZE);
@@ -1915,18 +1970,25 @@ void test_renju_patterns_and_forbidden_moves() {
 		Position pClass(RULE_BOARD_SIZE, true, Rule::Renju);
 		Position pNnue(RULE_BOARD_SIZE, false, Rule::Renju);
 		ReferenceBoard refBoard(RULE_BOARD_SIZE);
+		const PositionSnapshot emptyClassSnap = PositionTestAccess::snapshot(pClass);
+		const PositionSnapshot emptyNnueSnap = PositionTestAccess::snapshot(pNnue);
 		validate_renju_position(pClass, refBoard, "renju_empty");
 
-		for (size_t i = 0; i < 120; ++i) {
+		for (size_t i = 0; i < order.size(); ++i) {
 			pClass.make_move(order[i]);
 			pNnue.make_move(order[i]);
 			refBoard.play(order[i]);
-			if (i < 16 || i % 15 == 0 || i == 119) {
+			if (i < 16 || i % 25 == 0 || i + 1 == order.size()) {
 				validate_renju_position(pClass, refBoard, "renju_fwd_" + std::to_string(i));
 				for (int t = 0; t < FTYPE_NUM; ++t)
 					for (int s = 0; s < SIDE_NUM; ++s)
 						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s], "Renju NNUE vs Classical cntT mismatch");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical key mismatch");
+				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+					for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+						check(same_unit(PositionTestAccess::unit_at(pNnue, x, y),
+										PositionTestAccess::unit_at(pClass, x, y)),
+							  "Renju NNUE vs Classical unit cache mismatch");
 			}
 		}
 
@@ -1936,19 +1998,26 @@ void test_renju_patterns_and_forbidden_moves() {
 		assigned = pClass;
 		validate_renju_position(assigned, refBoard, "renju_copy_assign_from_freestyle");
 
-		for (int i = 119; i >= 0; --i) {
+		for (int i = static_cast<int>(order.size()) - 1; i >= 0; --i) {
 			pClass.undo();
 			pNnue.undo();
 			refBoard.undo();
-			if (i % 20 == 0 || i == 0) {
+			if (i % 25 == 0 || i == 0) {
 				validate_renju_position(pClass, refBoard, "renju_undo_" + std::to_string(i));
 				for (int t = 0; t < FTYPE_NUM; ++t)
 					for (int s = 0; s < SIDE_NUM; ++s)
 						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s],
 							  "Renju NNUE vs Classical undo cntT mismatch");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical undo key mismatch");
+				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+					for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+						check(same_unit(PositionTestAccess::unit_at(pNnue, x, y),
+										PositionTestAccess::unit_at(pClass, x, y)),
+							  "Renju NNUE vs Classical undo unit cache mismatch");
 			}
 		}
+		check_snapshot_equal(PositionTestAccess::snapshot(pClass), emptyClassSnap, "renju_full_225_undo_class");
+		check_snapshot_equal(PositionTestAccess::snapshot(pNnue), emptyNnueSnap, "renju_full_225_undo_nnue");
 	}
 }
 

@@ -418,87 +418,155 @@ def check_hugepages_regressions(engine, weight):
                     proc.kill()
 
     # Regression 3: interactive cross-rule `bench` (successful, missing weight, wrong-rule weight,
-    # or omitted --nnue) must never drop or alter the parent UCI session's active NNUE weight.
-    with tempfile.TemporaryDirectory() as directory:
-        missing = Path(directory) / "missing-standard.lz4"
-        with subprocess.Popen(
-            [engine],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        ) as proc:
-            def send(command):
-                proc.stdin.write((command + "\n").encode())
+    # or omitted --nnue) must never drop or alter the parent UCI session's active NNUE weight,
+    # and every bench command must actually execute and emit its expected diagnostic/output.
+    # Use a space-free nonexistent relative filename so interactive UCI whitespace tokenization
+    # never splits temp directories containing spaces.
+    missing_uci = "momoku_nonexistent_crossrule_test_weight.lz4"
+    stderr_chunks = []
+    with subprocess.Popen(
+        [engine],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    ) as proc:
+        import threading
 
-            def receive(prefix):
-                for line in iter(proc.stdout.readline, b""):
-                    if line.startswith(prefix):
-                        return line
-                raise AssertionError(f"EOF waiting for {prefix!r}")
+        def _drain_stderr():
+            for raw in iter(proc.stderr.readline, b""):
+                stderr_chunks.append(raw.decode("utf-8", errors="replace"))
 
-            try:
-                send("uci")
-                receive(b"uciok")
-                send("setoption name Hash value 16")
-                send("setoption name Threads value 1")
-                send("setoption name NNUEFile value " + weight)
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        def send(command):
+            proc.stdin.write((command + "\n").encode())
+
+        def receive(prefix):
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(prefix):
+                    return line
+            raise AssertionError(f"EOF waiting for {prefix!r}")
+
+        try:
+            send("uci")
+            receive(b"uciok")
+            send("setoption name Hash value 16")
+            send("setoption name Threads value 1")
+            send("setoption name NNUEFile value " + weight)
+            send("isready")
+            receive(b"readyok")
+
+            send("position startpos moves 7,7 8,8 6,7")
+            send("eval")
+            baseline_eval = receive(b"info eval ").decode().strip()
+            if not baseline_eval.endswith("nnue 1"):
+                raise AssertionError(f"expected active NNUE baseline eval, got {baseline_eval!r}")
+            send("policy")
+            baseline_policy = receive(b"info policy ").decode().strip()
+            if "nnue 1 " not in baseline_policy:
+                raise AssertionError(f"expected active NNUE baseline policy, got {baseline_policy!r}")
+
+            bench_cases = [
+                ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing_uci}", "bench failed to load NNUE: Cannot open"),
+                ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}", "bench failed to load NNUE:"),
+                ("classical-internal", "bench --depth 1 --rule standard --nnue <internal>", "Rule                : standard"),
+                ("no-nnue-mismatch", "bench --depth 1 --rule standard", "bench: loaded NNUE weight does not support rule 'standard'"),
+                ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing_uci} --nnue-white {missing_uci}", "bench failed to load NNUE pair: Cannot open"),
+                ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}", "bench failed to load NNUE pair:"),
+                ("renju-classical-internal", "bench --depth 1 --rule renju --nnue <internal>", "Rule                : renju"),
+                ("renju-internal-pair", "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>", "Rule                : renju"),
+            ]
+            # If the weight path itself has whitespace, interactive UCI whitespace tokenization
+            # splits it, so only run interactive weight-path cases when the path has no spaces.
+            if any(ch.isspace() for ch in weight):
+                bench_cases = [c for c in bench_cases if weight not in c[1]]
+
+            for label, bench_cmd, _expected_stderr in bench_cases:
+                send(bench_cmd)
                 send("isready")
                 receive(b"readyok")
-
-                send("position startpos moves 7,7 8,8 6,7")
                 send("eval")
-                baseline_eval = receive(b"info eval ").decode().strip()
-                if not baseline_eval.endswith("nnue 1"):
-                    raise AssertionError(f"expected active NNUE baseline eval, got {baseline_eval!r}")
+                after_eval = receive(b"info eval ").decode().strip()
+                if after_eval != baseline_eval:
+                    raise AssertionError(
+                        f"interactive cross-rule bench ({label}) altered parent session NNUE eval: "
+                        f"{after_eval!r} != {baseline_eval!r}"
+                    )
                 send("policy")
-                baseline_policy = receive(b"info policy ").decode().strip()
-                if "nnue 1 " not in baseline_policy:
-                    raise AssertionError(f"expected active NNUE baseline policy, got {baseline_policy!r}")
+                after_policy = receive(b"info policy ").decode().strip()
+                if after_policy != baseline_policy:
+                    raise AssertionError(
+                        f"interactive cross-rule bench ({label}) altered parent session NNUE policy: "
+                        f"{after_policy!r} != {baseline_policy!r}"
+                    )
 
-                for label, bench_cmd in (
-                    ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing}"),
-                    ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}"),
-                    ("classical-internal", "bench --depth 1 --rule standard --nnue <internal>"),
-                    ("no-nnue-mismatch", "bench --depth 1 --rule standard"),
-                    ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing} --nnue-white {missing}"),
-                    ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}"),
-                    ("renju-classical-internal", "bench --depth 1 --rule renju --nnue <internal>"),
-                    ("renju-internal-pair", "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>"),
-                ):
-                    send(bench_cmd)
-                    send("isready")
-                    receive(b"readyok")
-                    send("eval")
-                    after_eval = receive(b"info eval ").decode().strip()
-                    if after_eval != baseline_eval:
-                        raise AssertionError(
-                            f"interactive cross-rule bench ({label}) altered parent session NNUE eval: "
-                            f"{after_eval!r} != {baseline_eval!r}"
-                        )
-                    send("policy")
-                    after_policy = receive(b"info policy ").decode().strip()
-                    if after_policy != baseline_policy:
-                        raise AssertionError(
-                            f"interactive cross-rule bench ({label}) altered parent session NNUE policy: "
-                            f"{after_policy!r} != {baseline_policy!r}"
-                        )
+            # Regression 4: interactive `bench` during an active `go infinite` search must stop
+            # the search first instead of deadlocking the protocol thread waiting for `stop`.
+            send("position startpos moves 7,7 8,8 6,7")
+            send("go infinite")
+            send("bench --depth 1")
+            send("stop")
+            send("isready")
+            receive(b"bestmove ")
+            receive(b"readyok")
+            send("quit")
+            if proc.wait(timeout=10) != 0:
+                raise AssertionError(f"engine exit {proc.returncode} after bench during go infinite")
+            err_thread.join(timeout=5)
+            full_err = "".join(stderr_chunks)
+            expected_counts = {}
+            for _label, _cmd, needle in bench_cases:
+                expected_counts[needle] = expected_counts.get(needle, 0) + 1
+            for needle, min_count in expected_counts.items():
+                got_count = full_err.count(needle)
+                if got_count < min_count:
+                    raise AssertionError(
+                        f"interactive cross-rule bench stderr expected >= {min_count} occurrences of {needle!r}, "
+                        f"got {got_count}; stderr={full_err!r}"
+                    )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
-                # Regression 4: interactive `bench` during an active `go infinite` search must stop
-                # the search first instead of deadlocking the protocol thread waiting for `stop`.
-                send("position startpos moves 7,7 8,8 6,7")
-                send("go infinite")
-                send("bench --depth 1")
-                send("stop")
-                send("isready")
-                receive(b"bestmove ")
-                receive(b"readyok")
-                send("quit")
-                if proc.wait(timeout=10) != 0:
-                    raise AssertionError(f"engine exit {proc.returncode} after bench during go infinite")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+    # Optional real dual-weight Renju success check when sibling Renju weights exist next to `weight`.
+    w_dir = Path(weight).resolve().parent
+    renju_b = w_dir / "mix9svqrenju_bs15_black.bin.lz4"
+    renju_w = w_dir / "mix9svqrenju_bs15_white.bin.lz4"
+    if renju_b.is_file() and renju_w.is_file():
+        rb_res = subprocess.run(
+            [engine, "bench", "--rule", "renju", "--depth", "1", "--nnue-black", str(renju_b), "--nnue-white", str(renju_w)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        rb_out = rb_res.stdout + rb_res.stderr
+        if rb_res.returncode != 0 or "Rule                : renju" not in rb_out or "NNUE enabled        : yes" not in rb_out:
+            raise AssertionError(f"dual-weight Renju CLI bench failed: rc={rb_res.returncode}, out={rb_out!r}")
+        dual_script = (
+            "uci\n"
+            "setoption name Rule value renju\n"
+            f"setoption name NNUEBlackFile value {renju_b}\n"
+            f"setoption name NNUEWhiteFile value {renju_w}\n"
+            "isready\n"
+            "position startpos moves 7,7 7,8\n"
+            "eval\n"
+            "policy\n"
+            "position startpos moves 7,7 7,8 8,8\n"
+            "eval\n"
+            "policy\n"
+            "quit\n"
+        )
+        ds = subprocess.run([engine], input=dual_script, capture_output=True, text=True, timeout=30)
+        if ds.returncode != 0:
+            raise AssertionError(f"dual-weight Renju UCI session failed: rc={ds.returncode}, err={ds.stderr!r}")
+        d_evals = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info eval ")]
+        d_pols = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info policy ")]
+        if len(d_evals) != 2 or not all(e.endswith("nnue 1") for e in d_evals):
+            raise AssertionError(f"dual-weight Renju eval expected 2 nnue=1 lines (Black+White perspectives), got {d_evals!r}")
+        if len(d_pols) != 2 or not all("nnue 1 " in p for p in d_pols):
+            raise AssertionError(f"dual-weight Renju policy expected 2 nnue=1 lines (Black+White perspectives), got {d_pols!r}")
 
 
 def check_renju_bench_cli(engine):
@@ -525,6 +593,8 @@ def check_renju_bench_cli(engine):
             ("only-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b], "both --nnue-black and --nnue-white must be specified together"),
             ("only-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", missing_w], "both --nnue-black and --nnue-white must be specified together"),
             ("missing-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b, "--nnue-white", missing_w], "bench failed to load NNUE pair"),
+            ("mix-internal-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", "<internal>", "--nnue-white", missing_w], "Both black and white NNUE weight paths must be specified"),
+            ("mix-internal-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b, "--nnue-white", "<internal>"], "Both black and white NNUE weight paths must be specified"),
             ("conflict-nnue-and-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue", missing_b, "--nnue-black", missing_b, "--nnue-white", missing_w], "--nnue cannot be combined with --nnue-black / --nnue-white"),
         ]
         for label, args, expected_err in bad_cases:
@@ -536,6 +606,9 @@ def check_renju_bench_cli(engine):
                 )
 
         # Interactive UCI dual-weight bench parsing & error-path restoration (runs even without external weights).
+        # Use space-free nonexistent relative filenames so %TEMP% directories with spaces cannot split tokens.
+        uci_missing_b = "momoku_nonexistent_black_test.lz4"
+        uci_missing_w = "momoku_nonexistent_white_test.lz4"
         uci_script = (
             "uci\n"
             "setoption name Rule value renju\n"
@@ -543,8 +616,9 @@ def check_renju_bench_cli(engine):
             "position startpos moves 7,7 8,8 6,7\n"
             "eval\n"
             "policy\n"
-            f"bench --depth 1 --rule renju --nnue-black {missing_b}\n"
-            f"bench --depth 1 --rule renju --nnue-black {missing_b} --nnue-white {missing_w}\n"
+            f"bench --depth 1 --rule renju --nnue-black {uci_missing_b}\n"
+            f"bench --depth 1 --rule renju --nnue-black <internal> --nnue-white {uci_missing_w}\n"
+            f"bench --depth 1 --rule renju --nnue-black {uci_missing_b} --nnue-white {uci_missing_w}\n"
             "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>\n"
             "isready\n"
             "eval\n"
@@ -556,6 +630,7 @@ def check_renju_bench_cli(engine):
             raise AssertionError(f"interactive renju dual-weight bench session failed: rc={uci_res.returncode}, err={uci_res.stderr!r}")
         for expected_diag in (
             "both --nnue-black and --nnue-white must be specified together",
+            "Both black and white NNUE weight paths must be specified",
             "bench failed to load NNUE pair",
             "Rule                : renju",
         ):

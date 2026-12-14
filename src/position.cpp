@@ -973,18 +973,118 @@ bool Position::isForbidden(Square sq) const {
 	return false;
 }
 
+bool Position::renjuCounterFourActiveAfterAttack(Piece attacker, Square b4Square, Square& attackerWinSq) const {
+	attackerWinSq = Square::NONE;
+	if (b4Square == Square::NONE || notin(b4Square) || content[b4Square] != Empty)
+		return false;
+	const Piece defender = ~attacker;
+	if (!hasLegalFourOrHigherThreat(defender, b4Square))
+		return false;
+	// If defender immediately forms a legal five at `b4Square`, the counter-move wins on the spot.
+	if (type(defender, b4Square) == T5)
+		return true;
+
+	// Simulate defender's forced reply at `b4Square` and enumerate every genuine
+	// five-completing (T5) square created along the 4 lines through `b4Square`.
+	RenjuStoneProbe replyProbe(*this, b4Square, defender);
+	Square soleF5 = Square::NONE;
+	int f5Count = 0;
+	for (int d = 0; d < 4 && f5Count < 2; ++d) {
+		const int step = Direction4[d];
+		for (int k = -4; k <= 4; ++k) {
+			if (k == 0)
+				continue;
+			Square sq{b4Square._sq + k * step};
+			if (notin(sq) || content[sq] != Empty)
+				continue;
+			if (type(defender, sq) == T5) {
+				if (sq != soleF5) {
+					soleF5 = sq;
+					++f5Count;
+					if (f5Count >= 2)
+						break;
+				}
+			}
+		}
+	}
+	if (f5Count == 0)
+		return false;
+	if (f5Count >= 2)
+		return true; // Open four or double four: attacker cannot block both F5 points.
+
+	// Sole F5 point: if attacker cannot legally occupy it, defender wins.
+	if (attacker == P1 && isForbidden(soleF5))
+		return true;
+	// If occupying `soleF5` simultaneously wins or creates a legal open-four / multi-four
+	// for `attacker`, defender's counter-four did not neutralize the T4H3.
+	if (type(attacker, soleF5) == T5 || hasEffectiveTH4(attacker, soleF5)) {
+		attackerWinSq = soleF5;
+		return false;
+	}
+	return true;
+}
+
+int Position::countRenjuMaskedTH4() const {
+	int masked = 0;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || type(P1, sq) != Forbid)
+				continue;
+			bool hasOpenFour = false;
+			for (int d = 0; d < 4; ++d) {
+				if (units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
+					hasOpenFour = true;
+					break;
+				}
+			}
+			if (hasOpenFour && !isForbidden(sq))
+				++masked;
+		}
+	}
+	return masked;
+}
+
+bool Position::hasRenjuMaskedT4H3() const {
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty || type(P1, sq) != Forbid)
+				continue;
+			int b4 = 0, f3 = 0;
+			bool hardForbid = false;
+			for (int d = 0; d < 4; ++d) {
+				const Eval::LinePattern lp = units[sq].line[d].p1;
+				if (lp == Eval::L_OVERLINE || lp == Eval::L_DOUBLE_FOUR || lp == Eval::L_OPEN_FOUR) {
+					hardForbid = true;
+					break;
+				}
+				if (lp == Eval::L_BLOCK_FOUR)
+					++b4;
+				else if (Eval::lineThreat(lp) == TH3)
+					++f3;
+			}
+			if (!hardForbid && b4 == 1 && f3 >= 2 && !isForbidden(sq))
+				return true;
+		}
+	}
+	return false;
+}
+
 bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask,
-									  Square extraOut[2], int& extraCount, bool& neutralizedByCounterFour) const {
+									  Square extraOut[3], int& extraCount, bool& neutralizedByCounterFour) const {
 	extraCount = 0;
 	neutralizedByCounterFour = false;
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
 		return false;
 
 	RenjuStoneProbe attackProbe(*this, attack, P1);
+	Square counterRefutationSq = Square::NONE;
 	if (b4Square != Square::NONE && b4Square != attack && !notin(b4Square) && content[b4Square] == Empty) {
 		// Check White's counter-four AFTER Black's attack stone is placed (the attack may
-		// have blocked White's pre-existing four line through `b4Square`).
-		if (hasFourOrHigherThreat(P2, b4Square)) {
+		// have blocked White's pre-existing four line, or Black's forced block of White's
+		// sole F5 square may simultaneously win or extend into a legal open-four).
+		if (renjuCounterFourActiveAfterAttack(P1, b4Square, counterRefutationSq)) {
 			neutralizedByCounterFour = true;
 			return true;
 		}
@@ -996,7 +1096,7 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 	// Check whether playing Black at `attack` (followed by White's forced block at
 	// `b4Square`, which may un-forbid an extension square along `f3Dir`) actually
 	// creates a legal open-four follow-up along `f3Dir`.
-	bool hasLegalFlex4 = false;
+	bool hasLegalFlex4 = counterRefutationSq != Square::NONE;
 	for (int sign : {-1, 1}) {
 		int posiRaw = attack._sq;
 		for (int i = 0; i < 4; ++i) {
@@ -1061,6 +1161,8 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 		extraOut[extraCount++] = rightRenjuDefence;
 	if (foundRightForbidden && leftRenjuDefence != Square::NONE)
 		extraOut[extraCount++] = leftRenjuDefence;
+	if (counterRefutationSq != Square::NONE && !notin(counterRefutationSq) && content[counterRefutationSq] == Empty)
+		extraOut[extraCount++] = counterRefutationSq;
 
 	return true;
 }
@@ -1069,11 +1171,9 @@ bool Position::renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Sq
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty || b4Square == Square::NONE ||
 		b4Square == attack || notin(b4Square) || content[b4Square] != Empty)
 		return false;
-	const Piece defender = ~attacker;
 	RenjuStoneProbe attackProbe(*this, attack, attacker);
-	if (!hasFourOrHigherThreat(defender, b4Square))
-		return false;
-	return defender != P1 || !isForbidden(b4Square);
+	Square unusedWinSq = Square::NONE;
+	return renjuCounterFourActiveAfterAttack(attacker, b4Square, unusedWinSq);
 }
 
 Square Position::findRenjuWhiteZugzwangWin() const {
