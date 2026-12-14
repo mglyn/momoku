@@ -134,6 +134,9 @@ class Position {
 	StateInfo* _st;
 
 	struct RenjuStoneProbe;
+	bool renjuCounterFourActiveAfterAttack(Piece attacker, Square b4Square, Square& attackerWinSq) const;
+	int countRenjuMaskedTH4() const;
+	bool hasRenjuMaskedT4H3() const;
 	template <Rule R> void initUnits();
 	template <Rule R, bool MaintainClassicalEval> void make_move_impl(Square sq);
 
@@ -244,15 +247,59 @@ class Position {
 		}
 		return false;
 	}
+	// True iff `sq` holds a legal four-or-higher threat for `side`. Under Rule::Renju,
+	// static Forbid squares for Black are included iff they carry B4/F4 and pass `!isForbidden`.
+	bool hasLegalFourOrHigherThreat(Piece side, Square sq) const {
+		const FType t = type(side, sq);
+		if (t >= T4)
+			return true;
+		if (rule_ == Rule::Renju && side == P1 && t == Forbid) {
+			for (int d = 0; d < 4; ++d) {
+				const Eval::LinePattern lp = units[sq].line[d].p1;
+				if (lp == Eval::L_BLOCK_FOUR || lp == Eval::L_OPEN_FOUR)
+					return !isForbidden(sq);
+			}
+		}
+		return false;
+	}
+	// True iff `sq` is an effective winning TH4 for `side`, including Renju Black squares
+	// whose static type is Forbid due to a false double-three alongside a genuine L_OPEN_FOUR.
+	bool hasEffectiveTH4(Piece side, Square sq) const {
+		const FType t = type(side, sq);
+		if (t == TH4)
+			return true;
+		if (rule_ == Rule::Renju && side == P1 && t == Forbid) {
+			for (int d = 0; d < 4; ++d) {
+				if (units[sq].line[d].p1 == Eval::L_OPEN_FOUR)
+					return !isForbidden(sq);
+			}
+		}
+		return false;
+	}
+	// Number of effective TH4 squares for `side` (fast O(1) unless Renju Black has Forbid squares).
+	int effectiveTH4Count(Piece side) const {
+		const int cnt = _st[_cntMove].cntT[TH4][side];
+		if (rule_ != Rule::Renju || side != P1 || !_st[_cntMove].cntT[Forbid][P1])
+			return cnt;
+		return cnt + countRenjuMaskedTH4();
+	}
+	// True iff `side` may hold a legal T4H3 attack (including Renju Black static Forbid
+	// squares with B4 + >=2 candidate F3 lines where recursive checks unmask a legal T4H3).
+	bool hasAnyT4H3Candidate(Piece side) const {
+		if (_st[_cntMove].cntT[T4H3][side])
+			return true;
+		return rule_ == Rule::Renju && side == P1 && _st[_cntMove].cntT[Forbid][P1] > 0 && hasRenjuMaskedT4H3();
+	}
 	// Validate that a Renju Black T4H3 square `attack` produces a genuine (non-forbidden)
 	// open-four follow-up along `f3Dir` after simulating White's forced reply at `b4Square`
 	// (when non-NONE), report via `neutralizedByCounterFour` whether White's forced reply
-	// still creates an immediate counter-T5 AFTER Black places `attack`, and collect up to
-	// two opposite-side extra defence squares when one end of `defenceMask` is forbidden.
-	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[2],
+	// genuinely steals sente with a counter-four AFTER Black places `attack`, and collect
+	// extra defence squares (opposite-side forbidden-end defences or a counter-four refutation square).
+	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[3],
 								int& extraCount, bool& neutralizedByCounterFour) const;
 	// True iff under Rule::Renju, after `attacker` plays `attack`, the defender (~attacker)
-	// can still legally reply at `b4Square` with a four-or-higher counter-threat.
+	// can legally reply at `b4Square` with a counter-four that actually steals sente (i.e.
+	// is not immediately refuted by `attacker` forming a legal T5/TH4 on the sole F5 square).
 	bool renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Square b4Square) const;
 	// If under Rule::Renju it is White's turn and some single move leaves Black with zero
 	// legal moves on a non-full board (immediate mate_in(ply + 1)), return that winning

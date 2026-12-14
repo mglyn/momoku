@@ -2867,9 +2867,28 @@ void test_renju_search_tactics(SearchHarness& harness) {
 				  "P1-02 residual: White depth-2 must defend T4H3 instead of blundering (4,10), got " +
 					  square_name(res17.bestMove));
 		}
+
+		// P1-02 (R3): 14-ply Tengen-start position where Black's (7,6) transitions from forbidden
+		// to a legal counter-four after White's (7,5) T4H3, yet its sole F5 square (8,5) extends
+		// White's live-3 into an open-four. Depth-2/4 search must defend instead of blundering (6,8).
+		{
+			const std::vector<Square> seq14{
+				Square(7, 7), Square(7, 2), Square(6, 7), Square(7, 3), Square(5, 8),  Square(7, 4), Square(4, 9),
+				Square(6, 5), Square(7, 1), Square(9, 5), Square(7, 8), Square(3, 10), Square(7, 9), Square(7, 10),
+			};
+			Position pos14(RULE_BOARD_SIZE, true, Rule::Renju);
+			play(pos14, seq14);
+			const std::vector<Square> defs14 = genT4H3Defence(pos14);
+			check(!defs14.empty() && contains_move(defs14, Square(7, 5)) && !contains_move(defs14, Square(6, 8)),
+				  "P1-02 R3: (6,8) must not be in T4H3 direct defences");
+			const SearchResult res14 = harness.run_depth(seq14, 2, true);
+			check(res14.nodes > 0 && contains_move(defs14, res14.bestMove) && res14.bestMove != Square(6, 8),
+				  "P1-02 R3: Black depth-2 must defend White T4H3 (7,5) instead of blundering (6,8), got " +
+					  square_name(res14.bestMove));
+		}
 	}
 
-	// 7. Regression P2-01: White has TWO T5 squares — cached st.T5Square=(9,7) is forbidden
+	// 7. Regression P2-01 / T-05: White has TWO T5 squares — cached st.T5Square=(9,7) is forbidden
 	// for Black while (4,2) is legal. Root generator, MovePicker (main & VCF), and search must
 	// recover (4,2) instead of falling back to non-T5 moves.
 	{
@@ -2879,9 +2898,10 @@ void test_renju_search_tactics(SearchHarness& harness) {
 		};
 		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
 		play(pos, seq);
-		check(pos.side_to_move() == P1 && pos.st().cntT[T5][P2] == 2 && pos.type(P2, Square(4, 2)) == T5 &&
-				  !pos.isForbidden(Square(4, 2)) && pos.type(P2, Square(9, 7)) == T5 && pos.isForbidden(Square(9, 7)),
-			  "P2-01 fixture must have legal White T5 (4,2) and forbidden White T5 (9,7)");
+		check(pos.side_to_move() == P1 && pos.st().cntT[T5][P2] == 2 && pos.st().T5Square == Square(9, 7) &&
+				  pos.type(P2, Square(4, 2)) == T5 && !pos.isForbidden(Square(4, 2)) &&
+				  pos.type(P2, Square(9, 7)) == T5 && pos.isForbidden(Square(9, 7)),
+			  "P2-01 fixture must cache forbidden White T5 (9,7) alongside legal White T5 (4,2)");
 
 		check(move_set(genRootMove(pos)) == move_set({Square(4, 2)}),
 			  "P2-01 regression: genRootMove missed legal White T5 (4,2) when cached T5 was forbidden");
@@ -2896,29 +2916,60 @@ void test_renju_search_tactics(SearchHarness& harness) {
 				  square_name(res.bestMove));
 	}
 
-	// 8. Regression T-03: White facing Black's TH4 must still retain Black's Forbid-masked
-	// four threats via `hasFourOrHigherThreat` in both `genRootMove` and `MovePicker`.
+	// 8. Regression P1-04 (R3): A truly-forbidden Black 4x4 square must NOT be elevated as a legal
+	// four threat, whereas a recursively-legal Forbid-masked Black TH4 (cntT[TH4][P1] == 0) MUST
+	// trigger checkMate(), genRootMove(), MovePicker, and depth 1..4 search defence.
 	{
-		const std::vector<Square> seq{
+		// 8a. Truly-forbidden Black 4x4 at (7,7) is excluded from legal four-threat defences.
+		const std::vector<Square> seqForbid44{
 			Square(4, 7),  Square(3, 7),  Square(5, 7),	 Square(7, 3),	Square(6, 7),	Square(0, 0),
 			Square(7, 4),  Square(0, 3),  Square(7, 5),	 Square(0, 6),	Square(7, 6),	Square(14, 0),
 			Square(11, 8), Square(14, 3), Square(11, 9), Square(14, 6), Square(11, 10),
 		};
-		Position pos(RULE_BOARD_SIZE, true, Rule::Renju);
-		play(pos, seq);
-		check(pos.side_to_move() == P2 && pos.st().cntT[T5][P1] == 0 && pos.st().cntT[T5][P2] == 0 &&
-				  pos.st().cntT[TH4][P2] == 0 && pos.st().cntT[TH4][P1] > 0 && pos.type(P1, Square(7, 7)) == Forbid &&
-				  pos.hasFourOrHigherThreat(P1, Square(7, 7)),
-			  "T-03 fixture must leave White facing Black TH4 plus Forbid-masked four at (7,7)");
-		const auto rootMoves = genRootMove(pos);
-		check(contains_move(rootMoves, Square(7, 7)),
-			  "T-03 regression: genRootMove dropped White defence on Black's Forbid-masked four (7,7)");
-		MovePicker mp(P_main, pos, nullptr, nullptr, Square::NONE);
+		Position pos44(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(pos44, seqForbid44);
+		check(pos44.type(P1, Square(7, 7)) == Forbid && pos44.isForbidden(Square(7, 7)) &&
+				  !pos44.hasLegalFourOrHigherThreat(P1, Square(7, 7)) && !pos44.hasEffectiveTH4(P1, Square(7, 7)),
+			  "True 4x4 forbidden (7,7) must not be elevated as a legal Black four/TH4 threat");
+
+		// 8b. 17-ply Tengen-start position: (10,7) is Black's SOLE open-four, statically Forbid
+		// (false diagonal jump-three) yet recursively legal -> White must defend at d1..d4 instead
+		// of blundering (8,8), and after (8,8) Black's checkMate/qsearch immediately proves mate!
+		const std::vector<Square> seqMaskedTH4{
+			Square(7, 7),  Square(5, 7),  Square(8, 7),	 Square(9, 10), Square(9, 7), Square(13, 8),
+			Square(10, 4), Square(6, 11), Square(10, 6), Square(10, 0), Square(8, 5), Square(6, 8),
+			Square(11, 8), Square(0, 0),  Square(9, 8),	 Square(8, 3),	Square(9, 9),
+		};
+		Position posM(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(posM, seqMaskedTH4);
+		check(posM.side_to_move() == P2 && posM.st().cntT[TH4][P1] == 0 && posM.type(P1, Square(10, 7)) == Forbid &&
+				  !posM.isForbidden(Square(10, 7)) && posM.hasEffectiveTH4(P1, Square(10, 7)) &&
+				  posM.effectiveTH4Count(P1) == 1,
+			  "P1-04 fixture must have (10,7) as sole recursively-legal Forbid-masked Black TH4");
+		const auto rootMoves = genRootMove(posM);
+		check(contains_move(rootMoves, Square(10, 7)) && !contains_move(rootMoves, Square(8, 8)),
+			  "P1-04 regression: genRootMove must defend masked Black TH4 (10,7) and exclude (8,8)");
+		MovePicker mp(P_main, posM, nullptr, nullptr, Square::NONE);
 		std::vector<Square> picked;
 		for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
 			picked.push_back(m);
-		check(contains_move(picked, Square(7, 7)),
-			  "T-03 regression: MovePicker dropped White defence on Black's Forbid-masked four (7,7)");
+		check(contains_move(picked, Square(10, 7)) && !contains_move(picked, Square(8, 8)),
+			  "P1-04 regression: MovePicker must defend masked Black TH4 (10,7) and exclude (8,8)");
+
+		for (int d : {1, 2, 4}) {
+			const SearchResult resM = harness.run_depth(seqMaskedTH4, d, true);
+			check(resM.nodes > 0 && contains_move(rootMoves, resM.bestMove) && resM.bestMove != Square(8, 8),
+				  "P1-04 regression: White depth-" + std::to_string(d) +
+					  " must defend masked Black TH4 (10,7) instead of blundering (8,8), got " +
+					  square_name(resM.bestMove));
+		}
+
+		// After White blunders (8,8), Black's qsearch immediately detects mate_in(2) via checkMate().
+		std::vector<Square> seqAfterBlunder = seqMaskedTH4;
+		seqAfterBlunder.emplace_back(8, 8);
+		const Value qsScore = harness.qsearch(seqAfterBlunder, -VALUE_INFINITE, VALUE_INFINITE);
+		check(qsScore == mate_in(2),
+			  "P1-04 regression: Black qsearch after (8,8) must return mate_in(2), got " + std::to_string(qsScore));
 	}
 }
 
