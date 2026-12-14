@@ -13,6 +13,7 @@ import math
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -140,15 +141,14 @@ class TestMomokuTune(unittest.TestCase):
         self.assertEqual((simplify["elo0"], simplify["elo1"], simplify["max_pairs"]), (-8.0, 2.0, 8000))
 
     def test_frozen_opening_books_valid_and_d4_disjoint(self):
-        stc = json.loads(mt.DEFAULT_STC_OPENINGS.read_text(encoding="utf-8"))
-        ltc = json.loads(mt.DEFAULT_LTC_OPENINGS.read_text(encoding="utf-8"))
+        book_specs = [
+            ("freestyle_stc", "stc", mt.DEFAULT_STC_OPENINGS, "freestyle", 2048),
+            ("freestyle_ltc", "ltc", mt.DEFAULT_LTC_OPENINGS, "freestyle", 1024),
+            ("standard_stc", "stc", mt.DEFAULT_STANDARD_STC_OPENINGS, "standard", 2048),
+            ("standard_ltc", "ltc", mt.DEFAULT_STANDARD_LTC_OPENINGS, "standard", 1024),
+        ]
 
-        self.assertEqual(stc["count"], 2048)
-        self.assertEqual(ltc["count"], 1024)
-        self.assertEqual(stc["count"], len(stc["openings"]))
-        self.assertEqual(ltc["count"], len(ltc["openings"]))
-
-        def extract_keys(book):
+        def extract_keys(book, rule: str):
             keys = set()
             ids = set()
             for item in book["openings"]:
@@ -159,6 +159,7 @@ class TestMomokuTune(unittest.TestCase):
                 self.assertEqual(len(coords), len(set(coords)))
                 for x, y in coords:
                     self.assertTrue(0 <= x < 15 and 0 <= y < 15)
+                self.assertTrue(bb.valid(coords, rule=rule), f"Invalid/terminal {rule} opening: {item['id']}")
                 ev = item["rapfi_eval"]
                 self.assertEqual(len(ev), 2)
                 self.assertLessEqual(abs(ev[0]), 60)
@@ -169,12 +170,45 @@ class TestMomokuTune(unittest.TestCase):
                 keys.add(key)
             return keys
 
-        stc_keys = extract_keys(stc)
-        ltc_keys = extract_keys(ltc)
-        self.assertTrue(
-            stc_keys.isdisjoint(ltc_keys),
-            f"STC and LTC books overlap on {len(stc_keys & ltc_keys)} D4-equivalent openings!",
-        )
+        keys_by_book: dict[str, set] = {}
+        for label, preset_name, path, rule, expected_count in book_specs:
+            self.assertTrue(path.is_file(), f"Missing frozen opening book: {path}")
+            self.assertEqual(mt.default_openings_for_rule(preset_name, rule), path, label)
+            book = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(book.get("schema"), "momoku-opening-book-v2", label)
+            self.assertEqual(book.get("board_size"), 15, label)
+            self.assertEqual(book.get("coordinate_system"), "gomocup-zero-based", label)
+            self.assertEqual(book.get("rule"), rule, label)
+            self.assertEqual(book["count"], expected_count, label)
+            self.assertEqual(book["count"], len(book["openings"]), label)
+            self.assertEqual(
+                dict(Counter(item["category"] for item in book["openings"])),
+                book.get("composition"),
+                label,
+            )
+            ver = book.get("verification", {})
+            self.assertEqual(ver.get("nodes"), [1_000_000, 4_000_000], label)
+            self.assertEqual(ver.get("window"), 60, label)
+            self.assertEqual(ver.get("drift"), 45, label)
+            if rule != "freestyle":
+                self.assertEqual(ver.get("rule"), rule, label)
+                verifier = ver.get("verifier") or {}
+                self.assertTrue(verifier.get("executable_sha256"), label)
+                self.assertTrue(verifier.get("config_sha256"), label)
+                self.assertTrue(verifier.get("model_sha256"), label)
+            loaded = mt.load_match_openings(path, None, rule=rule, require_explicit_non_freestyle=True)
+            self.assertEqual(len(loaded), expected_count, label)
+            keys_by_book[label] = extract_keys(book, rule)
+
+        labels = [label for label, _, _, _, _ in book_specs]
+        for i in range(len(labels)):
+            for j in range(i + 1, len(labels)):
+                a, b = labels[i], labels[j]
+                overlap = keys_by_book[a] & keys_by_book[b]
+                self.assertTrue(
+                    not overlap,
+                    f"Frozen books {a} and {b} overlap on {len(overlap)} D4-equivalent openings!",
+                )
 
     def test_build_books_reuses_evals_only_on_matching_verification_budget(self):
         verifier = {"executable_sha256": "a", "config_sha256": "b", "model_sha256": ["c"]}
