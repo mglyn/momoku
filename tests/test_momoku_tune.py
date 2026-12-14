@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import sys
 import tempfile
 import unittest
@@ -148,12 +149,16 @@ class TestMomokuTune(unittest.TestCase):
             ("standard_ltc", "ltc", mt.DEFAULT_STANDARD_LTC_OPENINGS, "standard", 1024),
         ]
 
+        sha256_re = re.compile(r"^[0-9a-f]{64}$")
+
         def extract_keys(book, rule: str):
             keys = set()
             ids = set()
             for item in book["openings"]:
                 self.assertNotIn(item["id"], ids)
                 ids.add(item["id"])
+                self.assertIsInstance(item.get("source"), str)
+                self.assertTrue(item["source"].strip(), f"Missing opening source: {item['id']}")
                 coords = [tuple(map(int, m.split(","))) for m in item["moves"]]
                 self.assertGreaterEqual(len(coords), 1)
                 self.assertEqual(len(coords), len(set(coords)))
@@ -162,6 +167,7 @@ class TestMomokuTune(unittest.TestCase):
                 self.assertTrue(bb.valid(coords, rule=rule), f"Invalid/terminal {rule} opening: {item['id']}")
                 ev = item["rapfi_eval"]
                 self.assertEqual(len(ev), 2)
+                self.assertTrue(type(ev[0]) is int and type(ev[1]) is int, f"Non-int eval: {item['id']}")
                 self.assertLessEqual(abs(ev[0]), 60)
                 self.assertLessEqual(abs(ev[1]), 60)
                 self.assertLessEqual(abs(ev[0] - ev[1]), 45)
@@ -190,12 +196,18 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(ver.get("nodes"), [1_000_000, 4_000_000], label)
             self.assertEqual(ver.get("window"), 60, label)
             self.assertEqual(ver.get("drift"), 45, label)
+            self.assertEqual(ver.get("rapfi_eval_perspective"), "black", label)
             if rule != "freestyle":
                 self.assertEqual(ver.get("rule"), rule, label)
                 verifier = ver.get("verifier") or {}
-                self.assertTrue(verifier.get("executable_sha256"), label)
-                self.assertTrue(verifier.get("config_sha256"), label)
-                self.assertTrue(verifier.get("model_sha256"), label)
+                self.assertRegex(str(verifier.get("executable_sha256", "")), sha256_re, label)
+                self.assertRegex(str(verifier.get("config_sha256", "")), sha256_re, label)
+                models = verifier.get("model_sha256")
+                self.assertIsInstance(models, list, label)
+                self.assertGreater(len(models), 0, label)
+                for mhash in models:
+                    self.assertIsInstance(mhash, str, label)
+                    self.assertRegex(mhash, sha256_re, label)
             loaded = mt.load_match_openings(path, None, rule=rule, require_explicit_non_freestyle=True)
             self.assertEqual(len(loaded), expected_count, label)
             keys_by_book[label] = extract_keys(book, rule)
