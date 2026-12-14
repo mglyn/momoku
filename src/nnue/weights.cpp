@@ -21,11 +21,13 @@
 #include "weight_stream.h"
 
 #include <array>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -79,10 +81,48 @@ void validateHeaderFields(const Header& header, uint32_t requiredRuleMask) {
 		throw std::runtime_error("Invalid Mix9SVQ payload size");
 }
 
-LoadedNetwork readNetwork(const char* path, uint32_t requiredRuleMask, bool useHugePages) {
-	std::ifstream file(path, std::ios::binary);
-	if (!file)
-		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
+struct FileFingerprint {
+	uint64_t size = 0;
+	uint64_t hashA = 0;
+	uint64_t hashB = 0;
+
+	friend bool operator<(const FileFingerprint& lhs, const FileFingerprint& rhs) noexcept {
+		return std::tie(lhs.size, lhs.hashA, lhs.hashB) < std::tie(rhs.size, rhs.hashA, rhs.hashB);
+	}
+};
+
+FileFingerprint fingerprintStream(std::istream& in) {
+	constexpr uint64_t FnvOffset = 14695981039346656037ULL;
+	constexpr uint64_t FnvPrime = 1099511628211ULL;
+	uint64_t h1 = FnvOffset;
+	uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+	uint64_t total = 0;
+	std::array<unsigned char, 65536> buf;
+	while (in) {
+		in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+		const size_t n = static_cast<size_t>(in.gcount());
+		if (n == 0)
+			break;
+		total += n;
+		size_t i = 0;
+		for (; i + 8 <= n; i += 8) {
+			uint64_t word = 0;
+			std::memcpy(&word, buf.data() + i, sizeof(word));
+			h1 = (h1 ^ word) * FnvPrime;
+			h2 ^= word + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+		}
+		for (; i < n; ++i) {
+			const uint64_t b = buf[i];
+			h1 = (h1 ^ b) * FnvPrime;
+			h2 = (h2 ^ (b * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
+		}
+	}
+	if (in.bad())
+		throw std::runtime_error("I/O error while reading NNUE weights");
+	return {total, h1, h2};
+}
+
+LoadedNetwork readNetworkFromStream(std::istream& file, uint32_t requiredRuleMask, bool useHugePages) {
 	WeightFrameReader reader(file, sizeof(Header) + MaxDescription + PayloadBytes);
 	Header header{};
 	reader.readExact(header.data(), sizeof(header));
@@ -144,18 +184,27 @@ NetworkHeader inspectNetworkHeader(const char* path) {
 }
 
 LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask, bool useHugePages) {
+	std::ifstream file(path, std::ios::binary);
+	if (!file)
+		throw std::runtime_error(std::string("Cannot open NNUE weights: ") + path);
+	const FileFingerprint fp = fingerprintStream(file);
+
 	static std::mutex mutex;
-	static std::map<std::pair<std::string, bool>, CachedNetwork> cache;
+	static std::map<std::pair<bool, FileFingerprint>, CachedNetwork> cache;
 	std::lock_guard lock(mutex);
 	std::erase_if(cache, [](const auto& entry) { return entry.second.weight.expired(); });
-	const auto key = std::make_pair(std::string(path), useHugePages);
+	const auto key = std::make_pair(useHugePages, fp);
 	if (auto it = cache.find(key); it != cache.end()) {
 		if (auto existing = it->second.weight.lock()) {
 			validateRuleCompatibility(it->second.ruleMask, requiredRuleMask);
 			return {std::move(existing), it->second.ruleMask, it->second.boardSizeMask};
 		}
 	}
-	auto loaded = readNetwork(path, requiredRuleMask, useHugePages);
+	file.clear();
+	file.seekg(0, std::ios::beg);
+	if (!file)
+		throw std::runtime_error(std::string("Cannot rewind NNUE weights: ") + path);
+	auto loaded = readNetworkFromStream(file, requiredRuleMask, useHugePages);
 	cache[key] = {loaded.weight, loaded.ruleMask, loaded.boardSizeMask};
 	return loaded;
 }

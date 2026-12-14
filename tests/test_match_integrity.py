@@ -421,6 +421,52 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(mt.gate_configuration(report, "simplify", cfg["openings"]), [])
         for change in ({"base_supports_game_clock": True}, {"movetime": 251}, {"elo1": 3}, {"tc": "60+0.6"}):
             self.assertTrue(mt.gate_configuration({**report, **change}, "simplify", cfg["openings"]))
+        # Side-specific or case-variant NNUE overrides must fail calibration checks.
+        for bad_opt in (
+            {"NNUEBlackFile": "/tmp/renju_b.bin.lz4"},
+            {"nnuewhitefile": "<internal>"},
+            {"nnuefile": "/tmp/extra.bin.lz4"},
+        ):
+            bad_report = {**report, "cand_options": {**report["cand_options"], **bad_opt}}
+            self.assertIn("NNUE differs from the calibrated network",
+                          mt.gate_configuration(bad_report, "simplify", cfg["openings"]))
+        # Audit must verify hashes of side-specific NNUE assets when present in match_meta.json.
+        side_asset = self.root / "side_weight.bin.lz4"
+        side_asset.write_bytes(b"side-weight-v1")
+        audit_dir = self.root / "side_asset_audit"
+        audit_dir.mkdir()
+        meta = {
+            "schema": "momoku-sprt-match-v3",
+            "preset": "stc",
+            "mode": "movetime",
+            "movetime": 250,
+            "elo0": 0,
+            "elo1": 8,
+            "alpha": 0.05,
+            "beta": 0.05,
+            "seed": 1,
+            "min_pairs": 0,
+            "planned_pairs": 1,
+            "base": str(self.book),
+            "base_sha256": mt.sha256_file(self.book),
+            "cand": str(self.book),
+            "cand_sha256": mt.sha256_file(self.book),
+            "openings": str(self.book),
+            "openings_sha256": mt.sha256_file(self.book),
+            "cand_NNUEBlackFile": str(side_asset),
+            "cand_NNUEBlackFile_sha256": mt.sha256_file(side_asset),
+        }
+        (audit_dir / "match_meta.json").write_text(json.dumps(meta))
+        (audit_dir / "games.jsonl").write_text("")
+        res_ok = mt.audit_match_dir(audit_dir)
+        ok_check = next(c for c in res_ok["checks"] if c["name"] == "artifact_hashes")
+        self.assertEqual(ok_check["status"], "pass")
+        self.assertIn("cand_NNUEBlackFile", ok_check["detail"])
+        side_asset.write_bytes(b"side-weight-tampered")
+        res_bad = mt.audit_match_dir(audit_dir)
+        bad_check = next(c for c in res_bad["checks"] if c["name"] == "artifact_hashes")
+        self.assertEqual(bad_check["status"], "fail")
+        self.assertIn("cand_NNUEBlackFile", bad_check["detail"])
         for preset in ("stc", "ltc"):
             self.assertTrue(mt.gate_configuration({**report, "preset": preset}, preset, cfg["openings"]))
         del report["base_supports_game_clock"]
