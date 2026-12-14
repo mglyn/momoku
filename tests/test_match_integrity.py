@@ -1032,7 +1032,7 @@ class MatchIntegrityTests(unittest.TestCase):
         mt.validate_options_for_rule({"Rule": "standard"}, "standard", "test", require_explicit_non_freestyle=True)
         with self.assertRaisesRegex(ValueError, "missing explicit Rule='standard'"):
             mt.validate_options_for_rule({}, "standard", "test", require_explicit_non_freestyle=True)
-        with self.assertRaisesRegex(ValueError, "duplicate Rule"):
+        with self.assertRaisesRegex(ValueError, "duplicate UCI option 'rule'"):
             mt.validate_options_for_rule({"Rule": "standard", "rule": "standard"}, "standard", "test")
         for bad in ({"Rule": "standard"}, {"rule": "standard"}):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "does not match freestyle adjudicator"):
@@ -1096,6 +1096,7 @@ class MatchIntegrityTests(unittest.TestCase):
         spsa_std_args = self.parser.parse_args([
             "spsa", "--engine", str(self.book), "--rule", "standard", "--openings", str(std_book),
             "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1",
+            "--hash-mb", "16", "--draw-max-cp", "12",
             "--fixed-opt", "QSearchQuietLimit=2", "--params", "RazorBase",
             "--output", str(spsa_std_out),
         ])
@@ -1119,8 +1120,11 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertTrue(all(o.get("Rule") == "standard" and o.get("QSearchQuietLimit") == "2" for o in seen_spsa_opts))
         spsa_summary = json.loads((spsa_std_out / "best_params.json").read_text(encoding="utf-8"))
         self.assertEqual(spsa_summary["rule"], "standard")
+        self.assertEqual(spsa_summary["hash_mb"], 16)
         self.assertEqual(spsa_summary["fixed_options"], {"QSearchQuietLimit": "2"})
         self.assertIn("--rule standard", spsa_summary["validate_ltc_command"])
+        self.assertIn("--hash-mb 16", spsa_summary["validate_ltc_command"])
+        self.assertIn("--draw-max-cp 12", spsa_summary["validate_ltc_command"])
         self.assertIn("--base-opt QSearchQuietLimit=2", spsa_summary["validate_ltc_command"])
         self.assertIn("--cand-opt QSearchQuietLimit=2", spsa_summary["validate_ltc_command"])
         self.assertIn("--cand-opt RazorBase=", spsa_summary["validate_ltc_command"])
@@ -1277,10 +1281,10 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(mb_checks["opening_schedule"]["status"], "fail")
         self.assertIn("declares rule='freestyle'", mb_checks["opening_schedule"]["detail"])
 
-        # 7. gate_configuration accepts a properly calibrated Standard report and rejects rule/probe mismatches.
-        nps = 218_000
+        # 7. gate_configuration accepts a properly calibrated Standard report and rejects rule/probe/stopping/alias mismatches.
         std_gate_report = {
             **mt.PRESETS["stc"],
+            "schema": "momoku-sprt-match-v3",
             "preset": "stc",
             "rule": "standard",
             "mode": "clock",
@@ -1288,6 +1292,10 @@ class MatchIntegrityTests(unittest.TestCase):
             "tc_ms": [10000.0, 100.0],
             "reference_nps": mt.REFERENCE_NPS["classical"],
             "nps_probe": {"rule": "standard", "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 4, "depth": 16},
+            "min_pairs": 12,
+            "planned_pairs": mt.PRESETS["stc"]["max_pairs"],
+            "base_sha256": mt.sha256_file(self.book),
+            "cand_sha256": mt.sha256_file(self.book),
             "openings_sha256": mt.sha256_file(std_book),
             "base_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
             "cand_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
@@ -1304,6 +1312,15 @@ class MatchIntegrityTests(unittest.TestCase):
         # P2-1: Standard MUST reject missing nps_probe.rule (legacy missing rule is only allowed for Freestyle).
         missing_probe_rule = {**std_gate_report, "nps_probe": {k: v for k, v in std_gate_report["nps_probe"].items() if k != "rule"}}
         self.assertIn("missing or inconsistent NPS calibration", mt.gate_configuration(missing_probe_rule, "stc", std_book, expected_rule="standard"))
+        # R2-P2-5: Non-integer nps_probe.depth MUST be rejected.
+        bad_probe_depth = {**std_gate_report, "nps_probe": {**std_gate_report["nps_probe"], "depth": "<b>16</b>"}}
+        self.assertIn("missing or inconsistent NPS calibration", mt.gate_configuration(bad_probe_depth, "stc", std_book, expected_rule="standard"))
+        # R2-P1-1: Abnormally inflated min_pairs (e.g. 393 to hide an H0 crossing) MUST be rejected.
+        bad_min_pairs = {**std_gate_report, "min_pairs": 393}
+        self.assertTrue(any("non-standard min_pairs" in e for e in mt.gate_configuration(bad_min_pairs, "stc", std_book, expected_rule="standard")))
+        # R2-P1-5: Whitespace/case-aliased Threads or Hash options MUST be rejected.
+        alias_opts = {**std_gate_report, "cand_options": {"Threads": 1, "Hash": 32, "Rule": "standard", "Threads ": 4, "Hash ": 256}}
+        self.assertTrue(mt.gate_configuration(alias_opts, "stc", std_book, expected_rule="standard"))
         # Formal Standard gate requires an explicit rule='standard' tag on the opening book.
         untagged_book = self.root / "untagged_std.json"
         untagged_book.write_text(json.dumps({"openings": [{"id": "u-0", "moves": ["7,7", "8,8"]}]}), encoding="utf-8")
@@ -1455,88 +1472,132 @@ class MatchIntegrityTests(unittest.TestCase):
         v_rec_std = {**v_rec_no_rule, "rule": "standard"}
         self.assertEqual(mt.check_bench_evidence(ab_valid_std, v_rec_std, v_rec_std, commit, commit, False), [])
 
-        # 4. P1-1, P1-2, P1-6: Build a valid Standard v3 clock match, then test:
-        #    (a) downgrading Standard report to v2 + stripping match_meta/games_sha256/search fails audit & pr-check,
-        #    (b) clearing openings="" with swapped logged openings fails audit(expected_book=...) & pr-check,
-        #    (c) unfrozen local Standard STC/LTC books or identical Standard STC/LTC books fail pr-check.
+        # 4. Build genuine, 100%-audit-passing H1_ACCEPTED matches (both real frozen Freestyle and Standard)
+        #    and verify every single-field adversarial mutation fails BOTH audit_match_dir and cmd_pr_check!
+        #    (Covers R2-P1-1..R2-P1-5, R2-P2-1, R2-P2-5, P1-1, P1-2, P1-6, T-R2-1, T-R2-2.)
         std_stc_book = self.root / "stc_standard_256.json"
         std_ltc_book = self.root / "ltc_standard_256.json"
         std_stc_book.write_text(json.dumps({"rule": "standard", "openings": [{"id": "s-1", "moves": ["7,7", "8,8"]}]}), encoding="utf-8")
         std_ltc_book.write_text(json.dumps({"rule": "standard", "openings": [{"id": "l-1", "moves": ["6,6", "8,8"]}]}), encoding="utf-8")
 
-        def build_std_match_dir(dirname: str, book_path: Path, preset_name: str, opening_id_override: str | None = None) -> Path:
+        def make_exact5_game(op_moves: list[str], winner: str, mode: str, base_ms: float, inc_ms: float) -> dict:
+            used_rows = {int(m.split(",")[1]) for m in op_moves}
+            empty_rows = [r for r in range(15) if r not in used_rows]
+            win_row, lose_row = empty_rows[0], empty_rows[1]
+            moves = list(op_moves)
+            w_idx = 0
+            l_idx = 0
+            win_line = [f"{x},{win_row}" for x in range(5)]
+            lose_line = [f"{x},{lose_row}" for x in (0, 2, 4, 6, 8, 10, 12)]
+            while True:
+                to_move = "black" if len(moves) % 2 == 0 else "white"
+                if to_move == winner:
+                    moves.append(win_line[w_idx])
+                    w_idx += 1
+                    if w_idx == 5:
+                        break
+                else:
+                    moves.append(lose_line[l_idx])
+                    l_idx += 1
+            open_len = len(op_moves)
+            search_tel = []
+            clk = {"black": base_ms, "white": base_ms}
+            for k in range(len(moves) - open_len):
+                mv = moves[open_len + k]
+                entry: dict = {"depth": 8, "seldepth": 10, "nodes": 50, "ms": 5.0, "score": 50, "bound": None, "pv": [mv]}
+                if mode == "clock":
+                    side = "black" if (open_len + k) % 2 == 0 else "white"
+                    clk[side] = clk[side] - 5.0 + inc_ms
+                    entry["clock"] = round(clk[side], 1)
+                search_tel.append(entry)
+            return {
+                "winner": winner,
+                "end": "five",
+                "plies": len(moves),
+                "opening_plies": open_len,
+                "moves": moves,
+                "search": search_tel,
+            }
+
+        def build_clean_match_dir(
+            dirname: str,
+            book_path: Path,
+            preset_name: str,
+            *,
+            rule: str = "standard",
+            mode: str = "clock",
+            bin_sequence: list[int] | None = None,
+            min_pairs: int = 12,
+            planned_pairs: int | None = None,
+            seed: int = 1,
+            opening_id_override: str | None = None,
+        ) -> Path:
             out_d = self.root / dirname
             out_d.mkdir()
             b_data = json.loads(book_path.read_text(encoding="utf-8"))
-            op = b_data["openings"][0]
-            logged_id = opening_id_override or op["id"]
-            logged_moves = ["7,7", "8,8"] if opening_id_override is None else ["5,5", "8,8"]
-            game_ok = {
-                "winner": "black",
-                "end": "five",
-                "plies": 11,
-                "opening_plies": 2,
-                "moves": logged_moves + ["3,7", "0,0", "4,7", "0,2", "5,7", "0,4", "6,7", "0,6", "7,6"] if False else (
-                    ["7,7", "8,8", "3,7", "0,0", "4,7", "0,2", "5,7", "0,4", "6,7", "0,6", "7,7"]
-                ),
-            }
-            # Construct a clean legal exact-5 game starting from logged_moves.
-            m0, m1 = logged_moves
-            g_moves = [m0, m1, "2,10", "0,0", "3,10", "0,2", "4,10", "0,4", "5,10", "0,6", "6,10"]
-            search_tel = []
-            clk = {"black": 10000.0, "white": 10000.0}
-            for k in range(len(g_moves) - 2):
-                side = "black" if (2 + k) % 2 == 0 else "white"
-                clk[side] = clk[side] - 5.0 + 100.0
-                search_tel.append({"depth": 8, "nodes": 100, "ms": 5.0, "clock": round(clk[side], 1), "score": 50, "bound": None})
-            game_cb = {
-                "winner": "black", "end": "five", "plies": len(g_moves),
-                "opening_plies": 2, "moves": g_moves, "search": search_tel,
-            }
-            game_cw = {
-                "winner": "black", "end": "five", "plies": len(g_moves),
-                "opening_plies": 2, "moves": g_moves, "search": search_tel,
-            }
-            pair_rec = {
-                "seq": 1, "pair_idx": 0, "opening_id": logged_id, "opening_moves": logged_moves,
-                "pair_bin": 2, "cand_wins": 1, "draws": 0, "cand_losses": 1,
-                "game_cand_black": game_cb, "game_cand_white": game_cw,
-            }
-            games_file = out_d / "games.jsonl"
-            games_file.write_text(json.dumps(pair_rec) + "\n", encoding="utf-8")
-            sprt_obj = mt.compute_pentanomial_sprt([0, 0, 1, 0, 0], 1, 0, 1, 0, 8, 0.05, 0.05)
-            sprt_dict = mt.dataclasses.asdict(sprt_obj)
-            sprt_dict["status"] = "INCONCLUSIVE"
+            sched = list(b_data["openings"])
+            mt.random.Random(seed).shuffle(sched)
             tc_val = mt.PRESETS[preset_name]["tc"]
             base_ms, inc_ms = mt.parse_tc(tc_val)
-            # Align telemetry clocks with tc_val for ltc too.
-            if base_ms != 10000.0:
-                clk = {"black": base_ms, "white": base_ms}
-                search_tel = []
-                for k in range(len(g_moves) - 2):
-                    side = "black" if (2 + k) % 2 == 0 else "white"
-                    clk[side] = clk[side] - 5.0 + inc_ms
-                    search_tel.append({"depth": 8, "nodes": 100, "ms": 5.0, "clock": round(clk[side], 1), "score": 50, "bound": None})
-                pair_rec["game_cand_black"]["search"] = search_tel
-                pair_rec["game_cand_white"]["search"] = search_tel
-                games_file.write_text(json.dumps(pair_rec) + "\n", encoding="utf-8")
-            meta_cfg = {
+            seq_bins = bin_sequence if bin_sequence is not None else ([4] * 130)
+            pent = [0, 0, 0, 0, 0]
+            wins = draws = losses = 0
+            pair_lines = []
+            for idx, pbin in enumerate(seq_bins):
+                op = sched[idx % len(sched)]
+                op_id = opening_id_override if (opening_id_override and idx == 0) else op["id"]
+                op_moves = ["5,5", "8,8"] if (opening_id_override and idx == 0) else list(op["moves"])
+                if pbin == 4:
+                    cb_win, cw_win = "black", "white"
+                    cw, cd, cl = 2, 0, 0
+                elif pbin == 0:
+                    cb_win, cw_win = "white", "black"
+                    cw, cd, cl = 0, 0, 2
+                else:
+                    cb_win, cw_win = "black", "black"
+                    cw, cd, cl = 1, 0, 1
+                pair_rec = {
+                    "seq": idx + 1,
+                    "pair_idx": idx,
+                    "opening_id": op_id,
+                    "opening_moves": op_moves,
+                    "pair_bin": pbin,
+                    "cand_wins": cw,
+                    "draws": cd,
+                    "cand_losses": cl,
+                    "game_cand_black": make_exact5_game(op_moves, cb_win, mode, base_ms, inc_ms),
+                    "game_cand_white": make_exact5_game(op_moves, cw_win, mode, base_ms, inc_ms),
+                }
+                pair_lines.append(json.dumps(pair_rec) + "\n")
+                pent[pbin] += 1
+                wins += cw
+                draws += cd
+                losses += cl
+            games_file = out_d / "games.jsonl"
+            games_file.write_text("".join(pair_lines), encoding="utf-8")
+            sprt_obj = mt.compute_pentanomial_sprt(pent, wins, draws, losses, 0.0, 8.0, 0.05, 0.05)
+            sprt_dict = mt.dataclasses.asdict(sprt_obj)
+            sprt_dict["status"] = (
+                sprt_obj.status if (sprt_obj.status != "running" and sprt_obj.pairs >= min_pairs) else "INCONCLUSIVE"
+            )
+            eff_planned = planned_pairs if planned_pairs is not None else max(len(seq_bins), mt.PRESETS[preset_name]["max_pairs"])
+            base_opts: dict = {"Threads": 1, "Hash": 32}
+            cand_opts: dict = {"Threads": 1, "Hash": 32}
+            if rule != "freestyle":
+                base_opts["Rule"] = rule
+                cand_opts["Rule"] = rule
+            meta_cfg: dict = {
                 "schema": "momoku-sprt-match-v3",
                 "preset": preset_name,
-                "rule": "standard",
-                "mode": "clock",
-                "tc": tc_val,
-                "tc_ms": [base_ms, inc_ms],
-                "tc_scale": 1.0,
-                "reference_nps": mt.REFERENCE_NPS["classical"],
-                "nps_probe": {"rule": "standard", "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 1, "depth": 16},
+                "rule": rule,
+                "mode": mode,
                 "elo0": 0.0,
                 "elo1": 8.0,
                 "alpha": 0.05,
                 "beta": 0.05,
-                "seed": 1,
-                "min_pairs": 1,
-                "planned_pairs": 1,
+                "seed": seed,
+                "min_pairs": min_pairs,
+                "planned_pairs": eff_planned,
                 "workers": 1,
                 "hash_mb": 32,
                 "base": str(self.book),
@@ -1547,10 +1608,20 @@ class MatchIntegrityTests(unittest.TestCase):
                 "nnue_sha256": None,
                 "openings": str(book_path),
                 "openings_sha256": mt.sha256_file(book_path),
-                "base_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
-                "cand_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
+                "base_options": base_opts,
+                "cand_options": cand_opts,
                 "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION),
             }
+            if mode == "clock":
+                meta_cfg.update({
+                    "tc": tc_val,
+                    "tc_ms": [base_ms, inc_ms],
+                    "tc_scale": 1.0,
+                    "reference_nps": mt.REFERENCE_NPS["classical"],
+                    "nps_probe": {"rule": rule, "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 1, "depth": 16},
+                })
+            elif mode == "nodes":
+                meta_cfg["nodes"] = 100
             (out_d / "match_meta.json").write_text(json.dumps(meta_cfg), encoding="utf-8")
             rep = {
                 **meta_cfg,
@@ -1564,18 +1635,162 @@ class MatchIntegrityTests(unittest.TestCase):
             (out_d / "report.json").write_text(json.dumps(rep), encoding="utf-8")
             return out_d
 
-        # (a) P1-1: Downgrading a Standard match to legacy v2 without match_meta / games_sha256 / telemetry MUST FAIL.
-        v2_dir = build_std_match_dir("std_v2_downgrade", std_stc_book, "stc")
+        # Compute exact first H1_ACCEPTED crossing for [0, +8] all-WW, and exact H0->H1 reversal sequence.
+        h1_ww_n = next(
+            n for n in range(17, 400)
+            if mt.compute_pentanomial_sprt([0, 0, 0, 0, n], 2 * n, 0, 0, 0.0, 8.0).status == "H1_ACCEPTED"
+        )
+        h0_ll_n = next(
+            n for n in range(17, 400)
+            if mt.compute_pentanomial_sprt([n, 0, 0, 0, 0], 0, 0, 2 * n, 0.0, 8.0).status == "H0_REJECTED"
+        )
+        h0_then_h1_ww = next(
+            m for m in range(1, 1000)
+            if mt.compute_pentanomial_sprt([h0_ll_n, 0, 0, 0, m], 2 * m, 0, 2 * h0_ll_n, 0.0, 8.0).status == "H1_ACCEPTED"
+        )
+        h0_h1_seq = ([0] * h0_ll_n) + ([4] * h0_then_h1_ww)
+
+        # First verify CLEAN baselines pass audit (0 failures, 0 skips) AND frozen Freestyle STC+LTC passes cmd_pr_check == 0!
+        clean_std_stc = build_clean_match_dir("std_clean_h1_stc", std_stc_book, "stc", rule="standard", bin_sequence=[4] * h1_ww_n)
+        clean_std_audit = mt.audit_match_dir(clean_std_stc, expected_book=std_stc_book)
+        self.assertEqual(clean_std_audit["status"], "PASS", clean_std_audit)
+        self.assertEqual([c for c in clean_std_audit["checks"] if c["status"] != "pass"], [])
+
+        clean_free_stc = build_clean_match_dir("free_clean_h1_stc", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+        clean_free_ltc = build_clean_match_dir("free_clean_h1_ltc", mt.DEFAULT_LTC_OPENINGS, "ltc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+        self.assertEqual(mt.audit_match_dir(clean_free_stc, expected_book=mt.DEFAULT_STC_OPENINGS)["status"], "PASS")
+        self.assertEqual(mt.audit_match_dir(clean_free_ltc, expected_book=mt.DEFAULT_LTC_OPENINGS)["status"], "PASS")
+        vr_free = {
+            "schema": "momoku-verify-v1",
+            "rule": "freestyle",
+            "engine_sha256": mt.sha256_file(self.book),
+            "nnue_sha256": None,
+            "checks": {"build": "PASS", "ctest": "PASS", "protocol_smoke": "PASS", "asan_ubsan": "PASS"},
+            "bench_classical": {"rule": "freestyle", "nodes": 1000, "nps": 50000, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"},
+        }
+        vr_free_path = self.root / "vr_free.json"
+        vr_free_path.write_text(json.dumps(vr_free), encoding="utf-8")
+        pr_clean_args = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(vr_free_path),
+            "--stc-report", str(clean_free_stc / "report.json"),
+            "--ltc-report", str(clean_free_ltc / "report.json"),
+        ])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mt.cmd_pr_check(pr_clean_args), 0)
+
+        # (a) R2-P1-1: H0-at-first-bound then H1-reversal with min_pairs deleted from match_meta OR inflated MUST FAIL audit/pr-check!
+        h0_h1_del = build_clean_match_dir(
+            "free_h0_h1_del", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle",
+            bin_sequence=h0_h1_seq, min_pairs=len(h0_h1_seq),
+        )
+        mm_del = json.loads((h0_h1_del / "match_meta.json").read_text(encoding="utf-8"))
+        mm_del.pop("min_pairs")
+        (h0_h1_del / "match_meta.json").write_text(json.dumps(mm_del), encoding="utf-8")
+        del_audit = mt.audit_match_dir(h0_h1_del, expected_book=mt.DEFAULT_STC_OPENINGS)
+        self.assertEqual(del_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in del_audit["checks"]}["run_integrity"], "fail")
+
+        h0_h1_inflated = build_clean_match_dir(
+            "free_h0_h1_inflated", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle",
+            bin_sequence=h0_h1_seq, min_pairs=len(h0_h1_seq),
+        )
+        stderr_393 = io.StringIO()
+        pr_393 = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(h0_h1_inflated / "report.json")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_393):
+            self.assertEqual(mt.cmd_pr_check(pr_393), 1)
+        self.assertIn("non-standard min_pairs", stderr_393.getvalue())
+
+        # (b) R2-P1-2: Deleting base_sha256 fails artifact_hashes, skips determinism_replay (0 replays), and fails pr-check!
+        nodig_dir = build_clean_match_dir("std_no_base_sha", std_stc_book, "stc", rule="standard", mode="nodes", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+        for fn in ("match_meta.json", "report.json"):
+            p = nodig_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.pop("base_sha256", None)
+            p.write_text(json.dumps(d), encoding="utf-8")
+        with patch.object(mt, "play_single_game") as replay_spy:
+            nodig_audit = mt.audit_match_dir(nodig_dir, replay=2, expected_book=std_stc_book)
+        replay_spy.assert_not_called()
+        nodig_checks = {c["name"]: c["status"] for c in nodig_audit["checks"]}
+        self.assertEqual(nodig_audit["status"], "FAIL")
+        self.assertEqual(nodig_checks["artifact_hashes"], "fail")
+        self.assertEqual(nodig_checks["determinism_replay"], "skip")
+
+        # (c) R2-P1-3: Cross-rule verify report (Standard verify paired with Freestyle match WITHOUT bench-ab) MUST FAIL pr-check!
+        vr_std_mismatch = {**vr_free, "rule": "standard", "bench_classical": {**vr_free["bench_classical"], "rule": "standard"}}
+        vr_std_path = self.root / "vr_std_mismatch.json"
+        vr_std_path.write_text(json.dumps(vr_std_mismatch), encoding="utf-8")
+        pr_xrule = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(vr_std_path),
+            "--stc-report", str(clean_free_stc / "report.json"),
+        ])
+        stderr_xrule = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_xrule):
+            self.assertEqual(mt.cmd_pr_check(pr_xrule), 1)
+        self.assertIn("differs from expected 'freestyle'", stderr_xrule.getvalue())
+
+        # (d) R2-P1-4: review-pr with failing prebuilt verify-report MUST return BLOCKED_VERIFY_FAIL (rc=1), NEVER APPROVE_NFC_PERF!
+        vr_fail = {
+            **v_rec_std,
+            "checks": {"build": "PASS", "ctest": "FAIL", "protocol_smoke": "FAIL", "asan_ubsan": "FAIL"},
+            "bench_classical": {"rule": "freestyle", "nodes": 100, "nps": 1000, "signature": "0x1", "nnue_info": "no (AVX2/FMA)"},
+        }
+        vr_fail_path = self.root / "vr_fail.json"
+        vr_fail_path.write_text(json.dumps(vr_fail), encoding="utf-8")
+        rev_out = self.root / "rev_fail_verify"
+        fake_bin = self.root / "fake_prebuilt_bin"
+        fake_bin.write_bytes(b"prebuilt-bin")
+        vr_fail["engine_sha256"] = mt.sha256_file(fake_bin)
+        vr_fail["git_commit"] = "prebuilt"
+        vr_fail["git_rev"] = "prebuilt"
+        vr_fail_path.write_text(json.dumps(vr_fail), encoding="utf-8")
+        rev_args = self.parser.parse_args([
+            "review-pr", "--rule", "standard", "--no-nnue",
+            "--base-bin", str(fake_bin), "--cand-bin", str(fake_bin),
+            "--base-verify-report", str(vr_fail_path), "--verify-report", str(vr_fail_path),
+            "--openings", str(std_stc_book), "--bench-rounds", "9", "--output", str(rev_out),
+        ])
+        def fast_cand_bench(binary, **kwargs):
+            # Cand is 5% faster with identical signature so NFC perf gate would otherwise try to APPROVE_NFC_PERF.
+            call_n = getattr(fast_cand_bench, "n", 0)
+            fast_cand_bench.n = call_n + 1
+            nps_val = 10500 if call_n % 2 == 1 else 10000
+            return {"rule": "standard", "nodes": 100, "nps": nps_val, "signature": "0x1", "time_ms": 10, "nnue_info": "no (AVX2/FMA)"}
+        with patch.object(mt, "run_builtin_bench_once", side_effect=fast_cand_bench), contextlib.redirect_stdout(io.StringIO()):
+            rc_rev = mt.cmd_review_pr(rev_args)
+        rev_json = json.loads((rev_out / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual(rc_rev, 1)
+        self.assertEqual(rev_json["verdict"], "BLOCKED_VERIFY_FAIL")
+
+        # (e) R2-P1-5: Whitespace-aliased Threads/Hash in UciEngine.configure and frozen Freestyle pr-check MUST FAIL!
+        with self.assertRaises(ValueError):
+            mt.canonicalize_uci_options({"Threads": 1, "Threads ": 4}, "alias-test")
+        alias_dir = build_clean_match_dir("free_alias_opts", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * 127)
+        for fn in ("match_meta.json", "report.json"):
+            p = alias_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["cand_options"]["Threads "] = 4
+            p.write_text(json.dumps(d), encoding="utf-8")
+        pr_alias = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(alias_dir / "report.json")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mt.cmd_pr_check(pr_alias), 1)
+
+        # (f) P1-1: Downgrading a Standard match to legacy v2 without match_meta / games_sha256 / telemetry MUST FAIL audit & pr-check.
+        v2_dir = build_clean_match_dir("std_v2_downgrade", std_stc_book, "stc", rule="standard", bin_sequence=[4] * 127)
         (v2_dir / "match_meta.json").unlink()
         v2_rep = json.loads((v2_dir / "report.json").read_text(encoding="utf-8"))
         v2_rep["schema"] = "momoku-sprt-match-v2"
         v2_rep.pop("games_sha256", None)
         v2_rep.pop("draw_adjudication", None)
         (v2_dir / "report.json").write_text(json.dumps(v2_rep), encoding="utf-8")
-        v2_pair = json.loads((v2_dir / "games.jsonl").read_text(encoding="utf-8").strip())
-        v2_pair["game_cand_black"].pop("search", None)
-        v2_pair["game_cand_white"].pop("search", None)
-        (v2_dir / "games.jsonl").write_text(json.dumps(v2_pair) + "\n", encoding="utf-8")
+        v2_lines = []
+        for raw_ln in (v2_dir / "games.jsonl").read_text(encoding="utf-8").splitlines():
+            p_obj = json.loads(raw_ln)
+            p_obj["game_cand_black"].pop("search", None)
+            p_obj["game_cand_white"].pop("search", None)
+            v2_lines.append(json.dumps(p_obj) + "\n")
+        (v2_dir / "games.jsonl").write_text("".join(v2_lines), encoding="utf-8")
         v2_audit = mt.audit_match_dir(v2_dir, expected_book=std_stc_book)
         v2_checks = {c["name"]: c["status"] for c in v2_audit["checks"]}
         self.assertEqual(v2_audit["status"], "FAIL")
@@ -1583,21 +1798,39 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual(v2_checks["games_log_integrity"], "fail")
         self.assertEqual(v2_checks["search_budget"], "fail")
 
-        # (b) P1-2: Clearing openings="" while swapping logged openings MUST FAIL audit(expected_book=...) and pr-check.
-        empty_op_dir = build_std_match_dir("std_empty_openings", std_stc_book, "stc", opening_id_override="cherry-picked-0")
+        # (g) P1-2: Clearing openings="" while swapping logged openings MUST FAIL audit(expected_book=...) and pr-check.
+        empty_op_dir = build_clean_match_dir("free_empty_openings", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * 127, opening_id_override="cherry-picked-0")
         for fn in ("match_meta.json", "report.json"):
             p = empty_op_dir / fn
             d = json.loads(p.read_text(encoding="utf-8"))
             d["openings"] = ""
             p.write_text(json.dumps(d), encoding="utf-8")
-        empty_audit = mt.audit_match_dir(empty_op_dir, expected_book=std_stc_book)
-        empty_checks = {c["name"]: c["status"] for c in empty_audit["checks"]}
+        empty_audit = mt.audit_match_dir(empty_op_dir, expected_book=mt.DEFAULT_STC_OPENINGS)
         self.assertEqual(empty_audit["status"], "FAIL")
-        self.assertEqual(empty_checks["opening_schedule"], "fail")
+        self.assertEqual({c["name"]: c["status"] for c in empty_audit["checks"]}["opening_schedule"], "fail")
+        pr_empty = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(empty_op_dir / "report.json")])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mt.cmd_pr_check(pr_empty), 1)
 
-        # (c) P1-6: Unfrozen Standard books fail pr-check without --allow-openings; identical STC/LTC books fail EVEN WITH --allow-openings.
-        clean_stc = build_std_match_dir("std_clean_stc", std_stc_book, "stc")
-        pr_args_unfrozen = self.parser.parse_args(["pr-check", "--base-ref", "HEAD", "--stc-report", str(clean_stc / "report.json")])
+        # (h) R2-P2-5: Non-numeric search.depth MUST fail audit_match_dir, and offline template escapes dynamic fields.
+        bad_tel_dir = build_clean_match_dir("std_bad_depth", std_stc_book, "stc", rule="standard", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+        g_line = json.loads((bad_tel_dir / "games.jsonl").read_text(encoding="utf-8").strip())
+        g_line["game_cand_black"]["search"][0]["depth"] = "<b>depth_marker</b>"
+        (bad_tel_dir / "games.jsonl").write_text(json.dumps(g_line) + "\n", encoding="utf-8")
+        bt_rep = json.loads((bad_tel_dir / "report.json").read_text(encoding="utf-8"))
+        bt_rep["games_sha256"] = mt.sha256_file(bad_tel_dir / "games.jsonl")
+        (bad_tel_dir / "report.json").write_text(json.dumps(bt_rep), encoding="utf-8")
+        bt_audit = mt.audit_match_dir(bad_tel_dir, expected_book=std_stc_book)
+        self.assertEqual(bt_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in bt_audit["checks"]}["search_budget"], "fail")
+        tpl_html = mt.REPORT_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("esc(M.nps_probe.depth", tpl_html)
+        self.assertIn("esc(s[0]", tpl_html)
+
+        # (i) P1-6 & R2-P2-1: Unfrozen/small Standard books fail pr-check EVEN WITH --allow-openings!
+        pr_args_unfrozen = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD", "--allow-openings", "--stc-report", str(clean_std_stc / "report.json"),
+        ])
         stderr_unfrozen = io.StringIO()
         with (
             patch.object(mt, "DEFAULT_STANDARD_STC_OPENINGS", std_stc_book),
@@ -1607,12 +1840,13 @@ class MatchIntegrityTests(unittest.TestCase):
         ):
             self.assertEqual(mt.cmd_pr_check(pr_args_unfrozen), 1)
         self.assertIn("not frozen", stderr_unfrozen.getvalue())
+        self.assertIn("< 256 required", stderr_unfrozen.getvalue())
 
-        # Identical STC & LTC Standard books fail even with --allow-openings!
+        # Identical STC & LTC Standard books ALSO fail isolation check!
         std_ltc_dup = self.root / "ltc_standard_dup.json"
         std_ltc_dup.write_text(std_stc_book.read_text(encoding="utf-8"), encoding="utf-8")
         pr_args_dup = self.parser.parse_args([
-            "pr-check", "--base-ref", "HEAD", "--allow-openings", "--stc-report", str(clean_stc / "report.json"),
+            "pr-check", "--base-ref", "HEAD", "--allow-openings", "--stc-report", str(clean_std_stc / "report.json"),
         ])
         stderr_dup = io.StringIO()
         with (

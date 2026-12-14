@@ -144,7 +144,7 @@ def parse_kv_list(items: list[str] | None) -> list[tuple[str, str]]:
         if "=" not in raw:
             raise ValueError(f"invalid KEY=VALUE option: {raw!r}")
         k, v = raw.split("=", 1)
-        k_clean, v_clean = mt.validate_uci_option_entry(k, v.strip(), "CLI option")
+        k_clean, v_clean = mt.validate_uci_option_entry(k.strip(), v.strip(), "CLI option")
         out.append((k_clean, v_clean))
     return out
 
@@ -575,7 +575,7 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly side {ev.get('side')!r}")
             for ply_key in ("ply", "prev_ply"):
                 val = ev.get(ply_key)
-                if val is not None and (not is_exact_int(val) or not 0 <= int(val) <= 225):
+                if val is not None and (not is_exact_int(val) or not 1 <= int(val) <= 225):
                     raise ValueError(f"task {res['task_idx']}: invalid anomaly {ply_key} {val!r}")
             for cp_key in ("prev_cp", "cur_cp", "swing_cp"):
                 val = ev.get(cp_key)
@@ -586,11 +586,13 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
                 isinstance(clk_val, bool)
                 or not isinstance(clk_val, (int, float))
                 or not math.isfinite(float(clk_val))
+                or float(clk_val) < 0.0
             ):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly clock_ms {clk_val!r}")
-            mv_val = ev.get("move")
-            if mv_val is not None and (not isinstance(mv_val, str) or not COORD_RE.fullmatch(mv_val)):
-                raise ValueError(f"task {res['task_idx']}: invalid anomaly move {mv_val!r}")
+            for coord_key in ("move", "cur_move"):
+                mv_val = ev.get(coord_key)
+                if mv_val is not None and (not isinstance(mv_val, str) or not COORD_RE.fullmatch(mv_val)):
+                    raise ValueError(f"task {res['task_idx']}: invalid anomaly {coord_key} {mv_val!r}")
             end_val = ev.get("end")
             if end_val is not None and (
                 not isinstance(end_val, str)
@@ -605,6 +607,7 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
                 not isinstance(mvs, list)
                 or len(mvs) > 225
                 or not all(isinstance(x, str) and COORD_RE.fullmatch(x) for x in mvs)
+                or len(set(mvs)) != len(mvs)
             ):
                 raise ValueError(f"task {res['task_idx']}: invalid {mv_key}")
     return res
@@ -1526,6 +1529,87 @@ class ClusterStore:
                     reason = (
                         "legacy NNUE job had no pinned nnue_sha256 before upgrade; "
                         "re-submit with --nnue or --nnue-sha256"
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+            # DB-level rollback guard (R2-P1-6): even if an older Coordinator binary opens this DB,
+            # SQLite itself aborts committing any rule-less/mismatched non-fault result to a non-freestyle job.
+            try:
+                self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_tasks_require_non_freestyle_rule_result
+                    BEFORE UPDATE OF state, result_json ON tasks
+                    WHEN NEW.state = 'done'
+                     AND NEW.result_json IS NOT NULL
+                     AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs j
+                         WHERE j.job_id = NEW.job_id
+                           AND json_extract(j.config_json, '$.rule') IS NOT NULL
+                           AND lower(trim(CAST(json_extract(j.config_json, '$.rule') AS TEXT))) != 'freestyle'
+                           AND lower(trim(COALESCE(CAST(json_extract(NEW.result_json, '$.rule') AS TEXT), '')))
+                               != lower(trim(CAST(json_extract(j.config_json, '$.rule') AS TEXT)))
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'non-freestyle task result missing or mismatched rule (upgrade Coordinator)');
+                    END
+                    """
+                )
+            except sqlite3.OperationalError:
+                pass
+            cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+            if cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
+                self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
+
+            # Defense-in-depth startup audit: invalidate any non-freestyle job containing completed
+            # non-fault tasks without verified matching rule identity (e.g., from an offline rollback).
+            rule_audit_jobs = self.conn.execute(
+                "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
+            ).fetchall()
+            for rrow in rule_audit_jobs:
+                jid = rrow["job_id"]
+                try:
+                    rcfg = json.loads(rrow["config_json"])
+                    jrule = mt.normalize_rule(rcfg.get("rule"), context="job rule")
+                except Exception:
+                    continue
+                if jrule == "freestyle":
+                    continue
+                done_rule_rows = self.conn.execute(
+                    "SELECT task_idx, result_json FROM tasks WHERE job_id=? AND state='done' AND result_json IS NOT NULL",
+                    (jid,),
+                ).fetchall()
+                bad_tasks: list[int] = []
+                for dr in done_rule_rows:
+                    try:
+                        rj = json.loads(dr["result_json"])
+                    except Exception:
+                        bad_tasks.append(int(dr["task_idx"]))
+                        continue
+                    if rj.get("fault"):
+                        continue
+                    try:
+                        verify_reported_rule_identity(
+                            expected_rule=jrule,
+                            reported_rule=rj.get("rule"),
+                            context=f"task {dr['task_idx']}",
+                        )
+                    except ValueError:
+                        bad_tasks.append(int(dr["task_idx"]))
+                        if len(bad_tasks) >= 5:
+                            break
+                if bad_tasks:
+                    reason = (
+                        f"non-freestyle ({jrule}) job contains completed task(s) without verified rule identity "
+                        f"(tasks {bad_tasks}; possible Coordinator rollback)"
                     )
                     self.conn.execute(
                         "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
@@ -2567,8 +2651,24 @@ class ClusterStore:
             # No verified fault/forfeit invalidated the job: strictly validate all remaining records atomically.
             non_fault_items = [validate_task_result_record(r) for r in non_fault_raw]
 
-            # PASS 2 — Non-fault results: verify ALL engine & pinned NNUE identities BEFORE writes!
-            def verify_non_fault_identities(res: dict[str, Any], tidx: int, mid: int) -> None:
+            # PASS 2 — Non-fault results: verify ALL engine, pinned NNUE, rule, and task identities BEFORE writes!
+            def verify_non_fault_identities(res: dict[str, Any], tidx: int, trow: sqlite3.Row) -> None:
+                mid = int(trow["matchup_id"])
+                exp_pair = int(trow["pair_idx"])
+                exp_opening = str(trow["opening_id"])
+                if job_rule != "freestyle":
+                    for req_field in ("pair_idx", "matchup_id", "opening_id"):
+                        if req_field not in res or res[req_field] is None:
+                            raise ValueError(f"task {tidx}: {job_rule} result missing required field {req_field!r}")
+                if res.get("pair_idx") is not None:
+                    if not is_exact_int(res["pair_idx"]) or int(res["pair_idx"]) != exp_pair:
+                        raise ValueError(f"task {tidx}: reported pair_idx={res.get('pair_idx')!r} != task pair_idx={exp_pair}")
+                if res.get("matchup_id") is not None:
+                    if not is_exact_int(res["matchup_id"]) or int(res["matchup_id"]) != mid:
+                        raise ValueError(f"task {tidx}: reported matchup_id={res.get('matchup_id')!r} != task matchup_id={mid}")
+                if res.get("opening_id") is not None:
+                    if not isinstance(res["opening_id"], str) or res["opening_id"] != exp_opening:
+                        raise ValueError(f"task {tidx}: reported opening_id={res.get('opening_id')!r} != task opening_id={exp_opening!r}")
                 wplat = registered_platform or (
                     str(res["worker_platform"]).strip() if res.get("worker_platform") else None
                 )
@@ -2640,7 +2740,7 @@ class ClusterStore:
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
                 trow = self.conn.execute(
-                    "SELECT state, lease_worker, lease_epoch, matchup_id FROM tasks WHERE job_id=? AND task_idx=?",
+                    "SELECT state, lease_worker, lease_epoch, matchup_id, pair_idx, opening_id FROM tasks WHERE job_id=? AND task_idx=?",
                     (job_id, tidx),
                 ).fetchone()
                 if not trow:
@@ -2670,14 +2770,14 @@ class ClusterStore:
                     ).fetchone()
                     if lrow and lrow["state"] == "expired":
                         try:
-                            verify_non_fault_identities(res, tidx, int(trow["matchup_id"]))
+                            verify_non_fault_identities(res, tidx, trow)
                             reconciled_expired.append((tidx, epoch))
                         except ValueError:
                             pass
                     rejected += 1
                     continue
 
-                verify_non_fault_identities(res, tidx, int(trow["matchup_id"]))
+                verify_non_fault_identities(res, tidx, trow)
                 to_apply.append((res, tidx, epoch))
 
             for res, tidx, epoch in to_apply:
@@ -3583,25 +3683,75 @@ class WorkerEngineManager:
             if commit and sha != commit.lower():
                 raise RuntimeError(f"resolved commit {sha} does not match pinned commit {commit}")
 
+            ext = ".exe" if sys.platform == "win32" else ""
+            safe_preset = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.preset)
+            cached = self.bin_cache_dir / f"momoku_{sha}_{safe_preset}{ext}"
+            meta_path = self.bin_cache_dir / f"momoku_{sha}_{safe_preset}.meta.json"
+
+            def _quarantine_cached(bin_file: Path, sidecar: Path) -> None:
+                q_dir = self.bin_cache_dir / "quarantine"
+                try:
+                    q_dir.mkdir(parents=True, exist_ok=True)
+                    if bin_file.is_file():
+                        os.replace(bin_file, q_dir / f"{bin_file.name}.{time.time_ns()}.bad")
+                except OSError:
+                    try:
+                        bin_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            def _read_verified_sidecar(sidecar: Path) -> str | None:
+                if not sidecar.is_file():
+                    return None
+                try:
+                    m = json.loads(sidecar.read_text(encoding="utf-8"))
+                except Exception:
+                    return None
+                if (
+                    isinstance(m, dict)
+                    and m.get("schema") == "momoku-git-bin-v1"
+                    and str(m.get("commit") or "").lower() == sha
+                    and m.get("preset") == self.preset
+                    and isinstance(m.get("sha256"), str)
+                    and SHA256_RE.fullmatch(m["sha256"])
+                ):
+                    return m["sha256"].lower()
+                return None
+
             if sha in self._commit_cache:
                 p_cached, h_cached = self._commit_cache[sha]
+                sidecar_sha = _read_verified_sidecar(meta_path)
                 if p_cached.is_file():
-                    actual_cached = mt.sha256_file(p_cached)
-                    if actual_cached != h_cached:
+                    actual_cached = mt.sha256_file(p_cached).lower()
+                    if actual_cached != h_cached.lower() or (sidecar_sha is not None and sidecar_sha != h_cached.lower()):
                         self._commit_cache.pop(sha, None)
+                        _quarantine_cached(p_cached, meta_path)
                         raise RuntimeError(
-                            f"cached git binary {p_cached} mutated on disk for {sha} ({h_cached} -> {actual_cached})"
+                            f"cached git binary {p_cached} mutated on disk for {sha} "
+                            f"({h_cached} -> {actual_cached}); quarantined"
                         )
                     return p_cached, h_cached, f"git:{sha}"
                 self._commit_cache.pop(sha, None)
 
-            ext = ".exe" if sys.platform == "win32" else ""
-            safe_preset = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.preset)
-            cached = self.bin_cache_dir / f"momoku_{sha}_{safe_preset}{ext}"
             if cached.is_file():
-                h = mt.sha256_file(cached)
-                self._commit_cache[sha] = (cached, h)
-                return cached, h, f"git:{sha}"
+                expected_sha = _read_verified_sidecar(meta_path)
+                if expected_sha is None:
+                    # Refuse to trust an unattested cold-cache binary; quarantine and rebuild from git.
+                    _quarantine_cached(cached, meta_path)
+                else:
+                    actual_sha = mt.sha256_file(cached).lower()
+                    if actual_sha != expected_sha:
+                        _quarantine_cached(cached, meta_path)
+                        raise RuntimeError(
+                            f"cold-cached git binary {cached} mutated on disk for {sha} "
+                            f"({expected_sha} -> {actual_sha}); quarantined"
+                        )
+                    self._commit_cache[sha] = (cached, actual_sha)
+                    return cached, actual_sha, f"git:{sha}"
 
             wt = self.work_dir / f"wt_{sha[:12]}_{safe_preset}"
             if wt.exists():
@@ -3633,7 +3783,17 @@ class WorkerEngineManager:
                     )
                     shutil.rmtree(wt, ignore_errors=True)
 
-            h = mt.sha256_file(cached)
+            h = mt.sha256_file(cached).lower()
+            meta_payload = {
+                "schema": "momoku-git-bin-v1",
+                "commit": sha,
+                "preset": self.preset,
+                "sha256": h,
+                "size": cached.stat().st_size,
+            }
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_meta, meta_path)
             self._commit_cache[sha] = (cached, h)
             return cached, h, f"git:{sha}"
 

@@ -1261,6 +1261,46 @@ class TestMomokuTune(unittest.TestCase):
                 w.close()
             self.assertIn(f"{expected_info}\n", sent_lines)
 
+        # R2-P2-6: Interactive Rapfi reporting ERROR after INFO rule 1 MUST raise instead of accepting scores.
+        class ErrorRapfiProc:
+            def __init__(self):
+                self.stdin = self
+                self.stdout = io.StringIO("OK\nERROR unsupported rule\nMESSAGE Eval 12\n7,8\n")
+
+            def write(self, data: str) -> int:
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+        with patch.object(bb.subprocess, "Popen", return_value=ErrorRapfiProc()):
+            err_rapfi = bb.Rapfi(Path("rapfi"), Path("."), rule="standard")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "ERROR unsupported rule"):
+                    err_rapfi.search([(7, 7)], 1000)
+            finally:
+                err_rapfi.close()
+
+        # R2-P2-3: A 225-stone full-board draw (113 Black, 112 White, max run <= 2) is terminal and invalid.
+        blacks = [(x, y) for y in range(15) for x in range(15) if (x + (y // 2)) % 2 == 0]
+        whites = [(x, y) for y in range(15) for x in range(15) if (x + (y // 2)) % 2 == 1]
+        self.assertEqual((len(blacks), len(whites)), (113, 112))
+        full_draw = [m for pair in zip(blacks, whites) for m in pair] + [blacks[-1]]
+        self.assertEqual(len(full_draw), 225)
+        self.assertFalse(bb.has_win(full_draw, "freestyle"))
+        self.assertFalse(bb.has_win(full_draw, "standard"))
+        self.assertFalse(bb.valid(full_draw, "freestyle"))
+        self.assertFalse(bb.valid(full_draw, "standard"))
+
         # Verify opengen_candidates passes --rule standard to Rapfi subprocess and surfaces non-zero errors.
         seen_cmds: list[list[str]] = []
 
@@ -1330,6 +1370,32 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(payload["verification"]["rule"], "standard")
             self.assertEqual(payload["openings"][0]["moves"], ["7,7"])
             self.assertEqual(payload["openings"][0]["id"], "stc-standard-001-gomocup-1ply")
+            # Confirm generated Standard STC is strictly D4-disjoint from Freestyle LTC.
+            mt.check_disjoint_openings(payload["openings"], books / "ltc_validate_256.json")
+
+            # R2-P2-2 & T-R2-5: assemble() and --preserve-existing must BOTH reject locked openings
+            # that D4-overlap another rule's opening book (e.g. (5,1) is D4-equivalent to (1,5)).
+            with self.assertRaisesRegex(ValueError, "overlaps another rule"):
+                bb.assemble(
+                    [],
+                    {"stc": 1, "ltc": 0, "private": 0},
+                    1,
+                    locked={"stc": [{"moves": [(1, 5)], "category": "swap1", "source": "x", "eval": [0, 0]}]},
+                    forbidden={"other_rule": {bb.canonical([(5, 1)])}},
+                )
+            overlap_preserved = dict(
+                payload,
+                openings=[{
+                    "id": "stc-standard-overlap",
+                    "moves": ["5,1"],
+                    "category": "swap1",
+                    "source": "overlap",
+                    "rapfi_eval": [0, 0],
+                }],
+            )
+            std_book.write_text(json.dumps(overlap_preserved), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "overlaps another rule"):
+                bb.main()
 
             # P2-3: --preserve-existing must reject mismatched top-level rule or terminal opening.
             bad_rule_book = dict(payload, rule="freestyle")

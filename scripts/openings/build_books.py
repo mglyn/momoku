@@ -108,7 +108,7 @@ def has_five(moves: Moves) -> bool:
 
 def valid(moves: Moves, rule: str = "freestyle") -> bool:
     return (
-        bool(moves)
+        0 < len(moves) < N * N
         and len(set(moves)) == len(moves)
         and all(0 <= x < N and 0 <= y < N for x, y in moves)
         and not has_win(moves, rule)
@@ -163,6 +163,9 @@ class Rapfi:
             ln = self.lines.get(timeout=max(1.0, deadline - time.monotonic()))
             if ln is None:
                 raise RuntimeError("rapfi exited")
+            upper = ln.upper()
+            if upper.startswith("ERROR") or upper.startswith("UNKNOWN"):
+                raise RuntimeError(f"rapfi protocol error ({self.rule}): {ln}")
             out.append(ln)
             if pred(ln):
                 return out
@@ -459,12 +462,17 @@ def assemble(
     used_keys: set[tuple] = set()
     forbidden = forbidden or {}
 
+    other_rule_forbidden = forbidden.get("other_rule", set())
     if locked:
         for name in active:
             for item in locked.get(name, []):
                 if len(books[name]) >= sizes[name]:
                     break
                 key = canonical(item["moves"])
+                if key in other_rule_forbidden:
+                    raise ValueError(
+                        f"locked {name} opening {item.get('moves')} overlaps another rule's opening book under D4 symmetry"
+                    )
                 if key not in used_keys:
                     used_keys.add(key)
                     books[name].append(item)
@@ -749,6 +757,10 @@ def main() -> int:
                         f"existing {fname.name} contains invalid/terminal {rule} opening {item.get('id', '?')}: {item['moves']}"
                     )
                 key = canonical(mv)
+                if key in forbidden["other_rule"]:
+                    raise ValueError(
+                        f"existing {fname.name} opening {item.get('id', '?')} overlaps another rule's opening book under D4 symmetry"
+                    )
                 forbidden[bname].add(key)
                 preserved[bname].append(
                     {

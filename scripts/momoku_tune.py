@@ -343,17 +343,16 @@ class UciEngine:
                 return collected
 
     def configure(self, options: dict[str, str | int]) -> None:
-        validate_uci_options_map(options, "UciEngine.configure")
+        canonical = canonicalize_uci_options(options, "UciEngine.configure")
         self.send("uci")
         self.wait("uciok", allow_info_string=True)
         # Apply BoardSize and Rule before NNUE weights and tunable parameters so rule_mask
         # validation and rule-profile defaults apply cleanly regardless of dict order.
         ordered = sorted(
-            options.items(),
-            key=lambda kv: 0 if str(kv[0]).strip().lower() in ("boardsize", "rule") else 1,
+            canonical.items(),
+            key=lambda kv: 0 if kv[0] in ("boardsize", "rule") else 1,
         )
-        for key, value in ordered:
-            k_clean, v_clean = validate_uci_option_entry(key, value, "UciEngine.configure")
+        for _norm, (k_clean, v_clean) in ordered:
             self.send(f"setoption name {k_clean} value {v_clean}")
         self.send("isready")
         self.wait("readyok")
@@ -385,7 +384,9 @@ def validate_uci_option_entry(key: Any, value: Any, context: str = "UCI option")
         raise ValueError(f"{context}: option name must be a string, got {type(key).__name__}")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
         raise ValueError(f"{context}: control characters are forbidden in option name {key!r}")
-    k = key.strip()
+    if key != key.strip():
+        raise ValueError(f"{context}: option name {key!r} must not have leading or trailing whitespace")
+    k = key
     if not k:
         raise ValueError(f"{context}: empty option name")
     if re.search(r"(?:^|\s)value(?:\s|$)", k, re.IGNORECASE):
@@ -398,23 +399,42 @@ def validate_uci_option_entry(key: Any, value: Any, context: str = "UCI option")
     return k, v
 
 
-def validate_uci_options_map(opts: dict[str, Any] | None, context: str = "UCI options") -> None:
-    """Validate every key/value entry in a UCI option dict."""
+def canonicalize_uci_options(
+    opts: dict[str, Any] | None, context: str = "UCI options"
+) -> dict[str, tuple[str, str]]:
+    """Validate and canonicalize a UCI option mapping, rejecting case/whitespace aliases."""
     if opts is None:
-        return
+        return {}
     if not isinstance(opts, dict):
         raise ValueError(f"{context}: expected option mapping, got {type(opts).__name__}")
+    canonical: dict[str, tuple[str, str]] = {}
     for key, value in opts.items():
-        validate_uci_option_entry(key, value, context)
+        k_clean, v_clean = validate_uci_option_entry(key, value, context)
+        norm = k_clean.lower()
+        if norm in canonical:
+            prev_k, _ = canonical[norm]
+            raise ValueError(f"{context}: duplicate UCI option {key!r} (conflicts with {prev_k!r})")
+        canonical[norm] = (k_clean, v_clean)
+    return canonical
+
+
+def validate_uci_options_map(opts: dict[str, Any] | None, context: str = "UCI options") -> None:
+    """Validate every key/value entry in a UCI option dict and reject duplicate normalized keys."""
+    canonicalize_uci_options(opts, context)
 
 
 def parse_kv_options(items: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
+    seen_ci: dict[str, str] = {}
     for item in items:
         if "=" not in item:
             raise ValueError(f"Invalid option '{item}', expected KEY=VALUE")
         k, v = item.split("=", 1)
-        k_clean, v_clean = validate_uci_option_entry(k, v.strip(), "CLI option")
+        k_clean, v_clean = validate_uci_option_entry(k.strip(), v.strip(), "CLI option")
+        norm = k_clean.lower()
+        if norm in seen_ci:
+            raise ValueError(f"CLI option: duplicate UCI option {k_clean!r} (conflicts with {seen_ci[norm]!r})")
+        seen_ci[norm] = k_clean
         out[k_clean] = v_clean
     return out
 
@@ -959,6 +979,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "rule": rule,
         "preset": preset,
         "nnue": None,
+        "ctest_nnue_fixture": str(ctest_nnue) if ctest_nnue else None,
         "checks": {},
     }
 
@@ -1001,6 +1022,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     configuration = build_configuration(worktree, preset)
     run_build_tests(ctest, worktree, preset, configuration)
     summary["checks"]["ctest"] = "PASS"
+    summary["checks"]["ctest_nnue_search"] = "PASS" if ctest_nnue is not None else "SKIPPED"
     engine_bin = built_engine_path(worktree, preset, configuration)
     summary.update(build_record(worktree, preset, engine_bin, nnue, rule=rule))
     weight = verification_weight(summary, nnue)
@@ -2226,19 +2248,45 @@ def load_match_openings(
 
 
 WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+GATE_MAX_MIN_PAIRS = 16
+MIN_OFFICIAL_BOOK_OPENINGS = 256
+V3_REQUIRED_CONFIG_KEYS = (
+    "schema",
+    "preset",
+    "mode",
+    "elo0",
+    "elo1",
+    "alpha",
+    "beta",
+    "seed",
+    "min_pairs",
+    "planned_pairs",
+    "workers",
+    "hash_mb",
+    "base_sha256",
+    "cand_sha256",
+    "openings_sha256",
+    "base_options",
+    "cand_options",
+)
+
+
+def _is_valid_sha256(val: Any) -> bool:
+    return isinstance(val, str) and bool(SHA256_HEX_RE.fullmatch(val.strip().lower()))
 
 
 def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) -> bool:
-    seen_nnue = False
-    for raw_key, value in (opts or {}).items():
-        key = str(raw_key).strip().lower()
-        if key == "nnuefile":
-            seen_nnue = True
-            if value != expected_nnue:
-                return False
-        elif key in ("nnueblackfile", "nnuewhitefile"):
-            return False
-    return (expected_nnue is None) or seen_nnue
+    try:
+        canonical = canonicalize_uci_options(opts, "NNUE calibration options")
+    except ValueError:
+        return False
+    if "nnueblackfile" in canonical or "nnuewhitefile" in canonical:
+        return False
+    nnue_entry = canonical.get("nnuefile")
+    if expected_nnue is None:
+        return nnue_entry is None
+    return nnue_entry is not None and nnue_entry[1] == str(expected_nnue)
 
 
 def gate_configuration(
@@ -2260,12 +2308,34 @@ def gate_configuration(
         exp_rule = normalize_rule(expected_rule, context="expected rule")
         if report_rule is not None and report_rule != exp_rule:
             errors.append(f"report rule {report_rule!r} != expected {exp_rule!r}")
+    is_v3_or_non_fs = report.get("schema") == "momoku-sprt-match-v3" or (report_rule is not None and report_rule != "freestyle")
     fixed_legacy = preset == "simplify" and report["mode"] == "movetime"
     if report["preset"] != preset or (not fixed_legacy and (report["mode"] != "clock" or report.get("tc") != expected["tc"])):
         errors.append("incorrect preset, mode or clock")
     if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
         errors.append("incorrect SPRT hypotheses or bounds")
-    book_matches = report["openings_sha256"] == sha256_file(book)
+    if is_v3_or_non_fs or "min_pairs" in report:
+        mp = report.get("min_pairs")
+        if type(mp) is not int or not 1 <= mp <= GATE_MAX_MIN_PAIRS:
+            errors.append(f"non-standard min_pairs ({mp!r}); official gates require 1..{GATE_MAX_MIN_PAIRS}")
+    if is_v3_or_non_fs or "planned_pairs" in report:
+        pp = report.get("planned_pairs")
+        mp_lo = report.get("min_pairs") if type(report.get("min_pairs")) is int else 1
+        if type(pp) is not int or not max(1, mp_lo) <= pp <= expected["max_pairs"]:
+            errors.append(f"non-standard planned_pairs ({pp!r}); expected {max(1, mp_lo)}..{expected['max_pairs']}")
+    if is_v3_or_non_fs:
+        for sha_field in ("base_sha256", "cand_sha256", "openings_sha256"):
+            if not _is_valid_sha256(report.get(sha_field)):
+                errors.append(f"missing or invalid {sha_field}")
+        if report.get("nnue") and not _is_valid_sha256(report.get("nnue_sha256")):
+            errors.append("missing or invalid nnue_sha256")
+    else:
+        for sha_field in ("base_sha256", "cand_sha256", "openings_sha256"):
+            if sha_field in report and not _is_valid_sha256(report.get(sha_field)):
+                errors.append(f"missing or invalid {sha_field}")
+        if report.get("nnue") and "nnue_sha256" in report and not _is_valid_sha256(report.get("nnue_sha256")):
+            errors.append("missing or invalid nnue_sha256")
+    book_matches = report.get("openings_sha256") == sha256_file(book)
     if not book_matches:
         errors.append("wrong opening book")
     try:
@@ -2283,9 +2353,21 @@ def gate_configuration(
     except (KeyError, TypeError, ValueError) as exc:
         errors.append(str(exc))
     opts = [report[key] for key in ("base_options", "cand_options")]
-    if any(str(o.get("Threads")) != "1" or str(o.get("Hash")) != str(report["hash_mb"]) for o in opts):
+    canonical_opts: list[dict[str, tuple[str, str]]] = []
+    for side_key, side_opts in zip(("base_options", "cand_options"), opts):
+        try:
+            canonical_opts.append(canonicalize_uci_options(side_opts, side_key))
+        except ValueError as exc:
+            errors.append(str(exc))
+            canonical_opts.append({})
+    if any(
+        co.get("threads", ("", ""))[1] != "1" or co.get("hash", ("", ""))[1] != str(report["hash_mb"])
+        for co in canonical_opts
+    ):
         errors.append("unequal or unsupported search resources")
     probe = report.get("nps_probe") or {}
+    if not isinstance(probe, dict):
+        probe = {}
     nps = probe.get("median_nps", 0)
     if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
         errors.append("NNUE differs from the calibrated network")
@@ -2299,7 +2381,8 @@ def gate_configuration(
                     require_explicit_non_freestyle=True,
                 )
             except ValueError as exc:
-                errors.append(str(exc))
+                if str(exc) not in errors:
+                    errors.append(str(exc))
                 break
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
@@ -2319,18 +2402,26 @@ def gate_configuration(
             probe_rule_invalid = report_rule != "freestyle"
         else:
             probe_rule_invalid = str(probe_rule).strip().lower() != report_rule
+    probe_depth = probe.get("depth")
+    probe_depth_invalid = probe_depth is not None and (type(probe_depth) is not int or probe_depth <= 0)
     if (
-        nps <= 0
+        type(nps) is not int
+        or nps <= 0
+        or type(probe.get("concurrency")) is not int
         or probe.get("concurrency") != report["workers"]
         or report.get("reference_nps") != nps_ref
         or probe_rule_invalid
+        or probe_depth_invalid
     ):
         errors.append("missing or inconsistent NPS calibration")
     else:
         actual = report.get("tc_ms") or []
         nominal = parse_tc(expected["tc"])
-        if len(actual) != 2 or any(not math.isclose(a, n*nps_ref/nps, rel_tol=0, abs_tol=0.051)
-                                   for a, n in zip(actual, nominal)):
+        if len(actual) != 2 or any(
+            isinstance(a, bool) or not isinstance(a, (int, float)) or not math.isfinite(a)
+            or not math.isclose(a, n * nps_ref / nps, rel_tol=0, abs_tol=0.051)
+            for a, n in zip(actual, nominal)
+        ):
             errors.append("clock differs from measured calibration")
     return errors
 
@@ -2827,17 +2918,38 @@ def audit_match_dir(
 
     if ordered and final:
         # Older v3 headers omitted draw_adjudication / rule (implicitly freestyle).
-        config_keys = initial.keys() | {"draw_adjudication", "rule"}
-        discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
+        required_cfg_keys = set(V3_REQUIRED_CONFIG_KEYS)
+        eff_mode = initial.get("mode") or meta.get("mode")
+        if eff_mode == "clock":
+            required_cfg_keys.update({"tc", "tc_ms", "reference_nps", "nps_probe"})
+        elif eff_mode == "nodes":
+            required_cfg_keys.add("nodes")
+        elif eff_mode == "movetime":
+            required_cfg_keys.add("movetime")
+        if is_non_freestyle:
+            required_cfg_keys.add("rule")
         errors = list(meta.get("run_errors") or [])
         if is_non_freestyle and meta.get("schema") != "momoku-sprt-match-v3":
             errors.append(f"{match_rule} match requires momoku-sprt-match-v3 schema, got {meta.get('schema')!r}")
         if not initial:
             errors.append("missing original match configuration")
-        elif is_non_freestyle and initial.get("schema") != "momoku-sprt-match-v3":
-            errors.append(f"{match_rule} match_meta requires momoku-sprt-match-v3 schema, got {initial.get('schema')!r}")
-        if discrepancies:
-            errors.append(f"configuration changed: {discrepancies}")
+        else:
+            if is_non_freestyle and initial.get("schema") != "momoku-sprt-match-v3":
+                errors.append(f"{match_rule} match_meta requires momoku-sprt-match-v3 schema, got {initial.get('schema')!r}")
+            missing_initial = sorted(k for k in required_cfg_keys if k not in initial)
+            if missing_initial:
+                errors.append(f"original match configuration missing required field(s): {missing_initial}")
+            missing_meta = sorted(k for k in required_cfg_keys if k not in meta)
+            if missing_meta:
+                errors.append(f"final report missing required configuration field(s): {missing_meta}")
+            config_keys = initial.keys() | required_cfg_keys | {"draw_adjudication", "rule"}
+            discrepancies = sorted(key for key in config_keys if meta.get(key) != initial.get(key))
+            if discrepancies:
+                errors.append(f"configuration changed: {discrepancies}")
+            if "min_pairs" in initial and (type(initial.get("min_pairs")) is not int or initial["min_pairs"] < 0):
+                errors.append(f"invalid original min_pairs: {initial.get('min_pairs')!r}")
+            if "planned_pairs" in initial and (type(initial.get("planned_pairs")) is not int or initial["planned_pairs"] <= 0):
+                errors.append(f"invalid original planned_pairs: {initial.get('planned_pairs')!r}")
         extra = out_dir / "unscored.jsonl"
         if extra.exists():
             if sha256_file(extra) != meta.get("unscored_sha256"):
@@ -2897,9 +3009,31 @@ def audit_match_dir(
     hashed.extend((f"{side}_bridge", f"{side}_bridge_sha256") for side in ("base", "cand"))
     hashed.extend((f"{side}_{option}", f"{side}_{option}_sha256")
                   for side in ("base", "cand") for option in WEIGHT_ASSET_OPTIONS)
+    required_id_keys = [("base", "base_sha256"), ("cand", "cand_sha256"), ("openings", "openings_sha256")]
+    uses_nnue = bool(meta.get("nnue") or meta.get("nnue_sha256"))
+    if not uses_nnue:
+        for side_opts in (meta.get("base_options"), meta.get("cand_options")):
+            if isinstance(side_opts, dict) and any(str(k).strip().lower() == "nnuefile" for k in side_opts):
+                uses_nnue = True
+                break
+    if uses_nnue:
+        required_id_keys.append(("nnue", "nnue_sha256"))
+    missing_identity: list[str] = []
+    if ordered:
+        for key, sha_key in required_id_keys:
+            if not _is_valid_sha256(meta.get(sha_key)):
+                missing_identity.append(sha_key)
     present, missing, mismatched = [], [], []
+    verified_keys: set[str] = set()
     for key, sha_key in hashed:
-        if not meta.get(key) or not meta.get(sha_key):
+        if not meta.get(key) and not meta.get(sha_key):
+            continue
+        if meta.get(key) and not _is_valid_sha256(meta.get(sha_key)):
+            if sha_key not in missing_identity:
+                missing_identity.append(sha_key)
+            continue
+        if not meta.get(key):
+            missing.append(key)
             continue
         path = Path(meta[key])
         if not path.exists():
@@ -2908,7 +3042,10 @@ def audit_match_dir(
             mismatched.append(key)
         else:
             present.append(key)
-    if mismatched:
+            verified_keys.add(key)
+    if missing_identity:
+        add("artifact_hashes", "fail", f"missing or invalid sha256 identity: {', '.join(missing_identity)}")
+    elif mismatched:
         add("artifact_hashes", "fail", f"files changed since the match: {', '.join(mismatched)}")
     elif present:
         add("artifact_hashes", "pass", f"sha256 verified: {', '.join(present)}" + (f"; not on this host: {', '.join(missing)}" if missing else ""))
@@ -3045,12 +3182,19 @@ def audit_match_dir(
                     if not isinstance(s, dict):
                         budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: invalid telemetry")
                         continue
-                    if ordered and (not isinstance(s.get("ms"), (int, float)) or not math.isfinite(s["ms"]) or s["ms"] < 0):
+                    for int_field in ("depth", "seldepth", "nodes", "score"):
+                        val = s.get(int_field)
+                        if val is not None:
+                            if type(val) is not int or (int_field != "score" and val < 0):
+                                budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: invalid {int_field} {val!r}")
+                    ms_val = s.get("ms")
+                    if ordered and (isinstance(ms_val, bool) or not isinstance(ms_val, (int, float)) or not math.isfinite(ms_val) or ms_val < 0):
                         budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid elapsed time")
                         continue
                     if clock_mode:
                         tolerance = (0.00006 * (k + 1) + 0.0002) if ordered else (0.06 * (k + 1) + 0.2)
-                        if ordered and (not isinstance(s.get("clock"), (int, float)) or not math.isfinite(s["clock"])):
+                        clk_val = s.get("clock")
+                        if ordered and (isinstance(clk_val, bool) or not isinstance(clk_val, (int, float)) or not math.isfinite(clk_val)):
                             budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid clock")
                             continue
                         side = "black" if (len(pr["opening_moves"]) + k) % 2 == 0 else "white"
@@ -3159,13 +3303,20 @@ def audit_match_dir(
     # 6. Optional determinism replay: fixed-node games must be bit-exact reproducible by the hashed binaries
     replayed = 0
     if replay > 0:
-        artifacts_ok = "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"} and not missing
+        required_verified = {"base", "cand", "openings"} | ({"nnue"} if uses_nnue else set())
+        artifacts_ok = (
+            "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"}
+            and not missing
+            and not missing_identity
+            and not mismatched
+            and required_verified.issubset(verified_keys)
+        )
         if not nodes_mode:
             add("determinism_replay", "skip", "only fixed-node matches are deterministic")
         elif draw_config_error:
             add("determinism_replay", "skip", draw_config_error)
         elif not artifacts_ok:
-            add("determinism_replay", "skip", "binaries / weights / book not all present with matching sha256")
+            add("determinism_replay", "skip", "binaries / weights / book not all present with verified sha256")
         else:
             pool_items = [(pr, key == "game_cand_black", pr[key]) for pr in pairs for key in ("game_cand_black", "game_cand_white")]
             sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
@@ -3526,6 +3677,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     validate_cmd = (
         f"{interpreter} {quote_path(Path(__file__).resolve())} match --preset ltc --mode clock "
         + (f"--rule {rule} " if rule != "freestyle" else "")
+        + f"--hash-mb {args.hash_mb} "
         + f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)}"
         + (f" {opt_flags}" if opt_flags else "")
     )
@@ -3535,12 +3687,22 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         validate_cmd += " --no-nnue"
     if draw_adj is None:
         validate_cmd += " --no-draw-adjudication"
+    elif draw_adj != DEFAULT_DRAW_ADJUDICATION:
+        validate_cmd += (
+            f" --draw-min-ply {draw_adj['min_ply']}"
+            f" --draw-consec-plies {draw_adj['consec_plies']}"
+            f" --draw-max-cp {draw_adj['max_cp']}"
+            f" --draw-max-ply {draw_adj['max_ply']}"
+            f" --draw-grace-cp {draw_adj.get('grace_cp', 0)}"
+            f" --draw-grace-max-ply {draw_adj.get('grace_max_ply', draw_adj['max_ply'])}"
+        )
 
     summary = {
         "schema": "momoku-spsa-v1",
         "git_rev": git_rev_short(),
         "rule": rule,
         "engine": str(engine_bin),
+        "hash_mb": args.hash_mb,
         "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
         "iterations": args.iterations,
         "pairs_per_iter": args.pairs_per_iter,
@@ -3730,6 +3892,89 @@ def verify_bench_identity(record: dict[str, Any], bench: dict[str, Any], *, enab
     if not expected or not match or match[2] != expected or match[1] != ("yes" if enabled else "no"):
         raise ValueError(f"Engine NNUE mode/ISA differs from build record: expected "
                          f"{'yes' if enabled else 'no'} ({expected}), got {info!r}")
+    rec_rule_raw = record.get("rule")
+    if rec_rule_raw is not None:
+        rec_rule = normalize_rule(rec_rule_raw, context="build record rule")
+        b_rule_raw = bench.get("rule")
+        if b_rule_raw is None:
+            if rec_rule != "freestyle":
+                raise ValueError(f"bench output missing rule for {rec_rule} verification")
+        else:
+            b_rule = normalize_rule(b_rule_raw, context="bench rule")
+            if b_rule != rec_rule:
+                raise ValueError(f"bench rule {b_rule!r} differs from build record rule {rec_rule!r}")
+
+
+_UNSET = object()
+
+
+def validate_verify_record(
+    record: dict[str, Any],
+    *,
+    expected_rule: str | None = None,
+    expected_nnue_sha256: Any = _UNSET,
+    require_checks: bool = True,
+    require_asan: bool = True,
+    context: str = "verify",
+) -> tuple[list[str], list[str]]:
+    """Validate correctness checks, rule consistency, and weight identity of a verify record.
+
+    Returns `(hard_errors, incomplete_errors)` so callers can block on explicit failures/mismatches
+    while distinguishing missing optional evidence when appropriate.
+    """
+    hard_errors: list[str] = []
+    incomplete_errors: list[str] = []
+    checks = record.get("checks")
+    if isinstance(checks, dict):
+        failed_checks = sorted(k for k, v in checks.items() if v == "FAIL")
+        if failed_checks:
+            hard_errors.append(f"{context}: verification check(s) FAILED ({', '.join(failed_checks)})")
+        req_keys = ("build", "ctest", "protocol_smoke", "asan_ubsan") if require_asan else ("build", "ctest", "protocol_smoke")
+        unpassed = [k for k in req_keys if checks.get(k) != "PASS"]
+        if unpassed and require_checks:
+            incomplete_errors.append(f"{context}: incomplete verification check(s) ({', '.join(unpassed)})")
+    elif require_checks:
+        incomplete_errors.append(f"{context}: missing verification checks")
+
+    rec_rule_raw = record.get("rule")
+    rec_rule: str | None = None
+    if rec_rule_raw is not None:
+        try:
+            rec_rule = normalize_rule(rec_rule_raw, context=f"{context} rule")
+        except ValueError as exc:
+            hard_errors.append(str(exc))
+
+    target_rule: str | None = None
+    if expected_rule is not None:
+        target_rule = normalize_rule(expected_rule, context=f"{context} expected rule")
+        if rec_rule_raw is None:
+            if target_rule != "freestyle":
+                hard_errors.append(f"{context}: missing rule for {target_rule} verification")
+        elif rec_rule is not None and rec_rule != target_rule:
+            hard_errors.append(f"{context}: rule {rec_rule!r} differs from expected {target_rule!r}")
+
+    eff_rule = target_rule or rec_rule or DEFAULT_RULE
+    for bench_key in ("bench_classical", "bench_nnue"):
+        bench_obj = record.get(bench_key)
+        if not isinstance(bench_obj, dict):
+            continue
+        b_rule_raw = bench_obj.get("rule")
+        if b_rule_raw is None:
+            if eff_rule != "freestyle":
+                hard_errors.append(f"{context}: {bench_key} missing rule for {eff_rule} verification")
+        else:
+            try:
+                b_rule = normalize_rule(b_rule_raw, context=f"{context} {bench_key} rule")
+                if b_rule != eff_rule:
+                    hard_errors.append(f"{context}: {bench_key} rule {b_rule!r} != {eff_rule!r}")
+            except ValueError as exc:
+                hard_errors.append(str(exc))
+
+    if expected_nnue_sha256 is not _UNSET:
+        if "nnue_sha256" not in record or record.get("nnue_sha256") != expected_nnue_sha256:
+            hard_errors.append(f"{context}: verified NNUE digest differs from match NNUE digest")
+
+    return hard_errors, incomplete_errors
 
 
 def build_record(
@@ -4022,6 +4267,39 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         if bench_errors and not verdict.startswith("BLOCKED"):
             verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(bench_errors)
 
+        if args.base_bin and args.cand_bin:
+            expected_nnue_digest = bench_ab.get("nnue_sha256")
+            verify_hard: list[str] = []
+            verify_incomplete: list[str] = []
+            if cand_record:
+                h_err, inc_err = validate_verify_record(
+                    cand_record,
+                    expected_rule=rule,
+                    expected_nnue_sha256=expected_nnue_digest,
+                    require_checks=True,
+                    require_asan=False,
+                    context="cand verify",
+                )
+                verify_hard.extend(h_err)
+                verify_incomplete.extend(inc_err)
+            else:
+                verify_incomplete.append("cand verify: missing --verify-report for prebuilt candidate")
+            if base_record:
+                h_err, inc_err = validate_verify_record(
+                    base_record,
+                    expected_rule=rule,
+                    expected_nnue_sha256=expected_nnue_digest,
+                    require_checks=False,
+                    require_asan=False,
+                    context="base verify",
+                )
+                verify_hard.extend(h_err)
+                verify_incomplete.extend(inc_err)
+            if verify_hard:
+                verdict, reason = "BLOCKED_VERIFY_FAIL", "; ".join(verify_hard)
+            elif verify_incomplete and verdict.startswith("APPROVE"):
+                verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(verify_incomplete)
+
         lines = [
             f"## Maintainer Authoritative Review — `{verdict}`",
             "",
@@ -4200,7 +4478,7 @@ def _verify_frozen_gate_book(
     *,
     allow_unfrozen: bool = False,
 ) -> list[str]:
-    """Verify an official gate opening book's rule tag, D4 uniqueness, and frozen git provenance."""
+    """Verify an official gate opening book's rule tag, size, D4 uniqueness, and frozen git provenance."""
     errors: list[str] = []
     if not book.is_file():
         return [f"opening book does not exist: {book}"]
@@ -4231,6 +4509,11 @@ def _verify_frozen_gate_book(
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         errors.append(str(exc))
         return errors
+    if len(openings) < MIN_OFFICIAL_BOOK_OPENINGS:
+        errors.append(
+            f"opening book {book.name} has only {len(openings)} openings "
+            f"(< {MIN_OFFICIAL_BOOK_OPENINGS} required for official gates)"
+        )
     keys: set[Any] = set()
     for op in openings:
         key = d4_canonical_key([tuple(map(int, move.split(","))) for move in op["moves"]])
@@ -4264,11 +4547,20 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
         "",
     ]
 
+    vr: dict[str, Any] = {}
     if args.verify_report:
         vr = json.loads(Path(args.verify_report).read_text(encoding="utf-8"))
-        checks = vr.get("checks", {})
-        if any(checks.get(key) != "PASS" for key in ("build", "ctest", "protocol_smoke", "asan_ubsan")) or "FAIL" in checks.values():
-            violations.append("correctness / sanitizer verification incomplete or failed")
+        vr_hard, vr_incomplete = validate_verify_record(
+            vr,
+            require_checks=True,
+            require_asan=True,
+            context="verify",
+        )
+        if vr_hard or vr_incomplete:
+            violations.append(
+                "correctness / sanitizer verification incomplete or failed"
+                + (f": {'; '.join(vr_hard + vr_incomplete)}" if (vr_hard or vr_incomplete) else "")
+            )
         sections.append("## Correctness & Bench")
         sections.append(f"- **Checks**: `{vr.get('checks')}`")
         if "bench_nnue" in vr:
@@ -4318,6 +4610,9 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 continue
             mr = json.loads(report_path.read_text(encoding="utf-8"))
             stage_reports.append(mr)
+            for sha_key in ("base_sha256", "cand_sha256"):
+                if not _is_valid_sha256(mr.get(sha_key)):
+                    violations.append(f"{label}: missing or invalid {sha_key}")
             if args.verify_report and mr.get("cand_sha256") != vr.get("engine_sha256"):
                 violations.append(f"{label}: candidate differs from verified binary")
             if args.bench_ab_report and any(mr.get(k) != ab.get(k) for k in ("base_sha256", "cand_sha256")):
@@ -4329,11 +4624,23 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             expected_book: Path | None = None
             try:
                 mr_rule = normalize_rule(mr.get("rule"), context=f"{label} rule")
+                if args.verify_report:
+                    vr_match_hard, _ = validate_verify_record(
+                        vr,
+                        expected_rule=mr_rule,
+                        expected_nnue_sha256=mr.get("nnue_sha256"),
+                        require_checks=False,
+                        require_asan=False,
+                        context=f"{label} verify",
+                    )
+                    violations.extend(vr_match_hard)
                 expected_book = default_openings_for_rule(preset, mr_rule)
                 issues = gate_configuration(mr, preset, expected_book, args.legacy_clock_base, expected_rule=mr_rule)
+                # Official match gates ALWAYS require maintainer-frozen opening books from base_ref;
+                # --allow-openings only permits opening-book maintenance PRs to edit bench/openings/.
                 issues.extend(
                     _verify_frozen_gate_book(
-                        expected_book, base_ref, mr_rule, allow_unfrozen=args.allow_openings
+                        expected_book, base_ref, mr_rule, allow_unfrozen=False
                     )
                 )
                 other_preset = "ltc" if preset == "stc" else "stc"
