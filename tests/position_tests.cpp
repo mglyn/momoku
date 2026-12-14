@@ -2150,6 +2150,57 @@ void test_renju_patterns_and_forbidden_moves() {
 					  pUF.hasEffectiveTH4(P1, Square(7, 5)),
 				  "P1-08 R7: after Black (7,8), (10,5) must un-forbid into legal TH4 alongside TH4 (7,5)");
 		}
+
+		// 5n. P1-09 (R8): 25-ply Renju position where White's unique winning prep move (8,4)
+		// downgrades Black's counter-four refutation TH4 at (8,8) into a single blocked-four,
+		// restoring White's (7,8) counter-four against Black's (7,10) T4H3.
+		{
+			const std::vector<Square> seqPrepWeaken{
+				Square(7, 7),  Square(4, 8),  Square(7, 9),	 Square(5, 8),	Square(7, 11), Square(6, 8),  Square(8, 5),
+				Square(12, 8), Square(8, 6),  Square(8, 3),	 Square(8, 7),	Square(6, 7),  Square(9, 8),  Square(9, 10),
+				Square(10, 8), Square(4, 11), Square(11, 8), Square(10, 4), Square(3, 8),  Square(11, 4), Square(8, 11),
+				Square(7, 5),  Square(9, 12), Square(9, 3),	 Square(12, 6),
+			};
+			Position pPW(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : seqPrepWeaken)
+				pPW.make_move(sq);
+			check(pPW.side_to_move() == P2 && pPW.type(P1, Square(7, 10)) == T4H3 && pPW.isForbidden(Square(8, 8)) &&
+					  pPW.hasFourOrHigherThreat(P2, Square(7, 8)),
+				  "P1-09 R8 fixture: Black T4H3 (7,10), White counter-four (7,8), initial forbidden Black (8,8)");
+			const std::vector<Square> defsPW = genT4H3Defence(pPW);
+			const std::vector<Square> rootPW = genRootMove(pPW);
+			MovePicker mpPW(P_main, pPW, nullptr, nullptr, Square::NONE);
+			std::vector<Square> mainPW;
+			for (Square m = mpPW.nextMove(); m != Square::NONE; m = mpPW.nextMove())
+				mainPW.push_back(m);
+			MovePicker mpPWTT(P_main, pPW, nullptr, nullptr, Square(8, 4));
+			const auto hasIn = [](const std::vector<Square>& v, Square s) {
+				return std::find(v.begin(), v.end(), s) != v.end();
+			};
+			check(hasIn(defsPW, Square(8, 4)) && hasIn(rootPW, Square(8, 4)) && hasIn(mainPW, Square(8, 4)) &&
+					  mpPWTT.nextMove() == Square(8, 4),
+				  "P1-09 R8: genT4H3Defence/genRootMove/MovePicker/TT-move must retain White prep move (8,4)");
+
+			// Control: after passive White (0,0), Black (7,10) -> White (7,8) leaves Black (8,8) as legal TH4.
+			Position pWait(pPW);
+			pWait.make_move(Square(0, 0));
+			pWait.make_move(Square(7, 10));
+			pWait.make_move(Square(7, 8));
+			check(!pWait.isForbidden(Square(8, 8)) && pWait.hasEffectiveTH4(P1, Square(8, 8)),
+				  "P1-09 R8 control: after passive White move, Black (8,8) refutes White (7,8) as legal TH4");
+
+			// With White (8,4), Black (7,10) -> White (7,8) downgrades Black (8,8) to non-TH4 T4,
+			// and after Black (8,8) White (8,9) becomes a legal winning TH4.
+			pPW.make_move(Square(8, 4));
+			pPW.make_move(Square(7, 10));
+			pPW.make_move(Square(7, 8));
+			check(!pPW.isForbidden(Square(8, 8)) && !pPW.hasEffectiveTH4(P1, Square(8, 8)) &&
+					  pPW.type(P1, Square(8, 8)) == T4,
+				  "P1-09 R8: after White (8,4), Black (8,8) must downgrade to single blocked-four T4");
+			pPW.make_move(Square(8, 8));
+			check(pPW.hasEffectiveTH4(P2, Square(8, 9)),
+				  "P1-09 R8: after White (8,4) -> Black (7,10) -> White (7,8) -> Black (8,8), White (8,9) is TH4");
+		}
 	}
 
 	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.

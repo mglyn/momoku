@@ -1327,20 +1327,24 @@ int Position::collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Squ
 	return outCount;
 }
 
-int Position::collectRenjuBlackCounterUnforbidDefences(Square attack, Square b4Square, Square out[MAX_MOVE]) const {
+int Position::collectRenjuCounterActivationDefences(Piece opponent, Square attack, Square b4Square,
+													Square out[MAX_MOVE]) const {
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty || b4Square == Square::NONE ||
 		b4Square == attack || notin(b4Square) || content[b4Square] != Empty)
 		return 0;
 
+	const Piece defender = ~opponent;
 	int outCount = 0;
 	for (int x = 0; x < _gameSize; ++x) {
 		for (int y = 0; y < _gameSize; ++y) {
-			Square bSq(x, y);
-			if (content[bSq] != Empty || bSq == attack || bSq == b4Square || isForbidden(bSq))
+			Square prepSq(x, y);
+			if (content[prepSq] != Empty || prepSq == attack || prepSq == b4Square)
 				continue;
-			RenjuStoneProbe prepProbe(*this, bSq, P1);
-			if (renjuCounterFourNeutralizesT4H3(P2, attack, b4Square))
-				out[outCount++] = bSq;
+			if (defender == P1 && isForbidden(prepSq))
+				continue;
+			RenjuStoneProbe prepProbe(*this, prepSq, defender);
+			if (renjuCounterFourNeutralizesT4H3(opponent, attack, b4Square))
+				out[outCount++] = prepSq;
 		}
 	}
 	return outCount;

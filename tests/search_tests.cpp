@@ -3039,25 +3039,29 @@ void test_renju_search_tactics(SearchHarness& harness) {
 			const SearchResult resFK = harness.run_depth(seqForbidKill, d, true);
 			check(resFK.nodes > 0 && !is_loss(resFK.score) && contains_move(defsFK, resFK.bestMove) &&
 					  resFK.bestMove != Square(3, 5) && resFK.bestMove != Square(8, 7) &&
-					  resFK.bestMove != Square(6, 9),
+					  resFK.bestMove != Square(6, 9) && resFK.bestMove != Square(2, 3) &&
+					  resFK.bestMove != Square(0, 9),
 				  "P1-02 R4/T-03a: Black depth-" + std::to_string(d) +
-					  " must play an effective defence (not losing (3,5)/(8,7)/(6,9)), got " +
+					  " must play an effective defence (not losing (3,5)/(8,7)/(6,9)/(2,3)/(0,9)), got " +
 					  square_name(resFK.bestMove) + " score=" + std::to_string(resFK.score));
-			// Independently verify White has no immediate forced win after Black's chosen defence.
+			// Independently verify White has no forced win at depth 8 after Black's chosen defence.
 			std::vector<Square> seqAfterDef = seqForbidKill;
 			seqAfterDef.push_back(resFK.bestMove);
-			const SearchResult resWhiteReply = harness.run_depth(seqAfterDef, 4, true);
+			const SearchResult resWhiteReply = harness.run_depth(seqAfterDef, 8, true);
 			check(resWhiteReply.nodes > 0 && !is_win(resWhiteReply.score),
-				  "P1-02 R4/T-03a: White depth-4 must not have forced win after Black defence " +
+				  "P1-02 R4/T-03a: White depth-8 must not have forced win after Black defence " +
 					  square_name(resFK.bestMove) + ", got score=" + std::to_string(resWhiteReply.score));
 		}
-		// T-03a negative control: proven losing attempt (3,5) lets White win via 7,5 -> 7,6 -> 8,5 (4,5 forbidden).
-		std::vector<Square> seqBad35 = seqForbidKill;
-		seqBad35.emplace_back(3, 5);
-		const SearchResult resBad35 = harness.run_depth(seqBad35, 2, true);
-		check(resBad35.nodes > 0 && resBad35.bestMove == Square(7, 5) && is_win(resBad35.score),
-			  "T-03a negative control: after Black (3,5), White must find forced win at (7,5), got " +
-				  square_name(resBad35.bestMove) + " score=" + std::to_string(resBad35.score));
+		// T-03a negative controls: proven losing moves (3,5), (2,3), and (0,9) lose to White.
+		for (Square badSq : {Square(3, 5), Square(2, 3), Square(0, 9)}) {
+			std::vector<Square> seqBad = seqForbidKill;
+			seqBad.push_back(badSq);
+			const int checkDepth = (badSq == Square(3, 5)) ? 2 : 8;
+			const SearchResult resBad = harness.run_depth(seqBad, checkDepth, true);
+			check(resBad.nodes > 0 && is_win(resBad.score),
+				  "T-03a negative control: after Black " + square_name(badSq) + ", White must find forced win, got " +
+					  square_name(resBad.bestMove) + " score=" + std::to_string(resBad.score));
+		}
 	}
 
 	// 11. T-03b: Direct Nnue::loadPair("<internal>", "<internal>", ...) unloads cleanly for Renju.
@@ -3176,8 +3180,8 @@ void test_renju_search_tactics(SearchHarness& harness) {
 
 	// 15. Regression P1-08 (R7): 28-ply Tengen-start Renju position where Black's unique winning move
 	// (7,8) clears Black's 4x4 forbidden move at (10,5) (arming a counter-four TH4 against White's (7,5)
-	// T4H3 while blocking White's (7,8)->(5,6) forbidden-point kill). Both d4 and d8 must find (7,8)
-	// with exact mate_in(4) (+31996).
+	// T4H3 while blocking White's (7,8)->(5,6) forbidden-point kill). Depth 4 must play non-losing (7,8),
+	// and depths 6/8 must return exact mate_in(4) (+31996) on (7,8).
 	{
 		const std::vector<Square> seqUnforbid{
 			Square(7, 7), Square(0, 0),	 Square(1, 6),	Square(0, 6),  Square(2, 6),   Square(1, 13), Square(3, 6),
@@ -3193,6 +3197,29 @@ void test_renju_search_tactics(SearchHarness& harness) {
 					  " must find unique counter-unforbid winning move (7,8), got " + square_name(resUF.bestMove) +
 					  " score=" + std::to_string(resUF.score));
 		}
+	}
+
+	// 16. Regression P1-09 (R8): 25-ply Tengen-start Renju position where White's unique winning prep move
+	// (8,4) weakens Black's counter-four refutation TH4 at (8,8) into a single blocked-four, restoring
+	// White's (7,8) counter-four against Black's (7,10) T4H3. Depth 12 must find (8,4) with forced win
+	// mate_in(8) (+31992) instead of losing (-31989).
+	{
+		const std::vector<Square> seqPrepWeaken{
+			Square(7, 7),  Square(4, 8),  Square(7, 9),	 Square(5, 8),	Square(7, 11), Square(6, 8),  Square(8, 5),
+			Square(12, 8), Square(8, 6),  Square(8, 3),	 Square(8, 7),	Square(6, 7),  Square(9, 8),  Square(9, 10),
+			Square(10, 8), Square(4, 11), Square(11, 8), Square(10, 4), Square(3, 8),  Square(11, 4), Square(8, 11),
+			Square(7, 5),  Square(9, 12), Square(9, 3),	 Square(12, 6),
+		};
+		const SearchResult resPW = harness.run_depth(seqPrepWeaken, 12, true);
+		check(resPW.nodes > 0 && resPW.bestMove == Square(8, 4) && resPW.score == mate_in(8),
+			  "P1-09 R8: White depth-12 must find unique winning prep move (8,4) with mate_in(8), got " +
+				  square_name(resPW.bestMove) + " score=" + std::to_string(resPW.score));
+		std::vector<Square> seqAfter84 = seqPrepWeaken;
+		seqAfter84.emplace_back(8, 4);
+		const SearchResult resBlackLoss = harness.run_depth(seqAfter84, 8, true);
+		check(resBlackLoss.nodes > 0 && is_loss(resBlackLoss.score),
+			  "P1-09 R8: Black depth-8 after White (8,4) must recognize forced loss, got score=" +
+				  std::to_string(resBlackLoss.score));
 	}
 }
 

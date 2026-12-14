@@ -296,11 +296,12 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 					attack, b4Square, validF3Dirs, validF3Count, isMaskedRenjuBlack, anyUsedMaskedFlex4, recDefs);
 				for (int i = 0; i < recCnt; ++i)
 					append(recDefs[i]);
-			} else if (pos.rule() == Rule::Renju && opponent == P2 && b4Count == 1) {
+			}
+			if (pos.rule() == Rule::Renju && b4Count == 1) {
 				const Square b4Square = b4Squares[0];
-				if (pos.hasFourOrHigherThreat(P1, b4Square) || pos.type(P1, b4Square) == Forbid) {
+				if (pos.hasFourOrHigherThreat(us, b4Square) || (us == P1 && pos.type(P1, b4Square) == Forbid)) {
 					Square recDefs[MAX_MOVE]{};
-					const int recCnt = pos.collectRenjuBlackCounterUnforbidDefences(attack, b4Square, recDefs);
+					const int recCnt = pos.collectRenjuCounterActivationDefences(opponent, attack, b4Square, recDefs);
 					for (int i = 0; i < recCnt; ++i)
 						append(recDefs[i]);
 				}
