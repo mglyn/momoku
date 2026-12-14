@@ -2294,7 +2294,8 @@ def _is_valid_sha256(val: Any) -> bool:
 
 
 def _is_internal_nnue_value(val: Any) -> bool:
-    return val is None or str(val).strip().lower() in ("", "<internal>", "default")
+    """Match C++ engine exact case-sensitive internal sentinels (src/nnue.cpp:30)."""
+    return isinstance(val, str) and val.strip() in ("<internal>", "default")
 
 
 def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) -> bool:
@@ -2588,7 +2589,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         for raw_key, value in opts.items():
             option = weight_option_lookup.get(str(raw_key).strip().lower())
-            if option and not _is_internal_nnue_value(value):
+            if option and value is not None and str(value).strip() != "" and not _is_internal_nnue_value(str(value)):
                 asset = Path(str(value)).resolve()
                 meta[f"{side}_{option}"] = str(asset)
                 meta[f"{side}_{option}_sha256"] = sha256_file(asset)
@@ -3041,22 +3042,20 @@ def audit_match_dir(
     top_nnue_path = bool(meta.get("nnue"))
     top_nnue_sha = bool(meta.get("nnue_sha256"))
     side_asset_keys_required: set[str] = set()
-    side_nnue_non_internal = False
     for side_name, side_opts in (("base", meta.get("base_options")), ("cand", meta.get("cand_options"))):
         if not isinstance(side_opts, dict):
             continue
         for raw_k, raw_v in side_opts.items():
             opt_name = weight_opt_map.get(str(raw_k).strip().lower())
-            if not opt_name or _is_internal_nnue_value(raw_v):
+            if not opt_name or raw_v is None or str(raw_v).strip() == "" or _is_internal_nnue_value(str(raw_v)):
                 continue
             if opt_name == "NNUEFile":
-                side_nnue_non_internal = True
                 if not top_nnue_path or str(raw_v) != str(meta.get("nnue")):
                     side_asset_keys_required.add(f"{side_name}_{opt_name}")
             else:
                 side_asset_keys_required.add(f"{side_name}_{opt_name}")
-    uses_nnue = top_nnue_path or top_nnue_sha or side_nnue_non_internal
-    if uses_nnue:
+    uses_common_nnue = top_nnue_path or top_nnue_sha
+    if uses_common_nnue:
         required_id_keys.append(("nnue", "nnue_sha256"))
     missing_identity: list[str] = []
     if top_nnue_path != top_nnue_sha:
@@ -3402,7 +3401,7 @@ def audit_match_dir(
     # 6. Optional determinism replay: fixed-node games must be bit-exact reproducible by the hashed binaries
     replayed = 0
     if replay > 0:
-        required_verified = {"base", "cand", "openings"} | ({"nnue"} if uses_nnue else set()) | side_asset_keys_required
+        required_verified = {"base", "cand", "openings"} | ({"nnue"} if uses_common_nnue else set()) | side_asset_keys_required
         artifacts_ok = (
             "artifact_hashes" in {c["name"] for c in checks if c["status"] == "pass"}
             and not missing
@@ -3626,10 +3625,20 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     draw_adj = resolve_draw_adjudication(args)
     openings = load_match_openings(openings_path, draw_adj, rule=rule)
 
-    held_out_books = [DEFAULT_LTC_OPENINGS, DEFAULT_STANDARD_LTC_OPENINGS, find_private_openings(rule)]
+    held_out_books: list[Path] = []
+    seen_held_out: set[Path] = set()
+    for cand_book in (
+        DEFAULT_LTC_OPENINGS,
+        DEFAULT_STANDARD_LTC_OPENINGS,
+        *(find_private_openings(r) for r in SUPPORTED_RULES),
+    ):
+        if cand_book and cand_book.is_file():
+            resolved_book = cand_book.resolve()
+            if resolved_book not in seen_held_out:
+                seen_held_out.add(resolved_book)
+                held_out_books.append(resolved_book)
     for held_out in held_out_books:
-        if held_out and held_out.is_file():
-            check_disjoint_openings(openings, held_out)
+        check_disjoint_openings(openings, held_out)
     if min(args.iterations, args.pairs_per_iter, args.workers) < 1:
         raise ValueError("SPSA requires positive iterations, pairs and workers")
     fixed_opts = parse_kv_options(args.fixed_opt or [])
@@ -4216,9 +4225,11 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
     if nnue is not None and not nnue.is_file():
         raise FileNotFoundError(f"NNUE weight: {nnue}")
     private_book = Path(args.openings).resolve() if args.openings else find_private_openings(rule)
-    book_used = private_book if private_book else default_openings_for_rule("ltc", rule)
-    book_kind = "PRIVATE_BLIND" if private_book else "PUBLIC_LTC_FALLBACK"
+    book_used: Path | None = None
+    book_kind = "NONE_CONFIGURED"
     if private_book:
+        book_used = private_book
+        book_kind = "PRIVATE_BLIND"
         blind = load_match_openings(private_book, None, rule=rule, require_explicit_non_freestyle=True)
         for public in (
             DEFAULT_STC_OPENINGS,
@@ -4228,6 +4239,13 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         ):
             if public.is_file():
                 check_disjoint_openings(blind, public)
+    else:
+        try:
+            book_used = default_openings_for_rule("ltc", rule)
+            book_kind = "PUBLIC_LTC_FALLBACK"
+        except FileNotFoundError:
+            book_used = None
+            book_kind = "NONE_CONFIGURED"
 
     out_dir = Path(args.output).resolve() if args.output else Path(tempfile.mkdtemp(prefix="momoku-review-"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4327,6 +4345,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         # Run authoritative Pentanomial SPRT unless pure NFC and --skip-nfc-match
         match_report = None
         if not (bench_ab["non_functional_identical"] and not args.force_match):
+            if book_used is None:
+                book_used = default_openings_for_rule("ltc", rule)
+                book_kind = "PUBLIC_LTC_FALLBACK"
             match_dir = out_dir / "match"
             match_args = argparse.Namespace(
                 base=str(base_bin),
@@ -4428,7 +4449,9 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 f"- **Base / Cand SHA**: `{base_sha[:12]}` vs `{cand_sha[:12]}`",
                 f"- **Verification Host**: `{platform.node()}` ({platform.system()}, {os.cpu_count()} logical CPUs)",
                 f"- **Candidate Tests**: `{ctest_status}`",
-                f"- **Opening Book**: `{book_used.name}` (`{book_kind}`, `sha256:{sha256_file(book_used)[:12]}`)",
+                f"- **Opening Book**: `{book_used.name}` (`{book_kind}`, `sha256:{sha256_file(book_used)[:12]}`)"
+                if book_used is not None
+                else f"- **Opening Book**: _not used (pure NFC speed review; `{book_kind}`)_",
                 f"- **Paired Bench-AB ({bench_ab['rounds']} rounds, depth={bench_ab['depth']})**: "
                 f"median `{bench_ab['median_delta_pct']:+.2f}%` "
                 f"(base `{bench_ab['base_median_nps']:,}` vs cand `{bench_ab['cand_median_nps']:,}` NPS, "
@@ -4756,15 +4779,15 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             try:
                 mr_rule = normalize_rule(mr.get("rule"), context=f"{label} rule")
                 if args.verify_report:
-                    vr_match_hard, _ = validate_verify_record(
+                    vr_match_hard, vr_match_incomplete = validate_verify_record(
                         vr,
                         expected_rule=mr_rule,
                         expected_nnue_sha256=mr.get("nnue_sha256"),
-                        require_checks=False,
+                        require_checks=True,
                         require_asan=False,
                         context=f"{label} verify",
                     )
-                    violations.extend(vr_match_hard)
+                    violations.extend(vr_match_hard + vr_match_incomplete)
                 expected_book = default_openings_for_rule(preset, mr_rule)
                 issues = gate_configuration(mr, preset, expected_book, args.legacy_clock_base, expected_rule=mr_rule)
                 # Official match gates ALWAYS require maintainer-frozen opening books from base_ref;
