@@ -109,8 +109,8 @@ const BIN = ['LL','LD','WL/DD','WD','WW'];
 const STATUS = {INVALID:'无效 · 审计或运行故障', H1_ACCEPTED:'通过 · 接受 H1', H0_REJECTED:'否决 · 接受 H0', INCONCLUSIVE:'未决 · 用尽对局', running:'进行中'};
 const MATE = 30000;
 const secs = ms => `${+(ms / 1000).toFixed(3)}`;
-const hasTcMs = Array.isArray(M.tc_ms) && M.tc_ms.length >= 2 && Number.isFinite(Number(M.tc_ms[0])) && Number.isFinite(Number(M.tc_ms[1]));
-const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 && hasTcMs ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${secs(Number(M.tc_ms[0]))}+${secs(Number(M.tc_ms[1]))}s）` : ''}`
+const fmtTcMs = tc => (Array.isArray(tc) && tc.length >= 2 && typeof tc[0] === 'number' && Number.isFinite(tc[0]) && typeof tc[1] === 'number' && Number.isFinite(tc[1])) ? `${secs(tc[0])}+${secs(tc[1])}s` : null;
+const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 && fmtTcMs(M.tc_ms) ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${fmtTcMs(M.tc_ms)}）` : ''}`
   : M.mode === 'nodes' ? `固定 ${Number(M.nodes).toLocaleString()} 节点/步` : `${M.movetime} ms/步`;
 const base = p => String(p || '').split(/[\\/]/).pop();
 
@@ -257,7 +257,7 @@ const scoreTxt = v => v == null ? '—' : Math.abs(v) >= MATE ? (v > 0 ? `必胜
     ['Base', `${esc(base(M.base))}<br>${sha('base_sha256')}`], ['Cand', `${esc(base(M.cand))}<br>${sha('cand_sha256')}`],
     ['NNUE', M.nnue ? `${esc(base(M.nnue))}<br>${sha('nnue_sha256')}` : '未启用'], ['开局库', `${esc(base(M.openings))}<br>${sha('openings_sha256')} · seed <code>${esc(M.seed ?? '—')}</code>`],
     ['games.jsonl', D.live ? '进行中' : sha('games_sha256')], ['选项差异', optDiff()],
-    ...(M.mode === 'clock' ? [['时控', `${esc(M.tc)} → 实际 ${esc(secs(M.tc_ms?.[0]))}+${esc(secs(M.tc_ms?.[1]))}s` + (M.nps_probe ? `<br><small>速度探针：base ${esc(typeof M.nps_probe.median_nps === 'number' && Number.isFinite(M.nps_probe.median_nps) ? M.nps_probe.median_nps.toLocaleString() : M.nps_probe.median_nps ?? '—')} NPS（${esc(M.nps_probe.concurrency ?? '—')} 并发 bench depth ${esc(M.nps_probe.depth ?? '—')}）vs 参考 ${esc(Number.isFinite(Number(M.reference_nps)) ? Number(M.reference_nps).toLocaleString() : M.reference_nps ?? '—')} → ×${esc(fmt(M.tc_scale, 3))}</small>` : '<br><small>未做速度缩放</small>')]] : []),
+    ...(M.mode === 'clock' ? [['时控', `${esc(M.tc)} → 实际 ${esc(fmtTcMs(M.tc_ms) || '—')}` + (M.nps_probe ? `<br><small>速度探针：base ${esc(typeof M.nps_probe.median_nps === 'number' && Number.isFinite(M.nps_probe.median_nps) ? M.nps_probe.median_nps.toLocaleString() : M.nps_probe.median_nps ?? '—')} NPS（${esc(M.nps_probe.concurrency ?? '—')} 并发 bench depth ${esc(M.nps_probe.depth ?? '—')}）vs 参考 ${esc(Number.isFinite(Number(M.reference_nps)) ? Number(M.reference_nps).toLocaleString() : M.reference_nps ?? '—')} → ×${esc(fmt(M.tc_scale, 3))}</small>` : '<br><small>未做速度缩放</small>')]] : []),
     ['公共选项', `<code>${esc(JSON.stringify(M.base_options))}</code>`], ['调度', `${esc(M.workers ?? '—')} 并发 · 每对换色 · min_pairs ${esc(M.min_pairs ?? '—')} · 计划 ${esc(M.planned_pairs ?? '—')} 对`],
     ['环境', `git <code>${esc(M.git_rev)}</code> · ${esc(M.host || '')}<br><small>${esc(M.started_at || '')} → ${esc(M.finished_at || '…')}${M.elapsed_seconds ? ` · ${fmt(M.elapsed_seconds / 60, 1)} 分钟` : ''}</small>`],
   ];

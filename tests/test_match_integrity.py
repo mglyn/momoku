@@ -1868,7 +1868,8 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(mt.cmd_pr_check(pr_empty), 1)
         self.assertIn("opening_schedule", stderr_empty.getvalue())
 
-        # (j) R3-P2-5: Classical NNUEFile=<internal> and NNUEFile=default MUST pass audit & gate_configuration!
+        # (j) R3-P2-5 & R4-P1-1: Classical NNUEFile=<internal>/default MUST pass, while case-mismatched
+        #     "Default" / "<INTERNAL>" MUST be treated as external files (matching C++ exact-case semantics)!
         for sentinel in ("<internal>", "default"):
             int_dir = build_clean_match_dir(f"free_internal_{sentinel.strip('<>')}", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
             for fn in ("match_meta.json", "report.json"):
@@ -1880,6 +1881,110 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(int_audit["status"], "PASS", int_audit)
             int_rep = json.loads((int_dir / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(mt.gate_configuration(int_rep, "stc", mt.DEFAULT_STC_OPENINGS, expected_rule="freestyle"), [])
+
+        for non_sentinel in ("Default", "<INTERNAL>", ""):
+            self.assertFalse(mt._is_internal_nnue_value(non_sentinel))
+            self.assertFalse(mt._nnue_options_match_calibration({"Threads": 1, "Hash": 32, "NNUEFile": non_sentinel}, None))
+        cap_dir = build_clean_match_dir("free_case_Default", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+        for fn in ("match_meta.json", "report.json"):
+            p = cap_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["cand_options"]["NNUEFile"] = "Default"
+            p.write_text(json.dumps(d), encoding="utf-8")
+        cap_audit = mt.audit_match_dir(cap_dir, expected_book=mt.DEFAULT_STC_OPENINGS)
+        self.assertEqual(cap_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in cap_audit["checks"]}["artifact_hashes"], "fail")
+        cap_rep = json.loads((cap_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertIn("NNUE differs from the calibrated network", mt.gate_configuration(cap_rep, "stc", mt.DEFAULT_STC_OPENINGS))
+
+        # (j2) R4-P2-1: One-sided external NNUE debugging run (no common nnue, cand_NNUEFile hashed) MUST PASS audit!
+        oneside_dir = build_clean_match_dir("std_oneside_nnue", std_stc_book, "stc", rule="standard", mode="nodes", bin_sequence=[4], min_pairs=1, planned_pairs=1)
+        for fn in ("match_meta.json", "report.json"):
+            p = oneside_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["cand_options"]["NNUEFile"] = str(std_w)
+            d["cand_NNUEFile"] = str(std_w)
+            d["cand_NNUEFile_sha256"] = mt.sha256_file(std_w)
+            p.write_text(json.dumps(d), encoding="utf-8")
+        oneside_audit = mt.audit_match_dir(oneside_dir, expected_book=std_stc_book)
+        self.assertEqual(oneside_audit["status"], "PASS", oneside_audit)
+
+        # (j3) R4-P2-2 & T-R4-1: NNUE match paired with verify missing bench_nnue MUST FAIL pr-check!
+        nnue_match_dir = build_clean_match_dir("free_nnue_h1_stc", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
+        free_w = self.root / "free_fake_net.bin.lz4"
+        free_w.write_bytes(b"fake-freestyle-nnue-weight")
+        free_w_sha = mt.sha256_file(free_w)
+        for fn in ("match_meta.json", "report.json"):
+            p = nnue_match_dir / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["nnue"] = str(free_w)
+            d["nnue_sha256"] = free_w_sha
+            d["reference_nps"] = mt.REFERENCE_NPS["nnue"]
+            d["nps_probe"]["median_nps"] = mt.REFERENCE_NPS["nnue"]
+            d["base_options"]["NNUEFile"] = str(free_w)
+            d["cand_options"]["NNUEFile"] = str(free_w)
+            p.write_text(json.dumps(d), encoding="utf-8")
+        vr_nnue_ok = {
+            **vr_free,
+            "nnue_sha256": free_w_sha,
+            "bench_nnue": {"rule": "freestyle", "nodes": 500, "nps": 20000, "signature": "0x2", "nnue_info": "yes (AVX2/FMA)"},
+        }
+        vr_nnue_ok_path = self.root / "vr_nnue_ok.json"
+        vr_nnue_ok_path.write_text(json.dumps(vr_nnue_ok), encoding="utf-8")
+        pr_nnue_ok = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(vr_nnue_ok_path),
+            "--stc-report", str(nnue_match_dir / "report.json"),
+        ])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mt.cmd_pr_check(pr_nnue_ok), 0)
+        vr_no_bnnue_path = self.root / "vr_nnue_missing_bench.json"
+        vr_no_bnnue_path.write_text(json.dumps({k: v for k, v in vr_nnue_ok.items() if k != "bench_nnue"}), encoding="utf-8")
+        pr_no_bnnue = self.parser.parse_args([
+            "pr-check", "--base-ref", "HEAD",
+            "--verify-report", str(vr_no_bnnue_path),
+            "--stc-report", str(nnue_match_dir / "report.json"),
+        ])
+        stderr_bnnue = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr_bnnue):
+            self.assertEqual(mt.cmd_pr_check(pr_no_bnnue), 1)
+        self.assertIn("missing bench_nnue", stderr_bnnue.getvalue())
+
+        # (j4) R4-P2-4: Standard pure-NFC review-pr succeeds WITHOUT any Standard opening book configured!
+        rev_nobook_out = self.root / "rev_std_nfc_nobook"
+        args_nobook = self.parser.parse_args([
+            "review-pr", "--rule", "standard", "--no-nnue",
+            "--base-ref", head_commit, "--cand-ref", head_commit,
+            "--base-bin", str(fake_base_bin), "--cand-bin", str(fake_cand_bin),
+            "--base-verify-report", str(self.root / "vr_base_clean_ok.json"),
+            "--verify-report", str(self.root / "vr_cand_clean_ok.json"),
+            "--bench-rounds", "9", "--output", str(rev_nobook_out),
+        ])
+        with (
+            patch.object(mt, "find_private_openings", return_value=None),
+            patch.object(mt, "DEFAULT_STANDARD_LTC_OPENINGS", self.root / "nonexistent_std_ltc.json"),
+            patch.object(mt, "run_builtin_bench_once", side_effect=fast_cand_bench),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            rc_nb = mt.cmd_review_pr(args_nobook)
+        rj_nb = json.loads((rev_nobook_out / "review.json").read_text(encoding="utf-8"))
+        self.assertEqual((rc_nb, rj_nb["verdict"]), (0, "APPROVE_NFC_PERF"), rj_nb)
+
+        # (j5) R4-P2-3: Standard SPSA rejects overlap with a configured Freestyle private blind book!
+        priv_free_book = self.root / "priv_free_overlap.json"
+        priv_free_book.write_text(json.dumps({"openings": [{"id": "pf0", "moves": ["7,7", "8,8"]}]}), encoding="utf-8")
+        std_overlap_spsa = self.root / "std_spsa_overlap.json"
+        std_overlap_spsa.write_text(json.dumps({"rule": "standard", "openings": [{"id": "so0", "moves": ["7,7", "6,6"]}]}), encoding="utf-8")
+        spsa_priv_args = self.parser.parse_args([
+            "spsa", "--engine", str(self.book), "--rule", "standard", "--no-nnue",
+            "--openings", str(std_overlap_spsa), "--iterations", "1", "--pairs-per-iter", "1",
+            "--output", str(self.root / "spsa_priv_ov"),
+        ])
+        with (
+            patch.object(mt, "find_private_openings", side_effect=lambda r="freestyle": priv_free_book if r == "freestyle" else None),
+            self.assertRaisesRegex(ValueError, "overlaps"),
+        ):
+            mt.cmd_spsa(spsa_priv_args)
 
         # (k) R3-P1-3: nnue=None + non-empty nnue_sha256 (contradictory classical/NNUE calibration) MUST FAIL audit & pr-check!
         contra_dir = build_clean_match_dir("free_contra_nnue", mt.DEFAULT_STC_OPENINGS, "stc", rule="freestyle", bin_sequence=[4] * h1_ww_n)
@@ -1941,7 +2046,7 @@ class MatchIntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must not override reserved option"):
                 mt.cmd_spsa(spsa_bad)
 
-        # (o) R3-P3-1: Offline match_report_template.html budget formatter handles missing tc_ms cleanly (when node exists).
+        # (o) R3-P3-1 & R4-P3-1: Offline match_report_template.html budget & provenance handle missing/[null,null] tc_ms cleanly.
         node_bin = mt.shutil.which("node")
         if node_bin:
             rep_js_probe = r"""
@@ -1950,9 +2055,14 @@ const html = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
 const m = html.match(/const secs =[\s\S]*?const base =[^\n]+;/);
 if (!m) throw new Error('missing budget snippet');
 const fmt = (v, d=2) => Number(v).toFixed(d);
-const M = { mode: 'clock', tc: '10+0.1', tc_scale: 1.2 };
-const budget = new Function('M', 'fmt', m[0] + '\nreturn budget;')(M, fmt);
-if (budget !== '棋钟 10+0.1') throw new Error('unexpected budget: ' + budget);
+const check = (M, expBudget, expTc) => {
+  const res = new Function('M', 'fmt', m[0] + '\nreturn { budget, tc: fmtTcMs(M.tc_ms) };')(M, fmt);
+  if (res.budget !== expBudget || res.tc !== expTc) throw new Error(JSON.stringify({ M, res, expBudget, expTc }));
+};
+check({ mode: 'clock', tc: '10+0.1', tc_scale: 1.2 }, '棋钟 10+0.1', null);
+check({ mode: 'clock', tc: '10+0.1', tc_scale: 1.2, tc_ms: [null, null] }, '棋钟 10+0.1', null);
+check({ mode: 'clock', tc: '10+0.1', tc_scale: 1.2, tc_ms: ['oops', 100] }, '棋钟 10+0.1', null);
+check({ mode: 'clock', tc: '10+0.1', tc_scale: 1.2, tc_ms: [12000, 120] }, '棋钟 10+0.1（按速度 ×1.200 → 12+0.12s）', '12+0.12s');
 console.log('REPORT_TPL_OK');
 """
             res_tpl = subprocess.run([node_bin, "-e", rep_js_probe, str(mt.REPORT_TEMPLATE)], capture_output=True, text=True, encoding="utf-8")
