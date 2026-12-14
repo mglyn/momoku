@@ -974,12 +974,21 @@ bool Position::isForbidden(Square sq) const {
 }
 
 bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask,
-									  Square extraOut[2], int& extraCount) const {
+									  Square extraOut[2], int& extraCount, bool& neutralizedByCounterFour) const {
 	extraCount = 0;
+	neutralizedByCounterFour = false;
 	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty)
 		return false;
 
 	RenjuStoneProbe attackProbe(*this, attack, P1);
+	if (b4Square != Square::NONE && b4Square != attack && !notin(b4Square) && content[b4Square] == Empty) {
+		// Check White's counter-four AFTER Black's attack stone is placed (the attack may
+		// have blocked White's pre-existing four line through `b4Square`).
+		if (hasFourOrHigherThreat(P2, b4Square)) {
+			neutralizedByCounterFour = true;
+			return true;
+		}
+	}
 	std::optional<RenjuStoneProbe> replyProbe;
 	if (b4Square != Square::NONE && b4Square != attack && !notin(b4Square) && content[b4Square] == Empty)
 		replyProbe.emplace(*this, b4Square, P2);
@@ -1054,6 +1063,46 @@ bool Position::validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir,
 		extraOut[extraCount++] = leftRenjuDefence;
 
 	return true;
+}
+
+bool Position::renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Square b4Square) const {
+	if (rule_ != Rule::Renju || notin(attack) || content[attack] != Empty || b4Square == Square::NONE ||
+		b4Square == attack || notin(b4Square) || content[b4Square] != Empty)
+		return false;
+	const Piece defender = ~attacker;
+	RenjuStoneProbe attackProbe(*this, attack, attacker);
+	if (!hasFourOrHigherThreat(defender, b4Square))
+		return false;
+	return defender != P1 || !isForbidden(b4Square);
+}
+
+Square Position::findRenjuWhiteZugzwangWin() const {
+	if (rule_ != Rule::Renju || _side_to_move != P2)
+		return Square::NONE;
+	const int remaining = _gameSize * _gameSize - _cntMove;
+	if (remaining < 2 || _st[_cntMove].cntT[Forbid][P1] < remaining - 1)
+		return Square::NONE;
+	for (int x = 0; x < _gameSize; ++x) {
+		for (int y = 0; y < _gameSize; ++y) {
+			Square sq(x, y);
+			if (content[sq] != Empty)
+				continue;
+			RenjuStoneProbe probe(*this, sq, P2);
+			bool blackHasLegal = false;
+			for (int bx = 0; bx < _gameSize && !blackHasLegal; ++bx) {
+				for (int by = 0; by < _gameSize; ++by) {
+					Square bsq(bx, by);
+					if (content[bsq] == Empty && !isForbidden(bsq)) {
+						blackHasLegal = true;
+						break;
+					}
+				}
+			}
+			if (!blackHasLegal)
+				return sq;
+		}
+	}
+	return Square::NONE;
 }
 
 void Position::apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask) {

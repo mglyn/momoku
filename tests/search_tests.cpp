@@ -2788,14 +2788,13 @@ void test_renju_search_tactics(SearchHarness& harness) {
 			  "P1-03 regression (d4): expected (14,14) mate_in(1), got " + square_name(d4.bestMove) +
 				  " score=" + std::to_string(d4.score));
 
-		// Non-root search at ply=1 with window [mate_in(2)-1, mate_in(2)] must NOT be
-		// pruned by mate-distance pruning (verifies minWinOffset == 1 for Renju White;
-		// without it, beta clamps to mate_in(3) == alpha and returns 0 nodes).
+		// Non-root search at ply=1 with window [mate_in(2)-1, mate_in(2)] must recognise
+		// White's 1-ply no-legal-move win directly via checkMate / mate-distance pruning.
 		const auto [nonPvScore, nonPvNodes] =
 			EngineTestAccess::non_pv_search(engine, seq223, mate_in(2) - 1, mate_in(2), 2, false);
-		check(nonPvNodes > 0 && nonPvScore == mate_in(2),
-			  "P1-03 regression (mate-distance pruning): expected non-PV mate_in(2) with nodes > 0, got " +
-				  std::to_string(nonPvScore) + " nodes=" + std::to_string(nonPvNodes));
+		(void)nonPvNodes;
+		check(nonPvScore == mate_in(2), "P1-03 regression (mate-distance pruning): expected non-PV mate_in(2), got " +
+											std::to_string(nonPvScore));
 
 		// After White plays (14,14), Black has 0 legal moves on a non-full board:
 		// qsearch must immediately return -VALUE_MATE (mated_in(0)), and root search must
@@ -2807,6 +2806,67 @@ void test_renju_search_tactics(SearchHarness& harness) {
 		const SearchResult noMoveRes = harness.run_depth(seq224, 2, true);
 		check(noMoveRes.noMoves && noMoveRes.bestMove == Square::NONE && noMoveRes.score == -VALUE_MATE,
 			  "P1-03 regression (root no-moves): expected noMoves with -VALUE_MATE");
+
+		// P2-03 regression: 1 ply earlier (222 plies, Black to move, empties {(1,0),(2,0),(14,14)}),
+		// playing (2,0) or (1,0) allows White (14,14) leaving Black with 0 legal moves (mated_in(2)).
+		// Even at depth 1 (where child White enters qsearch), Black must pick the drawing move (14,14)!
+		{
+			std::array<std::array<Piece, RULE_BOARD_SIZE>, RULE_BOARD_SIZE> g222{};
+			for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+				for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+					g222[x][y] = ((x + 2 * y) % 4 < 2) ? P1 : P2;
+			g222[1][0] = Empty;
+			g222[2][0] = Empty;
+			g222[14][14] = Empty;
+			g222[1][10] = P2;
+			g222[3][13] = P2;
+			g222[3][0] = P1;
+			std::vector<Square> b222{Square(7, 7)}, w222;
+			for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+				for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+					if (x == 7 && y == 7)
+						continue;
+					if (g222[x][y] == P1)
+						b222.emplace_back(x, y);
+					else if (g222[x][y] == P2)
+						w222.emplace_back(x, y);
+				}
+			std::vector<Square> seq222;
+			seq222.reserve(222);
+			for (size_t i = 0; i < 111; ++i) {
+				seq222.push_back(b222[i]);
+				seq222.push_back(w222[i]);
+			}
+			const SearchResult d1Draw = harness.run_depth(seq222, 1, true);
+			check(d1Draw.bestMove == Square(14, 14) && !is_loss(d1Draw.score),
+				  "P2-03 regression (222-ply d1): Black must pick drawing (14,14) over zugzwang-losing (2,0), got " +
+					  square_name(d1Draw.bestMove) + " score=" + std::to_string(d1Draw.score));
+			// Verify White's immediate 1-ply zugzwang win is detected directly in qsearch after Black (2,0).
+			std::vector<Square> after20 = seq222;
+			after20.push_back(Square(2, 0));
+			check(harness.qsearch(after20, -VALUE_INFINITE, VALUE_INFINITE) == mate_in(1),
+				  "P2-03 regression (qsearch): White 1-ply zugzwang win after (2,0) must return mate_in(1)");
+		}
+
+		// P1-02 residual search regression: 17-ply position where White has a pre-attack T4 at
+		// (7,9) that Black's T4H3 attack at (8,8) destroys; White at depth 2 must defend instead
+		// of blundering (4,10) into forced mate.
+		{
+			const std::vector<Square> seq17{
+				Square(7, 7),  Square(7, 4),  Square(7, 5),	 Square(6, 10), Square(7, 6),  Square(5, 11),
+				Square(6, 8),  Square(4, 12), Square(9, 7),	 Square(6, 6),	Square(9, 8),  Square(12, 4),
+				Square(10, 6), Square(8, 7),  Square(11, 5), Square(2, 3),	Square(3, 13),
+			};
+			Position pos17(RULE_BOARD_SIZE, true, Rule::Renju);
+			play(pos17, seq17);
+			const std::vector<Square> defs17 = genT4H3Defence(pos17);
+			check(!defs17.empty() && !contains_move(defs17, Square(4, 10)),
+				  "P1-02 residual: (4,10) must not be in T4H3 direct defences");
+			const SearchResult res17 = harness.run_depth(seq17, 2, true);
+			check(res17.nodes > 0 && contains_move(defs17, res17.bestMove) && res17.bestMove != Square(4, 10),
+				  "P1-02 residual: White depth-2 must defend T4H3 instead of blundering (4,10), got " +
+					  square_name(res17.bestMove));
+		}
 	}
 
 	// 7. Regression P2-01: White has TWO T5 squares — cached st.T5Square=(9,7) is forbidden

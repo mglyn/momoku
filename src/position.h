@@ -246,10 +246,18 @@ class Position {
 	}
 	// Validate that a Renju Black T4H3 square `attack` produces a genuine (non-forbidden)
 	// open-four follow-up along `f3Dir` after simulating White's forced reply at `b4Square`
-	// (when non-NONE), and collect up to two opposite-side extra defence squares when one
-	// end of `defenceMask` is forbidden for Black.
+	// (when non-NONE), report via `neutralizedByCounterFour` whether White's forced reply
+	// still creates an immediate counter-T5 AFTER Black places `attack`, and collect up to
+	// two opposite-side extra defence squares when one end of `defenceMask` is forbidden.
 	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[2],
-								int& extraCount) const;
+								int& extraCount, bool& neutralizedByCounterFour) const;
+	// True iff under Rule::Renju, after `attacker` plays `attack`, the defender (~attacker)
+	// can still legally reply at `b4Square` with a four-or-higher counter-threat.
+	bool renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Square b4Square) const;
+	// If under Rule::Renju it is White's turn and some single move leaves Black with zero
+	// legal moves on a non-full board (immediate mate_in(ply + 1)), return that winning
+	// square; otherwise return Square::NONE.
+	Square findRenjuWhiteZugzwangWin() const;
 	void make_move(Square sq);
 	void undo();
 	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);

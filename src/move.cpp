@@ -215,26 +215,31 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 				}
 			}
 
-			// In Renju, verify that a Black T4H3 actually produces a legal (non-forbidden)
-			// open-four follow-up along `f3Dir` after simulating White's forced block at
-			// `b4Squares[0]`, and collect any opposite-side extra defence squares opened
-			// by a forbidden point on the F3 line.
+			// In Renju, evaluate both counter-four neutralization and Black T4H3 validity
+			// on the post-attack board (the attack stone can destroy a pre-existing
+			// counter-four or alter Black's forbidden status at `b4Square`).
 			Square renjuExtraDefences[2]{};
 			int renjuExtraCount = 0;
-			if (pos.rule() == Rule::Renju && opponent == P1) {
-				if (f3Dir < 0)
-					continue;
+			if (pos.rule() == Rule::Renju) {
 				const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
-				const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
-				if (!pos.validateRenjuBlackT4H3(attack, b4Square, f3Dir, f3Mask, renjuExtraDefences, renjuExtraCount))
+				if (opponent == P1) {
+					if (f3Dir < 0)
+						continue;
+					const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
+					bool neutralizedByCounterFour = false;
+					if (!pos.validateRenjuBlackT4H3(attack, b4Square, f3Dir, f3Mask, renjuExtraDefences,
+													renjuExtraCount, neutralizedByCounterFour) ||
+						neutralizedByCounterFour)
+						continue;
+				} else if (b4Square != Square::NONE && pos.renjuCounterFourNeutralizesT4H3(P2, attack, b4Square)) {
 					continue;
-			}
-
-			// If we already hold >= T4 at the opponent's unique five-completing
-			// square, our forced reply counters with a T5 on tempo, neutralizing
-			// this T4H3 without requiring direct defence.
-			if (b4Count == 1 && pos.hasFourOrHigherThreat(us, b4Squares[0]) && pos.isLegalMove(b4Squares[0]))
+				}
+			} else if (b4Count == 1 && pos.hasFourOrHigherThreat(us, b4Squares[0]) && pos.isLegalMove(b4Squares[0])) {
+				// If we already hold >= T4 at the opponent's unique five-completing
+				// square, our forced reply counters with a T5 on tempo, neutralizing
+				// this T4H3 without requiring direct defence.
 				continue;
+			}
 
 			hasUnneutralizedT4H3 = true;
 
@@ -546,7 +551,7 @@ bool MovePicker::tryExpandWide() {
 		for (int x = 0; x < sz; ++x) {
 			for (int y = 0; y < sz; ++y) {
 				const Square sq(x, y);
-				if (pos[sq] == Empty && sq != ttMove && !pos.isForbidden(sq)) {
+				if (pos[sq] == Empty && sq != ttMove && !pos.cand(sq) && !pos.isForbidden(sq)) {
 					if (useNnue)
 						pushUnscoredMove(sq);
 					else
