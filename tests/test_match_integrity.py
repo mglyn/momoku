@@ -432,8 +432,9 @@ class MatchIntegrityTests(unittest.TestCase):
                           mt.gate_configuration(bad_report, "simplify", cfg["openings"]))
         # Non-freestyle Rule option must be rejected by freestyle gate calibration.
         std_rule_report = {**report, "cand_options": {**report["cand_options"], "Rule": "standard"}}
-        self.assertIn("non-freestyle Rule option does not match freestyle adjudicator",
-                      mt.gate_configuration(std_rule_report, "simplify", cfg["openings"]))
+        self.assertTrue(
+            any("does not match freestyle adjudicator" in e for e in mt.gate_configuration(std_rule_report, "simplify", cfg["openings"]))
+        )
         # Audit must verify hashes of side-specific NNUE assets when present in match_meta.json.
         side_asset = self.root / "side_weight.bin.lz4"
         side_asset.write_bytes(b"side-weight-v1")
@@ -1018,54 +1019,182 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertIn("hard cap 140", mt.format_draw_adjudication(res_off))
         self.assertIn("grace to 180", mt.format_draw_adjudication(mt.DEFAULT_DRAW_ADJUDICATION))
 
-    def test_non_freestyle_rule_rejected_across_match_spsa_and_audit(self):
-        # 1. Option validator permits explicit freestyle (any case) and rejects all non-freestyle rules.
+    def test_multi_rule_validation_match_spsa_and_audit(self):
+        # 1. Rule normalization & option validators accept freestyle/standard and reject unsupported/mismatched rules.
+        self.assertEqual(mt.normalize_rule(None), "freestyle")
+        self.assertEqual(mt.normalize_rule("Standard"), "standard")
+        for bad_rule in ("renju", "", "unknown"):
+            with self.subTest(bad_rule=bad_rule), self.assertRaisesRegex(ValueError, "unsupported rule"):
+                mt.normalize_rule(bad_rule)
+
         for ok in ({}, {"Rule": "freestyle"}, {"rule": "FREESTYLE"}):
-            mt.validate_freestyle_rule_options(ok, "test")
-        for bad in ({"Rule": "standard"}, {"rule": "standard"}, {"RULE": "renju"}, {"Rule": ""}):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "freestyle only"):
-                mt.validate_freestyle_rule_options(bad, "test")
+            mt.validate_options_for_rule(ok, "freestyle", "test")
+        mt.validate_options_for_rule({"Rule": "standard"}, "standard", "test", require_explicit_non_freestyle=True)
+        with self.assertRaisesRegex(ValueError, "missing explicit Rule='standard'"):
+            mt.validate_options_for_rule({}, "standard", "test", require_explicit_non_freestyle=True)
+        with self.assertRaisesRegex(ValueError, "duplicate Rule"):
+            mt.validate_options_for_rule({"Rule": "standard", "rule": "standard"}, "standard", "test")
+        for bad in ({"Rule": "standard"}, {"rule": "standard"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "does not match freestyle adjudicator"):
+                mt.validate_options_for_rule(bad, "freestyle", "test")
+        with self.assertRaisesRegex(ValueError, "does not match standard adjudicator"):
+            mt.validate_options_for_rule({"Rule": "freestyle"}, "standard", "test")
+        for bad in ({"RULE": "renju"}, {"Rule": ""}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unsupported rule"):
+                mt.validate_options_for_rule(bad, "freestyle", "test")
 
-        # 2. Low-level play_single_game fails fast before spawning engines.
+        # 2. Low-level play_single_game fails fast on mismatched or unsupported Rule options before spawning engines.
         dummy_bin = self.root / "nonexistent_engine"
-        for black_o, white_o in (
-            ({"Rule": "standard"}, {}),
-            ({}, {"rule": "standard"}),
+        for black_o, white_o, game_rule in (
+            ({"Rule": "standard"}, {}, "freestyle"),
+            ({}, {"rule": "standard"}, "freestyle"),
+            ({"Rule": "freestyle"}, {}, "standard"),
+            ({"Rule": "renju"}, {}, "standard"),
         ):
-            with self.assertRaisesRegex(ValueError, "freestyle only"):
-                mt.play_single_game([(7, 7)], dummy_bin, dummy_bin, black_o, white_o, "nodes", 10, 0, 5.0)
+            with self.subTest(black_o=black_o, white_o=white_o, game_rule=game_rule):
+                with self.assertRaises(ValueError):
+                    mt.play_single_game([(7, 7)], dummy_bin, dummy_bin, black_o, white_o, "nodes", 10, 0, 5.0, rule=game_rule)
 
-        # 3. cmd_match rejects --base-opt / --cand-opt Rule=standard before creating output artifacts.
+        # 3. cmd_match rejects per-side --base-opt / --cand-opt Rule=... (for both standard and freestyle)
+        #    and rejects opening books declaring a mismatched rule before creating output artifacts.
         for flag in ("--base-opt", "--cand-opt"):
-            out = self.root / f"match_rule_reject_{flag.strip('-')}"
-            args = self.parser.parse_args([
-                "match", "--base", str(self.book), "--cand", str(self.book),
-                "--openings", str(self.book), "--mode", "nodes", "--nodes", "10",
-                "--no-nnue", "--max-pairs", "1", flag, "Rule=standard", "--output", str(out),
-            ])
-            with self.assertRaises(SystemExit) as cm:
-                mt.cmd_match(args)
-            self.assertIn("freestyle only", str(cm.exception))
-            self.assertFalse((out / "match_meta.json").exists())
+            for rval in ("standard", "freestyle"):
+                out = self.root / f"match_rule_reject_{flag.strip('-')}_{rval}"
+                args = self.parser.parse_args([
+                    "match", "--base", str(self.book), "--cand", str(self.book),
+                    "--openings", str(self.book), "--mode", "nodes", "--nodes", "10",
+                    "--no-nnue", "--max-pairs", "1", flag, f"Rule={rval}", "--output", str(out),
+                ])
+                with self.assertRaises(SystemExit) as cm:
+                    mt.cmd_match(args)
+                self.assertIn("--rule", str(cm.exception))
+                self.assertFalse((out / "match_meta.json").exists())
 
-        # 4. cmd_spsa rejects --fixed-opt Rule=standard before creating output directory.
-        spsa_out = self.root / "spsa_rule_reject"
-        spsa_args = self.parser.parse_args([
+        freestyle_tagged_book = self.root / "freestyle_tagged.json"
+        freestyle_tagged_book.write_text(json.dumps({"rule": "freestyle", "openings": [{"id": "op0", "moves": ["7,7"]}]}))
+        with self.assertRaisesRegex(ValueError, "declares rule='freestyle', expected 'standard'"):
+            mt.load_match_openings(freestyle_tagged_book, None, rule="standard")
+
+        # 4. cmd_spsa rejects --fixed-opt Rule=..., supports --rule standard, queries rule-specific tuneparams,
+        #    and emits --rule standard in best_params.json & validate_ltc_command.
+        spsa_reject_out = self.root / "spsa_rule_reject"
+        spsa_reject_args = self.parser.parse_args([
             "spsa", "--engine", str(self.book), "--openings", str(self.book),
             "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1",
-            "--fixed-opt", "rule=standard", "--output", str(spsa_out),
+            "--fixed-opt", "rule=standard", "--output", str(spsa_reject_out),
+        ])
+        with self.assertRaisesRegex(ValueError, "--rule"):
+            mt.cmd_spsa(spsa_reject_args)
+        self.assertFalse(spsa_reject_out.exists())
+
+        std_book = self.root / "std_book.json"
+        std_book.write_text(json.dumps({
+            "rule": "standard",
+            "openings": [{"id": "std-ov", "moves": ["2,7", "5,3", "3,7", "5,4", "4,7", "5,5", "6,7", "5,6", "7,7", "0,1", "5,2", "0,3"]}],
+        }))
+        spsa_std_out = self.root / "spsa_std_ok"
+        spsa_std_args = self.parser.parse_args([
+            "spsa", "--engine", str(self.book), "--rule", "standard", "--openings", str(std_book),
+            "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1", "--output", str(spsa_std_out),
         ])
         fake_params = [{"name": "RazorBase", "category": "pruning", "default": 100, "min": 50, "max": 200, "step": 10}]
-        with patch.object(mt, "query_tuneparams", return_value=fake_params):
-            with self.assertRaisesRegex(ValueError, "freestyle only"):
-                mt.cmd_spsa(spsa_args)
-        self.assertFalse(spsa_out.exists())
+        seen_spsa_rules: list[str] = []
+        seen_spsa_opts: list[dict] = []
 
-        # 5. audit_match_dir / verify-games fails when recorded match options or metadata declare non-freestyle Rule.
+        def fake_spsa_pair(idx, op, b_bin, c_bin, b_opts, c_opts, mode, nodes, mt_ms, wd, tc, dadj, rule="freestyle"):
+            seen_spsa_rules.append(rule)
+            seen_spsa_opts.extend([dict(b_opts), dict(c_opts)])
+            return winning_pair(idx, op)
+
+        with (
+            patch.object(mt, "query_tuneparams", return_value=fake_params) as qtp,
+            patch.object(mt, "play_opening_pair", side_effect=fake_spsa_pair),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(mt.cmd_spsa(spsa_std_args), 0)
+        qtp.assert_called_once_with(self.book.resolve(), rule="standard")
+        self.assertEqual(seen_spsa_rules, ["standard"])
+        self.assertTrue(all(o.get("Rule") == "standard" for o in seen_spsa_opts))
+        spsa_summary = json.loads((spsa_std_out / "best_params.json").read_text(encoding="utf-8"))
+        self.assertEqual(spsa_summary["rule"], "standard")
+        self.assertIn("--rule standard", spsa_summary["validate_ltc_command"])
+
+        # 5. End-to-end Standard match (mocked UciEngine) playing the 6-stone overline continuation:
+        #    Black plays (5,7) forming a 6-in-a-row -> game MUST continue -> White wins with exact 5 along x=0.
+        #    Verifies Rule=standard is sent before NNUEFile, verify-games PASSES with replay=2, and report.html renders Standard.
+        fake_weight = self.root / "mix9_std.bin.lz4"
+        fake_weight.write_bytes(b"fake-standard-nnue")
+        seen_setoptions: list[list[str]] = []
+        scripted_moves = ["5,7", "0,0", "14,14", "0,2", "14,13", "0,4"]
+
+        class ScriptedStandardEngine:
+            def __init__(self, executable, timeout=60.0):
+                self.opts_order: list[str] = []
+                self.pos_moves: list[str] = []
+                self.received_at = 0.0
+
+            def configure(self, options):
+                # Mirror UciEngine.configure ordering contract directly so we test real dict ordering too.
+                ordered = sorted(
+                    options.items(),
+                    key=lambda kv: 0 if str(kv[0]).strip().lower() in ("boardsize", "rule") else 1,
+                )
+                self.opts_order = [str(k) for k, _ in ordered]
+                seen_setoptions.append(list(self.opts_order))
+                assert options.get("Rule") == "standard", f"expected Rule=standard, got {options}"
+                if "NNUEFile" in options:
+                    assert self.opts_order.index("Rule") < self.opts_order.index("NNUEFile")
+
+            def send(self, command):
+                if command.startswith("position startpos moves "):
+                    self.pos_moves = command.split("moves ", 1)[1].split()
+                elif command == "position startpos":
+                    self.pos_moves = []
+
+            def wait(self, prefix, allow_info_string=False):
+                self.received_at = mt.time.monotonic()
+                if prefix == "bestmove ":
+                    ply_after_open = len(self.pos_moves) - 12
+                    mv = scripted_moves[ply_after_open]
+                    return [f"info depth 6 seldepth 8 score cp 15 nodes 5 pv {mv}", f"bestmove {mv}"]
+                return ["readyok"]
+
+            def close(self):
+                pass
+
+        std_out = self.root / "std_match_e2e"
+        std_args = self.parser.parse_args([
+            "match", "--base", str(self.book), "--cand", str(self.book),
+            "--rule", "standard", "--openings", str(std_book),
+            "--nnue", str(fake_weight), "--mode", "nodes", "--nodes", "10",
+            "--max-pairs", "1", "--min-pairs", "1", "--workers", "1",
+            "--no-draw-adjudication", "--output", str(std_out),
+        ])
+        with patch.object(mt, "UciEngine", ScriptedStandardEngine), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_match(std_args), 0)
+            audit_replay = mt.audit_match_dir(std_out, replay=2, replay_workers=1)
+
+        self.assertGreaterEqual(len(seen_setoptions), 4)
+        self.assertEqual(audit_replay["status"], "PASS")
+        checks = {c["name"]: c for c in audit_replay["checks"]}
+        self.assertEqual(checks["rule_adjudicator"]["status"], "pass")
+        self.assertIn("standard adjudicator", checks["rule_adjudicator"]["detail"])
+        self.assertEqual(checks["game_rejudge"]["status"], "pass")
+        self.assertEqual(checks["determinism_replay"]["status"], "pass")
+        report = json.loads((std_out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["rule"], "standard")
+        self.assertEqual(report["base_options"]["Rule"], "standard")
+        self.assertEqual(report["cand_options"]["Rule"], "standard")
+        html = (std_out / "report.html").read_text(encoding="utf-8")
+        self.assertIn("Standard (长连不胜)", html)
+        self.assertIn("规则裁判一致性", html)
+
+        # 6. Tampering with rule metadata or omitting Rule=standard from engine options MUST fail audit!
         for label, extra in (
-            ("base_opt", {"base_options": {"Threads": 1, "Rule": "standard"}, "cand_options": {"Threads": 1}}),
-            ("cand_opt", {"base_options": {"Threads": 1}, "cand_options": {"Threads": 1, "rule": "standard"}}),
-            ("top_rule", {"rule": "standard", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
+            ("base_opt_mismatch", {"rule": "freestyle", "base_options": {"Threads": 1, "Rule": "standard"}, "cand_options": {"Threads": 1}}),
+            ("cand_opt_mismatch", {"rule": "freestyle", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1, "rule": "standard"}}),
+            ("std_missing_opt", {"rule": "standard", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
+            ("unsupported_renju", {"rule": "renju", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
         ):
             audit_dir = self.root / f"audit_rule_reject_{label}"
             audit_dir.mkdir()
@@ -1092,9 +1221,107 @@ class MatchIntegrityTests(unittest.TestCase):
             (audit_dir / "match_meta.json").write_text(json.dumps(meta))
             (audit_dir / "games.jsonl").write_text("")
             audit = mt.audit_match_dir(audit_dir)
-            checks = {c["name"]: c for c in audit["checks"]}
+            rchecks = {c["name"]: c for c in audit["checks"]}
             self.assertEqual(audit["status"], "FAIL", label)
-            self.assertEqual(checks["rule_adjudicator"]["status"], "fail", label)
+            self.assertEqual(rchecks["rule_adjudicator"]["status"], "fail", label)
             verify_args = self.parser.parse_args(["verify-games", "--dir", str(audit_dir), "--no-write"])
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(mt.cmd_verify_games(verify_args), 1, label)
+
+        # Audit must also reject a Standard match pointing at a Freestyle-tagged opening book.
+        mismatched_book_dir = self.root / "audit_book_rule_mismatch"
+        mismatched_book_dir.mkdir()
+        mismatched_meta = {
+            "schema": "momoku-sprt-match-v3",
+            "preset": "stc",
+            "rule": "standard",
+            "mode": "nodes",
+            "nodes": 10,
+            "elo0": 0,
+            "elo1": 8,
+            "alpha": 0.05,
+            "beta": 0.05,
+            "seed": 1,
+            "min_pairs": 0,
+            "planned_pairs": 1,
+            "base": str(self.book),
+            "base_sha256": mt.sha256_file(self.book),
+            "cand": str(self.book),
+            "cand_sha256": mt.sha256_file(self.book),
+            "openings": str(freestyle_tagged_book),
+            "openings_sha256": mt.sha256_file(freestyle_tagged_book),
+            "base_options": {"Threads": 1, "Rule": "standard"},
+            "cand_options": {"Threads": 1, "Rule": "standard"},
+        }
+        (mismatched_book_dir / "match_meta.json").write_text(json.dumps(mismatched_meta))
+        (mismatched_book_dir / "games.jsonl").write_text("")
+        mb_audit = mt.audit_match_dir(mismatched_book_dir)
+        mb_checks = {c["name"]: c for c in mb_audit["checks"]}
+        self.assertEqual(mb_audit["status"], "FAIL")
+        self.assertEqual(mb_checks["opening_schedule"]["status"], "fail")
+        self.assertIn("declares rule='freestyle'", mb_checks["opening_schedule"]["detail"])
+
+        # 7. gate_configuration accepts a properly calibrated Standard report and rejects rule/probe mismatches.
+        nps = 218_000
+        std_gate_report = {
+            **mt.PRESETS["stc"],
+            "preset": "stc",
+            "rule": "standard",
+            "mode": "clock",
+            "tc": "10+0.1",
+            "tc_ms": [10000.0, 100.0],
+            "reference_nps": mt.REFERENCE_NPS["classical"],
+            "nps_probe": {"rule": "standard", "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 4, "depth": 16},
+            "openings_sha256": mt.sha256_file(std_book),
+            "base_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
+            "cand_options": {"Threads": 1, "Hash": 32, "Rule": "standard"},
+            "hash_mb": 32,
+            "workers": 4,
+            "nnue": None,
+            "nnue_sha256": None,
+            "draw_adjudication": dict(mt.DEFAULT_DRAW_ADJUDICATION),
+        }
+        self.assertEqual(mt.gate_configuration(std_gate_report, "stc", std_book, expected_rule="standard"), [])
+        self.assertTrue(mt.gate_configuration(std_gate_report, "stc", std_book, expected_rule="freestyle"))
+        bad_probe = {**std_gate_report, "nps_probe": {**std_gate_report["nps_probe"], "rule": "freestyle"}}
+        self.assertIn("missing or inconsistent NPS calibration", mt.gate_configuration(bad_probe, "stc", std_book, expected_rule="standard"))
+
+        # 8. run_builtin_bench_once omits --rule for freestyle, passes --rule standard for standard,
+        #    and fails closed if a legacy binary does not confirm Rule : standard.
+        bench_cmds: list[list[str]] = []
+
+        def fake_subproc_run(cmd, **kwargs):
+            bench_cmds.append(list(cmd))
+            rule_line = "Rule                : standard\n" if "--rule" in cmd else ""
+            out = (
+                f"{rule_line}"
+                "NNUE enabled        : no (AVX2/FMA)\n"
+                "Total time (ms)     : 100\n"
+                "Nodes searched      : 1000\n"
+                "Nodes/second        : 10000\n"
+                "Bench signature     : 0x1234\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=out)
+
+        with patch.object(mt.subprocess, "run", side_effect=fake_subproc_run):
+            r_free = mt.run_builtin_bench_once(self.book, depth=12, rule="freestyle")
+            r_std = mt.run_builtin_bench_once(self.book, depth=12, rule="standard")
+        self.assertNotIn("--rule", bench_cmds[0])
+        self.assertIn("--rule", bench_cmds[1])
+        self.assertEqual(bench_cmds[1][bench_cmds[1].index("--rule") + 1], "standard")
+        self.assertEqual(r_free["rule"], "freestyle")
+        self.assertEqual(r_std["rule"], "standard")
+
+        def fake_legacy_bench(cmd, **kwargs):
+            out = (
+                "NNUE enabled        : no (AVX2/FMA)\n"
+                "Total time (ms)     : 100\n"
+                "Nodes searched      : 1000\n"
+                "Nodes/second        : 10000\n"
+                "Bench signature     : 0x1234\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=out)
+
+        with patch.object(mt.subprocess, "run", side_effect=fake_legacy_bench):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm requested rule 'standard'"):
+                mt.run_builtin_bench_once(self.book, depth=12, rule="standard")

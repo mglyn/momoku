@@ -3641,6 +3641,288 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertIsNotNone(legacy_ok["job"])
         self.assertEqual(legacy_ok["job"]["job_id"], legacy_job["job_id"])
 
+    def test_standard_rule_sprt_tournament_capability_gating_and_multi_nnue(self) -> None:
+        # 1. Unsupported rule is rejected with HTTP 400 on both SPRT and tournament creation.
+        for kind, extra in (
+            ("sprt", {"base_ref": COMMIT_A, "cand_ref": COMMIT_B}),
+            (
+                "tournament",
+                {"participants": [{"label": "a", "ref": COMMIT_A}, {"label": "b", "ref": COMMIT_B}], "pairs_per_matchup": 1},
+            ),
+        ):
+            with self.assertRaises(mc.HTTPClientError) as cm:
+                mc.http_json(
+                    self.url,
+                    "/api/jobs",
+                    "POST",
+                    {
+                        "kind": kind,
+                        "rule": "renju",
+                        "mode": "movetime",
+                        "openings": str(self.book),
+                        "max_pairs": 2,
+                        "no_nnue": True,
+                        **extra,
+                    },
+                    token=self.token,
+                )
+            self.assertEqual(cm.exception.status_code, 400)
+
+        # 2. Standard opening book with a 6-stone overline is legal under Standard, rejected under Freestyle.
+        std_book = self.tmp_path / "std_overline_book.json"
+        std_book.write_text(
+            json.dumps(
+                {
+                    "rule": "standard",
+                    "openings": [
+                        {
+                            "id": "std-ov-0",
+                            "moves": [
+                                "2,7", "5,3", "3,7", "5,4", "4,7", "5,5",
+                                "6,7", "5,6", "7,7", "0,1", "5,7", "0,3",
+                            ],
+                        },
+                        {"id": "std-ov-1", "moves": ["7,7", "8,8", "6,7"]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            self.store.create_sprt_job(
+                {
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "rule": "freestyle",
+                    "mode": "movetime",
+                    "openings": str(std_book),
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+
+        # 3. Create Standard SPRT + Standard tournament + Freestyle NNUE SPRT jobs.
+        w_dir = self.tmp_path / "multi_weights"
+        w_dir.mkdir()
+        w_free = w_dir / "mix9_freestyle.bin.lz4"
+        w_std = w_dir / "mix9_standard.bin.lz4"
+        w_free.write_bytes(b"freestyle-nnue-bytes")
+        w_std.write_bytes(b"standard-nnue-bytes")
+        sha_free = mt.sha256_file(w_free).lower()
+        sha_std = mt.sha256_file(w_std).lower()
+
+        std_sprt = self.store.create_sprt_job(
+            {
+                "job_id": "sprt-std-nnue",
+                "name": "Standard NNUE SPRT",
+                "rule": "standard",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(std_book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+                "no_nnue": False,
+                "nnue_sha256": sha_std,
+                "no_draw_adjudication": True,
+            }
+        )
+        self.assertEqual(std_sprt["rule"], "standard")
+
+        std_tour = self.store.create_tournament_job(
+            {
+                "job_id": "tour-std-cls",
+                "name": "Standard Tour",
+                "rule": "standard",
+                "participants": [{"label": "A", "ref": COMMIT_A}, {"label": "B", "ref": COMMIT_B}],
+                "pairs_per_matchup": 1,
+                "mode": "movetime",
+                "openings": str(std_book),
+                "no_nnue": True,
+                "no_draw_adjudication": True,
+            }
+        )
+        self.assertEqual(std_tour["rule"], "standard")
+
+        # Overview & detail expose rule='standard'.
+        ov = self.store.get_overview()
+        by_id = {j["job_id"]: j for j in ov["jobs"]}
+        self.assertEqual(by_id["sprt-std-nnue"]["rule"], "standard")
+        self.assertEqual(by_id["tour-std-cls"]["rule"], "standard")
+        self.assertEqual(self.store.get_job_detail("sprt-std-nnue")["rule"], "standard")
+
+        # 4. Pre-upgrade HTTP worker (omits capabilities OR only sends ["draw_grace"]) MUST NOT claim Standard jobs!
+        for caps in (None, ["draw_grace"]):
+            payload: dict[str, object] = {
+                "worker_id": "w-old",
+                "max_tasks": 1,
+                "max_threads": 1,
+                "has_nnue": True,
+                "nnue_sha256": sha_std,
+            }
+            if caps is not None:
+                payload["capabilities"] = caps
+            claim = mc.http_json(self.url, "/api/tasks/claim", "POST", payload, token=self.token)
+            self.assertIsNone(claim["job"], f"old worker with caps={caps} should not claim Standard job")
+
+        # 5. submit_results fails closed if a Standard job result omits rule or reports rule='freestyle'.
+        cl_chk = self.store.claim_tasks(
+            "w-rule-chk",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256s=[sha_free, sha_std],
+            worker_capabilities=list(mc.WORKER_CAPABILITIES),
+        )
+        self.assertEqual(cl_chk["job"]["job_id"], "sprt-std-nnue")
+        t_chk = cl_chk["tasks"][0]
+        for bad_rule in (None, "freestyle", "renju"):
+            rec = make_git_result(
+                t_chk["task_idx"],
+                t_chk["lease_epoch"],
+                base_nnue_mode="nnue",
+                base_nnue_sha256=sha_std,
+                cand_nnue_mode="nnue",
+                cand_nnue_sha256=sha_std,
+            )
+            if bad_rule is not None:
+                rec["rule"] = bad_rule
+            with self.assertRaises(ValueError):
+                self.store.submit_results("w-rule-chk", "sprt-std-nnue", [rec])
+        self.store.release_tasks("w-rule-chk", "sprt-std-nnue", [[t_chk["task_idx"], t_chk["lease_epoch"]]])
+
+        # 6. Queue a Freestyle NNUE job too; a single multi-weight worker (--nnue-dir) completes BOTH
+        #    Freestyle NNUE, Standard NNUE (clock), and Standard Classical tournament without restart!
+        free_sprt = self.store.create_sprt_job(
+            {
+                "job_id": "sprt-free-nnue",
+                "name": "Freestyle NNUE SPRT",
+                "rule": "freestyle",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(self.book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+                "no_nnue": False,
+                "nnue_sha256": sha_free,
+                "no_draw_adjudication": True,
+            }
+        )
+        self.assertEqual(free_sprt["rule"], "freestyle")
+
+        fake_bin = self.tmp_path / "fake_engine_multi"
+        fake_bin.write_bytes(b"fake-engine-binary")
+        fake_bin_sha = mt.sha256_file(fake_bin)
+
+        w_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-multi-rule",
+                "--repo", str(mc.REPO_ROOT),
+                "--work-dir", str(self.tmp_path / "work_multi_rule"),
+                "--nnue-dir", str(w_dir),
+                "--max-threads", "1",
+                "--slots", "1",
+                "--poll", "0.05",
+                "--max-loops", "5",
+            ]
+        )
+        worker = mc.ClusterWorker(w_args)
+        self.assertEqual(set(worker.nnue_by_sha.keys()), {sha_free, sha_std})
+
+        seen_probes: list[tuple[Path | None, str]] = []
+        seen_plays: list[tuple[str, list[str], dict[str, object], dict[str, object]]] = []
+
+        def fake_resolve(ref, commit=None, label="", *, engine_kind="git", allowed_sha256=None):
+            return fake_bin, fake_bin_sha, f"git:{commit}"
+
+        def spy_probe(bin_path: Path, nnue_path: Path | None, concurrency: int = 1, depth: int = 16, rule: str = "freestyle"):
+            seen_probes.append((nnue_path.resolve() if nnue_path else None, rule))
+            return {"median_nps": 300000, "nnue_info": "yes (AVX2/FMA)"}
+
+        def spy_play(*, pair_idx, opening, base_bin, cand_bin, base_opts, cand_opts, rule="freestyle", **kwargs):
+            seen_plays.append((rule, list(base_opts.keys()), dict(base_opts), dict(cand_opts)))
+            g_win = {
+                "winner": "black",
+                "end": "five",
+                "forfeit": None,
+                "plies": 15,
+                "opening_plies": len(opening["moves"]),
+                "moves": list(opening["moves"]) + ["0,0"],
+                "search": [{"depth": 10, "nodes": 500, "ms": 2.0, "score": 10, "bound": None, "pv": ["0,0"]}],
+            }
+            return {
+                "pair_idx": pair_idx,
+                "opening_id": opening["id"],
+                "opening_moves": opening["moves"],
+                "pair_bin": 2,
+                "cand_wins": 1,
+                "draws": 0,
+                "cand_losses": 1,
+                "game_cand_black": g_win,
+                "game_cand_white": g_win,
+            }
+
+        orig_probe = mt.measure_concurrent_nps
+        orig_play = mt.play_opening_pair
+        mt.measure_concurrent_nps = spy_probe  # type: ignore[assignment]
+        mt.play_opening_pair = spy_play  # type: ignore[assignment]
+        worker.engine_mgr.resolve = fake_resolve  # type: ignore[method-assign]
+        try:
+            worker.run()
+        finally:
+            mt.measure_concurrent_nps = orig_probe  # type: ignore[assignment]
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # All 3 jobs completed cleanly by the same worker!
+        self.assertEqual(self.store.get_job_detail("sprt-std-nnue")["status"], "INCONCLUSIVE")
+        self.assertEqual(self.store.get_job_detail("tour-std-cls")["status"], "COMPLETED")
+        self.assertEqual(self.store.get_job_detail("sprt-free-nnue")["status"], "INCONCLUSIVE")
+
+        # Verify NPS probes used separate cache keys & passed rule="standard" for Standard clock job.
+        probe_rules = {r for _, r in seen_probes}
+        self.assertEqual(probe_rules, {"freestyle", "standard"})
+        self.assertEqual(len(worker._nps_cache), 2)
+
+        # Verify option ordering: Standard sets Rule BEFORE NNUEFile; Freestyle omits Rule for pre-PR#115 compat.
+        std_plays = [p for p in seen_plays if p[0] == "standard"]
+        free_plays = [p for p in seen_plays if p[0] == "freestyle"]
+        self.assertEqual(len(std_plays), 2)
+        self.assertEqual(len(free_plays), 1)
+        for _, keys, b_opts, c_opts in std_plays:
+            self.assertEqual(b_opts.get("Rule"), "standard")
+            self.assertEqual(c_opts.get("Rule"), "standard")
+            self.assertLess(keys.index("Rule"), keys.index("NNUEFile"))
+        for _, _, b_opts, c_opts in free_plays:
+            self.assertNotIn("Rule", b_opts)
+            self.assertNotIn("Rule", c_opts)
+
+        # 7. Empty --nnue-dir must fail fast instead of silently falling back to classical.
+        empty_w_dir = self.tmp_path / "empty_weights_dir"
+        empty_w_dir.mkdir()
+        empty_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--repo", str(mc.REPO_ROOT),
+                "--work-dir", str(self.tmp_path / "work_empty_dir"),
+                "--nnue-dir", str(empty_w_dir),
+            ]
+        )
+        with self.assertRaises(FileNotFoundError):
+            mc.ClusterWorker(empty_args)
+
+        # 8. Dashboard HTML exposes rule pill and Rule option prefix in anomaly UCI copy snippet.
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("pill rule-std", html)
+        self.assertIn("setoption name Rule value", html)
+
 
 if __name__ == "__main__":
     unittest.main()
