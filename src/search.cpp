@@ -79,6 +79,9 @@ static int checkMate(const Stack* ss, const Position& pos) {
 		return 0;
 	}
 
+	if (pos.findRenjuWhiteZugzwangWin() != Square::NONE)
+		return mate_in(ss->ply + 1);
+
 	if (st.cntT[TH4][us])
 		return mate_in(ss->ply + 2);
 
@@ -390,6 +393,9 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 				next = findSquareOfType(op, T5);
 			if (st.cntT[T5][op] > 1)
 				inForcedMateTail = true;
+		} else if (const Square zugzwangWin = pos.findRenjuWhiteZugzwangWin(); zugzwangWin != Square::NONE) {
+			next = zugzwangWin;
+			inForcedMateTail = true;
 		} else if (st.cntT[TH4][us] > 0) {
 			next = findSquareOfType(us, TH4);
 			inForcedMateTail = true;

@@ -451,6 +451,10 @@ def check_hugepages_regressions(engine, weight):
                 baseline_eval = receive(b"info eval ").decode().strip()
                 if not baseline_eval.endswith("nnue 1"):
                     raise AssertionError(f"expected active NNUE baseline eval, got {baseline_eval!r}")
+                send("policy")
+                baseline_policy = receive(b"info policy ").decode().strip()
+                if "nnue 1 " not in baseline_policy:
+                    raise AssertionError(f"expected active NNUE baseline policy, got {baseline_policy!r}")
 
                 for label, bench_cmd in (
                     ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing}"),
@@ -460,6 +464,7 @@ def check_hugepages_regressions(engine, weight):
                     ("renju-missing-pair", f"bench --depth 1 --rule renju --nnue-black {missing} --nnue-white {missing}"),
                     ("renju-wrong-rule-pair", f"bench --depth 1 --rule renju --nnue-black {weight} --nnue-white {weight}"),
                     ("renju-classical-internal", "bench --depth 1 --rule renju --nnue <internal>"),
+                    ("renju-internal-pair", "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>"),
                 ):
                     send(bench_cmd)
                     send("isready")
@@ -470,6 +475,13 @@ def check_hugepages_regressions(engine, weight):
                         raise AssertionError(
                             f"interactive cross-rule bench ({label}) altered parent session NNUE eval: "
                             f"{after_eval!r} != {baseline_eval!r}"
+                        )
+                    send("policy")
+                    after_policy = receive(b"info policy ").decode().strip()
+                    if after_policy != baseline_policy:
+                        raise AssertionError(
+                            f"interactive cross-rule bench ({label}) altered parent session NNUE policy: "
+                            f"{after_policy!r} != {baseline_policy!r}"
                         )
 
                 # Regression 4: interactive `bench` during an active `go infinite` search must stop
@@ -494,30 +506,65 @@ def check_renju_bench_cli(engine):
         missing_b = str(Path(directory) / "missing-black.lz4")
         missing_w = str(Path(directory) / "missing-white.lz4")
 
-        # Classical Renju bench must succeed.
-        ok = subprocess.run(
-            [engine, "bench", "--rule", "renju", "--depth", "1"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if ok.returncode != 0 or "Rule                : renju" not in (ok.stdout + ok.stderr):
-            raise AssertionError(f"classical renju bench failed: rc={ok.returncode}, out={ok.stdout!r}, err={ok.stderr!r}")
+        # Classical Renju bench and dual-<internal> pair bench must both succeed.
+        for label, args in (
+            ("classical", ["bench", "--rule", "renju", "--depth", "1"]),
+            ("internal-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", "<internal>", "--nnue-white", "<internal>"]),
+        ):
+            ok = subprocess.run([engine, *args], capture_output=True, text=True, timeout=30)
+            combined = ok.stdout + ok.stderr
+            if ok.returncode != 0 or "Rule                : renju" not in combined or "NNUE enabled        : no" not in combined:
+                raise AssertionError(f"renju bench ({label}) failed: rc={ok.returncode}, out={ok.stdout!r}, err={ok.stderr!r}")
 
-        # P2-02 / T-03: empty, partial, conflicting, or missing dual-weight flags must fail non-zero.
+        # P2-02 / T-03b: verify exact diagnostics for every rejected dual-weight flag combination
+        # so unknown-flag positional fallthrough can never false-pass.
         bad_cases = [
-            ("empty-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", ""]),
-            ("empty-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", ""]),
-            ("both-empty", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", "", "--nnue-white", ""]),
-            ("only-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b]),
-            ("only-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", missing_w]),
-            ("missing-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b, "--nnue-white", missing_w]),
-            ("conflict-nnue-and-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue", missing_b, "--nnue-black", missing_b, "--nnue-white", missing_w]),
+            ("empty-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", ""], "missing value for --nnue-black"),
+            ("empty-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", ""], "missing value for --nnue-white"),
+            ("both-empty", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", "", "--nnue-white", ""], "missing value for --nnue-black"),
+            ("only-black", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b], "both --nnue-black and --nnue-white must be specified together"),
+            ("only-white", ["bench", "--rule", "renju", "--depth", "1", "--nnue-white", missing_w], "both --nnue-black and --nnue-white must be specified together"),
+            ("missing-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue-black", missing_b, "--nnue-white", missing_w], "bench failed to load NNUE pair"),
+            ("conflict-nnue-and-pair", ["bench", "--rule", "renju", "--depth", "1", "--nnue", missing_b, "--nnue-black", missing_b, "--nnue-white", missing_w], "--nnue cannot be combined with --nnue-black / --nnue-white"),
         ]
-        for label, args in bad_cases:
+        for label, args, expected_err in bad_cases:
             res = subprocess.run([engine, *args], capture_output=True, text=True, timeout=30)
-            if res.returncode == 0:
-                raise AssertionError(f"renju bench ({label}) unexpectedly succeeded: out={res.stdout!r}")
+            if res.returncode == 0 or expected_err not in res.stderr:
+                raise AssertionError(
+                    f"renju bench ({label}) expected rc!=0 and stderr containing {expected_err!r}, "
+                    f"got rc={res.returncode}, out={res.stdout!r}, err={res.stderr!r}"
+                )
+
+        # Interactive UCI dual-weight bench parsing & error-path restoration (runs even without external weights).
+        uci_script = (
+            "uci\n"
+            "setoption name Rule value renju\n"
+            "isready\n"
+            "position startpos moves 7,7 8,8 6,7\n"
+            "eval\n"
+            "policy\n"
+            f"bench --depth 1 --rule renju --nnue-black {missing_b}\n"
+            f"bench --depth 1 --rule renju --nnue-black {missing_b} --nnue-white {missing_w}\n"
+            "bench --depth 1 --rule renju --nnue-black <internal> --nnue-white <internal>\n"
+            "isready\n"
+            "eval\n"
+            "policy\n"
+            "quit\n"
+        )
+        uci_res = subprocess.run([engine], input=uci_script, capture_output=True, text=True, timeout=30)
+        if uci_res.returncode != 0:
+            raise AssertionError(f"interactive renju dual-weight bench session failed: rc={uci_res.returncode}, err={uci_res.stderr!r}")
+        for expected_diag in (
+            "both --nnue-black and --nnue-white must be specified together",
+            "bench failed to load NNUE pair",
+            "Rule                : renju",
+        ):
+            if expected_diag not in uci_res.stderr:
+                raise AssertionError(f"interactive renju bench stderr missing {expected_diag!r}: {uci_res.stderr!r}")
+        evals = [ln.strip() for ln in uci_res.stdout.splitlines() if ln.startswith("info eval ")]
+        policies = [ln.strip() for ln in uci_res.stdout.splitlines() if ln.startswith("info policy ")]
+        if len(evals) != 2 or evals[0] != evals[1] or len(policies) != 2 or policies[0] != policies[1]:
+            raise AssertionError(f"interactive renju bench altered classical session eval/policy: evals={evals!r}, policies={policies!r}")
 
 
 if __name__ == "__main__":

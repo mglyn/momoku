@@ -1810,6 +1810,91 @@ void test_renju_patterns_and_forbidden_moves() {
 			check_snapshot_equal(PositionTestAccess::snapshot(pT4H3), beforeT4H3,
 								 "validateRenjuBlackT4H3 probe restoration");
 		}
+
+		// 5c. P1-02 residual: White holds a pre-attack counter-four at (7,9) along diagonal
+		// (4,12)-(6,10)-(7,9)-(8,8), which Black's T4H3 attack at (8,8) destroys! Counter-four
+		// neutralization must be evaluated AFTER placing Black at (8,8), not before.
+		{
+			Position pPostCounter(RULE_BOARD_SIZE, true, Rule::Renju);
+			const std::vector<Square> postCounterSeq{
+				Square(7, 7),  Square(7, 4),  Square(7, 5),	 Square(6, 10), Square(7, 6),  Square(5, 11),
+				Square(6, 8),  Square(4, 12), Square(9, 7),	 Square(6, 6),	Square(9, 8),  Square(12, 4),
+				Square(10, 6), Square(8, 7),  Square(11, 5), Square(2, 3),	Square(3, 13),
+			};
+			play_nonterminal_renju(pPostCounter, postCounterSeq, "renju_t4h3_post_attack_counter4");
+			const PositionSnapshot beforePost = PositionTestAccess::snapshot(pPostCounter);
+			check(pPostCounter.side_to_move() == P2 && pPostCounter.hasFourOrHigherThreat(P2, Square(7, 9)) &&
+					  pPostCounter.type(P1, Square(8, 8)) == T4H3,
+				  "expected pre-attack White T4 at (7,9) and Black T4H3 at (8,8)");
+			const auto defs = move_set(genT4H3Defence(pPostCounter));
+			check(!defs.empty() && defs.contains(raw_index(Square(8, 8))) && defs.contains(raw_index(Square(7, 8))) &&
+					  defs.contains(raw_index(Square(7, 9))) && !defs.contains(raw_index(Square(4, 10))),
+				  "P1-02 residual: Black attack at (8,8) breaks White's (7,9) counter-four so T4H3 defence must hold");
+			check_snapshot_equal(PositionTestAccess::snapshot(pPostCounter), beforePost,
+								 "post-attack counter-four T4H3 probe restoration");
+		}
+
+		// 5d. T-03a: renjuExtraDefences must emit opposite-side extra defence square (10,7)
+		// when Black's F3 left extension (5,7) is double-four forbidden after attack (7,7) + reply (7,8).
+		{
+			Position pExtra(RULE_BOARD_SIZE, true, Rule::Renju);
+			const std::vector<Square> extraSeq{
+				Square(7, 4), Square(7, 3),	 Square(7, 5), Square(5, 3),  Square(7, 6),
+				Square(0, 0), Square(6, 7),	 Square(0, 2), Square(8, 7),  Square(14, 0),
+				Square(5, 4), Square(14, 2), Square(5, 5), Square(14, 4), Square(5, 6),
+			};
+			play_nonterminal_renju(pExtra, extraSeq, "renju_t4h3_extra_defence");
+			const PositionSnapshot beforeExtra = PositionTestAccess::snapshot(pExtra);
+			check(pExtra.side_to_move() == P2 && pExtra.type(P1, Square(7, 7)) == T4H3,
+				  "expected Black T4H3 at (7,7) in extra-defence fixture");
+			const auto defs = move_set(genT4H3Defence(pExtra));
+			check(defs.contains(raw_index(Square(7, 7))) && defs.contains(raw_index(Square(7, 8))) &&
+					  defs.contains(raw_index(Square(9, 7))) && defs.contains(raw_index(Square(10, 7))),
+				  "T-03a: genT4H3Defence must include opposite-side extra defence (10,7) when (5,7) is forbidden");
+			check_snapshot_equal(PositionTestAccess::snapshot(pExtra), beforeExtra,
+								 "renjuExtraDefences probe restoration");
+		}
+
+		// 5e. P2-04: MovePicker::tryExpandWide() under Renju Black must NEVER duplicate compact
+		// candidates when wide - compact is empty (preserves strict disjointness contract).
+		{
+			Position pExpand(RULE_BOARD_SIZE, true, Rule::Renju);
+			// All 3 remaining empties on a crowded board lie inside compact candidates -> wide - compact == {}.
+			std::array<std::array<Piece, RULE_BOARD_SIZE>, RULE_BOARD_SIZE> grid{};
+			for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+				for (int y = 0; y < RULE_BOARD_SIZE; ++y)
+					grid[x][y] = ((x + 2 * y) % 4 < 2) ? P1 : P2;
+			grid[1][0] = Empty;
+			grid[2][0] = Empty;
+			grid[14][14] = Empty;
+			grid[1][10] = P2;
+			grid[3][13] = P2;
+			grid[3][0] = P1;
+			std::vector<Square> bList, wList;
+			bList.emplace_back(7, 7);
+			for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+				for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+					if (x == 7 && y == 7)
+						continue;
+					if (grid[x][y] == P1)
+						bList.emplace_back(x, y);
+					else if (grid[x][y] == P2)
+						wList.emplace_back(x, y);
+				}
+			check(bList.size() == 111 && wList.size() == 111, "P2-04 fixture must have 111 Black and 111 White stones");
+			for (size_t i = 0; i < 111; ++i) {
+				pExpand.make_move(bList[i]);
+				pExpand.make_move(wList[i]);
+			}
+			MovePicker mp(P_main, pExpand, nullptr, nullptr, Square::NONE, nullptr, 0, nullptr, nullptr, false);
+			std::vector<Square> compact;
+			for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+				compact.push_back(m);
+			check(move_set(compact) == move_set({Square(1, 0), Square(2, 0), Square(14, 14)}),
+				  "P2-04 fixture expected all 3 legal empties in compact set");
+			check(!mp.tryExpandWide(),
+				  "P2-04 regression: tryExpandWide() must return false without duplicating compact Renju candidates");
+		}
 	}
 
 	// 6. Full-board incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.
@@ -1855,8 +1940,14 @@ void test_renju_patterns_and_forbidden_moves() {
 			pClass.undo();
 			pNnue.undo();
 			refBoard.undo();
-			if (i % 20 == 0 || i == 0)
+			if (i % 20 == 0 || i == 0) {
 				validate_renju_position(pClass, refBoard, "renju_undo_" + std::to_string(i));
+				for (int t = 0; t < FTYPE_NUM; ++t)
+					for (int s = 0; s < SIDE_NUM; ++s)
+						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s],
+							  "Renju NNUE vs Classical undo cntT mismatch");
+				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical undo key mismatch");
+			}
 		}
 	}
 }
