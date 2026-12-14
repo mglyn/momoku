@@ -581,6 +581,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 	} else if (line == "policy") {
 		print_policy();
 	} else if (command_with_arguments(line, "bench")) {
+		engine_.wait_for_search_finished();
 		std::istringstream input(line);
 		std::string cmd;
 		int depthLimit = 12;
@@ -590,19 +591,37 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		input >> cmd;
 		std::string tok;
 		while (input >> tok) {
-			if (tok == "--nodes" && (input >> tok)) {
+			if (tok == "--nodes") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --nodes");
+					return true;
+				}
 				if (auto v = parse_integer<size_t>(tok); v && *v > 0)
 					nodesPerPos = *v;
-			} else if (tok == "--depth" && (input >> tok)) {
+			} else if (tok == "--depth") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --depth");
+					return true;
+				}
 				if (auto v = parse_integer<int>(tok); v && *v > 0)
 					depthLimit = *v;
-			} else if (tok == "--rule" && (input >> tok)) {
+			} else if (tok == "--rule") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --rule");
+					return true;
+				}
 				if (auto parsed = parseRule(tok)) {
 					benchRule = *parsed;
 				} else {
 					emit("info string unsupported bench rule '" + tok + "'");
 					return true;
 				}
+			} else if (tok == "--nnue") {
+				if (!(input >> tok)) {
+					emit("info string missing value for --nnue");
+					return true;
+				}
+				nnuePath = tok;
 			} else if (auto v = parse_integer<int>(tok); v && *v > 0) {
 				if (*v <= 30)
 					depthLimit = *v;
@@ -664,16 +683,10 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 // that immediately detects any functional change in search, pruning, ordering, or eval.
 int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
 								  const std::string& nnuePath, Rule rule) {
-	struct ThreadCountGuard {
-		size_t previous;
-		explicit ThreadCountGuard(size_t prev) : previous(prev) {}
-		~ThreadCountGuard() {
-			Nnue::setThreadCount(previous);
-		}
-	};
-	const ThreadCountGuard restoreThreads((inheritedOptions && inheritedOptions->count("Threads"))
-											  ? static_cast<size_t>((*inheritedOptions)["Threads"])
-											  : Nnue::threadCount());
+	// Snapshot and restore process-global NNUE weights, rule masks, huge-page mode,
+	// and thread count so cross-rule or custom-weight `bench` (including failures)
+	// never alters the parent UCI session's active NNUE state.
+	const Nnue::ScopedState restoreNnue;
 	if (nnuePath.empty() && Nnue::enabled() && !Nnue::supportsRule(rule)) {
 		std::cerr << "bench: loaded NNUE weight does not support rule '" << ruleName(rule)
 				  << "'; pass --nnue or unload NNUE first\n";

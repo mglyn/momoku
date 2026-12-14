@@ -330,6 +330,27 @@ def parse_kv_options(items: list[str]) -> dict[str, str]:
     return out
 
 
+def _find_non_freestyle_rule_option(opts: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Return (key, value) if opts configures a non-freestyle Rule option, else None."""
+    for key, value in (opts or {}).items():
+        if str(key).strip().lower() == "rule":
+            val = str(value).strip()
+            if val.lower() != "freestyle":
+                return str(key), val
+    return None
+
+
+def validate_freestyle_rule_options(opts: dict[str, Any] | None, context: str) -> None:
+    """Reject non-freestyle Rule options while the local adjudicator only implements Freestyle."""
+    bad = _find_non_freestyle_rule_option(opts)
+    if bad is not None:
+        key, val = bad
+        raise ValueError(
+            f"{context}: unsupported {key}={val!r}; local match/SPSA adjudicator currently supports "
+            "freestyle only (multi-rule referee is not enabled yet)"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Stockfish Fishtest-grade Pentanomial SPRT & Elo Statistics
 # ---------------------------------------------------------------------------
@@ -1059,6 +1080,8 @@ def play_single_game(
     """
     if draw_adj is not None and len(opening_moves) > draw_adj["max_ply"]:
         raise ValueError(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
+    validate_freestyle_rule_options(black_opts, "black engine options")
+    validate_freestyle_rule_options(white_opts, "white engine options")
     with ExitStack() as engines:
         black_eng = engines.enter_context(closing(UciEngine(black_bin, timeout=watchdog_s)))
         white_eng = engines.enter_context(closing(UciEngine(white_bin, timeout=watchdog_s)))
@@ -2028,8 +2051,7 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
     nps = probe.get("median_nps", 0)
     if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
         errors.append("NNUE differs from the calibrated network")
-    if any(str(k).strip().lower() == "rule" and str(v).strip().lower() != "freestyle"
-           for o in opts for k, v in (o or {}).items()):
+    if any(_find_non_freestyle_rule_option(o) is not None for o in opts):
         errors.append("non-freestyle Rule option does not match freestyle adjudicator")
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
@@ -2118,6 +2140,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         if str(opts.get("Threads", 1)) != "1":
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
+        try:
+            validate_freestyle_rule_options(opts, f"--{side}-opt")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if mode == "clock":
         probe_clock_support(base_bin, base_opts)
         if cand_bin != base_bin or cand_opts != base_opts:
@@ -2517,6 +2543,28 @@ def audit_match_dir(out_dir: Path, replay: int = 0, replay_workers: int = 4, wat
 
     if ordered and final and not pairs:
         add("scored_games", "fail", "no completed pairs")
+
+    rule_errors: list[str] = []
+    for source_name, payload in (("report", meta), ("match_meta", initial)):
+        if not payload:
+            continue
+        raw_rule = payload.get("rule")
+        if raw_rule is not None and str(raw_rule).strip().lower() != "freestyle":
+            msg = f"{source_name} rule={raw_rule!r} (freestyle adjudicator only)"
+            if msg not in rule_errors:
+                rule_errors.append(msg)
+        for side_key in ("base_options", "cand_options"):
+            bad = _find_non_freestyle_rule_option(payload.get(side_key))
+            if bad is not None:
+                key, val = bad
+                msg = f"{source_name} {side_key} sets {key}={val!r} (freestyle adjudicator only)"
+                if msg not in rule_errors:
+                    rule_errors.append(msg)
+    add(
+        "rule_adjudicator",
+        "fail" if rule_errors else "pass",
+        "; ".join(rule_errors) or "options match freestyle adjudicator",
+    )
 
     # 1. Integrity of the raw log against the frozen summary
     if final and meta.get("games_sha256"):
@@ -2991,6 +3039,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     common_opts.update(fixed_opts)
     if str(common_opts["Threads"]) != "1":
         raise ValueError("SPSA requires Threads=1")
+    validate_freestyle_rule_options(common_opts, "SPSA --fixed-opt")
 
     theta = {p["name"]: float(fixed_opts.get(p["name"], p["default"])) for p in tuned_defs}
     out_dir = Path(args.output).resolve()

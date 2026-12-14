@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 class Position;
@@ -37,6 +38,20 @@ bool loadPair(const std::string& blackPath, const std::string& whitePath, std::s
 void unload();
 // Unload any loaded or staged weights that do not support `rule`.
 bool unloadIfIncompatible(Rule rule);
+// RAII guard that snapshots the active global NNUE weights, rule masks, thread
+// count, and huge-page setting on construction and restores them on destruction
+// (e.g. isolating `bench` from the parent UCI session even on load failures).
+class ScopedState {
+  public:
+	ScopedState();
+	~ScopedState() noexcept;
+	ScopedState(const ScopedState&) = delete;
+	ScopedState& operator=(const ScopedState&) = delete;
+
+  private:
+	struct Impl;
+	std::unique_ptr<Impl> impl_;
+};
 void setHugePages(HugePageMode mode);
 HugePageMode hugePages();
 void setThreadCount(size_t threads);
