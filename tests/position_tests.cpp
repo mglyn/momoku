@@ -2058,6 +2058,62 @@ void test_renju_patterns_and_forbidden_moves() {
 					  !hasIn(mainDefs, Square(8, 8)),
 				  "T-03a R5: genT4H3Defence/genRootMove/MovePicker must defend masked T4H3 (10,7) and exclude (8,8)");
 		}
+
+		// 5l. P1-07 (R6): Recursive forbidden-status defences for BOTH masked Black TH4 and masked Black T4H3.
+		// White (8,8) flips Black's (7,6) from recursively-legal masked TH4/T4H3 into a true 3x3 forbidden move.
+		{
+			const std::vector<Square> seqRecTH4{
+				Square(7, 7),  Square(4, 13),  Square(5, 8),  Square(5, 1),	 Square(10, 9), Square(2, 6),
+				Square(4, 9),  Square(5, 11),  Square(8, 10), Square(11, 5), Square(7, 5),	Square(6, 13),
+				Square(5, 10), Square(12, 13), Square(6, 9),  Square(6, 10), Square(9, 8),	Square(10, 6),
+				Square(6, 7),  Square(2, 11),  Square(8, 9),
+			};
+			Position pRecTH4(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : seqRecTH4)
+				pRecTH4.make_move(sq);
+			check(pRecTH4.side_to_move() == P2 && pRecTH4.st().cntT[TH4][P1] == 0 &&
+					  pRecTH4.type(P1, Square(7, 6)) == Forbid && !pRecTH4.isForbidden(Square(7, 6)) &&
+					  pRecTH4.effectiveTH4Count(P1) == 1 && pRecTH4.isRenjuWhiteMaskedTH4Defence(Square(8, 8)),
+				  "P1-07 R6 TH4: (7,6) must be recursively-legal masked TH4 with (8,8) as recursive defence");
+			const std::vector<Square> rootTH4 = genRootMove(pRecTH4);
+			MovePicker mpTH4(P_main, pRecTH4, nullptr, nullptr, Square::NONE);
+			std::vector<Square> mainTH4;
+			for (Square m = mpTH4.nextMove(); m != Square::NONE; m = mpTH4.nextMove())
+				mainTH4.push_back(m);
+			const auto hasIn = [](const std::vector<Square>& v, Square s) {
+				return std::find(v.begin(), v.end(), s) != v.end();
+			};
+			MovePicker mpTH4TT(P_main, pRecTH4, nullptr, nullptr, Square(8, 8));
+			check(hasIn(rootTH4, Square(8, 8)) && hasIn(mainTH4, Square(8, 8)) && mpTH4TT.nextMove() == Square(8, 8),
+				  "P1-07 R6 TH4: genRootMove/MovePicker/TT-move must retain recursive defence (8,8)");
+			pRecTH4.make_move(Square(8, 8));
+			check(pRecTH4.isForbidden(Square(7, 6)) && pRecTH4.effectiveTH4Count(P1) == 0,
+				  "P1-07 R6 TH4: after White (8,8), Black (7,6) must flip to true forbidden and effectiveTH4Count==0");
+
+			// Masked T4H3 counterpart: White (4,13) -> (3,10) turns (7,6) from masked TH4 into masked T4H3.
+			std::vector<Square> seqRecT4H3 = seqRecTH4;
+			seqRecT4H3[1] = Square(3, 10);
+			Position pRecT4H3(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : seqRecT4H3)
+				pRecT4H3.make_move(sq);
+			check(pRecT4H3.side_to_move() == P2 && pRecT4H3.effectiveTH4Count(P1) == 0 &&
+					  pRecT4H3.type(P1, Square(7, 6)) == Forbid && !pRecT4H3.isForbidden(Square(7, 6)) &&
+					  pRecT4H3.hasAnyT4H3Candidate(P1),
+				  "P1-07 R6 T4H3: (7,6) must be recursively-legal masked T4H3");
+			const std::vector<Square> defsT4H3 = genT4H3Defence(pRecT4H3);
+			const std::vector<Square> rootT4H3 = genRootMove(pRecT4H3);
+			MovePicker mpT4H3(P_main, pRecT4H3, nullptr, nullptr, Square::NONE);
+			std::vector<Square> mainT4H3;
+			for (Square m = mpT4H3.nextMove(); m != Square::NONE; m = mpT4H3.nextMove())
+				mainT4H3.push_back(m);
+			MovePicker mpT4H3TT(P_main, pRecT4H3, nullptr, nullptr, Square(8, 8));
+			check(hasIn(defsT4H3, Square(8, 8)) && hasIn(rootT4H3, Square(8, 8)) && hasIn(mainT4H3, Square(8, 8)) &&
+					  mpT4H3TT.nextMove() == Square(8, 8),
+				  "P1-07 R6 T4H3: genT4H3Defence/genRootMove/MovePicker/TT-move must retain (8,8)");
+			pRecT4H3.make_move(Square(8, 8));
+			check(pRecT4H3.isForbidden(Square(7, 6)),
+				  "P1-07 R6 T4H3: after White (8,8), Black (7,6) must flip to true forbidden");
+		}
 	}
 
 	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.

@@ -559,12 +559,14 @@ def check_hugepages_regressions(engine, weight):
                 + "eval\npolicy\nquit\n"
             )
             r = subprocess.run([engine], input=script, capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
+            if r.returncode != 0 or r.stderr.strip():
                 raise AssertionError(f"renju query failed: rc={r.returncode}, err={r.stderr!r}")
             evs = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("info eval ")]
             pls = [ln.strip() for ln in r.stdout.splitlines() if ln.startswith("info policy ")]
             if len(evs) != 1 or len(pls) != 1:
                 raise AssertionError(f"unexpected eval/policy counts: evs={evs!r}, pls={pls!r}")
+            if not evs[0].endswith("nnue 1") or "nnue 1 " not in pls[0]:
+                raise AssertionError(f"expected active NNUE (nnue 1) in reference query, got {evs[0]!r} / {pls[0]!r}")
             return evs[0], pls[0]
 
         black_pos = "7,7 7,8"       # Black to move
@@ -573,6 +575,10 @@ def check_hugepages_regressions(engine, weight):
         ref_w_on_b = query_renju_eval_policy([f"setoption name NNUEFile value {renju_w}"], black_pos)
         ref_w_on_w = query_renju_eval_policy([f"setoption name NNUEFile value {renju_w}"], white_pos)
         ref_b_on_w = query_renju_eval_policy([f"setoption name NNUEFile value {renju_b}"], white_pos)
+        if ref_b_on_b == ref_w_on_b:
+            raise AssertionError(f"Renju B/W weights indistinguishable on Black perspective: {ref_b_on_b!r}")
+        if ref_w_on_w == ref_b_on_w:
+            raise AssertionError(f"Renju B/W weights indistinguishable on White perspective: {ref_w_on_w!r}")
 
         dual_script = (
             "uci\n"
@@ -593,18 +599,18 @@ def check_hugepages_regressions(engine, weight):
             "quit\n"
         )
         ds = subprocess.run([engine], input=dual_script, capture_output=True, text=True, timeout=30)
-        if ds.returncode != 0:
+        if ds.returncode != 0 or ds.stderr.strip():
             raise AssertionError(f"dual-weight Renju UCI session failed: rc={ds.returncode}, err={ds.stderr!r}")
         d_evals = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info eval ")]
         d_pols = [ln.strip() for ln in ds.stdout.splitlines() if ln.startswith("info policy ")]
         if len(d_evals) != 3 or len(d_pols) != 3:
             raise AssertionError(f"dual-weight Renju expected 3 eval+policy pairs, got {d_evals!r} / {d_pols!r}")
+        if not (d_evals[0].endswith("nnue 1") and "nnue 1 " in d_pols[0] and d_evals[1].endswith("nnue 1") and "nnue 1 " in d_pols[1]):
+            raise AssertionError(f"dual-weight Renju expected nnue 1 for both perspectives, got {d_evals[:2]!r} / {d_pols[:2]!r}")
         if (d_evals[0], d_pols[0]) != ref_b_on_b:
             raise AssertionError(f"dual-weight Renju Black perspective mismatch: {(d_evals[0], d_pols[0])!r} != {ref_b_on_b!r}")
         if (d_evals[1], d_pols[1]) != ref_w_on_w:
             raise AssertionError(f"dual-weight Renju White perspective mismatch: {(d_evals[1], d_pols[1])!r} != {ref_w_on_w!r}")
-        if ref_b_on_b == ref_w_on_b and ref_w_on_w == ref_b_on_w:
-            raise AssertionError("Renju Black and White reference weights produced identical outputs; cannot verify perspective selection")
         if not d_evals[2].endswith("nnue 0") or "nnue 0 " not in d_pols[2]:
             raise AssertionError(f"dual-<internal> unload from active Renju NNUE did not disable NNUE: {d_evals[2]!r} / {d_pols[2]!r}")
 

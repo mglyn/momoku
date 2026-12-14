@@ -237,27 +237,32 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 			// counter-four whose sole F5 square simultaneously forms T5/TH4 for the attacker).
 			Square renjuExtraDefences[12]{};
 			int renjuExtraCount = 0;
+			int validF3Dirs[4]{};
+			int validF3Count = 0;
+			bool anyUsedMaskedFlex4 = false;
 			if (pos.rule() == Rule::Renju) {
 				const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
 				if (opponent == P1) {
 					if (f3Count == 0)
 						continue;
 					bool attackNeutralized = false;
-					int validF3Count = 0;
 					for (int fi = 0; fi < f3Count; ++fi) {
 						const int f3Dir = f3Dirs[fi];
 						const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
 						Square extraTmp[3]{};
 						int extraTmpCount = 0;
 						bool neutralizedByCounterFour = false;
-						const bool valid = pos.validateRenjuBlackT4H3(attack, b4Square, f3Dir, f3Mask, extraTmp,
-																	  extraTmpCount, neutralizedByCounterFour);
+						bool usedMaskedFlex4 = false;
+						const bool valid =
+							pos.validateRenjuBlackT4H3(attack, b4Square, f3Dir, f3Mask, extraTmp, extraTmpCount,
+													   neutralizedByCounterFour, &usedMaskedFlex4);
 						if (neutralizedByCounterFour) {
 							attackNeutralized = true;
 							break;
 						}
 						if (valid) {
-							++validF3Count;
+							validF3Dirs[validF3Count++] = f3Dir;
+							anyUsedMaskedFlex4 = anyUsedMaskedFlex4 || usedMaskedFlex4;
 							for (int ei = 0; ei < extraTmpCount && renjuExtraCount < 12; ++ei)
 								renjuExtraDefences[renjuExtraCount++] = extraTmp[ei];
 						} else {
@@ -284,6 +289,14 @@ template <typename Emit> bool collectT4H3Defence(const Position& pos, Emit&& emi
 			append(attack);
 			for (int i = 0; i < renjuExtraCount; ++i)
 				append(renjuExtraDefences[i]);
+			if (pos.rule() == Rule::Renju && opponent == P1 && (isMaskedRenjuBlack || anyUsedMaskedFlex4)) {
+				Square recDefs[MAX_MOVE]{};
+				const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
+				const int recCnt = pos.collectRenjuWhiteRecursiveT4H3Defences(
+					attack, b4Square, validF3Dirs, validF3Count, isMaskedRenjuBlack, anyUsedMaskedFlex4, recDefs);
+				for (int i = 0; i < recCnt; ++i)
+					append(recDefs[i]);
+			}
 
 			// Any own B3+ move along the 4 lines through `b4Pos` arms `b4Pos`
 			// into a counter-T4 (covering B3, TH3, and TDH3 refutations).
@@ -365,7 +378,8 @@ bool isValidMainTTMove(const Position& pos, Square move) {
 	if (pos.effectiveTH4Count(us) > 0)
 		return pos.hasEffectiveTH4(us, move);
 	if (pos.effectiveTH4Count(op) > 0)
-		return pos.hasLegalFourOrHigherThreat(us, move) || pos.hasFourOrHigherThreat(op, move);
+		return pos.hasLegalFourOrHigherThreat(us, move) || pos.hasFourOrHigherThreat(op, move) ||
+			   pos.isRenjuWhiteMaskedTH4Defence(move);
 	if (pos.hasAnyT4H3Candidate(op))
 		return isT4H3Defence(pos, move);
 	return true;
@@ -721,6 +735,15 @@ void MovePicker::genMove() {
 				}
 			}
 		}
+		if (pos.rule() == Rule::Renju && us == P2 && st.cntT[TH4][P1] == 0) {
+			Square recDefs[MAX_MOVE]{};
+			const int recCnt = pos.collectRenjuWhiteMaskedTH4Defences(recDefs);
+			for (int k = 0; k < recCnt; ++k) {
+				if (recDefs[k] != ttMove)
+					pushMove(recDefs[k],
+							 useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, recDefs[k], params)));
+			}
+		}
 		if (checkRenjuBlack && endIdx == curIdx && ttMove == Square::NONE)
 			generateFallbackCandidates(useNnue);
 	}
@@ -934,6 +957,12 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 									 (!checkRenjuBlack || !pos.isForbidden(sq)))
 					moves.push_back(sq);
 			}
+		}
+		if (pos.rule() == Rule::Renju && us == P2 && st.cntT[TH4][P1] == 0) {
+			Square recDefs[MAX_MOVE]{};
+			const int recCnt = pos.collectRenjuWhiteMaskedTH4Defences(recDefs);
+			for (int k = 0; k < recCnt; ++k)
+				moves.push_back(recDefs[k]);
 		}
 	}
 
