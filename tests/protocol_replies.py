@@ -30,11 +30,38 @@ def check(engine, weight=None):
 
         try:
             send("uci")
-            receive(b"uciok")
+            uci_lines = []
+            for line in iter(proc.stdout.readline, b""):
+                uci_lines.append(line.decode(errors="replace").strip())
+                if line.startswith(b"uciok"):
+                    break
+            else:
+                raise AssertionError("EOF waiting for b'uciok'")
+            if "option name Rule type combo default freestyle var freestyle" not in uci_lines:
+                raise AssertionError(f"missing Rule combo option in uci output: {uci_lines!r}")
+            if "option name NNUEBlackFile type string default <internal>" not in uci_lines:
+                raise AssertionError(f"missing NNUEBlackFile option in uci output: {uci_lines!r}")
+            if "option name NNUEWhiteFile type string default <internal>" not in uci_lines:
+                raise AssertionError(f"missing NNUEWhiteFile option in uci output: {uci_lines!r}")
+
+            send("setoption name Rule value freestyle")
             send("setoption name Threads value 1")
             send("setoption name Hash value 32")
             send("isready")
             receive(b"readyok")
+
+            # Unimplemented rules must report an error diagnostic without corrupting the session.
+            send("setoption name Rule value renju")
+            send("isready")
+            seen_rule_error = False
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info string "):
+                    seen_rule_error = True
+                elif line.startswith(b"readyok"):
+                    break
+            if not seen_rule_error:
+                raise AssertionError("expected diagnostic info string for unimplemented Rule=renju")
+
             if weight:
                 send("setoption name NNUEHugePages value off")
                 send("isready")
@@ -46,6 +73,16 @@ def check(engine, weight=None):
                 send("go nodes 200")
                 if receive(b"bestmove ").strip() == b"bestmove none":
                     raise AssertionError("no move with NNUEHugePages=off")
+                # Verify two-slot NNUEBlackFile / NNUEWhiteFile loading roundtrip.
+                send("setoption name NNUEFile value <internal>")
+                send("setoption name NNUEBlackFile value " + weight)
+                send("setoption name NNUEWhiteFile value " + weight)
+                send("isready")
+                receive(b"readyok", setting_weight=True)
+                send("position startpos moves 7,7 8,8 6,7")
+                send("go nodes 200")
+                if receive(b"bestmove ").strip() == b"bestmove none":
+                    raise AssertionError("no move after NNUEBlackFile + NNUEWhiteFile load")
                 send("setoption name NNUEHugePages value on")
                 send("isready")
                 receive(b"readyok")

@@ -6,11 +6,14 @@
 
 #pragma once
 
+#include "common.h"
+#include "rule.h"
+
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 class Position;
-struct Square;
 
 namespace Nnue {
 
@@ -20,12 +23,28 @@ enum class HugePageMode {
 	Off,
 };
 
-bool load(const std::string& path, std::string& error);
+// Load a single shared weight file for both perspectives (symmetric rules such as
+// Freestyle/Standard). Passing "<internal>" or "default" unloads NNUE.
+bool load(const std::string& path, std::string& error, Rule rule = Rule::Freestyle);
+// Load or clear one perspective slot (P1 = Black-to-move, P2 = White-to-move).
+// NNUE becomes active once both slots hold weights compatible with the active rule.
+bool loadSide(Piece side, const std::string& path, std::string& error, Rule rule = Rule::Freestyle);
+// Atomically load a Black/White weight pair (asymmetric rules such as Renju).
+// Passing identical paths shares a single Weight allocation; passing "<internal>" / "default"
+// for both unloads NNUE.
+bool loadPair(const std::string& blackPath, const std::string& whitePath, std::string& error,
+			  Rule rule = Rule::Freestyle);
+void unload();
+// Unload any loaded or staged weights that do not support `rule`.
+bool unloadIfIncompatible(Rule rule);
 void setHugePages(HugePageMode mode);
 HugePageMode hugePages();
 void setThreadCount(size_t threads);
 size_t threadCount();
 bool enabled();
+uint32_t loadedRuleMask();
+bool supportsRule(Rule rule);
+bool isDualWeight();
 const char* isa();
 int evaluate(const Position& position, float* wdl = nullptr);
 // Evaluates Rapfi NNUE policy logits for the given candidate squares (outScores
