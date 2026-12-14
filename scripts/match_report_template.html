@@ -109,7 +109,8 @@ const BIN = ['LL','LD','WL/DD','WD','WW'];
 const STATUS = {INVALID:'无效 · 审计或运行故障', H1_ACCEPTED:'通过 · 接受 H1', H0_REJECTED:'否决 · 接受 H0', INCONCLUSIVE:'未决 · 用尽对局', running:'进行中'};
 const MATE = 30000;
 const secs = ms => `${+(ms / 1000).toFixed(3)}`;
-const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${secs(M.tc_ms[0])}+${secs(M.tc_ms[1])}s）` : ''}`
+const hasTcMs = Array.isArray(M.tc_ms) && M.tc_ms.length >= 2 && Number.isFinite(Number(M.tc_ms[0])) && Number.isFinite(Number(M.tc_ms[1]));
+const budget = M.mode === 'clock' ? `棋钟 ${M.tc}${M.tc_scale && Math.abs(M.tc_scale - 1) > 1e-3 && hasTcMs ? `（按速度 ×${fmt(M.tc_scale, 3)} → ${secs(Number(M.tc_ms[0]))}+${secs(Number(M.tc_ms[1]))}s）` : ''}`
   : M.mode === 'nodes' ? `固定 ${Number(M.nodes).toLocaleString()} 节点/步` : `${M.movetime} ms/步`;
 const base = p => String(p || '').split(/[\\/]/).pop();
 

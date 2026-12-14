@@ -4438,6 +4438,106 @@ const runCase = async (job, moves) => {
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
             self.assertIn("DASHBOARD_JS_OK", res.stdout)
 
+        # 11. R3-P2-3: Standard lease reporting rule-less forfeit MUST succeed & mark job INVALID (not trigger IntegrityError).
+        std_book = self.tmp_path / "std_r3_book.json"
+        std_book.write_text(
+            json.dumps({
+                "rule": "standard",
+                "openings": [
+                    {"id": "std_r3_0", "moves": ["7,7", "8,8"]},
+                    {"id": "std_r3_1", "moves": ["7,7", "6,8"]},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        forfeit_store = mc.ClusterStore(self.tmp_path / "std_forfeit.db")
+        try:
+            f_jid = forfeit_store.create_sprt_job({
+                "job_id": "sprt-std-forfeit",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "rule": "standard",
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(std_book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+            })["job_id"]
+            cl_ff = forfeit_store.claim_tasks(
+                "w-ff", max_tasks=1, max_threads=1, has_nnue=False,
+                worker_capabilities=list(mc.WORKER_CAPABILITIES),
+            )
+            t_ff = cl_ff["tasks"][0]
+            ff_resp = forfeit_store.submit_results(
+                "w-ff", f_jid, [{"task_idx": t_ff["task_idx"], "lease_epoch": t_ff["lease_epoch"], "forfeit": "black flagged"}]
+            )
+            self.assertEqual(ff_resp["job_status"], "INVALID")
+            self.assertEqual(forfeit_store.get_job_detail(f_jid)["status"], "INVALID")
+        finally:
+            forfeit_store.close()
+
+        # 12. R3-P2-2: Startup audit invalidates a Standard job containing a done task with result_json IS NULL.
+        null_res_db = self.tmp_path / "std_null_res.db"
+        null_store = mc.ClusterStore(null_res_db)
+        try:
+            n_jid = null_store.create_sprt_job({
+                "job_id": "sprt-std-null-res",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "rule": "standard",
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(std_book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+            })["job_id"]
+            with null_store._tx():
+                null_store.conn.execute("UPDATE tasks SET state='done', result_json=NULL WHERE job_id=? AND task_idx=0", (n_jid,))
+                null_store.conn.execute("UPDATE jobs SET status='H1_ACCEPTED' WHERE job_id=?", (n_jid,))
+        finally:
+            null_store.close()
+        null_reopened = mc.ClusterStore(null_res_db)
+        try:
+            self.assertEqual(null_reopened.get_job_detail(n_jid)["status"], "INVALID")
+        finally:
+            null_reopened.close()
+
+        # 13. R3-P1-5: Cluster SPRT rejects asymmetric Hash overrides in base_opts/cand_opts (create_sprt_job + Worker).
+        with self.assertRaisesRegex(ValueError, "conflicts with declared hash_mb=32"):
+            self.store.create_sprt_job({
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "rule": "standard",
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "hash_mb": 32,
+                "cand_opts": {"Hash": 128},
+                "openings": str(std_book),
+                "max_pairs": 1,
+                "min_pairs": 1,
+            })
+        with self.assertRaisesRegex(ValueError, "conflicts with declared hash_mb=32"):
+            mc.sanitize_and_validate_threads({"hash": 64}, 1, "worker-cand", expected_hash_mb=32)
+
+        # 14. R3-P2-7: load_and_schedule_openings reads opening file once so hash always matches scheduled openings.
+        read_count = 0
+        orig_read_bytes = Path.read_bytes
+
+        def counting_read(self_p: Path):
+            nonlocal read_count
+            if self_p.resolve() == std_book.resolve():
+                read_count += 1
+            return orig_read_bytes(self_p)
+
+        with patch.object(Path, "read_bytes", counting_read):
+            sched_once, sha_once = mc.load_and_schedule_openings(std_book, 2, 42, "movetime", None, rule="standard")
+        self.assertEqual(read_count, 1)
+        self.assertEqual(len(sched_once), 2)
+        self.assertEqual(sha_once, mt.sha256_file(std_book))
+
 
 if __name__ == "__main__":
     unittest.main()

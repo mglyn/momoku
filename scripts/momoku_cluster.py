@@ -165,13 +165,20 @@ def parse_kv_pairs(items: list[str] | None) -> dict[str, str | int]:
 
 
 def sanitize_and_validate_threads(
-    opts: dict[str, Any] | None, expected_threads: int, context: str
+    opts: dict[str, Any] | None,
+    expected_threads: int,
+    context: str,
+    *,
+    expected_hash_mb: int | None = None,
 ) -> dict[str, str | int]:
-    """Ensure extra UCI options are well-formed and no case-variant of `Threads` conflicts."""
+    """Ensure extra UCI options are well-formed and Threads / (optional) Hash do not conflict."""
     mt.validate_uci_options_map(opts, context)
     clean: dict[str, str | int] = {}
     for k, v in (opts or {}).items():
-        if str(k).strip().lower() == "threads":
+        kl = str(k).strip().lower()
+        if kl == "threads":
+            if isinstance(v, bool):
+                raise ValueError(f"{context}: invalid Threads option value {v!r}")
             try:
                 parsed = int(v)
             except (TypeError, ValueError) as exc:
@@ -179,6 +186,18 @@ def sanitize_and_validate_threads(
             if parsed != expected_threads:
                 raise ValueError(
                     f"{context}: option {k}={parsed} conflicts with declared threads={expected_threads}"
+                )
+            continue
+        if kl == "hash" and expected_hash_mb is not None:
+            if isinstance(v, bool):
+                raise ValueError(f"{context}: invalid Hash option value {v!r}")
+            try:
+                parsed_h = int(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{context}: invalid Hash option value {v!r}") from exc
+            if parsed_h != expected_hash_mb:
+                raise ValueError(
+                    f"{context}: option {k}={parsed_h} conflicts with declared hash_mb={expected_hash_mb}"
                 )
             continue
         clean[str(k)] = v
@@ -630,6 +649,28 @@ def resolve_openings_file(spec: str, rule: str = mt.DEFAULT_RULE) -> Path:
     return p
 
 
+def load_and_schedule_openings(
+    openings_path: Path,
+    count: int,
+    seed: int,
+    mode: str,
+    draw_adj: dict[str, int] | None,
+    rule: str = mt.DEFAULT_RULE,
+) -> tuple[list[dict[str, Any]], str]:
+    """Read an opening book once, hashing and validating the exact bytes used to schedule tasks."""
+    raw_bytes = openings_path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    data = json.loads(raw_bytes.decode("utf-8"))
+    openings = mt.load_match_openings_from_data(data, openings_path.name, draw_adj, rule=rule)
+    rng = random.Random(seed)
+    rng.shuffle(openings)
+    if count > len(openings):
+        if mode == "nodes":
+            return openings, digest
+        return (openings * ((count // len(openings)) + 1))[:count], digest
+    return openings[:count], digest
+
+
 def build_scheduled_openings(
     openings_path: Path,
     count: int,
@@ -638,14 +679,8 @@ def build_scheduled_openings(
     draw_adj: dict[str, int] | None,
     rule: str = mt.DEFAULT_RULE,
 ) -> list[dict[str, Any]]:
-    openings = mt.load_match_openings(openings_path, draw_adj, rule=rule)
-    rng = random.Random(seed)
-    rng.shuffle(openings)
-    if count > len(openings):
-        if mode == "nodes":
-            return openings
-        return (openings * ((count // len(openings)) + 1))[:count]
-    return openings[:count]
+    scheduled, _ = load_and_schedule_openings(openings_path, count, seed, mode, draw_adj, rule=rule)
+    return scheduled
 
 
 def format_budget_label(cfg: dict[str, Any]) -> str:
@@ -1539,17 +1574,21 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
-            # DB-level rollback guard (R2-P1-6): even if an older Coordinator binary opens this DB,
-            # SQLite itself aborts committing any rule-less/mismatched non-fault result to a non-freestyle job.
+            # DB-level rollback guard (R2-P1-6 / R3-P2-2 / R3-P2-3): even if an older Coordinator binary
+            # opens this DB, SQLite itself aborts committing any rule-less/mismatched scored result to
+            # a non-freestyle job, while still allowing verified fault/forfeit records to invalidate jobs.
+            self._has_non_freestyle_trigger = False
             try:
                 self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
                 self.conn.execute(
                     """
-                    CREATE TRIGGER IF NOT EXISTS trg_tasks_require_non_freestyle_rule_result
+                    CREATE TRIGGER trg_tasks_require_non_freestyle_rule_result
                     BEFORE UPDATE OF state, result_json ON tasks
                     WHEN NEW.state = 'done'
                      AND NEW.result_json IS NOT NULL
                      AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
                      AND EXISTS (
                          SELECT 1 FROM jobs j
                          WHERE j.job_id = NEW.job_id
@@ -1563,14 +1602,15 @@ class ClusterStore:
                     END
                     """
                 )
+                self._has_non_freestyle_trigger = True
             except sqlite3.OperationalError:
-                pass
+                self._has_non_freestyle_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
-            if cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
+            if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
 
             # Defense-in-depth startup audit: invalidate any non-freestyle job containing completed
-            # non-fault tasks without verified matching rule identity (e.g., from an offline rollback).
+            # non-fault tasks without verified matching rule identity (including NULL / malformed rows).
             rule_audit_jobs = self.conn.execute(
                 "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
             ).fetchall()
@@ -1584,17 +1624,29 @@ class ClusterStore:
                 if jrule == "freestyle":
                     continue
                 done_rule_rows = self.conn.execute(
-                    "SELECT task_idx, result_json FROM tasks WHERE job_id=? AND state='done' AND result_json IS NOT NULL",
+                    "SELECT task_idx, result_json FROM tasks WHERE job_id=? AND state='done'",
                     (jid,),
                 ).fetchall()
                 bad_tasks: list[int] = []
                 for dr in done_rule_rows:
+                    if dr["result_json"] is None:
+                        bad_tasks.append(int(dr["task_idx"]))
+                        if len(bad_tasks) >= 5:
+                            break
+                        continue
                     try:
                         rj = json.loads(dr["result_json"])
                     except Exception:
                         bad_tasks.append(int(dr["task_idx"]))
+                        if len(bad_tasks) >= 5:
+                            break
                         continue
-                    if rj.get("fault"):
+                    if not isinstance(rj, dict):
+                        bad_tasks.append(int(dr["task_idx"]))
+                        if len(bad_tasks) >= 5:
+                            break
+                        continue
+                    if rj.get("fault") or rj.get("forfeit"):
                         continue
                     try:
                         verify_reported_rule_identity(
@@ -1865,11 +1917,17 @@ class ClusterStore:
         if lease_ttl_s < 30.0:
             raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         rule = mt.normalize_rule(spec.get("rule"), context="SPRT rule")
+        if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
-        base_opts = sanitize_and_validate_threads(spec.get("base_opts"), threads, "SPRT base_opts")
-        cand_opts = sanitize_and_validate_threads(spec.get("cand_opts"), threads, "SPRT cand_opts")
+        base_opts = sanitize_and_validate_threads(
+            spec.get("base_opts"), threads, "SPRT base_opts", expected_hash_mb=hash_mb
+        )
+        cand_opts = sanitize_and_validate_threads(
+            spec.get("cand_opts"), threads, "SPRT cand_opts", expected_hash_mb=hash_mb
+        )
         reject_nnue_file_in_opts(base_opts, "SPRT base_opts")
         reject_nnue_file_in_opts(cand_opts, "SPRT cand_opts")
 
@@ -1895,7 +1953,7 @@ class ClusterStore:
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec, rule=rule)
-        scheduled = build_scheduled_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
+        scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
         max_pairs = len(scheduled)
 
         job_id = str(spec.get("job_id") or make_job_id("sprt"))
@@ -1933,7 +1991,7 @@ class ClusterStore:
             "watchdog_s": watchdog_s,
             "lease_ttl_s": lease_ttl_s,
             "openings_name": openings_path.name,
-            "openings_sha256": mt.sha256_file(openings_path),
+            "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
         }
         empty_sprt = dataclasses.asdict(mt.compute_pentanomial_sprt([0, 0, 0, 0, 0], 0, 0, 0, elo0, elo1, alpha, beta))
@@ -1985,6 +2043,8 @@ class ClusterStore:
             raise ValueError(f"unsupported tournament format: {fmt!r}")
 
         rule = mt.normalize_rule(spec.get("rule"), context="tournament rule")
+        if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
         nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
 
@@ -2048,7 +2108,7 @@ class ClusterStore:
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
-        scheduled = build_scheduled_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
+        scheduled, openings_sha256 = load_and_schedule_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
         pairs_per_matchup = len(scheduled)
 
         matchups: list[dict[str, Any]] = []
@@ -2082,7 +2142,7 @@ class ClusterStore:
             "watchdog_s": watchdog_s,
             "lease_ttl_s": lease_ttl_s,
             "openings_name": openings_path.name,
-            "openings_sha256": mt.sha256_file(openings_path),
+            "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
         }
 
@@ -4527,11 +4587,17 @@ class ClusterWorker:
                 eff_nnue_sha = None
 
             def build_common_opts(threads: int, extra: dict[str, Any] | None, ctx: str) -> dict[str, str | int]:
-                clean_extra = sanitize_and_validate_threads(extra, threads, ctx)
+                job_hash_mb = int(cfg.get("hash_mb", 32))
+                clean_extra = sanitize_and_validate_threads(
+                    extra,
+                    threads,
+                    ctx,
+                    expected_hash_mb=job_hash_mb if job["kind"] == "sprt" else None,
+                )
                 reject_nnue_file_in_opts(clean_extra, ctx)
                 opts: dict[str, str | int] = {
                     "Threads": threads,
-                    "Hash": int(cfg.get("hash_mb", 32)),
+                    "Hash": job_hash_mb,
                 }
                 # Set Rule BEFORE NNUEFile so Engine::load_nnue checks the target rule's mask.
                 # Omit Rule for Freestyle to preserve compatibility with pre-PR#115 binaries.
