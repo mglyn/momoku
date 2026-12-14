@@ -346,19 +346,69 @@ uint64_t Position::lineCode(Square sq, int direction) const {
 	return code >> (2 * (coordinate - Eval::HALF_LINE_LEN));
 }
 
+uint64_t Position::lineCode11(Square sq, int direction) const {
+	assert(!notin(sq));
+	assert(direction >= 0 && direction < 4);
+
+	const int x = sq.abx(), y = sq.aby();
+	uint64_t code = 0;
+	int coordinate = y;
+	switch (direction) {
+	case 0:
+		code = codeLR[x];
+		break;
+	case 1:
+		code = codeUD[y];
+		coordinate = x;
+		break;
+	case 2:
+		code = codeMain[x - y + BOARD_LENGTH - 1];
+		break;
+	case 3:
+		code = codeVice[x + y];
+		break;
+	}
+
+	assert(coordinate >= Eval::HALF_LINE_LEN_11);
+	return code >> (2 * (coordinate - Eval::HALF_LINE_LEN_11));
+}
+
+template <Rule R> void Position::initUnits() {
+	StateInfo& st = _st[_cntMove];
+	for (Square sq{0}; sq < BOARD_SIZE; ++sq) {
+		if (!notin(sq)) {
+			Unit& v = units[sq];
+			v.square = static_cast<uint16_t>(sq._sq);
+
+			for (int i = 0; i < 4; ++i) {
+				if constexpr (R == Rule::Freestyle)
+					v.line[i] = Eval::decodeLine(lineCode(sq, i));
+				else
+					v.line[i] = Eval::decodeLineStandard(lineCode11(sq, i));
+			}
+			const auto pair = v.combPair();
+			addEmptyPoint(st, pair[P1], pair[P2]);
+			v.typePair = packTypes(pair[P1].type(), pair[P2].type());
+		}
+	}
+}
+
 // set empty board
-Position::Position(int gameSize, bool maintainClassicalEval) : maintainClassicalEval_(maintainClassicalEval) {
+Position::Position(int gameSize, bool maintainClassicalEval, Rule rule)
+	: maintainClassicalEval_(maintainClassicalEval), rule_(rule),
+	  restoreStride_(rule == Rule::Freestyle ? RESTORE_STRIDE_FREESTYLE : RESTORE_STRIDE_11) {
 	assert(gameSize == RULE_BOARD_SIZE);
+	assert(rule == Rule::Freestyle || rule == Rule::Standard);
 	(void)gameSize;
 	_gameSize = RULE_BOARD_SIZE;
 
 	_cntMove = 0;
 	_side_to_move = P1;
 
-	moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
-	_st = new StateInfo[_gameSize * _gameSize + 1]{};
-
-	StateInfo& st = _st[_cntMove];
+	const size_t plySlots = static_cast<size_t>(_gameSize * _gameSize + 1);
+	moveRestore = new Unit[plySlots * restoreStride_]{};
+	_st = new StateInfo[plySlots]{};
+	_st[0].key = StateInfo::INITIAL_KEY ^ ruleProfile(rule_).zobristSalt;
 
 	for (Square sq{0}; sq < BOARD_SIZE; ++sq) {
 
@@ -370,30 +420,10 @@ Position::Position(int gameSize, bool maintainClassicalEval) : maintainClassical
 			and2Bits(C_Empty, sq);
 		}
 	}
-	for (Square sq{0}; sq < BOARD_SIZE; ++sq) {
-
-		if (!notin(sq)) {
-
-			constexpr int d = Eval::HALF_LINE_LEN;
-			int x = sq.abx(), y = sq.aby();
-			uint64_t code[4] = {(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
-								(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
-								(y - 2 * d) < 0 ? codeMain[x - y + BOARD_LENGTH - 1] << 2 * (2 * d - y)
-												: codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
-								(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y)
-												: codeVice[x + y] >> 2 * (y - 2 * d)};
-
-			Unit& v = units[sq];
-			v.square = static_cast<uint16_t>(sq._sq);
-
-			for (int i = 0; i < 4; i++) {
-				v.line[i] = Eval::decodeLine(code[i] >> 8);
-			}
-			const auto pair = v.combPair();
-			addEmptyPoint(st, pair[P1], pair[P2]);
-			v.typePair = packTypes(pair[P1].type(), pair[P2].type());
-		}
-	}
+	if (rule_ == Rule::Freestyle)
+		initUnits<Rule::Freestyle>();
+	else
+		initUnits<Rule::Standard>();
 }
 
 Position::Position(const Position& cpos) {
@@ -401,6 +431,8 @@ Position::Position(const Position& cpos) {
 	_cntMove = cpos._cntMove;
 	_side_to_move = cpos._side_to_move;
 	maintainClassicalEval_ = cpos.maintainClassicalEval_;
+	rule_ = cpos.rule_;
+	restoreStride_ = cpos.restoreStride_;
 
 	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
 	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
@@ -410,27 +442,31 @@ Position::Position(const Position& cpos) {
 	std::memcpy(content, cpos.content, sizeof(content));
 	std::memcpy(units, cpos.units, sizeof(units));
 
-	moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
-	_st = new StateInfo[_gameSize * _gameSize + 1]{};
-	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
-	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
+	const size_t plySlots = static_cast<size_t>(_gameSize * _gameSize + 1);
+	moveRestore = new Unit[plySlots * restoreStride_]{};
+	_st = new StateInfo[plySlots]{};
+	std::memcpy(moveRestore, cpos.moveRestore, plySlots * restoreStride_ * sizeof(Unit));
+	std::memcpy(_st, cpos._st, plySlots * sizeof(StateInfo));
 }
 
 Position& Position::operator=(const Position& cpos) {
 	if (this == &cpos)
 		return *this;
 
-	if (_gameSize != cpos._gameSize) {
+	const size_t plySlots = static_cast<size_t>(cpos._gameSize * cpos._gameSize + 1);
+	if (_gameSize != cpos._gameSize || restoreStride_ != cpos.restoreStride_) {
 		delete[] moveRestore;
 		delete[] _st;
 		_gameSize = cpos._gameSize;
-		moveRestore = new MoveRestore[_gameSize * _gameSize + 1]{};
-		_st = new StateInfo[_gameSize * _gameSize + 1]{};
+		restoreStride_ = cpos.restoreStride_;
+		moveRestore = new Unit[plySlots * restoreStride_]{};
+		_st = new StateInfo[plySlots]{};
 	}
 
 	_cntMove = cpos._cntMove;
 	_side_to_move = cpos._side_to_move;
 	maintainClassicalEval_ = cpos.maintainClassicalEval_;
+	rule_ = cpos.rule_;
 
 	std::memcpy(codeLR, cpos.codeLR, sizeof(codeLR));
 	std::memcpy(codeUD, cpos.codeUD, sizeof(codeUD));
@@ -439,8 +475,8 @@ Position& Position::operator=(const Position& cpos) {
 
 	std::memcpy(content, cpos.content, sizeof(content));
 	std::memcpy(units, cpos.units, sizeof(units));
-	std::memcpy(moveRestore, cpos.moveRestore, (_gameSize * _gameSize + 1) * sizeof(MoveRestore));
-	std::memcpy(_st, cpos._st, (_gameSize * _gameSize + 1) * sizeof(StateInfo));
+	std::memcpy(moveRestore, cpos.moveRestore, plySlots * restoreStride_ * sizeof(Unit));
+	std::memcpy(_st, cpos._st, plySlots * sizeof(StateInfo));
 
 	return *this;
 }
@@ -470,13 +506,20 @@ constexpr static void updateRange(Range& rg, const Range& _rg, Square sq, int le
 }
 
 void Position::make_move(Square sq) {
-	if (maintainClassicalEval_)
-		make_move_impl<true>(sq);
-	else
-		make_move_impl<false>(sq);
+	if (rule_ == Rule::Freestyle) {
+		if (maintainClassicalEval_)
+			make_move_impl<Rule::Freestyle, true>(sq);
+		else
+			make_move_impl<Rule::Freestyle, false>(sq);
+	} else {
+		if (maintainClassicalEval_)
+			make_move_impl<Rule::Standard, true>(sq);
+		else
+			make_move_impl<Rule::Standard, false>(sq);
+	}
 }
 
-template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
+template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	assert(_cntMove < _gameSize * _gameSize);
 	assert(!notin(sq));
 	assert(content[sq] == Empty);
@@ -506,7 +549,9 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	nextCand[sx] &= static_cast<uint16_t>(~bitMask);
 	nextOcc[sx] |= bitMask;
 
-	MoveRestore& restore = moveRestore[_cntMove];
+	constexpr int d = (R == Rule::Freestyle) ? Eval::HALF_LINE_LEN : Eval::HALF_LINE_LEN_11;
+	constexpr int RestoreStride = (R == Rule::Freestyle) ? RESTORE_STRIDE_FREESTYLE : RESTORE_STRIDE_11;
+	Unit* restore = moveRestore + static_cast<size_t>(_cntMove) * RestoreStride;
 	int restoreIndex = 0;
 
 	_cntMove++;
@@ -525,7 +570,6 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 	st.cntT[type(P1, sq)][P1]--;
 	st.cntT[type(P2, sq)][P2]--;
 
-	constexpr int d = Eval::HALF_LINE_LEN;
 	int x = sq.abx(), y = sq.aby();
 	uint64_t code[4] = {(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
 						(x - 2 * d) < 0 ? codeUD[y] << 2 * (2 * d - x) : codeUD[y] >> 2 * (x - 2 * d),
@@ -533,10 +577,17 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 										: codeMain[x - y + BOARD_LENGTH - 1] >> 2 * (y - 2 * d),
 						(y - 2 * d) < 0 ? codeVice[x + y] << 2 * (2 * d - y) : codeVice[x + y] >> 2 * (y - 2 * d)};
 
-	// In each 9-cell sliding window (offsets -d..+d, 2 bits/cell), bits [2*d+1 : 2*d]
-	// carry the 2-bit PieceCode of the center cell npos (C_Empty == 0). Any non-zero
-	// value filters out occupied cells (including the new stone at j == 0) and walls.
+	// In each (2*d+1)-cell sliding window (offsets -d..+d, 2 bits/cell), bits
+	// [2*d+1 : 2*d] carry the 2-bit PieceCode of the center cell npos (C_Empty == 0).
+	// Any non-zero value filters out occupied cells (including j == 0) and walls.
 	constexpr uint64_t WINDOW_CENTER_MASK = 0x3ULL << (2 * d);
+
+	auto decodeWindow = [](uint64_t window) -> Eval::LinePatternPair {
+		if constexpr (R == Rule::Freestyle)
+			return Eval::decodeLine(window);
+		else
+			return Eval::decodeLineStandard(window);
+	};
 
 	forEachDirection([&](auto dirTag) {
 		constexpr int Dir = dirTag.value;
@@ -556,7 +607,7 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 			Unit& v = units[npos];
 			if constexpr (MaintainClassicalEval) {
 				const Eval::LinePatternPair oldLine = v.line[Dir];
-				const Eval::LinePatternPair newLine = Eval::decodeLine(c);
+				const Eval::LinePatternPair newLine = decodeWindow(c);
 				if (oldLine == newLine) {
 					const uint8_t typePair = v.typePair;
 					const FType moverType = static_cast<FType>(_side_to_move == P1 ? typePair & 0xF : typePair >> 4);
@@ -596,7 +647,7 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 				// Load the 8-byte Unit once into a register so check, journaling, threat
 				// re-classification, and write-back stay free of STLF stalls.
 				const PackedUnit unit = PackedUnit::load(v);
-				const uint8_t newLineByte = linePatternByte(Eval::decodeLine(c));
+				const uint8_t newLineByte = linePatternByte(decodeWindow(c));
 				if (unit.lineByte<Dir>() == newLineByte) {
 					if (unit.moverType(_side_to_move) == T5)
 						st.T5Square = npos;
@@ -620,7 +671,7 @@ template <bool MaintainClassicalEval> void Position::make_move_impl(Square sq) {
 			}
 		}
 	});
-	assert(restoreIndex <= 4 * 2 * Eval::HALF_LINE_LEN);
+	assert(restoreIndex <= RestoreStride);
 	st.restoredNeighbors = static_cast<uint8_t>(restoreIndex);
 	_side_to_move = ~_side_to_move;
 
@@ -651,7 +702,9 @@ void Position::undo() {
 
 	_cntMove--;
 
-	const MoveRestore& restore = moveRestore[_cntMove];
+	const size_t offset = rule_ == Rule::Freestyle ? (static_cast<size_t>(_cntMove) * RESTORE_STRIDE_FREESTYLE)
+												   : (static_cast<size_t>(_cntMove) * RESTORE_STRIDE_11);
+	const Unit* restore = moveRestore + offset;
 	for (int i = 0; i < count; ++i) {
 		const Unit& previous = restore[i];
 		units[previous.square] = previous;

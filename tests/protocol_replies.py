@@ -37,16 +37,26 @@ def check(engine, weight=None):
                     break
             else:
                 raise AssertionError("EOF waiting for b'uciok'")
-            if "option name Rule type combo default freestyle var freestyle" not in uci_lines:
+            if "option name Rule type combo default freestyle var freestyle var standard" not in uci_lines:
                 raise AssertionError(f"missing Rule combo option in uci output: {uci_lines!r}")
             if "option name NNUEBlackFile type string default <internal>" not in uci_lines:
                 raise AssertionError(f"missing NNUEBlackFile option in uci output: {uci_lines!r}")
             if "option name NNUEWhiteFile type string default <internal>" not in uci_lines:
                 raise AssertionError(f"missing NNUEWhiteFile option in uci output: {uci_lines!r}")
 
-            send("setoption name Rule value freestyle")
+            send("setoption name Rule value standard")
             send("setoption name Threads value 1")
             send("setoption name Hash value 32")
+            send("isready")
+            receive(b"readyok")
+
+            # Standard rule tactical smoke: play unique exact-5 (7,10) instead of 6-in-a-row overline (8,7).
+            send("position startpos moves 5,7 7,5 6,7 0,1 7,7 0,3 9,7 14,0 10,7 14,2 7,6 14,4 7,8 0,6 7,9 0,8")
+            send("go depth 4")
+            if receive(b"bestmove ").strip() != b"bestmove 7,10":
+                raise AssertionError("Standard rule must play exact-5 (7,10) over 6-in-a-row overline (8,7)")
+
+            send("setoption name Rule value freestyle")
             send("isready")
             receive(b"readyok")
 
@@ -73,8 +83,18 @@ def check(engine, weight=None):
                 send("go nodes 200")
                 if receive(b"bestmove ").strip() == b"bestmove none":
                     raise AssertionError("no move with NNUEHugePages=off")
+                # Switching to Standard must auto-unload incompatible Freestyle NNUE (eval reports nnue 0).
+                send("setoption name Rule value standard")
+                send("isready")
+                receive(b"readyok")
+                send("eval")
+                std_eval_line = receive(b"info eval ").decode()
+                if not std_eval_line.strip().endswith("nnue 0"):
+                    raise AssertionError(f"switching from Freestyle NNUE to Standard must drop incompatible weight: {std_eval_line!r}")
+                send("setoption name Rule value freestyle")
+                send("isready")
+                receive(b"readyok")
                 # Verify two-slot NNUEBlackFile / NNUEWhiteFile loading roundtrip.
-                send("setoption name NNUEFile value <internal>")
                 send("setoption name NNUEBlackFile value " + weight)
                 send("setoption name NNUEWhiteFile value " + weight)
                 send("isready")

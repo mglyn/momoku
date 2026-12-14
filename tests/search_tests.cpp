@@ -2364,8 +2364,8 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	const RuleProfile& rj = ruleProfile(Rule::Renju);
 	check(fs.implemented && fs.symmetricWeights && fs.zobristSalt == 0ULL,
 		  "Freestyle profile must be implemented, symmetric, and keep zobristSalt == 0 for NFC");
-	check(!st.implemented && st.symmetricWeights && st.zobristSalt != 0ULL,
-		  "Standard profile must be symmetric with non-zero zobristSalt and gated until implemented");
+	check(st.implemented && st.symmetricWeights && st.zobristSalt != 0ULL,
+		  "Standard profile must be implemented, symmetric, and have non-zero zobristSalt");
 	check(!rj.implemented && !rj.symmetricWeights && rj.zobristSalt != 0ULL && rj.zobristSalt != st.zobristSalt,
 		  "Renju profile must be asymmetric with distinct non-zero zobristSalt");
 
@@ -2396,11 +2396,15 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(!engine.has_tune_param_override("FutilityBase"), "untouched param must not be marked overridden");
 	check(engine.get_options()["RazorBase"] == 77, "RazorBase option value must reflect override");
 
-	check(!engine.set_rule(Rule::Standard, error) && !error.empty(),
-		  "unimplemented Standard rule must fail cleanly in PR 0");
-	check(!engine.set_rule(Rule::Renju, error) && !error.empty(), "unimplemented Renju rule must fail cleanly in PR 0");
+	check(engine.set_rule(Rule::Standard, error) && error.empty(), "setting Standard rule must succeed");
+	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
+		  "switching to Standard must preserve explicit parameter overrides");
+	check(!engine.set_rule(Rule::Renju, error) && !error.empty(), "unimplemented Renju rule must fail cleanly");
+	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
+		  "rejected rule change must preserve active Standard rule and parameter overrides");
+	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "switching back to Freestyle must succeed");
 	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
-		  "rejected rule change must preserve active rule and parameter overrides");
+		  "switching back to Freestyle must preserve explicit parameter overrides");
 
 	engine.clear_tune_param_overrides();
 	check(!engine.has_tune_param_override("RazorBase"), "clear_tune_param_overrides must clear override set");
@@ -2522,6 +2526,65 @@ void test_nnue_dual_slot_and_rule_mask(const char* weightPath) {
 	check(Nnue::load(weightPath, error, Rule::Freestyle), error);
 }
 
+void test_standard_exact_five_search_tactics(SearchHarness& harness) {
+	Engine& engine = harness.raw_engine();
+	std::string error;
+	struct RuleResetGuard {
+		Engine& eng;
+		~RuleResetGuard() {
+			std::string err;
+			eng.set_rule(Rule::Freestyle, err);
+		}
+	} resetGuard{engine};
+
+	check(engine.set_rule(Rule::Standard, error) && error.empty(), error);
+
+	// 1. Choose unique exact-5 win (7,10) (with (7,5) blocked by White) over fake 6-in-a-row overline (8,7).
+	{
+		const std::vector<Square> seq{
+			Square(5, 7), Square(7, 5),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 3),
+			Square(9, 7), Square(14, 0), Square(10, 7), Square(14, 2), Square(7, 6), Square(14, 4),
+			Square(7, 8), Square(0, 6),	 Square(7, 9),	Square(0, 8),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(7, 10) && is_win(res.score),
+			  "Standard search must pick exact-5 win (7,10) over 6-stone overline (8,7), got " +
+				  square_name(res.bestMove));
+	}
+
+	// 2. Ignore opponent's fake 6-in-a-row overline (8,7) and play winning TH4 at (5,12).
+	{
+		const std::vector<Square> seq{
+			Square(3, 12), Square(5, 7),  Square(4, 12), Square(6, 7),	Square(6, 12),
+			Square(7, 7),  Square(14, 0), Square(9, 7),	 Square(14, 1), Square(10, 7),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(5, 12) && is_win(res.score),
+			  "Standard search must ignore opponent overline (8,7) and win with TH4 at (5,12), got " +
+				  square_name(res.bestMove));
+
+		// Sanity contrast: under Freestyle, (8,7) IS a winning threat for White, so Black must block (8,7).
+		check(engine.set_rule(Rule::Freestyle, error), error);
+		const SearchResult freeRes = harness.run_depth(seq, 4, true);
+		check(freeRes.bestMove == Square(8, 7),
+			  "Freestyle search must block White's 6-in-a-row threat (8,7), got " + square_name(freeRes.bestMove));
+		check(engine.set_rule(Rule::Standard, error), error);
+	}
+
+	// 3. Defend opponent's real exact-5 (8,7) instead of opponent's fake overline (3,7).
+	{
+		// White has O(2,7) _(3,7) O(4,7) O(5,7) O(6,7) O(7,7) _(8,7): (3,7) makes 6 (not a win), (8,7) makes exact 5.
+		const std::vector<Square> seq{
+			Square(14, 0), Square(2, 7),  Square(14, 1), Square(4, 7),	Square(14, 2),
+			Square(5, 7),  Square(14, 3), Square(6, 7),	 Square(14, 4), Square(7, 7),
+		};
+		const SearchResult res = harness.run_depth(seq, 4, true);
+		check(res.bestMove == Square(8, 7),
+			  "Standard search must block opponent's unique exact-5 (8,7) instead of overline (3,7), got " +
+				  square_name(res.bestMove));
+	}
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -2552,6 +2615,7 @@ int main(int argc, char** argv) {
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
 		run_test("rule_profile_and_param_overrides", [&] { test_rule_profile_and_param_overrides(harness); });
+		run_test("standard_exact_five_search_tactics", [&] { test_standard_exact_five_search_tactics(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);

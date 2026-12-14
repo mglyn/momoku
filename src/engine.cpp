@@ -226,7 +226,7 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 		Nnue::unloadIfIncompatible(rule_);
 
 	// The evaluator is fixed for this search; NNUE never consumes the classical sum.
-	Position pos(gameSize, !Nnue::enabled());
+	Position pos(gameSize, !Nnue::enabled(), rule_);
 	for (auto& sq : seq) {
 		pos.make_move(sq);
 	}
@@ -295,7 +295,7 @@ uint64_t Engine::nodes_searched() const {
 
 void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
 
-	Position pos(gameSize);
+	Position pos(gameSize, true, rule_);
 	for (auto& sq : seq) {
 		pos.make_move(sq);
 	}

@@ -51,7 +51,7 @@ class UciSession {
 	}
 
 	static int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
-								 const std::string& nnuePath);
+								 const std::string& nnuePath, Rule rule = Rule::Freestyle);
 
   private:
 	void attach_callbacks();

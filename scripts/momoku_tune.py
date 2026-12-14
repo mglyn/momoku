@@ -2028,6 +2028,9 @@ def gate_configuration(report: dict[str, Any], preset: str, book: Path, legacy_b
     nps = probe.get("median_nps", 0)
     if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
         errors.append("NNUE differs from the calibrated network")
+    if any(str(k).strip().lower() == "rule" and str(v).strip().lower() != "freestyle"
+           for o in opts for k, v in (o or {}).items()):
+        errors.append("non-freestyle Rule option does not match freestyle adjudicator")
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
         if "base_supports_game_clock" not in report and legacy_base is not None:

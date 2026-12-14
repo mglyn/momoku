@@ -684,6 +684,8 @@ class ClusterUnitTests(unittest.TestCase):
             {"NNUEWhiteFile": "<internal>"},
             {"nnuewhitefile": str(w2_file)},
             {"NNUEBlackFile": str(w2_file), "NNUEWhiteFile": str(w2_file)},
+            {"Rule": "standard"},
+            {"rule": "freestyle"},
         ):
             for no_nnue, pinned_sha in ((False, w1_sha), (True, None)):
                 with self.assertRaises(ValueError):

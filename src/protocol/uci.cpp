@@ -462,7 +462,7 @@ void UciSession::print_tune_params_json() const {
 
 void UciSession::print_eval() const {
 	const bool useNnue = Nnue::supportsRule(engine_.rule());
-	Position pos(boardSize_, !useNnue);
+	Position pos(boardSize_, !useNnue, engine_.rule());
 	for (Square sq : moves_)
 		pos.make_move(sq);
 
@@ -491,7 +491,7 @@ void UciSession::print_eval() const {
 
 void UciSession::print_policy() const {
 	const bool useNnue = Nnue::supportsRule(engine_.rule());
-	Position pos(boardSize_, !useNnue);
+	Position pos(boardSize_, !useNnue, engine_.rule());
 	for (Square sq : moves_)
 		pos.make_move(sq);
 
@@ -586,6 +586,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		int depthLimit = 12;
 		size_t nodesPerPos = 0;
 		std::string nnuePath;
+		Rule benchRule = engine_.rule();
 		input >> cmd;
 		std::string tok;
 		while (input >> tok) {
@@ -595,6 +596,13 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 			} else if (tok == "--depth" && (input >> tok)) {
 				if (auto v = parse_integer<int>(tok); v && *v > 0)
 					depthLimit = *v;
+			} else if (tok == "--rule" && (input >> tok)) {
+				if (auto parsed = parseRule(tok)) {
+					benchRule = *parsed;
+				} else {
+					emit("info string unsupported bench rule '" + tok + "'");
+					return true;
+				}
 			} else if (auto v = parse_integer<int>(tok); v && *v > 0) {
 				if (*v <= 30)
 					depthLimit = *v;
@@ -604,7 +612,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 				nnuePath = tok;
 			}
 		}
-		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath);
+		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule);
 	} else if (command_with_arguments(line, "setoption")) {
 		std::string name;
 		std::string value;
@@ -655,7 +663,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 // Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
 // that immediately detects any functional change in search, pruning, ordering, or eval.
 int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
-								  const std::string& nnuePath) {
+								  const std::string& nnuePath, Rule rule) {
 	struct ThreadCountGuard {
 		size_t previous;
 		explicit ThreadCountGuard(size_t prev) : previous(prev) {}
@@ -666,7 +674,19 @@ int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimi
 	const ThreadCountGuard restoreThreads((inheritedOptions && inheritedOptions->count("Threads"))
 											  ? static_cast<size_t>((*inheritedOptions)["Threads"])
 											  : Nnue::threadCount());
+	if (nnuePath.empty() && Nnue::enabled() && !Nnue::supportsRule(rule)) {
+		std::cerr << "bench: loaded NNUE weight does not support rule '" << ruleName(rule)
+				  << "'; pass --nnue or unload NNUE first\n";
+		return 1;
+	}
 	Engine benchEngine(16ULL * MEBIBYTE);
+	{
+		std::string error;
+		if (!benchEngine.set_rule(rule, error)) {
+			std::cerr << "bench failed to set rule: " << error << '\n';
+			return 1;
+		}
+	}
 	if (inheritedOptions) {
 		forEachTuneParam([&](const TuneParamDesc& desc) {
 			benchEngine.set_options(desc.name, static_cast<size_t>((*inheritedOptions)[desc.name]));
@@ -762,7 +782,8 @@ int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimi
 	const uint64_t nps = static_cast<uint64_t>(double(totalNodes) / elapsedSec);
 
 	std::cerr << "\n===========================\n"
-			  << "NNUE enabled        : " << (Nnue::enabled() ? "yes" : "no") << " (" << Nnue::isa() << ")\n"
+			  << "Rule                : " << ruleName(rule) << '\n'
+			  << "NNUE enabled        : " << (Nnue::supportsRule(rule) ? "yes" : "no") << " (" << Nnue::isa() << ")\n"
 			  << "Total time (ms)     : " << static_cast<uint64_t>(elapsedSec * 1000.0) << '\n'
 			  << "Nodes searched      : " << totalNodes << '\n'
 			  << "Nodes/second        : " << nps << '\n'

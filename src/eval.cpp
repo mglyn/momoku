@@ -23,11 +23,14 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace Eval {
 
 alignas(64) LinePatternPair LINE_TABLE[LINE_CODE_NB];
+alignas(64) LinePatternPair LINE_TABLE_STANDARD[LINE_CODE_11_NB];
 alignas(64) CombEntry COMB_TABLE[LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB][LINE_PATTERN_NB];
 alignas(64) std::array<Weight, COMB_NB> EMPTY_POINT_WEIGHTS;
 alignas(64) std::array<PolicyWeightPair, COMB_NB> POLICY_WEIGHTS;
@@ -107,6 +110,7 @@ constexpr std::array<int, LINE_PATTERN_NB> DEFAULT_LINE_WEIGHTS{
 std::array<Weight, COMB_NB> DEFAULT_EMPTY_POINT_WEIGHTS{};
 std::array<PolicyWeightPair, COMB_NB> DEFAULT_POLICY_WEIGHTS{};
 alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_NB> LINE_DEFENCE_TABLE{};
+alignas(64) std::array<std::array<uint8_t, SIDE_NUM>, LINE_CODE_11_NB> LINE_DEFENCE_TABLE_STANDARD{};
 
 constexpr uint16_t compactLineCode(uint64_t code) {
 	return static_cast<uint16_t>(((code >> 2) & 0xFF00ULL) | (code & 0x00FFULL));
@@ -207,6 +211,241 @@ void initializeLineDefenceTable() {
 	}
 }
 
+// Inverse of Eval::detail::denseHalfCode11: reconstruct the unique 10-bit half-line
+// encoding for a dense half index in [0, DENSE_HALF_11_NB).
+template <bool NearAtLowBits> uint32_t rawHalfFromDense11(int code) {
+	int visibleLen = 0;
+	int blockSize = 1;
+	while (code >= blockSize) {
+		code -= blockSize;
+		blockSize *= 3;
+		++visibleLen;
+	}
+	assert(visibleLen <= HALF_LINE_LEN_11);
+
+	uint32_t half = 0x3FFu; // wall (C_Invalid = 0b11) beyond visibleLen
+	for (int k = 0; k < visibleLen; ++k, code /= 3) {
+		const uint32_t cell = static_cast<uint32_t>(code % 3);
+		const int shift = NearAtLowBits ? (2 * k) : (2 * (HALF_LINE_LEN_11 - 1 - k));
+		half = (half & ~(0b11u << shift)) | (cell << shift);
+	}
+	return half;
+}
+
+// Exact-5 (Standard) 11-cell line classifier via memoized DP (matching Rapfi's
+// standard pattern semantics):
+//   - realLen >= 6 -> overline (S_OL -> projected to L_NONE: neither a win nor a threat)
+//   - realLen == 5 -> exact five (S_F5 -> L_FIVE)
+//   - fullLen <  5 -> dead (S_DEAD -> L_NONE)
+//   - otherwise classify recursively by placing one more self stone at each empty
+//     cell inside the unblocked span [start, end].
+enum StdColor : uint8_t { SC_SELF = 0, SC_OPPO = 1, SC_EMPT = 2 };
+enum StdPat : uint8_t {
+	SP_DEAD = 0,
+	SP_B2,
+	SP_F2,
+	SP_F2A,
+	SP_F2B,
+	SP_B3,
+	SP_F3,
+	SP_F3S,
+	SP_B4,
+	SP_F4,
+	SP_F5,
+	SP_OL,
+	SP_NB,
+	SP_NIL = 0xFF
+};
+
+constexpr int LINE_LEN_11 = 2 * HALF_LINE_LEN_11 + 1;
+constexpr size_t POW3_11 = 177147;
+
+std::tuple<int, int, int, int> countLine11(const std::array<StdColor, LINE_LEN_11>& line) {
+	constexpr int Mid = HALF_LINE_LEN_11;
+	int realLen = 1;
+	int fullLen = 1;
+	int realInc = 1;
+	int start = Mid;
+	int end = Mid;
+
+	for (int i = Mid - 1; i >= 0; --i) {
+		if (line[i] == SC_SELF)
+			realLen += realInc;
+		else if (line[i] == SC_OPPO)
+			break;
+		else
+			realInc = 0;
+		++fullLen;
+		start = i;
+	}
+
+	realInc = 1;
+	for (int i = Mid + 1; i < LINE_LEN_11; ++i) {
+		if (line[i] == SC_SELF)
+			realLen += realInc;
+		else if (line[i] == SC_OPPO)
+			break;
+		else
+			realInc = 0;
+		++fullLen;
+		end = i;
+	}
+	return {realLen, fullLen, start, end};
+}
+
+std::array<StdColor, LINE_LEN_11> shiftLine11(const std::array<StdColor, LINE_LEN_11>& line, int center) {
+	std::array<StdColor, LINE_LEN_11> shifted{};
+	for (int j = 0; j < LINE_LEN_11; ++j) {
+		const int idx = j + center - HALF_LINE_LEN_11;
+		shifted[j] = (idx >= 0 && idx < LINE_LEN_11) ? line[idx] : SC_OPPO;
+	}
+	return shifted;
+}
+
+StdPat classifyStandardDP(std::vector<uint8_t>& memo, const std::array<StdColor, LINE_LEN_11>& line) {
+	uint32_t key = 0;
+	for (int i = 0; i < LINE_LEN_11; ++i)
+		key = key * 3u + static_cast<uint32_t>(line[i]);
+	if (memo[key] != SP_NIL)
+		return static_cast<StdPat>(memo[key]);
+
+	const auto [realLen, fullLen, start, end] = countLine11(line);
+	StdPat pat = SP_DEAD;
+	if (realLen >= 6) {
+		pat = SP_OL;
+	} else if (realLen == 5) {
+		pat = SP_F5;
+	} else if (fullLen < 5) {
+		pat = SP_DEAD;
+	} else {
+		int cnt[SP_NB]{};
+		for (int i = start; i <= end; ++i) {
+			if (line[i] != SC_EMPT)
+				continue;
+			auto shifted = shiftLine11(line, i);
+			shifted[HALF_LINE_LEN_11] = SC_SELF;
+			++cnt[classifyStandardDP(memo, shifted)];
+		}
+
+		if (cnt[SP_F5] >= 2)
+			pat = SP_F4;
+		else if (cnt[SP_F5] == 1)
+			pat = SP_B4;
+		else if (cnt[SP_F4] >= 2)
+			pat = SP_F3S;
+		else if (cnt[SP_F4] == 1)
+			pat = SP_F3;
+		else if (cnt[SP_B4] >= 1)
+			pat = SP_B3;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 4)
+			pat = SP_F2B;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 3)
+			pat = SP_F2A;
+		else if (cnt[SP_F3S] + cnt[SP_F3] >= 1)
+			pat = SP_F2;
+		else if (cnt[SP_B3] >= 1)
+			pat = SP_B2;
+	}
+
+	memo[key] = static_cast<uint8_t>(pat);
+	return pat;
+}
+
+constexpr LinePattern projectStandardPattern(StdPat pat) {
+	switch (pat) {
+	case SP_OL:
+		// In Standard Gomoku an overline neither wins nor creates any threat.
+		return L_NONE;
+	case SP_F5:
+		return L_FIVE;
+	case SP_F4:
+		return L_OPEN_FOUR;
+	case SP_B4:
+		return L_BLOCK_FOUR;
+	case SP_F3S:
+		return L_OPEN_THREE_STRAIGHT;
+	case SP_F3:
+		return L_OPEN_THREE_SPLIT;
+	case SP_B3:
+		return L_THREE_STRAIGHT;
+	case SP_F2B:
+		return L_OPEN_TWO_ADJACENT;
+	case SP_F2A:
+		return L_OPEN_TWO_SPLIT;
+	case SP_F2:
+		return L_OPEN_TWO_WIDE;
+	case SP_B2:
+		return L_TWO_ADJACENT;
+	default:
+		return L_NONE;
+	}
+}
+
+void initializeStandardLineTables() {
+	std::vector<uint8_t> memo(POW3_11, SP_NIL);
+
+	auto decodeRelative = [](uint64_t windowCode, PieceCode self) {
+		std::array<StdColor, LINE_LEN_11> line{};
+		for (int i = 0; i < LINE_LEN_11; ++i) {
+			if (i == HALF_LINE_LEN_11) {
+				line[i] = SC_SELF;
+			} else {
+				const PieceCode cell = static_cast<PieceCode>((windowCode >> (2 * i)) & 0b11ULL);
+				line[i] = (cell == C_Empty) ? SC_EMPT : (cell == self ? SC_SELF : SC_OPPO);
+			}
+		}
+		return line;
+	};
+
+	for (int lo = 0; lo < DENSE_HALF_11_NB; ++lo) {
+		const uint64_t loHalf = rawHalfFromDense11<false>(lo);
+		for (int hi = 0; hi < DENSE_HALF_11_NB; ++hi) {
+			const uint64_t hiHalf = rawHalfFromDense11<true>(hi);
+			const uint64_t windowCode = loHalf | (hiHalf << (2 * (HALF_LINE_LEN_11 + 1)));
+			const uint32_t idx = static_cast<uint32_t>(lo) * DENSE_HALF_11_NB + static_cast<uint32_t>(hi);
+			assert(idx == denseLineIndex11(windowCode));
+
+			LINE_TABLE_STANDARD[idx].p1 =
+				projectStandardPattern(classifyStandardDP(memo, decodeRelative(windowCode, C_P1)));
+			LINE_TABLE_STANDARD[idx].p2 =
+				projectStandardPattern(classifyStandardDP(memo, decodeRelative(windowCode, C_P2)));
+		}
+	}
+
+	// Build exact-5 Standard defence masks: probe every empty neighbour cell and
+	// mark those where a defender stone drops the attacker's threat below TH3.
+	for (int lo = 0; lo < DENSE_HALF_11_NB; ++lo) {
+		const uint64_t loHalf = rawHalfFromDense11<false>(lo);
+		for (int hi = 0; hi < DENSE_HALF_11_NB; ++hi) {
+			const uint64_t hiHalf = rawHalfFromDense11<true>(hi);
+			const uint64_t windowCode = loHalf | (hiHalf << (2 * (HALF_LINE_LEN_11 + 1)));
+			const uint32_t idx = static_cast<uint32_t>(lo) * DENSE_HALF_11_NB + static_cast<uint32_t>(hi);
+
+			for (Piece attacker : {P1, P2}) {
+				if (lineThreat(LINE_TABLE_STANDARD[idx][attacker]) < TH3)
+					continue;
+
+				const uint64_t defender = static_cast<uint64_t>((~attacker) + 1);
+				uint32_t rawMask = 0;
+				for (int bit = 0; bit < 2 * HALF_LINE_LEN_11; ++bit) {
+					const int slot = bit < HALF_LINE_LEN_11 ? bit : bit + 1;
+					const int shift = 2 * slot;
+					if (((windowCode >> shift) & 0b11ULL) != C_Empty)
+						continue;
+
+					const uint64_t defendedCode = windowCode | (defender << shift);
+					if (lineThreat(LINE_TABLE_STANDARD[denseLineIndex11(defendedCode)][attacker]) < TH3)
+						rawMask |= 1u << bit;
+				}
+				// Outer ±5 defender stones can never weaken an exact-5 threat; shift to
+				// the centered eight-neighbour layout (-4..-1, +1..+4).
+				assert((rawMask & ~0x1FEu) == 0);
+				LINE_DEFENCE_TABLE_STANDARD[idx][attacker] = static_cast<uint8_t>((rawMask >> 1) & 0xFFu);
+			}
+		}
+	}
+}
+
 void initializeCombTable() {
 	CombIndex index = 0;
 	for (int a = 0; a < LINE_PATTERN_NB; ++a) {
@@ -245,6 +484,7 @@ void initializeCombTable() {
 [[maybe_unused]] const bool INITIALIZED = [] {
 	initializeLineTable();
 	initializeLineDefenceTable();
+	initializeStandardLineTables();
 	initializeCombTable();
 	EMPTY_POINT_WEIGHTS = DEFAULT_EMPTY_POINT_WEIGHTS;
 	POLICY_WEIGHTS = DEFAULT_POLICY_WEIGHTS;
@@ -262,6 +502,11 @@ LinePatternPair decodeLine(uint64_t code) {
 uint8_t lineDefenceMask(uint64_t code, Piece attacker) {
 	assert(attacker == P1 || attacker == P2);
 	return LINE_DEFENCE_TABLE[compactLineCode(code)][attacker];
+}
+
+uint8_t lineDefenceMaskStandard(uint64_t code, Piece attacker) {
+	assert(attacker == P1 || attacker == P2);
+	return LINE_DEFENCE_TABLE_STANDARD[denseLineIndex11(code)][attacker];
 }
 
 std::string_view weightTableKindName(WeightTableKind kind) {

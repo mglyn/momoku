@@ -46,10 +46,18 @@ int main(int argc, char** argv) {
 		int depthLimit = 12;
 		size_t nodesPerPos = 0;
 		std::string nnuePath;
+		Rule rule = Rule::Freestyle;
 		for (int i = 2; i < argc; ++i) {
 			std::string_view arg(argv[i]);
 			if (arg == "--nnue" && i + 1 < argc) {
 				nnuePath = argv[++i];
+			} else if (arg == "--rule" && i + 1 < argc) {
+				auto parsed = parseRule(argv[++i]);
+				if (!parsed) {
+					std::cerr << "bench: unsupported rule '" << argv[i] << "'\n";
+					return 1;
+				}
+				rule = *parsed;
 			} else if (arg == "--nodes" && i + 1 < argc) {
 				if (auto v = parse_integer<size_t>(argv[++i]); v && *v > 0)
 					nodesPerPos = *v;
@@ -65,7 +73,7 @@ int main(int argc, char** argv) {
 				nnuePath = std::string(arg);
 			}
 		}
-		return UciSession::run_builtin_bench(nullptr, depthLimit, nodesPerPos, nnuePath);
+		return UciSession::run_builtin_bench(nullptr, depthLimit, nodesPerPos, nnuePath, rule);
 	}
 
 	UciSession session([](const std::string& line) { sync_cout << line << sync_endl; });
