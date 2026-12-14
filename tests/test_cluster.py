@@ -4538,6 +4538,78 @@ const runCase = async (job, moves) => {
         self.assertEqual(len(sched_once), 2)
         self.assertEqual(sha_once, mt.sha256_file(std_book))
 
+        # 15. R5-P1-1 & T-R5-1: Producer-to-consumer E2E test — real detect_pair_anomalies() phantom_win
+        #     (both new cur_move=None and legacy cur_move="") MUST be accepted on Freestyle & Standard jobs
+        #     and recorded as an advisory warning, NEVER turning the job INVALID!
+        for ph_rule, ph_book in (("freestyle", self.book), ("standard", std_book)):
+            ph_store = mc.ClusterStore(self.tmp_path / f"ph_{ph_rule}.db")
+            try:
+                ph_jid = ph_store.create_sprt_job({
+                    "job_id": f"sprt-ph-{ph_rule}",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "rule": ph_rule,
+                    "no_nnue": True,
+                    "mode": "movetime",
+                    "movetime": 50,
+                    "openings": str(ph_book),
+                    "max_pairs": 2,
+                    "min_pairs": 2,
+                })["job_id"]
+                cl_ph = ph_store.claim_tasks(
+                    "w-ph", max_tasks=2, max_threads=1, has_nnue=False,
+                    worker_capabilities=list(mc.WORKER_CAPABILITIES),
+                )
+                self.assertEqual(len(cl_ph["tasks"]), 2)
+                for idx_t, t_ph in enumerate(cl_ph["tasks"]):
+                    op_mvs = list(t_ph["opening_moves"])
+                    # Legal 9-ply black win where white erroneously reported exact +31995 mate on move 4 -> phantom_win.
+                    g_ph = {
+                        "winner": "black",
+                        "end": "five",
+                        "forfeit": None,
+                        "plies": 9,
+                        "opening_plies": len(op_mvs),
+                        "moves": op_mvs + ["0,0", "0,14", "1,0", "1,14", "2,0", "2,14", "3,0", "3,14", "4,0"][: 9 - len(op_mvs)],
+                        "search": [
+                            {"depth": 8, "score": 0, "bound": None, "nodes": 100, "ms": 5.0},
+                            {"depth": 8, "score": 31995, "bound": None, "nodes": 100, "ms": 5.0},
+                        ] + [{"depth": 8, "score": 0, "bound": None, "nodes": 100, "ms": 5.0}] * (9 - len(op_mvs) - 2),
+                    }
+                    pair_ph = {
+                        "pair_idx": t_ph["pair_idx"],
+                        "opening_id": t_ph["opening_id"],
+                        "opening_moves": op_mvs,
+                        "game_cand_black": g_ph,
+                        "game_cand_white": {**g_ph, "search": [{"depth": 8, "score": 0, "bound": None, "nodes": 100, "ms": 5.0}] * (9 - len(op_mvs))},
+                    }
+                    anoms_ph = mt.detect_pair_anomalies(pair_ph, max_per_game=3)
+                    self.assertTrue(any(ev["kind"] == "phantom_win" for ev in anoms_ph), anoms_ph)
+                    if idx_t == 1:
+                        # Simulate a legacy origin/master worker emitting cur_move="" for phantom_win.
+                        for ev in anoms_ph:
+                            if ev["kind"] == "phantom_win":
+                                ev["cur_move"] = ""
+                    rec_ph = {
+                        **make_git_result(t_ph["task_idx"], t_ph["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1),
+                        "pair_idx": t_ph["pair_idx"],
+                        "matchup_id": t_ph["matchup_id"],
+                        "opening_id": t_ph["opening_id"],
+                        "rule": ph_rule,
+                        "anomalies": anoms_ph,
+                        "anomaly_moves_a": g_ph["moves"],
+                    }
+                    resp_ph = ph_store.submit_results("w-ph", ph_jid, [rec_ph])
+                    self.assertEqual(resp_ph["accepted"], 1, (ph_rule, idx_t, resp_ph))
+                det_ph = ph_store.get_job_detail(ph_jid)
+                self.assertNotEqual(det_ph["status"], "INVALID", det_ph)
+                self.assertTrue(
+                    any(ev["kind"] == "phantom_win" for ev in det_ph["anomalies"]["game_events"]),
+                    det_ph["anomalies"],
+                )
+            finally:
+                ph_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

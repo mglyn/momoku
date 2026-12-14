@@ -1815,6 +1815,56 @@ class MatchIntegrityTests(unittest.TestCase):
             self.assertEqual(mt.cmd_pr_check(pr_ab_fail), 1)
         self.assertIn("base verify: verification check(s) FAILED", stderr_ab.getvalue())
 
+        # Also verify R5-P2-1 & T-R5-2: pure NNUE bench-ab pr-check symmetrically requires bench_nnue on BOTH base and cand!
+        nnue_ab_w = self.root / "std_ab_net.bin.lz4"
+        nnue_ab_w.write_bytes(b"std-nnue-ab-weight")
+        nnue_ab_sha = mt.sha256_file(nnue_ab_w)
+        ab_nnue_path = self.root / "bench_ab_nnue_std.json"
+        ab_nnue_args = self.parser.parse_args([
+            "bench-ab", "--rule", "standard",
+            "--base", str(fake_base_bin), "--cand", str(fake_cand_bin),
+            "--nnue", str(nnue_ab_w), "--rounds", "9", "--output", str(ab_nnue_path),
+        ])
+        def fast_cand_nnue_bench(binary, **kwargs):
+            is_cand = Path(binary).resolve() == fake_cand_bin.resolve()
+            return {"rule": "standard", "nodes": 100, "nps": 10500 if is_cand else 10000, "signature": "0x2", "time_ms": 10, "nnue_info": "yes (AVX2/FMA)"}
+        with patch.object(mt, "run_builtin_bench_once", side_effect=fast_cand_nnue_bench), contextlib.redirect_stdout(io.StringIO()):
+            mt.cmd_bench_ab(ab_nnue_args)
+        vr_ab_base_nnue = {
+            **vr_base_ok,
+            "nnue_sha256": nnue_ab_sha,
+            "bench_nnue": {"rule": "standard", "nodes": 100, "nps": 10000, "signature": "0x2", "nnue_info": "yes (AVX2/FMA)"},
+        }
+        vr_ab_cand_nnue = {
+            **vr_cand_ok,
+            "nnue_sha256": nnue_ab_sha,
+            "bench_nnue": {"rule": "standard", "nodes": 100, "nps": 10500, "signature": "0x2", "nnue_info": "yes (AVX2/FMA)"},
+        }
+        for tag_ab, b_obj, c_obj, exp_rc, exp_msg in (
+            ("both_ok", vr_ab_base_nnue, vr_ab_cand_nnue, 0, ""),
+            ("base_missing_bnnue", {k: v for k, v in vr_ab_base_nnue.items() if k != "bench_nnue"}, vr_ab_cand_nnue, 1, "base verify: missing bench_nnue"),
+            ("cand_missing_bnnue", vr_ab_base_nnue, {k: v for k, v in vr_ab_cand_nnue.items() if k != "bench_nnue"}, 1, "cand verify: missing bench_nnue"),
+        ):
+            bp_ab = self.root / f"vr_ab_base_{tag_ab}.json"
+            cp_ab = self.root / f"vr_ab_cand_{tag_ab}.json"
+            bp_ab.write_text(json.dumps(b_obj), encoding="utf-8")
+            cp_ab.write_text(json.dumps(c_obj), encoding="utf-8")
+            pr_ab_nnue = self.parser.parse_args([
+                "pr-check", "--base-ref", "HEAD",
+                "--verify-report", str(cp_ab),
+                "--base-verify-report", str(bp_ab),
+                "--bench-ab-report", str(ab_nnue_path),
+            ])
+            err_buf = io.StringIO()
+            with (
+                patch.object(mt, "git_rev_short", return_value=head_commit[:7]),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                self.assertEqual(mt.cmd_pr_check(pr_ab_nnue), exp_rc, (tag_ab, err_buf.getvalue()))
+            if exp_msg:
+                self.assertIn(exp_msg, err_buf.getvalue())
+
         # (e) R2-P1-5 & T-R3-1: Whitespace-aliased Threads/Hash in UciEngine.configure and frozen Freestyle pr-check MUST FAIL!
         with self.assertRaises(ValueError):
             mt.canonicalize_uci_options({"Threads": 1, "Threads ": 4}, "alias-test")

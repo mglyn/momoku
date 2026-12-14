@@ -610,7 +610,9 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly clock_ms {clk_val!r}")
             for coord_key in ("move", "cur_move"):
                 mv_val = ev.get(coord_key)
-                if mv_val is not None and (not isinstance(mv_val, str) or not COORD_RE.fullmatch(mv_val)):
+                if mv_val is None or mv_val == "":
+                    continue
+                if not isinstance(mv_val, str) or not COORD_RE.fullmatch(mv_val):
                     raise ValueError(f"task {res['task_idx']}: invalid anomaly {coord_key} {mv_val!r}")
             end_val = ev.get("end")
             if end_val is not None and (
