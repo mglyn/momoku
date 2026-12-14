@@ -2000,6 +2000,64 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(!defs.empty() && hasDef(Square(7, 5)) && !hasDef(Square(8, 7)) && !hasDef(Square(6, 9)),
 				  "P1-02 R4: genT4H3Defence must preserve (7,5) defence and exclude blunders (8,7) and (6,9)");
 		}
+
+		// 5j. P1-06 (R5): Normal White single-four forbidden-point kill recognition and negative control.
+		{
+			Position pFK(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : {Square(7, 7), Square(7, 5), Square(8, 7), Square(10, 8), Square(9, 5), Square(11, 9),
+							  Square(9, 8), Square(14, 2), Square(8, 10), Square(14, 14), Square(6, 9), Square(0, 0),
+							  Square(10, 10), Square(0, 12), Square(7, 10)}) {
+				pFK.make_move(sq);
+			}
+			check(pFK.side_to_move() == P2 && pFK.effectiveTH4Count(P2) == 0 &&
+					  pFK.isRenjuWhiteForbiddenPointKill(Square(8, 6)) &&
+					  pFK.findRenjuWhiteForbiddenPointWin() == Square(8, 6),
+				  "P1-06 R5: White single-four at (8,6) forcing Black 3x3 at (9,7) must be detected");
+			pFK.make_move(Square(8, 6));
+			check(pFK.side_to_move() == P1 && pFK.st().cntT[T5][P2] == 1 && pFK.st().T5Square == Square(9, 7) &&
+					  pFK.isForbidden(Square(9, 7)),
+				  "P1-06 R5: after White (8,6), sole White T5 (9,7) must be a genuine Black forbidden move");
+
+			// Negative control: ordinary White single-four where sole F5 (9,7) is legal for Black.
+			Position pNeg(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : {Square(7, 7), Square(7, 5), Square(0, 14), Square(10, 8), Square(2, 14), Square(11, 9),
+							  Square(4, 14)}) {
+				pNeg.make_move(sq);
+			}
+			check(pNeg.side_to_move() == P2 && pNeg.type(P2, Square(8, 6)) == T4 &&
+					  !pNeg.isRenjuWhiteForbiddenPointKill(Square(8, 6)) &&
+					  pNeg.findRenjuWhiteForbiddenPointWin() == Square::NONE,
+				  "P1-06 R5 negative control: ordinary White single-four with legal Black block must not trigger kill");
+		}
+
+		// 5k. T-03a (R5): Independent masked-T4H3 fixture where cntT[T4H3][P1] == 0 and
+		// effectiveTH4Count(P1) == 0, isolating hasRenjuMaskedT4H3() across all defence entry points.
+		{
+			Position pMT4H3(RULE_BOARD_SIZE, true, Rule::Renju);
+			for (Square sq : {Square(7, 7),	 Square(6, 7),	 Square(8, 7),	Square(9, 10), Square(9, 7), Square(13, 8),
+							  Square(10, 4), Square(2, 0),	 Square(10, 6), Square(10, 0), Square(8, 5), Square(6, 8),
+							  Square(11, 8), Square(0, 0),	 Square(9, 8),	Square(8, 3),  Square(9, 9), Square(8, 4),
+							  Square(9, 4),	 Square(14, 14), Square(9, 5)}) {
+				pMT4H3.make_move(sq);
+			}
+			check(pMT4H3.side_to_move() == P2 && pMT4H3.st().cntT[T4H3][P1] == 0 && pMT4H3.effectiveTH4Count(P1) == 0 &&
+					  pMT4H3.type(P1, Square(10, 7)) == Forbid && !pMT4H3.isForbidden(Square(10, 7)) &&
+					  pMT4H3.hasAnyT4H3Candidate(P1),
+				  "T-03a R5: masked T4H3 fixture must isolate hasRenjuMaskedT4H3() with cntT[T4H3][P1]==0");
+			const std::vector<Square> t4Defs = genT4H3Defence(pMT4H3);
+			const std::vector<Square> rootDefs = genRootMove(pMT4H3);
+			MovePicker mp(P_main, pMT4H3, nullptr, nullptr, Square::NONE);
+			std::vector<Square> mainDefs;
+			for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove())
+				mainDefs.push_back(m);
+			const auto hasIn = [](const std::vector<Square>& v, Square s) {
+				return std::find(v.begin(), v.end(), s) != v.end();
+			};
+			check(hasIn(t4Defs, Square(10, 7)) && !hasIn(t4Defs, Square(8, 8)) && hasIn(rootDefs, Square(10, 7)) &&
+					  !hasIn(rootDefs, Square(8, 8)) && hasIn(mainDefs, Square(10, 7)) &&
+					  !hasIn(mainDefs, Square(8, 8)),
+				  "T-03a R5: genT4H3Defence/genRootMove/MovePicker must defend masked T4H3 (10,7) and exclude (8,8)");
+		}
 	}
 
 	// 6. Full-board (all 225 plies) incremental make_move / undo / copy / NNUE-vs-Classical parity fuzz in Renju.

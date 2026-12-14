@@ -305,6 +305,14 @@ class Position {
 	// legal moves on a non-full board (immediate mate_in(ply + 1)), return that winning
 	// square; otherwise return Square::NONE.
 	Square findRenjuWhiteZugzwangWin() const;
+	// True iff under Rule::Renju placing White at `sq` (carrying >= T4, not already T5)
+	// immediately creates >= 2 White F5 squares or a sole White F5 square that is a genuine
+	// Renju forbidden move for Black (unblockable single-four forbidden-point kill).
+	bool isRenjuWhiteForbiddenPointKill(Square sq) const;
+	// If under Rule::Renju neither side has an immediate T5 and White holds a single-four
+	// forbidden-point kill square (mate_in(ply + 2) when White moves), return that square;
+	// otherwise return Square::NONE.
+	Square findRenjuWhiteForbiddenPointWin() const;
 	void make_move(Square sq);
 	void undo();
 	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);
