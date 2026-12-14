@@ -202,7 +202,7 @@ def _all_public_opening_books() -> tuple[Path, ...]:
     )
 
 
-def find_default_nnue_pair(rule: str = DEFAULT_RULE) -> tuple[Path, Path] | None:
+def find_default_nnue_pair(rule: str = DEFAULT_RULE, *, env_only: bool = False) -> tuple[Path, Path] | None:
     eff_rule = normalize_rule(rule, context="NNUE rule")
     if eff_rule != "renju":
         return None
@@ -219,13 +219,15 @@ def find_default_nnue_pair(rule: str = DEFAULT_RULE) -> tuple[Path, Path] | None
         if not pw.is_file():
             raise FileNotFoundError(f"MOMOKU_NNUE_RENJU_WHITE_WEIGHT: {pw}")
         return pb.resolve(), pw.resolve()
+    if env_only:
+        return None
     for cb, cw in DEFAULT_NNUE_PAIR_CANDIDATES_BY_RULE.get(eff_rule, []):
         if cb.is_file() and cw.is_file():
             return cb.resolve(), cw.resolve()
     return None
 
 
-def find_default_nnue(rule: str = DEFAULT_RULE) -> Path | None:
+def find_default_nnue(rule: str = DEFAULT_RULE, *, env_only: bool = False) -> Path | None:
     eff_rule = normalize_rule(rule, context="NNUE rule")
     env_name = {
         "freestyle": "MOMOKU_NNUE_WEIGHT",
@@ -238,11 +240,36 @@ def find_default_nnue(rule: str = DEFAULT_RULE) -> Path | None:
         if not p.is_file():
             raise FileNotFoundError(f"{env_name}: {p}")
         return p.resolve()
+    if env_only:
+        return None
     candidates = DEFAULT_NNUE_CANDIDATES if eff_rule == "freestyle" else DEFAULT_NNUE_CANDIDATES_BY_RULE.get(eff_rule, [])
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     return None
+
+
+def find_default_nnue_resolved(rule: str = DEFAULT_RULE) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve default NNUE weights with explicit env vars taking precedence over disk auto-discovery.
+
+    Priority:
+      1. Explicit dual-weight env vars (Renju: MOMOKU_NNUE_RENJU_BLACK_WEIGHT + MOMOKU_NNUE_RENJU_WHITE_WEIGHT)
+      2. Explicit single-weight env var (MOMOKU_NNUE[_STANDARD|_RENJU]_WEIGHT)
+      3. Auto-discovered dual-weight files on disk
+      4. Auto-discovered single-weight file on disk
+    """
+    eff_rule = normalize_rule(rule, context="NNUE rule")
+    env_pair = find_default_nnue_pair(eff_rule, env_only=True)
+    if env_pair is not None:
+        return None, env_pair[0], env_pair[1]
+    env_single = find_default_nnue(eff_rule, env_only=True)
+    if env_single is not None:
+        return env_single, None, None
+    disk_pair = find_default_nnue_pair(eff_rule, env_only=False)
+    if disk_pair is not None:
+        return None, disk_pair[0], disk_pair[1]
+    disk_single = find_default_nnue(eff_rule, env_only=False)
+    return disk_single, None, None
 
 
 def resolve_nnue_args(
@@ -279,11 +306,7 @@ def resolve_nnue_args(
         return None, Path(raw_black).resolve(), Path(raw_white).resolve()
     if not auto_default:
         return None, None, None
-    pair = find_default_nnue_pair(eff_rule)
-    if pair is not None:
-        return None, pair[0], pair[1]
-    single = find_default_nnue(eff_rule)
-    return single, None, None
+    return find_default_nnue_resolved(eff_rule)
 
 
 def nnue_cli_flags(
@@ -993,6 +1016,37 @@ def compute_pentanomial_sprt(
 # ---------------------------------------------------------------------------
 
 
+_DUAL_NNUE_BENCH_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def ensure_binary_supports_dual_nnue_bench(binary: Path) -> None:
+    """Fail fast if a binary lacks `--nnue-black`/`--nnue-white` bench CLI support.
+
+    Legacy pre-PR#118 binaries parsed unrecognized flags as positional `nnuePath` arguments,
+    silently loading only the white weight for both sides instead of the requested pair.
+    Probing with `--nnue-black <internal>` alone exits non-zero with the explicit pair
+    diagnostic on PR#118+ binaries, while legacy binaries silently accept it or fail differently.
+    """
+    resolved = Path(binary).resolve()
+    st = resolved.stat() if resolved.is_file() else None
+    cache_key = (str(resolved), st.st_mtime_ns if st else -1, st.st_size if st else -1)
+    if st is not None and _DUAL_NNUE_BENCH_CACHE.get(cache_key) is True:
+        return
+    probe = subprocess.run(
+        [str(binary), "bench", "--depth", "1", "--nnue-black", "<internal>"],
+        capture_output=True,
+        text=True,
+    )
+    combined = (probe.stderr or "") + "\n" + (probe.stdout or "")
+    if probe.returncode == 0 or "both --nnue-black and --nnue-white must be specified together" not in combined:
+        raise RuntimeError(
+            f"Bench binary {binary} does not support dual-weight --nnue-black/--nnue-white CLI "
+            f"(probe rc={probe.returncode}); upgrade engine binary before running dual-weight bench/NPS calibration"
+        )
+    if st is not None:
+        _DUAL_NNUE_BENCH_CACHE[cache_key] = True
+
+
 def run_builtin_bench_once(
     binary: Path,
     depth: int | None = None,
@@ -1005,6 +1059,9 @@ def run_builtin_bench_once(
     nnue_white: Path | None = None,
 ) -> dict[str, Any]:
     eff_rule = normalize_rule(rule, context="bench rule")
+    flags = nnue_cli_flags(nnue, nnue_black, nnue_white)
+    if nnue_black is not None or nnue_white is not None:
+        ensure_binary_supports_dual_nnue_bench(binary)
     cmd: list[str] = []
     if cpu is not None and hasattr(os, "sched_getaffinity") and cpu not in os.sched_getaffinity(0):
         raise ValueError(f"bench CPU {cpu} is outside the process affinity")
@@ -1017,7 +1074,7 @@ def run_builtin_bench_once(
         cmd.extend(["--depth", str(depth)])
     if eff_rule != "freestyle":
         cmd.extend(["--rule", eff_rule])
-    cmd.extend(nnue_cli_flags(nnue, nnue_black, nnue_white))
+    cmd.extend(flags)
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     text = proc.stderr + "\n" + proc.stdout
@@ -1061,6 +1118,8 @@ def measure_concurrent_nps(
 ) -> dict[str, Any]:
     """Single-thread NPS of `binary` while `concurrency` copies run at once (fishtest-style probe)."""
     eff_rule = normalize_rule(rule, context="NPS probe rule")
+    if nnue_black is not None or nnue_white is not None:
+        ensure_binary_supports_dual_nnue_bench(binary)
     concurrency = max(1, concurrency)
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         runs = list(
@@ -1348,10 +1407,24 @@ def default_preset(has_nnue: bool) -> str:
     return "linux-nnue-avx2" if has_nnue else "linux-release"
 
 
-def _resolve_ctest_freestyle_weight(rule: str, nnue: Path | None) -> Path | None:
-    """CTest's momoku.nnue.search fixture requires a Freestyle weight; keep it separate from Standard weights."""
+def _resolve_ctest_freestyle_weight(
+    rule: str,
+    nnue: Path | None,
+    *,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
+) -> Path | None:
+    """CTest's momoku.nnue.search fixture requires a Freestyle weight; keep it separate from Standard/Renju weights."""
     if rule == "freestyle":
-        return nnue
+        if nnue is not None:
+            return nnue
+        if nnue_black is not None and nnue_white is not None:
+            try:
+                default_fs = find_default_nnue("freestyle")
+            except FileNotFoundError:
+                default_fs = None
+            return default_fs or nnue_black
+        return None
     try:
         return find_default_nnue("freestyle")
     except FileNotFoundError:
@@ -1385,7 +1458,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"Preset {preset} ({rule}) requires local NNUE weight file(s). Set {env_hint}.", file=sys.stderr)
         return 1
 
-    ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue)
+    ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue, nnue_black=nnue_black, nnue_white=nnue_white)
     cmake = find_cmake()
     ctest = find_ctest(cmake)
     summary: dict[str, Any] = {
@@ -4931,7 +5004,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             subprocess.run(["git", "worktree", "add", "--detach", str(cand_wt), cand_sha], cwd=REPO_ROOT, check=True)
             created_worktrees.append(cand_wt)
 
-            ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue)
+            ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue, nnue_black=nnue_black, nnue_white=nnue_white)
             print(f"[review-pr:{rule}] Building baseline ({preset})...", flush=True)
             base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=ctest_nnue)
             print(f"[review-pr:{rule}] Building & testing candidate ({preset})...", flush=True)

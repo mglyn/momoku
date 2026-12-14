@@ -4748,21 +4748,36 @@ const runCase = async (job, moves) => {
         )
         self.assertIsNone(cl_half["job"])
 
-        # End-to-end ClusterWorker run with `--nnue-black` + `--nnue-white`!
+        # R1-P2-02: Renju worker that OMITS all weight inventory fields MUST NOT claim a dual-weight job!
+        cl_omitted = self.store.claim_tasks(
+            "w-omit-inv", max_tasks=1, max_threads=1,
+            has_nnue=None, nnue_sha256=None, nnue_sha256s=None,
+            worker_capabilities=list(mc.WORKER_CAPABILITIES),
+        )
+        self.assertIsNone(cl_omitted["job"])
+
+        # End-to-end ClusterWorker run with `--nnue-black` + `--nnue-white` using a rejudge-verified Renju game!
         seen_play_calls: list[dict] = []
 
         def fake_play_pair(**kwargs):
             seen_play_calls.append(dict(kwargs))
             op = kwargs["opening"]
-            g_nlm = {
-                "winner": "white", "end": "no_legal_moves", "forfeit": None,
-                "plies": len(op["moves"]) + 1, "opening_plies": len(op["moves"]),
-                "moves": list(op["moves"]) + ["14,7"],
-                "search": [{"depth": 6, "score": 31999, "bound": None, "nodes": 50, "ms": 2.0}],
+            # Real rejudge-verified Renju White win (5-in-a-row along row 14) with zero illegal moves!
+            op_mvs = list(op["moves"])
+            tail = ["0,0", "0,14", "1,0", "1,14", "2,0", "2,14", "3,0", "3,14", "5,0", "4,14"]
+            # op_mvs has 3 plies (B, W, B) -> next is White (ply 4): place White on row 14, Black on row 0 (no 5).
+            mvs_full = op_mvs + ["0,14", "0,0", "1,14", "1,0", "2,14", "2,0", "3,14", "5,0", "4,14"]
+            g_white_win = {
+                "winner": "white", "end": "five", "forfeit": None,
+                "plies": len(mvs_full), "opening_plies": len(op_mvs),
+                "moves": mvs_full,
+                "search": [{"depth": 6, "score": 0, "bound": None, "nodes": 50, "ms": 2.0, "pv": [mv]} for mv in mvs_full[len(op_mvs):]],
             }
+            w_chk, p_chk = mt.rejudge_game(g_white_win, op_mvs, draw_adj=None, rule="renju")
+            assert w_chk == "white" and p_chk == [], (w_chk, p_chk)
             return {
-                "pair_idx": kwargs["pair_idx"], "opening_id": op["id"], "opening_moves": op["moves"],
-                "game_cand_black": g_nlm, "game_cand_white": g_nlm,
+                "pair_idx": kwargs["pair_idx"], "opening_id": op["id"], "opening_moves": op_mvs,
+                "game_cand_black": g_white_win, "game_cand_white": g_white_win,
                 "cand_wins": 1, "draws": 0, "cand_losses": 1, "pair_bin": 2,
             }
 
@@ -4777,6 +4792,30 @@ const runCase = async (job, moves) => {
         dummy_bin = self.tmp_path / "dummy_renju_bin"
         dummy_bin.write_bytes(b"renju-bin")
         dummy_sha = mt.sha256_file(dummy_bin).lower()
+
+        # R1-P3-02: _probe_worker_nps must never collide cache keys when dual-weight digests are omitted!
+        wb2 = self.tmp_path / "renju_b2.bin.lz4"
+        ww2 = self.tmp_path / "renju_w2.bin.lz4"
+        wb2.write_bytes(b"cluster-renju-black-2")
+        ww2.write_bytes(b"cluster-renju-white-2")
+        probe_calls: list[tuple] = []
+
+        def fake_measure_nps(bpath, npath, concurrency, **kw):
+            probe_calls.append((kw.get("nnue_black"), kw.get("nnue_white")))
+            return {"median_nps": 100000 + len(probe_calls) * 1000, "nnue_info": "yes (AVX2/FMA)"}
+
+        orig_nps = mt.measure_concurrent_nps
+        mt.measure_concurrent_nps = fake_measure_nps  # type: ignore[assignment]
+        try:
+            n1 = worker._probe_worker_nps(dummy_bin, dummy_sha, True, 1, nnue_black_path=wb, nnue_white_path=ww, rule="renju")
+            n2 = worker._probe_worker_nps(dummy_bin, dummy_sha, True, 1, nnue_black_path=wb2, nnue_white_path=ww2, rule="renju")
+            n3 = worker._probe_worker_nps(dummy_bin, dummy_sha, True, 1, nnue_black_path=wb, nnue_white_path=ww, rule="renju")
+            self.assertNotEqual(n1, n2, "different dual-weight pairs must not collide in NPS cache")
+            self.assertEqual(n1, n3, "identical dual-weight pair should reuse NPS cache")
+            self.assertEqual(len(probe_calls), 2)
+        finally:
+            mt.measure_concurrent_nps = orig_nps  # type: ignore[assignment]
+
         orig_play = mt.play_opening_pair
         mt.play_opening_pair = fake_play_pair  # type: ignore[assignment]
         worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
