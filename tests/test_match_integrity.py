@@ -1017,3 +1017,84 @@ class MatchIntegrityTests(unittest.TestCase):
         self.assertEqual((res_off["max_ply"], res_off["grace_max_ply"]), (140, 140))
         self.assertIn("hard cap 140", mt.format_draw_adjudication(res_off))
         self.assertIn("grace to 180", mt.format_draw_adjudication(mt.DEFAULT_DRAW_ADJUDICATION))
+
+    def test_non_freestyle_rule_rejected_across_match_spsa_and_audit(self):
+        # 1. Option validator permits explicit freestyle (any case) and rejects all non-freestyle rules.
+        for ok in ({}, {"Rule": "freestyle"}, {"rule": "FREESTYLE"}):
+            mt.validate_freestyle_rule_options(ok, "test")
+        for bad in ({"Rule": "standard"}, {"rule": "standard"}, {"RULE": "renju"}, {"Rule": ""}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "freestyle only"):
+                mt.validate_freestyle_rule_options(bad, "test")
+
+        # 2. Low-level play_single_game fails fast before spawning engines.
+        dummy_bin = self.root / "nonexistent_engine"
+        for black_o, white_o in (
+            ({"Rule": "standard"}, {}),
+            ({}, {"rule": "standard"}),
+        ):
+            with self.assertRaisesRegex(ValueError, "freestyle only"):
+                mt.play_single_game([(7, 7)], dummy_bin, dummy_bin, black_o, white_o, "nodes", 10, 0, 5.0)
+
+        # 3. cmd_match rejects --base-opt / --cand-opt Rule=standard before creating output artifacts.
+        for flag in ("--base-opt", "--cand-opt"):
+            out = self.root / f"match_rule_reject_{flag.strip('-')}"
+            args = self.parser.parse_args([
+                "match", "--base", str(self.book), "--cand", str(self.book),
+                "--openings", str(self.book), "--mode", "nodes", "--nodes", "10",
+                "--no-nnue", "--max-pairs", "1", flag, "Rule=standard", "--output", str(out),
+            ])
+            with self.assertRaises(SystemExit) as cm:
+                mt.cmd_match(args)
+            self.assertIn("freestyle only", str(cm.exception))
+            self.assertFalse((out / "match_meta.json").exists())
+
+        # 4. cmd_spsa rejects --fixed-opt Rule=standard before creating output directory.
+        spsa_out = self.root / "spsa_rule_reject"
+        spsa_args = self.parser.parse_args([
+            "spsa", "--engine", str(self.book), "--openings", str(self.book),
+            "--no-nnue", "--iterations", "1", "--pairs-per-iter", "1",
+            "--fixed-opt", "rule=standard", "--output", str(spsa_out),
+        ])
+        fake_params = [{"name": "RazorBase", "category": "pruning", "default": 100, "min": 50, "max": 200, "step": 10}]
+        with patch.object(mt, "query_tuneparams", return_value=fake_params):
+            with self.assertRaisesRegex(ValueError, "freestyle only"):
+                mt.cmd_spsa(spsa_args)
+        self.assertFalse(spsa_out.exists())
+
+        # 5. audit_match_dir / verify-games fails when recorded match options or metadata declare non-freestyle Rule.
+        for label, extra in (
+            ("base_opt", {"base_options": {"Threads": 1, "Rule": "standard"}, "cand_options": {"Threads": 1}}),
+            ("cand_opt", {"base_options": {"Threads": 1}, "cand_options": {"Threads": 1, "rule": "standard"}}),
+            ("top_rule", {"rule": "standard", "base_options": {"Threads": 1}, "cand_options": {"Threads": 1}}),
+        ):
+            audit_dir = self.root / f"audit_rule_reject_{label}"
+            audit_dir.mkdir()
+            meta = {
+                "schema": "momoku-sprt-match-v3",
+                "preset": "stc",
+                "mode": "nodes",
+                "nodes": 10,
+                "elo0": 0,
+                "elo1": 8,
+                "alpha": 0.05,
+                "beta": 0.05,
+                "seed": 1,
+                "min_pairs": 0,
+                "planned_pairs": 1,
+                "base": str(self.book),
+                "base_sha256": mt.sha256_file(self.book),
+                "cand": str(self.book),
+                "cand_sha256": mt.sha256_file(self.book),
+                "openings": str(self.book),
+                "openings_sha256": mt.sha256_file(self.book),
+                **extra,
+            }
+            (audit_dir / "match_meta.json").write_text(json.dumps(meta))
+            (audit_dir / "games.jsonl").write_text("")
+            audit = mt.audit_match_dir(audit_dir)
+            checks = {c["name"]: c for c in audit["checks"]}
+            self.assertEqual(audit["status"], "FAIL", label)
+            self.assertEqual(checks["rule_adjudicator"]["status"], "fail", label)
+            verify_args = self.parser.parse_args(["verify-games", "--dir", str(audit_dir), "--no-write"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mt.cmd_verify_games(verify_args), 1, label)

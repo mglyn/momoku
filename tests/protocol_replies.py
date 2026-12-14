@@ -403,6 +403,65 @@ def check_hugepages_regressions(engine, weight):
                 if proc.poll() is None:
                     proc.kill()
 
+    # Regression 3: interactive cross-rule `bench` (successful, missing weight, wrong-rule weight,
+    # or omitted --nnue) must never drop or alter the parent UCI session's active NNUE weight.
+    with tempfile.TemporaryDirectory() as directory:
+        missing = Path(directory) / "missing-standard.lz4"
+        with subprocess.Popen(
+            [engine],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        ) as proc:
+            def send(command):
+                proc.stdin.write((command + "\n").encode())
+
+            def receive(prefix):
+                for line in iter(proc.stdout.readline, b""):
+                    if line.startswith(prefix):
+                        return line
+                raise AssertionError(f"EOF waiting for {prefix!r}")
+
+            try:
+                send("uci")
+                receive(b"uciok")
+                send("setoption name Hash value 16")
+                send("setoption name Threads value 1")
+                send("setoption name NNUEFile value " + weight)
+                send("isready")
+                receive(b"readyok")
+
+                send("position startpos moves 7,7 8,8 6,7")
+                send("eval")
+                baseline_eval = receive(b"info eval ").decode().strip()
+                if not baseline_eval.endswith("nnue 1"):
+                    raise AssertionError(f"expected active NNUE baseline eval, got {baseline_eval!r}")
+
+                for label, bench_cmd in (
+                    ("missing-weight", f"bench --depth 1 --rule standard --nnue {missing}"),
+                    ("wrong-rule-weight", f"bench --depth 1 --rule standard --nnue {weight}"),
+                    ("classical-internal", "bench --depth 1 --rule standard --nnue <internal>"),
+                    ("no-nnue-mismatch", "bench --depth 1 --rule standard"),
+                ):
+                    send(bench_cmd)
+                    send("isready")
+                    receive(b"readyok")
+                    send("eval")
+                    after_eval = receive(b"info eval ").decode().strip()
+                    if after_eval != baseline_eval:
+                        raise AssertionError(
+                            f"interactive cross-rule bench ({label}) altered parent session NNUE eval: "
+                            f"{after_eval!r} != {baseline_eval!r}"
+                        )
+
+                send("quit")
+                if proc.wait() != 0:
+                    raise AssertionError(f"engine exit {proc.returncode} after cross-rule bench isolation test")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:

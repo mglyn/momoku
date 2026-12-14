@@ -291,6 +291,36 @@ bool Nnue::unloadIfIncompatible(Rule rule) {
 	return unloaded;
 }
 
+struct Nnue::ScopedState::Impl {
+	std::array<std::shared_ptr<const Weight>, SIDE_NUM> weights{};
+	std::array<uint32_t, SIDE_NUM> ruleMasks{};
+	Nnue::HugePageMode hugePages = Nnue::HugePageMode::Auto;
+	size_t threads = 1;
+};
+
+Nnue::ScopedState::ScopedState() : impl_(std::make_unique<Impl>()) {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	impl_->weights = activeWeights;
+	impl_->ruleMasks = activeWeightRuleMasks;
+	impl_->hugePages = hugePageMode;
+	impl_->threads = configuredThreads;
+}
+
+Nnue::ScopedState::~ScopedState() noexcept {
+	if (!impl_)
+		return;
+	std::lock_guard<std::mutex> lock(loadMutex);
+	const bool changed = activeWeights != impl_->weights || activeWeightRuleMasks != impl_->ruleMasks ||
+						 hugePageMode != impl_->hugePages || configuredThreads != impl_->threads;
+	if (!changed)
+		return;
+	activeWeights = std::move(impl_->weights);
+	activeWeightRuleMasks = impl_->ruleMasks;
+	hugePageMode = impl_->hugePages;
+	configuredThreads = impl_->threads;
+	refreshActiveStateLocked();
+}
+
 int Nnue::evaluate(const Position& pos, float* wdl) {
 	auto& evaluator = threadEvaluator();
 	const int side = pos.cntMove() & 1;

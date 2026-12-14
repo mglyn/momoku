@@ -2524,6 +2524,29 @@ void test_nnue_dual_slot_and_rule_mask(const char* weightPath) {
 
 	// Restore active Freestyle weight for subsequent NNUE tests.
 	check(Nnue::load(weightPath, error, Rule::Freestyle), error);
+
+	// ScopedState must restore global weights, rule masks, thread count, and huge-page
+	// mode even after incompatible rule unload and failed weight loads.
+	{
+		const size_t prevThreads = Nnue::threadCount();
+		const Nnue::HugePageMode prevHp = Nnue::hugePages();
+		{
+			const Nnue::ScopedState guard;
+			check(Nnue::unloadIfIncompatible(Rule::Standard), "Standard unload must clear Freestyle weight");
+			check(!Nnue::enabled(), "NNUE must be disabled inside scope after incompatible rule unload");
+			Nnue::setThreadCount(prevThreads + 3);
+			Nnue::setHugePages(prevHp == Nnue::HugePageMode::Off ? Nnue::HugePageMode::Auto : Nnue::HugePageMode::Off);
+			std::string loadErr;
+			check(!Nnue::load(weightPath, loadErr, Rule::Standard) && !loadErr.empty(),
+				  "loading Freestyle weight for Standard inside scope must fail");
+		}
+		check(Nnue::enabled() && Nnue::supportsRule(Rule::Freestyle),
+			  "ScopedState destructor must restore Freestyle NNUE weight");
+		check(Nnue::threadCount() == prevThreads, "ScopedState destructor must restore NNUE thread count");
+		check(Nnue::hugePages() == prevHp, "ScopedState destructor must restore NNUE huge-page mode");
+		check(Nnue::evaluate(posBlack) == baseEvalB,
+			  "restored Freestyle NNUE weight must reproduce baseline evaluation");
+	}
 }
 
 void test_standard_exact_five_search_tactics(SearchHarness& harness) {
