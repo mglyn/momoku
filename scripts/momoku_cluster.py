@@ -66,8 +66,19 @@ DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
 COORDINATOR_PROTOCOL_VERSION = 2
-COORDINATOR_CAPABILITIES = ("standard_rule",)
-WORKER_CAPABILITIES = ("draw_grace", "standard_rule")
+COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule")
+WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule")
+
+
+def required_capability_for_rule(rule: str) -> str | None:
+    eff = mt.normalize_rule(rule, context="capability rule")
+    if eff == "freestyle":
+        return None
+    if eff == "standard":
+        return "standard_rule"
+    if eff == "renju":
+        return "renju_rule"
+    return f"{eff}_rule"
 FULL_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 COORD_RE = re.compile(r"^(?:[0-9]|1[0-4]),(?:[0-9]|1[0-4])$")
@@ -432,30 +443,60 @@ def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
         if lk in NNUE_FILE_OPTION_NAMES:
             raise ValueError(
                 f"{context}: overriding {k} via extra UCI options is forbidden; "
-                "pin the weight at job creation via --nnue-sha256 / --nnue or use --no-nnue for classical"
+                "pin weights at job creation via --nnue-sha256 / --nnue "
+                "(or --nnue-black-sha256 + --nnue-white-sha256) or use --no-nnue for classical"
             )
         if lk == "rule":
+            rules_csv = ",".join(mt.SUPPORTED_RULES)
             raise ValueError(
                 f"{context}: overriding {k} via per-side extra UCI options is forbidden; "
-                "pass top-level --rule {freestyle,standard} at job creation instead"
+                f"pass top-level --rule {{{rules_csv}}} at job creation instead"
             )
 
 
-def normalize_job_nnue_spec(use_nnue: bool, nnue_sha256_raw: Any) -> str | None:
-    """Enforce Fishtest/OpenBench immutable upfront NNUE pinning at job creation."""
-    has_sha = nnue_sha256_raw is not None and str(nnue_sha256_raw).strip() != ""
+def normalize_job_nnue_pins(
+    use_nnue: bool,
+    nnue_sha256_raw: Any = None,
+    nnue_black_sha256_raw: Any = None,
+    nnue_white_sha256_raw: Any = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Enforce Fishtest/OpenBench immutable upfront NNUE pinning (single or dual black/white) at job creation."""
+    has_single = nnue_sha256_raw is not None and str(nnue_sha256_raw).strip() != ""
+    has_black = nnue_black_sha256_raw is not None and str(nnue_black_sha256_raw).strip() != ""
+    has_white = nnue_white_sha256_raw is not None and str(nnue_white_sha256_raw).strip() != ""
     if not use_nnue:
-        if has_sha:
-            raise ValueError("cannot specify nnue_sha256 on a classical (--no-nnue) job")
-        return None
-    if not has_sha:
+        if has_single or has_black or has_white:
+            raise ValueError(
+                "cannot specify nnue_sha256 / nnue_black_sha256 / nnue_white_sha256 on a classical (--no-nnue) job"
+            )
+        return None, None, None
+    if has_single and (has_black or has_white):
+        raise ValueError("cannot combine nnue_sha256 with nnue_black_sha256 / nnue_white_sha256")
+    if has_black != has_white:
+        raise ValueError("both nnue_black_sha256 and nnue_white_sha256 must be specified together")
+    if has_black and has_white:
+        b_dig = str(nnue_black_sha256_raw).strip().lower()
+        w_dig = str(nnue_white_sha256_raw).strip().lower()
+        if not SHA256_RE.fullmatch(b_dig):
+            raise ValueError(f"invalid nnue_black_sha256: {nnue_black_sha256_raw!r}")
+        if not SHA256_RE.fullmatch(w_dig):
+            raise ValueError(f"invalid nnue_white_sha256: {nnue_white_sha256_raw!r}")
+        return None, b_dig, w_dig
+    if not has_single:
         raise ValueError(
-            "NNUE jobs must pin nnue_sha256 at job creation (pass --nnue-sha256, --nnue PATH, or set MOMOKU_NNUE_WEIGHT)"
+            "NNUE jobs must pin nnue_sha256 (or nnue_black_sha256 + nnue_white_sha256) at job creation "
+            "(pass --nnue-sha256 / --nnue PATH, or --nnue-black / --nnue-white)"
         )
     digest = str(nnue_sha256_raw).strip().lower()
     if not SHA256_RE.fullmatch(digest):
         raise ValueError(f"invalid nnue_sha256: {nnue_sha256_raw!r}")
-    return digest
+    return digest, None, None
+
+
+def normalize_job_nnue_spec(use_nnue: bool, nnue_sha256_raw: Any) -> str | None:
+    """Enforce Fishtest/OpenBench immutable upfront single-weight NNUE pinning at job creation."""
+    single, _, _ = normalize_job_nnue_pins(use_nnue, nnue_sha256_raw)
+    return single
 
 
 def verify_reported_nnue_identity(
@@ -467,24 +508,69 @@ def verify_reported_nnue_identity(
     cand_mode: Any,
     cand_sha256: Any,
     context: str,
+    required_black_sha256: str | None = None,
+    required_white_sha256: str | None = None,
+    base_black_sha256: Any = None,
+    base_white_sha256: Any = None,
+    cand_black_sha256: Any = None,
+    cand_white_sha256: Any = None,
 ) -> None:
-    """Verify both sides' effective NNUE mode & digest strictly match the immutable job config."""
+    """Verify both sides' effective NNUE mode & digest(s) strictly match the immutable job config."""
     bm = str(base_mode or "").strip().lower()
     cm = str(cand_mode or "").strip().lower()
     bs = str(base_sha256).strip().lower() if base_sha256 is not None else None
     cs = str(cand_sha256).strip().lower() if cand_sha256 is not None else None
+    bbs = str(base_black_sha256).strip().lower() if base_black_sha256 is not None else None
+    bws = str(base_white_sha256).strip().lower() if base_white_sha256 is not None else None
+    cbs = str(cand_black_sha256).strip().lower() if cand_black_sha256 is not None else None
+    cws = str(cand_white_sha256).strip().lower() if cand_white_sha256 is not None else None
 
     if not use_nnue:
-        if bm != "classical" or cm != "classical" or bs is not None or cs is not None:
+        if (
+            bm != "classical"
+            or cm != "classical"
+            or any(x is not None for x in (bs, cs, bbs, bws, cbs, cws))
+        ):
             raise ValueError(
                 f"{context}: classical job requires base/cand classical with no NNUE digest, "
-                f"got base=({bm!r}, {bs!r}), cand=({cm!r}, {cs!r})"
+                f"got base=({bm!r}, {bs!r}, {bbs!r}, {bws!r}), cand=({cm!r}, {cs!r}, {cbs!r}, {cws!r})"
             )
         return
 
     if bm != "nnue" or cm != "nnue":
         raise ValueError(
             f"{context}: NNUE job requires both sides in nnue mode, got base={bm!r}, cand={cm!r}"
+        )
+
+    is_dual = bool(required_black_sha256 or required_white_sha256)
+    if is_dual:
+        if required_sha256 is not None or not required_black_sha256 or not required_white_sha256:
+            raise ValueError(
+                f"{context}: malformed dual-weight job pin "
+                f"(single={required_sha256!r}, black={required_black_sha256!r}, white={required_white_sha256!r})"
+            )
+        if bs is not None or cs is not None:
+            raise ValueError(
+                f"{context}: dual-weight NNUE job forbids single-weight sha256 fields, got base={bs!r}, cand={cs!r}"
+            )
+        for lbl, dig in (("base_black", bbs), ("base_white", bws), ("cand_black", cbs), ("cand_white", cws)):
+            if not dig or not SHA256_RE.fullmatch(dig):
+                raise ValueError(f"{context}: dual-weight NNUE job requires valid 64-char SHA-256 for {lbl}, got {dig!r}")
+        if bbs != cbs or bws != cws:
+            raise ValueError(
+                f"{context}: base dual NNUE ({bbs}, {bws}) != cand dual NNUE ({cbs}, {cws})"
+            )
+        if bbs != required_black_sha256.lower() or bws != required_white_sha256.lower():
+            raise ValueError(
+                f"{context}: reported dual NNUE ({bbs}, {bws}) != job pinned "
+                f"({required_black_sha256.lower()}, {required_white_sha256.lower()})"
+            )
+        return
+
+    if any(x is not None for x in (bbs, bws, cbs, cws)):
+        raise ValueError(
+            f"{context}: single-weight NNUE job forbids dual-weight sha256 fields, "
+            f"got base=({bbs!r}, {bws!r}), cand=({cbs!r}, {cws!r})"
         )
     if not bs or not SHA256_RE.fullmatch(bs) or not cs or not SHA256_RE.fullmatch(cs):
         raise ValueError(
@@ -645,6 +731,10 @@ def resolve_openings_file(spec: str, rule: str = mt.DEFAULT_RULE) -> Path:
         return mt.default_openings_for_rule("stc", "standard")
     if low in ("ltc_standard", "ltc_standard_256"):
         return mt.default_openings_for_rule("ltc", "standard")
+    if low in ("stc_renju", "stc_renju_256"):
+        return mt.default_openings_for_rule("stc", "renju")
+    if low in ("ltc_renju", "ltc_renju_256"):
+        return mt.default_openings_for_rule("ltc", "renju")
     p = Path(spec).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"openings file not found: {p}")
@@ -959,6 +1049,13 @@ def analyze_cluster_job_anomalies(
                                 "task_idx": tidx,
                             }
                         )
+            elif end == "no_legal_moves":
+                # Renju zugzwang: Black has no legal non-forbidden move, so White wins.
+                cand_won = g_tag == "b"
+                if g_tag == "a":
+                    cand_b_pts = 1.0 if cand_won else 0.0
+                else:
+                    cand_w_pts = 1.0 if cand_won else 0.0
             elif end in ("draw_adjudicated_score", "draw_adjudicated_ply", "board_full"):
                 if g_tag == "a":
                     cand_b_pts = 0.5
@@ -1524,7 +1621,17 @@ class ClusterStore:
                 if not bool(jcfg.get("use_nnue", True)):
                     continue
                 cur_sha = (jcfg.get("nnue_sha256") or "").strip().lower()
-                if cur_sha and SHA256_RE.fullmatch(cur_sha):
+                cur_b_sha = (jcfg.get("nnue_black_sha256") or "").strip().lower()
+                cur_w_sha = (jcfg.get("nnue_white_sha256") or "").strip().lower()
+                if cur_sha and SHA256_RE.fullmatch(cur_sha) and not cur_b_sha and not cur_w_sha:
+                    continue
+                if (
+                    not cur_sha
+                    and cur_b_sha
+                    and cur_w_sha
+                    and SHA256_RE.fullmatch(cur_b_sha)
+                    and SHA256_RE.fullmatch(cur_w_sha)
+                ):
                     continue
                 migrated_sha = (jcfg.get("effective_nnue_sha256") or "").strip().lower()
                 if not SHA256_RE.fullmatch(migrated_sha):
@@ -1922,7 +2029,12 @@ class ClusterStore:
         if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
-        nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
+        nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
+            use_nnue,
+            spec.get("nnue_sha256"),
+            spec.get("nnue_black_sha256"),
+            spec.get("nnue_white_sha256"),
+        )
 
         base_opts = sanitize_and_validate_threads(
             spec.get("base_opts"), threads, "SPRT base_opts", expected_hash_mb=hash_mb
@@ -1982,6 +2094,11 @@ class ClusterStore:
             "hash_mb": hash_mb,
             "use_nnue": use_nnue,
             "nnue_sha256": nnue_sha256,
+            **(
+                {"nnue_black_sha256": nnue_black_sha256, "nnue_white_sha256": nnue_white_sha256}
+                if nnue_black_sha256 is not None and nnue_white_sha256 is not None
+                else {}
+            ),
             "elo0": elo0,
             "elo1": elo1,
             "alpha": alpha,
@@ -2048,7 +2165,12 @@ class ClusterStore:
         if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
-        nnue_sha256 = normalize_job_nnue_spec(use_nnue, spec.get("nnue_sha256"))
+        nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
+            use_nnue,
+            spec.get("nnue_sha256"),
+            spec.get("nnue_black_sha256"),
+            spec.get("nnue_white_sha256"),
+        )
 
         participants: list[dict[str, Any]] = []
         seen_labels: set[str] = set()
@@ -2139,6 +2261,11 @@ class ClusterStore:
             "hash_mb": hash_mb,
             "use_nnue": use_nnue,
             "nnue_sha256": nnue_sha256,
+            **(
+                {"nnue_black_sha256": nnue_black_sha256, "nnue_white_sha256": nnue_white_sha256}
+                if nnue_black_sha256 is not None and nnue_white_sha256 is not None
+                else {}
+            ),
             "seed": seed,
             "batch_size": batch_size,
             "watchdog_s": watchdog_s,
@@ -2320,8 +2447,17 @@ class ClusterStore:
         worker_capabilities: list[str] | set[str] | None = None,
     ) -> bool:
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
-        if job_rule != "freestyle":
-            if not worker_capabilities or "standard_rule" not in worker_capabilities:
+        has_dual_nnue = bool(
+            (cfg.get("nnue_black_sha256") or "").strip() or (cfg.get("nnue_white_sha256") or "").strip()
+        )
+        req_caps: list[str] = []
+        rule_cap = required_capability_for_rule(job_rule)
+        if rule_cap is not None:
+            req_caps.append(rule_cap)
+        if has_dual_nnue and "renju_rule" not in req_caps:
+            req_caps.append("renju_rule")
+        if req_caps:
+            if not worker_capabilities or any(cap not in worker_capabilities for cap in req_caps):
                 return False
 
         draw_adj = cfg.get("draw_adjudication")
@@ -2337,15 +2473,23 @@ class ClusterStore:
         if cfg.get("use_nnue", True):
             if has_nnue is False:
                 return False
-            req_sha = (cfg.get("nnue_sha256") or "").strip().lower()
-            if req_sha and (has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None):
+            req_shas = [
+                s
+                for s in (
+                    (cfg.get("nnue_sha256") or "").strip().lower(),
+                    (cfg.get("nnue_black_sha256") or "").strip().lower(),
+                    (cfg.get("nnue_white_sha256") or "").strip().lower(),
+                )
+                if s
+            ]
+            if req_shas and (has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None):
                 worker_shas: set[str] = set()
                 if nnue_sha256:
                     worker_shas.add(str(nnue_sha256).strip().lower())
                 for item in nnue_sha256s or ():
                     if item:
                         worker_shas.add(str(item).strip().lower())
-                if req_sha not in worker_shas:
+                if any(rs not in worker_shas for rs in req_shas):
                     return False
 
         if local_bin_digests is not None:
@@ -2601,6 +2745,8 @@ class ClusterStore:
             job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             use_nnue = bool(cfg.get("use_nnue", True))
             pinned_nnue_sha: str | None = cfg.get("nnue_sha256")
+            pinned_nnue_black_sha: str | None = cfg.get("nnue_black_sha256")
+            pinned_nnue_white_sha: str | None = cfg.get("nnue_white_sha256")
             job_active = job["status"] in ("running", "queued", "draining")
 
             # PASS 1 — Faults & forfeits have ABSOLUTE PRIORITY: inspect raw records BEFORE
@@ -2783,10 +2929,16 @@ class ClusterStore:
                 verify_reported_nnue_identity(
                     use_nnue=use_nnue,
                     required_sha256=pinned_nnue_sha,
+                    required_black_sha256=pinned_nnue_black_sha,
+                    required_white_sha256=pinned_nnue_white_sha,
                     base_mode=res.get("base_nnue_mode"),
                     base_sha256=res.get("base_nnue_sha256"),
+                    base_black_sha256=res.get("base_nnue_black_sha256"),
+                    base_white_sha256=res.get("base_nnue_white_sha256"),
                     cand_mode=res.get("cand_nnue_mode"),
                     cand_sha256=res.get("cand_nnue_sha256"),
+                    cand_black_sha256=res.get("cand_nnue_black_sha256"),
+                    cand_white_sha256=res.get("cand_nnue_white_sha256"),
                     context=f"task {tidx} nnue",
                 )
                 verify_reported_rule_identity(
@@ -3903,6 +4055,14 @@ class ClusterWorker:
         else:
             raw_nnue_items = [str(raw_nnue_arg)]
         raw_nnue_dirs = [str(d) for d in (getattr(args, "nnue_dir", None) or [])]
+        raw_nnue_black = getattr(args, "nnue_black", None)
+        raw_nnue_white = getattr(args, "nnue_white", None)
+        if raw_nnue_black is not None or raw_nnue_white is not None:
+            b_str = str(raw_nnue_black or "").strip()
+            w_str = str(raw_nnue_white or "").strip()
+            if not b_str or not w_str:
+                raise ValueError("both --nnue-black and --nnue-white must be specified together and non-empty")
+            raw_nnue_items.extend([b_str, w_str])
 
         explicit_classical = (
             bool(raw_nnue_items)
@@ -3935,6 +4095,11 @@ class ClusterWorker:
                         raise FileNotFoundError(f"no .bin/.bin.lz4 NNUE weights found in --nnue-dir: {d_path}")
             else:
                 for rule_name in mt.SUPPORTED_RULES:
+                    default_pair = mt.find_default_nnue_pair(rule_name)
+                    if default_pair:
+                        for p_pair in default_pair:
+                            if p_pair.is_file() and p_pair not in source_nnue_paths:
+                                source_nnue_paths.append(p_pair)
                     default_nnue = mt.find_default_nnue(rule_name)
                     if default_nnue and default_nnue.is_file() and default_nnue not in source_nnue_paths:
                         source_nnue_paths.append(default_nnue)
@@ -4250,22 +4415,37 @@ class ClusterWorker:
         *,
         nnue_path: Path | None = None,
         nnue_sha256: str | None = None,
+        nnue_black_path: Path | None = None,
+        nnue_white_path: Path | None = None,
+        nnue_black_sha256: str | None = None,
+        nnue_white_sha256: str | None = None,
         rule: str = mt.DEFAULT_RULE,
     ) -> int:
         eff_rule = mt.normalize_rule(rule, context="NPS probe rule")
-        eff_path = nnue_path if nnue_path is not None else self.nnue_path
-        eff_sha = nnue_sha256 if nnue_sha256 is not None else self.nnue_sha256
-        nnue_key = (eff_sha or "none") if use_nnue else "classical"
+        is_dual = bool(use_nnue and nnue_black_path is not None and nnue_white_path is not None)
+        if not use_nnue:
+            nnue_key = "classical"
+            nnue_arg: Path | None = None
+        elif is_dual:
+            nnue_key = f"pair:{nnue_black_sha256 or 'none'}:{nnue_white_sha256 or 'none'}"
+            nnue_arg = None
+        else:
+            eff_path = nnue_path if nnue_path is not None else self.nnue_path
+            eff_sha = nnue_sha256 if nnue_sha256 is not None else self.nnue_sha256
+            nnue_key = eff_sha or "none"
+            nnue_arg = eff_path
         key = (bin_sha, nnue_key, eff_rule, max(1, load_concurrency))
         if key in self._nps_cache:
             return self._nps_cache[key]
-        nnue_arg = eff_path if use_nnue else None
         probe_kwargs: dict[str, Any] = {
             "concurrency": max(1, load_concurrency),
             "depth": mt.NPS_PROBE_DEPTH,
         }
         if eff_rule != "freestyle":
             probe_kwargs["rule"] = eff_rule
+        if is_dual:
+            probe_kwargs["nnue_black"] = nnue_black_path
+            probe_kwargs["nnue_white"] = nnue_white_path
         probe = mt.measure_concurrent_nps(bin_path, nnue_arg, **probe_kwargs)
         median_nps = int(probe["median_nps"])
         self._nps_cache[key] = median_nps
@@ -4325,6 +4505,12 @@ class ClusterWorker:
         tc_scale: float,
         worker_nps: int,
         staged_nnue_path: Path | None = None,
+        staged_nnue_black_path: Path | None = None,
+        staged_nnue_white_path: Path | None = None,
+        nnue_black_sha_a: str | None = None,
+        nnue_white_sha_a: str | None = None,
+        nnue_black_sha_b: str | None = None,
+        nnue_white_sha_b: str | None = None,
     ) -> dict[str, Any] | None:
         jid = job["job_id"]
         tidx = int(task["task_idx"])
@@ -4369,6 +4555,18 @@ class ClusterWorker:
                     raise RuntimeError(
                         f"staged NNUE weight mutated during pair ({nnue_sha_a} -> {post_sha})"
                     )
+            if staged_nnue_black_path is not None and nnue_black_sha_a:
+                post_b_sha = mt.sha256_file(staged_nnue_black_path).lower()
+                if post_b_sha != nnue_black_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged black NNUE weight mutated during pair ({nnue_black_sha_a} -> {post_b_sha})"
+                    )
+            if staged_nnue_white_path is not None and nnue_white_sha_a:
+                post_w_sha = mt.sha256_file(staged_nnue_white_path).lower()
+                if post_w_sha != nnue_white_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged white NNUE weight mutated during pair ({nnue_white_sha_a} -> {post_w_sha})"
+                    )
             g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
@@ -4411,6 +4609,16 @@ class ClusterWorker:
                 "base_nnue_sha256": nnue_sha_a,
                 "cand_nnue_mode": nnue_mode_b,
                 "cand_nnue_sha256": nnue_sha_b,
+                **(
+                    {
+                        "base_nnue_black_sha256": nnue_black_sha_a,
+                        "base_nnue_white_sha256": nnue_white_sha_a,
+                        "cand_nnue_black_sha256": nnue_black_sha_b,
+                        "cand_nnue_white_sha256": nnue_white_sha_b,
+                    }
+                    if nnue_black_sha_a is not None or nnue_white_sha_a is not None
+                    else {}
+                ),
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
             if pair_anoms:
@@ -4564,29 +4772,44 @@ class ClusterWorker:
             job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             use_nnue = bool(cfg.get("use_nnue", True))
             required_nnue_sha = (cfg.get("nnue_sha256") or "").strip().lower() or None
+            required_black_sha = (cfg.get("nnue_black_sha256") or "").strip().lower() or None
+            required_white_sha = (cfg.get("nnue_white_sha256") or "").strip().lower() or None
             run_nnue_path: Path | None = None
-            if use_nnue:
-                if not required_nnue_sha:
-                    raise RuntimeError("NNUE job missing pinned nnue_sha256")
-                candidate_nnue = self.nnue_by_sha.get(required_nnue_sha)
-                if candidate_nnue is None and self.nnue_sha256 == required_nnue_sha and self.nnue_path:
-                    candidate_nnue = self.nnue_path
-                if not candidate_nnue or not candidate_nnue.is_file():
+            run_nnue_black_path: Path | None = None
+            run_nnue_white_path: Path | None = None
+            eff_nnue_sha: str | None = None
+            eff_nnue_black_sha: str | None = None
+            eff_nnue_white_sha: str | None = None
+
+            def resolve_worker_weight(req_sha: str, role_label: str) -> tuple[Path, str]:
+                cand_path = self.nnue_by_sha.get(req_sha)
+                if cand_path is None and self.nnue_sha256 == req_sha and self.nnue_path:
+                    cand_path = self.nnue_path
+                if not cand_path or not cand_path.is_file():
                     if not self.nnue_by_sha and not self.nnue_path:
-                        raise RuntimeError("job requires NNUE weights, but worker has no --nnue / MOMOKU_NNUE_WEIGHT")
+                        raise RuntimeError(
+                            f"job requires {role_label} NNUE weight, but worker has no --nnue / --nnue-dir weights"
+                        )
                     have = sorted(self.nnue_by_sha.keys()) or ([self.nnue_sha256] if self.nnue_sha256 else [])
                     raise RuntimeError(
-                        f"NNUE weight sha256 mismatch: worker={have} does not have job={required_nnue_sha}"
+                        f"{role_label} NNUE weight sha256 mismatch: worker={have} does not have job={req_sha}"
                     )
-                # Always verify the digest-isolated staged copy right before probe & play (eliminates TOCTOU)
-                run_nnue_path, verified_sha = self._stage_verified_nnue(
-                    candidate_nnue, expected_sha256=required_nnue_sha
-                )
+                return self._stage_verified_nnue(cand_path, expected_sha256=req_sha)
+
+            if use_nnue:
+                is_dual_nnue = bool(required_black_sha or required_white_sha)
+                if is_dual_nnue:
+                    if required_nnue_sha or not required_black_sha or not required_white_sha:
+                        raise RuntimeError("malformed dual-weight NNUE job config")
+                    run_nnue_black_path, eff_nnue_black_sha = resolve_worker_weight(required_black_sha, "black")
+                    run_nnue_white_path, eff_nnue_white_sha = resolve_worker_weight(required_white_sha, "white")
+                else:
+                    if not required_nnue_sha:
+                        raise RuntimeError("NNUE job missing pinned nnue_sha256")
+                    run_nnue_path, eff_nnue_sha = resolve_worker_weight(required_nnue_sha, "single")
                 eff_nnue_mode = "nnue"
-                eff_nnue_sha: str | None = verified_sha
             else:
                 eff_nnue_mode = "classical"
-                eff_nnue_sha = None
 
             def build_common_opts(threads: int, extra: dict[str, Any] | None, ctx: str) -> dict[str, str | int]:
                 job_hash_mb = int(cfg.get("hash_mb", 32))
@@ -4601,11 +4824,15 @@ class ClusterWorker:
                     "Threads": threads,
                     "Hash": job_hash_mb,
                 }
-                # Set Rule BEFORE NNUEFile so Engine::load_nnue checks the target rule's mask.
+                # Set Rule BEFORE NNUE options so Engine::load_nnue / load_nnue_pair checks the target rule's mask.
                 # Omit Rule for Freestyle to preserve compatibility with pre-PR#115 binaries.
                 if job_rule != "freestyle":
                     opts["Rule"] = job_rule
-                opts["NNUEFile"] = str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>"
+                if use_nnue and run_nnue_black_path is not None and run_nnue_white_path is not None:
+                    opts["NNUEBlackFile"] = str(run_nnue_black_path)
+                    opts["NNUEWhiteFile"] = str(run_nnue_white_path)
+                else:
+                    opts["NNUEFile"] = str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>"
                 opts.update(clean_extra)
                 return opts
 
@@ -4687,6 +4914,10 @@ class ClusterWorker:
                         probe_concurrency,
                         nnue_path=run_nnue_path,
                         nnue_sha256=eff_nnue_sha,
+                        nnue_black_path=run_nnue_black_path,
+                        nnue_white_path=run_nnue_white_path,
+                        nnue_black_sha256=eff_nnue_black_sha,
+                        nnue_white_sha256=eff_nnue_white_sha,
                         rule=job_rule,
                     )
                     ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
@@ -4718,6 +4949,12 @@ class ClusterWorker:
                             bb, sb, srcb, nnmb, nnsb,
                             oa, ob, tc_ms, tc_scale, worker_nps,
                             run_nnue_path if use_nnue else None,
+                            run_nnue_black_path if use_nnue else None,
+                            run_nnue_white_path if use_nnue else None,
+                            eff_nnue_black_sha,
+                            eff_nnue_white_sha,
+                            eff_nnue_black_sha,
+                            eff_nnue_white_sha,
                         )
                         in_flight[fut] = int(t["task_idx"])
 
@@ -4904,43 +5141,111 @@ def cmd_server(args: argparse.Namespace) -> int:
     return 0
 
 
-def resolve_cli_nnue_sha256(args: argparse.Namespace) -> str | None:
+def resolve_cli_nnue_pins(args: argparse.Namespace) -> tuple[str | None, str | None, str | None]:
+    raw_single = getattr(args, "nnue", None)
+    raw_single_sha = getattr(args, "nnue_sha256", None)
+    raw_black = getattr(args, "nnue_black", None)
+    raw_white = getattr(args, "nnue_white", None)
+    raw_black_sha = getattr(args, "nnue_black_sha256", None)
+    raw_white_sha = getattr(args, "nnue_white_sha256", None)
+
+    has_any_single = bool(raw_single or raw_single_sha)
+    has_any_black = bool(raw_black or raw_black_sha)
+    has_any_white = bool(raw_white or raw_white_sha)
+    has_any_dual = has_any_black or has_any_white
+
     if args.no_nnue:
-        if args.nnue_sha256 or args.nnue:
-            raise ValueError("cannot combine --no-nnue with --nnue or --nnue-sha256")
-        return None
-    if args.nnue_sha256:
-        return normalize_job_nnue_spec(True, args.nnue_sha256)
+        if has_any_single or has_any_dual:
+            raise ValueError(
+                "cannot combine --no-nnue with --nnue / --nnue-sha256 / --nnue-black / --nnue-white"
+            )
+        return None, None, None
+    if has_any_single and has_any_dual:
+        raise ValueError("cannot combine --nnue / --nnue-sha256 with --nnue-black / --nnue-white")
+    if has_any_black != has_any_white:
+        raise ValueError("both black (--nnue-black/--nnue-black-sha256) and white (--nnue-white/--nnue-white-sha256) must be specified together")
+
+    def _resolve_one(path_val: Any, sha_val: Any, label: str) -> str:
+        resolved_sha: str | None = None
+        if sha_val:
+            resolved_sha = str(sha_val).strip().lower()
+            if not SHA256_RE.fullmatch(resolved_sha):
+                raise ValueError(f"invalid {label} sha256: {sha_val!r}")
+        if path_val:
+            p = Path(str(path_val)).expanduser().resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"{label} NNUE weight file not found: {p}")
+            file_sha = mt.sha256_file(p).lower()
+            if resolved_sha is not None and file_sha != resolved_sha:
+                raise ValueError(f"{label} NNUE file sha256 {file_sha} != pinned {resolved_sha}")
+            return file_sha
+        assert resolved_sha is not None
+        return resolved_sha
+
+    if has_any_dual:
+        b_sha = _resolve_one(raw_black, raw_black_sha, "black")
+        w_sha = _resolve_one(raw_white, raw_white_sha, "white")
+        return normalize_job_nnue_pins(True, None, b_sha, w_sha)
+    if has_any_single:
+        s_sha = _resolve_one(raw_single, raw_single_sha, "single")
+        return normalize_job_nnue_pins(True, s_sha)
+
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
-    weight_path = Path(args.nnue).expanduser().resolve() if args.nnue else mt.find_default_nnue(rule)
+    pair = mt.find_default_nnue_pair(rule)
+    if pair is not None:
+        return None, mt.sha256_file(pair[0]).lower(), mt.sha256_file(pair[1]).lower()
+    weight_path = mt.find_default_nnue(rule)
     if weight_path and weight_path.is_file():
-        return mt.sha256_file(weight_path).lower()
-    env_hint = "MOMOKU_NNUE_WEIGHT" if rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
+        return mt.sha256_file(weight_path).lower(), None, None
+    env_hint = {
+        "freestyle": "MOMOKU_NNUE_WEIGHT",
+        "standard": "MOMOKU_NNUE_STANDARD_WEIGHT",
+        "renju": "MOMOKU_NNUE_RENJU_BLACK_WEIGHT + MOMOKU_NNUE_RENJU_WHITE_WEIGHT (or MOMOKU_NNUE_RENJU_WEIGHT)",
+    }[rule]
     raise ValueError(
-        f"NNUE jobs ({rule}) require a pinned weight digest at submission: pass --nnue-sha256, --nnue PATH, "
-        f"set {env_hint}, or pass --no-nnue for classical"
+        f"NNUE jobs ({rule}) require pinned weight digest(s) at submission: pass --nnue-sha256 / --nnue PATH "
+        f"(or --nnue-black + --nnue-white), set {env_hint}, or pass --no-nnue for classical"
     )
 
 
-def ensure_coordinator_supports_rule(server_url: str, rule: str, token: str | None) -> None:
-    """Fail fast before POST /api/jobs if an older Coordinator lacks non-freestyle rule support."""
+def resolve_cli_nnue_sha256(args: argparse.Namespace) -> str | None:
+    single, black, white = resolve_cli_nnue_pins(args)
+    if black is not None or white is not None:
+        raise ValueError("dual-weight NNUE pins require resolve_cli_nnue_pins()")
+    return single
+
+
+def ensure_coordinator_supports_rule(
+    server_url: str,
+    rule: str,
+    token: str | None,
+    *,
+    dual_nnue: bool = False,
+) -> None:
+    """Fail fast before POST /api/jobs if an older Coordinator lacks rule or dual-NNUE support."""
     eff_rule = mt.normalize_rule(rule, context="--rule")
-    if eff_rule == "freestyle":
+    req_caps: list[str] = []
+    rule_cap = required_capability_for_rule(eff_rule)
+    if rule_cap is not None:
+        req_caps.append(rule_cap)
+    if dual_nnue and "renju_rule" not in req_caps:
+        req_caps.append("renju_rule")
+    if not req_caps:
         return
     health = http_json(server_url, "/api/health", "GET", None, token)
     caps = health.get("capabilities")
     proto_ver = health.get("protocol_version")
+    missing = [c for c in req_caps if not isinstance(caps, list) or c not in caps]
     if (
         not isinstance(proto_ver, int)
         or isinstance(proto_ver, bool)
         or proto_ver < COORDINATOR_PROTOCOL_VERSION
-        or not isinstance(caps, list)
-        or "standard_rule" not in caps
+        or missing
     ):
         raise RuntimeError(
-            f"Coordinator at {server_url} does not advertise 'standard_rule' capability "
+            f"Coordinator at {server_url} does not advertise required capability {', '.join(missing)!r} "
             f"(protocol_version={proto_ver!r}, capabilities={caps!r}); "
-            f"upgrade Coordinator before submitting {eff_rule} jobs"
+            f"upgrade Coordinator before submitting {eff_rule}{' dual-NNUE' if dual_nnue else ''} jobs"
         )
 
 
@@ -4960,8 +5265,10 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
-    ensure_coordinator_supports_rule(args.server, rule, token)
-    nnue_sha256 = resolve_cli_nnue_sha256(args)
+    nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+    ensure_coordinator_supports_rule(
+        args.server, rule, token, dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256)
+    )
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
     base_kind, base_commit, base_allowed = normalize_engine_spec(
@@ -5009,6 +5316,8 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "hash_mb": args.hash_mb,
         "no_nnue": args.no_nnue,
         "nnue_sha256": nnue_sha256,
+        "nnue_black_sha256": nnue_black_sha256,
+        "nnue_white_sha256": nnue_white_sha256,
         "elo0": args.elo0,
         "elo1": args.elo1,
         "alpha": args.alpha,
@@ -5033,8 +5342,10 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
-    ensure_coordinator_supports_rule(args.server, rule, token)
-    nnue_sha256 = resolve_cli_nnue_sha256(args)
+    nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+    ensure_coordinator_supports_rule(
+        args.server, rule, token, dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256)
+    )
     participants = []
     for s in args.participant:
         p = parse_participant_spec(s)
@@ -5067,6 +5378,8 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         "hash_mb": args.hash_mb,
         "no_nnue": args.no_nnue,
         "nnue_sha256": nnue_sha256,
+        "nnue_black_sha256": nnue_black_sha256,
+        "nnue_white_sha256": nnue_white_sha256,
         "seed": args.seed,
         "batch_size": args.batch_size,
         "priority": args.priority,
@@ -5229,7 +5542,7 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
     p.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository used to pin refs to full commits")
     p.add_argument("--name", default=None, help="Human-readable job name")
-    p.add_argument("--rule", choices=mt.SUPPORTED_RULES, default=mt.DEFAULT_RULE, help="Game rule (freestyle or standard)")
+    p.add_argument("--rule", choices=mt.SUPPORTED_RULES, default=mt.DEFAULT_RULE, help="Game rule (freestyle, standard, or renju)")
     p.add_argument("--mode", choices=("clock", "movetime", "nodes"), default="clock")
     p.add_argument("--tc", default=None, help="Nominal clock BASE+INC in seconds, e.g. 10+0.1 or 60+0.6")
     p.add_argument("--nodes", type=int, default=None, help="Node budget per move in --mode nodes (default: preset or 10000)")
@@ -5237,9 +5550,13 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-tc-scaling", action="store_true")
     p.add_argument("--hash-mb", type=int, default=32)
     p.add_argument("--no-nnue", action="store_true")
-    p.add_argument("--nnue", default=None, help="Path to Mix9SVQ weight file to hash and pin as nnue_sha256")
-    p.add_argument("--nnue-sha256", default=None, help="Required NNUE weight SHA-256 (auto-derived from --nnue / MOMOKU_NNUE_WEIGHT)")
-    p.add_argument("--openings", default=None, help="'stc', 'ltc', or path on coordinator")
+    p.add_argument("--nnue", default=None, help="Path to single Mix9SVQ weight file to hash and pin as nnue_sha256")
+    p.add_argument("--nnue-sha256", default=None, help="Required single NNUE weight SHA-256 (auto-derived from --nnue / env)")
+    p.add_argument("--nnue-black", default=None, help="Path to Black Mix9SVQ weight file (for Renju dual-weight jobs)")
+    p.add_argument("--nnue-white", default=None, help="Path to White Mix9SVQ weight file (for Renju dual-weight jobs)")
+    p.add_argument("--nnue-black-sha256", default=None, help="Required Black NNUE weight SHA-256 (paired with --nnue-white-sha256)")
+    p.add_argument("--nnue-white-sha256", default=None, help="Required White NNUE weight SHA-256 (paired with --nnue-black-sha256)")
+    p.add_argument("--openings", default=None, help="'stc', 'ltc', 'stc_standard', 'ltc_standard', 'stc_renju', 'ltc_renju', or path on coordinator")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--priority", type=int, default=0)
@@ -5331,6 +5648,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--work-dir", default=str(REPO_ROOT / "build" / "cluster-worker"))
     p_w.add_argument("--preset", default="auto", help="CMake preset (default: auto -> native on Win, linux-native on Linux)")
     p_w.add_argument("--nnue", action="append", default=None, help="Path to local Mix9SVQ weight (repeatable for multi-rule clusters; '<internal>' disables NNUE)")
+    p_w.add_argument("--nnue-black", default=None, help="Path to local Black Mix9SVQ weight (paired with --nnue-white)")
+    p_w.add_argument("--nnue-white", default=None, help="Path to local White Mix9SVQ weight (paired with --nnue-black)")
     p_w.add_argument("--nnue-dir", action="append", default=[], help="Directory containing Mix9SVQ .bin/.bin.lz4 weights to stage on this worker (repeatable)")
     p_w.add_argument("--local-bin", action="append", default=[], help="Override 'label_or_ref=/path/to/engine'")
     p_w.add_argument("--max-threads", type=int, default=None, help="Usable CPU threads budget (default: nproc//2)")

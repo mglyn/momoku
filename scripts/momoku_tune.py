@@ -48,9 +48,12 @@ DEFAULT_STC_OPENINGS = OPENINGS_DIR / "stc_tune_256.json"
 DEFAULT_LTC_OPENINGS = OPENINGS_DIR / "ltc_validate_256.json"
 DEFAULT_STANDARD_STC_OPENINGS = OPENINGS_DIR / "stc_standard_256.json"
 DEFAULT_STANDARD_LTC_OPENINGS = OPENINGS_DIR / "ltc_standard_256.json"
+DEFAULT_RENJU_STC_OPENINGS = OPENINGS_DIR / "stc_renju_256.json"
+DEFAULT_RENJU_LTC_OPENINGS = OPENINGS_DIR / "ltc_renju_256.json"
 DEFAULT_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_256.json"
 DEFAULT_STANDARD_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_standard_256.json"
-SUPPORTED_RULES = ("freestyle", "standard")
+DEFAULT_RENJU_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_renju_256.json"
+SUPPORTED_RULES = ("freestyle", "standard", "renju")
 DEFAULT_RULE = "freestyle"
 DEFAULT_NNUE_CANDIDATES_BY_RULE: dict[str, list[Path]] = {
     "freestyle": [
@@ -60,6 +63,19 @@ DEFAULT_NNUE_CANDIDATES_BY_RULE: dict[str, list[Path]] = {
     "standard": [
         REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqstandard_bs15.bin.lz4",
         REPO_ROOT / "weights" / "mix9svqstandard_bs15.bin.lz4",
+    ],
+    "renju": [],
+}
+DEFAULT_NNUE_PAIR_CANDIDATES_BY_RULE: dict[str, list[tuple[Path, Path]]] = {
+    "renju": [
+        (
+            REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqrenju_bs15_black.bin.lz4",
+            REPO_ROOT.parent / "third_party" / "rapfi" / "Networks" / "mix9svq" / "mix9svqrenju_bs15_white.bin.lz4",
+        ),
+        (
+            REPO_ROOT / "weights" / "mix9svqrenju_bs15_black.bin.lz4",
+            REPO_ROOT / "weights" / "mix9svqrenju_bs15_white.bin.lz4",
+        ),
     ],
 }
 DEFAULT_NNUE_CANDIDATES = DEFAULT_NNUE_CANDIDATES_BY_RULE["freestyle"]
@@ -160,12 +176,13 @@ def normalize_rule(raw: Any, *, context: str = "rule") -> str:
 
 def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
     eff_rule = normalize_rule(rule, context="openings rule")
+    is_ltc = preset in ("ltc", "simplify")
     if eff_rule == "freestyle":
-        return DEFAULT_LTC_OPENINGS if preset in ("ltc", "simplify") else DEFAULT_STC_OPENINGS
-    if preset in ("ltc", "simplify"):
-        path = DEFAULT_STANDARD_LTC_OPENINGS
+        return DEFAULT_LTC_OPENINGS if is_ltc else DEFAULT_STC_OPENINGS
+    if eff_rule == "standard":
+        path = DEFAULT_STANDARD_LTC_OPENINGS if is_ltc else DEFAULT_STANDARD_STC_OPENINGS
     else:
-        path = DEFAULT_STANDARD_STC_OPENINGS
+        path = DEFAULT_RENJU_LTC_OPENINGS if is_ltc else DEFAULT_RENJU_STC_OPENINGS
     if not path.is_file():
         raise FileNotFoundError(
             f"default {eff_rule} opening book not found: {path}; "
@@ -174,32 +191,206 @@ def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
     return path
 
 
+def _all_public_opening_books() -> tuple[Path, ...]:
+    return (
+        DEFAULT_STC_OPENINGS,
+        DEFAULT_LTC_OPENINGS,
+        DEFAULT_STANDARD_STC_OPENINGS,
+        DEFAULT_STANDARD_LTC_OPENINGS,
+        DEFAULT_RENJU_STC_OPENINGS,
+        DEFAULT_RENJU_LTC_OPENINGS,
+    )
+
+
+def find_default_nnue_pair(rule: str = DEFAULT_RULE) -> tuple[Path, Path] | None:
+    eff_rule = normalize_rule(rule, context="NNUE rule")
+    if eff_rule != "renju":
+        return None
+    env_b = os.environ.get("MOMOKU_NNUE_RENJU_BLACK_WEIGHT")
+    env_w = os.environ.get("MOMOKU_NNUE_RENJU_WHITE_WEIGHT")
+    if env_b or env_w:
+        if not (env_b and env_w):
+            raise FileNotFoundError(
+                "Both MOMOKU_NNUE_RENJU_BLACK_WEIGHT and MOMOKU_NNUE_RENJU_WHITE_WEIGHT must be set together"
+            )
+        pb, pw = Path(env_b), Path(env_w)
+        if not pb.is_file():
+            raise FileNotFoundError(f"MOMOKU_NNUE_RENJU_BLACK_WEIGHT: {pb}")
+        if not pw.is_file():
+            raise FileNotFoundError(f"MOMOKU_NNUE_RENJU_WHITE_WEIGHT: {pw}")
+        return pb.resolve(), pw.resolve()
+    for cb, cw in DEFAULT_NNUE_PAIR_CANDIDATES_BY_RULE.get(eff_rule, []):
+        if cb.is_file() and cw.is_file():
+            return cb.resolve(), cw.resolve()
+    return None
+
+
 def find_default_nnue(rule: str = DEFAULT_RULE) -> Path | None:
     eff_rule = normalize_rule(rule, context="NNUE rule")
-    env_name = "MOMOKU_NNUE_WEIGHT" if eff_rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
+    env_name = {
+        "freestyle": "MOMOKU_NNUE_WEIGHT",
+        "standard": "MOMOKU_NNUE_STANDARD_WEIGHT",
+        "renju": "MOMOKU_NNUE_RENJU_WEIGHT",
+    }[eff_rule]
     env = os.environ.get(env_name)
     if env:
         p = Path(env)
         if not p.is_file():
             raise FileNotFoundError(f"{env_name}: {p}")
         return p.resolve()
-    candidates = DEFAULT_NNUE_CANDIDATES if eff_rule == "freestyle" else DEFAULT_NNUE_CANDIDATES_BY_RULE[eff_rule]
+    candidates = DEFAULT_NNUE_CANDIDATES if eff_rule == "freestyle" else DEFAULT_NNUE_CANDIDATES_BY_RULE.get(eff_rule, [])
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     return None
 
 
+def resolve_nnue_args(
+    rule: str = DEFAULT_RULE,
+    *,
+    nnue: Any = None,
+    nnue_black: Any = None,
+    nnue_white: Any = None,
+    no_nnue: bool = False,
+    auto_default: bool = True,
+) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve single-weight or dual-weight (black/white) NNUE paths with strict mutual exclusion."""
+    eff_rule = normalize_rule(rule, context="NNUE rule")
+    if no_nnue:
+        return None, None, None
+    raw_single = str(nnue).strip() if nnue is not None else ""
+    raw_black = str(nnue_black).strip() if nnue_black is not None else ""
+    raw_white = str(nnue_white).strip() if nnue_white is not None else ""
+    if nnue_black is not None and not raw_black:
+        raise ValueError("--nnue-black must not be empty")
+    if nnue_white is not None and not raw_white:
+        raise ValueError("--nnue-white must not be empty")
+    if nnue is not None and not raw_single:
+        raise ValueError("--nnue must not be empty")
+    has_single = bool(raw_single)
+    has_pair = bool(raw_black) or bool(raw_white)
+    if has_single and has_pair:
+        raise ValueError("cannot combine --nnue with --nnue-black / --nnue-white")
+    if bool(raw_black) != bool(raw_white):
+        raise ValueError("both --nnue-black and --nnue-white must be specified together")
+    if has_single:
+        return Path(raw_single).resolve(), None, None
+    if has_pair:
+        return None, Path(raw_black).resolve(), Path(raw_white).resolve()
+    if not auto_default:
+        return None, None, None
+    pair = find_default_nnue_pair(eff_rule)
+    if pair is not None:
+        return None, pair[0], pair[1]
+    single = find_default_nnue(eff_rule)
+    return single, None, None
+
+
+def nnue_cli_flags(
+    nnue: Path | None = None,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
+) -> list[str]:
+    if nnue is not None and (nnue_black is not None or nnue_white is not None):
+        raise ValueError("cannot combine nnue with nnue_black / nnue_white")
+    if (nnue_black is None) != (nnue_white is None):
+        raise ValueError("both nnue_black and nnue_white must be specified together")
+    if nnue_black is not None and nnue_white is not None:
+        return ["--nnue-black", str(nnue_black), "--nnue-white", str(nnue_white)]
+    if nnue is not None:
+        return ["--nnue", str(nnue)]
+    return []
+
+
+def nnue_uci_options(
+    nnue: Path | None = None,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
+) -> dict[str, str]:
+    if nnue is not None and (nnue_black is not None or nnue_white is not None):
+        raise ValueError("cannot combine nnue with nnue_black / nnue_white")
+    if (nnue_black is None) != (nnue_white is None):
+        raise ValueError("both nnue_black and nnue_white must be specified together")
+    if nnue_black is not None and nnue_white is not None:
+        return {"NNUEBlackFile": str(nnue_black), "NNUEWhiteFile": str(nnue_white)}
+    if nnue is not None:
+        return {"NNUEFile": str(nnue)}
+    return {}
+
+
+def nnue_digest_key(record: dict[str, Any] | None) -> tuple[Any, ...]:
+    """Canonical comparable NNUE digest identity: ('none',), ('single', sha), or ('pair', b_sha, w_sha)."""
+    if not isinstance(record, dict):
+        return ("none",)
+    s = record.get("nnue_sha256")
+    b = record.get("nnue_black_sha256")
+    w = record.get("nnue_white_sha256")
+    if b is not None or w is not None:
+        return ("pair", b, w)
+    if s is not None:
+        return ("single", s)
+    return ("none",)
+
+
+def validate_nnue_report_fields(
+    record: dict[str, Any],
+    *,
+    require_sha_if_path: bool = True,
+    context: str = "report",
+) -> list[str]:
+    """Validate single-weight vs dual-weight NNUE path/sha256 consistency in a report/record."""
+    errors: list[str] = []
+    has_s_path = bool(record.get("nnue"))
+    has_s_sha = record.get("nnue_sha256") is not None
+    has_b_path = bool(record.get("nnue_black"))
+    has_w_path = bool(record.get("nnue_white"))
+    has_b_sha = record.get("nnue_black_sha256") is not None
+    has_w_sha = record.get("nnue_white_sha256") is not None
+    has_any_single = has_s_path or has_s_sha
+    has_any_pair = has_b_path or has_w_path or has_b_sha or has_w_sha
+
+    if has_any_single and has_any_pair:
+        errors.append(f"{context}: cannot mix single nnue with dual nnue_black/nnue_white")
+        return errors
+    if has_any_single:
+        if has_s_path != has_s_sha:
+            errors.append(f"{context}: inconsistent nnue path and nnue_sha256")
+        elif has_s_sha and not _is_valid_sha256(record.get("nnue_sha256")):
+            errors.append(f"{context}: missing or invalid nnue_sha256")
+    if has_any_pair:
+        if has_b_path != has_w_path:
+            errors.append(f"{context}: both nnue_black and nnue_white must be specified together")
+        if has_b_sha != has_w_sha:
+            errors.append(f"{context}: both nnue_black_sha256 and nnue_white_sha256 must be specified together")
+        if (has_b_path != has_b_sha) or (has_w_path != has_w_sha):
+            errors.append(f"{context}: inconsistent nnue_black/nnue_white paths and digests")
+        if require_sha_if_path or has_b_sha:
+            if not _is_valid_sha256(record.get("nnue_black_sha256")):
+                errors.append(f"{context}: missing or invalid nnue_black_sha256")
+        if require_sha_if_path or has_w_sha:
+            if not _is_valid_sha256(record.get("nnue_white_sha256")):
+                errors.append(f"{context}: missing or invalid nnue_white_sha256")
+    return errors
+
+
 def find_private_openings(rule: str = DEFAULT_RULE) -> Path | None:
     eff_rule = normalize_rule(rule, context="private openings rule")
-    env_name = "MOMOKU_PRIVATE_OPENINGS" if eff_rule == "freestyle" else "MOMOKU_PRIVATE_STANDARD_OPENINGS"
+    env_name = {
+        "freestyle": "MOMOKU_PRIVATE_OPENINGS",
+        "standard": "MOMOKU_PRIVATE_STANDARD_OPENINGS",
+        "renju": "MOMOKU_PRIVATE_RENJU_OPENINGS",
+    }[eff_rule]
     env = os.environ.get(env_name)
     if env:
         p = Path(env)
         if not p.is_file():
             raise FileNotFoundError(f"{env_name}: {p}")
         return p.resolve()
-    default_path = DEFAULT_PRIVATE_OPENINGS if eff_rule == "freestyle" else DEFAULT_STANDARD_PRIVATE_OPENINGS
+    default_path = {
+        "freestyle": DEFAULT_PRIVATE_OPENINGS,
+        "standard": DEFAULT_STANDARD_PRIVATE_OPENINGS,
+        "renju": DEFAULT_RENJU_PRIVATE_OPENINGS,
+    }[eff_rule]
     if default_path.is_file():
         return default_path.resolve()
     return None
@@ -262,8 +453,149 @@ def git_rev_short(worktree: Path | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gomoku rules (15x15 freestyle / standard) & UCI process wrapper
+# Gomoku rules (15x15 freestyle / standard / renju) & UCI process wrapper
 # ---------------------------------------------------------------------------
+
+
+def _renju_in_bounds(x: int, y: int, n: int = 15) -> bool:
+    return 0 <= x < n and 0 <= y < n
+
+
+def _renju_run_bounds(
+    owner: dict[tuple[int, int], int], x: int, y: int, dx: int, dy: int, color: int
+) -> tuple[int, int]:
+    """Assuming (x, y) is `color`, return (neg_len, pos_len) of contiguous `color` stones from (x, y)."""
+    neg = 0
+    nx, ny = x - dx, y - dy
+    while owner.get((nx, ny)) == color:
+        neg += 1
+        nx -= dx
+        ny -= dy
+    pos = 0
+    nx, ny = x + dx, y + dy
+    while owner.get((nx, ny)) == color:
+        pos += 1
+        nx += dx
+        ny += dy
+    return neg, pos
+
+
+def is_renju_forbidden(owner: dict[tuple[int, int], int], x: int, y: int) -> bool:
+    """Return True iff playing Black (0) at empty square (x, y) is forbidden under 15x15 Renju.
+
+    Matches Momoku C++ (`Position::isForbidden`) and Rapfi `YXSHOWFORBID`:
+    - Exact-5 overrides all forbidden rules.
+    - Overline (6+ in a row), in-line double-four, and cross-line double-four are forbidden.
+    - Double-three is verified recursively: a line counts as an open three iff it can extend
+      to a legal (non-forbidden) straight open four not preempted by a perpendicular exact-5.
+    """
+    if not _renju_in_bounds(x, y) or (x, y) in owner:
+        return False
+
+    has_overline = False
+    for dx, dy in _FIVE_DIRS:
+        neg, pos = _renju_run_bounds(owner, x, y, dx, dy, 0)
+        run_len = 1 + neg + pos
+        if run_len == 5:
+            return False
+        if run_len >= 6:
+            has_overline = True
+    if has_overline:
+        return True
+
+    owner[(x, y)] = 0
+    try:
+        fours = 0
+        open_three_candidates: list[tuple[int, int, list[tuple[int, int]]]] = []
+
+        for dx, dy in _FIVE_DIRS:
+            f5_offsets: list[int] = []
+            for sign in (-1, 1):
+                for step in range(1, 5):
+                    k = sign * step
+                    px, py = x + k * dx, y + k * dy
+                    if not _renju_in_bounds(px, py):
+                        break
+                    cell = owner.get((px, py))
+                    if cell == 1:
+                        break
+                    if cell is None:
+                        neg, pos = _renju_run_bounds(owner, px, py, dx, dy, 0)
+                        lo, hi = k - neg, k + pos
+                        if hi - lo + 1 == 5 and lo <= 0 <= hi:
+                            f5_offsets.append(k)
+
+            if f5_offsets:
+                f5_offsets.sort()
+                if len(f5_offsets) >= 2 and (len(f5_offsets) >= 3 or f5_offsets[-1] - f5_offsets[0] < 5):
+                    return True  # In-line double-four
+                fours += 1
+                if fours >= 2:
+                    return True  # Cross-line double-four
+                continue
+
+            f4_points: list[tuple[int, int]] = []
+            for sign in (-1, 1):
+                for step in range(1, 4):
+                    k = sign * step
+                    px, py = x + k * dx, y + k * dy
+                    if not _renju_in_bounds(px, py):
+                        break
+                    cell = owner.get((px, py))
+                    if cell == 1:
+                        break
+                    if cell is None:
+                        owner[(px, py)] = 0
+                        neg, pos = _renju_run_bounds(owner, x, y, dx, dy, 0)
+                        del owner[(px, py)]
+                        lo, hi = -neg, pos
+                        if hi - lo + 1 == 4 and lo <= k <= hi:
+                            lx, ly = x + (lo - 1) * dx, y + (lo - 1) * dy
+                            rx, ry = x + (hi + 1) * dx, y + (hi + 1) * dy
+                            if (
+                                _renju_in_bounds(lx, ly)
+                                and _renju_in_bounds(rx, ry)
+                                and (lx, ly) not in owner
+                                and (rx, ry) not in owner
+                                and owner.get((lx - dx, ly - dy)) != 0
+                                and owner.get((rx + dx, ry + dy)) != 0
+                            ):
+                                f4_points.append((px, py))
+            if f4_points:
+                open_three_candidates.append((dx, dy, f4_points))
+
+        if len(open_three_candidates) < 2:
+            return False
+
+        def _has_perp_f5(px: int, py: int, line_dx: int, line_dy: int) -> bool:
+            for odx, ody in _FIVE_DIRS:
+                if (odx, ody) == (line_dx, line_dy):
+                    continue
+                neg, pos = _renju_run_bounds(owner, px, py, odx, ody, 0)
+                if 1 + neg + pos == 5:
+                    return True
+            return False
+
+        valid_threes = 0
+        for dx, dy, f4_points in open_three_candidates:
+            if any(not _has_perp_f5(px, py, dx, dy) and not is_renju_forbidden(owner, px, py) for px, py in f4_points):
+                valid_threes += 1
+                if valid_threes >= 2:
+                    return True
+        return False
+    finally:
+        del owner[(x, y)]
+
+
+def has_renju_black_legal_move(owner: dict[tuple[int, int], int], n: int = 15) -> bool:
+    """Return True iff at least one empty square on the board is legal (non-forbidden) for Black."""
+    if len(owner) >= n * n:
+        return False
+    for x in range(n):
+        for y in range(n):
+            if (x, y) not in owner and not is_renju_forbidden(owner, x, y):
+                return True
+    return False
 
 
 def is_rule_win(moves: list[tuple[int, int]], rule: str = DEFAULT_RULE) -> bool:
@@ -346,12 +678,17 @@ class UciEngine:
         canonical = canonicalize_uci_options(options, "UciEngine.configure")
         self.send("uci")
         self.wait("uciok", allow_info_string=True)
-        # Apply BoardSize and Rule before NNUE weights and tunable parameters so rule_mask
-        # validation and rule-profile defaults apply cleanly regardless of dict order.
-        ordered = sorted(
-            canonical.items(),
-            key=lambda kv: 0 if kv[0] in ("boardsize", "rule") else 1,
-        )
+        # Apply BoardSize and Rule before NNUE weights, and NNUE weights before tunable parameters
+        # so rule_mask validation and rule-profile defaults apply cleanly regardless of dict order.
+        def _opt_priority(kv: tuple[str, tuple[str, str]]) -> int:
+            k = kv[0]
+            if k in ("boardsize", "rule"):
+                return 0
+            if k in ("nnuefile", "nnueblackfile", "nnuewhitefile"):
+                return 1
+            return 2
+
+        ordered = sorted(canonical.items(), key=_opt_priority)
         for _norm, (k_clean, v_clean) in ordered:
             self.send(f"setoption name {k_clean} value {v_clean}")
         self.send("isready")
@@ -456,7 +793,7 @@ def reject_rule_in_opts(opts: dict[str, Any] | None, context: str) -> None:
         key, val = found[0]
         raise ValueError(
             f"{context}: overriding {key}={val!r} via per-side UCI options is forbidden; "
-            "pass top-level --rule {freestyle,standard} instead"
+            f"pass top-level --rule {{{','.join(SUPPORTED_RULES)}}} instead"
         )
 
 
@@ -663,6 +1000,9 @@ def run_builtin_bench_once(
     nnue: Path | None = None,
     cpu: int | None = None,
     rule: str = DEFAULT_RULE,
+    *,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
 ) -> dict[str, Any]:
     eff_rule = normalize_rule(rule, context="bench rule")
     cmd: list[str] = []
@@ -677,8 +1017,7 @@ def run_builtin_bench_once(
         cmd.extend(["--depth", str(depth)])
     if eff_rule != "freestyle":
         cmd.extend(["--rule", eff_rule])
-    if nnue is not None:
-        cmd.extend(["--nnue", str(nnue)])
+    cmd.extend(nnue_cli_flags(nnue, nnue_black, nnue_white))
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     text = proc.stderr + "\n" + proc.stdout
@@ -716,6 +1055,9 @@ def measure_concurrent_nps(
     concurrency: int,
     depth: int = NPS_PROBE_DEPTH,
     rule: str = DEFAULT_RULE,
+    *,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
 ) -> dict[str, Any]:
     """Single-thread NPS of `binary` while `concurrency` copies run at once (fishtest-style probe)."""
     eff_rule = normalize_rule(rule, context="NPS probe rule")
@@ -723,7 +1065,14 @@ def measure_concurrent_nps(
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         runs = list(
             pool.map(
-                lambda _: run_builtin_bench_once(binary, depth=depth, nnue=nnue, rule=eff_rule),
+                lambda _: run_builtin_bench_once(
+                    binary,
+                    depth=depth,
+                    nnue=nnue,
+                    rule=eff_rule,
+                    nnue_black=nnue_black,
+                    nnue_white=nnue_white,
+                ),
                 range(concurrency),
             )
         )
@@ -775,11 +1124,29 @@ def budget_label(report: dict[str, Any]) -> str:
 def cmd_bench(args: argparse.Namespace) -> int:
     binary = Path(args.engine).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = Path(args.nnue).resolve() if args.nnue else None
-    result = run_builtin_bench_once(binary, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        auto_default=False,
+    )
+    result = run_builtin_bench_once(
+        binary,
+        depth=args.depth,
+        nodes=args.nodes,
+        nnue=nnue,
+        cpu=args.cpu,
+        rule=rule,
+        nnue_black=nnue_black,
+        nnue_white=nnue_white,
+    )
     result["engine"] = str(binary)
     result["engine_sha256"] = sha256_file(binary)
     result["nnue"] = str(nnue) if nnue else None
+    if nnue_black and nnue_white:
+        result["nnue_black"] = str(nnue_black)
+        result["nnue_white"] = str(nnue_white)
     result["git_rev"] = git_rev_short()
     print(json.dumps(result, indent=2))
     return 0
@@ -830,14 +1197,26 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     cand = Path(args.cand).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = Path(args.nnue).resolve() if args.nnue else None
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        auto_default=False,
+    )
 
     if args.rounds < 1:
         raise ValueError("bench-ab requires at least one paired round")
 
     # Warmup
-    run_builtin_bench_once(base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
-    run_builtin_bench_once(cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
+    run_builtin_bench_once(
+        base, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule,
+        nnue_black=nnue_black, nnue_white=nnue_white,
+    )
+    run_builtin_bench_once(
+        cand, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule,
+        nnue_black=nnue_black, nnue_white=nnue_white,
+    )
 
     samples = []
     for r in range(args.rounds):
@@ -845,7 +1224,10 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         res: dict[str, dict[str, Any]] = {}
         for tag in order:
             b = base if tag == "base" else cand
-            res[tag] = run_builtin_bench_once(b, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule)
+            res[tag] = run_builtin_bench_once(
+                b, depth=args.depth, nodes=args.nodes, nnue=nnue, cpu=args.cpu, rule=rule,
+                nnue_black=nnue_black, nnue_white=nnue_white,
+            )
 
         b_nps = res["base"]["nps"]
         c_nps = res["cand"]["nps"]
@@ -856,7 +1238,7 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    report = {
+    report: dict[str, Any] = {
         "schema": "momoku-bench-ab-v1",
         "rule": rule,
         "base": str(base),
@@ -872,13 +1254,23 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
         "nnue_sha256": sha256_file(nnue) if nnue else None,
         **summarize_bench_pairs(samples),
     }
+    if nnue_black and nnue_white:
+        report["nnue_black"] = str(nnue_black)
+        report["nnue_white"] = str(nnue_white)
+        report["nnue_black_sha256"] = sha256_file(nnue_black)
+        report["nnue_white_sha256"] = sha256_file(nnue_white)
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print("\n=== Paired A/B Bench Summary ===")
-    print(f"Rule: {rule} | Eval mode: {'NNUE (' + nnue.name + ')' if nnue else 'classical'}")
+    eval_label = (
+        f"NNUE ({nnue_black.name} / {nnue_white.name})"
+        if (nnue_black and nnue_white)
+        else (f"NNUE ({nnue.name})" if nnue else "classical")
+    )
+    print(f"Rule: {rule} | Eval mode: {eval_label}")
     for tag in ("base", "cand"):
         print(f"{tag}: {report[f'{tag}_median_nps']:,} nps, nodes={report[f'{tag}_nodes']}, sig={report[f'{tag}_signature']}")
     print(f"Paired median: {report['median_delta_pct']:+.2f}% (range [{report['min_delta_pct']:+.2f}%, {report['max_delta_pct']:+.2f}%])")
@@ -891,7 +1283,14 @@ def cmd_bench_ab(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def run_protocol_smoke(binary: Path, nnue: Path | None = None, rule: str = DEFAULT_RULE) -> None:
+def run_protocol_smoke(
+    binary: Path,
+    nnue: Path | None = None,
+    rule: str = DEFAULT_RULE,
+    *,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
+) -> None:
     eff_rule = normalize_rule(rule, context="protocol smoke rule")
     eng = UciEngine(binary, timeout=30.0)
     try:
@@ -904,8 +1303,8 @@ def run_protocol_smoke(binary: Path, nnue: Path | None = None, rule: str = DEFAU
         eng.send("setoption name Hash value 16")
         if eff_rule != "freestyle":
             eng.send(f"setoption name Rule value {eff_rule}")
-        if nnue is not None:
-            eng.send(f"setoption name NNUEFile value {nnue}")
+        for opt_k, opt_v in nnue_uci_options(nnue, nnue_black, nnue_white).items():
+            eng.send(f"setoption name {opt_k} value {opt_v}")
         eng.send("isready")
         eng.wait("readyok")
 
@@ -962,13 +1361,28 @@ def _resolve_ctest_freestyle_weight(rule: str, nnue: Path | None) -> Path | None
 def cmd_verify(args: argparse.Namespace) -> int:
     worktree = Path(args.worktree).resolve() if args.worktree else REPO_ROOT
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule)
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        auto_default=True,
+    )
+    has_weights = (nnue is not None and nnue.is_file()) or (
+        nnue_black is not None and nnue_white is not None and nnue_black.is_file() and nnue_white.is_file()
+    )
+    preset = args.preset or default_preset(has_weights)
 
-    preset = args.preset or default_preset(bool(nnue))
-
-    if ("nnue" in preset or args.nnue) and (nnue is None or not nnue.is_file()):
-        env_hint = "MOMOKU_NNUE_WEIGHT" if rule == "freestyle" else "MOMOKU_NNUE_STANDARD_WEIGHT"
-        print(f"Preset {preset} ({rule}) requires a local NNUE weight file. Set --nnue PATH or {env_hint}.", file=sys.stderr)
+    explicit_nnue = bool(
+        getattr(args, "nnue", None) or getattr(args, "nnue_black", None) or getattr(args, "nnue_white", None)
+    )
+    if ("nnue" in preset or explicit_nnue) and not has_weights:
+        env_hint = {
+            "freestyle": "--nnue PATH or MOMOKU_NNUE_WEIGHT",
+            "standard": "--nnue PATH or MOMOKU_NNUE_STANDARD_WEIGHT",
+            "renju": "--nnue-black B --nnue-white W or MOMOKU_NNUE_RENJU_BLACK_WEIGHT + MOMOKU_NNUE_RENJU_WHITE_WEIGHT",
+        }[rule]
+        print(f"Preset {preset} ({rule}) requires local NNUE weight file(s). Set {env_hint}.", file=sys.stderr)
         return 1
 
     ctest_nnue = _resolve_ctest_freestyle_weight(rule, nnue)
@@ -1024,20 +1438,32 @@ def cmd_verify(args: argparse.Namespace) -> int:
     summary["checks"]["ctest"] = "PASS"
     summary["checks"]["ctest_nnue_search"] = "PASS" if ctest_nnue is not None else "SKIPPED"
     engine_bin = built_engine_path(worktree, preset, configuration)
-    summary.update(build_record(worktree, preset, engine_bin, nnue, rule=rule))
+    summary.update(
+        build_record(
+            worktree, preset, engine_bin, nnue, rule=rule, nnue_black=nnue_black, nnue_white=nnue_white
+        )
+    )
     weight = verification_weight(summary, nnue)
+    weight_b = verification_weight(summary, nnue_black)
+    weight_w = verification_weight(summary, nnue_white)
     summary["nnue"] = str(weight) if weight else None
+    if weight_b and weight_w:
+        summary["nnue_black"] = str(weight_b)
+        summary["nnue_white"] = str(weight_w)
 
     print(f"[verify:{rule}] Protocol smoke test on {engine_bin.name}...", flush=True)
-    run_protocol_smoke(engine_bin, weight, rule=rule)
+    run_protocol_smoke(engine_bin, weight, rule=rule, nnue_black=weight_b, nnue_white=weight_w)
     summary["checks"]["protocol_smoke"] = "PASS"
 
     print(f"[verify:{rule}] Running Stockfish-style deterministic bench (depth={args.bench_depth})...", flush=True)
     bench_classical = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=None, rule=rule)
     verify_bench_identity(summary, bench_classical, enabled=False)
     summary["bench_classical"] = bench_classical
-    if weight is not None:
-        bench_nnue = run_builtin_bench_once(engine_bin, depth=args.bench_depth, nnue=weight, rule=rule)
+    if weight is not None or (weight_b is not None and weight_w is not None):
+        bench_nnue = run_builtin_bench_once(
+            engine_bin, depth=args.bench_depth, nnue=weight, rule=rule,
+            nnue_black=weight_b, nnue_white=weight_w,
+        )
         verify_bench_identity(summary, bench_nnue, enabled=True)
         summary["bench_nnue"] = bench_nnue
     summary["checks"]["engine_isa"] = "PASS"
@@ -1302,6 +1728,21 @@ def play_single_game(
     validate_options_for_rule(white_opts, eff_rule, "white engine options")
     eff_black_opts = options_with_rule(black_opts, eff_rule)
     eff_white_opts = options_with_rule(white_opts, eff_rule)
+    moves = list(opening_moves)
+    occupied: set[tuple[int, int]] = set()
+    owner: dict[tuple[int, int], int] = {}
+    for idx, pt in enumerate(moves):
+        if not (0 <= pt[0] < 15 and 0 <= pt[1] < 15) or pt in occupied:
+            raise ValueError(f"illegal move in opening at ply {idx + 1}: {pt}")
+        col = idx % 2
+        if eff_rule == "renju" and col == 0 and is_renju_forbidden(owner, pt[0], pt[1]):
+            raise ValueError(f"Renju forbidden Black move in opening at ply {idx + 1}: {pt}")
+        occupied.add(pt)
+        owner[pt] = col
+        if _forms_win(owner, pt[0], pt[1], col, eff_rule):
+            raise ValueError(f"opening already contains winning line at ply {idx + 1}: {pt}")
+    if eff_rule == "renju" and len(moves) % 2 == 0 and len(moves) < 225 and not has_renju_black_legal_move(owner):
+        raise ValueError(f"Renju opening leaves Black with zero legal moves at ply {len(moves)}")
     with ExitStack() as engines:
         black_eng = engines.enter_context(closing(UciEngine(black_bin, timeout=watchdog_s)))
         white_eng = engines.enter_context(closing(UciEngine(white_bin, timeout=watchdog_s)))
@@ -1314,8 +1755,6 @@ def play_single_game(
         black_eng.wait("readyok")
         white_eng.wait("readyok")
 
-        moves = list(opening_moves)
-        occupied = set(moves)
         winner: str | None = None
         draw_run, prev_decisive, end_reason = step_draw_adjudication(len(moves), None, None, 0, draw_adj, 0)
         search_log: list[dict[str, Any]] = []
@@ -1365,6 +1804,8 @@ def play_single_game(
             move = (int(x_s), int(y_s))
             if not (0 <= move[0] < 15 and 0 <= move[1] < 15) or move in occupied:
                 raise RuntimeError(f"{side} played illegal move {move} at ply {len(moves)}")
+            if eff_rule == "renju" and side == "black" and is_renju_forbidden(owner, move[0], move[1]):
+                raise RuntimeError(f"black played Renju forbidden move {move} at ply {len(moves)}")
 
             info = parse_search_info(lines)
             if mode == "nodes":
@@ -1386,11 +1827,17 @@ def play_single_game(
                     "clock": round(clock[side], 4) if mode == "clock" else None,
                 }
             )
+            color = 0 if side == "black" else 1
             moves.append(move)
             occupied.add(move)
-            if is_rule_win(moves, eff_rule):
+            owner[move] = color
+            if _forms_win(owner, move[0], move[1], color, eff_rule):
                 winner = side
                 end_reason = "five"
+                break
+            if eff_rule == "renju" and side == "white" and len(moves) < 225 and not has_renju_black_legal_move(owner):
+                winner = "white"
+                end_reason = "no_legal_moves"
                 break
             draw_run, prev_decisive, end_reason = step_draw_adjudication(
                 len(moves), info["score"], info["bound"], draw_run, draw_adj, prev_decisive
@@ -2197,8 +2644,17 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
             if report.get("nps_probe")
             else []
         ),
-        f"- **NNUE**: `{Path(report['nnue']).name if report['nnue'] else 'disabled'}`"
-        + (f" (`sha256:{report['nnue_sha256'][:12]}`)" if report.get("nnue_sha256") else ""),
+        *(
+            [
+                f"- **NNUE**: `{Path(report['nnue_black']).name}` (`sha256:{str(report.get('nnue_black_sha256') or '')[:12]}`) / "
+                f"`{Path(report['nnue_white']).name}` (`sha256:{str(report.get('nnue_white_sha256') or '')[:12]}`)"
+            ]
+            if (report.get("nnue_black") and report.get("nnue_white"))
+            else [
+                f"- **NNUE**: `{Path(report['nnue']).name if report.get('nnue') else 'disabled'}`"
+                + (f" (`sha256:{report['nnue_sha256'][:12]}`)" if report.get("nnue_sha256") else "")
+            ]
+        ),
         f"- **Base opts**: `{report['base_options']}`",
         f"- **Cand opts**: `{report['cand_options']}`",
     ]
@@ -2237,13 +2693,20 @@ def load_match_openings_from_data(
             raise ValueError(f"opening {opening['id']} has {plies} plies and must be shorter "
                              f"than the draw cap of {draw_adj['max_ply']}")
         moves = []
-        for token in opening["moves"]:
+        owner: dict[tuple[int, int], int] = {}
+        for ply, token in enumerate(opening["moves"]):
             x, y = map(int, token.split(","))
-            if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in moves:
+            if not (0 <= x < 15 and 0 <= y < 15) or (x, y) in owner:
                 raise ValueError(f"illegal opening {opening['id']}: {token}")
+            color = ply % 2
+            if eff_rule == "renju" and color == 0 and is_renju_forbidden(owner, x, y):
+                raise ValueError(f"Renju forbidden move in opening {opening['id']} at ply {ply + 1}: {token}")
             moves.append((x, y))
-            if is_rule_win(moves, eff_rule) or len(moves) == 225:
+            owner[(x, y)] = color
+            if _forms_win(owner, x, y, color, eff_rule) or len(moves) == 225:
                 raise ValueError(f"terminal opening {opening['id']}")
+        if eff_rule == "renju" and len(moves) % 2 == 0 and not has_renju_black_legal_move(owner):
+            raise ValueError(f"terminal Renju opening {opening['id']} (Black has zero legal moves)")
     return openings
 
 
@@ -2298,14 +2761,34 @@ def _is_internal_nnue_value(val: Any) -> bool:
     return isinstance(val, str) and val.strip() in ("<internal>", "default")
 
 
-def _nnue_options_match_calibration(opts: dict[str, Any], expected_nnue: Any) -> bool:
+def _nnue_options_match_calibration(
+    opts: dict[str, Any],
+    expected_nnue: Any,
+    expected_nnue_black: Any = None,
+    expected_nnue_white: Any = None,
+) -> bool:
     try:
         canonical = canonicalize_uci_options(opts, "NNUE calibration options")
     except ValueError:
         return False
-    if "nnueblackfile" in canonical or "nnuewhitefile" in canonical:
-        return False
     nnue_entry = canonical.get("nnuefile")
+    black_entry = canonical.get("nnueblackfile")
+    white_entry = canonical.get("nnuewhitefile")
+    if expected_nnue_black is not None or expected_nnue_white is not None:
+        if expected_nnue is not None or expected_nnue_black is None or expected_nnue_white is None:
+            return False
+        if nnue_entry is not None:
+            return False
+        return (
+            black_entry is not None
+            and white_entry is not None
+            and not _is_internal_nnue_value(black_entry[1])
+            and not _is_internal_nnue_value(white_entry[1])
+            and black_entry[1] == str(expected_nnue_black)
+            and white_entry[1] == str(expected_nnue_white)
+        )
+    if black_entry is not None or white_entry is not None:
+        return False
     if expected_nnue is None:
         return nnue_entry is None or _is_internal_nnue_value(nnue_entry[1])
     return (
@@ -2353,16 +2836,11 @@ def gate_configuration(
         for sha_field in ("base_sha256", "cand_sha256", "openings_sha256"):
             if not _is_valid_sha256(report.get(sha_field)):
                 errors.append(f"missing or invalid {sha_field}")
-        if report.get("nnue") and not _is_valid_sha256(report.get("nnue_sha256")):
-            errors.append("missing or invalid nnue_sha256")
     else:
         for sha_field in ("base_sha256", "cand_sha256", "openings_sha256"):
             if sha_field in report and not _is_valid_sha256(report.get(sha_field)):
                 errors.append(f"missing or invalid {sha_field}")
-        if report.get("nnue") and "nnue_sha256" in report and not _is_valid_sha256(report.get("nnue_sha256")):
-            errors.append("missing or invalid nnue_sha256")
-    if bool(report.get("nnue")) != bool(report.get("nnue_sha256")):
-        errors.append("inconsistent nnue path and nnue_sha256")
+    errors.extend(validate_nnue_report_fields(report, require_sha_if_path=is_v3_or_non_fs, context="gate report"))
     book_matches = report.get("openings_sha256") == sha256_file(book)
     if not book_matches:
         errors.append("wrong opening book")
@@ -2397,7 +2875,12 @@ def gate_configuration(
     if not isinstance(probe, dict):
         probe = {}
     nps = probe.get("median_nps", 0)
-    if any(not _nnue_options_match_calibration(o, report.get("nnue")) for o in opts):
+    if any(
+        not _nnue_options_match_calibration(
+            o, report.get("nnue"), report.get("nnue_black"), report.get("nnue_white")
+        )
+        for o in opts
+    ):
         errors.append("NNUE differs from the calibrated network")
     if report_rule is not None:
         for side_key, side_opts in zip(("base_options", "cand_options"), opts):
@@ -2422,7 +2905,16 @@ def gate_configuration(
                 or report.get("tc") is not None or report.get("tc_ms") is not None or probe):
             errors.append("simplify movetime requires a verified clock-unsupported baseline and 250 ms per move")
         return errors
-    nps_ref = REFERENCE_NPS["nnue" if (report.get("nnue") and report.get("nnue_sha256")) else "classical"]
+    has_nnue_cal = bool(
+        (report.get("nnue") and report.get("nnue_sha256"))
+        or (
+            report.get("nnue_black")
+            and report.get("nnue_white")
+            and report.get("nnue_black_sha256")
+            and report.get("nnue_white_sha256")
+        )
+    )
+    nps_ref = REFERENCE_NPS["nnue" if has_nnue_cal else "classical"]
     probe_rule = probe.get("rule")
     probe_rule_invalid = False
     if report_rule is not None:
@@ -2460,7 +2952,14 @@ def cmd_match(args: argparse.Namespace) -> int:
     base_bin = Path(args.base).resolve()
     cand_bin = Path(args.cand).resolve() if args.cand else base_bin
     openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule(args.preset, rule)
-    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        no_nnue=bool(getattr(args, "no_nnue", False)),
+        auto_default=True,
+    )
 
     raw_base_extra = parse_kv_options(args.base_opt or [])
     raw_cand_extra = parse_kv_options(args.cand_opt or [])
@@ -2482,7 +2981,7 @@ def cmd_match(args: argparse.Namespace) -> int:
         raise ValueError("budgets, workers and pair counts must be positive")
     if not (math.isfinite(elo0) and math.isfinite(elo1) and elo0 < elo1 and 0 < alpha < 1 - beta < 1):
         raise ValueError("invalid SPRT hypotheses or error probabilities")
-    use_nnue = nnue is not None and not args.no_nnue
+    use_nnue = (nnue is not None or (nnue_black is not None and nnue_white is not None)) and not args.no_nnue
     tc_nominal = getattr(args, "tc", None) or preset_cfg["tc"]
     tc_ms: tuple[float, float] | None = None
     tc_scale = 1.0
@@ -2497,7 +2996,14 @@ def cmd_match(args: argparse.Namespace) -> int:
         base_ms, inc_ms = parse_tc(tc_nominal)
         if not getattr(args, "no_tc_scaling", False):
             print(f"[match] measuring base NPS ({rule}) with {args.workers} concurrent bench runs...", flush=True)
-            nps_probe = measure_concurrent_nps(base_bin, nnue if use_nnue else None, args.workers, rule=rule)
+            nps_probe = measure_concurrent_nps(
+                base_bin,
+                nnue if use_nnue else None,
+                args.workers,
+                rule=rule,
+                nnue_black=nnue_black if use_nnue else None,
+                nnue_white=nnue_white if use_nnue else None,
+            )
             if reference_nps > 0:
                 tc_scale = reference_nps / max(1, nps_probe["median_nps"])
         tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
@@ -2523,8 +3029,8 @@ def cmd_match(args: argparse.Namespace) -> int:
     common_opts: dict[str, str | int] = {"Threads": 1, "Hash": args.hash_mb}
     if rule != "freestyle":
         common_opts["Rule"] = rule
-    if nnue is not None and not args.no_nnue:
-        common_opts["NNUEFile"] = str(nnue)
+    if use_nnue:
+        common_opts.update(nnue_uci_options(nnue, nnue_black, nnue_white))
     base_opts = {**common_opts, **raw_base_extra}
     cand_opts = {**common_opts, **raw_cand_extra}
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
@@ -2566,8 +3072,18 @@ def cmd_match(args: argparse.Namespace) -> int:
         "base_sha256": sha256_file(base_bin),
         "cand": str(cand_bin),
         "cand_sha256": sha256_file(cand_bin),
-        "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
-        "nnue_sha256": sha256_file(nnue) if (nnue and not args.no_nnue) else None,
+        "nnue": str(nnue) if (nnue and use_nnue) else None,
+        "nnue_sha256": sha256_file(nnue) if (nnue and use_nnue) else None,
+        **(
+            {
+                "nnue_black": str(nnue_black),
+                "nnue_white": str(nnue_white),
+                "nnue_black_sha256": sha256_file(nnue_black),
+                "nnue_white_sha256": sha256_file(nnue_white),
+            }
+            if (use_nnue and nnue_black and nnue_white)
+            else {}
+        ),
         "openings": str(openings_path),
         "openings_sha256": sha256_file(openings_path),
         "base_options": base_opts,
@@ -2754,6 +3270,7 @@ def _forms_win(
     rule: str = DEFAULT_RULE,
 ) -> bool:
     eff_rule = normalize_rule(rule)
+    exact_five = eff_rule == "standard" or (eff_rule == "renju" and color == 0)
     for dx, dy in _FIVE_DIRS:
         count = 1
         for sign in (-1, 1):
@@ -2762,7 +3279,7 @@ def _forms_win(
                 count += 1
                 xx += dx * sign
                 yy += dy * sign
-        if count == 5 if eff_rule == "standard" else count >= 5:
+        if count == 5 if exact_five else count >= 5:
             return True
     return False
 
@@ -2788,6 +3305,7 @@ def rejudge_game(
         problems.append("move list does not start with the logged opening")
     owner: dict[tuple[int, int], int] = {}
     winner: str | None = None
+    no_legal_moves = False
     for ply, token in enumerate(raw):
         try:
             x_s, y_s = token.split(",")
@@ -2802,6 +3320,9 @@ def rejudge_game(
             problems.append(f"ply {ply + 1}: move {token} lands on an occupied point")
             return None, problems
         color = ply % 2
+        if eff_rule == "renju" and color == 0 and is_renju_forbidden(owner, x, y):
+            problems.append(f"ply {ply + 1}: black played Renju forbidden move {token}")
+            return None, problems
         owner[(x, y)] = color
         if _forms_win(owner, x, y, color, eff_rule):
             if ply < len(opening_moves):
@@ -2809,6 +3330,16 @@ def rejudge_game(
             elif ply != len(raw) - 1:
                 problems.append(f"ply {ply + 1}: five in a row but the game continued for {len(raw) - ply - 1} more plies")
             winner = "black" if color == 0 else "white"
+            break
+        if eff_rule == "renju" and color == 1 and ply + 1 < 225 and not has_renju_black_legal_move(owner):
+            if ply < len(opening_moves):
+                problems.append(f"ply {ply + 1}: opening leaves Black with zero legal moves")
+            elif ply != len(raw) - 1:
+                problems.append(
+                    f"ply {ply + 1}: Black had zero legal moves but the game continued for {len(raw) - ply - 1} more plies"
+                )
+            winner = "white"
+            no_legal_moves = True
             break
 
     # Independently simulate draw adjudication from logged search telemetry when enabled.
@@ -2876,6 +3407,13 @@ def rejudge_game(
                 f"terminal reason {game['end']!r} at ply {len(raw)} does not match simulated trigger "
                 f"{adj_trigger_end!r} at ply {adj_trigger_ply}"
             )
+    elif game.get("end") == "no_legal_moves":
+        if not no_legal_moves:
+            problems.append("terminal reason 'no_legal_moves' recorded although legal moves remain")
+        elif adj_trigger_end is not None:
+            problems.append("no_legal_moves recorded after draw adjudication")
+    elif no_legal_moves:
+        problems.append(f"terminal reason {game.get('end')!r} does not match board (no_legal_moves)")
     elif winner is None and len(raw) != 225:
         problems.append(f"game stopped at ply {len(raw)} without five in a row on a non-full board")
     elif game.get("end") is not None and game["end"] != ("five" if winner else "board_full"):
@@ -3033,7 +3571,14 @@ def audit_match_dir(
         add("games_log_integrity", "skip", "match still running or legacy report without games_sha256")
 
     # 2. Binaries / weights / book still match the hashes recorded at match start
-    hashed = [("base", "base_sha256"), ("cand", "cand_sha256"), ("nnue", "nnue_sha256"), ("openings", "openings_sha256")]
+    hashed = [
+        ("base", "base_sha256"),
+        ("cand", "cand_sha256"),
+        ("nnue", "nnue_sha256"),
+        ("nnue_black", "nnue_black_sha256"),
+        ("nnue_white", "nnue_white_sha256"),
+        ("openings", "openings_sha256"),
+    ]
     hashed.extend((f"{side}_bridge", f"{side}_bridge_sha256") for side in ("base", "cand"))
     hashed.extend((f"{side}_{option}", f"{side}_{option}_sha256")
                   for side in ("base", "cand") for option in WEIGHT_ASSET_OPTIONS)
@@ -3041,6 +3586,8 @@ def audit_match_dir(
     weight_opt_map = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
     top_nnue_path = bool(meta.get("nnue"))
     top_nnue_sha = bool(meta.get("nnue_sha256"))
+    top_pair_path = bool(meta.get("nnue_black")) or bool(meta.get("nnue_white"))
+    top_pair_sha = bool(meta.get("nnue_black_sha256")) or bool(meta.get("nnue_white_sha256"))
     side_asset_keys_required: set[str] = set()
     for side_name, side_opts in (("base", meta.get("base_options")), ("cand", meta.get("cand_options"))):
         if not isinstance(side_opts, dict):
@@ -3052,14 +3599,23 @@ def audit_match_dir(
             if opt_name == "NNUEFile":
                 if not top_nnue_path or str(raw_v) != str(meta.get("nnue")):
                     side_asset_keys_required.add(f"{side_name}_{opt_name}")
+            elif opt_name == "NNUEBlackFile":
+                if not meta.get("nnue_black") or str(raw_v) != str(meta.get("nnue_black")):
+                    side_asset_keys_required.add(f"{side_name}_{opt_name}")
+            elif opt_name == "NNUEWhiteFile":
+                if not meta.get("nnue_white") or str(raw_v) != str(meta.get("nnue_white")):
+                    side_asset_keys_required.add(f"{side_name}_{opt_name}")
             else:
                 side_asset_keys_required.add(f"{side_name}_{opt_name}")
     uses_common_nnue = top_nnue_path or top_nnue_sha
+    uses_pair_nnue = top_pair_path or top_pair_sha
     if uses_common_nnue:
         required_id_keys.append(("nnue", "nnue_sha256"))
+    if uses_pair_nnue:
+        required_id_keys.extend([("nnue_black", "nnue_black_sha256"), ("nnue_white", "nnue_white_sha256")])
     missing_identity: list[str] = []
-    if top_nnue_path != top_nnue_sha:
-        missing_identity.append("nnue/nnue_sha256 mismatch")
+    for err in validate_nnue_report_fields(meta, require_sha_if_path=ordered, context="match report"):
+        missing_identity.append(err)
     if ordered:
         for key, sha_key in required_id_keys:
             if not _is_valid_sha256(meta.get(sha_key)):
@@ -3113,12 +3669,7 @@ def audit_match_dir(
         else:
             book_path = expected_book
     elif (not book_path or not book_path.exists()) and meta.get("openings_sha256"):
-        for public in (
-            DEFAULT_STC_OPENINGS,
-            DEFAULT_LTC_OPENINGS,
-            DEFAULT_STANDARD_STC_OPENINGS,
-            DEFAULT_STANDARD_LTC_OPENINGS,
-        ):
+        for public in _all_public_opening_books():
             if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
                 book_path = public
                 break
@@ -3620,7 +4171,15 @@ def check_disjoint_openings(openings: list[dict[str, Any]], other: Path) -> None
 def cmd_spsa(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        no_nnue=bool(getattr(args, "no_nnue", False)),
+        auto_default=True,
+    )
+    use_nnue = (nnue is not None or (nnue_black is not None and nnue_white is not None)) and not args.no_nnue
     openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule("stc", rule)
     draw_adj = resolve_draw_adjudication(args)
     openings = load_match_openings(openings_path, draw_adj, rule=rule)
@@ -3630,6 +4189,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     for cand_book in (
         DEFAULT_LTC_OPENINGS,
         DEFAULT_STANDARD_LTC_OPENINGS,
+        DEFAULT_RENJU_LTC_OPENINGS,
         *(find_private_openings(r) for r in SUPPORTED_RULES),
     ):
         if cand_book and cand_book.is_file():
@@ -3671,8 +4231,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     common_opts: dict[str, str | int] = {"Threads": 1, "Hash": args.hash_mb}
     if rule != "freestyle":
         common_opts["Rule"] = rule
-    if nnue is not None and not args.no_nnue:
-        common_opts["NNUEFile"] = str(nnue)
+    if use_nnue:
+        common_opts.update(nnue_uci_options(nnue, nnue_black, nnue_white))
     common_opts.update(fixed_opts)
     if str(common_opts["Threads"]) != "1":
         raise ValueError("SPSA requires Threads=1")
@@ -3797,7 +4357,9 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         + f"--base {quote_path(engine_bin)} --cand {quote_path(engine_bin)}"
         + (f" {opt_flags}" if opt_flags else "")
     )
-    if nnue and not args.no_nnue:
+    if use_nnue and nnue_black and nnue_white:
+        validate_cmd += f" --nnue-black {quote_path(nnue_black)} --nnue-white {quote_path(nnue_white)}"
+    elif use_nnue and nnue:
         validate_cmd += f" --nnue {quote_path(nnue)}"
     else:
         validate_cmd += " --no-nnue"
@@ -3819,7 +4381,12 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         "rule": rule,
         "engine": str(engine_bin),
         "hash_mb": args.hash_mb,
-        "nnue": str(nnue) if (nnue and not args.no_nnue) else None,
+        "nnue": str(nnue) if (nnue and use_nnue) else None,
+        **(
+            {"nnue_black": str(nnue_black), "nnue_white": str(nnue_white)}
+            if (use_nnue and nnue_black and nnue_white)
+            else {}
+        ),
         "iterations": args.iterations,
         "pairs_per_iter": args.pairs_per_iter,
         "draw_adjudication": draw_adj,
@@ -3841,19 +4408,25 @@ def cmd_spsa(args: argparse.Namespace) -> int:
 def cmd_make_private_book(args: argparse.Namespace) -> int:
     engine_bin = Path(args.engine).resolve()
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = None if getattr(args, "no_nnue", False) else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
-    default_out = DEFAULT_PRIVATE_OPENINGS if rule == "freestyle" else DEFAULT_STANDARD_PRIVATE_OPENINGS
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        no_nnue=bool(getattr(args, "no_nnue", False)),
+        auto_default=True,
+    )
+    default_out = {
+        "freestyle": DEFAULT_PRIVATE_OPENINGS,
+        "standard": DEFAULT_STANDARD_PRIVATE_OPENINGS,
+        "renju": DEFAULT_RENJU_PRIVATE_OPENINGS,
+    }[rule]
     out_path = Path(args.output).resolve() if args.output else default_out.resolve()
     if REPO_ROOT in out_path.parents:
         raise ValueError(f"Private blind book must live OUTSIDE the git repo (got {out_path})")
 
     seen: set[Any] = set()
-    for pub in (
-        DEFAULT_STC_OPENINGS,
-        DEFAULT_LTC_OPENINGS,
-        DEFAULT_STANDARD_STC_OPENINGS,
-        DEFAULT_STANDARD_LTC_OPENINGS,
-    ):
+    for pub in _all_public_opening_books():
         if pub.is_file():
             data = json.loads(pub.read_text(encoding="utf-8"))
             for item in data["openings"]:
@@ -3887,6 +4460,16 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
                     break
         if len(moves) != ply or is_rule_win(moves, rule):
             continue
+        if rule == "renju":
+            cand_owner: dict[tuple[int, int], int] = {}
+            bad_renju = False
+            for idx_m, (mx, my) in enumerate(moves):
+                if idx_m % 2 == 0 and is_renju_forbidden(cand_owner, mx, my):
+                    bad_renju = True
+                    break
+                cand_owner[(mx, my)] = idx_m % 2
+            if bad_renju or (len(moves) % 2 == 0 and not has_renju_black_legal_move(cand_owner)):
+                continue
         key = d4_canonical_key(moves)
         if key in cand_keys:
             continue
@@ -3899,8 +4482,7 @@ def cmd_make_private_book(args: argparse.Namespace) -> int:
             opts: dict[str, str | int] = {"Threads": 1, "Hash": 16}
             if rule != "freestyle":
                 opts["Rule"] = rule
-            if nnue is not None:
-                opts["NNUEFile"] = str(nnue)
+            opts.update(nnue_uci_options(nnue, nnue_black, nnue_white))
             eng.configure(opts)
             kept: list[tuple[list[tuple[int, int]], int]] = []
             for mlist in batch:
@@ -4029,6 +4611,8 @@ def validate_verify_record(
     *,
     expected_rule: str | None = None,
     expected_nnue_sha256: Any = _UNSET,
+    expected_nnue_black_sha256: Any = _UNSET,
+    expected_nnue_white_sha256: Any = _UNSET,
     expected_commit: str | None = None,
     require_checks: bool = True,
     require_asan: bool = True,
@@ -4075,9 +4659,14 @@ def validate_verify_record(
             hard_errors.append(f"{context}: rule {rec_rule!r} differs from expected {target_rule!r}")
 
     eff_rule = target_rule or rec_rule or DEFAULT_RULE
+    expect_any_nnue = (
+        expected_nnue_sha256 not in (_UNSET, None)
+        or expected_nnue_black_sha256 not in (_UNSET, None)
+        or expected_nnue_white_sha256 not in (_UNSET, None)
+    )
     if require_checks and not isinstance(record.get("bench_classical"), dict):
         incomplete_errors.append(f"{context}: missing bench_classical summary")
-    if require_checks and expected_nnue_sha256 not in (_UNSET, None) and not isinstance(record.get("bench_nnue"), dict):
+    if require_checks and expect_any_nnue and not isinstance(record.get("bench_nnue"), dict):
         incomplete_errors.append(f"{context}: missing bench_nnue summary")
     for bench_key in ("bench_classical", "bench_nnue"):
         bench_obj = record.get(bench_key)
@@ -4095,9 +4684,29 @@ def validate_verify_record(
             except ValueError as exc:
                 hard_errors.append(str(exc))
 
-    if expected_nnue_sha256 is not _UNSET:
-        if "nnue_sha256" not in record or record.get("nnue_sha256") != expected_nnue_sha256:
-            hard_errors.append(f"{context}: verified NNUE digest differs from match NNUE digest")
+    if (
+        expected_nnue_sha256 is not _UNSET
+        or expected_nnue_black_sha256 is not _UNSET
+        or expected_nnue_white_sha256 is not _UNSET
+    ):
+        exp_single = None if expected_nnue_sha256 is _UNSET else expected_nnue_sha256
+        exp_black = None if expected_nnue_black_sha256 is _UNSET else expected_nnue_black_sha256
+        exp_white = None if expected_nnue_white_sha256 is _UNSET else expected_nnue_white_sha256
+        if exp_black is not None or exp_white is not None:
+            if (
+                record.get("nnue_sha256") is not None
+                or record.get("nnue_black_sha256") != exp_black
+                or record.get("nnue_white_sha256") != exp_white
+            ):
+                hard_errors.append(f"{context}: verified dual NNUE digests differ from match NNUE digests")
+        else:
+            if (
+                "nnue_sha256" not in record
+                or record.get("nnue_sha256") != exp_single
+                or record.get("nnue_black_sha256") is not None
+                or record.get("nnue_white_sha256") is not None
+            ):
+                hard_errors.append(f"{context}: verified NNUE digest differs from match NNUE digest")
 
     return hard_errors, incomplete_errors
 
@@ -4109,6 +4718,8 @@ def build_record(
     weight: Path | None,
     *,
     rule: str = DEFAULT_RULE,
+    nnue_black: Path | None = None,
+    nnue_white: Path | None = None,
 ) -> dict[str, Any]:
     eff_rule = normalize_rule(rule, context="build record rule")
     build = worktree / "build" / "cmake" / preset
@@ -4137,7 +4748,7 @@ def build_record(
         isa = cache.get("MOMOKU_NNUE_RESOLVED_ISA")
         if isa not in NNUE_ISA_NAMES or isa == "disabled":
             raise ValueError("native NNUE build has no valid resolved ISA")
-    return {
+    rec: dict[str, Any] = {
         "rule": eff_rule,
         "git_rev": revision,
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree, text=True).strip()
@@ -4149,6 +4760,10 @@ def build_record(
         "engine_binary": str(binary), "engine_sha256": sha256_file(binary), "engine_bridge_sha256": bridge_hash(binary),
         "nnue_sha256": sha256_file(weight) if has_nnue and weight else None,
     }
+    if has_nnue and nnue_black and nnue_white:
+        rec["nnue_black_sha256"] = sha256_file(nnue_black)
+        rec["nnue_white_sha256"] = sha256_file(nnue_white)
+    return rec
 
 
 def built_engine_path(worktree: Path, preset: str, configuration: str | None = None) -> Path:
@@ -4221,9 +4836,20 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         raise ValueError("Provide --pr <NUM>, --cand-ref <REF>, or both --base-bin and --cand-bin")
 
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
-    nnue = None if args.no_nnue else (Path(args.nnue).resolve() if args.nnue else find_default_nnue(rule))
+    nnue, nnue_black, nnue_white = resolve_nnue_args(
+        rule,
+        nnue=getattr(args, "nnue", None),
+        nnue_black=getattr(args, "nnue_black", None),
+        nnue_white=getattr(args, "nnue_white", None),
+        no_nnue=bool(getattr(args, "no_nnue", False)),
+        auto_default=True,
+    )
     if nnue is not None and not nnue.is_file():
         raise FileNotFoundError(f"NNUE weight: {nnue}")
+    if nnue_black is not None and not nnue_black.is_file():
+        raise FileNotFoundError(f"NNUE black weight: {nnue_black}")
+    if nnue_white is not None and not nnue_white.is_file():
+        raise FileNotFoundError(f"NNUE white weight: {nnue_white}")
     private_book = Path(args.openings).resolve() if args.openings else find_private_openings(rule)
     book_used: Path | None = None
     book_kind = "NONE_CONFIGURED"
@@ -4231,12 +4857,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         book_used = private_book
         book_kind = "PRIVATE_BLIND"
         blind = load_match_openings(private_book, None, rule=rule, require_explicit_non_freestyle=True)
-        for public in (
-            DEFAULT_STC_OPENINGS,
-            DEFAULT_LTC_OPENINGS,
-            DEFAULT_STANDARD_STC_OPENINGS,
-            DEFAULT_STANDARD_LTC_OPENINGS,
-        ):
+        for public in _all_public_opening_books():
             if public.is_file():
                 check_disjoint_openings(blind, public)
     else:
@@ -4315,15 +4936,23 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             base_bin = _build_worktree(base_wt, preset, args.jobs, run_tests=False, nnue=ctest_nnue)
             print(f"[review-pr:{rule}] Building & testing candidate ({preset})...", flush=True)
             cand_bin = _build_worktree(cand_wt, preset, args.jobs, run_tests=True, nnue=ctest_nnue)
-            base_record = build_record(base_wt, preset, base_bin, nnue, rule=rule)
-            cand_record = build_record(cand_wt, preset, cand_bin, nnue, rule=rule)
+            base_record = build_record(
+                base_wt, preset, base_bin, nnue, rule=rule, nnue_black=nnue_black, nnue_white=nnue_white
+            )
+            cand_record = build_record(
+                cand_wt, preset, cand_bin, nnue, rule=rule, nnue_black=nnue_black, nnue_white=nnue_white
+            )
             base_weight = verification_weight(base_record, nnue)
             cand_weight = verification_weight(cand_record, nnue)
-            if base_weight != cand_weight:
+            base_weight_b = verification_weight(base_record, nnue_black)
+            cand_weight_b = verification_weight(cand_record, nnue_black)
+            base_weight_w = verification_weight(base_record, nnue_white)
+            cand_weight_w = verification_weight(cand_record, nnue_white)
+            if (base_weight, base_weight_b, base_weight_w) != (cand_weight, cand_weight_b, cand_weight_w):
                 raise ValueError("NNUE capability differs between base and candidate; use --no-nnue "
                                  "for a classical comparison or select a preset supporting NNUE on both")
-            nnue = cand_weight
-            run_protocol_smoke(cand_bin, cand_weight, rule=rule)
+            nnue, nnue_black, nnue_white = cand_weight, cand_weight_b, cand_weight_w
+            run_protocol_smoke(cand_bin, cand_weight, rule=rule, nnue_black=cand_weight_b, nnue_white=cand_weight_w)
             ctest_status = "PASS (ctest + protocol_smoke)"
 
         # Paired A/B bench
@@ -4336,6 +4965,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
             depth=args.bench_depth,
             nodes=None,
             nnue=str(nnue) if (nnue and not args.no_nnue) else None,
+            nnue_black=str(nnue_black) if (nnue_black and not args.no_nnue) else None,
+            nnue_white=str(nnue_white) if (nnue_white and not args.no_nnue) else None,
             cpu=args.cpu,
             output=str(ab_json),
         )
@@ -4365,9 +4996,11 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                 min_pairs=args.min_pairs,
                 openings=str(book_used),
                 nnue=str(nnue) if (nnue and not args.no_nnue) else None,
+                nnue_black=str(nnue_black) if (nnue_black and not args.no_nnue) else None,
+                nnue_white=str(nnue_white) if (nnue_white and not args.no_nnue) else None,
                 # Preserve the resolved mode: a legacy classical build may have
                 # discarded an environment weight even without --no-nnue.
-                no_nnue=nnue is None,
+                no_nnue=(nnue is None and (nnue_black is None or nnue_white is None)),
                 hash_mb=args.hash_mb,
                 workers=args.workers,
                 watchdog=120.0,
@@ -4406,6 +5039,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
 
         if args.base_bin and args.cand_bin:
             expected_nnue_digest = bench_ab.get("nnue_sha256")
+            expected_nnue_b = bench_ab.get("nnue_black_sha256")
+            expected_nnue_w = bench_ab.get("nnue_white_sha256")
             verify_hard: list[str] = []
             verify_incomplete: list[str] = []
             if cand_record:
@@ -4413,6 +5048,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                     cand_record,
                     expected_rule=rule,
                     expected_nnue_sha256=expected_nnue_digest,
+                    expected_nnue_black_sha256=expected_nnue_b,
+                    expected_nnue_white_sha256=expected_nnue_w,
                     require_checks=True,
                     require_asan=True,
                     context="cand verify",
@@ -4426,6 +5063,8 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
                     base_record,
                     expected_rule=rule,
                     expected_nnue_sha256=expected_nnue_digest,
+                    expected_nnue_black_sha256=expected_nnue_b,
+                    expected_nnue_white_sha256=expected_nnue_w,
                     require_checks=True,
                     require_asan=False,
                     context="base verify",
@@ -4533,11 +5172,13 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
     except ValueError as exc:
         errors.append(str(exc))
     weight = ab.get("nnue_sha256")
+    weight_key = nnue_digest_key(ab)
     hash_pattern = r"[0-9a-f]{64}"
-    if ("nnue_sha256" not in ab or bool(ab.get("nnue")) != (weight is not None)
-            or (weight is not None and not re.fullmatch(hash_pattern, str(weight)))):
+    nnue_errs = validate_nnue_report_fields(ab, require_sha_if_path=True, context="bench-ab")
+    if "nnue_sha256" not in ab or nnue_errs:
         errors.append("missing or inconsistent benchmark weight identity")
-    expected_mode = "yes" if weight is not None else "no"
+    has_weight = weight_key != ("none",)
+    expected_mode = "yes" if has_weight else "no"
     try:
         derived = summarize_bench_pairs(ab.get("samples"))
     except (KeyError, TypeError, ValueError) as exc:
@@ -4578,7 +5219,7 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
         if (f"{side}_bridge_sha256" not in ab or "engine_bridge_sha256" not in record
                 or ab[f"{side}_bridge_sha256"] != bridge or (requires_bridge and not re.fullmatch(hash_pattern, str(bridge)))):
             errors.append(f"missing or mismatched {side} bridge provenance")
-        if "nnue_sha256" not in record or weight != record["nnue_sha256"]:
+        if "nnue_sha256" not in record or weight_key != nnue_digest_key(record):
             errors.append(f"{side} verification and benchmark weights differ")
         if isa not in isa_names or not record.get("configuration") or not record.get("build_settings"):
             errors.append(f"missing {side} build configuration or ISA")
@@ -4594,12 +5235,12 @@ def check_bench_evidence(ab: dict[str, Any], base: dict[str, Any], cand: dict[st
             errors.append("base and candidate build configurations/toolchains differ")
         isas = [base.get("engine_isa"), cand.get("engine_isa")]
         if isa_comparison is not None:
-            if weight is None or isa_comparison != isas or isas[0] == isas[1]:
+            if not has_weight or isa_comparison != isas or isas[0] == isas[1]:
                 errors.append("declared ISA comparison differs from verified NNUE builds")
         # A historical classical-only build can be compared with an unloaded
         # NNUE build. Every sample still has to match its own verified ISA and
         # the classical mode above; compiler/settings checks remain unchanged.
-        elif isas[0] != isas[1] and not (weight is None and "disabled" in isas):
+        elif isas[0] != isas[1] and not (not has_weight and "disabled" in isas):
             errors.append("different ISA builds require --isa-comparison BASE_ISA CAND_ISA")
     for key, value in derived.items():
         if ab.get(key) != value:
@@ -4728,6 +5369,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 base_verify,
                 expected_rule=ab.get("rule"),
                 expected_nnue_sha256=ab.get("nnue_sha256"),
+                expected_nnue_black_sha256=ab.get("nnue_black_sha256"),
+                expected_nnue_white_sha256=ab.get("nnue_white_sha256"),
                 expected_commit=base_commit,
                 require_checks=True,
                 require_asan=False,
@@ -4739,6 +5382,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 vr,
                 expected_rule=ab.get("rule"),
                 expected_nnue_sha256=ab.get("nnue_sha256"),
+                expected_nnue_black_sha256=ab.get("nnue_black_sha256"),
+                expected_nnue_white_sha256=ab.get("nnue_white_sha256"),
                 expected_commit=head,
                 require_checks=True,
                 require_asan=True,
@@ -4794,6 +5439,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                         vr,
                         expected_rule=mr_rule,
                         expected_nnue_sha256=mr.get("nnue_sha256"),
+                        expected_nnue_black_sha256=mr.get("nnue_black_sha256"),
+                        expected_nnue_white_sha256=mr.get("nnue_white_sha256"),
                         require_checks=True,
                         require_asan=False,
                         context=f"{label} verify",
@@ -4862,7 +5509,17 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             sections.append("")
 
     if len(stage_reports) == 2:
-        for key in ("base_sha256", "cand_sha256", "base_bridge_sha256", "cand_bridge_sha256", "nnue_sha256", "base_options", "cand_options"):
+        for key in (
+            "base_sha256",
+            "cand_sha256",
+            "base_bridge_sha256",
+            "cand_bridge_sha256",
+            "nnue_sha256",
+            "nnue_black_sha256",
+            "nnue_white_sha256",
+            "base_options",
+            "cand_options",
+        ):
             if stage_reports[0].get(key) != stage_reports[1].get(key):
                 violations.append(f"STC and LTC disagree on {key}")
         if str(stage_reports[0].get("rule") or DEFAULT_RULE).strip().lower() != str(stage_reports[1].get("rule") or DEFAULT_RULE).strip().lower():
@@ -4899,6 +5556,8 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--preset", help="CMake configure preset (auto-detected if omitted)")
     pv.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Rule for protocol smoke and deterministic bench")
     pv.add_argument("--nnue", help="Path to Rapfi Mix9SVQ weight file")
+    pv.add_argument("--nnue-black", default=None, help="Path to Black-perspective NNUE weight file (dual-weight rules such as renju)")
+    pv.add_argument("--nnue-white", default=None, help="Path to White-perspective NNUE weight file (dual-weight rules such as renju)")
     pv.add_argument("--jobs", type=int, default=min(16, available_cpus()))
     pv.add_argument("--bench-depth", type=int, default=12)
     pv.add_argument("--asan", action="store_true", help="Also build & test linux-asan (ASan+UBSan)")
@@ -4913,6 +5572,8 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--depth", type=int, default=12)
     pb.add_argument("--nodes", type=int, default=None)
     pb.add_argument("--nnue", default=None, help="Explicit NNUE weight path (omit for classical eval; does not auto-load env weights)")
+    pb.add_argument("--nnue-black", default=None, help="Explicit Black-perspective NNUE weight path (paired with --nnue-white)")
+    pb.add_argument("--nnue-white", default=None, help="Explicit White-perspective NNUE weight path (paired with --nnue-black)")
     pb.add_argument("--cpu", type=int, default=None)
     pb.set_defaults(func=cmd_bench)
 
@@ -4924,6 +5585,8 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--depth", type=int, default=14)
     pab.add_argument("--nodes", type=int, default=None)
     pab.add_argument("--nnue", default=None, help="Explicit NNUE weight path (omit for classical eval; does not auto-load env weights)")
+    pab.add_argument("--nnue-black", default=None, help="Explicit Black-perspective NNUE weight path (paired with --nnue-white)")
+    pab.add_argument("--nnue-white", default=None, help="Explicit White-perspective NNUE weight path (paired with --nnue-black)")
     pab.add_argument("--cpu", type=int, default=None)
     pab.add_argument("--output", default=None)
     pab.set_defaults(func=cmd_bench_ab)
@@ -4932,7 +5595,7 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--base", required=True, help="Baseline engine binary")
     pm.add_argument("--cand", default=None, help="Candidate engine binary (defaults to --base for option-only tests)")
     pm.add_argument("--preset", choices=sorted(PRESETS.keys()), default="stc")
-    pm.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle or standard)")
+    pm.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle, standard, or renju)")
     pm.add_argument(
         "--mode",
         choices=("clock", "nodes", "movetime"),
@@ -4951,6 +5614,8 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--min-pairs", type=int, default=12, help="Minimum pairs before SPRT early stopping")
     pm.add_argument("--openings", default=None)
     pm.add_argument("--nnue", default=None)
+    pm.add_argument("--nnue-black", default=None, help="Black-perspective NNUE weight path (paired with --nnue-white)")
+    pm.add_argument("--nnue-white", default=None, help="White-perspective NNUE weight path (paired with --nnue-black)")
     pm.add_argument("--no-nnue", action="store_true", help="Disable NNUE even if default weight exists")
     pm.add_argument("--hash-mb", type=int, default=32)
     pm.add_argument("--workers", type=int, default=max(1, min(16, available_cpus() // 2)))
@@ -5031,8 +5696,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("spsa", help="Run SPSA parameter tuning on STC opening book")
     ps.add_argument("--engine", required=True)
-    ps.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle or standard)")
+    ps.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE, help="Game rule (freestyle, standard, or renju)")
     ps.add_argument("--nnue", default=None)
+    ps.add_argument("--nnue-black", default=None)
+    ps.add_argument("--nnue-white", default=None)
     ps.add_argument("--no-nnue", action="store_true")
     ps.add_argument("--openings", default=None)
     ps.add_argument("--params", default=None, help="Comma-separated parameter names to tune")
@@ -5074,6 +5741,8 @@ def build_parser() -> argparse.ArgumentParser:
     pmb.add_argument("--engine", required=True)
     pmb.add_argument("--rule", choices=SUPPORTED_RULES, default=DEFAULT_RULE)
     pmb.add_argument("--nnue", default=None)
+    pmb.add_argument("--nnue-black", default=None)
+    pmb.add_argument("--nnue-white", default=None)
     pmb.add_argument("--no-nnue", action="store_true")
     pmb.add_argument("--output", default=None)
     pmb.add_argument("--count", type=int, default=256)
@@ -5102,6 +5771,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--min-pairs", type=int, default=16)
     pr.add_argument("--openings", default=None, help="Private blind book path (auto-detects MOMOKU_PRIVATE_OPENINGS)")
     pr.add_argument("--nnue", default=None)
+    pr.add_argument("--nnue-black", default=None)
+    pr.add_argument("--nnue-white", default=None)
     pr.add_argument("--no-nnue", action="store_true")
     pr.add_argument("--hash-mb", type=int, default=32)
     pr.add_argument("--jobs", type=int, default=min(16, available_cpus()))

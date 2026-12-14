@@ -4,7 +4,7 @@
 
 1. **分布式 Pentanomial SPRT**（`stc` / `ltc` / `simplify` / 多线程 `Threads=4` 等）：按连续前缀游标增量计分（O(1)/对），租约代次（`lease_epoch`）防串写；触界后进入 `draining` 对账所有在途及历史过期租约，确认零崩溃/零超时后再正式发布最终结论；
 2. **多版本锦标赛**（`round-robin` 循环赛 / `gauntlet` 挑战赛）：遵循 Stockfish Fishtest / OpenBench 的不可变建单原则，创建时即锁定全部参赛版本的完整 40 位 Git commit SHA 与唯一 NNUE 权重 SHA-256，支持同时评测多版本、不同线程数（`1T/2T/4T/8T` 扩展性天梯）或不同 UCI 参数，实时计算 **Bradley-Terry Elo 排行榜 + N×N 交叉胜率矩阵**；
-3. **精简指标同步、异常告警与实时 Web 看板**：仅同步紧凑对局结果指标（~350 B/对）及异常局棋谱切片（`blunder_to_mate` / `deep_blunder_to_mate` / `phantom_win` / `eval_cliff` / 按有效时控缩放的 `low_clock`），支持离线计算节点清理与 `draw_grace` / `standard_rule` 能力协商，支持 `freestyle` 与 `standard`（长连不胜）规则任务及单节点多权重混跑，极低内存/带宽占用，可直接部署在 1–2 核小型云服务器上。
+3. **精简指标同步、异常告警与实时 Web 看板**：仅同步紧凑对局结果指标（~350 B/对）及异常局棋谱切片（`blunder_to_mate` / `deep_blunder_to_mate` / `phantom_win` / `eval_cliff` / 按有效时控缩放的 `low_clock`），支持离线计算节点清理与 `draw_grace` / `standard_rule` / `renju_rule` 能力协商，支持 `freestyle`、`standard`（长连不胜）与 `renju`（黑方禁手 + 黑白双权重）规则任务及单节点多权重混跑，极低内存/带宽占用，可直接部署在 1–2 核小型云服务器上。
 
 ---
 
@@ -62,7 +62,7 @@ python scripts\momoku_cluster.py worker `
 ```
 
 - `--preset auto`（默认）：Windows 节点自动选 `native`，Linux 节点自动选 `linux-native`。
-- `--nnue`（可重复传多个权重路径）或 `--nnue-dir DIR`：支持单节点同时挂载 Freestyle 与 Standard 等多份 Mix9SVQ 权重（也可同时设置 `MOMOKU_NNUE_WEIGHT` 与 `MOMOKU_NNUE_STANDARD_WEIGHT`），按任务锁定的 `nnue_sha256` 自动匹配，无需为切换规则重启 Worker。
+- `--nnue`（可重复传多个权重路径）、`--nnue-black`/`--nnue-white` 或 `--nnue-dir DIR`：支持单节点同时挂载 Freestyle、Standard 与 Renju 黑白双权重等多份 Mix9SVQ 权重（也可设置 `MOMOKU_NNUE_WEIGHT` / `MOMOKU_NNUE_STANDARD_WEIGHT` / `MOMOKU_NNUE_RENJU_BLACK_WEIGHT` + `MOMOKU_NNUE_RENJU_WHITE_WEIGHT`），按任务锁定的 `nnue_sha256` 或 `(nnue_black_sha256, nnue_white_sha256)` 自动匹配，无需为切换规则重启 Worker。
 - `--local-bin label=/path/to/engine`：仅用于显式外部引擎任务（建单时通过 `--base-sha256`/`--cand-sha256` 或锦标赛 `sha256=<64-hex>` / `sha256:<Platform/Arch>=<64-hex>` 绑定允许的二进制摘要）；**不会**覆盖 Git commit 锁定任务。
 - `--adopt-legacy-spool`：若从旧版无隔离目录升级且 `<work-dir>/pending_submits/*.json` 存在未提交的历史故障记录，启动时会打印告警；指向原协调器并显式加上 `--adopt-legacy-spool` 即可安全迁移并重传。
 
@@ -70,7 +70,7 @@ python scripts\momoku_cluster.py worker `
 
 ## 三、提交任务（SPRT / 多版本锦标赛）
 
-所有 NNUE 任务在建单时**强制锁定唯一权重 SHA-256**（通过 `--nnue-sha256`、`--nnue PATH` 或环境变量 `MOMOKU_NNUE_WEIGHT` / `MOMOKU_NNUE_STANDARD_WEIGHT` 自动计算；经典评估请传 `--no-nnue`），且禁止在 `--base-opt`/`--cand-opt` 或参赛者 `opts` 中覆写 `NNUEFile`/`NNUEBlackFile`/`NNUEWhiteFile` 或 `Rule`（规则统一通过顶层 `--rule {freestyle,standard}` 指定）。滚动升级多规则集群时，**请先升级 Coordinator，再升级 Worker 与提交端，且在创建 Standard 任务后请勿将同一 SQLite 数据库回滚交由旧版 Coordinator 接管**（SQLite 触发器会阻止旧版 Coordinator 写入缺失规则的结果，新版启动时也会复核非 Freestyle 任务的已提交结果并自动将受污染任务标为 `INVALID`）；提交 `--rule standard` 前客户端会通过 `/api/health` 协商 `standard_rule` 能力并核验建单响应回显的规则，避免旧版 Coordinator 静默降级为 Freestyle。
+所有 NNUE 任务在建单时**强制锁定唯一权重 SHA-256**（单权重通过 `--nnue-sha256`、`--nnue PATH` 或 `MOMOKU_NNUE_WEIGHT` / `MOMOKU_NNUE_STANDARD_WEIGHT`；Renju 双权重通过 `--nnue-black`/`--nnue-white`、`--nnue-black-sha256`/`--nnue-white-sha256` 或 `MOMOKU_NNUE_RENJU_BLACK_WEIGHT` + `MOMOKU_NNUE_RENJU_WHITE_WEIGHT` 自动计算；经典评估请传 `--no-nnue`），且禁止在 `--base-opt`/`--cand-opt` 或参赛者 `opts` 中覆写 `NNUEFile`/`NNUEBlackFile`/`NNUEWhiteFile` 或 `Rule`（规则统一通过顶层 `--rule {freestyle,standard,renju}` 指定）。滚动升级多规则集群时，**请先升级 Coordinator，再升级 Worker 与提交端，且在创建 Standard / Renju 任务后请勿将同一 SQLite 数据库回滚交由旧版 Coordinator 接管**（SQLite 触发器会阻止旧版 Coordinator 写入缺失规则的结果，新版启动时也会复核非 Freestyle 任务的已提交结果并自动将受污染任务标为 `INVALID`）；提交 `--rule standard` 前客户端会通过 `/api/health` 协商 `standard_rule` 能力，提交 `--rule renju` 或双权重任务前还会协商 `renju_rule` 能力并核验建单响应回显的规则，避免旧版 Coordinator 静默降级。
 
 ### 1. 提交分布式 SPRT（支持单线程或多线程）
 ```bash

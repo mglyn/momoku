@@ -627,7 +627,7 @@ function renderJobWarnings(job) {
       let jobRule = 'freestyle';
       if (rawRuleField != null && String(rawRuleField).trim() !== '') {
         const normRule = String(rawRuleField).trim().toLowerCase();
-        if (normRule !== 'freestyle' && normRule !== 'standard') {
+        if (normRule !== 'freestyle' && normRule !== 'standard' && normRule !== 'renju') {
           alert(`不支持的规则 '${normRule}'，已拒绝复制 UCI 指令。`);
           return;
         }
