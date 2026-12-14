@@ -2971,6 +2971,58 @@ void test_renju_search_tactics(SearchHarness& harness) {
 		check(qsScore == mate_in(2),
 			  "P1-04 regression: Black qsearch after (8,8) must return mate_in(2), got " + std::to_string(qsScore));
 	}
+
+	// 9. Regression P1-05 (R4): Black's true 4x4 forbidden square (6,7) is White's sole common
+	// defence blocking Black's two legal open-fours (10,7) and (6,11). Depth 1/2/4 must play (6,7)
+	// and never mis-score as forced loss (-31997).
+	{
+		const std::vector<Square> seqCommon{
+			Square(7, 7), Square(7, 6),	  Square(8, 7), Square(0, 2),	Square(9, 7),  Square(2, 0),
+			Square(6, 8), Square(14, 14), Square(6, 9), Square(14, 12), Square(6, 10),
+		};
+		for (int d : {1, 2, 4}) {
+			const SearchResult resC = harness.run_depth(seqCommon, d, true);
+			check(resC.nodes > 0 && resC.bestMove == Square(6, 7) && !is_loss(resC.score),
+				  "P1-05 R4: White depth-" + std::to_string(d) +
+					  " must play unique common defence (6,7) without forced-loss score, got " +
+					  square_name(resC.bestMove) + " score=" + std::to_string(resC.score));
+		}
+	}
+
+	// 10. Regression P1-02 (R4): 20-ply Tengen-start position where Black's (7,6) counter-four
+	// against White's (7,5) T4H3 is refuted by White's (8,5) single blocked-four whose sole F5
+	// (4,5) is a Black 3x3 forbidden move. Black depth 2/4 must defend instead of blundering (8,7)/(6,9).
+	{
+		const std::vector<Square> seqForbidKill{
+			Square(7, 7), Square(7, 2), Square(6, 7), Square(7, 3), Square(5, 8),  Square(7, 4),  Square(4, 9),
+			Square(6, 5), Square(7, 1), Square(5, 5), Square(7, 8), Square(3, 10), Square(7, 9),  Square(7, 10),
+			Square(2, 7), Square(0, 0), Square(5, 4), Square(2, 0), Square(9, 5),  Square(0, 14),
+		};
+		Position posFK(RULE_BOARD_SIZE, true, Rule::Renju);
+		play(posFK, seqForbidKill);
+		const std::vector<Square> defsFK = genT4H3Defence(posFK);
+		check(!defsFK.empty() && contains_move(defsFK, Square(7, 5)) && !contains_move(defsFK, Square(8, 7)) &&
+				  !contains_move(defsFK, Square(6, 9)),
+			  "P1-02 R4: genT4H3Defence must keep (7,5) defence and exclude blunders (8,7)/(6,9)");
+		for (int d : {2, 4}) {
+			const SearchResult resFK = harness.run_depth(seqForbidKill, d, true);
+			check(resFK.nodes > 0 && contains_move(defsFK, resFK.bestMove) && resFK.bestMove != Square(8, 7) &&
+					  resFK.bestMove != Square(6, 9),
+				  "P1-02 R4: Black depth-" + std::to_string(d) +
+					  " must defend White T4H3 (7,5) instead of blundering (8,7)/(6,9), got " +
+					  square_name(resFK.bestMove));
+		}
+	}
+
+	// 11. T-03b: Direct Nnue::loadPair("<internal>", "<internal>", ...) unloads cleanly for Renju.
+	{
+		std::string err;
+		check(Nnue::loadPair("<internal>", "<internal>", err, Rule::Renju) && !Nnue::enabled() && err.empty(),
+			  "Nnue::loadPair('<internal>', '<internal>') must succeed and leave NNUE disabled");
+		check(!Nnue::loadPair("<internal>", "nonexistent_white.lz4", err, Rule::Renju) &&
+				  err.find("Both black and white NNUE weight paths must be specified") != std::string::npos,
+			  "Nnue::loadPair must reject mixing <internal> with an external path");
+	}
 }
 
 void run_test(std::string_view name, const std::function<void()>& test) {

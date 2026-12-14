@@ -365,7 +365,7 @@ bool isValidMainTTMove(const Position& pos, Square move) {
 	if (pos.effectiveTH4Count(us) > 0)
 		return pos.hasEffectiveTH4(us, move);
 	if (pos.effectiveTH4Count(op) > 0)
-		return pos.hasLegalFourOrHigherThreat(us, move) || pos.hasLegalFourOrHigherThreat(op, move);
+		return pos.hasLegalFourOrHigherThreat(us, move) || pos.hasFourOrHigherThreat(op, move);
 	if (pos.hasAnyT4H3Candidate(op))
 		return isT4H3Defence(pos, move);
 	return true;
@@ -714,10 +714,9 @@ void MovePicker::genMove() {
 		const bool useNnue = shouldUseNnuePolicy();
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j);
-					pos[sq] == Empty && sq != ttMove &&
-					(pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasLegalFourOrHigherThreat(op, sq)) &&
-					(!checkRenjuBlack || !pos.isForbidden(sq))) {
+				if (Square sq(i, j); pos[sq] == Empty && sq != ttMove &&
+									 (pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq)) &&
+									 (!checkRenjuBlack || !pos.isForbidden(sq))) {
 					pushMove(sq, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, sq, params)));
 				}
 			}
@@ -930,10 +929,9 @@ std::vector<Square> genRootMove(const Position& pos) { //?????
 	else if (pos.effectiveTH4Count(op) > 0) {
 		for (int i = st.range.x1; i <= st.range.x2; i++) {
 			for (int j = st.range.y1; j <= st.range.y2; j++) {
-				if (Square sq(i, j);
-					pos[sq] == Empty &&
-					(pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasLegalFourOrHigherThreat(op, sq)) &&
-					(!checkRenjuBlack || !pos.isForbidden(sq)))
+				if (Square sq(i, j); pos[sq] == Empty &&
+									 (pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq)) &&
+									 (!checkRenjuBlack || !pos.isForbidden(sq)))
 					moves.push_back(sq);
 			}
 		}
