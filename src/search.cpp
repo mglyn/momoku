@@ -20,79 +20,34 @@
 #include "engine.h"
 #include "nnue.h"
 #include "opening.h"
+#include "rules/renju.h"
 #include "threads.h"
 #include "tt.h"
 
 #include <cmath>
 
-static bool hasNoRenjuBlackLegalMove(const Position& pos) {
-	if (pos.rule() != Rule::Renju || pos.side_to_move() != P1)
-		return false;
-	const int sz = pos.gameSize();
-	const int remaining = sz * sz - pos.cntMove();
-	if (remaining <= 0 || pos.st().cntT[Forbid][P1] < remaining)
-		return false;
-	for (int x = 0; x < sz; ++x) {
-		for (int y = 0; y < sz; ++y) {
-			const Square sq(x, y);
-			if (pos[sq] == Empty && !pos.isForbidden(sq))
-				return false;
-		}
-	}
-	return true;
-}
-
 static int checkMate(const Stack* ss, const Position& pos) {
-	Piece us = pos.side_to_move(), op = ~us;
-	const StateInfo& st = pos.st();
-
+	const Piece us = pos.side_to_move(), op = ~us;
 	if ((ss - 1)->moveFT[op] == T5)
 		return mated_in(ss->ply - 1);
 
+	if (pos.rule() == Rule::Renju)
+		return RenjuRule::checkMate(pos, ss->ply);
+
+	const StateInfo& st = pos.st();
 	if (st.cntT[T5][us])
 		return mate_in(ss->ply);
 
-	if (hasNoRenjuBlackLegalMove(pos))
-		return mated_in(ss->ply);
+	const int op5 = st.cntT[T5][op];
+	if (op5)
+		return op5 > 1 ? mated_in(ss->ply + 1) : VALUE_ZERO;
 
-	int op5 = st.cntT[T5][op];
-	if (op5) {
-		if (op5 > 1)
-			return mated_in(ss->ply + 1);
-		if (pos.rule() == Rule::Renju && us == P1) {
-			Square defSq = Square::NONE;
-			if (!pos.notin(st.T5Square) && pos[st.T5Square] == Empty && pos.type(op, st.T5Square) == T5) {
-				defSq = st.T5Square;
-			} else {
-				for (int i = st.range.x1; i <= st.range.x2 && defSq == Square::NONE; ++i) {
-					for (int j = st.range.y1; j <= st.range.y2; ++j) {
-						if (Square sq(i, j); pos[sq] == Empty && pos.type(op, sq) == T5) {
-							defSq = sq;
-							break;
-						}
-					}
-				}
-			}
-			if (defSq != Square::NONE && pos.isForbidden(defSq))
-				return mated_in(ss->ply + 1);
-		}
-		return 0;
-	}
-
-	if (pos.findRenjuWhiteZugzwangWin() != Square::NONE)
-		return mate_in(ss->ply + 1);
-
-	if (pos.effectiveTH4Count(us) > 0 || (us == P2 && pos.findRenjuWhiteForbiddenPointWin() != Square::NONE))
+	if (st.cntT[TH4][us])
 		return mate_in(ss->ply + 2);
 
 	// Each square counts only under its strongest threat type.
-	// In Renju, Black's T4H3 can fail if its open-four follow-up is forbidden,
-	// and White's TDH3/T4H3 can be interrupted if Black holds a false-forbidden
-	// counter-four (tracked under cntT[Forbid][P1]).
-	if ((st.cntT[TDH3][us] || st.cntT[T4H3][us]) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op]) {
-		if (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1]))
-			return mate_in(ss->ply + 4);
-	}
+	if ((st.cntT[TDH3][us] || st.cntT[T4H3][us]) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op])
+		return mate_in(ss->ply + 4);
 
 	return VALUE_ZERO;
 }
@@ -332,10 +287,9 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			if (st.cntT[T5][op] > 1)
 				inForcedMateTail = true;
 			else if (st.cntT[T5][op] == 0 &&
-					 (pos.hasEffectiveTH4(us, sq) ||
-					  (pos.rule() == Rule::Renju && us == P2 && pos.isRenjuWhiteForbiddenPointKill(sq)) ||
+					 (pos.hasEffectiveTH4(us, sq) || (us == P2 && RenjuRule::isWhiteForbiddenPointKill(pos, sq)) ||
 					  ((ft == T4H3 || ft == TDH3) && !st.cntT[T4][op] && !st.cntT[T4H3][op] && !st.cntT[TH4][op] &&
-					   (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1])))))
+					   RenjuRule::allowsFourThreeMateShortcut(pos, us))))
 				inForcedMateTail = true;
 		}
 		pos.make_move(sq);
@@ -384,7 +338,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			return pos.hasEffectiveTH4(us, sq);
 		if (pos.effectiveTH4Count(op) > 0)
 			return pos.hasLegalFourOrHigherThreat(us, sq) || pos.hasFourOrHigherThreat(op, sq) ||
-				   pos.isRenjuWhiteMaskedTH4Defence(sq);
+				   RenjuRule::isWhiteMaskedTH4Defence(pos, sq);
 		return true;
 	};
 
@@ -407,18 +361,18 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 				next = findSquareOfType(op, T5);
 			if (st.cntT[T5][op] > 1)
 				inForcedMateTail = true;
-		} else if (const Square zugzwangWin = pos.findRenjuWhiteZugzwangWin(); zugzwangWin != Square::NONE) {
+		} else if (const Square zugzwangWin = RenjuRule::findWhiteZugzwangWin(pos); zugzwangWin != Square::NONE) {
 			next = zugzwangWin;
 			inForcedMateTail = true;
 		} else if (pos.effectiveTH4Count(us) > 0) {
 			next = findEffectiveTH4(us);
 			inForcedMateTail = true;
-		} else if (const Square forbidWin = (us == P2) ? pos.findRenjuWhiteForbiddenPointWin() : Square::NONE;
+		} else if (const Square forbidWin = (us == P2) ? RenjuRule::findWhiteForbiddenPointWin(pos) : Square::NONE;
 				   forbidWin != Square::NONE) {
 			next = forbidWin;
 			inForcedMateTail = true;
 		} else if ((st.cntT[T4H3][us] > 0 || st.cntT[TDH3][us] > 0) && !st.cntT[T4][op] && !st.cntT[T4H3][op] &&
-				   !st.cntT[TH4][op] && (pos.rule() != Rule::Renju || (us == P2 && !st.cntT[Forbid][P1]))) {
+				   !st.cntT[TH4][op] && RenjuRule::allowsFourThreeMateShortcut(pos, us)) {
 			next = st.cntT[T4H3][us] > 0 ? findSquareOfType(us, T4H3) : findSquareOfType(us, TDH3);
 			inForcedMateTail = true;
 		} else {
@@ -426,9 +380,9 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 			if (ttHit && isLegalTtMove(ttData.move)) {
 				next = ttData.move;
 			} else if (const int opTH4 = pos.effectiveTH4Count(op);
-					   opTH4 > 0 && (inForcedMateTail ||
-									 (opTH4 >= 3 && !st.cntT[T4][us] && !st.cntT[T4H3][us] && !st.cntT[TH4][us] &&
-									  (pos.rule() != Rule::Renju || us != P1 || !st.cntT[Forbid][P1])))) {
+					   opTH4 > 0 &&
+					   (inForcedMateTail || (opTH4 >= 3 && !st.cntT[T4][us] && !st.cntT[T4H3][us] &&
+											 !st.cntT[TH4][us] && RenjuRule::canAssumeNoOwnForcing(pos, us)))) {
 				next = findEffectiveTH4(op);
 				inForcedMateTail = true;
 			}
@@ -969,10 +923,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	opT5 = st.cntT[T5][op];
 	opT = opT5 + pos.effectiveTH4Count(op);
 	const bool opHasT4H3 = pos.hasAnyT4H3Candidate(op);
-	const bool opHasRenjuForbidKill =
-		!opT && pos.rule() == Rule::Renju && op == P2 && pos.findRenjuWhiteForbiddenPointWin() != Square::NONE;
-	const bool renjuWhiteZugzwangWin = pos.rule() == Rule::Renju && us == P2 &&
-									   (pos.gameSize() * pos.gameSize() - pos.cntMove()) <= st.cntT[Forbid][P1] + 1;
+	const RenjuRule::SearchGuards ruleGuards = RenjuRule::searchGuards(pos, opT);
 	bestValue = -VALUE_INFINITE;
 	// A null-window probe can return before visiting children. Never retain a
 	// previous sibling's PV in this reusable stack frame.
@@ -1008,9 +959,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		// at ss->ply, so normally the fastest remaining win is mate_in(ss->ply + 2).
 		// Under Rule::Renju, White can also win in 1 ply by leaving Black with zero
 		// legal moves (mated_in(ss->ply + 1) at the child => mate_in(ss->ply + 1)).
-		const int minWinOffset = (pos.rule() == Rule::Renju && us == P2) ? 1 : 2;
 		alpha = std::max(mated_in(ss->ply), alpha);
-		beta = std::min(mate_in(ss->ply + minWinOffset), beta);
+		beta = std::min(mate_in(ss->ply + ruleGuards.minWinOffset), beta);
 		if (alpha >= beta) {
 			return alpha;
 		}
@@ -1092,7 +1042,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
 		const int razorMargin =
 			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
-		if (nnuePruning != 2 && !opT && !opHasT4H3 && !opHasRenjuForbidKill && !renjuWhiteZugzwangWin && !PvNode &&
+		if (nnuePruning != 2 && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !PvNode &&
 			depth < maxRazorDepth && !is_win(alpha) && eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
@@ -1109,16 +1059,15 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int futMargin =
 			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
-		if (nnuePruning != 2 && !PvNode && !opT && !opHasT4H3 && !opHasRenjuForbidKill && !renjuWhiteZugzwangWin &&
-			!ss->ttPv && !contB4 && depth < maxFutDepth && !is_loss(beta) && !is_win(eval) &&
-			eval - futMargin >= beta) {
+		if (nnuePruning != 2 && !PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !ss->ttPv &&
+			!contB4 && depth < maxFutDepth && !is_loss(beta) && !is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
 	}
 
 	// Step 9. Internal iterative reductions
 	// For PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
-	if (nnuePruning != 2 && !renjuWhiteZugzwangWin && params.iirReduction > 0 &&
+	if (nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && params.iirReduction > 0 &&
 		(PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
 		depth -= params.iirReduction;
 		// Use qsearch if depth <= 0
@@ -1146,7 +1095,7 @@ moves_loop:
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
-	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !renjuWhiteZugzwangWin;
+	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
 
 	while (true) {
 		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
@@ -1161,9 +1110,8 @@ moves_loop:
 
 		move = mp.nextMove();
 		if (move == Square::NONE) {
-			const bool allowRenjuEmptyExpand =
-				pos.rule() == Rule::Renju && us == P1 && excludedMove == Square::NONE && moveCount == 0;
-			if (!allowRenjuEmptyExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
+			const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
+			if (!allowEmptyExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
 				break;
 			if (!mp.tryExpandWide())
 				break;
@@ -1257,8 +1205,7 @@ moves_loop:
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
 			const bool applyPolicyLmr =
 				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
-			const bool givesThreat =
-				ss->moveFT[us] >= TH3 || (pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid);
+			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
 									  cutNode, improving || opT, givesThreat, params);
@@ -1364,7 +1311,7 @@ moves_loop:
 		// If the move is worse than some previously searched move,
 		// remember it, to update its stats later.
 		if (move != bestMove && moveCount <= 32) {
-			if (ss->moveFT[us] >= TH3 || (pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid))
+			if (pos.isThreatType(us, ss->moveFT[us]))
 				threatsSearched.push_back(move);
 			else if (!opT5)
 				quietsSearched.push_back(move);
@@ -1398,7 +1345,7 @@ moves_loop:
 				cont2History[us][prev2Idx][sqIdx] << delta;
 		};
 		const FType bestFT = pos.type(us, bestMove);
-		if (bestFT >= TH3 || (pos.rule() == Rule::Renju && us == P1 && bestFT == Forbid)) {
+		if (pos.isThreatType(us, bestFT)) {
 
 			mainHistory[us][bestMove][HIST_THREAT] << bonus;
 			updateCont(bestMove, bonus);
@@ -1497,9 +1444,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 	// mate distance pruning (checkMate already handled immediate T5 at ss->ply;
 	// Renju White can still win in 1 ply by leaving Black with zero legal moves)
-	const int minWinOffset = (pos.rule() == Rule::Renju && us == P2) ? 1 : 2;
 	alpha = std::max(mated_in(ss->ply), alpha);
-	beta = std::min(mate_in(ss->ply + minWinOffset), beta);
+	beta = std::min(mate_in(ss->ply + RenjuRule::minWinOffset(pos)), beta);
 	if (alpha >= beta)
 		return alpha;
 
@@ -1606,8 +1552,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		ss->moveFT[P2] = pos.type(P2, move);
 
 		// Futility pruning and moveCount pruning
-		if (!is_loss(bestValue) && ss->moveFT[us] < T4 &&
-			!(pos.rule() == Rule::Renju && us == P1 && ss->moveFT[P1] == Forbid)) {
+		if (!is_loss(bestValue) && !pos.isForcingType(us, ss->moveFT[us])) {
 			if (!disableQsQuietPrune && moveCount > params.qsearchQuietLimit)
 				continue;
 		}

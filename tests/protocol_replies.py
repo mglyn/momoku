@@ -728,6 +728,72 @@ def check_renju_bench_cli(engine):
         if len(evals) != 2 or evals[0] != evals[1] or len(policies) != 2 or policies[0] != policies[1]:
             raise AssertionError(f"interactive renju bench altered classical session eval/policy: evals={evals!r}, policies={policies!r}")
 
+        # Verify `uci` reflects the active Rule's default consistently after Rule switching,
+        # and interactive cross-rule `bench` inherits explicit setoption overrides without clobbering defaults.
+        uci_rule_script = (
+            "setoption name Rule value standard\n"
+            "uci\n"
+            "setoption name Rule value renju\n"
+            "uci\n"
+            "quit\n"
+        )
+        uci_rule_res = subprocess.run([engine], input=uci_rule_script, capture_output=True, text=True, timeout=30)
+        if uci_rule_res.returncode != 0:
+            raise AssertionError(f"rule-switch uci query failed: rc={uci_rule_res.returncode}, err={uci_rule_res.stderr!r}")
+        rule_opt_lines = [
+            ln.strip() for ln in uci_rule_res.stdout.splitlines() if ln.startswith("option name Rule type combo ")
+        ]
+        expected_rule_opts = [
+            "option name Rule type combo default standard var freestyle var standard var renju",
+            "option name Rule type combo default renju var freestyle var standard var renju",
+        ]
+        if rule_opt_lines != expected_rule_opts:
+            raise AssertionError(f"uci Rule option default mismatch after switching rules: {rule_opt_lines!r}")
+
+        def extract_bench_sig(stderr_text):
+            sig = None
+            nodes = None
+            for ln in stderr_text.splitlines():
+                s = ln.strip()
+                if s.startswith("Nodes searched"):
+                    nodes = s.split(":", 1)[1].strip()
+                elif s.startswith("Bench signature"):
+                    sig = s.split(":", 1)[1].strip()
+            return nodes, sig
+
+        cli_std = subprocess.run([engine, "bench", "--rule", "standard", "--depth", "6"], capture_output=True, text=True, timeout=30)
+        uci_std_clean = subprocess.run(
+            [engine],
+            input="bench --rule standard --depth 6\nquit\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        uci_std_ovr_from_fs = subprocess.run(
+            [engine],
+            input="setoption name RazorBase value 200\nbench --rule standard --depth 6\nquit\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        uci_std_ovr_direct = subprocess.run(
+            [engine],
+            input="setoption name Rule value standard\nsetoption name RazorBase value 200\nbench --rule standard --depth 6\nquit\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if any(r.returncode != 0 for r in (cli_std, uci_std_clean, uci_std_ovr_from_fs, uci_std_ovr_direct)):
+            raise AssertionError("cross-rule bench consistency check failed to exit 0")
+        sig_cli = extract_bench_sig(cli_std.stderr)
+        sig_clean = extract_bench_sig(uci_std_clean.stderr)
+        sig_ovr_fs = extract_bench_sig(uci_std_ovr_from_fs.stderr)
+        sig_ovr_std = extract_bench_sig(uci_std_ovr_direct.stderr)
+        if sig_clean != sig_cli or sig_cli[0] is None:
+            raise AssertionError(f"interactive cross-rule bench without overrides diverged from CLI bench: {sig_clean!r} != {sig_cli!r}")
+        if sig_ovr_fs != sig_ovr_std:
+            raise AssertionError(f"interactive cross-rule bench did not preserve explicit override: {sig_ovr_fs!r} != {sig_ovr_std!r}")
+
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:

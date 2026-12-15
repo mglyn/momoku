@@ -419,12 +419,10 @@ void UciSession::print_uci_options() const {
 		 std::to_string(MAX_MULTIPV));
 	emit("option name BoardSize type spin default 15 min " + std::to_string(MIN_BOARD_SIZE) + " max " +
 		 std::to_string(MAX_BOARD_SIZE));
-	const RuleProfile& profile = engine_.rule_profile();
-	std::string ruleOption = "option name Rule type combo default " + std::string(ruleName(Rule::Freestyle));
-	for (const auto& candidate : RULE_PROFILES) {
-		if (candidate.implemented)
-			ruleOption += " var " + std::string(candidate.name);
-	}
+	const SearchParams& defaults = defaultSearchParams(engine_.rule());
+	std::string ruleOption = "option name Rule type combo default " + std::string(ruleName(engine_.rule()));
+	for (Rule candidate : ALL_RULES)
+		ruleOption += " var " + std::string(ruleName(candidate));
 	emit(ruleOption);
 	emit("option name Swap1 type check default false");
 	emit("option name Swapable type check default false");
@@ -435,16 +433,15 @@ void UciSession::print_uci_options() const {
 	emit("option name EvalFile type string default <internal>");
 	emit("option name PolicyFile type string default <internal>");
 	forEachTuneParam([&](const TuneParamDesc& desc) {
-		emit("option name " + std::string(desc.name) + " type spin default " +
-			 std::to_string(profile.defaultParams.*(desc.field)) + " min " + std::to_string(desc.minValue) + " max " +
-			 std::to_string(desc.maxValue));
+		emit("option name " + std::string(desc.name) + " type spin default " + std::to_string(defaults.*(desc.field)) +
+			 " min " + std::to_string(desc.minValue) + " max " + std::to_string(desc.maxValue));
 	});
 	emit("uciok");
 }
 
 void UciSession::print_tune_params_json() const {
 	const Options& options = engine_.get_options();
-	const SearchParams& defaults = engine_.rule_profile().defaultParams;
+	const SearchParams& defaults = defaultSearchParams(engine_.rule());
 	std::ostringstream out;
 	out << "[";
 	bool first = true;
@@ -646,8 +643,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		}
 		engine_.stop();
 		engine_.wait_for_search_finished();
-		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule, nnueBlackPath,
-						  nnueWhitePath);
+		run_builtin_bench(&engine_, depthLimit, nodesPerPos, nnuePath, benchRule, nnueBlackPath, nnueWhitePath);
 	} else if (command_with_arguments(line, "setoption")) {
 		std::string name;
 		std::string value;
@@ -697,7 +693,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 // Stockfish-style deterministic benchmark suite across diverse 15x15 freestyle positions.
 // Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
 // that immediately detects any functional change in search, pruning, ordering, or eval.
-int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
+int UciSession::run_builtin_bench(const Engine* inheritedEngine, int depthLimit, size_t nodesPerPos,
 								  const std::string& nnuePath, Rule rule, const std::string& nnueBlackPath,
 								  const std::string& nnueWhitePath) {
 	// Snapshot and restore process-global NNUE weights, rule masks, huge-page mode,
@@ -726,9 +722,11 @@ int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimi
 			return 1;
 		}
 	}
-	if (inheritedOptions) {
+	if (inheritedEngine) {
+		const Options& inheritedOptions = inheritedEngine->get_options();
 		forEachTuneParam([&](const TuneParamDesc& desc) {
-			benchEngine.set_options(desc.name, static_cast<size_t>((*inheritedOptions)[desc.name]));
+			if (inheritedEngine->has_tune_param_override(desc.name))
+				benchEngine.set_options(desc.name, static_cast<size_t>(inheritedOptions[desc.name]));
 		});
 	}
 	if (hasPairPaths) {

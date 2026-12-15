@@ -6,8 +6,11 @@
 
 #pragma once
 
+#include "rule.h"
+
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 
 // Flat POD snapshot of all tunable search, pruning, and move-ordering parameters.
@@ -145,4 +148,70 @@ inline const TuneParamDesc* findTuneParam(std::string_view name) {
 		if (name == desc.name)
 			return &desc;
 	return nullptr;
+}
+
+// Per-rule default search parameters, indexed by Rule (Freestyle / Standard / Renju).
+// Keeping all rule parameter tables in search_params.h lets rule.h stay a minimal rule-ID
+// header and makes cross-rule parameter comparison and tuning self-contained.
+inline constexpr std::array<SearchParams, RULE_NB> RULE_DEFAULT_SEARCH_PARAMS{{
+	SearchParams{}, // Rule::Freestyle
+	SearchParams{}, // Rule::Standard
+	SearchParams{}, // Rule::Renju
+}};
+
+constexpr const SearchParams& defaultSearchParams(Rule rule) noexcept {
+	const size_t idx = static_cast<size_t>(rule);
+	return RULE_DEFAULT_SEARCH_PARAMS[idx < RULE_NB ? idx : 0];
+}
+
+// Keep Freestyle defaults and TuneParamDesc::defaultValue strictly synchronized.
+static_assert(
+	[]() constexpr {
+		const SearchParams& defaults = defaultSearchParams(Rule::Freestyle);
+		for (const auto& desc : TUNE_PARAM_DESCS) {
+			if (defaults.*(desc.field) != desc.defaultValue)
+				return false;
+		}
+		for (const auto& desc : EXTRA_TUNE_PARAM_DESCS) {
+			if (defaults.*(desc.field) != desc.defaultValue)
+				return false;
+		}
+		return true;
+	}(),
+	"Freestyle defaultSearchParams must match TuneParamDesc::defaultValue");
+
+// Ensure every rule's default search parameters stay within declared [minValue, maxValue] bounds.
+static_assert(
+	[]() constexpr {
+		for (Rule rule : ALL_RULES) {
+			const SearchParams& defaults = defaultSearchParams(rule);
+			for (const auto& desc : TUNE_PARAM_DESCS) {
+				const int v = defaults.*(desc.field);
+				if (v < desc.minValue || v > desc.maxValue)
+					return false;
+			}
+			for (const auto& desc : EXTRA_TUNE_PARAM_DESCS) {
+				const int v = defaults.*(desc.field);
+				if (v < desc.minValue || v > desc.maxValue)
+					return false;
+			}
+		}
+		return true;
+	}(),
+	"All per-rule defaultSearchParams must stay within TuneParamDesc [minValue, maxValue]");
+
+// Resolve effective SearchParams from a base defaults snapshot, preserving any explicitly
+// overridden parameter while letting all non-overridden fields inherit the defaults.
+template <typename LookupOverride>
+inline SearchParams resolveSearchParams(const SearchParams& defaults, LookupOverride&& lookupOverride) {
+	SearchParams resolved = defaults;
+	forEachTuneParam([&](const TuneParamDesc& desc) {
+		if (std::optional<int> overridden = lookupOverride(std::string_view(desc.name)))
+			resolved.*(desc.field) = *overridden;
+	});
+	return resolved;
+}
+
+template <typename LookupOverride> inline SearchParams resolveSearchParams(Rule rule, LookupOverride&& lookupOverride) {
+	return resolveSearchParams(defaultSearchParams(rule), static_cast<LookupOverride&&>(lookupOverride));
 }

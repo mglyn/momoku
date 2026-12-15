@@ -6,6 +6,7 @@
 
 #include "move.h"
 #include "position.h"
+#include "rules/renju.h"
 
 #include <algorithm>
 #include <array>
@@ -1318,7 +1319,7 @@ void validate_standard_position(const Position& pos, const ReferenceBoard& board
 	check(snap.moveCount == board.move_count(), std::string(label) + ": moveCount mismatch");
 	check(snap.sideToMove == board.side_to_move(), std::string(label) + ": sideToMove mismatch");
 
-	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Standard).zobristSalt;
+	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleZobristSalt(Rule::Standard);
 	for (int i = 0; i < board.move_count(); ++i)
 		expectedKey ^= Zobrist[i & 1][raw_index(board.history()[i])];
 	check(snap.state.key == expectedKey, std::string(label) + ": Standard Zobrist key mismatch");
@@ -1376,7 +1377,7 @@ void test_standard_exact_five_and_overline_patterns() {
 	Position emptyFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
 	Position emptyStd(RULE_BOARD_SIZE, true, Rule::Standard);
 	check(emptyFree.key() == StateInfo::INITIAL_KEY, "Freestyle empty key must stay unchanged");
-	check(emptyStd.key() == (StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Standard).zobristSalt) &&
+	check(emptyStd.key() == (StateInfo::INITIAL_KEY ^ ruleZobristSalt(Rule::Standard)) &&
 			  emptyStd.key() != emptyFree.key(),
 		  "Standard empty key must mix its non-zero Zobrist salt");
 
@@ -1560,7 +1561,7 @@ void validate_renju_position(const Position& pos, const ReferenceBoard& board, s
 	check(snap.moveCount == board.move_count(), std::string(label) + ": moveCount mismatch");
 	check(snap.sideToMove == board.side_to_move(), std::string(label) + ": sideToMove mismatch");
 
-	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Renju).zobristSalt;
+	Key expectedKey = StateInfo::INITIAL_KEY ^ ruleZobristSalt(Rule::Renju);
 	for (int i = 0; i < board.move_count(); ++i)
 		expectedKey ^= Zobrist[i & 1][raw_index(board.history()[i])];
 	check(snap.state.key == expectedKey, std::string(label) + ": Renju Zobrist key mismatch");
@@ -1647,7 +1648,7 @@ void test_renju_patterns_and_forbidden_moves() {
 	Position emptyFree(RULE_BOARD_SIZE, true, Rule::Freestyle);
 	Position emptyStd(RULE_BOARD_SIZE, true, Rule::Standard);
 	Position emptyRenju(RULE_BOARD_SIZE, true, Rule::Renju);
-	check(emptyRenju.key() == (StateInfo::INITIAL_KEY ^ ruleProfile(Rule::Renju).zobristSalt) &&
+	check(emptyRenju.key() == (StateInfo::INITIAL_KEY ^ ruleZobristSalt(Rule::Renju)) &&
 			  emptyRenju.key() != emptyFree.key() && emptyRenju.key() != emptyStd.key(),
 		  "Renju empty key must mix its distinct non-zero Zobrist salt");
 
@@ -1917,7 +1918,7 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(pRefute.side_to_move() == P1 && pRefute.type(P2, Square(7, 5)) == T4H3 &&
 					  pRefute.isForbidden(Square(7, 6)),
 				  "P1-02 R3 fixture must have White T4H3 at (7,5) and pre-attack forbidden Black (7,6)");
-			check(!pRefute.renjuCounterFourNeutralizesT4H3(P2, Square(7, 5), Square(7, 6)),
+			check(!RenjuRule::counterFourNeutralizesT4H3(pRefute, P2, Square(7, 5), Square(7, 6)),
 				  "P1-02 R3: counter-four at (7,6) refuted by White TH4 at sole F5 (8,5) must not neutralize T4H3");
 			const std::vector<Square> defs = genT4H3Defence(pRefute);
 			const auto hasDef = [&](Square target) {
@@ -1990,7 +1991,7 @@ void test_renju_patterns_and_forbidden_moves() {
 			check(pForbidKill.side_to_move() == P1 && pForbidKill.type(P2, Square(7, 5)) == T4H3 &&
 					  pForbidKill.isForbidden(Square(7, 6)),
 				  "P1-02 R4 fixture must have White T4H3 at (7,5) and pre-attack forbidden Black (7,6)");
-			check(!pForbidKill.renjuCounterFourNeutralizesT4H3(P2, Square(7, 5), Square(7, 6)),
+			check(!RenjuRule::counterFourNeutralizesT4H3(pForbidKill, P2, Square(7, 5), Square(7, 6)),
 				  "P1-02 R4: counter-four at (7,6) refuted by White single-four forbidden-point kill at (4,5) must not "
 				  "neutralize T4H3");
 			const std::vector<Square> defs = genT4H3Defence(pForbidKill);
@@ -2010,8 +2011,8 @@ void test_renju_patterns_and_forbidden_moves() {
 				pFK.make_move(sq);
 			}
 			check(pFK.side_to_move() == P2 && pFK.effectiveTH4Count(P2) == 0 &&
-					  pFK.isRenjuWhiteForbiddenPointKill(Square(8, 6)) &&
-					  pFK.findRenjuWhiteForbiddenPointWin() == Square(8, 6),
+					  RenjuRule::isWhiteForbiddenPointKill(pFK, Square(8, 6)) &&
+					  RenjuRule::findWhiteForbiddenPointWin(pFK) == Square(8, 6),
 				  "P1-06 R5: White single-four at (8,6) forcing Black 3x3 at (9,7) must be detected");
 			pFK.make_move(Square(8, 6));
 			check(pFK.side_to_move() == P1 && pFK.st().cntT[T5][P2] == 1 && pFK.st().T5Square == Square(9, 7) &&
@@ -2025,8 +2026,8 @@ void test_renju_patterns_and_forbidden_moves() {
 				pNeg.make_move(sq);
 			}
 			check(pNeg.side_to_move() == P2 && pNeg.type(P2, Square(8, 6)) == T4 &&
-					  !pNeg.isRenjuWhiteForbiddenPointKill(Square(8, 6)) &&
-					  pNeg.findRenjuWhiteForbiddenPointWin() == Square::NONE,
+					  !RenjuRule::isWhiteForbiddenPointKill(pNeg, Square(8, 6)) &&
+					  RenjuRule::findWhiteForbiddenPointWin(pNeg) == Square::NONE,
 				  "P1-06 R5 negative control: ordinary White single-four with legal Black block must not trigger kill");
 		}
 
@@ -2073,7 +2074,7 @@ void test_renju_patterns_and_forbidden_moves() {
 				pRecTH4.make_move(sq);
 			check(pRecTH4.side_to_move() == P2 && pRecTH4.st().cntT[TH4][P1] == 0 &&
 					  pRecTH4.type(P1, Square(7, 6)) == Forbid && !pRecTH4.isForbidden(Square(7, 6)) &&
-					  pRecTH4.effectiveTH4Count(P1) == 1 && pRecTH4.isRenjuWhiteMaskedTH4Defence(Square(8, 8)),
+					  pRecTH4.effectiveTH4Count(P1) == 1 && RenjuRule::isWhiteMaskedTH4Defence(pRecTH4, Square(8, 8)),
 				  "P1-07 R6 TH4: (7,6) must be recursively-legal masked TH4 with (8,8) as recursive defence");
 			const std::vector<Square> rootTH4 = genRootMove(pRecTH4);
 			MovePicker mpTH4(P_main, pRecTH4, nullptr, nullptr, Square::NONE);
