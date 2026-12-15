@@ -2398,14 +2398,19 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(engine.get_options()["RazorBase"] == 77, "RazorBase option value must reflect override");
 
 	check(engine.set_rule(Rule::Standard, error) && error.empty(), "setting Standard rule must succeed");
-	check(engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77,
-		  "switching to Standard must preserve explicit parameter overrides");
+	check(
+		engine.rule() == Rule::Standard && engine.get_options()["RazorBase"] == 77 &&
+			engine.get_options()["FutilityBase"] == defaultSearchParams(Rule::Standard).futilityBase &&
+			defaultSearchParams(Rule::Standard).futilityBase != defaultSearchParams(Rule::Freestyle).futilityBase,
+		"switching to Standard must preserve explicit overrides while loading Standard defaults for untouched params");
 	check(engine.set_rule(Rule::Renju, error) && error.empty(), "setting Renju rule must succeed");
-	check(engine.rule() == Rule::Renju && engine.get_options()["RazorBase"] == 77,
-		  "switching to Renju must preserve explicit parameter overrides");
+	check(engine.rule() == Rule::Renju && engine.get_options()["RazorBase"] == 77 &&
+			  engine.get_options()["FutilityBase"] == defaultSearchParams(Rule::Renju).futilityBase,
+		  "switching to Renju must preserve explicit overrides while loading Renju defaults for untouched params");
 	check(engine.set_rule(Rule::Freestyle, error) && error.empty(), "switching back to Freestyle must succeed");
-	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
-		  "switching back to Freestyle must preserve explicit parameter overrides");
+	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77 &&
+			  engine.get_options()["FutilityBase"] == defaultSearchParams(Rule::Freestyle).futilityBase,
+		  "switching back to Freestyle must preserve explicit overrides and restore Freestyle defaults");
 
 	// Explicitly overriding a parameter to the source rule's own default must still mark it overridden,
 	// so cross-rule resolution distinguishes explicit overrides from untouched defaults.
