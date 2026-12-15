@@ -1816,11 +1816,13 @@ void test_root_first_iteration_tt_move_contracts(SearchHarness& harness) {
 	check(!iterLog.empty() && iterLog.front().second == seededMove,
 		  "root depth-1 warm TT must try probed TT move " + square_name(seededMove) + " first");
 
-	// 2c. MultiPV=2 on cold TT: both PV lines at depth 1 must run without IIR skipping pvIdx=1.
-	std::vector<Square> multiPvFirstMoves;
+	// 2c. MultiPV=2 on cold TT: both PV lines at depth 1 must run without IIR skipping pvIdx=1,
+	//     and PV2's first searched move (second currmovenumber==2 callback) must follow policy order
+	//     rather than the coordinate-order corner.
+	std::vector<std::pair<size_t, Square>> multiPvIter;
 	harness.raw_engine().set_on_iter([&](const InfoIteration& info) {
 		if (info.depth == 1 && (info.currmovenumber == 1 || info.currmovenumber == 2))
-			multiPvFirstMoves.push_back(info.currmove);
+			multiPvIter.emplace_back(info.currmovenumber, info.currmove);
 	});
 	harness.configure("MultiPV", 2);
 	const SearchResult mpv = harness.run_depth(moves, 1, true);
@@ -1828,7 +1830,32 @@ void test_root_first_iteration_tt_move_contracts(SearchHarness& harness) {
 	harness.raw_engine().set_on_iter([](const InfoIteration&) {});
 	check_legal_bestmove(moves, mpv, "root depth-1 MultiPV=2 cold TT");
 	check(mpv.lastMultiPv2Depth == 1, "root depth-1 MultiPV=2 must publish depth-1 second PV line");
-	check(multiPvFirstMoves.size() >= 2, "root depth-1 MultiPV=2 must search moves for both PV lines");
+	check(multiPvIter.size() == 3 && multiPvIter[0].first == 1 && multiPvIter[1].first == 2 &&
+			  multiPvIter[2].first == 2,
+		  "root depth-1 MultiPV=2 must emit currmovenumber sequence [1, 2, 2] across PV1 and PV2");
+	check(multiPvIter[2].second != rawFirst && multiPvIter[2].second != mpv.bestMove,
+		  "root depth-1 MultiPV=2 PV2 first move must follow MovePicker ordering and exclude PV1 bestmove");
+
+	// 2d. Verify PV TT-move extension (newDepth = max(newDepth, 1)) fires on an eligible warm TT move
+	//     but NOT on a cold-TT or ineligible-TT root iteration (with IIRReduction=0 so child depth=1
+	//     is not immediately reduced back into qsearch).
+	const SearchParams defaultParams;
+	harness.configure("IIRReduction", 0);
+	const SearchResult coldNoIir = harness.run_depth(moves, 1, true);
+	harness.clear();
+	EngineTestAccess::write_tt(harness.raw_engine(), pos.key(), 40, BOUND_EXACT, 4, seededMove);
+	const SearchResult warmNoIir = harness.run_depth(moves, 1, false);
+	harness.clear();
+	EngineTestAccess::write_tt(harness.raw_engine(), pos.key(), 40, BOUND_EXACT, 4, Square(0, 0));
+	const SearchResult ineligibleWarmNoIir = harness.run_depth(moves, 1, false);
+	harness.configure("IIRReduction", static_cast<size_t>(defaultParams.iirReduction));
+	check_legal_bestmove(moves, coldNoIir, "root depth-1 cold TT without IIR");
+	check_legal_bestmove(moves, warmNoIir, "root depth-1 warm TT without IIR");
+	check_legal_bestmove(moves, ineligibleWarmNoIir, "root depth-1 ineligible warm TT without IIR");
+	check(warmNoIir.nodes > coldNoIir.nodes,
+		  "eligible warm TT move at root depth 1 must trigger PV TT-move extension (more nodes than cold TT)");
+	check(ineligibleWarmNoIir.nodes == coldNoIir.nodes,
+		  "ineligible warm TT move at root depth 1 must behave identically to cold TT");
 }
 
 void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
