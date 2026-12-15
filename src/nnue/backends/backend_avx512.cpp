@@ -993,10 +993,10 @@ NNUE_FORCE_INLINE void creluI32ToI8Linear(int8_t out[Size], const int32_t in[Siz
 	const __m512i perm512 = _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
 	int i = 0;
 	for (; i + 64 <= Size; i += 64) {
-		__m512i v0 = _mm512_load_si512(in + i + 0);
-		__m512i v1 = _mm512_load_si512(in + i + 16);
-		__m512i v2 = _mm512_load_si512(in + i + 32);
-		__m512i v3 = _mm512_load_si512(in + i + 48);
+		__m512i v0 = _mm512_loadu_si512(in + i + 0);
+		__m512i v1 = _mm512_loadu_si512(in + i + 16);
+		__m512i v2 = _mm512_loadu_si512(in + i + 32);
+		__m512i v3 = _mm512_loadu_si512(in + i + 48);
 		__m512i p01 = _mm512_packs_epi32(v0, v1);
 		__m512i p23 = _mm512_packs_epi32(v2, v3);
 		if constexpr (Shift > 0) {
@@ -1007,15 +1007,15 @@ NNUE_FORCE_INLINE void creluI32ToI8Linear(int8_t out[Size], const int32_t in[Siz
 		if constexpr (!NoReLU)
 			res = _mm512_max_epi8(res, zero512);
 		res = _mm512_permutexvar_epi32(perm512, res);
-		_mm512_store_si512(out + i, res);
+		_mm512_storeu_si512(out + i, res);
 	}
 	if constexpr (Size % 64 != 0) {
 		const __m256i zero256 = _mm256_setzero_si256();
 		const __m256i perm256 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-		__m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + i + 0));
-		__m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + i + 8));
-		__m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + i + 16));
-		__m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + i + 24));
+		__m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 0));
+		__m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 8));
+		__m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 16));
+		__m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 24));
 		__m256i p01 = _mm256_packs_epi32(v0, v1);
 		__m256i p23 = _mm256_packs_epi32(v2, v3);
 		if constexpr (Shift > 0) {
@@ -1026,7 +1026,7 @@ NNUE_FORCE_INLINE void creluI32ToI8Linear(int8_t out[Size], const int32_t in[Siz
 		if constexpr (!NoReLU)
 			res = _mm256_max_epi8(res, zero256);
 		res = _mm256_permutevar8x32_epi32(res, perm256);
-		_mm256_store_si256(reinterpret_cast<__m256i*>(out + i), res);
+		_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), res);
 	}
 }
 

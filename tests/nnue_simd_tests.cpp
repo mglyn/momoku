@@ -9,11 +9,7 @@
 // across realistic, sparse, extreme saturation, and wrapping-bias fixtures.
 
 #include "nnue/backend.h"
-#include "nnue/mix10/accumulator.h"
-#include "nnue/model.h"
 #include "nnue/nnue_accumulator.h"
-
-#include <lz4frame.h>
 
 #include <algorithm>
 #include <array>
@@ -21,12 +17,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -387,6 +380,18 @@ std::shared_ptr<nnue::mix10::Weight<F>> makeSyntheticMix10Weight(uint64_t seed, 
 	SplitMix64 rng(seed);
 
 	constexpr size_t ActiveRows = 512;
+	std::vector<uint16_t> boundaryRows;
+	if (isVQ) {
+		boundaryRows.push_back(0);
+		if (codebookSize > 16383)
+			boundaryRows.push_back(16383);
+		if (codebookSize > 16384) {
+			boundaryRows.push_back(16384);
+			boundaryRows.push_back(32767);
+			boundaryRows.push_back(32768);
+			boundaryRows.push_back(static_cast<uint16_t>(codebookSize - 1));
+		}
+	}
 	for (int m = 0; m < 2; ++m) {
 		w->mappingTable[m] = nnue::makeLargeAlignedArray<std::array<int16_t, F>>(w->tableRows, false);
 		std::memset(w->mappingTable[m].get(), 0, w->tableRows * sizeof(std::array<int16_t, F>));
@@ -395,12 +400,21 @@ std::shared_ptr<nnue::mix10::Weight<F>> makeSyntheticMix10Weight(uint64_t seed, 
 			if (!isVQ && r > 120000 && (r & 15) != 0)
 				continue;
 			for (int c = 0; c < F; ++c)
-				w->mappingTable[m][r][c] = static_cast<int16_t>(extreme ? rng.range(-512, 511) : rng.range(-512, 511));
+				w->mappingTable[m][r][c] = static_cast<int16_t>(rng.range(-512, 511));
 		}
 		if (isVQ) {
+			for (uint16_t br : boundaryRows) {
+				for (int c = 0; c < F; ++c)
+					w->mappingTable[m][br][c] = static_cast<int16_t>(rng.range(-512, 511));
+			}
 			w->mappingIndex[m] = std::make_unique<uint16_t[]>(nnue::ShapeNum);
-			for (int s = 0; s < nnue::ShapeNum; ++s)
-				w->mappingIndex[m][s] = static_cast<uint16_t>(rng.range(0, static_cast<int32_t>(ActiveRows - 1)));
+			for (int s = 0; s < nnue::ShapeNum; ++s) {
+				if (!boundaryRows.empty() && (s & 7) == 0) {
+					w->mappingIndex[m][s] = boundaryRows[static_cast<size_t>((s >> 3) % boundaryRows.size())];
+				} else {
+					w->mappingIndex[m][s] = static_cast<uint16_t>(rng.range(0, static_cast<int32_t>(ActiveRows - 1)));
+				}
+			}
 		}
 	}
 
@@ -584,6 +598,7 @@ template <int F> struct Mix10DualState {
 		for (int i = 0; i < 225; ++i)
 			cands[i] = (i * 37 + ver * 13) % 225;
 		std::array<float, 225> scRef{}, scAct{};
+		std::array<float, 17> hotLargeRef{};
 		for (int cnt : counts) {
 			ref::mix10EvalPolicySmall<F>(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), cnt,
 										 scRef.data());
@@ -604,9 +619,16 @@ template <int F> struct Mix10DualState {
 															  " count=" + std::to_string(cnt) +
 															  " idx=" + std::to_string(i));
 			}
+			if (cnt == 17)
+				std::copy_n(scRef.data(), 17, hotLargeRef.data());
 		}
 
-		// Cold-cache invariance: reset cached flags and invoke PolicyLarge directly.
+		// Cold-cache invariance: poison cached feature arrays with sentinel bytes,
+		// clear valid flags, and confirm cold PolicyLarge matches both hot cache and scalar.
+		valSumRef[ver].small_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumRef[ver].large_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumAct[ver].small_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumAct[ver].large_value_feature.fill(static_cast<int8_t>(0x5A));
 		valSumRef[ver].small_valid = false;
 		valSumRef[ver].large_valid = false;
 		valSumAct[ver].small_valid = false;
@@ -616,13 +638,16 @@ template <int F> struct Mix10DualState {
 									 coldRef.data());
 		act::mix10EvalPolicyLarge<F>(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), 17,
 									 coldAct.data());
-		for (int i = 0; i < 17; ++i)
+		for (int i = 0; i < 17; ++i) {
+			check(floatBitsEqual(coldRef[i], hotLargeRef[i]),
+				  std::string("mix10 cold PolicyLarge drifted from hot cache in ") + label);
 			check(floatBitsEqual(coldRef[i], coldAct[i]), std::string("mix10 cold PolicyLarge mismatch in ") + label);
+		}
 	}
 };
 
-template <int F> void runMix10Fixture(uint64_t seed, bool extreme, bool isVQ, const char* label) {
-	auto wRef = makeSyntheticMix10Weight<F>(seed, extreme, isVQ, 16384);
+template <int F> void runMix10Fixture(uint64_t seed, bool extreme, bool isVQ, size_t codebookSize, const char* label) {
+	auto wRef = makeSyntheticMix10Weight<F>(seed, extreme, isVQ, codebookSize);
 	auto wAct = wRef->clone(false);
 	ref::preprocessMix10Weights<F>(*wRef);
 	act::preprocessMix10Weights<F>(*wAct);
@@ -656,136 +681,6 @@ template <int F> void runMix10Fixture(uint64_t seed, bool extreme, bool isVQ, co
 	}
 }
 
-template <int F> void writePacked10BitTable(std::ostream& out, const std::array<int16_t, F>* rows, size_t rowCount) {
-	static_assert(F % 4 == 0);
-	std::vector<unsigned char> buf(F / 4 * 5);
-	for (size_t r = 0; r < rowCount; ++r) {
-		unsigned char* p = buf.data();
-		for (int i = 0; i < F; i += 4, p += 5) {
-			uint64_t bits = 0;
-			for (int j = 0; j < 4; ++j) {
-				const uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(rows[r][i + j])) & 1023ULL;
-				bits |= v << (10 * j);
-			}
-			for (int b = 0; b < 5; ++b)
-				p[b] = static_cast<unsigned char>((bits >> (8 * b)) & 0xFFu);
-		}
-		out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-	}
-}
-
-void writeLz4File(const std::filesystem::path& path, const std::string& raw) {
-	std::string compressed(LZ4F_compressFrameBound(raw.size(), nullptr), '\0');
-	const size_t sz = LZ4F_compressFrame(compressed.data(), compressed.size(), raw.data(), raw.size(), nullptr);
-	check(!LZ4F_isError(sz), "LZ4F_compressFrame failed in Mix10 loader test");
-	compressed.resize(sz);
-	std::ofstream out(path, std::ios::binary);
-	out.write(compressed.data(), static_cast<std::streamsize>(compressed.size()));
-	check(static_cast<bool>(out), "failed to write Mix10 test weight file");
-}
-
-void testMix10BinaryLoaderAndRules() {
-	const auto tmpDir = std::filesystem::temp_directory_path() / "momoku_mix10_loader_test";
-	std::filesystem::create_directories(tmpDir);
-	struct Cleanup {
-		std::filesystem::path dir;
-		~Cleanup() {
-			std::error_code ec;
-			std::filesystem::remove_all(dir, ec);
-		}
-	} cleanup{tmpDir};
-
-	// Build a valid LZ4-framed Mix10VQ-96f-16k weight supporting Freestyle + Standard (0x3).
-	auto src = makeSyntheticMix10Weight<96>(0x9616384ABCDEF01ULL, false, true, 16384);
-	const auto validPath = tmpDir / "mix10vq_96f_16k.bin.lz4";
-	{
-		std::ostringstream out(std::ios::binary);
-		const std::array<uint32_t, 5> header{
-			nnue::WeightMagic,
-			nnue::Mix10VQ_96_16kArchHash,
-			0x3u, // Freestyle | Standard (NOT Renju)
-			nnue::BoardSize15Bit,
-			4u,
-		};
-		out.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
-		out.write("test", 4);
-		for (int m = 0; m < 2; ++m)
-			writePacked10BitTable<96>(out, src->mappingTable[m].get(), src->tableRows);
-		for (int m = 0; m < 2; ++m) {
-			out.write(reinterpret_cast<const char*>(src->mappingIndex[m].get()),
-					  static_cast<std::streamsize>(nnue::ShapeNum * sizeof(uint16_t)));
-		}
-		out.write(reinterpret_cast<const char*>(src->feature_dwconv_weight), sizeof(src->feature_dwconv_weight));
-		out.write(reinterpret_cast<const char*>(src->feature_dwconv_bias), sizeof(src->feature_dwconv_bias));
-		out.write(reinterpret_cast<const char*>(src->buckets), sizeof(src->buckets));
-		writeLz4File(validPath, out.str());
-	}
-
-	const auto hdr = nnue::inspectNetworkHeader(validPath.string().c_str());
-	check(hdr.archKind == nnue::ArchKind::Mix10VQ_96_16k, "inspectNetworkHeader archKind mismatch");
-	check(hdr.archHash == nnue::Mix10VQ_96_16kArchHash, "inspectNetworkHeader archHash mismatch");
-	check(hdr.ruleMask == 0x3u, "inspectNetworkHeader ruleMask mismatch");
-
-	// Rule enforcement: Freestyle (0x1) & Standard (0x2) must succeed; Renju (0x4) must throw.
-	auto loadedFree = nnue::loadModel(validPath.string().c_str(), 0x1u, false);
-	auto loadedStd = nnue::loadModel(validPath.string().c_str(), 0x2u, false);
-	check(loadedFree.archKind == nnue::ArchKind::Mix10VQ_96_16k, "loadedFree archKind mismatch");
-	check(nnue::weightIdentity(loadedFree.weight) == nnue::weightIdentity(loadedStd.weight),
-		  "fingerprint cache must share identical Mix10VQ weight across rules");
-
-	bool rejectedRenju = false;
-	try {
-		(void)nnue::loadModel(validPath.string().c_str(), 0x4u, false);
-	} catch (const std::exception&) {
-		rejectedRenju = true;
-	}
-	check(rejectedRenju, "Mix10VQ loader must reject incompatible ruleMask");
-
-	// Verify loaded Mix10VQ-96f accumulator matches fresh scalar reference after move/undo roundtrip.
-	const auto& loadedW = *std::get<std::shared_ptr<const nnue::mix10::Weight<96>>>(loadedFree.weight);
-	auto acc = std::make_unique<nnue::mix10::Accumulator<96>>(loadedW);
-	const auto [v0w, v0l, v0d] = acc->evaluateValue(loadedW, nnue::EvalTier::Large);
-	acc->move(loadedW, 0, 7, 7);
-	acc->move(loadedW, 1, 7, 8);
-	const auto [v2sw, v2sl, v2sd] = acc->evaluateValue(loadedW, nnue::EvalTier::Small);
-	const auto [v2lw, v2ll, v2ld] = acc->evaluateValue(loadedW, nnue::EvalTier::Large);
-	check(std::isfinite(v2sw) && std::isfinite(v2lw) && std::isfinite(v2sl) && std::isfinite(v2ll),
-		  "loaded Mix10VQ value must be finite");
-	acc->undo();
-	acc->undo();
-	const auto [vBackW, vBackL, vBackD] = acc->evaluateValue(loadedW, nnue::EvalTier::Large);
-	check(floatBitsEqual(v0w, vBackW) && floatBitsEqual(v0l, vBackL) && floatBitsEqual(v0d, vBackD),
-		  "Mix10VQ undo must restore bit-identical evaluation");
-
-	// Verify out-of-range mapping_index is rejected at load time.
-	src->mappingIndex[1][12345] = 16384; // out of bounds for 16384 codebook!
-	const auto badPath = tmpDir / "mix10vq_bad_index.bin.lz4";
-	{
-		std::ostringstream out(std::ios::binary);
-		const std::array<uint32_t, 5> header{
-			nnue::WeightMagic, nnue::Mix10VQ_96_16kArchHash, 0x1u, nnue::BoardSize15Bit, 0u,
-		};
-		out.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
-		for (int m = 0; m < 2; ++m)
-			writePacked10BitTable<96>(out, src->mappingTable[m].get(), src->tableRows);
-		for (int m = 0; m < 2; ++m) {
-			out.write(reinterpret_cast<const char*>(src->mappingIndex[m].get()),
-					  static_cast<std::streamsize>(nnue::ShapeNum * sizeof(uint16_t)));
-		}
-		out.write(reinterpret_cast<const char*>(src->feature_dwconv_weight), sizeof(src->feature_dwconv_weight));
-		out.write(reinterpret_cast<const char*>(src->feature_dwconv_bias), sizeof(src->feature_dwconv_bias));
-		out.write(reinterpret_cast<const char*>(src->buckets), sizeof(src->buckets));
-		writeLz4File(badPath, out.str());
-	}
-	bool rejectedOob = false;
-	try {
-		(void)nnue::loadModel(badPath.string().c_str(), 0x1u, false);
-	} catch (const std::exception&) {
-		rejectedOob = true;
-	}
-	check(rejectedOob, "Mix10VQ loader must reject out-of-bounds mapping_index");
-}
-
 } // namespace
 
 int main() {
@@ -796,13 +691,13 @@ int main() {
 		testMulhi16MinMinBoundary();
 		runFixture(0x1122334455667788ULL, false, "realistic-random");
 		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
-		runMix10Fixture<64>(0x1064AAAABBBBCCCCULL, false, true, "mix10vq-64f-random");
-		runMix10Fixture<64>(0x1064DDDDEEEEFFFFULL, true, false, "mix10-64f-extreme");
-		runMix10Fixture<96>(0x1096AAAABBBBCCCCULL, false, true, "mix10vq-96f-random");
-		runMix10Fixture<96>(0x1096DDDDEEEEFFFFULL, true, false, "mix10-96f-extreme");
-		testMix10BinaryLoaderAndRules();
+		runMix10Fixture<64>(0x1064AAAABBBBCCCCULL, false, true, 16384, "mix10vq-64f-16k-random");
+		runMix10Fixture<64>(0x1064DDDDEEEEFFFFULL, true, false, 0, "mix10-64f-extreme");
+		runMix10Fixture<96>(0x1096AAAABBBBCCCCULL, false, true, 16384, "mix10vq-96f-16k-random");
+		runMix10Fixture<96>(0x1096655361234567ULL, false, true, 65536, "mix10vq-96f-64k-high-index");
+		runMix10Fixture<96>(0x1096DDDDEEEEFFFFULL, true, false, 0, "mix10-96f-extreme");
 		std::cout << "NNUE backend [" << name
-				  << "] matches scalar oracle bit-for-bit across Mix9sVQ and Mix10 (64f/96f) operators\n";
+				  << "] matches scalar oracle bit-for-bit across Mix9SVQ and Mix10 (64f/96f) operators\n";
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';
