@@ -1001,9 +1001,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At the root, only seed ttMove from rootMoves[pvIdx] after at least one completed
 	// iteration; on the initial iteration rootMoves is still in raw coordinate order,
 	// so keep any eligible probed TT move or fall through to MovePicker policy ordering.
-	ttData.move =
-		select_search_tt_move(rootNode, thisThread->completedDepth.load(std::memory_order_relaxed), thisThread->pvIdx,
-							  thisThread->pvLast, ttHit, ttData.move, thisThread->rootMoves);
+	if (rootNode)
+		ttData.move =
+			select_search_tt_move(true, thisThread->completedDepth.load(std::memory_order_relaxed), thisThread->pvIdx,
+								  thisThread->pvLast, ttHit, ttData.move, thisThread->rootMoves);
+	else if (!ttHit)
+		ttData.move = Square::NONE;
 	ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply) : VALUE_NONE;
 	if (excludedMove != Square::NONE) {
 		ttHit = false;

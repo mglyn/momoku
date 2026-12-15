@@ -204,7 +204,7 @@ class Worker {
 
 	LimitsType limits;
 
-	size_t pvIdx, pvLast;
+	size_t pvIdx = 0, pvLast = 0;
 	std::atomic<uint64_t> nodes, bestMoveChanges;
 	uint64_t qnodes = 0;
 	int selDepth;
