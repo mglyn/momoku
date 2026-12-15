@@ -150,13 +150,42 @@ inline const TuneParamDesc* findTuneParam(std::string_view name) {
 	return nullptr;
 }
 
+// Standard (exact-5, overlines do not win) NNUE-tuned default search parameters.
+// Tuned via 29-parameter SPSA strictly on bench/openings/stc_standard_256.json
+// (Polyak-Ruppert average of the final 50 iterations; classical-only PolicySelf/OppWeight
+// and clock-management parameters remain at Freestyle defaults).
+constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
+	SearchParams p{};
+	p.nnueValueScale = 95;
+	p.razorBase = 64;
+	p.razorQuad = 14;
+	p.futilityMaxDepth = 23;
+	p.futilityBase = 1;
+	p.futilitySlope = 32;
+	p.futilityTtSlope = 53;
+	p.iirCutDepth = 8;
+	p.lmpDepthCoeff = 12;
+	p.aspirationDeltaDiv = 39166;
+	p.historyThreatDiv = 159;
+	p.historyQuietDiv = 253;
+	p.counterMoveBonus = 32;
+	p.historyBonusQuad = 23;
+	p.historyBonusLin = 75;
+	p.historyBonusBias = 122;
+	p.nnuePolicyWeight = 60;
+	p.policyLmrBias = 465;
+	p.policyLmrScale = 233;
+	p.policyLmrMax = 540;
+	return p;
+}
+
 // Per-rule default search parameters, indexed by Rule (Freestyle / Standard / Renju).
 // Keeping all rule parameter tables in search_params.h lets rule.h stay a minimal rule-ID
 // header and makes cross-rule parameter comparison and tuning self-contained.
 inline constexpr std::array<SearchParams, RULE_NB> RULE_DEFAULT_SEARCH_PARAMS{{
-	SearchParams{}, // Rule::Freestyle
-	SearchParams{}, // Rule::Standard
-	SearchParams{}, // Rule::Renju
+	SearchParams{},					   // Rule::Freestyle
+	makeStandardDefaultSearchParams(), // Rule::Standard
+	SearchParams{},					   // Rule::Renju
 }};
 
 constexpr const SearchParams& defaultSearchParams(Rule rule) noexcept {
