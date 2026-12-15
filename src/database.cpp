@@ -24,9 +24,11 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -40,8 +42,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif !defined(__EMSCRIPTEN__)
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if !defined(__EMSCRIPTEN__)
 #include <iconv.h>
+#endif
 #endif
 
 namespace Database {
@@ -81,8 +87,14 @@ int depth_bound_rank(const DBRecord& r, int exactBias, int depthBoundBias) {
 }
 
 DBRecord normalized_record(DBRecord rec) {
-	if (rec.label == LABEL_NULL && !rec.text.empty())
-		rec.label = LABEL_NONE;
+	if (rec.label == LABEL_NULL) {
+		if (!rec.text.empty()) {
+			rec.label = LABEL_NONE;
+		} else {
+			rec.value = 0;
+			rec.depthbound = 0;
+		}
+	}
 	return rec;
 }
 
@@ -211,6 +223,11 @@ class Lz4InputStreamBuf final : public std::streambuf {
 	bool verify_end() {
 		if (failed)
 			return false;
+		if (gptr() < egptr()) {
+			failed = true;
+			errorMsg = "unexpected trailing uncompressed data in LZ4 database";
+			return false;
+		}
 		while (!frameComplete) {
 			if (inPos == inLen) {
 				src.read(inBuf.data(), static_cast<std::streamsize>(inBuf.size()));
@@ -232,11 +249,21 @@ class Lz4InputStreamBuf final : public std::streambuf {
 			}
 			inPos += consumed;
 			frameComplete = (rc == 0);
-			if (consumed == 0 && produced == 0) {
+			if (produced > 0) {
+				failed = true;
+				errorMsg = "unexpected trailing uncompressed data in LZ4 database";
+				return false;
+			}
+			if (consumed == 0) {
 				failed = true;
 				errorMsg = "stalled LZ4 decompression stream";
 				return false;
 			}
+		}
+		if (inPos < inLen || src.peek() != std::istream::traits_type::eof()) {
+			failed = true;
+			errorMsg = "unexpected trailing bytes after LZ4 database frame";
+			return false;
 		}
 		return !src.bad();
 	}
@@ -414,6 +441,50 @@ std::filesystem::path make_backup_path(const std::filesystem::path& filePath, in
 	std::filesystem::path backupPath = filePath;
 	backupPath.replace_filename(filename);
 	return backupPath;
+}
+
+bool create_exclusive_temp_path(const std::filesystem::path& targetPath, std::filesystem::path& outTmpPath,
+								std::string& error) {
+	static std::atomic<uint64_t> tmpSeq{0};
+#ifdef _WIN32
+	const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+	const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+	const uint64_t tick = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+	for (int attempt = 0; attempt < 64; ++attempt) {
+		const uint64_t seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
+		std::filesystem::path candidate = targetPath;
+		candidate += "." + std::to_string(pid) + "." + std::to_string(tick) + "." + std::to_string(seq) + ".tmp";
+#ifdef _WIN32
+		HANDLE h =
+			CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h != INVALID_HANDLE_VALUE) {
+			CloseHandle(h);
+			outTmpPath = std::move(candidate);
+			return true;
+		}
+		const DWORD errCode = GetLastError();
+		if (errCode == ERROR_FILE_EXISTS || errCode == ERROR_ALREADY_EXISTS)
+			continue;
+		error = "failed to create unique temporary YXDB file " + candidate.string() + " (Win32 error " +
+				std::to_string(errCode) + ")";
+		return false;
+#else
+		const int fd = ::open(candidate.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+		if (fd >= 0) {
+			::close(fd);
+			outTmpPath = std::move(candidate);
+			return true;
+		}
+		if (errno == EEXIST)
+			continue;
+		error = "failed to create unique temporary YXDB file " + candidate.string() + ": " + std::strerror(errno);
+		return false;
+#endif
+	}
+	error = "failed to allocate unique temporary YXDB file after 64 attempts";
+	return false;
 }
 
 bool atomic_replace_file(const std::filesystem::path& src, const std::filesystem::path& dst, std::string& error) {
@@ -756,7 +827,7 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 
 		if (rawRule >= static_cast<uint8_t>(Rule::RULE_NB) || boardXLen <= 0 || boardYLen <= 0 ||
 			boardXLen > DB_MAX_BOARD_SIZE || boardYLen > DB_MAX_BOARD_SIZE ||
-			numStones > static_cast<uint16_t>(boardXLen * boardYLen + 1)) {
+			numStones > static_cast<uint16_t>(2 * boardXLen * boardYLen + 1)) {
 			if (!readRecordPayload()) {
 				if (ignoreCorrupted)
 					break;
@@ -777,12 +848,15 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 		key.stones.reserve(numStones);
 
 		bool keyValid = true;
+		bool seenBlackPass = false;
 		for (uint16_t b = 0; b < numBlackSlots; ++b) {
 			const int8_t x = buf[3 + b * 2];
 			const int8_t y = buf[4 + b * 2];
-			if (x == -1 && y == -1)
-				break;
-			if (x >= 0 && y >= 0 && x < boardXLen && y < boardYLen) {
+			if (x == -1 && y == -1) {
+				seenBlackPass = true;
+				continue;
+			}
+			if (!seenBlackPass && x >= 0 && y >= 0 && x < boardXLen && y < boardYLen) {
 				key.stones.push_back({x, y});
 			} else {
 				keyValid = false;
@@ -792,12 +866,15 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 		key.numBlackStones = static_cast<uint16_t>(key.stones.size());
 
 		if (keyValid) {
+			bool seenWhitePass = false;
 			for (uint16_t w = 0; w < numWhiteSlots; ++w) {
 				const int8_t x = buf[3 + (numBlackSlots + w) * 2];
 				const int8_t y = buf[4 + (numBlackSlots + w) * 2];
-				if (x == -1 && y == -1)
-					break;
-				if (x >= 0 && y >= 0 && x < boardXLen && y < boardYLen) {
+				if (x == -1 && y == -1) {
+					seenWhitePass = true;
+					continue;
+				}
+				if (!seenWhitePass && x >= 0 && y >= 0 && x < boardXLen && y < boardYLen) {
 					key.stones.push_back({x, y});
 				} else {
 					keyValid = false;
@@ -838,6 +915,11 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 		update_max_stones(keyRule, keyStones);
 	}
 
+	if (!ignoreCorrupted && is.peek() != std::istream::traits_type::eof()) {
+		error = "unexpected trailing data after declared YXDB records";
+		return false;
+	}
+
 	if (!isUTF8 && !recordsMap.empty())
 		dirty = true;
 	return true;
@@ -863,9 +945,35 @@ bool YXDBStorage::save_stream(std::ostream& os, std::string& error) const {
 
 	const int8_t passMove[2] = {-1, -1};
 	for (const auto& [key, record] : recordsMap) {
-		const Piece normalSTM = ((key.numBlackStones + key.numWhiteStones) % 2 == 0) ? P1 : P2;
-		const bool addPassMove = (normalSTM != key.sideToMove);
-		const uint16_t numKeyBytes = static_cast<uint16_t>(3 + 2 * (key.num_stones() + (addPassMove ? 1 : 0)));
+		if (key.stones.size() != key.num_stones() || key.boardWidth <= 0 || key.boardHeight <= 0 ||
+			key.boardWidth > DB_MAX_BOARD_SIZE || key.boardHeight > DB_MAX_BOARD_SIZE ||
+			key.num_stones() > static_cast<size_t>(key.boardWidth * key.boardHeight)) {
+			error = "cannot serialize malformed YXDB key";
+			return false;
+		}
+		// Compute minimum (numBlackSlots, numWhiteSlots) whose parity encodes key.sideToMove
+		// and holds both stone counts without swapping colors when either side passed:
+		//   STM == P1 => numBlackSlots == numWhiteSlots == S
+		//   STM == P2 => numBlackSlots == S + 1, numWhiteSlots == S
+		size_t numBlackSlots = 0;
+		size_t numWhiteSlots = 0;
+		if (key.sideToMove == P1) {
+			const size_t s = std::max<size_t>(key.numBlackStones, key.numWhiteStones);
+			numBlackSlots = s;
+			numWhiteSlots = s;
+		} else {
+			const size_t s =
+				std::max<size_t>(key.numWhiteStones, key.numBlackStones > 0 ? size_t(key.numBlackStones) - 1 : 0);
+			numBlackSlots = s + 1;
+			numWhiteSlots = s;
+		}
+		const size_t totalSlots = numBlackSlots + numWhiteSlots;
+		const size_t keyByteCount = 3 + 2 * totalSlots;
+		if (keyByteCount > std::numeric_limits<uint16_t>::max()) {
+			error = "YXDB key exceeds maximum serializable length";
+			return false;
+		}
+		const uint16_t numKeyBytes = static_cast<uint16_t>(keyByteCount);
 
 		os.write(reinterpret_cast<const char*>(&numKeyBytes), sizeof(numKeyBytes));
 		const int8_t header[3] = {static_cast<int8_t>(key.rule), key.boardWidth, key.boardHeight};
@@ -875,13 +983,13 @@ bool YXDBStorage::save_stream(std::ostream& os, std::string& error) const {
 			os.write(reinterpret_cast<const char*>(key.stones.data()),
 					 static_cast<std::streamsize>(key.numBlackStones * sizeof(StonePos)));
 		}
-		if (addPassMove && normalSTM == P1)
+		for (size_t p = key.numBlackStones; p < numBlackSlots; ++p)
 			os.write(reinterpret_cast<const char*>(passMove), 2);
 		if (key.numWhiteStones > 0) {
 			os.write(reinterpret_cast<const char*>(key.stones.data() + key.numBlackStones),
 					 static_cast<std::streamsize>(key.numWhiteStones * sizeof(StonePos)));
 		}
-		if (addPassMove && normalSTM == P2)
+		for (size_t p = key.numWhiteStones; p < numWhiteSlots; ++p)
 			os.write(reinterpret_cast<const char*>(passMove), 2);
 
 		if (record.is_null() && record.text.empty()) {
@@ -925,9 +1033,11 @@ bool YXDBStorage::flush(std::string& error) {
 		std::filesystem::create_directories(filePath.parent_path(), ec);
 	}
 
-	// Write to temporary file first so crashes or write errors never touch the live database.
-	std::filesystem::path tmpPath = filePath;
-	tmpPath += ".tmp";
+	// Write to an exclusively created unique sibling temporary file so concurrent writers
+	// never clobber each other and crashes never touch the live database.
+	std::filesystem::path tmpPath;
+	if (!create_exclusive_temp_path(filePath, tmpPath, error))
+		return false;
 	auto cleanupTmp = [&]() {
 		std::error_code ec;
 		std::filesystem::remove(tmpPath, ec);
@@ -1011,14 +1121,26 @@ bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) con
 	return true;
 }
 
+bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const {
+	SharedLock lock(mutex);
+	outVersion = version.load(std::memory_order_relaxed);
+	const auto it = recordsMap.find(key);
+	if (it == recordsMap.end())
+		return false;
+	record.update(it->second, mask);
+	return true;
+}
+
 void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mask) {
 	UniqueLock lock(mutex);
 	const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
 	auto it = recordsMap.find(key);
-	if (it != recordsMap.end())
+	if (it != recordsMap.end()) {
 		it->second.update(record, mask);
-	else
+		it->second = normalized_record(std::move(it->second));
+	} else {
 		recordsMap.emplace(key, normalized_record(record));
+	}
 	update_max_stones(key.rule, keyStones);
 	dirty = true;
 	version.fetch_add(1, std::memory_order_release);
@@ -1032,6 +1154,7 @@ bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, Overw
 		if (!check_overwrite(it->second, record, rule))
 			return false;
 		it->second.update(record, mask);
+		it->second = normalized_record(std::move(it->second));
 	} else {
 		recordsMap.emplace(key, normalized_record(record));
 	}
@@ -1046,7 +1169,23 @@ bool YXDBStorage::del(const DBKey& key) {
 	const auto it = recordsMap.find(key);
 	if (it == recordsMap.end())
 		return false;
+	const Rule keyRule = it->first.rule;
+	const uint16_t keyStones = static_cast<uint16_t>(it->first.num_stones());
 	recordsMap.erase(it);
+	const size_t ruleIdx = static_cast<size_t>(keyRule);
+	if (ruleIdx < maxStonesByRule.size() && keyStones >= maxStonesByRule[ruleIdx].load(std::memory_order_relaxed)) {
+		uint16_t newRuleMax = 0;
+		uint16_t newGlobalMax = 0;
+		for (const auto& [k, _] : recordsMap) {
+			const uint16_t s = static_cast<uint16_t>(k.num_stones());
+			if (s > newGlobalMax)
+				newGlobalMax = s;
+			if (k.rule == keyRule && s > newRuleMax)
+				newRuleMax = s;
+		}
+		maxStonesByRule[ruleIdx].store(newRuleMax, std::memory_order_relaxed);
+		maxStones.store(newGlobalMax, std::memory_order_relaxed);
+	}
 	dirty = true;
 	version.fetch_add(1, std::memory_order_release);
 	return true;
@@ -1071,14 +1210,9 @@ bool DBClient::query_search(const Position& pos, DBSearchRecord& out, Rule rule)
 		return false;
 
 	const uint64_t ver = storage->storage_version();
-	if (ver != cachedVersion) {
-		clear_cache();
-		cachedVersion = ver;
-	}
-
 	const Key z = cache_key(pos, rule);
 	CacheSlot& slot = cache[z & (CACHE_SIZE - 1)];
-	if (slot.state != 0 && slot.zobrist == z) {
+	if (ver == cachedVersion && slot.state != 0 && slot.zobrist == z) {
 		if (slot.state == 2) {
 			out.label = slot.label;
 			out.value = slot.value;
@@ -1090,7 +1224,12 @@ bool DBClient::query_search(const Position& pos, DBSearchRecord& out, Rule rule)
 
 	const DBKey key = construct_key(pos, rule);
 	DBRecord rec;
-	const bool found = storage->get(key, rec, RECORD_MASK_LVDB);
+	uint64_t readVersion = 0;
+	const bool found = storage->get_versioned(key, rec, RECORD_MASK_LVDB, readVersion);
+	if (readVersion != cachedVersion) {
+		clear_cache();
+		cachedVersion = readVersion;
+	}
 	slot.zobrist = z;
 	if (found) {
 		slot.label = rec.label;
@@ -1154,26 +1293,11 @@ bool DBClient::save(const Position& pos, const DBRecord& record, OverwriteRule o
 bool DBClient::save(const Position& pos, const DBRecord& record, OverwriteRule owRule, Rule rule, DBRecordMask mask) {
 	if (!storage)
 		return false;
-	const uint64_t prevVer = cachedVersion;
+	// Leave cachedVersion unadvanced on successful write so the next query_search()
+	// observes the incremented storage version, clears all D4-symmetric sibling slots,
+	// and reloads the exact normalized/masked record linearly under SharedLock.
 	const DBKey key = construct_key(pos, rule);
-	const bool written = storage->save_with_rule(key, record, owRule, mask);
-	if (written) {
-		const uint64_t newVer = storage->storage_version();
-		if (newVer == prevVer + 1)
-			cachedVersion = newVer;
-		else {
-			clear_cache();
-			cachedVersion = newVer;
-		}
-		const Key z = cache_key(pos, rule);
-		CacheSlot& slot = cache[z & (CACHE_SIZE - 1)];
-		slot.zobrist = z;
-		slot.label = record.label;
-		slot.value = record.value;
-		slot.depthbound = record.depthbound;
-		slot.state = 2;
-	}
-	return written;
+	return storage->save_with_rule(key, record, owRule, mask);
 }
 
 std::string format_label(DBLabel label) {
@@ -1193,8 +1317,11 @@ std::string format_label(DBLabel label) {
 		return "d";
 	case LABEL_BLOCKMOVE:
 		return "x";
-	default:
-		return std::string(1, static_cast<char>(norm));
+	default: {
+		std::ostringstream hexOut;
+		hexOut << "0x" << std::hex << std::setw(2) << std::setfill('0') << int(static_cast<unsigned char>(label));
+		return hexOut.str();
+	}
 	}
 }
 

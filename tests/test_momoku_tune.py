@@ -1695,6 +1695,196 @@ class TestMomokuTune(unittest.TestCase):
         self.assertTrue(bb.has_win([(0, 0), (2, 7), (0, 2), (3, 7), (0, 4), (4, 7), (0, 6), (6, 7), (0, 8), (7, 7), (0, 10), (5, 7)], "renju"))
         self.assertTrue(bb.valid([(7, 7), (7, 8), (8, 8)], "renju"))
 
+    def test_database_asset_guardrails_and_builder_helpers(self):
+        """PR #45 P1-01 / P2-06 / P2-07 / P3-02: DB asset auditing, gate/SPSA/cluster blocking, and D4 builder math."""
+        import importlib.util
+        import scripts.momoku_cluster as mc
+
+        # 1. P1-01: DatabaseFile is tracked in WEIGHT_ASSET_OPTIONS; gate_configuration rejects active DB or writable mode.
+        self.assertIn("DatabaseFile", mt.WEIGHT_ASSET_OPTIONS)
+        self.assertIn("databasefile", mt.DATABASE_OPTION_NAMES)
+        self.assertIn("databasereadonly", mt.DATABASE_OPTION_NAMES)
+
+        stc_book = mt.DEFAULT_STC_OPENINGS
+        base_report = {
+            "schema": "momoku-sprt-match-v3",
+            "preset": "stc",
+            "rule": "freestyle",
+            "mode": "clock",
+            "elo0": 0.0,
+            "elo1": 8.0,
+            "alpha": 0.05,
+            "beta": 0.05,
+            "seed": 20260401,
+            "min_pairs": 16,
+            "planned_pairs": 256,
+            "workers": 1,
+            "hash_mb": 64,
+            "tc": "10+0.1",
+            "tc_ms": [10000, 100],
+            "tc_scale": 1.0,
+            "reference_nps": mt.REFERENCE_NPS["classical"],
+            "nps_probe": {"median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 1, "rule": "freestyle"},
+            "nnue": None,
+            "nnue_sha256": None,
+            "openings": str(stc_book),
+            "openings_sha256": mt.sha256_file(stc_book),
+            "base": "/tmp/base",
+            "base_sha256": "a" * 64,
+            "cand": "/tmp/cand",
+            "cand_sha256": "b" * 64,
+            "base_options": {"Threads": 1, "Hash": 64},
+            "cand_options": {"Threads": 1, "Hash": 64},
+        }
+        self.assertEqual(mt.gate_configuration(base_report, "stc", stc_book), [])
+
+        # Active DatabaseFile in official gate must be rejected.
+        db_gate_rep = {
+            **base_report,
+            "cand_options": {"Threads": 1, "Hash": 64, "DatabaseFile": "data/freestyle15.db"},
+        }
+        errs = mt.gate_configuration(db_gate_rep, "stc", stc_book)
+        self.assertTrue(any("DatabaseFile" in e for e in errs), errs)
+
+        # Writable DatabaseReadonly=false must be rejected even without DatabaseFile.
+        rw_gate_rep = {
+            **base_report,
+            "cand_options": {"Threads": 1, "Hash": 64, "DatabaseReadonly": "false"},
+        }
+        errs_rw = mt.gate_configuration(rw_gate_rep, "stc", stc_book)
+        self.assertTrue(any("DatabaseReadonly" in e for e in errs_rw), errs_rw)
+
+        # Explicitly unloaded sentinel `<none>` stays allowed.
+        unloaded_rep = {
+            **base_report,
+            "cand_options": {"Threads": 1, "Hash": 64, "DatabaseFile": "<none>"},
+        }
+        self.assertEqual(mt.gate_configuration(unloaded_rep, "stc", stc_book), [])
+
+        # Cluster job creation must reject per-side Database* options.
+        for opt_k, opt_v in (("DatabaseFile", "data/freestyle15.db"), ("DatabaseReadonly", "false")):
+            with self.assertRaises(ValueError):
+                mc.reject_nnue_file_in_opts({opt_k: opt_v}, "cand_options")
+
+        # audit_match_dir must require and verify cand_DatabaseFile_sha256 when DatabaseFile is set,
+        # and reject tampered DB file or missing digest or DatabaseReadonly=false.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_file = td_path / "book.db"
+            db_file.write_bytes(b"fake-db-v1")
+            fake_bin = td_path / "eng"
+            fake_bin.write_bytes(b"bin")
+            fake_openings = td_path / "openings.json"
+            fake_openings.write_text(
+                json.dumps({"rule": "freestyle", "openings": [{"id": "op0", "moves": [[7, 7], [8, 8]]}]}),
+                encoding="utf-8",
+            )
+            meta = {
+                "schema": "momoku-sprt-match-v3",
+                "preset": "custom",
+                "rule": "freestyle",
+                "mode": "nodes",
+                "nodes": 500,
+                "elo0": 0.0,
+                "elo1": 8.0,
+                "alpha": 0.05,
+                "beta": 0.05,
+                "seed": 1,
+                "min_pairs": 1,
+                "planned_pairs": 1,
+                "workers": 1,
+                "hash_mb": 16,
+                "base": str(fake_bin),
+                "base_sha256": mt.sha256_file(fake_bin),
+                "cand": str(fake_bin),
+                "cand_sha256": mt.sha256_file(fake_bin),
+                "openings": str(fake_openings),
+                "openings_sha256": mt.sha256_file(fake_openings),
+                "base_options": {"Threads": 1, "Hash": 16},
+                "cand_options": {"Threads": 1, "Hash": 16, "DatabaseFile": str(db_file)},
+            }
+            (td_path / "games.jsonl").write_text("", encoding="utf-8")
+            # Missing cand_DatabaseFile_sha256 must FAIL audit.
+            (td_path / "report.json").write_text(json.dumps(meta), encoding="utf-8")
+            aud_missing = mt.audit_match_dir(td_path)
+            self.assertEqual(aud_missing["status"], "FAIL")
+
+            # Valid cand_DatabaseFile + sha256 passes artifact_hashes.
+            meta_ok = {
+                **meta,
+                "cand_DatabaseFile": str(db_file),
+                "cand_DatabaseFile_sha256": mt.sha256_file(db_file),
+            }
+            (td_path / "report.json").write_text(json.dumps(meta_ok), encoding="utf-8")
+            aud_ok = mt.audit_match_dir(td_path)
+            ah_ok = {c["name"]: c for c in aud_ok["checks"]}["artifact_hashes"]
+            self.assertEqual(ah_ok["status"], "pass", ah_ok)
+
+            # Mutating the DB file on disk must FAIL artifact_hashes!
+            db_file.write_bytes(b"fake-db-v2-mutated")
+            aud_mut = mt.audit_match_dir(td_path)
+            ah_mut = {c["name"]: c for c in aud_mut["checks"]}["artifact_hashes"]
+            self.assertEqual(ah_mut["status"], "fail", ah_mut)
+
+            # Writable DatabaseReadonly=false must FAIL artifact_hashes even if hashes match!
+            db_file.write_bytes(b"fake-db-v1")
+            meta_rw = {
+                **meta_ok,
+                "cand_options": {"Threads": 1, "Hash": 16, "DatabaseFile": str(db_file), "DatabaseReadonly": "false"},
+            }
+            (td_path / "report.json").write_text(json.dumps(meta_rw), encoding="utf-8")
+            aud_rw = mt.audit_match_dir(td_path)
+            ah_rw = {c["name"]: c for c in aud_rw["checks"]}["artifact_hashes"]
+            self.assertEqual(ah_rw["status"], "fail", ah_rw)
+
+        # 2. P2-06 / P2-07 / P3-02: build_freestyle_db.py D4 inverse mapping, eval parsing, and record validation.
+        spec = importlib.util.spec_from_file_location(
+            "build_freestyle_db_mod",
+            Path(__file__).resolve().parents[1] / "scripts" / "openings" / "build_freestyle_db.py",
+        )
+        assert spec is not None and spec.loader is not None
+        bfdb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bfdb)
+
+        # Exact P2-06 counterexample: [(7,7),(7,6)] best=(7,5) -> D4-equivalent [(7,7),(8,7)] must map to (9,7)!
+        rec_a = {"moves": [(7, 7), (7, 6)], "best": [7, 5]}
+        mapped = bfdb.mapped_best_for([(7, 7), (8, 7)], rec_a)
+        self.assertEqual(mapped, (9, 7))
+        self.assertEqual(
+            bfdb.pos_key([(7, 7), (8, 7), mapped]),
+            bfdb.pos_key([(7, 7), (7, 6), (7, 5)]),
+        )
+
+        # P3-02: mate token parsing & regex consistency.
+        self.assertEqual(bfdb.parse_rapfi_eval("+M10"), ("l", 29990))
+        self.assertEqual(bfdb.parse_rapfi_eval("-M10"), ("w", -29990))
+        self.assertEqual(bfdb.parse_rapfi_eval("M10"), ("l", 29990))
+        self.assertIsNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval M10"))
+        self.assertIsNotNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval +M10"))
+        with self.assertRaises(ValueError):
+            bfdb.parse_rapfi_eval("not-a-number")
+
+        # P2-07: validate_db_record rejects occupied best, duplicate moves, invalid labels, and out-of-range values.
+        self.assertIsNone(
+            bfdb.validate_db_record(
+                {"moves": [(7, 7), (7, 7)], "label": "none", "value": 0, "depth": 5, "bound": "exact"}
+            )
+        )
+        self.assertIsNone(
+            bfdb.validate_db_record(
+                {"moves": [(7, 7)], "best": [7, 7], "label": "none", "value": 0, "depth": 5, "bound": "exact"}
+            )
+        )
+        self.assertIsNone(
+            bfdb.validate_db_record(
+                {"moves": [(7, 7)], "label": "none\nquit", "value": 0, "depth": 5, "bound": "exact"}
+            )
+        )
+        valid_rec = bfdb.validate_db_record(
+            {"moves": [(7, 7)], "best": [8, 8], "label": "none", "value": -200, "depth": 12, "bound": "exact"}
+        )
+        self.assertIsNotNone(valid_rec)
+
 
 if __name__ == "__main__":
     unittest.main()

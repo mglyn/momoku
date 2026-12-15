@@ -31,9 +31,8 @@
 #include <iosfwd>
 #include <map>
 #include <memory>
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
 #include <mutex>
-#else
+#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
 #include <shared_mutex>
 #endif
 #include <string>
@@ -284,6 +283,7 @@ class YXDBStorage {
 	bool flush(std::string& error);
 
 	bool get(const DBKey& key, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
+	bool get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const;
 	void set(const DBKey& key, const DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL);
 	bool save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule,
 						DBRecordMask mask = RECORD_MASK_LVDB);

@@ -452,6 +452,10 @@ def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
                 f"{context}: overriding {k} via per-side extra UCI options is forbidden; "
                 f"pass top-level --rule {{{rules_csv}}} at job creation instead"
             )
+        if lk in mt.DATABASE_OPTION_NAMES:
+            raise ValueError(
+                f"{context}: overriding database option {k} via per-side extra UCI options is forbidden in cluster jobs"
+            )
 
 
 def normalize_job_nnue_pins(

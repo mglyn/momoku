@@ -50,6 +50,10 @@ void Thread::clear_worker() {
 
 void Thread::wait_for_search_finished() {}
 
+bool Thread::is_searching() const {
+	return false;
+}
+
 void Thread::run_custom_job(std::function<void()> f) {
 	if (f)
 		f();
@@ -101,6 +105,11 @@ void Thread::wait_for_search_finished() {
 
 	std::unique_lock<std::mutex> lk(mutex);
 	cv.wait(lk, [&] { return !searching; });
+}
+
+bool Thread::is_searching() const {
+	std::lock_guard<std::mutex> lk(mutex);
+	return searching;
 }
 
 // Launching a function in the thread
@@ -425,4 +434,8 @@ void ThreadPool::wait_for_search_finished() const {
 	for (auto&& th : threads)
 		if (th != threads.front())
 			th->wait_for_search_finished();
+}
+
+bool ThreadPool::is_searching() const {
+	return !threads.empty() && main_thread()->is_searching();
 }

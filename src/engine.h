@@ -57,6 +57,7 @@ class Engine {
 
 	TranspositionTable tt;
 	std::unique_ptr<Database::YXDBStorage> database;
+	bool ttDirtyForDb_ = false;
 
 	Options options;
 	Rule rule_ = Rule::Freestyle;
@@ -93,6 +94,7 @@ class Engine {
 
 	// blocking call to wait for search to finish
 	void wait_for_search_finished();
+	bool is_searching() const;
 
 	// modifiers
 	void search_clear();

@@ -41,9 +41,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_books as bb  # noqa: E402
 
 N = 15
-DEPTH_EVAL_RE = re.compile(r"Depth\s+(\d+)-\d+\s*\|\s*Eval\s+([+-]?(?:M\d+|\d+))")
+DEPTH_EVAL_RE = re.compile(r"Depth\s+(\d+)-\d+\s*\|\s*Eval\s+([+-]M\d+|[+-]?\d+)")
 MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 Moves = list[tuple[int, int]]
+VALID_DB_LABELS = frozenset({"none", "w", "l", "d", "!", "x", "null"})
+VALID_DB_BOUNDS = frozenset({"exact", "lower", "upper", "none"})
 
 
 def parse_rapfi_eval(token: str) -> tuple[str, int]:
@@ -55,13 +57,23 @@ def parse_rapfi_eval(token: str) -> tuple[str, int]:
         +M<k> (side-to-move wins) -> label='l', value=+(30000 - k)
         -M<k> (side-to-move loses) -> label='w', value=-(30000 - k)
     """
-    if token.startswith("+M"):
-        step = min(499, max(1, int(token[2:])))
+    tok = token.strip()
+    if tok.startswith("+M") or tok.startswith("M"):
+        num = tok[2:] if tok.startswith("+M") else tok[1:]
+        if not num.isdigit():
+            raise ValueError(f"invalid Rapfi mate eval token: {token!r}")
+        step = min(499, max(1, int(num)))
         return "l", 30000 - step
-    if token.startswith("-M"):
-        step = min(499, max(1, int(token[2:])))
+    if tok.startswith("-M"):
+        num = tok[2:]
+        if not num.isdigit():
+            raise ValueError(f"invalid Rapfi mate eval token: {token!r}")
+        step = min(499, max(1, int(num)))
         return "w", -(30000 - step)
-    val = int(token)
+    try:
+        val = int(tok)
+    except ValueError as exc:
+        raise ValueError(f"invalid Rapfi eval token: {token!r}") from exc
     if val >= 29500:
         return "l", min(30000, val)
     if val <= -29500:
@@ -149,6 +161,8 @@ class RapfiAnalyst:
         self._board(moves)
         out = self._until(lambda ln: MOVE_RE.match(ln) is not None)
         best = tuple(map(int, out[-1].split(",")))
+        if not (0 <= best[0] < N and 0 <= best[1] < N) or best in moves:
+            return None
         depth = 0
         eval_tok = "0"
         found = False
@@ -263,6 +277,109 @@ class AnalystPool:
             self.engines.get().close()
 
 
+def d4_point(x: int, y: int, mirror: int, turns: int) -> tuple[int, int]:
+    if mirror:
+        x = N - 1 - x
+    for _ in range(turns):
+        x, y = N - 1 - y, x
+    return (x, y)
+
+
+def d4_inv_point(x: int, y: int, mirror: int, turns: int) -> tuple[int, int]:
+    for _ in range(turns):
+        x, y = y, N - 1 - x
+    if mirror:
+        x = N - 1 - x
+    return (x, y)
+
+
+def canonical_with_transform(moves: Moves) -> tuple[tuple, int, int]:
+    """Return (canonical_key, mirror, turns) matching bb.canonical(moves)."""
+    if not moves:
+        return (0, ()), 0, 0
+    best_tuple: tuple | None = None
+    best_mirror = 0
+    best_turns = 0
+    for mirror in range(2):
+        for turns in range(4):
+            stones = tuple(sorted((i % 2, *d4_point(x, y, mirror, turns)) for i, (x, y) in enumerate(moves)))
+            if best_tuple is None or stones < best_tuple:
+                best_tuple = stones
+                best_mirror = mirror
+                best_turns = turns
+    assert best_tuple is not None
+    return (len(moves), best_tuple), best_mirror, best_turns
+
+
+def mapped_best_for(moves: Moves, rec: dict[str, Any]) -> tuple[int, int] | None:
+    """Map rec['best'] from rec['moves']'s orientation into `moves`'s D4 frame."""
+    raw_best = rec.get("best")
+    if not raw_best or len(raw_best) != 2:
+        return None
+    bx, by = int(raw_best[0]), int(raw_best[1])
+    if not (0 <= bx < N and 0 <= by < N):
+        return None
+    rec_moves = [tuple(m) for m in rec["moves"]]
+    if (bx, by) in rec_moves:
+        return None
+    k_rec, m_rec, t_rec = canonical_with_transform(rec_moves)
+    k_mv, m_mv, t_mv = canonical_with_transform(moves)
+    if k_rec != k_mv:
+        return None
+    cx, cy = d4_point(bx, by, m_rec, t_rec)
+    mx, my = d4_inv_point(cx, cy, m_mv, t_mv)
+    if not (0 <= mx < N and 0 <= my < N) or (mx, my) in moves:
+        return None
+    return (mx, my)
+
+
+def validate_db_record(rec: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(rec, dict):
+        return None
+    raw_moves = rec.get("moves")
+    if not isinstance(raw_moves, list):
+        return None
+    try:
+        mv = [(int(m[0]), int(m[1])) for m in raw_moves]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not valid_position(mv):
+        return None
+    label = str(rec.get("label", "")).strip()
+    bound = str(rec.get("bound", "")).strip()
+    if label not in VALID_DB_LABELS or bound not in VALID_DB_BOUNDS:
+        return None
+    try:
+        value = int(rec["value"])
+        depth = int(rec["depth"])
+        nodes = int(rec.get("nodes", 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (-30000 <= value <= 30000) or not (0 <= depth <= 8191) or nodes < 0:
+        return None
+    best = None
+    if rec.get("best") is not None:
+        raw_best = rec["best"]
+        if not isinstance(raw_best, (list, tuple)) or len(raw_best) != 2:
+            return None
+        try:
+            bx, by = int(raw_best[0]), int(raw_best[1])
+        except (TypeError, ValueError):
+            return None
+        if not (0 <= bx < N and 0 <= by < N) or (bx, by) in mv:
+            return None
+        best = [bx, by]
+    return {
+        "moves": mv,
+        "best": best,
+        "label": label,
+        "value": value,
+        "depth": depth,
+        "bound": bound,
+        "nodes": nodes,
+    }
+
+
 def pos_key(moves: Moves) -> tuple:
     if not moves:
         return (0, ())
@@ -308,6 +425,13 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
                 }
 
     ordered = sorted(all_records.values(), key=lambda r: (len(r["moves"]), r["moves"]))
+    validated_ordered: list[dict[str, Any]] = []
+    for raw_r in ordered:
+        vr = validate_db_record(raw_r)
+        if vr is None:
+            raise ValueError(f"invalid record before YXDB serialization: {raw_r!r}")
+        validated_ordered.append(vr)
+    ordered = validated_ordered
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp_out.unlink(missing_ok=True)
@@ -321,6 +445,7 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
     )
     assert proc.stdin is not None and proc.stdout is not None
     lines = [
+        "setoption name Hash value 16",
         f"setoption name DatabaseCompress value {'true' if compress else 'false'}",
         "setoption name DatabaseBackups value 0",
         f"setoption name DatabaseFile value {tmp_out}",
@@ -337,10 +462,32 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
     lines.append("quit")
     stdout, stderr = proc.communicate("\n".join(lines) + "\n", timeout=300)
     if proc.returncode != 0:
+        tmp_out.unlink(missing_ok=True)
         raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")
+    put_ok_count = 0
+    saw_saved = False
+    loaded_records: int | None = None
     for ln in stdout.splitlines():
-        if "db error" in ln or "invalid" in ln:
-            raise RuntimeError(f"momoku reported error while building DB: {ln}")
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("info string db put ok"):
+            put_ok_count += 1
+        elif s.startswith("info string db saved "):
+            saw_saved = True
+        elif s.startswith("info string db loaded "):
+            m = re.search(r"\brecords\s+(\d+)\b", s)
+            if m:
+                loaded_records = int(m.group(1))
+        else:
+            tmp_out.unlink(missing_ok=True)
+            raise RuntimeError(f"unexpected momoku output while building DB: {s}")
+    if put_ok_count != len(ordered) or not saw_saved or loaded_records != len(ordered):
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"momoku DB build receipt mismatch: expected={len(ordered)}, "
+            f"put_ok={put_ok_count}, saved={saw_saved}, loaded_records={loaded_records}"
+        )
     os.replace(tmp_out, out_path)
     size_kb = out_path.stat().st_size / 1024.0
     evaluated_cnt = sum(1 for r in ordered if r["label"] != "null")
@@ -392,8 +539,12 @@ def main() -> int:
     eval_map: dict[str, dict[str, Any]] = {}
     if cache_path.exists():
         dropped = 0
-        for rec in json.loads(cache_path.read_text(encoding="utf-8")):
-            mv = [tuple(m) for m in rec["moves"]]
+        for raw_rec in json.loads(cache_path.read_text(encoding="utf-8")):
+            rec = validate_db_record(raw_rec)
+            if rec is None:
+                dropped += 1
+                continue
+            mv = rec["moves"]
             # Always re-derive empty board from (7,7), and drop any bogus non-mate depth-1 mate fallback.
             if not mv:
                 dropped += 1
@@ -407,7 +558,6 @@ def main() -> int:
             ):
                 dropped += 1
                 continue
-            rec["moves"] = mv
             eval_map[str(pos_key(mv))] = rec
         print(f"[resume] loaded {len(eval_map)} cached evaluations (dropped {dropped} invalid)", flush=True)
 
@@ -486,11 +636,11 @@ def main() -> int:
                 mkey = str(mv)
                 entry = replies_cache.get(mkey)
                 seed: list[tuple[int, int]] = []
-                # Seed with deep-evaluated best move if available.
+                # Seed with deep-evaluated best move mapped into `mv`'s D4 orientation.
                 rec = eval_map.get(str(pos_key(mv)))
-                if rec is not None and rec.get("best"):
-                    bm = (int(rec["best"][0]), int(rec["best"][1]))
-                    if bm not in mv:
+                if rec is not None:
+                    bm = mapped_best_for(mv, rec)
+                    if bm is not None:
                         seed.append(bm)
                 if entry is not None and entry.get("nodes", 0) >= rnodes:
                     for r in entry["replies"]:
@@ -537,11 +687,14 @@ def main() -> int:
             out: list[Moves] = []
             for mv in parents:
                 rec = eval_map.get(str(pos_key(mv)))
-                if rec is None or not rec.get("best"):
+                if rec is None:
                     continue
                 if skip_decided and rec["label"] in ("w", "l"):
                     continue
-                child = mv + [(int(rec["best"][0]), int(rec["best"][1]))]
+                bm = mapped_best_for(mv, rec)
+                if bm is None:
+                    continue
+                child = mv + [bm]
                 if valid_position(child):
                     out.append(child)
             return out
