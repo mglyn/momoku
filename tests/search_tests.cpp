@@ -1756,6 +1756,81 @@ void test_tt_cutoff_contracts() {
 	check(!can_tt_cutoff(false, 8, 8, VALUE_NONE, 100, BOUND_EXACT), "invalid TT value must not cut off");
 }
 
+void test_root_first_iteration_tt_move_contracts(SearchHarness& harness) {
+	// 1. Pure contract checks for select_search_tt_move().
+	std::vector<RootMove> rootMoves;
+	rootMoves.emplace_back(Square(0, 1));
+	rootMoves.emplace_back(Square(7, 7));
+	rootMoves.emplace_back(Square(8, 8));
+
+	check(select_search_tt_move(false, 0, 0, rootMoves.size(), true, Square(7, 7), rootMoves) == Square(7, 7),
+		  "non-root hit must return probed TT move");
+	check(select_search_tt_move(false, 0, 0, rootMoves.size(), false, Square(7, 7), rootMoves) == Square::NONE,
+		  "non-root miss must return Square::NONE");
+	check(select_search_tt_move(true, 0, 0, rootMoves.size(), false, Square(7, 7), rootMoves) == Square::NONE,
+		  "root first iteration with TT miss must not seed unsorted rootMoves[0]");
+	check(select_search_tt_move(true, 0, 0, rootMoves.size(), true, Square(7, 7), rootMoves) == Square(7, 7),
+		  "root first iteration with eligible TT hit must preserve probed TT move");
+	check(select_search_tt_move(true, 0, 0, rootMoves.size(), true, Square(14, 14), rootMoves) == Square::NONE,
+		  "root first iteration must ignore probed TT move outside rootMoves");
+	check(select_search_tt_move(true, 0, 1, rootMoves.size(), true, Square(7, 7), rootMoves) == Square::NONE,
+		  "root first iteration MultiPV pvIdx>0 must not reuse pvIdx=0 TT move");
+	check(select_search_tt_move(true, 1, 0, rootMoves.size(), false, Square::NONE, rootMoves) == Square(0, 1),
+		  "root after completed iteration must seed pvIdx=0 from sorted rootMoves[0]");
+	check(select_search_tt_move(true, 1, 1, rootMoves.size(), true, Square(8, 8), rootMoves) == Square(7, 7),
+		  "root after completed iteration must seed MultiPV line from sorted rootMoves[pvIdx]");
+	check(select_search_tt_move(true, 1, 3, rootMoves.size(), true, Square(7, 7), rootMoves) == Square::NONE,
+		  "out-of-range pvIdx must safely return Square::NONE");
+
+	// 2. End-to-end root depth-1 ordering & IIR immunity (cold TT vs seeded TT vs MultiPV=2).
+	const std::vector<Square> moves = {Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 8), Square(8, 8)};
+	Position pos(RULE_BOARD_SIZE);
+	play(pos, moves);
+	const std::vector<Square> rawRootMoves = genRootMove(pos);
+	check(rawRootMoves.size() >= 10, "expected non-trivial root candidate set");
+	const Square rawFirst = rawRootMoves.front(); // Coordinate-order corner of wide candidate box.
+
+	std::vector<std::pair<int, Square>> iterLog;
+	harness.raw_engine().set_on_iter([&](const InfoIteration& info) {
+		if (info.depth == 1 && info.currmovenumber == 1)
+			iterLog.emplace_back(info.depth, info.currmove);
+	});
+
+	// 2a. Cold TT: depth 1 must NOT be skipped by IIR (even with iirReduction=2) and must NOT search rawFirst first.
+	const SearchResult cold = harness.run_depth(moves, 1, true);
+	check_legal_bestmove(moves, cold, "root depth-1 cold TT");
+	check(cold.lastInfoDepth == 1, "root depth-1 cold TT must complete depth 1 without IIR reduction");
+	check(!iterLog.empty(), "root depth-1 cold TT must enter root move loop");
+	check(iterLog.front().second != rawFirst, "root depth-1 cold TT searched coordinate-order corner " +
+												  square_name(rawFirst) + " before MovePicker policy ordering");
+
+	// 2b. Warm TT: depth 1 must try the eligible probed TT move first.
+	iterLog.clear();
+	harness.clear();
+	const Square seededMove = Square(9, 7);
+	check(seededMove != rawFirst && pos[seededMove] == Empty && contains_move(rawRootMoves, seededMove),
+		  "seededMove must be an eligible non-corner root candidate");
+	EngineTestAccess::write_tt(harness.raw_engine(), pos.key(), 40, BOUND_EXACT, 4, seededMove);
+	const SearchResult warm = harness.run_depth(moves, 1, false);
+	check_legal_bestmove(moves, warm, "root depth-1 warm TT");
+	check(!iterLog.empty() && iterLog.front().second == seededMove,
+		  "root depth-1 warm TT must try probed TT move " + square_name(seededMove) + " first");
+
+	// 2c. MultiPV=2 on cold TT: both PV lines at depth 1 must run without IIR skipping pvIdx=1.
+	std::vector<Square> multiPvFirstMoves;
+	harness.raw_engine().set_on_iter([&](const InfoIteration& info) {
+		if (info.depth == 1 && (info.currmovenumber == 1 || info.currmovenumber == 2))
+			multiPvFirstMoves.push_back(info.currmove);
+	});
+	harness.configure("MultiPV", 2);
+	const SearchResult mpv = harness.run_depth(moves, 1, true);
+	harness.configure("MultiPV", 1);
+	harness.raw_engine().set_on_iter([](const InfoIteration&) {});
+	check_legal_bestmove(moves, mpv, "root depth-1 MultiPV=2 cold TT");
+	check(mpv.lastMultiPv2Depth == 1, "root depth-1 MultiPV=2 must publish depth-1 second PV line");
+	check(multiPvFirstMoves.size() >= 2, "root depth-1 MultiPV=2 must search moves for both PV lines");
+}
+
 void test_root_pv_and_aborted_fallback_contracts(SearchHarness& harness) {
 	// 1. Completed iterations with an unchanged best move must refresh lastBest (PV, scores,
 	//    selDepth, and bound flags) without resetting lastBestMoveDepth, so a later aborted loss
@@ -3302,6 +3377,8 @@ int main(int argc, char** argv) {
 		run_test("opt_defense_countermove_ordering", test_opt_defense_countermove_ordering);
 		run_test("opt_does_not_pollute_tt_eval", [&] { test_opt_does_not_pollute_tt_eval(harness); });
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
+		run_test("root_first_iteration_tt_move_contracts",
+				 [&] { test_root_first_iteration_tt_move_contracts(harness); });
 		run_test("root_pv_and_aborted_fallback_contracts",
 				 [&] { test_root_pv_and_aborted_fallback_contracts(harness); });
 		run_test("single_forced_move_modes_and_tt_probe", [&] { test_single_forced_move_modes_and_tt_probe(harness); });
