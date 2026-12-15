@@ -285,6 +285,9 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
 
+Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
+							 Square probedTtMove, const std::vector<RootMove>& rootMoves);
+
 bool should_stop_singular_root(bool clockOnlyMode, size_t multiPV, size_t rootMoveCount, Depth doneDepth,
 							   Depth firstSingularDepth, Value bestScore);
 

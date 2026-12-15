@@ -193,6 +193,24 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
+Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
+							 Square probedTtMove, const std::vector<RootMove>& rootMoves) {
+	if (!rootNode)
+		return ttHit ? probedTtMove : Square::NONE;
+	const size_t clampedLast = std::min(pvLast, rootMoves.size());
+	if (pvIdx >= clampedLast)
+		return Square::NONE;
+	if (completedDepth > 0)
+		return rootMoves[pvIdx].pv.empty() ? Square::NONE : rootMoves[pvIdx].pv[0];
+	if (pvIdx == 0 && ttHit && probedTtMove != Square::NONE) {
+		const auto begin = rootMoves.begin() + static_cast<std::ptrdiff_t>(pvIdx);
+		const auto end = rootMoves.begin() + static_cast<std::ptrdiff_t>(clampedLast);
+		if (std::find(begin, end, probedTtMove) != end)
+			return probedTtMove;
+	}
+	return Square::NONE;
+}
+
 bool should_stop_singular_root(bool clockOnlyMode, size_t multiPV, size_t rootMoveCount, Depth doneDepth,
 							   Depth firstSingularDepth, Value bestScore) {
 	constexpr Depth SINGULAR_ROOT_MIN_DEPTH = 8;
@@ -979,8 +997,13 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	posKey = pos.key();
 	auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
-	// Need further processing of the saved data
-	ttData.move = rootNode ? thisThread->rootMoves[thisThread->pvIdx].pv[0] : ttHit ? ttData.move : Square::NONE;
+	// Need further processing of the saved data.
+	// At the root, only seed ttMove from rootMoves[pvIdx] after at least one completed
+	// iteration; on the initial iteration rootMoves is still in raw coordinate order,
+	// so keep any eligible probed TT move or fall through to MovePicker policy ordering.
+	ttData.move =
+		select_search_tt_move(rootNode, thisThread->completedDepth.load(std::memory_order_relaxed), thisThread->pvIdx,
+							  thisThread->pvLast, ttHit, ttData.move, thisThread->rootMoves);
 	ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply) : VALUE_NONE;
 	if (excludedMove != Square::NONE) {
 		ttHit = false;
@@ -1066,8 +1089,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	}
 
 	// Step 9. Internal iterative reductions
-	// For PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
-	if (nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && params.iirReduction > 0 &&
+	// For non-root PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
+	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && params.iirReduction > 0 &&
 		(PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
 		depth -= params.iirReduction;
 		// Use qsearch if depth <= 0
