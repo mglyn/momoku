@@ -420,7 +420,7 @@ void UciSession::print_uci_options() const {
 	emit("option name BoardSize type spin default 15 min " + std::to_string(MIN_BOARD_SIZE) + " max " +
 		 std::to_string(MAX_BOARD_SIZE));
 	const RuleProfile& profile = engine_.rule_profile();
-	std::string ruleOption = "option name Rule type combo default " + std::string(ruleName(Rule::Freestyle));
+	std::string ruleOption = "option name Rule type combo default " + std::string(profile.name);
 	for (const auto& candidate : RULE_PROFILES) {
 		if (candidate.implemented)
 			ruleOption += " var " + std::string(candidate.name);
@@ -646,8 +646,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		}
 		engine_.stop();
 		engine_.wait_for_search_finished();
-		run_builtin_bench(&engine_.get_options(), depthLimit, nodesPerPos, nnuePath, benchRule, nnueBlackPath,
-						  nnueWhitePath);
+		run_builtin_bench(&engine_, depthLimit, nodesPerPos, nnuePath, benchRule, nnueBlackPath, nnueWhitePath);
 	} else if (command_with_arguments(line, "setoption")) {
 		std::string name;
 		std::string value;
@@ -697,7 +696,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 // Stockfish-style deterministic benchmark suite across diverse 15x15 freestyle positions.
 // Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
 // that immediately detects any functional change in search, pruning, ordering, or eval.
-int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
+int UciSession::run_builtin_bench(const Engine* inheritedEngine, int depthLimit, size_t nodesPerPos,
 								  const std::string& nnuePath, Rule rule, const std::string& nnueBlackPath,
 								  const std::string& nnueWhitePath) {
 	// Snapshot and restore process-global NNUE weights, rule masks, huge-page mode,
@@ -726,9 +725,13 @@ int UciSession::run_builtin_bench(const Options* inheritedOptions, int depthLimi
 			return 1;
 		}
 	}
-	if (inheritedOptions) {
+	if (inheritedEngine) {
+		// Propagate only explicitly overridden tune parameters so cross-rule `bench`
+		// inherits the target rule's tuned defaults instead of the parent rule's defaults.
+		const Options& inheritedOptions = inheritedEngine->get_options();
 		forEachTuneParam([&](const TuneParamDesc& desc) {
-			benchEngine.set_options(desc.name, static_cast<size_t>((*inheritedOptions)[desc.name]));
+			if (inheritedEngine->has_tune_param_override(desc.name))
+				benchEngine.set_options(desc.name, static_cast<size_t>(inheritedOptions[desc.name]));
 		});
 	}
 	if (hasPairPaths) {

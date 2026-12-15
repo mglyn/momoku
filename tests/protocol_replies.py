@@ -729,6 +729,141 @@ def check_renju_bench_cli(engine):
             raise AssertionError(f"interactive renju bench altered classical session eval/policy: evals={evals!r}, policies={policies!r}")
 
 
+def _parse_bench_summary(stderr_text):
+    nodes = None
+    signature = None
+    for line in stderr_text.splitlines():
+        if line.startswith("Nodes searched"):
+            nodes = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Bench signature"):
+            signature = line.split(":", 1)[1].strip()
+    if nodes is None or signature is None:
+        raise AssertionError(f"failed to parse bench output:\n{stderr_text}")
+    return nodes, signature
+
+
+def _run_interactive_session(engine, commands):
+    proc = subprocess.run(
+        [engine],
+        input="\n".join(commands) + "\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return proc.stdout, proc.stderr
+
+
+def check_cross_rule_bench_and_uci_defaults(engine):
+    # Standalone CLI baselines (Freestyle & Standard classical at depth 10).
+    cli_free = _parse_bench_summary(
+        subprocess.run(
+            [engine, "bench", "--depth", "10", "--rule", "freestyle"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stderr
+    )
+    cli_std = _parse_bench_summary(
+        subprocess.run(
+            [engine, "bench", "--depth", "10", "--rule", "standard"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stderr
+    )
+
+    # 1. Default Freestyle session running interactive Standard bench must match CLI Standard bench.
+    _, err_fs_to_std = _run_interactive_session(
+        engine,
+        ["uci", "bench --depth 10 --rule standard", "quit"],
+    )
+    if _parse_bench_summary(err_fs_to_std) != cli_std:
+        raise AssertionError(
+            f"Freestyle->Standard interactive bench polluted defaults: "
+            f"{_parse_bench_summary(err_fs_to_std)} != {cli_std}"
+        )
+
+    # 2. Standard session running interactive Freestyle bench must match CLI Freestyle bench (NFC)
+    #    and re-querying `uci` under Standard must report consistent Rule + tune param defaults.
+    out_std_to_fs, err_std_to_fs = _run_interactive_session(
+        engine,
+        ["setoption name Rule value standard", "uci", "bench --depth 10 --rule freestyle", "quit"],
+    )
+    if _parse_bench_summary(err_std_to_fs) != cli_free:
+        raise AssertionError(
+            f"Standard->Freestyle interactive bench polluted Freestyle defaults: "
+            f"{_parse_bench_summary(err_std_to_fs)} != {cli_free}"
+        )
+    uci_lines = out_std_to_fs.splitlines()
+    if not any(ln.startswith("option name Rule type combo default standard ") for ln in uci_lines):
+        raise AssertionError(f"uci under Standard must advertise default standard rule, got:\n{out_std_to_fs}")
+    if "option name RazorBase type spin default 63 min 0 max 500" not in uci_lines:
+        raise AssertionError(f"uci under Standard missing tuned RazorBase default 63:\n{out_std_to_fs}")
+    if "option name FutilityBase type spin default 2 min 0 max 600" not in uci_lines:
+        raise AssertionError(f"uci under Standard missing tuned FutilityBase default 2:\n{out_std_to_fs}")
+
+    # 3. Explicit non-default override propagates across rules.
+    _, err_ref_razor = _run_interactive_session(
+        engine,
+        ["setoption name Rule value standard", "setoption name RazorBase value 200", "bench --depth 10 --rule standard", "quit"],
+    )
+    _, err_cross_razor = _run_interactive_session(
+        engine,
+        ["setoption name RazorBase value 200", "bench --depth 10 --rule standard", "quit"],
+    )
+    ref_razor = _parse_bench_summary(err_ref_razor)
+    cross_razor = _parse_bench_summary(err_cross_razor)
+    if ref_razor == cli_std:
+        raise AssertionError("depth 10 Standard bench did not distinguish RazorBase=200 from 63")
+    if cross_razor != ref_razor:
+        raise AssertionError(
+            f"explicit non-default override failed to propagate to cross-rule bench: {cross_razor} != {ref_razor}"
+        )
+
+    # 4. Explicit override equal to Freestyle's own default (FutilityBase=35) must still propagate
+    #    to Standard bench rather than being dropped as "unchanged from default".
+    _, err_ref_fb = _run_interactive_session(
+        engine,
+        ["setoption name Rule value standard", "setoption name FutilityBase value 35", "bench --depth 10 --rule standard", "quit"],
+    )
+    _, err_cross_fb = _run_interactive_session(
+        engine,
+        ["setoption name FutilityBase value 35", "bench --depth 10 --rule standard", "quit"],
+    )
+    ref_fb = _parse_bench_summary(err_ref_fb)
+    cross_fb = _parse_bench_summary(err_cross_fb)
+    if ref_fb == cli_std:
+        raise AssertionError("depth 10 Standard bench did not distinguish FutilityBase=35 from 2")
+    if cross_fb != ref_fb:
+        raise AssertionError(
+            f"explicit override equal to parent default (FutilityBase=35) did not propagate: {cross_fb} != {ref_fb}"
+        )
+
+    # 5. Reverse Standard->Freestyle explicit override (including value equal to Standard's default FutilityBase=2).
+    _, err_ref_rev = _run_interactive_session(
+        engine,
+        ["setoption name FutilityBase value 2", "bench --depth 10 --rule freestyle", "quit"],
+    )
+    _, err_cross_rev = _run_interactive_session(
+        engine,
+        ["setoption name Rule value standard", "setoption name FutilityBase value 2", "bench --depth 10 --rule freestyle", "quit"],
+    )
+    ref_rev = _parse_bench_summary(err_ref_rev)
+    cross_rev = _parse_bench_summary(err_cross_rev)
+    if ref_rev == cli_free:
+        raise AssertionError("depth 10 Freestyle bench did not distinguish FutilityBase=2 from 35")
+    if cross_rev != ref_rev:
+        raise AssertionError(
+            f"reverse Standard->Freestyle explicit override (FutilityBase=2) failed to propagate: {cross_rev} != {ref_rev}"
+        )
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -741,5 +876,6 @@ if __name__ == "__main__":
     else:
         check(*sys.argv[1:])
         check_renju_bench_cli(sys.argv[1])
+        check_cross_rule_bench_and_uci_defaults(sys.argv[1])
         if len(sys.argv) >= 3 and sys.argv[2]:
             check_hugepages_regressions(sys.argv[1], sys.argv[2])
