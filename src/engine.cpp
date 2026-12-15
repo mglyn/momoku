@@ -94,12 +94,11 @@ Engine::Engine(std::size_t initialHashBytes) {
 }
 
 void Engine::sync_rule_default_params() {
-	const SearchParams resolved =
-		resolveSearchParams(ruleProfile(rule_), [&](std::string_view name) -> std::optional<int> {
-			if (auto it = tuneParamOverrides_.find(name); it != tuneParamOverrides_.end())
-				return it->second;
-			return std::nullopt;
-		});
+	const SearchParams resolved = resolveSearchParams(rule_, [&](std::string_view name) -> std::optional<int> {
+		if (auto it = tuneParamOverrides_.find(name); it != tuneParamOverrides_.end())
+			return it->second;
+		return std::nullopt;
+	});
 	forEachTuneParam([&](const TuneParamDesc& desc) { options[desc.name] = resolved.*(desc.field); });
 }
 
@@ -135,9 +134,8 @@ bool Engine::set_options(std::string option, size_t value) {
 }
 
 bool Engine::set_rule(Rule rule, std::string& error) {
-	const RuleProfile& profile = ruleProfile(rule);
-	if (!profile.implemented) {
-		error = "Rule '" + std::string(profile.name) + "' is not yet implemented";
+	if (static_cast<size_t>(rule) >= RULE_NB) {
+		error = "Unsupported rule";
 		return false;
 	}
 	wait_for_search_finished();

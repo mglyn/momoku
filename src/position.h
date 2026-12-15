@@ -31,6 +31,7 @@
 #include "rule.h"
 
 class PositionTestAccess;
+struct RenjuRule;
 
 struct Range {
 	int x1 = 32, y1 = 32, x2 = -1, y2 = -1;
@@ -106,6 +107,7 @@ struct StateInfo {
 
 class Position {
 	friend class PositionTestAccess;
+	friend struct RenjuRule;
 
 	int _gameSize;
 	int _cntMove;
@@ -115,9 +117,9 @@ class Position {
 	int restoreStride_;
 
 	// Board bitlines, occupancy, and per-cell patterns are marked mutable strictly
-	// for Position::isForbidden() / validateRenjuBlackT4H3() recursive Renju probes,
-	// which place a temporary Black stone and restore every mutated cell via a
-	// stack-local RAII guard before returning (Position is single-thread owned).
+	// for RenjuRule's recursive stone probes, which place a temporary stone and
+	// restore every mutated cell via a stack-local RAII guard before returning
+	// (Position is single-thread owned).
 	mutable uint64_t codeLR[BOARD_LENGTH] = {};			  // L->R 低位->高位
 	mutable uint64_t codeUD[BOARD_LENGTH] = {};			  // U->D
 	mutable uint64_t codeMain[2 * BOARD_LENGTH - 1] = {}; // x = y
@@ -133,8 +135,6 @@ class Position {
 
 	StateInfo* _st;
 
-	struct RenjuStoneProbe;
-	bool renjuCounterFourActiveAfterAttack(Piece attacker, Square b4Square, Square& attackerWinSq) const;
 	int countRenjuMaskedTH4() const;
 	bool hasRenjuMaskedT4H3() const;
 	template <Rule R> void initUnits();
@@ -226,11 +226,24 @@ class Position {
 	// (overline, double-four, or verified recursive double-three; exact five overrides).
 	// Always false for non-Renju rules and non-empty / out-of-bounds squares.
 	bool isForbidden(Square sq) const;
+	// True iff an already-verified empty square `sq` is legal for the current side to move.
+	bool isLegalEmpty(Square sq) const {
+		return rule_ != Rule::Renju || _side_to_move != P1 || !isForbidden(sq);
+	}
 	// True iff `sq` is an empty legal move for the current side to move under `rule_`.
 	bool isLegalMove(Square sq) const {
 		if (notin(sq) || content[sq] != Empty)
 			return false;
-		return rule_ != Rule::Renju || _side_to_move != P1 || !isForbidden(sq);
+		return isLegalEmpty(sq);
+	}
+	// True iff static FType `t` represents a threat (>= TH3) for `side` under `rule_`,
+	// including Renju Black static Forbid squares that may hold false-forbidden threats.
+	constexpr bool isThreatType(Piece side, FType t) const noexcept {
+		return t >= TH3 || (rule_ == Rule::Renju && side == P1 && t == Forbid);
+	}
+	// True iff static FType `t` represents a forcing threat (>= T4) or Renju Black Forbid.
+	constexpr bool isForcingType(Piece side, FType t) const noexcept {
+		return t >= T4 || (rule_ == Rule::Renju && side == P1 && t == Forbid);
 	}
 	// True iff `sq` holds a four-or-higher threat for `side`, including Renju Black
 	// squares flagged as Forbid that still carry a B4 / F4 / in-line double-four line.
@@ -290,50 +303,6 @@ class Position {
 			return true;
 		return rule_ == Rule::Renju && side == P1 && _st[_cntMove].cntT[Forbid][P1] > 0 && hasRenjuMaskedT4H3();
 	}
-	// Validate that a Renju Black T4H3 square `attack` produces a genuine (non-forbidden)
-	// open-four follow-up along `f3Dir` after simulating White's forced reply at `b4Square`
-	// (when non-NONE), report via `neutralizedByCounterFour` whether White's forced reply
-	// genuinely steals sente with a counter-four AFTER Black places `attack`, and collect
-	// extra defence squares (opposite-side forbidden-end defences or a counter-four refutation square).
-	// When `usedMaskedFlex4` is non-null, sets `*usedMaskedFlex4 = true` iff `f3Dir`'s only
-	// legal open-four extension was a static-Forbid recursively-unmasked square.
-	bool validateRenjuBlackT4H3(Square attack, Square b4Square, int f3Dir, uint8_t defenceMask, Square extraOut[3],
-								int& extraCount, bool& neutralizedByCounterFour, bool* usedMaskedFlex4 = nullptr) const;
-	// True iff under Rule::Renju, White playing `move` eliminates every Forbid-masked Black TH4
-	// (only applicable when cntT[TH4][P1] == 0 and cntT[Forbid][P1] > 0), e.g. by flipping a
-	// recursive false-three into a true 3x3 forbidden move.
-	bool isRenjuWhiteMaskedTH4Defence(Square move) const;
-	// Collect all empty squares `sq` not already carrying a four-or-higher threat for either side
-	// whose placement by White eliminates every Forbid-masked Black TH4 (when cntT[TH4][P1] == 0).
-	int collectRenjuWhiteMaskedTH4Defences(Square out[MAX_MOVE]) const;
-	// Collect empty squares `wSq` whose placement by White neutralizes a Renju Black T4H3
-	// attack via recursive forbidden-status change (making a masked `attack` truly forbidden,
-	// or invalidating every valid F3 direction whose follow-up relied on a masked Flex4).
-	int collectRenjuWhiteRecursiveT4H3Defences(Square attack, Square b4Square, const int f3Dirs[4], int f3Count,
-											   bool isMaskedAttack, bool checkMaskedFlex4, Square out[MAX_MOVE]) const;
-	// Collect legal preparatory moves `prepSq` by defender (~opponent) that neutralize an
-	// opponent T4H3 (`attack`, `b4Square`) by activating or un-refuting the defender's
-	// counter-four at `b4Square` (e.g. Black clearing a 4x4/3x3 forbidden move at `b4Square`,
-	// Black breaking a forbidden-point kill refutation, or White weakening Black's refutation
-	// TH4 at `soleF5` into a non-winning single four).
-	int collectRenjuCounterActivationDefences(Piece opponent, Square attack, Square b4Square,
-											  Square out[MAX_MOVE]) const;
-	// True iff under Rule::Renju, after `attacker` plays `attack`, the defender (~attacker)
-	// can legally reply at `b4Square` with a counter-four that actually steals sente (i.e.
-	// is not immediately refuted by `attacker` forming a legal T5/TH4 on the sole F5 square).
-	bool renjuCounterFourNeutralizesT4H3(Piece attacker, Square attack, Square b4Square) const;
-	// If under Rule::Renju it is White's turn and some single move leaves Black with zero
-	// legal moves on a non-full board (immediate mate_in(ply + 1)), return that winning
-	// square; otherwise return Square::NONE.
-	Square findRenjuWhiteZugzwangWin() const;
-	// True iff under Rule::Renju placing White at `sq` (carrying >= T4, not already T5)
-	// immediately creates >= 2 White F5 squares or a sole White F5 square that is a genuine
-	// Renju forbidden move for Black (unblockable single-four forbidden-point kill).
-	bool isRenjuWhiteForbiddenPointKill(Square sq) const;
-	// If under Rule::Renju neither side has an immediate T5 and White holds a single-four
-	// forbidden-point kill square (mate_in(ply + 2) when White moves), return that square;
-	// otherwise return Square::NONE.
-	Square findRenjuWhiteForbiddenPointWin() const;
 	void make_move(Square sq);
 	void undo();
 	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);

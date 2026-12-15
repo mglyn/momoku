@@ -111,9 +111,6 @@ class Engine {
 	Rule rule() const {
 		return rule_;
 	}
-	const RuleProfile& rule_profile() const {
-		return ruleProfile(rule_);
-	}
 	bool set_rule(Rule rule, std::string& error);
 	bool has_tune_param_override(std::string_view name) const;
 	void clear_tune_param_overrides();

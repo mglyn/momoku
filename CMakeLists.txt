@@ -60,6 +60,7 @@ target_sources(momoku_core PRIVATE
     src/misc.cpp
     src/move.cpp
     src/position.cpp
+    src/rules/renju.cpp
     src/search.cpp
     src/threads.cpp
     src/time_management.cpp

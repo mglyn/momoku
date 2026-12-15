@@ -50,7 +50,7 @@ class UciSession {
 		return engine_.hash_size_mb();
 	}
 
-	static int run_builtin_bench(const Options* inheritedOptions, int depthLimit, size_t nodesPerPos,
+	static int run_builtin_bench(const Engine* inheritedEngine, int depthLimit, size_t nodesPerPos,
 								 const std::string& nnuePath, Rule rule = Rule::Freestyle,
 								 const std::string& nnueBlackPath = {}, const std::string& nnueWhitePath = {});
 

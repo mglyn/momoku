@@ -2358,30 +2358,31 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(formatRuleMask(0x8u) == "other", "formatRuleMask(0x8) must report unknown bits as 'other'");
 	check(formatRuleMask(0x9u) == "freestyle, other", "formatRuleMask(0x9) must combine known and unknown bits");
 
-	// RuleProfile metadata invariants.
-	const RuleProfile& fs = ruleProfile(Rule::Freestyle);
-	const RuleProfile& st = ruleProfile(Rule::Standard);
-	const RuleProfile& rj = ruleProfile(Rule::Renju);
-	check(fs.implemented && fs.symmetricWeights && fs.zobristSalt == 0ULL,
-		  "Freestyle profile must be implemented, symmetric, and keep zobristSalt == 0 for NFC");
-	check(st.implemented && st.symmetricWeights && st.zobristSalt != 0ULL,
-		  "Standard profile must be implemented, symmetric, and have non-zero zobristSalt");
-	check(rj.implemented && !rj.symmetricWeights && rj.zobristSalt != 0ULL && rj.zobristSalt != st.zobristSalt,
-		  "Renju profile must be implemented, asymmetric, and have distinct non-zero zobristSalt");
+	// Rule metadata invariants.
+	check(ruleUsesSymmetricWeights(Rule::Freestyle) && !ruleUsesExactFive(Rule::Freestyle, P1) &&
+			  !ruleUsesExactFive(Rule::Freestyle, P2) && ruleZobristSalt(Rule::Freestyle) == 0ULL,
+		  "Freestyle rule must be symmetric, 5+ winning, and keep zobristSalt == 0 for NFC");
+	check(ruleUsesSymmetricWeights(Rule::Standard) && ruleUsesExactFive(Rule::Standard, P1) &&
+			  ruleUsesExactFive(Rule::Standard, P2) && ruleZobristSalt(Rule::Standard) != 0ULL,
+		  "Standard rule must be symmetric, exact-5 for both sides, and have non-zero zobristSalt");
+	check(!ruleUsesSymmetricWeights(Rule::Renju) && ruleUsesExactFive(Rule::Renju, P1) &&
+			  !ruleUsesExactFive(Rule::Renju, P2) && ruleZobristSalt(Rule::Renju) != 0ULL &&
+			  ruleZobristSalt(Rule::Renju) != ruleZobristSalt(Rule::Standard),
+		  "Renju rule must be asymmetric (Black exact-5, White 5+) and have distinct non-zero zobristSalt");
 
-	// Parameter layering: non-overridden params inherit profile defaults; explicit overrides stick.
-	RuleProfile custom = rj;
-	custom.defaultParams.razorBase = 99;
-	custom.defaultParams.policyLmrBias = 320;
-	custom.defaultParams.timeMovesToGo = 28;
-	const SearchParams resolved = resolveSearchParams(custom, [](std::string_view name) -> std::optional<int> {
+	// Parameter layering: non-overridden params inherit active rule defaults; explicit overrides stick.
+	SearchParams customDefaults = defaultSearchParams(Rule::Renju);
+	customDefaults.razorBase = 99;
+	customDefaults.policyLmrBias = 320;
+	customDefaults.timeMovesToGo = 28;
+	const SearchParams resolved = resolveSearchParams(customDefaults, [](std::string_view name) -> std::optional<int> {
 		if (name == "RazorBase")
 			return 77;
 		return std::nullopt;
 	});
-	check(resolved.razorBase == 77, "explicit override must take precedence over rule profile default");
+	check(resolved.razorBase == 77, "explicit override must take precedence over rule default");
 	check(resolved.policyLmrBias == 320 && resolved.timeMovesToGo == 28,
-		  "non-overridden parameters must inherit active rule profile defaults");
+		  "non-overridden parameters must inherit active rule defaults");
 
 	// Engine rule switching, unimplemented-rule rejection, and override tracking.
 	Engine& engine = harness.raw_engine();
@@ -2408,7 +2409,7 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 
 	engine.clear_tune_param_overrides();
 	check(!engine.has_tune_param_override("RazorBase"), "clear_tune_param_overrides must clear override set");
-	check(engine.get_options()["RazorBase"] == fs.defaultParams.razorBase,
+	check(engine.get_options()["RazorBase"] == defaultSearchParams(Rule::Freestyle).razorBase,
 		  "clear_tune_param_overrides must restore active rule defaults");
 
 	// NNUE dual-slot validation without requiring external weight files.
