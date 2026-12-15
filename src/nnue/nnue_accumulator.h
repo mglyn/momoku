@@ -26,18 +26,6 @@
 
 namespace Momoku::NNUE {
 
-/// Power3[i] = 3^i, used to compose base-3 line-shape codes.
-inline constexpr auto Power3 = []() {
-	auto pow3 = std::array<int, 16>{};
-	for (size_t i = 0; i < pow3.size(); i++)
-		pow3[i] = i ? 3 * pow3[i - 1] : 1;
-	return pow3;
-}();
-
-/// Direction steps of the four update lines (right, down, up-right, down-right).
-inline constexpr int DX[4] = {1, 0, 1, 1};
-inline constexpr int DY[4] = {0, 1, -1, 1};
-
 // Each version stores row indices. A move appends changed rows, so undo only
 // rewinds the version. Capacities are Rapfi's bounds for a full 15x15 board.
 class Accumulator {
