@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <optional>
@@ -61,6 +62,39 @@ template <typename T> std::optional<T> parse_integer(std::string_view text) {
 
 std::string format_move(Square square) {
 	return square == Square::NONE ? "none" : square.gomocupMove();
+}
+
+// Escape ASCII control characters (CR/LF/TAB/NUL/etc.) so arbitrary DB comments
+// cannot forge extra UCI protocol lines or truncate C-string outputs in WASM.
+std::string sanitize_uci_text(std::string_view text) {
+	std::string out;
+	out.reserve(text.size());
+	for (unsigned char c : text) {
+		if (c == '\\') {
+			out += "\\\\";
+		} else if (c == '\n') {
+			out += "\\n";
+		} else if (c == '\r') {
+			out += "\\r";
+		} else if (c == '\t') {
+			out += "\\t";
+		} else if (c == '\0') {
+			out += "\\0";
+		} else if (c < 0x20 || c == 0x7F) {
+			std::ostringstream hex;
+			hex << "\\x" << std::hex << std::setw(2) << std::setfill('0') << int(c);
+			out += hex.str();
+		} else {
+			out.push_back(static_cast<char>(c));
+		}
+	}
+	return out;
+}
+
+bool is_database_option_name(std::string_view name) {
+	return name == "DatabaseFile" || name == "DatabaseReadonly" || name == "DatabaseCompress" ||
+		   name == "DatabaseQueryPly" || name == "DatabaseBookMinDepth" || name == "DatabaseWritePly" ||
+		   name == "DatabaseWriteMinDepth" || name == "DatabaseBackups";
 }
 
 bool parse_move_token(const std::string& token, Square& out, int boardSize) {
@@ -720,10 +754,20 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		std::string name;
 		std::string value;
 		std::string error;
-		if (!parse_setoption(line, name, value))
+		if (!parse_setoption(line, name, value)) {
 			emit("info string invalid option: " + line);
-		else if (!set_option(engine_, limits_, boardSize_, swapableOption_, name, value, error))
-			emit("info string " + (error.empty() ? "invalid option: " + line : error));
+		} else {
+			if (is_database_option_name(name) && engine_.is_searching()) {
+				if (!blockingStop) {
+					emit("info string db error cannot modify database while searching");
+					return true;
+				}
+				engine_.stop();
+				engine_.wait_for_search_finished();
+			}
+			if (!set_option(engine_, limits_, boardSize_, swapableOption_, name, value, error))
+				emit("info string " + (error.empty() ? "invalid option: " + line : error));
+		}
 	} else if (command_with_arguments(line, "position")) {
 		std::vector<Square> parsedMoves;
 		std::string error;
@@ -772,7 +816,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 				out << "info string db hit label " << Database::format_label(rec.label) << " value " << int(rec.value)
 					<< " depth " << rec.depth() << " bound " << Database::format_bound(rec.bound());
 				if (!rec.text.empty())
-					out << " text " << rec.text;
+					out << " text " << sanitize_uci_text(rec.text);
 				emit(out.str());
 			}
 		}
@@ -787,12 +831,20 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 					<< " value " << int(rec.value) << " depth " << rec.depth() << " bound "
 					<< Database::format_bound(rec.bound());
 				if (!rec.text.empty())
-					out << " text " << rec.text;
+					out << " text " << sanitize_uci_text(rec.text);
 				emit(out.str());
 			}
 			emit("info string dbchildren count " + std::to_string(children.size()));
 		}
 	} else if (command_with_arguments(line, "dbput")) {
+		if (engine_.is_searching()) {
+			if (!blockingStop) {
+				emit("info string db error cannot modify database while searching");
+				return true;
+			}
+			engine_.stop();
+			engine_.wait_for_search_finished();
+		}
 		std::istringstream input(line);
 		std::string cmd;
 		input >> cmd;
@@ -869,6 +921,14 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 			}
 		}
 	} else if (line == "dbdel") {
+		if (engine_.is_searching()) {
+			if (!blockingStop) {
+				emit("info string db error cannot modify database while searching");
+				return true;
+			}
+			engine_.stop();
+			engine_.wait_for_search_finished();
+		}
 		bool existed = false;
 		std::string error;
 		if (!engine_.db_del(boardSize_, moves_, existed, error))
@@ -877,6 +937,14 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 			emit(std::string("info string db del ") + (existed ? "removed" : "miss") + " records " +
 				 std::to_string(engine_.get_database()->size()));
 	} else if (line == "dbsave") {
+		if (engine_.is_searching()) {
+			if (!blockingStop) {
+				emit("info string db error cannot modify database while searching");
+				return true;
+			}
+			engine_.stop();
+			engine_.wait_for_search_finished();
+		}
 		std::string error;
 		if (!engine_.save_database(error))
 			emit("info string db error " + error);

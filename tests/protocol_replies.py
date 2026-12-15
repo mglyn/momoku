@@ -901,39 +901,110 @@ def check_database_protocol(engine_path: str) -> None:
             send("dbquery")
             receive(b"info string db miss")
 
+            # [P2-03 / T08] DB write commands during `go infinite` must stop search instead of deadlocking `stop`,
+            # and loading a corrupted DB must report an error while keeping the existing DB intact.
+            send("position startpos moves 7,7 8,8 6,7")
+            send("go infinite")
+            send("dbsave")
+            send("stop")
+            send("isready")
+            seen_bm = False
+            seen_saved = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError("EOF waiting for readyok after dbsave during go infinite")
+                if line.startswith(b"bestmove "):
+                    seen_bm = True
+                elif line.startswith(b"info string db saved "):
+                    seen_saved = True
+                elif line.startswith(b"readyok"):
+                    break
+            if not seen_bm or not seen_saved:
+                raise AssertionError(f"expected bestmove and db saved during go infinite, got bm={seen_bm}, saved={seen_saved}")
+
+            corrupt_path = Path(directory) / "corrupt.db"
+            corrupt_path.write_bytes(b"\x04\x22\x4d\x18\x7f\x7f")
+            send(f"setoption name DatabaseFile value {corrupt_path}")
+            send("dbinfo")
+            seen_err = False
+            kept_old = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError("EOF waiting for dbinfo after corrupt DB load")
+                if line.startswith(b"info string ") and b"LZ4" in line:
+                    seen_err = True
+                if line.startswith(b"info string db loaded "):
+                    kept_old = str(db_path).encode("utf-8", errors="ignore") in line
+                    break
+            if not seen_err or not kept_old:
+                raise AssertionError(f"corrupt DB load must fail and keep previous DB: err={seen_err}, kept={kept_old}")
+
+            # [P2-04 / T08] A DB comment containing newline/CR/NUL must be escaped into one safe UCI line.
+            import struct
+            ctrl_db = Path(directory) / "ctrl_comment.db"
+            meta_txt = b'charset="UTF-8"'
+            comment_bytes = b"line1\nbestmove 0,0\r\tend\x00tail"
+            raw_payload = bytearray()
+            raw_payload += struct.pack("<I", 2)
+            raw_payload += struct.pack("<H", 3) + bytes([0, 0, 0])
+            raw_payload += struct.pack("<H", 5 + len(meta_txt)) + bytes([0, 0, 0, 0, 0]) + meta_txt
+            raw_payload += struct.pack("<H", 5) + bytes([0, 15, 15, 7, 7])
+            raw_payload += struct.pack("<Hbhh", 5 + len(comment_bytes), -1, 12, (4 << 2) | 3) + comment_bytes
+            ctrl_db.write_bytes(bytes(raw_payload))
+            send("setoption name DatabaseReadonly value true")
+            send(f"setoption name DatabaseFile value {ctrl_db}")
+            send("position startpos moves 7,7")
+            send("dbquery")
+            ctrl_hit = receive(b"info string db hit ")
+            if b"\\nbestmove 0,0\\r\\tend\\0tail" not in ctrl_hit:
+                raise AssertionError(f"control characters in DB comment were not escaped cleanly: {ctrl_hit!r}")
+            send("isready")
+            if receive(b"readyok").strip() != b"readyok":
+                raise AssertionError("forged bestmove line leaked after sanitized dbquery")
+
+            # [T09] Bundled data/freestyle15.db must exist and pass Swap1 & P1-06 losing-move ordering checks.
             bundled_db = Path(__file__).resolve().parents[1] / "data" / "freestyle15.db"
-            if bundled_db.is_file():
-                send("setoption name DatabaseReadonly value true")
-                send(f"setoption name DatabaseFile value {bundled_db}")
-                send("dbinfo")
-                info_line = receive(b"info string db loaded ")
-                if b"records " not in info_line:
-                    raise AssertionError(f"unexpected bundled dbinfo: {info_line!r}")
-                send("position startpos")
-                send("dbquery")
-                empty_hit = receive(b"info string db hit ")
-                if b"label none" not in empty_hit:
-                    raise AssertionError(f"bundled DB empty board must be label none: {empty_hit!r}")
-                send("position startpos moves 2,11")
-                send("dbquery")
-                receive(b"info string db hit ")
-                send("position startpos moves 7,7 7,6 8,6")
-                send("dbquery")
-                receive(b"info string db hit ")
-                # Verify ply-1 `go swapable` uses bundled DB directly: center (7,7) -> instant swap; corner (0,0) -> refute.
-                send("position startpos moves 7,7")
-                send("go depth 4 swapable")
-                swap_reply = receive(b"bestmove ").strip()
-                if swap_reply != b"bestmove swap":
-                    raise AssertionError(f"bundled DB must instantly swap on (7,7), got {swap_reply!r}")
-                send("position startpos moves 0,0")
-                send("go depth 4 swapable")
-                keep_reply = receive(b"bestmove ").strip()
-                if keep_reply in (b"bestmove none", b"bestmove swap"):
-                    raise AssertionError(f"bundled DB must keep and refute corner (0,0), got {keep_reply!r}")
+            if not bundled_db.is_file():
+                raise AssertionError(f"bundled opening database missing: {bundled_db}")
+            send("setoption name DatabaseReadonly value true")
+            send(f"setoption name DatabaseFile value {bundled_db}")
+            send("dbinfo")
+            info_line = receive(b"info string db loaded ")
+            if b"records " not in info_line:
+                raise AssertionError(f"unexpected bundled dbinfo: {info_line!r}")
+            send("position startpos")
+            send("dbquery")
+            empty_hit = receive(b"info string db hit ")
+            if b"label none" not in empty_hit:
+                raise AssertionError(f"bundled DB empty board must be label none: {empty_hit!r}")
+            send("position startpos moves 2,11")
+            send("dbquery")
+            receive(b"info string db hit ")
+            send("position startpos moves 7,7 7,6 8,6")
+            send("dbquery")
+            receive(b"info string db hit ")
+            # Verify ply-1 `go swapable` uses bundled DB directly: center (7,7) -> instant swap; corner (0,0) -> refute.
+            send("position startpos moves 7,7")
+            send("go depth 4 swapable")
+            swap_reply = receive(b"bestmove ").strip()
+            if swap_reply != b"bestmove swap":
+                raise AssertionError(f"bundled DB must instantly swap on (7,7), got {swap_reply!r}")
+            send("position startpos moves 0,0")
+            send("go depth 4 swapable")
+            keep_reply = receive(b"bestmove ").strip()
+            if keep_reply in (b"bestmove none", b"bestmove swap"):
+                raise AssertionError(f"bundled DB must keep and refute corner (0,0), got {keep_reply!r}")
+            # [P1-06] Known LABEL_LOSE child (4,5) on `1,4 9,8 3,6` must not be chosen at nodes=1.
+            send("position startpos moves 1,4 9,8 3,6")
+            send("go nodes 1")
+            lose_guard_reply = receive(b"bestmove ").strip()
+            if lose_guard_reply == b"bestmove 4,5":
+                raise AssertionError("bundled DB must not promote known LABEL_LOSE move 4,5 ahead of unknown moves")
 
             send("quit")
-            if proc.wait() != 0:
+            if proc.wait(timeout=10) != 0:
                 raise AssertionError(f"engine exit {proc.returncode} in check_database_protocol")
         finally:
             if proc.poll() is None:

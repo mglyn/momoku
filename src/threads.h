@@ -43,7 +43,7 @@
 // the search is finished, it goes back to idle_loop() waiting for a new signal.
 class Thread {
 #ifndef MOMOKU_SINGLE_THREAD_INLINE
-	std::mutex mutex;
+	mutable std::mutex mutex;
 	std::condition_variable cv;
 #endif
 	size_t idx;
@@ -67,6 +67,7 @@ class Thread {
 	// appropriate specificity regarding search, from the point of view of an
 	// outside user, so renaming of this function is left for whenever that happens.
 	void wait_for_search_finished();
+	bool is_searching() const;
 	size_t id() const {
 		return idx;
 	}
@@ -126,6 +127,7 @@ class ThreadPool {
 	Thread* get_best_thread() const;
 	void start_searching();
 	void wait_for_search_finished() const;
+	bool is_searching() const;
 
 	std::atomic_bool stop, abortedSearch;
 

@@ -334,8 +334,11 @@ bool Engine::db_put(int gameSize, const std::vector<Square>& seq, const Database
 		pos.make_move(sq);
 	const Database::DBKey key = Database::construct_key(pos);
 	database->set(key, rec, Database::RECORD_MASK_ALL);
-	// Database cutoffs may already be cached in TT (and propagated to ancestors).
-	tt.clear();
+	// Invalidate TT once after any search, coalescing consecutive batch dbput edits.
+	if (ttDirtyForDb_) {
+		tt.clear();
+		ttDirtyForDb_ = false;
+	}
 	return true;
 }
 
@@ -351,8 +354,10 @@ bool Engine::db_del(int gameSize, const std::vector<Square>& seq, bool& existed,
 		pos.make_move(sq);
 	const Database::DBKey key = Database::construct_key(pos);
 	existed = database->del(key);
-	if (existed)
+	if (existed && ttDirtyForDb_) {
 		tt.clear();
+		ttDirtyForDb_ = false;
+	}
 	return true;
 }
 
@@ -430,6 +435,7 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 		pos.apply_candidate_expansion(dbMask);
 	}
 
+	ttDirtyForDb_ = true;
 	threads.start_thinking(pos, limits);
 }
 
@@ -441,11 +447,16 @@ void Engine::search_clear() {
 	wait_for_search_finished();
 
 	tt.clear();
+	ttDirtyForDb_ = false;
 	threads.clear();
 }
 
 void Engine::wait_for_search_finished() {
 	threads.main_thread()->wait_for_search_finished();
+}
+
+bool Engine::is_searching() const {
+	return threads.is_searching();
 }
 
 void Engine::set_on_update_no_moves(std::function<void(const InfoShort&)>&& f) {

@@ -2800,7 +2800,19 @@ def load_match_openings(
     )
 
 
-WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile")
+WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile", "DatabaseFile")
+DATABASE_OPTION_NAMES = frozenset(
+    {
+        "databasefile",
+        "databasereadonly",
+        "databasecompress",
+        "databasequeryply",
+        "databasebookmindepth",
+        "databasewriteply",
+        "databasewritemindepth",
+        "databasebackups",
+    }
+)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 GATE_MAX_MIN_PAIRS = 16
 MIN_OFFICIAL_BOOK_OPENINGS = 256
@@ -2832,6 +2844,44 @@ def _is_valid_sha256(val: Any) -> bool:
 def _is_internal_nnue_value(val: Any) -> bool:
     """Match C++ engine exact case-sensitive internal sentinels (src/nnue.cpp:30)."""
     return isinstance(val, str) and val.strip() in ("<internal>", "default")
+
+
+def _is_unloaded_database_value(val: Any) -> bool:
+    """Match C++ engine exact case-sensitive unloaded DB sentinels (src/engine.cpp:load_database)."""
+    return isinstance(val, str) and val.strip() in ("", "<none>", "none")
+
+
+def _is_false_uci_bool(val: Any) -> bool:
+    return isinstance(val, str) and val.strip().lower() in ("false", "0", "off")
+
+
+def _is_asset_option_unset(opt_name: str, val: Any) -> bool:
+    if val is None:
+        return True
+    s = str(val).strip()
+    if s == "":
+        return True
+    if opt_name == "DatabaseFile":
+        return _is_unloaded_database_value(s)
+    return _is_internal_nnue_value(s)
+
+
+def _validate_database_opts(
+    canonical: dict[str, tuple[str, str]],
+    context: str,
+    *,
+    forbid_database: bool,
+) -> list[str]:
+    errs: list[str] = []
+    db_entry = canonical.get("databasefile")
+    has_db = db_entry is not None and not _is_unloaded_database_value(db_entry[1])
+    ro_entry = canonical.get("databasereadonly")
+    writable = ro_entry is not None and _is_false_uci_bool(ro_entry[1])
+    if forbid_database and has_db:
+        errs.append(f"{context}: external DatabaseFile is forbidden in official PR gates")
+    if writable:
+        errs.append(f"{context}: DatabaseReadonly=false is forbidden during match evaluation")
+    return errs
 
 
 def _nnue_options_match_calibration(
@@ -2968,6 +3018,10 @@ def gate_configuration(
                 if str(exc) not in errors:
                     errors.append(str(exc))
                 break
+    for side_key, co in zip(("base_options", "cand_options"), canonical_opts):
+        for db_err in _validate_database_opts(co, side_key, forbid_database=True):
+            if db_err not in errors:
+                errors.append(db_err)
     if fixed_legacy:
         unsupported = report.get("base_supports_game_clock") is False
         if "base_supports_game_clock" not in report and legacy_base is not None:
@@ -3109,6 +3163,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         if str(opts.get("Threads", 1)) != "1":
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
+        side_canon = canonicalize_uci_options(opts, f"--{side}-opt")
+        db_errs = _validate_database_opts(side_canon, f"--{side}-opt", forbid_database=False)
+        if db_errs:
+            raise SystemExit("; ".join(db_errs))
     if mode == "clock":
         probe_clock_support(base_bin, base_opts)
         if cand_bin != base_bin or cand_opts != base_opts:
@@ -3178,8 +3236,10 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         for raw_key, value in opts.items():
             option = weight_option_lookup.get(str(raw_key).strip().lower())
-            if option and value is not None and str(value).strip() != "" and not _is_internal_nnue_value(str(value)):
+            if option and not _is_asset_option_unset(option, value):
                 asset = Path(str(value)).resolve()
+                if not asset.is_file():
+                    raise SystemExit(f"--{side}-opt {option} must reference an existing file: {asset}")
                 meta[f"{side}_{option}"] = str(asset)
                 meta[f"{side}_{option}_sha256"] = sha256_file(asset)
 
@@ -3662,12 +3722,18 @@ def audit_match_dir(
     top_pair_path = bool(meta.get("nnue_black")) or bool(meta.get("nnue_white"))
     top_pair_sha = bool(meta.get("nnue_black_sha256")) or bool(meta.get("nnue_white_sha256"))
     side_asset_keys_required: set[str] = set()
+    db_opt_errors: list[str] = []
     for side_name, side_opts in (("base", meta.get("base_options")), ("cand", meta.get("cand_options"))):
         if not isinstance(side_opts, dict):
             continue
+        try:
+            side_canon = canonicalize_uci_options(side_opts, f"{side_name}_options")
+            db_opt_errors.extend(_validate_database_opts(side_canon, f"{side_name}_options", forbid_database=False))
+        except ValueError as exc:
+            db_opt_errors.append(str(exc))
         for raw_k, raw_v in side_opts.items():
             opt_name = weight_opt_map.get(str(raw_k).strip().lower())
-            if not opt_name or raw_v is None or str(raw_v).strip() == "" or _is_internal_nnue_value(str(raw_v)):
+            if not opt_name or _is_asset_option_unset(opt_name, raw_v):
                 continue
             if opt_name == "NNUEFile":
                 if not top_nnue_path or str(raw_v) != str(meta.get("nnue")):
@@ -3686,7 +3752,7 @@ def audit_match_dir(
         required_id_keys.append(("nnue", "nnue_sha256"))
     if uses_pair_nnue:
         required_id_keys.extend([("nnue_black", "nnue_black_sha256"), ("nnue_white", "nnue_white_sha256")])
-    missing_identity: list[str] = []
+    missing_identity: list[str] = list(db_opt_errors)
     for err in validate_nnue_report_fields(meta, require_sha_if_path=ordered, context="match report"):
         missing_identity.append(err)
     if ordered:
@@ -4277,7 +4343,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     fixed_opts = parse_kv_options(args.fixed_opt or [])
     reject_rule_in_opts(fixed_opts, "SPSA --fixed-opt")
     fixed_canon = canonicalize_uci_options(fixed_opts, "SPSA --fixed-opt")
-    reserved_spsa = {"threads", "hash"} | {o.lower() for o in WEIGHT_ASSET_OPTIONS}
+    reserved_spsa = {"threads", "hash"} | {o.lower() for o in WEIGHT_ASSET_OPTIONS} | DATABASE_OPTION_NAMES
     for kl, (orig_k, _) in fixed_canon.items():
         if kl in reserved_spsa:
             raise ValueError(
@@ -5590,6 +5656,12 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             "nnue_sha256",
             "nnue_black_sha256",
             "nnue_white_sha256",
+            "base_EvalFile_sha256",
+            "cand_EvalFile_sha256",
+            "base_PolicyFile_sha256",
+            "cand_PolicyFile_sha256",
+            "base_DatabaseFile_sha256",
+            "cand_DatabaseFile_sha256",
             "base_options",
             "cand_options",
         ):

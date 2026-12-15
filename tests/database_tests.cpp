@@ -9,6 +9,7 @@
 #include "move.h"
 #include "position.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -26,12 +28,15 @@ void check(bool condition, const std::string& message) {
 		throw std::runtime_error(message);
 }
 
-std::filesystem::path temp_db_path(const std::string& suffix) {
-	const auto dir = std::filesystem::temp_directory_path() / "momoku_db_tests";
+std::filesystem::path unique_temp_dir(const std::string& prefix) {
+	static std::atomic<uint64_t> dirSeq{0};
+	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+	const uint64_t seq = dirSeq.fetch_add(1, std::memory_order_relaxed);
+	const auto dir = std::filesystem::temp_directory_path() /
+					 ("momoku_db_" + prefix + "_" + std::to_string(stamp) + "_" + std::to_string(seq));
 	std::error_code ec;
 	std::filesystem::create_directories(dir, ec);
-	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-	return dir / ("test_" + std::to_string(stamp) + "_" + suffix + ".db");
+	return dir;
 }
 
 Position make_pos(const std::vector<Square>& moves, Rule rule = Rule::Freestyle) {
@@ -125,10 +130,11 @@ void test_value_depth_and_overwrite_contracts() {
 }
 
 void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
+	const auto dir = unique_temp_dir("roundtrip");
+	std::error_code ec;
+
 	for (bool compress : {false, true}) {
-		const auto path = temp_db_path(compress ? "lz4" : "raw");
-		std::error_code ec;
-		std::filesystem::remove(path, ec);
+		const auto path = dir / (compress ? "lz4.db" : "raw.db");
 
 		Database::YXDBStorage writer;
 		std::string err;
@@ -144,19 +150,62 @@ void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
 		recB.set_depth_bound(6, BOUND_UPPER);
 		writer.set(Database::construct_key(pB), recB);
 
-		// Non-parity sideToMove key (pass-move slot serialization test).
-		Database::DBKey passKey;
-		passKey.rule = Database::Rule::FREESTYLE;
-		passKey.boardWidth = 15;
-		passKey.boardHeight = 15;
-		passKey.sideToMove = P1; // Normally P2 to move after 1 black stone
-		passKey.numBlackStones = 1;
-		passKey.numWhiteStones = 0;
-		passKey.stones = {{3, 4}};
-		Database::to_smallest_key(passKey);
-		Database::DBRecord recPass{Database::LABEL_DRAW, 0, 0, "pass-encoded"};
-		recPass.set_depth_bound(4, BOUND_EXACT);
-		writer.set(passKey, recPass);
+		// [P1-04 / T03] Bidirectional pass-move key roundtrips:
+		//   (a) White passed: Black=[(3,4)], White=[], STM=P1
+		//   (b) Black passed: Black=[], White=[(3,4)], STM=P1  (must NOT flip stone colors!)
+		//   (c) Unbalanced multi-pass: Black=[], White=[(2,2),(4,4)], STM=P2
+		//   (d) Unbalanced multi-pass: Black=[(1,1),(2,2),(3,3)], White=[], STM=P2
+		Database::DBKey whitePassKey;
+		whitePassKey.rule = Database::Rule::FREESTYLE;
+		whitePassKey.boardWidth = 15;
+		whitePassKey.boardHeight = 15;
+		whitePassKey.sideToMove = P1;
+		whitePassKey.numBlackStones = 1;
+		whitePassKey.numWhiteStones = 0;
+		whitePassKey.stones = {{3, 4}};
+		Database::to_smallest_key(whitePassKey);
+		Database::DBRecord recWhitePass{Database::LABEL_DRAW, 0, 0, "white-pass"};
+		recWhitePass.set_depth_bound(4, BOUND_EXACT);
+		writer.set(whitePassKey, recWhitePass);
+
+		Database::DBKey blackPassKey;
+		blackPassKey.rule = Database::Rule::FREESTYLE;
+		blackPassKey.boardWidth = 15;
+		blackPassKey.boardHeight = 15;
+		blackPassKey.sideToMove = P1;
+		blackPassKey.numBlackStones = 0;
+		blackPassKey.numWhiteStones = 1;
+		blackPassKey.stones = {{3, 4}};
+		Database::to_smallest_key(blackPassKey);
+		Database::DBRecord recBlackPass{Database::LABEL_NONE, -77, 0, "black-pass"};
+		recBlackPass.set_depth_bound(5, BOUND_EXACT);
+		writer.set(blackPassKey, recBlackPass);
+
+		Database::DBKey multiWhiteKey;
+		multiWhiteKey.rule = Database::Rule::FREESTYLE;
+		multiWhiteKey.boardWidth = 15;
+		multiWhiteKey.boardHeight = 15;
+		multiWhiteKey.sideToMove = P2;
+		multiWhiteKey.numBlackStones = 0;
+		multiWhiteKey.numWhiteStones = 2;
+		multiWhiteKey.stones = {{2, 2}, {4, 4}};
+		Database::to_smallest_key(multiWhiteKey);
+		Database::DBRecord recMultiWhite{Database::LABEL_NONE, 19, 0, "multi-white-pass"};
+		recMultiWhite.set_depth_bound(6, BOUND_EXACT);
+		writer.set(multiWhiteKey, recMultiWhite);
+
+		Database::DBKey multiBlackKey;
+		multiBlackKey.rule = Database::Rule::FREESTYLE;
+		multiBlackKey.boardWidth = 15;
+		multiBlackKey.boardHeight = 15;
+		multiBlackKey.sideToMove = P2;
+		multiBlackKey.numBlackStones = 3;
+		multiBlackKey.numWhiteStones = 0;
+		multiBlackKey.stones = {{1, 1}, {2, 2}, {3, 3}};
+		Database::to_smallest_key(multiBlackKey);
+		Database::DBRecord recMultiBlack{Database::LABEL_NONE, 23, 0, "multi-black-pass"};
+		recMultiBlack.set_depth_bound(7, BOUND_EXACT);
+		writer.set(multiBlackKey, recMultiBlack);
 
 		// Null placeholder record.
 		const Position pNull = make_pos({Square(7, 7)});
@@ -177,7 +226,7 @@ void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
 		// Reload with a fresh storage instance (auto-detecting LZ4 vs raw).
 		Database::YXDBStorage reader;
 		check(reader.open(path, !compress, 0, false, err), "reload failed: " + err);
-		check(reader.size() == 4, "reloaded DB must have exactly 4 records");
+		check(reader.size() == 7, "reloaded DB must have exactly 7 records");
 
 		Database::DBRecord out;
 		// Query via rotated/mirrored D4 equivalent of pA!
@@ -194,20 +243,68 @@ void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
 			  "pB record fields mismatch after round-trip");
 
 		out = {};
-		check(reader.get(passKey, out), "failed to query pass-encoded key");
-		check(Database::label_equals(out.label, Database::LABEL_DRAW) && out.text == "pass-encoded",
-			  "pass-encoded key record mismatch");
+		check(reader.get(whitePassKey, out), "failed to query white-pass key");
+		check(Database::label_equals(out.label, Database::LABEL_DRAW) && out.text == "white-pass",
+			  "white-pass key record mismatch");
+
+		out = {};
+		check(reader.get(blackPassKey, out), "failed to query black-pass key (color must not flip on save)");
+		check(out.label == Database::LABEL_NONE && out.value == -77 && out.text == "black-pass",
+			  "black-pass key record mismatch");
+
+		out = {};
+		check(reader.get(multiWhiteKey, out) && out.value == 19 && out.text == "multi-white-pass",
+			  "multi-white-pass key record mismatch");
+
+		out = {};
+		check(reader.get(multiBlackKey, out) && out.value == 23 && out.text == "multi-black-pass",
+			  "multi-black-pass key record mismatch");
 
 		out = {};
 		check(reader.get(Database::construct_key(pNull), out), "failed to query null placeholder");
 		check(out.is_null(), "null placeholder must round-trip as LABEL_NULL");
 
-		std::filesystem::remove(path, ec);
-		std::filesystem::remove(bak1, ec);
+		// [P2-02] Strict mode must reject trailing garbage bytes after declared records / LZ4 frame.
+		const auto trailingPath = dir / (compress ? "trailing_lz4.db" : "trailing_raw.db");
+		std::filesystem::copy_file(path, trailingPath, std::filesystem::copy_options::overwrite_existing, ec);
+		{
+			std::ofstream app(trailingPath, std::ios::binary | std::ios::app);
+			const char extra[4] = {0x01, 0x02, 0x03, 0x04};
+			app.write(extra, sizeof(extra));
+		}
+		Database::YXDBStorage trailingReader;
+		check(!trailingReader.open(trailingPath, compress, 0, false, err) && !err.empty(),
+			  "strict open must reject trailing data after " + std::string(compress ? "LZ4" : "raw") + " YXDB");
+	}
+
+	// [P2-02] Raw DB whose header declares fewer records than present must fail strict open.
+	{
+		const auto shortCountPath = dir / "short_count.db";
+		Database::YXDBStorage w;
+		std::string err;
+		check(w.open(shortCountPath, false, 0, false, err), "open short_count failed");
+		Database::DBRecord r{Database::LABEL_NONE, 10, 0, ""};
+		r.set_depth_bound(4, BOUND_EXACT);
+		w.set(Database::construct_key(make_pos({Square(7, 7)})), r);
+		w.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), r);
+		check(w.flush(err), "flush short_count failed");
+		// Decrement the 4-byte record count header by 1 so the last record becomes trailing data.
+		{
+			std::fstream f(shortCountPath, std::ios::in | std::ios::out | std::ios::binary);
+			uint32_t cnt = 0;
+			f.read(reinterpret_cast<char*>(&cnt), sizeof(cnt));
+			check(cnt == 3, "expected 3 records (metadata + 2)");
+			cnt -= 1;
+			f.seekp(0);
+			f.write(reinterpret_cast<const char*>(&cnt), sizeof(cnt));
+		}
+		Database::YXDBStorage strictReader;
+		check(!strictReader.open(shortCountPath, false, 0, false, err) && !err.empty(),
+			  "strict open must reject raw DB with under-declared record count");
 	}
 
 	// Corrupted / truncated file must fail cleanly instead of crashing.
-	const auto badPath = temp_db_path("corrupt");
+	const auto badPath = dir / "corrupt.db";
 	{
 		std::ofstream f(badPath, std::ios::binary | std::ios::trunc);
 		const char junk[6] = {0x04, 0x22, 0x4D, 0x18, 0x7F, 0x7F}; // LZ4 magic + garbage
@@ -217,43 +314,63 @@ void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
 	std::string err;
 	check(!badReader.open(badPath, true, 0, false, err) && !err.empty(),
 		  "corrupted LZ4 database must fail with an error message");
-	std::error_code ec;
-	std::filesystem::remove(badPath, ec);
+
+	std::filesystem::remove_all(dir, ec);
 }
 
 void test_engine_search_integration_and_autorecord() {
-	const auto path = temp_db_path("engine");
+	const auto dir = unique_temp_dir("engine");
+	const auto path = dir / "engine.db";
 	std::error_code ec;
-	std::filesystem::remove(path, ec);
 
 	Engine engine(16ULL * 1024ULL * 1024ULL);
 	std::vector<RootMove> lastResult;
+	InfoFull lastFull{};
 	engine.set_on_update_no_moves([](const InfoShort&) {});
-	engine.set_on_update_full([](const InfoFull&) {});
+	engine.set_on_update_full([&](const InfoFull& info) { lastFull = info; });
 	engine.set_on_iter([](const InfoIteration&) {});
 	engine.set_on_bestmove([&](const std::vector<RootMove>& rms) { lastResult = rms; });
 
 	std::string err;
 	check(engine.load_database(path, err), "load_database failed: " + err);
 
-	// 1. LABEL_FORCEMOVE must return immediately at root without searching.
+	// 1. [P1-05 / T04] Competing LABEL_FORCEMOVE children: child value is opponent's perspective, so
+	//    root must pick the move with the LOWER child value (higher root-perspective value), and report
+	//    the negated root score (and mate distance adjusted by ply=1).
 	const std::vector<Square> baseSeq{Square(7, 7), Square(8, 8)};
-	const Square forcedSq(2, 2); // Unusual corner move that normal search would never pick
-	Database::DBRecord forceRec{Database::LABEL_FORCEMOVE, 123, 0, "forced corner"};
-	forceRec.set_depth_bound(5, BOUND_EXACT);
-	std::vector<Square> forcedChild = baseSeq;
-	forcedChild.push_back(forcedSq);
-	check(engine.db_put(RULE_BOARD_SIZE, forcedChild, forceRec, err), "db_put forced failed: " + err);
+	const Square forcedGoodSq(2, 2); // child value = -500 => root value = +500
+	const Square forcedBadSq(2, 3);	 // child value = +500 => root value = -500
+	Database::DBRecord forceGood{Database::LABEL_FORCEMOVE, -500, 0, "good forced"};
+	forceGood.set_depth_bound(5, BOUND_EXACT);
+	Database::DBRecord forceBad{Database::LABEL_FORCEMOVE, 500, 0, "bad forced"};
+	forceBad.set_depth_bound(5, BOUND_EXACT);
+	std::vector<Square> forcedGoodChild = baseSeq;
+	forcedGoodChild.push_back(forcedGoodSq);
+	std::vector<Square> forcedBadChild = baseSeq;
+	forcedBadChild.push_back(forcedBadSq);
+	check(engine.db_put(RULE_BOARD_SIZE, forcedGoodChild, forceGood, err), "db_put forcedGood failed: " + err);
+	check(engine.db_put(RULE_BOARD_SIZE, forcedBadChild, forceBad, err), "db_put forcedBad failed: " + err);
 
 	engine.set_options("depth_limit", 4);
 	engine.go(RULE_BOARD_SIZE, baseSeq);
 	engine.wait_for_search_finished();
-	check(!lastResult.empty() && lastResult.front().pv.front() == forcedSq,
-		  "LABEL_FORCEMOVE child must be selected immediately at root");
+	check(!lastResult.empty() && lastResult.front().pv.front() == forcedGoodSq && lastResult.front().score == 500 &&
+			  lastFull.score == 500,
+		  "LABEL_FORCEMOVE must pick highest root-perspective move (child -500 -> root +500)");
 
-	// Remove forced move, verify LABEL_BLOCKMOVE prevents selecting the otherwise natural reply.
+	// Also verify mate distance adjustment for LABEL_FORCEMOVE (child DB mated-in-10 -> root mate_in(11)).
+	Database::DBRecord forceMate{Database::LABEL_FORCEMOVE, -29990, 0, "forced mate"};
+	forceMate.set_depth_bound(6, BOUND_EXACT);
+	check(engine.db_put(RULE_BOARD_SIZE, forcedGoodChild, forceMate, err), "db_put forceMate failed");
+	engine.go(RULE_BOARD_SIZE, baseSeq);
+	engine.wait_for_search_finished();
+	check(!lastResult.empty() && lastResult.front().pv.front() == forcedGoodSq &&
+			  lastResult.front().score == mate_in(11),
+		  "LABEL_FORCEMOVE mate distance must adjust by ply=1 from child");
+
 	bool existed = false;
-	check(engine.db_del(RULE_BOARD_SIZE, forcedChild, existed, err) && existed, "db_del forced failed");
+	check(engine.db_del(RULE_BOARD_SIZE, forcedGoodChild, existed, err) && existed, "db_del forcedGood failed");
+	check(engine.db_del(RULE_BOARD_SIZE, forcedBadChild, existed, err) && existed, "db_del forcedBad failed");
 
 	// First see what normal search picks at depth 4 from baseSeq.
 	engine.go(RULE_BOARD_SIZE, baseSeq);
@@ -261,7 +378,7 @@ void test_engine_search_integration_and_autorecord() {
 	check(!lastResult.empty() && lastResult.front().pv.front() != Square::NONE, "normal search returned no move");
 	const Square naturalMove = lastResult.front().pv.front();
 
-	// Now block `naturalMove` in DB and verify search avoids it.
+	// Block `naturalMove` in DB and verify search avoids it.
 	std::vector<Square> blockedChild = baseSeq;
 	blockedChild.push_back(naturalMove);
 	Database::DBRecord blockRec{Database::LABEL_BLOCKMOVE, 0, 0, ""};
@@ -274,7 +391,10 @@ void test_engine_search_integration_and_autorecord() {
 		  "LABEL_BLOCKMOVE child must be excluded from root selection");
 	check(engine.db_del(RULE_BOARD_SIZE, blockedChild, existed, err) && existed, "db_del block failed");
 
-	// 2. Enable auto-recording (DatabaseReadonly = 0) and verify root search writes to DB and flushes.
+	// 2. [P1-07] Auto-recording must upgrade an existing LABEL_NULL placeholder to LABEL_NONE so
+	//    value/depth/bound survive flush and reload!
+	Database::DBRecord nullPlaceholder{Database::LABEL_NULL, 0, 0, ""};
+	check(engine.db_put(RULE_BOARD_SIZE, baseSeq, nullPlaceholder, err), "db_put nullPlaceholder failed");
 	check(engine.set_options("DatabaseReadonly", 0), "set DatabaseReadonly=0 failed");
 	check(engine.set_options("DatabaseWriteMinDepth", 4), "set DatabaseWriteMinDepth=4 failed");
 	check(engine.set_options("DatabaseWritePly", 2), "set DatabaseWritePly=2 failed");
@@ -285,11 +405,20 @@ void test_engine_search_integration_and_autorecord() {
 
 	Database::DBRecord recorded;
 	check(engine.db_query(RULE_BOARD_SIZE, baseSeq, recorded), "auto-record must write searched root position to DB");
-	check(recorded.depth() >= 2, "auto-recorded root must store positive full-ply depth");
+	check(!recorded.is_null() && recorded.depth() >= 2,
+		  "auto-record must upgrade LABEL_NULL placeholder to a non-null record with positive depth");
 	check(engine.save_database(err), "save_database failed: " + err);
 	check(std::filesystem::exists(path), "saved DB file must exist on disk");
+	// Reload from disk to confirm upgraded LABEL_NULL persisted (not stripped to 0-byte null record).
+	Database::YXDBStorage reloadAuto;
+	check(reloadAuto.open(path, true, 0, false, err), "reload auto-recorded DB failed: " + err);
+	Database::DBRecord reloadedAutoRec;
+	check(reloadAuto.get(Database::construct_key(make_pos(baseSeq)), reloadedAutoRec) && !reloadedAutoRec.is_null() &&
+			  reloadedAutoRec.depth() >= 2,
+		  "upgraded LABEL_NULL record must survive flush and reload with non-null label and depth");
 
-	// 3. Verify max_stones() tracking, versioned DBClient cache invalidation, and DatabaseBookMinDepth instant book.
+	// 3. [T01] Versioned DBClient cache invalidation: warm cache BEFORE db_del, then delete,
+	//    then re-query with the SAME DBClient instance and confirm immediate miss!
 	const std::vector<Square> bookRoot{Square(7, 7), Square(8, 8)};
 	const Square bookSq(3, 3);
 	std::vector<Square> bookChild = bookRoot;
@@ -313,12 +442,15 @@ void test_engine_search_integration_and_autorecord() {
 		  "DatabaseBookMinDepth must return verified deep exact book child immediately");
 	check(engine.set_options("DatabaseBookMinDepth", 0), "restore DatabaseBookMinDepth=0 failed");
 
-	// Versioned cache invalidation: delete bookChild and confirm DBClient immediately observes miss.
-	check(engine.db_del(RULE_BOARD_SIZE, bookChild, existed, err) && existed, "db_del bookChild failed");
+	// Warm client cache on BOTH bookRoot and bookChild before deleting bookChild.
 	Database::DBClient client(const_cast<Database::YXDBStorage*>(engine.get_database()));
 	Database::DBRecord probed;
-	check(client.query(make_pos(bookRoot), probed), "DBClient must hit bookRoot");
-	check(!client.query(make_pos(bookChild), probed), "DBClient must observe deleted bookChild as miss");
+	check(client.query(make_pos(bookRoot), probed), "DBClient must hit bookRoot before del");
+	check(client.query(make_pos(bookChild), probed) && probed.value == -100, "DBClient must hit bookChild before del");
+	check(engine.db_del(RULE_BOARD_SIZE, bookChild, existed, err) && existed, "db_del bookChild failed");
+	check(client.query(make_pos(bookRoot), probed), "DBClient must still hit bookRoot after del");
+	check(!client.query(make_pos(bookChild), probed),
+		  "warmed DBClient cache must immediately observe deleted bookChild as miss");
 
 	// 4. Verify Engine::db_query_children preserves record text, and immediate T5 wins override LABEL_FORCEMOVE.
 	Database::DBRecord textChild{Database::LABEL_NONE, 12, 0, "kept comment"};
@@ -332,13 +464,11 @@ void test_engine_search_integration_and_autorecord() {
 	}
 	check(sawText, "Engine::db_query_children must preserve record text");
 
-	// Black has 4-in-a-row at (7,7)-(10,7), so (11,7) or (6,7) is an immediate five; a stale LABEL_FORCEMOVE
-	// at (0,0) must NOT override the immediate five.
 	const std::vector<Square> fourSeq{Square(7, 7), Square(7, 8), Square(8, 7),	 Square(8, 8),
 									  Square(9, 7), Square(9, 8), Square(10, 7), Square(10, 8)};
 	std::vector<Square> badForce = fourSeq;
 	badForce.emplace_back(0, 0);
-	Database::DBRecord staleForce{Database::LABEL_FORCEMOVE, 500, 0, ""};
+	Database::DBRecord staleForce{Database::LABEL_FORCEMOVE, -500, 0, ""};
 	staleForce.set_depth_bound(20, BOUND_EXACT);
 	check(engine.db_put(RULE_BOARD_SIZE, badForce, staleForce, err), "db_put staleForce failed");
 	engine.search_clear();
@@ -349,8 +479,7 @@ void test_engine_search_integration_and_autorecord() {
 			  (lastResult.front().pv.front() == Square(11, 7) || lastResult.front().pv.front() == Square(6, 7)),
 		  "immediate 5-in-a-row win must override stale LABEL_FORCEMOVE");
 
-	// 5. Verify DBKey::operator< distinguishes pass-move keys with equal stones vector & total count but different
-	// numBlackStones.
+	// 5. Verify DBKey::operator< distinguishes pass-move keys with equal stones vector & total count.
 	Database::DBKey k2b0w;
 	k2b0w.sideToMove = P1;
 	k2b0w.numBlackStones = 2;
@@ -361,33 +490,33 @@ void test_engine_search_integration_and_autorecord() {
 	k1b1w.numWhiteStones = 1;
 	check((k1b1w < k2b0w) && !(k2b0w < k1b1w), "DBKey::operator< must distinguish differing numBlackStones");
 
-	// 6. Verify distant DB child (outside local candidate box around corner (0,0)) is expanded into root candidates
-	// even when Swap1=false and DatabaseBookMinDepth=0.
-	const std::vector<Square> cornerSeq{Square(0, 0)};
-	const std::vector<Square> cornerWinChild{Square(0, 0), Square(7, 7)};
-	Database::DBRecord cornerWinRec{Database::LABEL_WIN, -29980, 0, ""};
-	cornerWinRec.set_depth_bound(12, BOUND_EXACT);
-	check(engine.db_put(RULE_BOARD_SIZE, cornerWinChild, cornerWinRec, err), "db_put cornerWinChild failed");
+	// 6. [T02] Verify distant DB child expansion genuinely works on a non-border root (where
+	//    Opening::expandBorderCandidates does nothing) AND with LABEL_NONE (so dbWinMove promotion
+	//    cannot mask expansion failure!). Put a deep exact -5000 (our +5000) LABEL_NONE record at (0,0)
+	//    after center (7,7); without DB expansion, (0,0) is outside CAND_RANGE=2 and would never be searched.
+	const std::vector<Square> centerSeq{Square(7, 7)};
+	const std::vector<Square> farCornerChild{Square(7, 7), Square(0, 0)};
+	Database::DBRecord farStrongRec{Database::LABEL_NONE, -5000, 0, "far-corner"};
+	farStrongRec.set_depth_bound(20, BOUND_EXACT);
+	check(engine.db_put(RULE_BOARD_SIZE, farCornerChild, farStrongRec, err), "db_put farCornerChild failed");
 	engine.search_clear();
 	engine.set_options("DatabaseBookMinDepth", 0);
 	engine.set_options("depth_limit", 4);
-	engine.go(RULE_BOARD_SIZE, cornerSeq);
+	engine.go(RULE_BOARD_SIZE, centerSeq);
 	engine.wait_for_search_finished();
-	check(!lastResult.empty() && lastResult.front().pv.front() == Square(7, 7),
-		  "distant DB child (7,7) against corner (0,0) must be expanded into root search");
+	check(!lastResult.empty() && lastResult.front().pv.front() == Square(0, 0),
+		  "distant LABEL_NONE DB child (0,0) from center (7,7) must be expanded into root search");
 
 	check(engine.close_database(err), "close_database failed: " + err);
 	check(!engine.has_database(), "database must be detached after close_database");
-	std::filesystem::remove(path, ec);
+	std::filesystem::remove_all(dir, ec);
 }
 
 void test_pr45_review_regressions() {
 	std::error_code ec;
-	const auto dir = std::filesystem::temp_directory_path() / "momoku_db_pr45_tests";
-	std::filesystem::remove_all(dir, ec);
-	std::filesystem::create_directories(dir, ec);
+	const auto dir = unique_temp_dir("pr45_reg");
 
-	// 1. [P1 #1] Multi-dot filename backup must not overwrite sibling `team.db`.
+	// 1. Multi-dot filename backup must not overwrite sibling `team.db`.
 	{
 		const auto teamDb = dir / "team.db";
 		const auto multiDotDb = dir / "team.openings.db";
@@ -419,7 +548,8 @@ void test_pr45_review_regressions() {
 			  "sibling team.db was clobbered by multi-dot backup");
 	}
 
-	// 2. [P1 #2 & #3] Same-path reload keeps uncommitted writes; failed flush keeps current DB intact for retry.
+	// 2. [P2-01] Same-path reload keeps uncommitted writes; failed atomic replace (directory at target)
+	//    keeps current DB intact for retry and cleans up unique temp file.
 	{
 		const auto dbA = dir / "reload_a.db";
 		const auto dbB = dir / "reload_b.db";
@@ -442,11 +572,8 @@ void test_pr45_review_regressions() {
 		check(engine.db_query(RULE_BOARD_SIZE, {Square(7, 7)}, out) && out.value == 123,
 			  "same-path reload lost uncommitted in-memory record");
 
-		// Block temporary file creation by creating a directory at dbA.tmp; switching and closing must fail
-		// without destroying dbA or losing its pending edit.
-		auto blockingTmp = dbA;
-		blockingTmp += ".tmp";
-		std::filesystem::create_directory(blockingTmp, ec);
+		// Block atomic replacement by placing a directory at dbA itself (which does not exist on disk yet).
+		std::filesystem::create_directory(dbA, ec);
 		check(!engine.load_database(dbB, err) && !err.empty(), "switch must fail when old DB flush fails");
 		check(engine.has_database() && engine.get_database()->is_dirty(), "old DB must remain attached and dirty");
 		check(!engine.close_database(err) && !err.empty(), "close must fail when dirty DB flush fails");
@@ -454,13 +581,82 @@ void test_pr45_review_regressions() {
 			  "failed close must retain old DB and pending records");
 
 		// Unblock and verify retry succeeds.
-		std::filesystem::remove(blockingTmp, ec);
+		std::filesystem::remove(dbA, ec);
 		check(engine.save_database(err), "retry save_database failed: " + err);
 		check(engine.close_database(err), "close_database after retry failed: " + err);
 	}
 
-	// 3. [P1 #5, #6, #7, P2 #1, #2] Blocked sentinel, PV W/L clamping, TT invalidation, dbWinMove PV, multi-thread
-	// block.
+	// 3. [P1-02 & P1-03] DBClient cross-D4 cache invalidation and concurrent multi-thread consistency.
+	{
+		const auto cachePath = dir / "d4_cache.db";
+		Database::YXDBStorage storage;
+		std::string err;
+		check(storage.open(cachePath, true, 0, false, err), "open d4_cache.db failed");
+
+		// Same DBClient queries A=(7,7)(7,6), writes updated value via D4-symmetric B=(7,7)(8,7),
+		// then re-queries A — must immediately see updated value!
+		const Position posA = make_pos({Square(7, 7), Square(7, 6)});
+		const Position posB = make_pos({Square(7, 7), Square(8, 7)});
+		check(posA.key() != posB.key(), "posA and posB must have distinct Zobrist keys");
+		check(Database::construct_key(posA) == Database::construct_key(posB),
+			  "posA and posB must share canonical DBKey");
+
+		Database::DBRecord recOld{Database::LABEL_NONE, 10, 0, ""};
+		recOld.set_depth_bound(5, BOUND_EXACT);
+		storage.set(Database::construct_key(posA), recOld);
+
+		Database::DBClient client(&storage);
+		Database::DBRecord q1;
+		check(client.query(posA, q1) && q1.value == 10, "initial query on posA must hit value 10");
+
+		Database::DBRecord recNew{Database::LABEL_NONE, 250, 0, ""};
+		recNew.set_depth_bound(12, BOUND_EXACT);
+		check(client.save(posB, recNew, Database::OverwriteRule::Always), "save via posB failed");
+
+		Database::DBRecord q2;
+		check(client.query(posA, q2) && q2.value == 250 && q2.depth() == 12,
+			  "re-query on D4-symmetric posA must observe new value 250 instead of stale cache");
+
+		// Concurrent writers sharing storage: final query on every client must see the latest committed value.
+		std::atomic<bool> startFlag{false};
+		Database::DBClient clientA(&storage);
+		Database::DBClient clientB(&storage);
+		std::thread tA([&]() {
+			while (!startFlag.load(std::memory_order_acquire)) {
+			}
+			for (int i = 1; i <= 40; ++i) {
+				Database::DBRecord r{Database::LABEL_NONE, static_cast<Database::DBValue>(i), 0, ""};
+				r.set_depth_bound(10 + i, BOUND_EXACT);
+				clientA.save(posA, r, Database::OverwriteRule::BetterValueDepthBound);
+				Database::DBRecord tmp;
+				clientA.query(posB, tmp);
+			}
+		});
+		std::thread tB([&]() {
+			while (!startFlag.load(std::memory_order_acquire)) {
+			}
+			for (int i = 1; i <= 40; ++i) {
+				Database::DBRecord r{Database::LABEL_NONE, static_cast<Database::DBValue>(100 + i), 0, ""};
+				r.set_depth_bound(10 + i, BOUND_EXACT);
+				clientB.save(posB, r, Database::OverwriteRule::BetterValueDepthBound);
+				Database::DBRecord tmp;
+				clientB.query(posA, tmp);
+			}
+		});
+		startFlag.store(true, std::memory_order_release);
+		tA.join();
+		tB.join();
+
+		Database::DBRecord truth, fromA, fromB;
+		check(storage.get(Database::construct_key(posA), truth), "storage truth missing");
+		check(clientA.query(posA, fromA) && fromA.value == truth.value && fromA.depth() == truth.depth(),
+			  "clientA returned stale record after concurrent writes");
+		check(clientB.query(posB, fromB) && fromB.value == truth.value && fromB.depth() == truth.depth(),
+			  "clientB returned stale record after concurrent writes");
+	}
+
+	// 4. [P1-06, P2-05 / T05] Blocked sentinel (recursive & root), PV/IIR W/L clamping, TT invalidation,
+	//    LABEL_LOSE ordering behind unknown moves, dbWinMove PV, multi-thread block.
 	{
 		const auto dbPath = dir / "search_reg.db";
 		Engine engine(16ULL * 1024ULL * 1024ULL);
@@ -479,7 +675,7 @@ void test_pr45_review_regressions() {
 		check(engine.set_options("DatabaseReadonly", 0), "set readonly=0 failed");
 		check(engine.load_database(dbPath, err), "load search_reg.db failed");
 
-		// [P1 #7] dbput / dbdel must invalidate TT immediately without ucinewgame.
+		// dbput / dbdel must invalidate TT immediately without ucinewgame (even with TT-clear coalescing!).
 		Database::DBRecord drawRec{Database::LABEL_DRAW, 0, 0, ""};
 		drawRec.set_depth_bound(10, BOUND_EXACT);
 		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawRec, err), "db_put draw on 7,7 failed");
@@ -490,18 +686,29 @@ void test_pr45_review_regressions() {
 
 		bool existed = false;
 		check(engine.db_del(RULE_BOARD_SIZE, {Square(7, 7)}, existed, err) && existed, "db_del 7,7 failed");
-		// Immediately re-search WITHOUT search_clear(): TT must have been invalidated.
 		engine.go(RULE_BOARD_SIZE, {});
 		engine.wait_for_search_finished();
 		check(!lastResult.empty() && lastResult.front().score != VALUE_DRAW,
 			  "search after db_del must not return stale TT draw score");
 
-		// [P1 #5] Blocking every child of (7,7) must return bestmove none and NOT write fake mate to (7,7).
+		// [P2-05 / T05] Recursive VALUE_BLOCKED: empty board has single root move (7,7), and EVERY reply
+		// in cands77 (root wide range, a superset of interior MovePicker range) is marked LABEL_BLOCKMOVE.
+		// At depth 6 (deep enough for ply 1 after IIRReduction=2), root receives recursive VALUE_BLOCKED
+		// and synchronizes VALUE_DRAW into RootMove & PV info cleanly.
 		const Position p77 = make_pos({Square(7, 7)});
 		const auto cands77 = genRootMove(p77);
 		Database::DBRecord blockRec{Database::LABEL_BLOCKMOVE, 0, 0, ""};
 		for (Square sq : cands77)
 			check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, err), "db_put block child failed");
+		engine.set_options("DatabaseReadonly", 1);
+		engine.set_options("depth_limit", 6);
+		engine.go(RULE_BOARD_SIZE, {});
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().score == VALUE_DRAW && lastFull.score == VALUE_DRAW,
+			  "recursive all-blocked subtree must synchronize VALUE_DRAW into RootMove and PV info");
+
+		// Direct all-blocked root at (7,7) must return bestmove none with VALUE_DRAW and never write fake mate.
+		engine.set_options("DatabaseReadonly", 0);
 		engine.set_options("DatabaseWritePly", 2);
 		engine.set_options("DatabaseWriteMinDepth", 4);
 		engine.set_options("depth_limit", 6);
@@ -515,21 +722,42 @@ void test_pr45_review_regressions() {
 				  !Database::label_equals(parentAfterBlock.label, Database::LABEL_WIN),
 			  "all-blocked root must never write fake LABEL_WIN to parent");
 
-		// [P1 #6] Marking every child of (7,7) as LABEL_LOSE (0 / exact) must enforce a losing root score at PV end.
+		// [P1-06] Depth-1 (IIR -> qsearch) and depth-6 PV search must BOTH clamp against child LABEL_LOSE bounds.
 		check(engine.set_options("DatabaseReadonly", 1), "set readonly=1 failed");
-		Database::DBRecord loseRec{Database::LABEL_LOSE, 0, 0, ""};
+		Database::DBRecord loseRec{Database::LABEL_LOSE, 29973, 0, ""};
 		loseRec.set_depth_bound(1, BOUND_EXACT);
 		for (Square sq : cands77)
 			check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, loseRec, err), "db_put lose child failed");
+		engine.set_options("depth_limit", 1);
+		engine.go(RULE_BOARD_SIZE, {Square(7, 7)});
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && is_loss(lastResult.front().score),
+			  "depth-1 IIR/qsearch path must still enforce child LABEL_LOSE clamp");
 		engine.set_options("depth_limit", 6);
 		engine.go(RULE_BOARD_SIZE, {Square(7, 7)});
 		engine.wait_for_search_finished();
 		check(!lastResult.empty() && is_loss(lastResult.front().score),
-			  "PV search must clamp against child LABEL_LOSE bounds");
+			  "depth-6 PV search must clamp against child LABEL_LOSE bounds");
 		for (Square sq : cands77)
 			engine.db_del(RULE_BOARD_SIZE, {Square(7, 7), sq}, existed, err);
 
-		// [P2 #1] Promoting dbWinMove in single-thread search must emit a matching final PV update.
+		// [P1-06] A single LABEL_LOSE child must be sorted AFTER unknown moves, never promoted to first move!
+		const std::vector<Square> losingSeq{Square(1, 4), Square(9, 8), Square(3, 6)};
+		std::vector<Square> losingChild = losingSeq;
+		losingChild.emplace_back(4, 5);
+		Database::DBRecord loseSingle{Database::LABEL_LOSE, 29973, 0, ""};
+		loseSingle.set_depth_bound(28, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, losingChild, loseSingle, err), "db_put loseSingle failed");
+		engine.set_options("depth_limit", 0);
+		engine.set_options("nodes_limit", 1);
+		engine.go(RULE_BOARD_SIZE, losingSeq);
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().pv.front() != Square(4, 5),
+			  "LABEL_LOSE child (4,5) must be sorted behind unknown moves and never chosen at nodes=1");
+		engine.set_options("nodes_limit", 0);
+		engine.db_del(RULE_BOARD_SIZE, losingChild, existed, err);
+
+		// Promoting dbWinMove in single-thread search must emit a matching final PV update.
 		const std::vector<Square> seq2{Square(7, 7), Square(8, 8)};
 		Database::DBRecord winChild{Database::LABEL_WIN, -29990, 0, ""};
 		winChild.set_depth_bound(10, BOUND_EXACT);
@@ -545,7 +773,7 @@ void test_pr45_review_regressions() {
 			  "final info PV must match promoted dbWinMove 2,2 and winning score");
 		engine.db_del(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, existed, err);
 
-		// [P2 #2] Multi-thread search must sync root LABEL_BLOCKMOVE across all worker threads.
+		// Multi-thread search must sync root LABEL_BLOCKMOVE across all worker threads.
 		check(engine.set_options("Threads", 2), "set Threads=2 failed");
 		engine.set_options("depth_limit", 4);
 		engine.go(RULE_BOARD_SIZE, seq2);
@@ -559,7 +787,7 @@ void test_pr45_review_regressions() {
 			  "Threads=2 must exclude LABEL_BLOCKMOVE root candidate on all workers");
 		check(engine.set_options("Threads", 1), "restore Threads=1 failed");
 
-		// [P2 #5] Over-long comment (> 65530 bytes) must be rejected cleanly.
+		// Over-long comment (> 65530 bytes) must be rejected cleanly.
 		Database::DBRecord tooLong{Database::LABEL_NONE, 10, 0, std::string(Database::DB_MAX_TEXT_BYTES + 1, 'a')};
 		tooLong.set_depth_bound(4, BOUND_EXACT);
 		check(!engine.db_put(RULE_BOARD_SIZE, seq2, tooLong, err) && !err.empty(),
@@ -568,15 +796,14 @@ void test_pr45_review_regressions() {
 		check(engine.close_database(err), "close search_reg.db failed");
 	}
 
-	// 4. [P1 #8, P2 #3, P2 #4, P2 #6, OverwriteRule] Legacy GBK->UTF-8, truncated header, null+text, streaming LZ4.
+	// 5. Legacy GBK->UTF-8, truncated header, null+text, streaming LZ4, OverwriteRule, safe format_label.
 	{
-		// [P1 #8] Craft a legacy raw YXDB without charset="UTF-8" containing GBK bytes for "测试" (b2 e2 ca d4).
 		const auto legacyPath = dir / "legacy_gbk.db";
 		{
 			std::ofstream f(legacyPath, std::ios::binary | std::ios::trunc);
 			const uint32_t numRecs = 1;
 			f.write(reinterpret_cast<const char*>(&numRecs), sizeof(numRecs));
-			const uint16_t keyLen = 5; // rule + w + h + (7,7)
+			const uint16_t keyLen = 5;
 			const int8_t keyData[5] = {0, 15, 15, 7, 7};
 			f.write(reinterpret_cast<const char*>(&keyLen), sizeof(keyLen));
 			f.write(reinterpret_cast<const char*>(keyData), sizeof(keyData));
@@ -600,16 +827,16 @@ void test_pr45_review_regressions() {
 		check(reloaded.open(legacyPath, false, 0, false, err), "reload transcoded DB failed: " + err);
 		Database::DBRecord rec;
 		check(reloaded.get(Database::construct_key(make_pos({Square(7, 7)})), rec), "query transcoded record failed");
-		const std::string expectedUtf8("\xE6\xB5\x8B\xE8\xAF\x95", 6); // UTF-8 "测试"
+		const std::string expectedUtf8("\xE6\xB5\x8B\xE8\xAF\x95", 6);
 		check(rec.text == expectedUtf8, "legacy GBK comment was not transcoded to UTF-8");
 
-		// [P2 #3] Strict mode must fail on an invalid key header with truncated payload.
+		// Strict mode must fail on an invalid key header with truncated payload.
 		const auto truncPath = dir / "trunc_invalid_hdr.db";
 		{
 			std::ofstream f(truncPath, std::ios::binary | std::ios::trunc);
 			const uint32_t numRecs = 1;
 			const uint16_t keyLen = 3;
-			const int8_t badHdr[3] = {99, 15, 15}; // Invalid rule 99, EOF right after header
+			const int8_t badHdr[3] = {99, 15, 15};
 			f.write(reinterpret_cast<const char*>(&numRecs), sizeof(numRecs));
 			f.write(reinterpret_cast<const char*>(&keyLen), sizeof(keyLen));
 			f.write(reinterpret_cast<const char*>(badHdr), sizeof(badHdr));
@@ -618,12 +845,19 @@ void test_pr45_review_regressions() {
 		check(!strictReader.open(truncPath, false, 0, false, err) && !err.empty(),
 			  "strict open must reject invalid key header with truncated record payload");
 
-		// [P2 #4] Inserting LABEL_NULL with non-empty text must normalize to LABEL_NONE and survive save/reload.
+		// Inserting LABEL_NULL with non-empty text normalizes to LABEL_NONE; empty text zeroes value/depth.
 		const auto normPath = dir / "null_text.db";
 		Database::YXDBStorage normDb;
 		check(normDb.open(normPath, true, 0, false, err), "open null_text.db failed");
 		Database::DBRecord nullWithText{Database::LABEL_NULL, 0, 0, "memo"};
 		normDb.set(Database::construct_key(make_pos({Square(7, 7)})), nullWithText);
+		Database::DBRecord nullWithJunk{Database::LABEL_NULL, 999, 0, ""};
+		nullWithJunk.set_depth_bound(15, BOUND_EXACT);
+		normDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), nullWithJunk);
+		Database::DBRecord nullCheck;
+		check(normDb.get(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), nullCheck) &&
+				  nullCheck.is_null() && nullCheck.value == 0 && nullCheck.depthbound == 0,
+			  "empty-text LABEL_NULL must zero value and depthbound in memory");
 		check(normDb.flush(err), "flush null_text.db failed");
 		Database::YXDBStorage normReload;
 		check(normReload.open(normPath, true, 0, false, err), "reload null_text.db failed");
@@ -632,7 +866,7 @@ void test_pr45_review_regressions() {
 				  normOut.label == Database::LABEL_NONE && normOut.text == "memo",
 			  "LABEL_NULL with text must normalize to LABEL_NONE and survive reload");
 
-		// [P2 #6] Streaming LZ4 multi-chunk roundtrip (> 150 KiB raw payload across multiple 64 KiB chunks).
+		// Streaming LZ4 multi-chunk roundtrip (> 150 KiB raw payload across multiple 64 KiB chunks).
 		const auto bigPath = dir / "streaming_lz4.db";
 		Database::YXDBStorage bigWriter;
 		check(bigWriter.open(bigPath, true, 0, false, err), "open streaming_lz4.db failed");
@@ -667,6 +901,10 @@ void test_pr45_review_regressions() {
 			  "same-distance BOUND_EXACT mate must overwrite non-exact mate");
 		check(!Database::check_overwrite(winExact, winUpper, Database::OverwriteRule::BetterValueDepthBound),
 			  "same-distance non-exact mate must not overwrite BOUND_EXACT mate");
+
+		// [P2-04] Unknown raw DBLabel must format safely as hex instead of raw control byte.
+		check(Database::format_label(static_cast<Database::DBLabel>('\n')) == "0x0a",
+			  "unknown control DBLabel must format as safe hex escape");
 	}
 
 	std::filesystem::remove_all(dir, ec);
@@ -674,11 +912,9 @@ void test_pr45_review_regressions() {
 
 void test_multirule_swap1_and_zero_overhead() {
 	std::error_code ec;
-	const auto dir = std::filesystem::temp_directory_path() / "momoku_db_multirule_tests";
-	std::filesystem::remove_all(dir, ec);
-	std::filesystem::create_directories(dir, ec);
+	const auto dir = unique_temp_dir("multirule");
 
-	// 1. Multi-rule isolation & per-rule max_stones() in one shared YXDB file.
+	// 1. Multi-rule isolation, per-rule max_stones(), and [P3-01 / T07] max_stones drop on del().
 	{
 		const auto multiPath = dir / "multi_rule.db";
 		Engine engine(16ULL * 1024ULL * 1024ULL);
@@ -693,7 +929,7 @@ void test_multirule_swap1_and_zero_overhead() {
 
 		Database::DBRecord fsRec{Database::LABEL_NONE, -300, 0, "fs"};
 		fsRec.set_depth_bound(14, BOUND_EXACT);
-		Database::DBRecord fsDeep{Database::LABEL_FORCEMOVE, 50, 0, "fs-force"};
+		Database::DBRecord fsDeep{Database::LABEL_FORCEMOVE, -50, 0, "fs-force"};
 		fsDeep.set_depth_bound(8, BOUND_EXACT);
 		Database::DBRecord stdRec{Database::LABEL_NONE, -120, 0, "std"};
 		stdRec.set_depth_bound(14, BOUND_EXACT);
@@ -724,8 +960,20 @@ void test_multirule_swap1_and_zero_overhead() {
 			  "reloaded Standard max_stones must be 1");
 		check(engine.get_database()->max_stones(Database::Rule::RENJU) == 1, "reloaded Renju max_stones must be 1");
 
+		// [P3-01 / T07] Deleting the deepest Freestyle record must drop Freestyle max_stones 3 -> 1
+		// and deleting the last Standard record must drop Standard max_stones 1 -> 0.
+		bool existed = false;
+		check(engine.set_rule(Rule::Freestyle, err), "switch Freestyle for del failed");
+		check(engine.db_del(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, existed, err) && existed,
+			  "db_del fsDeep failed");
+		check(engine.get_database()->max_stones(Database::Rule::FREESTYLE) == 1 &&
+				  engine.get_database()->max_stones() == 1,
+			  "deleting deepest Freestyle record must recompute per-rule and global max_stones to 1");
+		// Restore fsDeep for cross-rule isolation check below.
+		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, fsDeep, err),
+			  "restore fsDeep failed");
+
 		Database::DBRecord out;
-		check(engine.set_rule(Rule::Freestyle, err), "switch Freestyle failed");
 		check(engine.db_query(RULE_BOARD_SIZE, {Square(7, 7)}, out) && out.value == -300 && out.text == "fs",
 			  "Freestyle record mismatch after reload");
 		check(engine.set_rule(Rule::Standard, err), "switch Standard failed");
@@ -737,11 +985,16 @@ void test_multirule_swap1_and_zero_overhead() {
 		engine.wait_for_search_finished();
 		check(!lastResult.empty() && lastResult.front().pv.front() != Square(2, 2),
 			  "Standard search must not observe Freestyle LABEL_FORCEMOVE");
+		check(engine.db_del(RULE_BOARD_SIZE, {Square(7, 7)}, existed, err) && existed, "db_del stdRec failed");
+		check(engine.get_database()->max_stones(Database::Rule::STANDARD) == 0,
+			  "deleting all Standard records must drop Standard max_stones to 0");
+
 		check(engine.set_rule(Rule::Renju, err), "switch Renju failed");
 		check(engine.db_query(RULE_BOARD_SIZE, {Square(7, 7)}, out) && out.value == -40 && out.text == "renju",
 			  "Renju record mismatch after reload");
 
-		// 2. Renju forbidden-move safety: DB LABEL_FORCEMOVE / LABEL_WIN on forbidden overline (8,7) must be ignored.
+		// 2. [T06] Renju forbidden-move safety across ALL THREE DB root paths:
+		//    (a) LABEL_FORCEMOVE, (b) LABEL_WIN, and (c) DatabaseBookMinDepth instant book.
 		const std::vector<Square> renjuOverlineSeq{
 			Square(5, 7), Square(7, 5),	 Square(6, 7),	Square(0, 1),  Square(7, 7), Square(0, 3),
 			Square(9, 7), Square(14, 0), Square(10, 7), Square(14, 2), Square(7, 6), Square(14, 4),
@@ -749,7 +1002,7 @@ void test_multirule_swap1_and_zero_overhead() {
 		};
 		std::vector<Square> illegalForce = renjuOverlineSeq;
 		illegalForce.emplace_back(8, 7); // Overline (6-in-a-row): forbidden for Renju Black
-		Database::DBRecord badForce{Database::LABEL_FORCEMOVE, 500, 0, "illegal-overline"};
+		Database::DBRecord badForce{Database::LABEL_FORCEMOVE, -500, 0, "illegal-overline"};
 		badForce.set_depth_bound(20, BOUND_EXACT);
 		check(engine.db_put(RULE_BOARD_SIZE, illegalForce, badForce, err), "db_put Renju forbidden force failed");
 		engine.set_options("depth_limit", 4);
@@ -758,23 +1011,46 @@ void test_multirule_swap1_and_zero_overhead() {
 		check(!lastResult.empty() && lastResult.front().pv.front() == Square(7, 10),
 			  "Renju Black must reject forbidden DB LABEL_FORCEMOVE (8,7) and play exact-5 (7,10)");
 
-		// Also test non-T5 Renju position where (8,7) is forbidden overline and marked LABEL_FORCEMOVE:
-		// Black has (5,7),(6,7),(7,7),(9,7),(10,7) without an immediate exact-5 elsewhere.
+		// Non-T5 Renju position where (8,7) is forbidden overline: test LABEL_FORCEMOVE, LABEL_WIN, and bookMinDepth.
 		const std::vector<Square> renjuNoT5Seq{Square(5, 7), Square(0, 0), Square(6, 7),  Square(0, 1),	 Square(7, 7),
 											   Square(0, 2), Square(9, 7), Square(14, 0), Square(10, 7), Square(14, 1)};
 		std::vector<Square> illegalNoT5 = renjuNoT5Seq;
 		illegalNoT5.emplace_back(8, 7);
+
+		// (a) LABEL_FORCEMOVE on forbidden square
 		check(engine.db_put(RULE_BOARD_SIZE, illegalNoT5, badForce, err), "db_put Renju no-T5 forbidden force failed");
 		engine.go(RULE_BOARD_SIZE, renjuNoT5Seq);
 		engine.wait_for_search_finished();
 		check(!lastResult.empty() && lastResult.front().pv.front() != Square(8, 7),
-			  "Renju Black must never play forbidden DB LABEL_FORCEMOVE (8,7) even without immediate T5");
+			  "Renju Black must never play forbidden DB LABEL_FORCEMOVE (8,7)");
+
+		// (b) LABEL_WIN on forbidden square
+		Database::DBRecord badWin{Database::LABEL_WIN, -29990, 0, "illegal-win"};
+		badWin.set_depth_bound(20, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, illegalNoT5, badWin, err), "db_put Renju forbidden win failed");
+		engine.go(RULE_BOARD_SIZE, renjuNoT5Seq);
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().pv.front() != Square(8, 7),
+			  "Renju Black must never promote forbidden DB LABEL_WIN (8,7)");
+
+		// (c) Deep exact DatabaseBookMinDepth instant book pointing to forbidden square
+		Database::DBRecord rootBook{Database::LABEL_NONE, 400, 0, ""};
+		rootBook.set_depth_bound(20, BOUND_EXACT);
+		Database::DBRecord badBookChild{Database::LABEL_NONE, -400, 0, ""};
+		badBookChild.set_depth_bound(20, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, renjuNoT5Seq, rootBook, err), "db_put Renju rootBook failed");
+		check(engine.db_put(RULE_BOARD_SIZE, illegalNoT5, badBookChild, err), "db_put Renju badBookChild failed");
+		check(engine.set_options("DatabaseBookMinDepth", 16), "set bookMinDepth=16 failed");
+		engine.go(RULE_BOARD_SIZE, renjuNoT5Seq);
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().pv.front() != Square(8, 7),
+			  "Renju Black must never play forbidden square via DatabaseBookMinDepth instant book");
+		check(engine.set_options("DatabaseBookMinDepth", 0), "restore bookMinDepth=0 failed");
 
 		check(engine.close_database(err), "close multi_rule.db failed");
 	}
 
-	// 3. Zero-overhead post-max_stones NFC: searching past max_stones(rule) with a readonly DB attached
-	// must match an unloaded engine bit-for-bit in nodes, bestmove, and score.
+	// 3. Zero-overhead post-max_stones NFC + ply-1 `go swapable` direct DB evaluation.
 	{
 		const auto swapDbPath = dir / "swap1_only.db";
 		Engine engine(16ULL * 1024ULL * 1024ULL);
