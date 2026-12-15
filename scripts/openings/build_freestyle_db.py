@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Copyright (C) 2024-2026 Momoku contributors
+#
+# This file is part of Momoku.
+"""Build Momoku's compact, high-depth 15x15 Freestyle YXDB opening database (`data/freestyle15.db`).
+
+Coverage (all D4-canonicalized and independently evaluated by Rapfi Mix9SVQ):
+  1. Complete Swap1 map: empty board (derived from (7,7)) + all 36 D4-unique 1st moves,
+     top White replies for every 1st move, and deeper 3-6 ply continuations for center and
+     Swap1 balance points.
+  2. All 26 standard Renju/Gomoku 3-stone openings (13 direct + 13 indirect),
+     expanded through top White 4th moves, Black 5th moves, White 6th moves, and
+     (in flagship profile) 7-8 ply main lines.
+  3. Public Gomocup tournament openings (2016-2025) and the Rapfi 29 balanced opening set
+     plus multi-ply replies.
+
+The verified tree is written through Momoku's `dbput`/`dbsave` commands into an LZ4-compressed
+Yixin/Rapfi-compatible `.db` file (`data/freestyle15.db`), so both Momoku and Rapfi/Yixin can
+load it natively.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_books as bb  # noqa: E402
+
+N = 15
+DEPTH_EVAL_RE = re.compile(r"Depth\s+(\d+)-\d+\s*\|\s*Eval\s+([+-]?(?:M\d+|\d+))")
+MOVE_RE = re.compile(r"^(\d+),(\d+)$")
+Moves = list[tuple[int, int]]
+
+
+def parse_rapfi_eval(token: str) -> tuple[str, int]:
+    """Parse Rapfi Eval token into (yxdb_label, db_value_stm).
+
+    Remember YXDB convention:
+      - `value` is side-to-move perspective ([-30000, +30000]).
+      - `label` describes the move that LED to this position (opponent of side-to-move):
+        +M<k> (side-to-move wins) -> label='l', value=+(30000 - k)
+        -M<k> (side-to-move loses) -> label='w', value=-(30000 - k)
+    """
+    if token.startswith("+M"):
+        step = min(499, max(1, int(token[2:])))
+        return "l", 30000 - step
+    if token.startswith("-M"):
+        step = min(499, max(1, int(token[2:])))
+        return "w", -(30000 - step)
+    val = int(token)
+    if val >= 29500:
+        return "l", min(30000, val)
+    if val <= -29500:
+        return "w", max(-30000, val)
+    return "none", max(-29000, min(29000, val))
+
+
+def invert_label(label: str) -> str:
+    if label == "w":
+        return "l"
+    if label == "l":
+        return "w"
+    return "none"
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class RapfiAnalyst:
+    def __init__(self, exe: Path, workdir: Path):
+        self.p = subprocess.Popen(
+            [str(exe), "--config", str(workdir / "config.toml")],
+            cwd=workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.send("START 15")
+        self._until(lambda ln: ln == "OK")
+        for cmd in (
+            "INFO rule 0",
+            "INFO THREAD_NUM 1",
+            "INFO timeout_turn 0",
+            "INFO timeout_match 0",
+            "INFO max_memory 268435456",
+        ):
+            self.send(cmd)
+
+    def _read(self) -> None:
+        assert self.p.stdout is not None
+        for line in self.p.stdout:
+            self.lines.put(line.strip())
+        self.lines.put(None)
+
+    def send(self, cmd: str) -> None:
+        assert self.p.stdin is not None
+        self.p.stdin.write(cmd + "\n")
+        self.p.stdin.flush()
+
+    def _until(self, pred, timeout: float = 900.0) -> list[str]:
+        out, deadline = [], time.monotonic() + timeout
+        while True:
+            ln = self.lines.get(timeout=max(1.0, deadline - time.monotonic()))
+            if ln is None:
+                raise RuntimeError("rapfi exited unexpectedly")
+            out.append(ln)
+            if pred(ln):
+                return out
+            if time.monotonic() > deadline:
+                raise TimeoutError("rapfi timed out")
+
+    def _board(self, moves: Moves) -> None:
+        side = len(moves) % 2
+        self.send("BOARD")
+        for i, (x, y) in enumerate(moves):
+            self.send(f"{x},{y},{1 if i % 2 == side else 2}")
+        self.send("DONE")
+
+    def analyze(self, moves: Moves, nodes: int, block: Moves | None = None, _recurse: int = 0) -> dict[str, Any] | None:
+        self.send("YXHASHCLEAR")
+        self.send(f"INFO max_node {nodes}")
+        self.send("YXBLOCKRESET")
+        if block:
+            self.send("YXBLOCK")
+            for x, y in block:
+                self.send(f"{x},{y}")
+            self.send("DONE")
+        self._board(moves)
+        out = self._until(lambda ln: MOVE_RE.match(ln) is not None)
+        best = tuple(map(int, out[-1].split(",")))
+        depth = 0
+        eval_tok = "0"
+        found = False
+        for ln in out:
+            if ln.startswith("MESSAGE"):
+                m = DEPTH_EVAL_RE.search(ln)
+                if m:
+                    depth = int(m.group(1))
+                    eval_tok = m.group(2)
+                    found = True
+        if not found:
+            # Verify whether `best` is an actual immediate 5-in-a-row win.
+            if moves and bb.has_five(moves + [best]):
+                label, value, depth = "l", 29999, 1
+            elif not block and _recurse < 2 and valid_position(moves + [best]):
+                # Single forced defensive reply returned without MESSAGE output:
+                # evaluate the resulting child position and negate back.
+                child_res = self.analyze(moves + [best], nodes, block=None, _recurse=_recurse + 1)
+                if child_res is None:
+                    return None
+                label = invert_label(child_res["label"])
+                value = -int(child_res["value"])
+                if label == "l" and value > 29500:
+                    value = max(29501, value - 1)
+                elif label == "w" and value < -29500:
+                    value = min(-29501, value + 1)
+                depth = max(1, int(child_res["depth"]) + 1)
+            else:
+                return None
+        else:
+            label, value = parse_rapfi_eval(eval_tok)
+        return {
+            "moves": moves,
+            "best": list(best),
+            "label": label,
+            "value": value,
+            "depth": max(1, depth),
+            "bound": "exact",
+            "nodes": nodes,
+        }
+
+    def top_replies(
+        self, moves: Moves, k: int, nodes: int, seed_replies: list[tuple[int, int]] | None = None
+    ) -> list[tuple[int, int]]:
+        replies: list[tuple[int, int]] = []
+        occupied = set(moves)
+        if seed_replies:
+            for mv in seed_replies:
+                if mv not in occupied and mv not in replies:
+                    replies.append(mv)
+                if len(replies) >= k:
+                    return replies[:k]
+        while len(replies) < k:
+            res = self.analyze(moves, nodes, block=replies)
+            if res is None:
+                break
+            mv = (res["best"][0], res["best"][1])
+            if mv in occupied or mv in replies:
+                break
+            replies.append(mv)
+        return replies
+
+    def close(self) -> None:
+        try:
+            self.send("END")
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+class AnalystPool:
+    def __init__(self, exe: Path, workdir: Path, size: int):
+        self.engines: queue.Queue[RapfiAnalyst] = queue.Queue()
+        for _ in range(size):
+            self.engines.put(RapfiAnalyst(exe, workdir))
+        self.size = size
+
+    def run(self, fn, items: list, label: str, on_result=None) -> list:
+        if not items:
+            return []
+        results: list = [None] * len(items)
+        done = 0
+        t0 = time.monotonic()
+        step = max(1, min(64, len(items) // 10 or 1))
+
+        def work(i_item):
+            i, item = i_item
+            eng = self.engines.get()
+            try:
+                return i, fn(eng, item)
+            finally:
+                self.engines.put(eng)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.size) as ex:
+            for i, res in ex.map(work, enumerate(items)):
+                results[i] = res
+                done += 1
+                if on_result is not None:
+                    on_result(items[i], res, done, len(items))
+                if done % step == 0 or done == len(items):
+                    elapsed = time.monotonic() - t0
+                    rate = done / max(elapsed, 1e-3)
+                    eta = (len(items) - done) / max(rate, 1e-6)
+                    print(
+                        f"  [{label}] {done}/{len(items)} ({elapsed:.0f}s, eta {eta:.0f}s)",
+                        flush=True,
+                    )
+        return results
+
+    def close(self) -> None:
+        while not self.engines.empty():
+            self.engines.get().close()
+
+
+def pos_key(moves: Moves) -> tuple:
+    if not moves:
+        return (0, ())
+    return bb.canonical(moves)
+
+
+def valid_position(moves: Moves) -> bool:
+    return not moves or bb.valid(moves)
+
+
+def derive_empty_board(eval_map: dict[str, dict[str, Any]]) -> None:
+    center_key = str(pos_key([(7, 7)]))
+    center = eval_map.get(center_key)
+    if center is None:
+        return
+    eval_map[str(pos_key([]))] = {
+        "moves": [],
+        "best": [7, 7],
+        "label": invert_label(center["label"]),
+        "value": -int(center["value"]),
+        "depth": int(center["depth"]),
+        "bound": "exact",
+        "nodes": int(center["nodes"]),
+    }
+
+
+def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]], out_path: Path, compress: bool) -> dict[str, Any]:
+    derive_empty_board(eval_map)
+    all_records = dict(eval_map)
+    for rec in list(eval_map.values()):
+        mv = rec["moves"]
+        for p in range(len(mv)):
+            prefix = mv[:p]
+            pk = str(pos_key(prefix))
+            if pk not in all_records:
+                all_records[pk] = {
+                    "moves": prefix,
+                    "label": "null",
+                    "value": 0,
+                    "depth": 0,
+                    "bound": "none",
+                    "nodes": 0,
+                }
+
+    ordered = sorted(all_records.values(), key=lambda r: (len(r["moves"]), r["moves"]))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_out.unlink(missing_ok=True)
+    proc = subprocess.Popen(
+        [str(momoku_bin)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    lines = [
+        f"setoption name DatabaseCompress value {'true' if compress else 'false'}",
+        "setoption name DatabaseBackups value 0",
+        f"setoption name DatabaseFile value {tmp_out}",
+    ]
+    for r in ordered:
+        mv_str = " ".join(f"{x},{y}" for x, y in r["moves"])
+        if mv_str:
+            lines.append(f"position startpos moves {mv_str}")
+        else:
+            lines.append("position startpos")
+        lines.append(f"dbput label {r['label']} value {r['value']} depth {r['depth']} bound {r['bound']}")
+    lines.append("dbsave")
+    lines.append("dbinfo")
+    lines.append("quit")
+    stdout, stderr = proc.communicate("\n".join(lines) + "\n", timeout=300)
+    if proc.returncode != 0:
+        raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")
+    for ln in stdout.splitlines():
+        if "db error" in ln or "invalid" in ln:
+            raise RuntimeError(f"momoku reported error while building DB: {ln}")
+    os.replace(tmp_out, out_path)
+    size_kb = out_path.stat().st_size / 1024.0
+    evaluated_cnt = sum(1 for r in ordered if r["label"] != "null")
+    label_counts: dict[str, int] = {}
+    ply_counts: dict[int, int] = {}
+    for r in ordered:
+        label_counts[r["label"]] = label_counts.get(r["label"], 0) + 1
+        if r["label"] != "null":
+            ply_counts[len(r["moves"])] = ply_counts.get(len(r["moves"]), 0) + 1
+    info = {
+        "size_kb": round(size_kb, 1),
+        "total": len(ordered),
+        "evaluated": evaluated_cnt,
+        "labels": label_counts,
+        "ply_counts": dict(sorted(ply_counts.items())),
+    }
+    print(
+        f"[checkpoint-db] {out_path} ({size_kb:.1f} KiB, total={len(ordered)}, "
+        f"evaluated={evaluated_cnt}, labels={label_counts}, plies={info['ply_counts']})",
+        flush=True,
+    )
+    return info
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rapfi", type=Path, required=True)
+    ap.add_argument("--rapfi-dir", type=Path, required=True)
+    ap.add_argument("--momoku", type=Path, required=True)
+    ap.add_argument("--work", type=Path, default=Path("/opt/momoku/freestyle_db_work"))
+    ap.add_argument("--output", type=Path, default=REPO / "data" / "freestyle15.db")
+    ap.add_argument("--workers", type=int, default=48)
+    ap.add_argument("--profile", choices=["small", "flagship"], default="flagship")
+    ap.add_argument("--deep-nodes", type=int, default=8_000_000, help="Small profile deep budget")
+    ap.add_argument("--std-nodes", type=int, default=4_000_000, help="Small profile std budget")
+    ap.add_argument("--reply-nodes", type=int, default=1_500_000, help="Reply-selection budget for branching")
+    ap.add_argument("--max-hours", type=float, default=3.2, help="Soft wall-clock budget in hours (flagship)")
+    ap.add_argument("--no-compress", action="store_true")
+    args = ap.parse_args()
+    args.work.mkdir(parents=True, exist_ok=True)
+
+    t_start = time.monotonic()
+    deadline = t_start + args.max_hours * 3600.0
+
+    def time_left_s() -> float:
+        return deadline - time.monotonic()
+
+    cache_path = args.work / "evaluated.json"
+    eval_map: dict[str, dict[str, Any]] = {}
+    if cache_path.exists():
+        dropped = 0
+        for rec in json.loads(cache_path.read_text(encoding="utf-8")):
+            mv = [tuple(m) for m in rec["moves"]]
+            # Always re-derive empty board from (7,7), and drop any bogus non-mate depth-1 mate fallback.
+            if not mv:
+                dropped += 1
+                continue
+            best = tuple(rec["best"]) if rec.get("best") else None
+            if (
+                rec.get("label") == "l"
+                and rec.get("value") == 29999
+                and rec.get("depth") == 1
+                and (best is None or not bb.has_five(mv + [best]))
+            ):
+                dropped += 1
+                continue
+            rec["moves"] = mv
+            eval_map[str(pos_key(mv))] = rec
+        print(f"[resume] loaded {len(eval_map)} cached evaluations (dropped {dropped} invalid)", flush=True)
+
+    replies_cache_path = args.work / "replies_cache.json"
+    replies_cache: dict[str, dict[str, Any]] = {}
+    if replies_cache_path.exists():
+        replies_cache = json.loads(replies_cache_path.read_text(encoding="utf-8"))
+        print(f"[resume] loaded {len(replies_cache)} cached reply lists", flush=True)
+
+    pool = AnalystPool(args.rapfi, args.rapfi_dir, args.workers)
+    try:
+        def save_eval_cache() -> None:
+            atomic_write_json(cache_path, list(eval_map.values()))
+
+        def save_replies_cache() -> None:
+            atomic_write_json(replies_cache_path, replies_cache)
+
+        def checkpoint_db(tag: str) -> None:
+            save_eval_cache()
+            save_replies_cache()
+            print(f"[stage-done] {tag} elapsed={(time.monotonic() - t_start)/60:.1f}m", flush=True)
+            write_yxdb_via_momoku(args.momoku, eval_map, args.output, compress=not args.no_compress)
+
+        def ensure_evaluated(positions: list[Moves], nodes: int, label: str, allow_truncate: bool = False) -> None:
+            todo: list[Moves] = []
+            seen: set[str] = set()
+            for mv in positions:
+                if not mv or not valid_position(mv):
+                    continue
+                k = str(pos_key(mv))
+                if k in seen:
+                    continue
+                seen.add(k)
+                prev = eval_map.get(k)
+                if prev is None or prev["nodes"] < nodes:
+                    todo.append(mv)
+            if not todo:
+                print(f"  [{label}] 0/{len(seen)} todo (all cached >= {nodes:,})", flush=True)
+                return
+            print(f"  [{label}] evaluating {len(todo)} positions @ {nodes:,} nodes...", flush=True)
+            chunk_size = 192
+            for start in range(0, len(todo), chunk_size):
+                if allow_truncate and time_left_s() <= 120:
+                    print(f"  [{label}] soft time budget reached ({args.max_hours:.2f}h); stopping cleanly.", flush=True)
+                    break
+                chunk = todo[start : start + chunk_size]
+                chunk_label = f"{label} ({start + 1}-{start + len(chunk)}/{len(todo)})"
+                fresh = pool.run(lambda eng, mv: eng.analyze(mv, nodes), chunk, chunk_label)
+                for rec in fresh:
+                    if rec is not None:
+                        eval_map[str(pos_key(rec["moves"]))] = rec
+                save_eval_cache()
+
+        def expand_top_replies(
+            parents: list[Moves], k: int, label: str, reply_nodes: int | None = None, skip_decided: bool = True
+        ) -> list[Moves]:
+            rnodes = reply_nodes or args.reply_nodes
+            unique_parents: list[Moves] = []
+            seen: set[str] = set()
+            for mv in parents:
+                if not mv or not valid_position(mv):
+                    continue
+                key = str(pos_key(mv))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rec = eval_map.get(key)
+                if skip_decided and rec is not None and rec["label"] in ("w", "l"):
+                    # Already forced mate: only follow its best line if valid, don't waste branching.
+                    continue
+                unique_parents.append(mv)
+
+            todo_items: list[tuple[Moves, list[tuple[int, int]]]] = []
+            cached_out: dict[str, list[tuple[int, int]]] = {}
+            for mv in unique_parents:
+                mkey = str(mv)
+                entry = replies_cache.get(mkey)
+                seed: list[tuple[int, int]] = []
+                # Seed with deep-evaluated best move if available.
+                rec = eval_map.get(str(pos_key(mv)))
+                if rec is not None and rec.get("best"):
+                    bm = (int(rec["best"][0]), int(rec["best"][1]))
+                    if bm not in mv:
+                        seed.append(bm)
+                if entry is not None and entry.get("nodes", 0) >= rnodes:
+                    for r in entry["replies"]:
+                        rt = (int(r[0]), int(r[1]))
+                        if rt not in mv and rt not in seed:
+                            seed.append(rt)
+                if len(seed) >= k and entry is not None and entry.get("nodes", 0) >= rnodes:
+                    cached_out[mkey] = seed[:k]
+                else:
+                    todo_items.append((mv, seed))
+
+            if todo_items:
+                print(
+                    f"  [{label}] generating top-{k} replies for {len(todo_items)} parents "
+                    f"({len(cached_out)} cached) @ {rnodes:,} nodes...",
+                    flush=True,
+                )
+                chunk_size = 192
+                for start in range(0, len(todo_items), chunk_size):
+                    chunk = todo_items[start : start + chunk_size]
+                    chunk_label = f"{label} ({start + 1}-{start + len(chunk)}/{len(todo_items)})"
+                    reply_groups = pool.run(
+                        lambda eng, item: eng.top_replies(item[0], k, rnodes, seed_replies=item[1]),
+                        chunk,
+                        chunk_label,
+                    )
+                    for (mv, _seed), replies in zip(chunk, reply_groups):
+                        mkey = str(mv)
+                        replies_cache[mkey] = {"replies": [list(r) for r in replies], "nodes": rnodes}
+                        cached_out[mkey] = replies
+                    save_replies_cache()
+            else:
+                print(f"  [{label}] all {len(cached_out)} reply lists cached", flush=True)
+
+            children: list[Moves] = []
+            for parent in unique_parents:
+                for r in cached_out.get(str(parent), [])[:k]:
+                    child = parent + [r]
+                    if valid_position(child):
+                        children.append(child)
+            return children
+
+        def best_children_of(parents: list[Moves], skip_decided: bool = True) -> list[Moves]:
+            out: list[Moves] = []
+            for mv in parents:
+                rec = eval_map.get(str(pos_key(mv)))
+                if rec is None or not rec.get("best"):
+                    continue
+                if skip_decided and rec["label"] in ("w", "l"):
+                    continue
+                child = mv + [(int(rec["best"][0]), int(rec["best"][1]))]
+                if valid_position(child):
+                    out.append(child)
+            return out
+
+        def top_k_per_parent(children: list[Moves], parent_ply: int, k: int) -> list[Moves]:
+            # Side to move at `children` is the OPPONENT of whoever played the move from parent -> child.
+            # So lower child `value` (STM perspective) means a stronger move by the parent's mover!
+            by_parent: dict[str, list[Moves]] = {}
+            for mv in children:
+                if str(pos_key(mv)) not in eval_map:
+                    continue
+                by_parent.setdefault(str(pos_key(mv[:parent_ply])), []).append(mv)
+            selected: list[Moves] = []
+            for lst in by_parent.values():
+                lst.sort(key=lambda m: eval_map[str(pos_key(m))]["value"])
+                selected.extend(lst[:k])
+            return selected
+
+        swap1_firsts = [c["moves"] for c in bb.swap1_scan_candidates()]
+        assert len(swap1_firsts) == 36, len(swap1_firsts)
+        std2 = [[(7, 7), (7, 6)], [(7, 7), (8, 6)]]
+        std26 = bb.standard_26_openings()
+        tourney = [c["moves"] for c in bb.gomocup_candidates(10)] + [
+            c["moves"] for c in bb.json_candidates("rapfi-balanced-29-v1.json", "rapfi29")
+        ]
+
+        if args.profile == "small":
+            # Original compact profile (for fast smoke / testing)
+            ensure_evaluated(swap1_firsts, args.deep_nodes, "small-swap1-1ply")
+            swap1_2ply = expand_top_replies(swap1_firsts, 4, "small-swap1-2ply-gen", reply_nodes=500_000)
+            ensure_evaluated(swap1_2ply, args.std_nodes, "small-swap1-2ply-eval")
+            ranked_firsts = sorted(swap1_firsts, key=lambda mv: abs(eval_map[str(pos_key(mv))]["value"]))
+            focus_firsts = ranked_firsts[:14] + ([[(7, 7)]] if [(7, 7)] not in ranked_firsts[:14] else [])
+            selected_focus_2ply = top_k_per_parent([m for m in swap1_2ply if m[:1] in focus_firsts], 1, 2)
+            swap1_3ply = expand_top_replies(selected_focus_2ply, 3, "small-swap1-3ply-gen", reply_nodes=500_000)
+            ensure_evaluated(swap1_3ply, args.std_nodes, "small-swap1-3ply-eval")
+            ensure_evaluated(best_children_of(swap1_3ply), args.std_nodes, "small-swap1-4ply-eval")
+
+            ensure_evaluated(std2 + std26, args.deep_nodes, "small-std26-3ply")
+            std26_4ply = expand_top_replies(std26, 5, "small-std26-4ply-gen", reply_nodes=500_000)
+            ensure_evaluated(std26_4ply, args.std_nodes, "small-std26-4ply-eval")
+            std26_5ply = expand_top_replies(top_k_per_parent(std26_4ply, 3, 3), 3, "small-std26-5ply-gen", reply_nodes=500_000)
+            ensure_evaluated(std26_5ply, args.std_nodes, "small-std26-5ply-eval")
+            ensure_evaluated(best_children_of(top_k_per_parent(std26_5ply, 4, 2)), args.std_nodes, "small-std26-6ply-eval")
+
+            ensure_evaluated(tourney, args.std_nodes, "small-tourney-eval")
+            ensure_evaluated(best_children_of(tourney), args.std_nodes, "small-tourney-reply-eval")
+            checkpoint_db("small-complete")
+            return 0
+
+        # =====================================================================
+        # FLAGSHIP PROFILE (~130B-150B nodes, ~2.5-3.2 hours on 48 workers)
+        # =====================================================================
+        print(
+            f"[flagship] starting 5-stage build (workers={args.workers}, "
+            f"reply_nodes={args.reply_nodes:,}, max_hours={args.max_hours:.2f})",
+            flush=True,
+        )
+
+        # --- Stage 1: Core 64 anchors @ 50M nodes ---
+        print("\n=== Stage 1/5: Core 64 Anchors (36 Swap1 + 2-ply + 26 Standard) @ 50M nodes ===", flush=True)
+        ensure_evaluated(swap1_firsts + std2 + std26, 50_000_000, "s1-core-50M")
+        checkpoint_db("stage1-core-50M")
+
+        # --- Stage 2: Swap1 Deep Tree (1 -> 6 ply) ---
+        print("\n=== Stage 2/5: Swap1 Deep Tree (all 36 first moves + balanced Swap1 lines to 6-ply) ===", flush=True)
+        swap1_2ply = expand_top_replies(swap1_firsts, 6, "s2-swap1-2ply-gen", skip_decided=False)
+        ensure_evaluated(swap1_2ply, 20_000_000, "s2-swap1-2ply-20M")
+
+        ranked_firsts = sorted(swap1_firsts, key=lambda mv: abs(eval_map[str(pos_key(mv))]["value"]))
+        focus18 = list(ranked_firsts[:17])
+        if [(7, 7)] not in focus18:
+            focus18.append([(7, 7)])
+        else:
+            focus18 = list(ranked_firsts[:18])
+        focus18_2ply = top_k_per_parent([m for m in swap1_2ply if m[:1] in focus18], 1, 4)
+        swap1_3ply = expand_top_replies(focus18_2ply, 4, "s2-swap1-3ply-gen")
+        ensure_evaluated(swap1_3ply, 16_000_000, "s2-swap1-3ply-16M")
+
+        focus12 = list(ranked_firsts[:12])
+        if [(7, 7)] not in focus12:
+            focus12.append([(7, 7)])
+        focus12_2ply = top_k_per_parent([m for m in swap1_2ply if m[:1] in focus12], 1, 3)
+        focus12_2ply_keys = {str(pos_key(m)) for m in focus12_2ply}
+        focus12_3ply = top_k_per_parent([m for m in swap1_3ply if str(pos_key(m[:2])) in focus12_2ply_keys], 2, 3)
+        swap1_4ply = expand_top_replies(focus12_3ply, 3, "s2-swap1-4ply-gen")
+        ensure_evaluated(swap1_4ply, 12_000_000, "s2-swap1-4ply-12M")
+
+        swap1_5ply = expand_top_replies(top_k_per_parent(swap1_4ply, 3, 2), 3, "s2-swap1-5ply-gen")
+        ensure_evaluated(swap1_5ply, 12_000_000, "s2-swap1-5ply-12M")
+
+        swap1_6ply = expand_top_replies(top_k_per_parent(swap1_5ply, 4, 2), 2, "s2-swap1-6ply-gen")
+        ensure_evaluated(swap1_6ply, 10_000_000, "s2-swap1-6ply-10M")
+        checkpoint_db("stage2-swap1-deep")
+
+        # --- Stage 3: All 26 Standard Openings Deep Tree (3 -> 8 ply) ---
+        print("\n=== Stage 3/5: All 26 Standard Openings Deep Tree (4-ply to 8-ply) ===", flush=True)
+        std26_4ply = expand_top_replies(std26, 8, "s3-std26-4ply-gen", skip_decided=False)
+        ensure_evaluated(std26_4ply, 20_000_000, "s3-std26-4ply-20M")
+
+        std26_5ply = expand_top_replies(top_k_per_parent(std26_4ply, 3, 5), 5, "s3-std26-5ply-gen")
+        ensure_evaluated(std26_5ply, 16_000_000, "s3-std26-5ply-16M")
+
+        std26_6ply = expand_top_replies(top_k_per_parent(std26_5ply, 4, 3), 3, "s3-std26-6ply-gen")
+        ensure_evaluated(std26_6ply, 12_000_000, "s3-std26-6ply-12M")
+
+        std26_7ply = expand_top_replies(top_k_per_parent(std26_6ply, 5, 2), 2, "s3-std26-7ply-gen")
+        ensure_evaluated(std26_7ply, 10_000_000, "s3-std26-7ply-10M")
+
+        std26_8ply = best_children_of(std26_7ply)
+        ensure_evaluated(std26_8ply, 8_000_000, "s3-std26-8ply-8M")
+        checkpoint_db("stage3-std26-deep")
+
+        # --- Stage 4: Public Gomocup + Rapfi29 Openings (+1 to +3 ply) ---
+        print(f"\n=== Stage 4/5: Gomocup + Rapfi29 Tournament Openings ({len(tourney)} roots, +3 ply) ===", flush=True)
+        ensure_evaluated(tourney, 20_000_000, "s4-tourney-root-20M")
+
+        t_p1 = expand_top_replies(tourney, 3, "s4-tourney-p1-gen")
+        ensure_evaluated(t_p1, 16_000_000, "s4-tourney-p1-16M", allow_truncate=True)
+
+        # Group by parent length (variable ply roots)
+        t_p1_by_parent: dict[str, list[Moves]] = {}
+        for mv in t_p1:
+            if str(pos_key(mv)) in eval_map:
+                t_p1_by_parent.setdefault(str(pos_key(mv[:-1])), []).append(mv)
+        top_t_p1: list[Moves] = []
+        for lst in t_p1_by_parent.values():
+            lst.sort(key=lambda m: eval_map[str(pos_key(m))]["value"])
+            top_t_p1.extend(lst[:2])
+        if time_left_s() > 300:
+            t_p2 = expand_top_replies(top_t_p1, 2, "s4-tourney-p2-gen")
+            ensure_evaluated(t_p2, 12_000_000, "s4-tourney-p2-12M", allow_truncate=True)
+            t_p2_by_parent: dict[str, list[Moves]] = {}
+            for mv in t_p2:
+                if str(pos_key(mv)) in eval_map:
+                    t_p2_by_parent.setdefault(str(pos_key(mv[:-1])), []).append(mv)
+            top_t_p2: list[Moves] = []
+            for lst in t_p2_by_parent.values():
+                lst.sort(key=lambda m: eval_map[str(pos_key(m))]["value"])
+                top_t_p2.extend(lst[:1])
+            if time_left_s() > 240:
+                ensure_evaluated(best_children_of(top_t_p2), 10_000_000, "s4-tourney-p3-10M", allow_truncate=True)
+        checkpoint_db("stage4-tourney-deep")
+
+        # --- Stage 5: Deepen Balanced Core (ply <= 5, |eval| <= 200) to 32M nodes ---
+        if time_left_s() > 300:
+            print(
+                f"\n=== Stage 5/5: Deepen Balanced Core (ply<=5, |eval|<=200) -> 32M nodes "
+                f"(remaining {time_left_s()/60:.1f}m) ===",
+                flush=True,
+            )
+            deepen_candidates = [
+                rec["moves"]
+                for rec in eval_map.values()
+                if 1 <= len(rec["moves"]) <= 5
+                and rec["label"] == "none"
+                and abs(int(rec["value"])) <= 200
+                and int(rec["nodes"]) < 32_000_000
+            ]
+            deepen_candidates.sort(
+                key=lambda mv: (len(mv), abs(int(eval_map[str(pos_key(mv))]["value"])))
+            )
+            ensure_evaluated(deepen_candidates, 32_000_000, "s5-deepen-32M", allow_truncate=True)
+            checkpoint_db("stage5-deepen-32M")
+        else:
+            print(f"[stage5] skipped (remaining {time_left_s()/60:.1f}m)", flush=True)
+    finally:
+        pool.close()
+
+    print(f"[done] flagship build finished in {(time.monotonic() - t_start)/60:.1f} min", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

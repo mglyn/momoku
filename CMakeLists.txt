@@ -55,6 +55,7 @@ endif()
 add_library(momoku_core STATIC)
 
 target_sources(momoku_core PRIVATE
+    src/database.cpp
     src/engine.cpp
     src/eval.cpp
     src/misc.cpp
@@ -127,6 +128,12 @@ if(BUILD_TESTING AND NOT EMSCRIPTEN)
     )
     target_link_libraries(momoku_search_tests PRIVATE momoku_core)
     add_test(NAME momoku.search COMMAND momoku_search_tests)
+
+    add_executable(momoku_database_tests
+        tests/database_tests.cpp
+    )
+    target_link_libraries(momoku_database_tests PRIVATE momoku_core)
+    add_test(NAME momoku.database COMMAND momoku_database_tests)
 endif()
 
 option(MOMOKU_BUILD_BENCH "Build the local performance benchmark" OFF)
@@ -186,7 +193,7 @@ if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(momoku_nnue PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(momoku_nnue PRIVATE -fsanitize=address,undefined)
 endif()
-target_link_libraries(momoku_core PUBLIC momoku_nnue)
+target_link_libraries(momoku_core PUBLIC momoku_nnue PRIVATE lz4)
 
 if(EMSCRIPTEN)
     include(cmake/WasmTarget.cmake)
