@@ -2407,8 +2407,40 @@ void test_rule_profile_and_param_overrides(SearchHarness& harness) {
 	check(engine.rule() == Rule::Freestyle && engine.get_options()["RazorBase"] == 77,
 		  "switching back to Freestyle must preserve explicit parameter overrides");
 
+	// Explicitly overriding a parameter to the source rule's own default must still mark it overridden,
+	// so cross-rule resolution distinguishes explicit overrides from untouched defaults.
+	const int fsFutilityBase = defaultSearchParams(Rule::Freestyle).futilityBase;
+	check(engine.set_options("FutilityBase", static_cast<size_t>(fsFutilityBase)),
+		  "explicitly setting FutilityBase to its Freestyle default must succeed");
+	check(engine.has_tune_param_override("FutilityBase"),
+		  "explicit set_options equal to default must still set override flag");
+	SearchParams targetRuleDefaults = defaultSearchParams(Rule::Standard);
+	targetRuleDefaults.futilityBase = fsFutilityBase + 17;
+	targetRuleDefaults.policyLmrBias = 310;
+	const SearchParams crossRuleResolved =
+		resolveSearchParams(targetRuleDefaults, [&](std::string_view name) -> std::optional<int> {
+			if (engine.has_tune_param_override(name))
+				return static_cast<int>(engine.get_options()[std::string(name)]);
+			return std::nullopt;
+		});
+	check(crossRuleResolved.razorBase == 77 && crossRuleResolved.futilityBase == fsFutilityBase &&
+			  crossRuleResolved.policyLmrBias == 310,
+		  "cross-rule resolution must inherit explicit overrides (including same-as-default) while keeping target "
+		  "rule defaults for untouched parameters");
+
+	// Out-of-range Rule enum values must be rejected without mutating active rule or parameter overrides.
+	for (Rule badRule : {static_cast<Rule>(RULE_NB), static_cast<Rule>(255)}) {
+		error.clear();
+		check(!engine.set_rule(badRule, error) && !error.empty(),
+			  "set_rule must reject out-of-range Rule enum values with an error message");
+		check(engine.rule() == Rule::Freestyle && engine.has_tune_param_override("RazorBase") &&
+				  engine.get_options()["RazorBase"] == 77,
+			  "rejected set_rule must preserve active rule and parameter overrides");
+	}
+
 	engine.clear_tune_param_overrides();
-	check(!engine.has_tune_param_override("RazorBase"), "clear_tune_param_overrides must clear override set");
+	check(!engine.has_tune_param_override("RazorBase") && !engine.has_tune_param_override("FutilityBase"),
+		  "clear_tune_param_overrides must clear override set");
 	check(engine.get_options()["RazorBase"] == defaultSearchParams(Rule::Freestyle).razorBase,
 		  "clear_tune_param_overrides must restore active rule defaults");
 

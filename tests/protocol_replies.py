@@ -750,16 +750,29 @@ def check_renju_bench_cli(engine):
         if rule_opt_lines != expected_rule_opts:
             raise AssertionError(f"uci Rule option default mismatch after switching rules: {rule_opt_lines!r}")
 
-        def extract_bench_sig(stderr_text):
-            sig = None
-            nodes = None
-            for ln in stderr_text.splitlines():
-                s = ln.strip()
-                if s.startswith("Nodes searched"):
-                    nodes = s.split(":", 1)[1].strip()
-                elif s.startswith("Bench signature"):
-                    sig = s.split(":", 1)[1].strip()
-            return nodes, sig
+        def extract_bench_sig(res, label):
+            if res.returncode != 0:
+                raise AssertionError(f"{label} exited with code {res.returncode}: stderr={res.stderr!r}")
+            bad_info = [
+                ln.strip()
+                for ln in res.stdout.splitlines()
+                if ln.startswith("info string ") and not ln.startswith("info string nnue_isa ")
+            ]
+            if bad_info:
+                raise AssertionError(f"{label} emitted unexpected UCI diagnostics: {bad_info!r}")
+            err_lines = [ln.strip() for ln in res.stderr.splitlines() if ln.strip()]
+            if any(ln.startswith("bench:") or ln.startswith("bench failed") for ln in err_lines):
+                raise AssertionError(f"{label} reported bench error: {res.stderr!r}")
+            if "Rule                : standard" not in err_lines:
+                raise AssertionError(f"{label} did not report Rule=standard: {res.stderr!r}")
+            nodes_vals = [ln.split(":", 1)[1].strip() for ln in err_lines if ln.startswith("Nodes searched")]
+            sig_vals = [ln.split(":", 1)[1].strip() for ln in err_lines if ln.startswith("Bench signature")]
+            if len(nodes_vals) != 1 or not nodes_vals[0].isdigit() or int(nodes_vals[0]) <= 0:
+                raise AssertionError(f"{label} missing valid Nodes searched: {res.stderr!r}")
+            if len(sig_vals) != 1 or not sig_vals[0].startswith("0x") or len(sig_vals[0]) <= 2:
+                raise AssertionError(f"{label} missing valid Bench signature: {res.stderr!r}")
+            int(sig_vals[0], 16)
+            return int(nodes_vals[0]), sig_vals[0]
 
         cli_std = subprocess.run([engine, "bench", "--rule", "standard", "--depth", "6"], capture_output=True, text=True, timeout=30)
         uci_std_clean = subprocess.run(
@@ -769,30 +782,33 @@ def check_renju_bench_cli(engine):
             text=True,
             timeout=30,
         )
+        # Disabling razoring and reverse futility pruning alters depth-6 node counts & signatures,
+        # ensuring this test rejects silently dropped overrides as well as mismatched inheritance.
+        override_cmds = "setoption name RazorMaxDepth value 0\nsetoption name FutilityMaxDepth value 0\n"
         uci_std_ovr_from_fs = subprocess.run(
             [engine],
-            input="setoption name RazorBase value 200\nbench --rule standard --depth 6\nquit\n",
+            input=f"{override_cmds}bench --rule standard --depth 6\nquit\n",
             capture_output=True,
             text=True,
             timeout=30,
         )
         uci_std_ovr_direct = subprocess.run(
             [engine],
-            input="setoption name Rule value standard\nsetoption name RazorBase value 200\nbench --rule standard --depth 6\nquit\n",
+            input=f"setoption name Rule value standard\n{override_cmds}bench --rule standard --depth 6\nquit\n",
             capture_output=True,
             text=True,
             timeout=30,
         )
-        if any(r.returncode != 0 for r in (cli_std, uci_std_clean, uci_std_ovr_from_fs, uci_std_ovr_direct)):
-            raise AssertionError("cross-rule bench consistency check failed to exit 0")
-        sig_cli = extract_bench_sig(cli_std.stderr)
-        sig_clean = extract_bench_sig(uci_std_clean.stderr)
-        sig_ovr_fs = extract_bench_sig(uci_std_ovr_from_fs.stderr)
-        sig_ovr_std = extract_bench_sig(uci_std_ovr_direct.stderr)
-        if sig_clean != sig_cli or sig_cli[0] is None:
+        sig_cli = extract_bench_sig(cli_std, "cli-standard-bench")
+        sig_clean = extract_bench_sig(uci_std_clean, "uci-standard-clean-bench")
+        sig_ovr_fs = extract_bench_sig(uci_std_ovr_from_fs, "uci-cross-rule-override-bench")
+        sig_ovr_std = extract_bench_sig(uci_std_ovr_direct, "uci-direct-override-bench")
+        if sig_clean != sig_cli:
             raise AssertionError(f"interactive cross-rule bench without overrides diverged from CLI bench: {sig_clean!r} != {sig_cli!r}")
+        if sig_ovr_fs == sig_cli:
+            raise AssertionError(f"explicit overrides did not take effect in interactive cross-rule bench: {sig_ovr_fs!r} == {sig_cli!r}")
         if sig_ovr_fs != sig_ovr_std:
-            raise AssertionError(f"interactive cross-rule bench did not preserve explicit override: {sig_ovr_fs!r} != {sig_ovr_std!r}")
+            raise AssertionError(f"interactive cross-rule bench did not preserve explicit overrides: {sig_ovr_fs!r} != {sig_ovr_std!r}")
 
 
 if __name__ == "__main__":

@@ -169,10 +169,42 @@ static_assert(
 						const FType actualBlack = RENJU_BLACK_SUM_TO_FTYPE[bSum < 200u ? bSum : 200u];
 						if (actualBlack != expectedBlack)
 							return false;
+
+						int w5 = 0, wh4 = 0, w4 = 0, w3 = 0;
+						for (Eval::LinePattern p : pats) {
+							const FType lt = Eval::lineThreat(p);
+							if (lt == T5)
+								++w5;
+							else if (lt == TH4)
+								++wh4;
+							else if (lt == T4)
+								++w4;
+							else if (lt == TH3)
+								++w3;
+						}
+						FType expectedWhite = TNone;
+						if (w5)
+							expectedWhite = T5;
+						else if (wh4 || w4 >= 2)
+							expectedWhite = TH4;
+						else if (w4 && w3)
+							expectedWhite = T4H3;
+						else if (w4)
+							expectedWhite = T4;
+						else if (w3 >= 2)
+							expectedWhite = TDH3;
+						else if (w3)
+							expectedWhite = TH3;
+
+						const uint32_t wSum = (LINE_PAIR_THREAT_RENJU[a << 4] + LINE_PAIR_THREAT_RENJU[b << 4] +
+											   LINE_PAIR_THREAT_RENJU[c << 4] + LINE_PAIR_THREAT_RENJU[d << 4]) >>
+											  16;
+						if (wSum >= RENJU_WHITE_SUM_TO_FTYPE.size() || RENJU_WHITE_SUM_TO_FTYPE[wSum] != expectedWhite)
+							return false;
 					}
 		return true;
 	}(),
-	"LINE_PAIR_THREAT_RENJU / RENJU_BLACK_SUM_TO_FTYPE must match Renju Black classification for every 4-line tuple");
+	"LINE_PAIR_THREAT_RENJU tables must match Renju Black and White classifications for every 4-line tuple");
 
 } // namespace RenjuDetail
 
