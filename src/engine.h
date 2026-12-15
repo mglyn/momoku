@@ -19,6 +19,7 @@
 #ifndef ENGINE
 #define ENGINE
 
+#include "database.h"
 #include "nnue.h"
 #include "position.h"
 #include "rule.h"
@@ -55,6 +56,7 @@ class Engine {
 	friend class EngineTestAccess;
 
 	TranspositionTable tt;
+	std::unique_ptr<Database::YXDBStorage> database;
 
 	Options options;
 	Rule rule_ = Rule::Freestyle;
@@ -80,9 +82,7 @@ class Engine {
 	Engine& operator=(const Engine&) = delete;
 	Engine& operator=(Engine&&) = delete;
 
-	~Engine() {
-		wait_for_search_finished();
-	}
+	~Engine();
 
 	// std::uint64_t perft(const std::string& fen, Depth depth);
 
@@ -120,6 +120,17 @@ class Engine {
 	bool load_nnue_pair(const std::filesystem::path& blackPath, const std::filesystem::path& whitePath,
 						std::string& error);
 	void set_nnue_huge_pages(Nnue::HugePageMode mode);
+
+	bool load_database(const std::filesystem::path& path, std::string& error);
+	bool close_database(std::string& error);
+	bool save_database(std::string& error);
+	bool has_database() const;
+	const Database::YXDBStorage* get_database() const;
+	bool db_query(int gameSize, const std::vector<Square>& seq, Database::DBRecord& out) const;
+	std::vector<std::pair<Square, Database::DBRecord>> db_query_children(int gameSize,
+																		 const std::vector<Square>& seq) const;
+	bool db_put(int gameSize, const std::vector<Square>& seq, const Database::DBRecord& rec, std::string& error);
+	bool db_del(int gameSize, const std::vector<Square>& seq, bool& existed, std::string& error);
 
 	const Options& get_options() const;
 

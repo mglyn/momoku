@@ -811,6 +811,135 @@ def check_renju_bench_cli(engine):
             raise AssertionError(f"interactive cross-rule bench did not preserve explicit overrides: {sig_ovr_fs!r} != {sig_ovr_std!r}")
 
 
+def check_database_protocol(engine_path: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        db_path = Path(directory) / "uci_test.db"
+        proc = subprocess.Popen(
+            [engine_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            def send(cmd: str) -> None:
+                proc.stdin.write((cmd + "\n").encode("ascii"))
+                proc.stdin.flush()
+
+            def receive(prefix: bytes) -> bytes:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise AssertionError(f"EOF waiting for {prefix!r}")
+                    if line.startswith(prefix):
+                        return line
+
+            send("uci")
+            seen_db_opt = False
+            seen_book_opt = False
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError("EOF waiting for uciok")
+                if b"option name DatabaseFile" in line:
+                    seen_db_opt = True
+                if b"option name DatabaseBookMinDepth" in line:
+                    seen_book_opt = True
+                if line.strip() == b"uciok":
+                    break
+            if not seen_db_opt or not seen_book_opt:
+                raise AssertionError("DatabaseFile or DatabaseBookMinDepth option missing from uci output")
+
+            send("setoption name DatabaseBookMinDepth value 16")
+            send("setoption name DatabaseBookMinDepth value 0")
+            send(f"setoption name DatabaseFile value {db_path}")
+            send("position startpos moves 7,7 8,8 2,2")
+            send("dbput label ! value 77 depth 6 bound exact text forced test")
+            receive(b"info string db put ok")
+            send("dbquery")
+            hit = receive(b"info string db hit")
+            if b"label !" not in hit or b"value 77" not in hit or b"text forced test" not in hit:
+                raise AssertionError(f"unexpected dbquery reply: {hit!r}")
+
+            # Verify multi-rule isolation over UCI: switching to Standard must miss Freestyle entry.
+            send("setoption name Rule value standard")
+            send("dbquery")
+            receive(b"info string db miss")
+            send("dbput label none value -45 depth 8 bound exact text std entry")
+            receive(b"info string db put ok")
+            send("dbquery")
+            std_hit = receive(b"info string db hit")
+            if b"value -45" not in std_hit or b"text std entry" not in std_hit:
+                raise AssertionError(f"unexpected Standard dbquery reply: {std_hit!r}")
+            send("setoption name Rule value freestyle")
+            send("dbquery")
+            fs_hit = receive(b"info string db hit")
+            if b"value 77" not in fs_hit:
+                raise AssertionError(f"Freestyle DB entry disturbed by Standard write: {fs_hit!r}")
+
+            send("dbsave")
+            receive(b"info string db saved")
+            if not db_path.is_file():
+                raise AssertionError("dbsave did not create database file")
+
+            # Verify child query & root forced move playout from parent position.
+            send("position startpos moves 7,7 8,8")
+            send("dbchildren")
+            child = receive(b"info string dbchild ")
+            if b"2,2" not in child or b"label !" not in child:
+                raise AssertionError(f"unexpected dbchildren reply: {child!r}")
+            receive(b"info string dbchildren count 1")
+
+            send("go depth 4")
+            bm = receive(b"bestmove ").strip()
+            if bm != b"bestmove 2,2":
+                raise AssertionError(f"expected forced DB bestmove 2,2, got {bm!r}")
+
+            send("position startpos moves 7,7 8,8 2,2")
+            send("dbdel")
+            receive(b"info string db del removed")
+            send("dbquery")
+            receive(b"info string db miss")
+
+            bundled_db = Path(__file__).resolve().parents[1] / "data" / "freestyle15.db"
+            if bundled_db.is_file():
+                send("setoption name DatabaseReadonly value true")
+                send(f"setoption name DatabaseFile value {bundled_db}")
+                send("dbinfo")
+                info_line = receive(b"info string db loaded ")
+                if b"records " not in info_line:
+                    raise AssertionError(f"unexpected bundled dbinfo: {info_line!r}")
+                send("position startpos")
+                send("dbquery")
+                empty_hit = receive(b"info string db hit ")
+                if b"label none" not in empty_hit:
+                    raise AssertionError(f"bundled DB empty board must be label none: {empty_hit!r}")
+                send("position startpos moves 2,11")
+                send("dbquery")
+                receive(b"info string db hit ")
+                send("position startpos moves 7,7 7,6 8,6")
+                send("dbquery")
+                receive(b"info string db hit ")
+                # Verify ply-1 `go swapable` uses bundled DB directly: center (7,7) -> instant swap; corner (0,0) -> refute.
+                send("position startpos moves 7,7")
+                send("go depth 4 swapable")
+                swap_reply = receive(b"bestmove ").strip()
+                if swap_reply != b"bestmove swap":
+                    raise AssertionError(f"bundled DB must instantly swap on (7,7), got {swap_reply!r}")
+                send("position startpos moves 0,0")
+                send("go depth 4 swapable")
+                keep_reply = receive(b"bestmove ").strip()
+                if keep_reply in (b"bestmove none", b"bestmove swap"):
+                    raise AssertionError(f"bundled DB must keep and refute corner (0,0), got {keep_reply!r}")
+
+            send("quit")
+            if proc.wait() != 0:
+                raise AssertionError(f"engine exit {proc.returncode} in check_database_protocol")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -823,5 +952,6 @@ if __name__ == "__main__":
     else:
         check(*sys.argv[1:])
         check_renju_bench_cli(sys.argv[1])
+        check_database_protocol(sys.argv[1])
         if len(sys.argv) >= 3 and sys.argv[2]:
             check_hugepages_regressions(sys.argv[1], sys.argv[2])
