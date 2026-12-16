@@ -1391,8 +1391,8 @@ MOMOKU_NOINLINE void Worker::write_database_node(bool PvNode, bool rootNode, Pos
 	bool shouldWrite = ss->db_child_written();
 
 	if (!shouldWrite && (isWin || isLoss)) {
-		const int mateStep =
-			isWin ? std::max(0, VALUE_MATE - bestValue - ss->ply) : std::max(0, VALUE_MATE + bestValue - ss->ply);
+		const int mateStep = isWin ? std::max(1, VALUE_MATE - bestValue - ss->ply + 1)
+								   : std::max(0, VALUE_MATE + bestValue - ss->ply + 1);
 		if ((ss->ply <= dbConfig.mateWritePly && mateStep >= dbConfig.mateWriteMinStep) || db.hit)
 			shouldWrite = true;
 	} else if (!shouldWrite) {
@@ -1702,8 +1702,11 @@ moves_loop:
 								 thisThread->rootMoves[0].pv[0] != Square(pos.gameSize() / 2, pos.gameSize() / 2))));
 	bool customRootTtSent = false;
 	size_t customRootIdx = thisThread->pvIdx;
-	// On iteration 1, enforce 4-tier DB demotion of known LABEL_LOSE (tier 0) root moves
-	// behind any unblocked tier >= 1 candidate so MovePicker policy ties cannot pick a known loss first.
+	// On iteration 1, enforce the full 4-tier DB ordering at the root: consume unblocked
+	// tier-3 (LABEL_WIN) and tier-2 (evaluated/draw) root moves in sorted order ahead of
+	// MovePicker's tier-1 (unknown) moves, and defer tier-0 (LABEL_LOSE) moves until last.
+	std::vector<Square> priorityDbMoves;
+	size_t priorityDbIdx = 0;
 	bool deferDbLoseAtRoot = false;
 	if (rootNode && dbActive && thisThread->completedDepth.load(std::memory_order_relaxed) == 0 &&
 		thisThread->pvIdx < thisThread->pvLast) {
@@ -1712,17 +1715,17 @@ moves_loop:
 		const size_t clampedLast = std::min(thisThread->pvLast, thisThread->rootMoves.size());
 		for (size_t i = thisThread->pvIdx; i < clampedLast; ++i) {
 			const RootMove& rm = thisThread->rootMoves[i];
-			if (rm.dbBlocked)
+			if (rm.dbBlocked || rm.pv.empty())
 				continue;
-			if (rm.dbTier == 0)
+			if (rm.dbTier == 0) {
 				hasLoseTier = true;
-			else
+			} else {
 				hasHigherTier = true;
-			if (hasHigherTier && hasLoseTier) {
-				deferDbLoseAtRoot = true;
-				break;
+				if (!customDbRootMoves && rm.dbTier >= 2)
+					priorityDbMoves.push_back(rm.pv[0]);
 			}
 		}
+		deferDbLoseAtRoot = hasHigherTier && hasLoseTier;
 	}
 	// Cold buffer for root tier-0 (known LABEL_LOSE) deferral on iteration 1.
 	std::vector<Square> deferredDbLoseMoves;
@@ -1771,6 +1774,9 @@ moves_loop:
 					}
 				}
 			}
+		} else if (priorityDbIdx < priorityDbMoves.size()) {
+			moveFromPicker = false;
+			move = priorityDbMoves[priorityDbIdx++];
 		} else {
 			move = mp.nextMove();
 			if (move == Square::NONE) {
@@ -1791,6 +1797,9 @@ moves_loop:
 						break;
 				}
 			}
+			if (moveFromPicker && !priorityDbMoves.empty() &&
+				std::find(priorityDbMoves.begin(), priorityDbMoves.end(), move) != priorityDbMoves.end())
+				continue;
 		}
 
 		if (move == excludedMove)

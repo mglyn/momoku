@@ -965,6 +965,15 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 	return true;
 }
 
+bool UciSession::flush_database_on_exit(std::string& error) {
+	error.clear();
+	engine_.stop();
+	engine_.wait_for_search_finished();
+	if (engine_.get_database() && engine_.get_database()->is_dirty() && engine_.get_options()["DatabaseReadonly"] == 0)
+		return engine_.save_database(error);
+	return true;
+}
+
 // Stockfish-style deterministic benchmark suite across diverse 15x15 freestyle positions.
 // Fixed-depth mode (nodesPerPos == 0) yields a Stockfish-style exact node-count signature
 // that immediately detects any functional change in search, pruning, ordering, or eval.

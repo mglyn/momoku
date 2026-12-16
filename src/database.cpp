@@ -33,6 +33,7 @@
 #include <mutex>
 #include <sstream>
 #include <streambuf>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -47,6 +48,8 @@
 #include <unistd.h>
 #if !defined(__EMSCRIPTEN__)
 #include <iconv.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #endif
 #endif
 
@@ -534,6 +537,164 @@ bool atomic_replace_file(const std::filesystem::path& src, const std::filesystem
 #endif
 }
 
+struct FileFingerprint {
+	bool existed = false;
+	uint64_t size = 0;
+	uint64_t hashLo = 0;
+	uint64_t hashHi = 0;
+};
+
+bool fingerprint_stream(std::istream& is, FileFingerprint& out, std::string& error) {
+	is.clear();
+	is.seekg(0, std::ios::beg);
+	if (!is) {
+		error = "failed to seek YXDB stream for fingerprinting";
+		return false;
+	}
+	uint64_t h1 = 14695981039346656037ULL;
+	uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+	uint64_t total = 0;
+	std::array<char, 16384> buf{};
+	while (is) {
+		is.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+		const std::streamsize got = is.gcount();
+		for (std::streamsize i = 0; i < got; ++i) {
+			const uint8_t b = static_cast<uint8_t>(buf[static_cast<size_t>(i)]);
+			h1 ^= b;
+			h1 *= 1099511628211ULL;
+			h2 ^= static_cast<uint64_t>(b) ^ ((total + static_cast<uint64_t>(i)) & 0xffULL);
+			h2 *= 0x100000001b3ULL;
+			h2 ^= (h2 >> 31);
+		}
+		total += static_cast<uint64_t>(got);
+	}
+	if (is.bad()) {
+		error = "I/O error while fingerprinting YXDB stream";
+		return false;
+	}
+	is.clear();
+	is.seekg(0, std::ios::beg);
+	if (!is) {
+		error = "failed to rewind YXDB stream after fingerprinting";
+		return false;
+	}
+	out = {true, total, h1, h2};
+	return true;
+}
+
+bool fingerprint_file(const std::filesystem::path& path, FileFingerprint& out, std::string& error) {
+	std::error_code ec;
+	const bool exists = std::filesystem::exists(path, ec);
+	if (ec) {
+		error = "failed to inspect YXDB file " + path_to_utf8(path) + ": " + ec.message();
+		return false;
+	}
+	if (!exists) {
+		out = {false, 0, 0, 0};
+		return true;
+	}
+	std::ifstream file(path, std::ios::binary);
+	if (!file.is_open() || !file) {
+		error = "failed to open YXDB file for fingerprinting: " + path_to_utf8(path);
+		return false;
+	}
+	return fingerprint_stream(file, out, error);
+}
+
+std::mutex& flush_commit_mutex() {
+	static std::mutex m;
+	return m;
+}
+
+// Short-lived cross-process commit lock around the baseline check, backup rotation,
+// and atomic rename in flush(). Automatically cleans up the sibling `.lock` file on exit.
+class ScopedFlushLock {
+	std::unique_lock<std::mutex> inProcLock_;
+	std::filesystem::path lockPath_;
+	bool locked_ = false;
+#ifdef _WIN32
+	HANDLE handle_ = INVALID_HANDLE_VALUE;
+#elif !defined(__EMSCRIPTEN__)
+	int fd_ = -1;
+#endif
+
+  public:
+	ScopedFlushLock(const std::filesystem::path& targetPath, std::string& error)
+		: inProcLock_(flush_commit_mutex()), lockPath_(targetPath) {
+		lockPath_ += ".lock";
+#ifdef _WIN32
+		for (int attempt = 0; attempt < 200; ++attempt) {
+			HANDLE h = CreateFileW(lockPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+								   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+			if (h != INVALID_HANDLE_VALUE) {
+				handle_ = h;
+				locked_ = true;
+				return;
+			}
+			const DWORD errCode = GetLastError();
+			if (errCode == ERROR_SHARING_VIOLATION || errCode == ERROR_ACCESS_DENIED) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				continue;
+			}
+			error = "failed to acquire YXDB flush lock " + path_to_utf8(lockPath_) + " (Win32 error " +
+					std::to_string(errCode) + ")";
+			return;
+		}
+		error = "timed out acquiring YXDB flush lock: " + path_to_utf8(lockPath_);
+#elif !defined(__EMSCRIPTEN__)
+		for (int attempt = 0; attempt < 64; ++attempt) {
+			const int fd = ::open(lockPath_.c_str(), O_CREAT | O_RDWR, 0644);
+			if (fd < 0) {
+				error = "failed to open YXDB flush lock " + path_to_utf8(lockPath_) + ": " + std::strerror(errno);
+				return;
+			}
+			while (::flock(fd, LOCK_EX) != 0) {
+				if (errno == EINTR)
+					continue;
+				error = "failed to lock YXDB flush lock " + path_to_utf8(lockPath_) + ": " + std::strerror(errno);
+				::close(fd);
+				return;
+			}
+			struct stat fdStat{};
+			struct stat pathStat{};
+			if (::fstat(fd, &fdStat) == 0 && ::stat(lockPath_.c_str(), &pathStat) == 0 &&
+				fdStat.st_dev == pathStat.st_dev && fdStat.st_ino == pathStat.st_ino) {
+				fd_ = fd;
+				locked_ = true;
+				return;
+			}
+			::close(fd);
+		}
+		error = "failed to stabilize YXDB flush lock: " + path_to_utf8(lockPath_);
+#else
+		locked_ = true;
+#endif
+	}
+
+	ScopedFlushLock(const ScopedFlushLock&) = delete;
+	ScopedFlushLock& operator=(const ScopedFlushLock&) = delete;
+
+	~ScopedFlushLock() {
+#ifdef _WIN32
+		if (handle_ != INVALID_HANDLE_VALUE) {
+			CloseHandle(handle_);
+			handle_ = INVALID_HANDLE_VALUE;
+		}
+#elif !defined(__EMSCRIPTEN__)
+		if (fd_ >= 0) {
+			// Unlink while still holding flock(LOCK_EX) after all file mutations have completed.
+			::unlink(lockPath_.c_str());
+			::close(fd_);
+			fd_ = -1;
+		}
+#endif
+	}
+
+	bool acquired() const {
+		return locked_;
+	}
+};
+
 } // namespace
 
 std::filesystem::path path_from_utf8(std::string_view utf8) {
@@ -557,12 +718,16 @@ DBValue value_to_db(Value v, int ply) {
 	if (!is_valid(v))
 		return 0;
 	if (is_win(v)) {
-		const int step = std::clamp(VALUE_MATE - v - ply, 0, 499);
-		return static_cast<DBValue>(DB_VALUE_MATE - step);
+		// Momoku encodes an immediate 5-in-a-row win as mate_in(ply) (step 0), whereas
+		// YXDB / Rapfi encodes it as DB_VALUE_MATE - 1 (+29999, step 1).
+		const int dbStep = std::clamp(VALUE_MATE - v - ply + 1, 1, 499);
+		return static_cast<DBValue>(DB_VALUE_MATE - dbStep);
 	}
 	if (is_loss(v)) {
-		const int step = std::clamp(VALUE_MATE + v - ply, 0, 499);
-		return static_cast<DBValue>(-DB_VALUE_MATE + step);
+		// Momoku encodes already-five on board as mated_in(ply - 1) (step -1 -> DB -30000)
+		// and unavoidable loss in 2 plies as mated_in(ply + 1) (step 1 -> DB -29998).
+		const int dbStep = std::clamp(VALUE_MATE + v - ply + 1, 0, 499);
+		return static_cast<DBValue>(-DB_VALUE_MATE + dbStep);
 	}
 	return static_cast<DBValue>(std::clamp(v, -29000, 29000));
 }
@@ -570,12 +735,12 @@ DBValue value_to_db(Value v, int ply) {
 Value value_from_db(DBValue dbv, int ply) {
 	const int v = int(dbv);
 	if (v >= DB_VALUE_MATE_IN_MAX_PLY) {
-		const int step = std::clamp(DB_VALUE_MATE - v, 0, MAX_PLY - 1);
-		return mate_in(std::min(step + ply, MAX_PLY - 1));
+		const int dbStep = std::clamp(DB_VALUE_MATE - v, 0, MAX_PLY);
+		return mate_in(std::clamp(ply + dbStep - 1, 0, MAX_PLY - 1));
 	}
 	if (v <= -DB_VALUE_MATE_IN_MAX_PLY) {
-		const int step = std::clamp(DB_VALUE_MATE + v, 0, MAX_PLY - 1);
-		return mated_in(std::min(step + ply, MAX_PLY - 1));
+		const int dbStep = std::clamp(DB_VALUE_MATE + v, 0, MAX_PLY);
+		return mated_in(std::clamp(ply + dbStep - 1, 0, MAX_PLY - 1));
 	}
 	return Value(v);
 }
@@ -752,6 +917,7 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 	numBackups = std::max(0, backups);
 	recordsMap.clear();
 	dirty = false;
+	diskBaseline = {};
 	maxStones.store(0, std::memory_order_relaxed);
 	for (auto& slot : maxStonesByRule)
 		slot.store(0, std::memory_order_relaxed);
@@ -772,6 +938,11 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 		error = "failed to open YXDB file: " + path_to_utf8(filePath);
 		return false;
 	}
+
+	FileFingerprint loadedFp{};
+	if (!fingerprint_stream(file, loadedFp, error))
+		return false;
+	const DiskBaseline loadedBaseline{loadedFp.existed, loadedFp.size, loadedFp.hashLo, loadedFp.hashHi};
 
 	uint32_t magic = 0;
 	file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
@@ -798,9 +969,13 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 				return false;
 			}
 		}
+		diskBaseline = loadedBaseline;
 		return true;
 	}
-	return load_stream(file, ignoreCorrupted, error);
+	if (!load_stream(file, ignoreCorrupted, error))
+		return false;
+	diskBaseline = loadedBaseline;
+	return true;
 }
 
 bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::string& error) {
@@ -1105,8 +1280,10 @@ bool YXDBStorage::flush(std::string& error) {
 		std::filesystem::create_directories(filePath.parent_path(), ec);
 	}
 
-	// Write to an exclusively created unique sibling temporary file so concurrent writers
-	// never clobber each other and crashes never touch the live database.
+	// Stage the full serialized database into an exclusively created unique sibling
+	// temporary file, then serialize the commit step behind a cross-process lock and
+	// baseline content-fingerprint check so independent writers can never silently
+	// overwrite each other's saved records.
 	std::filesystem::path tmpPath;
 	if (!create_exclusive_temp_path(filePath, tmpPath, error))
 		return false;
@@ -1153,8 +1330,33 @@ bool YXDBStorage::flush(std::string& error) {
 		}
 	}
 
+	FileFingerprint newFp{};
+	if (!fingerprint_file(tmpPath, newFp, error)) {
+		cleanupTmp();
+		return false;
+	}
+	const DiskBaseline newBaseline{newFp.existed, newFp.size, newFp.hashLo, newFp.hashHi};
+
+	ScopedFlushLock commitLock(filePath, error);
+	if (!commitLock.acquired()) {
+		cleanupTmp();
+		return false;
+	}
+
+	FileFingerprint currentFp{};
+	if (!fingerprint_file(filePath, currentFp, error)) {
+		cleanupTmp();
+		return false;
+	}
+	const DiskBaseline currentBaseline{currentFp.existed, currentFp.size, currentFp.hashLo, currentFp.hashHi};
+	if (currentBaseline != diskBaseline) {
+		error = "YXDB file changed on disk since it was loaded; refusing to overwrite: " + path_to_utf8(filePath);
+		cleanupTmp();
+		return false;
+	}
+
 	// Create rolling backups while keeping the live file intact on disk until atomic replacement.
-	if (numBackups > 0 && fileExists) {
+	if (numBackups > 0 && currentBaseline.existed) {
 		for (int i = numBackups; i > 1; --i) {
 			const std::filesystem::path src = make_backup_path(filePath, i - 1);
 			const std::filesystem::path dst = make_backup_path(filePath, i);
@@ -1187,6 +1389,7 @@ bool YXDBStorage::flush(std::string& error) {
 		return false;
 	}
 
+	diskBaseline = newBaseline;
 	dirty = false;
 	return true;
 }

@@ -1058,6 +1058,126 @@ def check_database_protocol(engine_path: str) -> None:
             if proc.poll() is None:
                 proc.kill()
 
+        # [P1-01 + P2-03] Concurrent independent CLI writers must never silently overwrite each
+        # other's saved records, and exit-time flush failure on BOTH `quit` and EOF must emit
+        # `info string db error` + stderr diagnostic and return non-zero exit code.
+        for exit_mode in ("quit", "eof"):
+            shared_db = Path(directory) / f"concurrent_exit_{exit_mode}.db"
+            # Seed initial DB S.
+            seed_proc = subprocess.run(
+                [engine_path],
+                input=(
+                    f"setoption name DatabaseFile value {shared_db}\n"
+                    "setoption name DatabaseReadonly value false\n"
+                    "position startpos moves 7,7\n"
+                    "dbput label none value 12 depth 6 bound exact text seed\n"
+                    "dbsave\n"
+                    "quit\n"
+                ).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if seed_proc.returncode != 0 or b"info string db saved " not in seed_proc.stdout:
+                raise AssertionError(
+                    f"seed process failed ({exit_mode}): stdout={seed_proc.stdout!r} stderr={seed_proc.stderr!r}"
+                )
+
+            # Launch stale writer B first so it snapshots S.
+            with subprocess.Popen(
+                [engine_path],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            ) as proc_b:
+                try:
+                    proc_b.stdin.write(
+                        (
+                            f"setoption name DatabaseFile value {shared_db}\n"
+                            "setoption name DatabaseReadonly value false\n"
+                            "position startpos moves 7,7 8,8\n"
+                            "dbput label none value -20 depth 6 bound exact text from-B\n"
+                            "isready\n"
+                        ).encode("utf-8")
+                    )
+                    proc_b.stdin.flush()
+                    put_ok_b = False
+                    for line in iter(proc_b.stdout.readline, b""):
+                        if line.startswith(b"info string db put ok"):
+                            put_ok_b = True
+                        if line.startswith(b"readyok"):
+                            break
+                    else:
+                        raise AssertionError(f"proc_b EOF before readyok ({exit_mode})")
+                    if not put_ok_b:
+                        raise AssertionError(f"proc_b dbput did not succeed ({exit_mode})")
+
+                    # Writer A opens S, writes X, and saves S + X to disk.
+                    proc_a = subprocess.run(
+                        [engine_path],
+                        input=(
+                            f"setoption name DatabaseFile value {shared_db}\n"
+                            "setoption name DatabaseReadonly value false\n"
+                            "position startpos moves 7,7 7,8\n"
+                            "dbput label ! value 35 depth 8 bound exact text from-A\n"
+                            "dbsave\n"
+                            "quit\n"
+                        ).encode("utf-8"),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc_a.returncode != 0 or b"info string db saved " not in proc_a.stdout:
+                        raise AssertionError(f"writer A failed ({exit_mode}): {proc_a.stdout!r} {proc_a.stderr!r}")
+
+                    # Now ask stale writer B to exit via `quit` or EOF.
+                    if exit_mode == "quit":
+                        proc_b.stdin.write(b"quit\n")
+                        proc_b.stdin.flush()
+                    proc_b.stdin.close()
+                    out_b = proc_b.stdout.read()
+                    err_b = proc_b.stderr.read()
+                    rc_b = proc_b.wait(timeout=15)
+                    if rc_b == 0:
+                        raise AssertionError(
+                            f"P2-03 ({exit_mode}): expected non-zero exit code on failed exit flush, got 0"
+                        )
+                    if b"info string db error " not in out_b or b"database flush on exit failed:" not in err_b:
+                        raise AssertionError(
+                            f"P2-03 ({exit_mode}): missing exit flush diagnostics: stdout={out_b!r} stderr={err_b!r}"
+                        )
+                finally:
+                    if proc_b.poll() is None:
+                        proc_b.kill()
+
+            # Verify writer A's record X survived on disk and writer B's record Y did NOT overwrite it.
+            verify_proc = subprocess.run(
+                [engine_path],
+                input=(
+                    f"setoption name DatabaseFile value {shared_db}\n"
+                    "position startpos moves 7,7 7,8\n"
+                    "dbquery\n"
+                    "position startpos moves 7,7 8,8\n"
+                    "dbquery\n"
+                    "quit\n"
+                ).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                check=False,
+            )
+            if (
+                verify_proc.returncode != 0
+                or b"info string db hit label ! value 35 depth 8 bound exact text from-A" not in verify_proc.stdout
+                or b"info string db miss" not in verify_proc.stdout
+            ):
+                raise AssertionError(
+                    f"P1-01 ({exit_mode}): disk DB state corrupted after refused exit flush: {verify_proc.stdout!r}"
+                )
+
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
