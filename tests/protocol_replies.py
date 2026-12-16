@@ -956,21 +956,22 @@ def check_database_protocol(engine_path: str) -> None:
             send("setoption name DatabaseReadonly value true")
             send(f"setoption name DatabaseFile value {ctrl_db}")
             send("position startpos moves 7,7")
-            send("dbquery")
-            ctrl_hit = receive(b"info string db hit ")
-            if b"\\nbestmove 0,0\\r\\tend\\0tail" not in ctrl_hit:
-                raise AssertionError(f"control characters in DB comment were not escaped cleanly: {ctrl_hit!r}")
             send("isready")
-            leaked_lines = []
+            receive(b"readyok")
+            send("dbquery")
+            send("isready")
+            query_lines = []
             while True:
                 line = proc.stdout.readline()
                 if not line:
                     raise AssertionError("EOF waiting for readyok after sanitized dbquery")
                 if line.strip() == b"readyok":
                     break
-                leaked_lines.append(line)
-            if leaked_lines:
-                raise AssertionError(f"unexpected extra UCI lines leaked after sanitized dbquery: {leaked_lines!r}")
+                query_lines.append(line)
+            if len(query_lines) != 1 or not query_lines[0].startswith(b"info string db hit "):
+                raise AssertionError(f"expected exactly one db hit line before readyok, got: {query_lines!r}")
+            if b"\\nbestmove 0,0\\r\\tend\\0tail" not in query_lines[0]:
+                raise AssertionError(f"control characters in DB comment were not escaped cleanly: {query_lines[0]!r}")
 
             # [R2-P2-05] Switching DatabaseReadonly false -> true over UCI flushes dirty writes cleanly.
             rw_db = Path(directory) / "uci_rw_flush.db"

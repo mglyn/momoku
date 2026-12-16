@@ -812,22 +812,33 @@ void Worker::start_searching() {
 	bool promotedDbWin = false;
 	if (dbWinMove != Square::NONE && !bestThread->rootMoves.empty() &&
 		bestThread->rootMoves[0].score < VALUE_MATE_IN_MAX_PLY) {
-		auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
-		if (it != bestThread->rootMoves.end()) {
-			it->score = it->uciScore = dbWinValue;
-			it->scoreLowerbound = it->scoreUpperbound = false;
-			if (it->pv.empty())
-				it->pv.push_back(dbWinMove);
-			std::stable_sort(bestThread->rootMoves.begin(), bestThread->rootMoves.end());
-		} else {
-			RootMove winMove(dbWinMove);
-			winMove.score = winMove.previousScore = winMove.averageScore = winMove.uciScore = dbWinValue;
-			bestThread->rootMoves.insert(bestThread->rootMoves.begin(), std::move(winMove));
+		bool dbWinBlocked = false;
+		for (const auto& th : threads) {
+			const auto& rms = th->worker->rootMoves;
+			auto thIt = std::find(rms.begin(), rms.end(), dbWinMove);
+			if (thIt != rms.end() && thIt->dbBlocked) {
+				dbWinBlocked = true;
+				break;
+			}
 		}
-		const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
-		bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
-		bestThread->completedRootScore = dbWinValue;
-		promotedDbWin = true;
+		if (!dbWinBlocked) {
+			auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
+			if (it != bestThread->rootMoves.end()) {
+				it->score = it->uciScore = dbWinValue;
+				it->scoreLowerbound = it->scoreUpperbound = false;
+				if (it->pv.empty())
+					it->pv.push_back(dbWinMove);
+				std::stable_sort(bestThread->rootMoves.begin(), bestThread->rootMoves.end());
+			} else {
+				RootMove winMove(dbWinMove);
+				winMove.score = winMove.previousScore = winMove.averageScore = winMove.uciScore = dbWinValue;
+				bestThread->rootMoves.insert(bestThread->rootMoves.begin(), std::move(winMove));
+			}
+			const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
+			bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
+			bestThread->completedRootScore = dbWinValue;
+			promotedDbWin = true;
+		}
 	}
 
 	const bool hasScoredRootMove =
@@ -1004,6 +1015,7 @@ void Worker::iterative_deepening() {
 					for (size_t k = pvIdx; k < pvLast; ++k) {
 						rootMoves[k].score = rootMoves[k].uciScore = rootMoves[k].previousScore = -VALUE_INFINITE;
 						rootMoves[k].scoreLowerbound = rootMoves[k].scoreUpperbound = false;
+						rootMoves[k].dbBlocked = true;
 						if (!rootMoves[k].pv.empty())
 							rootMoves[k].pv.resize(1);
 					}
@@ -1760,6 +1772,7 @@ moves_loop:
 					RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
 					rm.score = rm.uciScore = -VALUE_INFINITE;
 					rm.scoreLowerbound = rm.scoreUpperbound = false;
+					rm.dbBlocked = true;
 					rm.pv.resize(1);
 				}
 				continue;
@@ -1775,6 +1788,7 @@ moves_loop:
 				++nonMatedCount;
 
 			RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
+			rm.dbBlocked = false;
 
 			rm.effort += nodes - nodeCount;
 
@@ -1939,10 +1953,9 @@ moves_loop:
 	// Write gathered information in transposition table. Under opT, ss->staticEval
 	// is only a parent-negated proxy rather than a true static evaluation, so never
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
-	// In writable DB mode, avoid caching block-skipped subtrees in TT so ancestors
-	// cannot inherit a partial-block cutoff and persist a fake full-position record.
-	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) &&
-		!(dbActive && !dbConfig.readonly && ss->db_block_skipped())) {
+	// Never cache block-skipped subtrees in TT (in any DB mode) so neither current nor
+	// later writable searches can inherit a partial-block cutoff and persist a fake record.
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && !(dbActive && ss->db_block_skipped())) {
 		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
 		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttEval,
 					   tt.generation());
