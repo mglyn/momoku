@@ -270,7 +270,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		filtered.reserve(rootMoves.size());
 		for (const RootMove& rm : rootMoves) {
 			Database::DBRecord rec;
-			if (db->get(Database::construct_child_key(rawParent, rm.pv[0]), rec, Database::RECORD_MASK_LABEL) &&
+			if (db->get_child(rawParent, rm.pv[0], rec, Database::RECORD_MASK_LABEL) &&
 				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE) {
 				anyBlockedAtRoot = true;
 				continue;
@@ -285,7 +285,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			const Piece us = pos.side_to_move();
 			const Piece op = ~us;
 			const bool quietBoard =
-				!pos.effectiveTH4Count(us) && !pos.effectiveTH4Count(op) && !pos.hasAnyT4H3Candidate(op);
+				!pos.effectiveTH4Count(us) && !pos.effectiveTH4Count(op) && genT4H3Defence(pos).empty();
 			const int n = pos.gameSize();
 			for (int x = 0; x < n; ++x) {
 				for (int y = 0; y < n; ++y) {
@@ -296,7 +296,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
 						continue;
 					Database::DBRecord rec;
-					if (db->get(Database::construct_child_key(rawParent, sq), rec, Database::RECORD_MASK_LABEL)) {
+					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
 						const Database::DBLabel lbl = Database::normalize_label(rec.label);
 						if (lbl == Database::LABEL_FORCEMOVE || lbl == Database::LABEL_WIN ||
 							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE))

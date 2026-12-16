@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import queue
@@ -37,6 +38,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_books as bb  # noqa: E402
@@ -47,6 +53,8 @@ MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 Moves = list[tuple[int, int]]
 VALID_DB_LABELS = frozenset({"none", "w", "l", "d", "!", "x", "null"})
 VALID_DB_BOUNDS = frozenset({"exact", "lower", "upper", "none"})
+CACHE_SCHEMA_VERSION = 1
+MODEL_FILE_SUFFIXES = (".bin", ".bin.lz4", ".lz4", ".nnue", ".onnx", ".weights", ".dat")
 
 
 def parse_rapfi_eval(token: str) -> tuple[str, int]:
@@ -125,6 +133,100 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_identity(path: Path) -> str:
+    try:
+        if path.is_file():
+            return f"sha256:{sha256_file(path)}"
+    except OSError:
+        pass
+    return f"missing:{path}"
+
+
+def _collect_strings(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_strings(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_strings(v, out)
+
+
+def discover_model_files(config_path: Path, rapfi_dir: Path) -> dict[str, str]:
+    """Return sorted {label: sha256} for model/weight files referenced by config.toml or inside rapfi_dir."""
+    candidates: dict[Path, str] = {}
+
+    def consider(raw: Path, label: str) -> None:
+        try:
+            if raw.is_file():
+                resolved = raw.resolve()
+                candidates.setdefault(resolved, label)
+        except OSError:
+            pass
+
+    if config_path.is_file():
+        strings: list[str] = []
+        try:
+            text = config_path.read_text(encoding="utf-8")
+            if tomllib is not None:
+                _collect_strings(tomllib.loads(text), strings)
+            else:
+                strings.extend(m[0] or m[1] for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', text))
+        except Exception:
+            try:
+                text = config_path.read_text(encoding="utf-8", errors="replace")
+                strings.extend(m[0] or m[1] for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', text))
+            except OSError:
+                pass
+        for raw_s in strings:
+            s = raw_s if isinstance(raw_s, str) else ""
+            if not s or "\n" in s or "\r" in s:
+                continue
+            low = s.lower()
+            if any(low.endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                p = Path(s)
+                if not p.is_absolute():
+                    p = rapfi_dir / p
+                consider(p, f"config:{s}")
+
+    try:
+        if rapfi_dir.is_dir():
+            for entry in sorted(rapfi_dir.iterdir()):
+                if entry.is_file() and any(entry.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                    consider(entry, entry.name)
+                elif entry.is_dir():
+                    for sub in sorted(entry.iterdir()):
+                        if sub.is_file() and any(sub.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                            consider(sub, f"{entry.name}/{sub.name}")
+    except OSError:
+        pass
+
+    identities: dict[str, str] = {}
+    for resolved, label in sorted(candidates.items(), key=lambda kv: kv[1]):
+        identities[label] = _file_identity(resolved)
+    return identities
+
+
+def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any]:
+    """Bind build caches to Rapfi binary, config.toml, referenced Mix9SVQ models, and cache schema."""
+    config_path = rapfi_dir / "config.toml"
+    return {
+        "cache_schema_version": CACHE_SCHEMA_VERSION,
+        "rapfi": _file_identity(rapfi),
+        "config_toml": _file_identity(config_path),
+        "models": discover_model_files(config_path, rapfi_dir),
+    }
 
 
 class RapfiAnalyst:
@@ -422,6 +524,16 @@ def validate_db_record(rec: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def validate_analysis_record(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate a cached Rapfi analysis record (rejecting manual/control labels x/!/null and empty budgets)."""
+    vr = validate_db_record(rec)
+    if vr is None:
+        return None
+    if vr["label"] not in EVAL_DB_LABELS or vr["depth"] < 1 or vr["nodes"] < 1:
+        return None
+    return vr
+
+
 def merge_cached_replies(
     mv: Moves, entry: Any, rnodes: int, seed: list[tuple[int, int]]
 ) -> tuple[list[tuple[int, int]], bool]:
@@ -592,45 +704,77 @@ def main() -> int:
     def time_left_s() -> float:
         return deadline - time.monotonic()
 
+    expected_manifest = build_cache_manifest(args.rapfi, args.rapfi_dir)
     cache_path = args.work / "evaluated.json"
+    replies_cache_path = args.work / "replies_cache.json"
+
     eval_map: dict[str, dict[str, Any]] = {}
     if cache_path.exists():
-        dropped = 0
-        for raw_rec in json.loads(cache_path.read_text(encoding="utf-8")):
-            rec = validate_db_record(raw_rec)
-            if rec is None:
-                dropped += 1
-                continue
-            mv = rec["moves"]
-            # Always re-derive empty board from (7,7), and drop any bogus non-mate depth-1 mate fallback.
-            if not mv:
-                dropped += 1
-                continue
-            best = tuple(rec["best"]) if rec.get("best") else None
-            if (
-                rec.get("label") == "l"
-                and rec.get("value") == 29999
-                and rec.get("depth") == 1
-                and (best is None or not bb.has_five(mv + [best]))
-            ):
-                dropped += 1
-                continue
-            eval_map[str(pos_key(mv))] = rec
-        print(f"[resume] loaded {len(eval_map)} cached evaluations (dropped {dropped} invalid)", flush=True)
+        try:
+            raw_eval_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw_eval_payload = None
+        if (
+            isinstance(raw_eval_payload, dict)
+            and raw_eval_payload.get("manifest") == expected_manifest
+            and isinstance(raw_eval_payload.get("records"), list)
+        ):
+            dropped = 0
+            for raw_rec in raw_eval_payload["records"]:
+                rec = validate_analysis_record(raw_rec)
+                if rec is None:
+                    dropped += 1
+                    continue
+                mv = rec["moves"]
+                # Always re-derive empty board from (7,7), and drop any bogus non-mate depth-1 mate fallback.
+                if not mv:
+                    dropped += 1
+                    continue
+                best = tuple(rec["best"]) if rec.get("best") else None
+                if (
+                    rec.get("label") == "l"
+                    and rec.get("value") == 29999
+                    and rec.get("depth") == 1
+                    and (best is None or not bb.has_five(mv + [best]))
+                ):
+                    dropped += 1
+                    continue
+                eval_map[str(pos_key(mv))] = rec
+            print(f"[resume] loaded {len(eval_map)} cached evaluations (dropped {dropped} invalid)", flush=True)
+        else:
+            print(
+                "[resume] evaluated.json manifest missing or mismatched with current Rapfi/config/model identity; "
+                "ignoring stale evaluation cache",
+                flush=True,
+            )
 
-    replies_cache_path = args.work / "replies_cache.json"
     replies_cache: dict[str, dict[str, Any]] = {}
     if replies_cache_path.exists():
-        replies_cache = json.loads(replies_cache_path.read_text(encoding="utf-8"))
-        print(f"[resume] loaded {len(replies_cache)} cached reply lists", flush=True)
+        try:
+            raw_replies_payload = json.loads(replies_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw_replies_payload = None
+        if (
+            isinstance(raw_replies_payload, dict)
+            and raw_replies_payload.get("manifest") == expected_manifest
+            and isinstance(raw_replies_payload.get("replies"), dict)
+        ):
+            replies_cache = raw_replies_payload["replies"]
+            print(f"[resume] loaded {len(replies_cache)} cached reply lists", flush=True)
+        else:
+            print(
+                "[resume] replies_cache.json manifest missing or mismatched with current Rapfi/config/model identity; "
+                "ignoring stale reply cache",
+                flush=True,
+            )
 
     pool = AnalystPool(args.rapfi, args.rapfi_dir, args.workers)
     try:
         def save_eval_cache() -> None:
-            atomic_write_json(cache_path, list(eval_map.values()))
+            atomic_write_json(cache_path, {"manifest": expected_manifest, "records": list(eval_map.values())})
 
         def save_replies_cache() -> None:
-            atomic_write_json(replies_cache_path, replies_cache)
+            atomic_write_json(replies_cache_path, {"manifest": expected_manifest, "replies": replies_cache})
 
         def checkpoint_db(tag: str) -> None:
             save_eval_cache()

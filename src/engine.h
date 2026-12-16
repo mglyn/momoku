@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,6 +49,7 @@ class Options {
 	int64_t operator[](const std::string&) const;
 	int64_t& operator[](const std::string&);
 	std::size_t count(const std::string& name) const;
+	std::optional<std::string_view> canonical_key(const std::string& name) const;
 };
 
 class Engine {

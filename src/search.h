@@ -98,7 +98,7 @@ struct RootMove {
 	bool scoreUpperbound = false;
 	bool swap = false;
 	bool dbBlocked = false;
-	bool dbRanked = false;
+	uint8_t dbTier = 1; // 3 = LABEL_WIN, 2 = evaluated/draw, 1 = unknown (default), 0 = LABEL_LOSE
 	int selDepth = 0;
 	std::vector<Square> pv;
 
@@ -363,5 +363,8 @@ bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedS
 								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth);
 
 void reconcile_blocked_root_moves(const std::vector<Worker*>& workers);
+
+bool should_republish_reconciled_root_pv(bool isMainBestThread, Square preBest, Value preScore, size_t preMultiPV,
+										 const std::vector<RootMove>& postRootMoves, size_t postMultiPV);
 
 #endif

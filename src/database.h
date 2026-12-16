@@ -279,6 +279,7 @@ class YXDBStorage {
 
 	void update_max_stones(Rule rule, uint16_t keyStones);
 	std::map<DBKey, DBRecord>::const_iterator find_canonical_locked(const DBKey& key) const;
+	bool get_canonical(const DBKey& canonicalKey, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
 	bool get_canonical_versioned(const DBKey& canonicalKey, DBRecord& record, DBRecordMask mask,
 								 uint64_t& outVersion) const;
 	bool load_stream(std::istream& is, bool ignoreCorrupted, std::string& error);
@@ -291,6 +292,7 @@ class YXDBStorage {
 	bool flush(std::string& error);
 
 	bool get(const DBKey& key, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
+	bool get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
 	bool get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const;
 	void set(const DBKey& key, const DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL);
 	bool save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule,

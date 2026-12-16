@@ -96,6 +96,13 @@ std::size_t Options::count(const std::string& name) const {
 	return optionsMap.count(name);
 }
 
+std::optional<std::string_view> Options::canonical_key(const std::string& name) const {
+	auto it = optionsMap.find(name);
+	if (it == optionsMap.end())
+		return std::nullopt;
+	return std::string_view(it->first);
+}
+
 int64_t Options::operator[](const std::string& name) const {
 	auto it = optionsMap.find(name);
 	return it != optionsMap.end() ? it->second : 0;
@@ -176,28 +183,29 @@ bool Engine::set_options(std::string option, size_t value) {
 		return true;
 	}
 
-	if (options.count(option)) {
-		if (option == "DatabaseReadonly") {
+	if (const auto canonical = options.canonical_key(option)) {
+		const std::string_view key = *canonical;
+		if (key == "DatabaseReadonly") {
 			std::string ignoredError;
 			return set_database_readonly(value != 0, ignoredError);
 		}
 		wait_for_search_finished();
-		if (option == "Threads")
+		if (key == "Threads")
 			value = std::max<size_t>(1, value);
 		options[option] = value;
 
-		if (option == "Threads") {
+		if (key == "Threads") {
 			Nnue::setThreadCount(value);
 			threads.set({options, threads, tt, database.get()}, updateContext);
 		}
-		if (option == "max_memory") {
+		if (key == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
 			options["max_memory"] = static_cast<int64_t>(tt.size_bytes());
 		}
-		if (option == "DatabaseCompress" && database) {
+		if (key == "DatabaseCompress" && database) {
 			database->set_compressed(value != 0);
 		}
-		if (option == "DatabaseBackups" && database) {
+		if (key == "DatabaseBackups" && database) {
 			database->set_backups(static_cast<int>(value));
 		}
 		return true;
@@ -375,9 +383,8 @@ std::vector<std::pair<Square, Database::DBRecord>> Engine::db_query_children(int
 			const Square sq(x, y);
 			if ((*pos)[sq] != Empty)
 				continue;
-			const Database::DBKey childKey = Database::construct_child_key(rawParent, sq);
 			Database::DBRecord rec;
-			if (database->get(childKey, rec, Database::RECORD_MASK_ALL))
+			if (database->get_child(rawParent, sq, rec, Database::RECORD_MASK_ALL))
 				out.emplace_back(sq, std::move(rec));
 		}
 	}
@@ -490,7 +497,7 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 				if (!pos.isLegalMove(sq) || pos.cand(sq))
 					continue;
 				Database::DBRecord rec;
-				if (database->get(Database::construct_child_key(rawParent, sq), rec, Database::RECORD_MASK_LABEL)) {
+				if (database->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
 					const Database::DBLabel lbl = Database::normalize_label(rec.label);
 					if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
 						dbMask.set(sq._sq);
