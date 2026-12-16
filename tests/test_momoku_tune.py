@@ -3030,58 +3030,157 @@ class TestMomokuTune(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 err_analyst.analyze([(7, 7)], 50_000_000)
 
-        # [R14-P3-01] RapfiAnalyst reader thread must always enqueue EOF sentinel on decode/IO error,
-        # propagate the underlying exception immediately without waiting 900s, convert queue.Empty to
-        # TimeoutError, and configure Popen with explicit UTF-8 replacement decoding.
+    def test_rapfi_analyst_reader_failure_and_pool_reuse(self):
+        """[R14-P3-01, R15-P3-01 & T15-02] Pure-memory RapfiAnalyst reader error/EOF persistence and AnalystPool reuse."""
+        import importlib.util
+        import threading
+        import time
+
+        spec = importlib.util.spec_from_file_location(
+            "build_freestyle_db_reader_mod",
+            Path(__file__).resolve().parents[1] / "scripts" / "openings" / "build_freestyle_db.py",
+        )
+        assert spec is not None and spec.loader is not None
+        bfdb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bfdb)
+
         class DummyProc:
             def __init__(self, stdout_obj):
+                self.stdin = io.StringIO()
                 self.stdout = stdout_obj
 
-        # 1) UnicodeDecodeError in reader (e.g., 3-byte UTF-8 Chinese char decoded under strict GBK)
+        # 1) UnicodeDecodeError: 1st AND repeated subsequent _until() calls fail immediately with chained cause.
         bad_utf8_as_gbk = io.TextIOWrapper(io.BytesIO("中\n".encode("utf-8")), encoding="gbk", errors="strict")
         dec_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         dec_analyst._read_error = None
+        dec_analyst._reader_closed = False
         dec_analyst.lines = bfdb.queue.Queue()
         dec_analyst.p = DummyProc(bad_utf8_as_gbk)
         dec_analyst._read()
         self.assertEqual(dec_analyst.lines.qsize(), 1, "R14-P3-01: _read() must enqueue None sentinel on decode error")
-        with self.assertRaises(RuntimeError) as dec_ctx:
-            dec_analyst._until(lambda ln: ln == "OK", timeout=900.0)
-        self.assertIsInstance(dec_ctx.exception.__cause__, UnicodeDecodeError)
+        for attempt in range(3):
+            with self.assertRaises(RuntimeError) as dec_ctx:
+                dec_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+            self.assertIsInstance(
+                dec_ctx.exception.__cause__,
+                UnicodeDecodeError,
+                f"R15-P3-01: decode failure cause must persist on call #{attempt + 1}",
+            )
 
-        # 2) OSError in reader
+        # 2) OSError in reader: repeated _until() calls fail immediately with OSError cause.
         class FailingStdout:
             def __iter__(self):
                 raise OSError("broken pipe")
 
         io_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         io_analyst._read_error = None
+        io_analyst._reader_closed = False
         io_analyst.lines = bfdb.queue.Queue()
         io_analyst.p = DummyProc(FailingStdout())
         io_analyst._read()
-        with self.assertRaises(RuntimeError) as io_ctx:
-            io_analyst._until(lambda ln: ln == "OK", timeout=900.0)
-        self.assertIsInstance(io_ctx.exception.__cause__, OSError)
+        for attempt in range(3):
+            with self.assertRaises(RuntimeError) as io_ctx:
+                io_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+            self.assertIsInstance(
+                io_ctx.exception.__cause__,
+                OSError,
+                f"R15-P3-01: OSError cause must persist on call #{attempt + 1}",
+            )
 
-        # 3) Normal EOF
+        # 3) Normal EOF: repeated _until() calls immediately raise 'exited unexpectedly' (no cause).
         eof_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         eof_analyst._read_error = None
+        eof_analyst._reader_closed = False
         eof_analyst.lines = bfdb.queue.Queue()
         eof_analyst.p = DummyProc(io.StringIO(""))
         eof_analyst._read()
-        with self.assertRaises(RuntimeError) as eof_ctx:
-            eof_analyst._until(lambda ln: ln == "OK", timeout=900.0)
-        self.assertIn("exited unexpectedly", str(eof_ctx.exception))
-        self.assertIsNone(eof_ctx.exception.__cause__)
+        for _ in range(3):
+            with self.assertRaises(RuntimeError) as eof_ctx:
+                eof_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+            self.assertIn("exited unexpectedly", str(eof_ctx.exception))
+            self.assertIsNone(eof_ctx.exception.__cause__)
 
-        # 4) Genuine timeout raises TimeoutError (not raw queue.Empty)
+        # 4) Queued valid output before EOF is still drained in FIFO order before EOF error surfaces.
+        drain_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        drain_analyst._read_error = None
+        drain_analyst._reader_closed = False
+        drain_analyst.lines = bfdb.queue.Queue()
+        drain_analyst.p = DummyProc(io.StringIO("OK\n"))
+        drain_analyst._read()
+        self.assertEqual(drain_analyst._until(lambda ln: ln == "OK", timeout=900.0), ["OK"])
+        with self.assertRaises(RuntimeError) as post_drain_ctx:
+            drain_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+        self.assertIn("exited unexpectedly", str(post_drain_ctx.exception))
+
+        # 5) Genuine timeout raises TimeoutError (not raw queue.Empty).
         to_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         to_analyst._read_error = None
+        to_analyst._reader_closed = False
         to_analyst.lines = bfdb.queue.Queue()
         with self.assertRaises(TimeoutError):
             to_analyst._until(lambda ln: ln == "OK", timeout=0.02)
 
-        # 5) RapfiAnalyst.__init__ passes explicit encoding="utf-8", errors="replace" to Popen
+        # 6) [R15-P3-01 & T15-02] AnalystPool.run() with 2 engines and 3 tasks: engine #1 stays busy until
+        # engine #2 (whose reader threw OSError but whose stdin remains writable) is returned and reused by
+        # task #3. Task #3 must fail IMMEDIATELY with RuntimeError(cause=OSError), never waiting 900s!
+        good_eng = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        good_eng._read_error = None
+        good_eng._reader_closed = False
+        good_eng.lines = bfdb.queue.Queue()
+        good_eng.p = DummyProc(io.StringIO(""))
+
+        bad_eng = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        bad_eng._read_error = None
+        bad_eng._reader_closed = False
+        bad_eng.lines = bfdb.queue.Queue()
+        bad_eng.p = DummyProc(FailingStdout())
+        bad_eng._read()
+
+        pool = bfdb.AnalystPool.__new__(bfdb.AnalystPool)
+        pool.size = 2
+        pool.engines = bfdb.queue.Queue()
+        pool.engines.put(good_eng)
+        pool.engines.put(bad_eng)
+
+        bad_seen_count = 0
+        bad_errors: list[BaseException] = []
+        bad_count_lock = threading.Lock()
+        release_good = threading.Event()
+        task3_started_on_bad = threading.Event()
+
+        def pool_fn(eng, item):
+            nonlocal bad_seen_count
+            if eng is good_eng:
+                # Hold good_eng until bad_eng has been reused by a second task (or safety timeout).
+                release_good.wait(timeout=2.0)
+                return {"item": item, "ok": True}
+            with bad_count_lock:
+                bad_seen_count += 1
+                call_no = bad_seen_count
+            if call_no >= 2:
+                task3_started_on_bad.set()
+            try:
+                eng.analyze([(7, 7)], 1000)
+            except BaseException as exc:
+                with bad_count_lock:
+                    bad_errors.append(exc)
+                if call_no >= 2:
+                    release_good.set()
+                raise
+
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as pool_err:
+            pool.run(pool_fn, ["t1", "t2", "t3"], "r15-pool-reuse")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0, "R15-P3-01: reused broken engine in AnalystPool must fail immediately")
+        self.assertIsInstance(pool_err.exception.__cause__, OSError)
+        self.assertTrue(task3_started_on_bad.is_set(), "T15-02 precondition: bad engine must be reused by task #3")
+        self.assertGreaterEqual(len(bad_errors), 2)
+        for err in bad_errors:
+            self.assertIsInstance(err, RuntimeError)
+            self.assertIsInstance(err.__cause__, OSError)
+
+        # 7) Pure-memory RapfiAnalyst.__init__ Popen kwargs check (no temp directory or disk writes).
         popen_kwargs: dict[str, Any] = {}
 
         class InitFakeProc:
@@ -3099,12 +3198,13 @@ class TestMomokuTune(unittest.TestCase):
             popen_kwargs.update(kwargs)
             return InitFakeProc()
 
-        with tempfile.TemporaryDirectory() as rtd:
-            rbin = Path(rtd) / "rapfi"
-            rbin.write_bytes(b"fake")
-            with patch.object(bfdb.subprocess, "Popen", side_effect=capture_popen):
-                inst = bfdb.RapfiAnalyst(rbin, Path(rtd))
-                inst.close()
+        fake_bin = Path(sys.executable)
+        with (
+            patch.object(bfdb, "_resolve_executable", return_value=fake_bin),
+            patch.object(bfdb.subprocess, "Popen", side_effect=capture_popen),
+        ):
+            inst = bfdb.RapfiAnalyst(fake_bin, fake_bin.parent)
+            inst.close()
         self.assertEqual(popen_kwargs.get("encoding"), "utf-8")
         self.assertEqual(popen_kwargs.get("errors"), "replace")
 

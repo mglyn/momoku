@@ -348,6 +348,7 @@ class RapfiAnalyst:
         exe_resolved = _resolve_executable(Path(exe))
         workdir_resolved = Path(workdir).resolve()
         self._read_error: BaseException | None = None
+        self._reader_closed = False
         self.p = subprocess.Popen(
             [str(exe_resolved), "--config", str(workdir_resolved / "config.toml")],
             cwd=workdir_resolved,
@@ -388,7 +389,14 @@ class RapfiAnalyst:
         except BaseException as exc:
             self._read_error = exc
         finally:
+            self._reader_closed = True
             self.lines.put(None)
+
+    def _raise_reader_closed(self) -> None:
+        read_err = getattr(self, "_read_error", None)
+        if read_err is not None:
+            raise RuntimeError(f"rapfi output reader failed: {read_err}") from read_err
+        raise RuntimeError("rapfi exited unexpectedly")
 
     def send(self, cmd: str) -> None:
         assert self.p.stdin is not None
@@ -398,18 +406,23 @@ class RapfiAnalyst:
     def _until(self, pred, timeout: float = 900.0) -> list[str]:
         out, deadline = [], time.monotonic() + timeout
         while True:
+            if getattr(self, "_reader_closed", False) and self.lines.empty():
+                self._raise_reader_closed()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"rapfi timed out after {timeout:.1f}s")
             try:
                 ln = self.lines.get(timeout=remaining)
             except queue.Empty:
+                if getattr(self, "_reader_closed", False):
+                    self._raise_reader_closed()
                 raise TimeoutError(f"rapfi timed out after {timeout:.1f}s") from None
             if ln is None:
-                read_err = getattr(self, "_read_error", None)
-                if read_err is not None:
-                    raise RuntimeError(f"rapfi output reader failed: {read_err}") from read_err
-                raise RuntimeError("rapfi exited unexpectedly")
+                # Persist EOF/failure state and re-post sentinel so any subsequent consumer
+                # reusing this instance fails immediately instead of waiting for timeout.
+                self._reader_closed = True
+                self.lines.put(None)
+                self._raise_reader_closed()
             upper = ln.upper()
             if upper.startswith("ERROR") or upper.startswith("UNKNOWN"):
                 raise RuntimeError(f"rapfi protocol error: {ln}")
