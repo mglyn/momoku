@@ -185,6 +185,7 @@ message(STATUS "NNUE architecture: ${MOMOKU_NNUE_ISA} -> ${MOMOKU_NNUE_RESOLVED_
 add_subdirectory(third_party/lz4)
 add_library(momoku_nnue STATIC
     src/nnue.cpp
+    src/nnue/mix10/accumulator.cpp
     src/nnue/network.cpp
     src/nnue/nnue_accumulator.cpp
     src/nnue/weight_stream.cpp
@@ -235,6 +236,20 @@ if(BUILD_TESTING AND NOT EMSCRIPTEN)
     target_include_directories(momoku_weight_stream_tests PRIVATE src)
     target_link_libraries(momoku_weight_stream_tests PRIVATE lz4)
     add_test(NAME momoku.nnue.frames COMMAND momoku_weight_stream_tests)
+    set(nnue_model_test_sources tests/nnue_model_tests.cpp)
+    if(NOT nnue_backend_source STREQUAL "src/nnue/backends/backend_scalar.cpp")
+        list(APPEND nnue_model_test_sources src/nnue/backends/backend_scalar.cpp)
+    endif()
+    add_executable(momoku_nnue_model_tests ${nnue_model_test_sources})
+    target_link_libraries(momoku_nnue_model_tests PRIVATE momoku_core lz4)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(momoku_nnue_model_tests PRIVATE -ffp-contract=off)
+    endif()
+    if(MOMOKU_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(momoku_nnue_model_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(momoku_nnue_model_tests PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME momoku.nnue.models COMMAND momoku_nnue_model_tests)
 endif()
 if(BUILD_TESTING AND NOT EMSCRIPTEN AND EXISTS "${MOMOKU_NNUE_TEST_WEIGHT}")
     add_test(NAME momoku.nnue.search COMMAND momoku_search_tests "${MOMOKU_NNUE_TEST_WEIGHT}" "${MOMOKU_NNUE_RESOLVED_ISA}")

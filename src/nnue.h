@@ -24,6 +24,11 @@ enum class HugePageMode {
 	Off,
 };
 
+enum class EvalTier {
+	Small,
+	Large,
+};
+
 // Load a single shared weight file for both perspectives (symmetric rules such as
 // Freestyle/Standard). Passing "<internal>" or "default" unloads NNUE.
 bool load(const std::string& path, std::string& error, Rule rule = Rule::Freestyle);
@@ -61,9 +66,11 @@ uint32_t loadedRuleMask();
 bool supportsRule(Rule rule);
 bool isDualWeight();
 const char* isa();
-int evaluate(const Position& position, float* wdl = nullptr);
+std::string arch();
+int evaluate(const Position& position, float* wdl = nullptr, EvalTier tier = EvalTier::Large);
 // Evaluates Rapfi NNUE policy logits for the given candidate squares (outScores
 // receives raw float logits, one per candidate). Returns false if NNUE is off.
-bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores);
+bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores,
+					EvalTier tier = EvalTier::Large);
 
 } // namespace Nnue
