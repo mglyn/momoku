@@ -1804,10 +1804,13 @@ class TestMomokuTune(unittest.TestCase):
                 "cand_options": {"Threads": 1, "Hash": 16, "DatabaseFile": str(db_file)},
             }
             (td_path / "games.jsonl").write_text("", encoding="utf-8")
-            # Missing cand_DatabaseFile_sha256 must FAIL audit.
+            # Missing cand_DatabaseFile_sha256 must specifically FAIL artifact_hashes with that missing key.
             (td_path / "report.json").write_text(json.dumps(meta), encoding="utf-8")
             aud_missing = mt.audit_match_dir(td_path)
             self.assertEqual(aud_missing["status"], "FAIL")
+            ah_missing = {c["name"]: c for c in aud_missing["checks"]}["artifact_hashes"]
+            self.assertEqual(ah_missing["status"], "fail", ah_missing)
+            self.assertIn("cand_DatabaseFile_sha256", ah_missing["detail"])
 
             # Valid cand_DatabaseFile + sha256 passes artifact_hashes.
             meta_ok = {
@@ -1819,6 +1822,20 @@ class TestMomokuTune(unittest.TestCase):
             aud_ok = mt.audit_match_dir(td_path)
             ah_ok = {c["name"]: c for c in aud_ok["checks"]}["artifact_hashes"]
             self.assertEqual(ah_ok["status"], "pass", ah_ok)
+
+            # [R2-P2-01] _resolve_replay_opts resolves relative DatabaseFile using verified meta pin regardless of cwd.
+            rel_meta = {
+                **meta_ok,
+                "cand_options": {"Threads": 1, "Hash": 16, "DatabaseFile": "relative/missing_book.db"},
+            }
+            resolved_cand = mt._resolve_replay_opts("cand", rel_meta["cand_options"], rel_meta)
+            self.assertEqual(Path(resolved_cand["DatabaseFile"]), db_file.resolve())
+            with self.assertRaises(FileNotFoundError):
+                mt._resolve_replay_opts(
+                    "cand",
+                    {"Threads": 1, "Hash": 16, "DatabaseFile": "relative/missing_book.db"},
+                    {**meta, "cand_DatabaseFile": str(td_path / "deleted.db")},
+                )
 
             # Mutating the DB file on disk must FAIL artifact_hashes!
             db_file.write_bytes(b"fake-db-v2-mutated")
@@ -1837,7 +1854,106 @@ class TestMomokuTune(unittest.TestCase):
             ah_rw = {c["name"]: c for c in aud_rw["checks"]}["artifact_hashes"]
             self.assertEqual(ah_rw["status"], "fail", ah_rw)
 
-        # 2. P2-06 / P2-07 / P3-02: build_freestyle_db.py D4 inverse mapping, eval parsing, and record validation.
+        # [R2-P1-01] Legacy SQLite cluster jobs with Database* options must be invalidated on startup,
+        # blocked from dispatch, and rejected on result submission (SPRT + tournament).
+        with tempfile.TemporaryDirectory() as td:
+            db_sqlite = Path(td) / "cluster_legacy.sqlite"
+            cdb = mc.ClusterStore(db_sqlite)
+            now = mc.utc_now()
+            sprt_cfg = {
+                "rule": "freestyle",
+                "use_nnue": False,
+                "base_ref": "master",
+                "cand_ref": "HEAD",
+                "base_opts": {"Threads": 1, "Hash": 32},
+                "cand_opts": {"Threads": 1, "Hash": 32, "DatabaseFile": "data/freestyle15.db"},
+            }
+            tourn_cfg = {
+                "rule": "freestyle",
+                "use_nnue": False,
+                "participants": [
+                    {"label": "a", "ref": "master", "opts": {"Threads": 1, "Hash": 32}},
+                    {"label": "b", "ref": "HEAD", "opts": {"Threads": 1, "Hash": 32, "DatabaseReadonly": "false"}},
+                ],
+                "matchups": [{"matchup_id": 0, "p1": 0, "p2": 1}],
+            }
+            # 1a. Insert pre-upgrade SPRT + tournament jobs directly into SQLite, then re-open ClusterStore (upgrade).
+            try:
+                with cdb._tx():
+                    cdb.conn.execute(
+                        "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, config_json, summary_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("legacy-sprt", "legacy-sprt", "sprt", "running", 0, 1, json.dumps(sprt_cfg), "{}", now),
+                    )
+                    cdb.conn.execute(
+                        "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state, lease_epoch) "
+                        "VALUES (?, 0, 0, 0, 'op0', '[[7,7],[8,8]]', 'pending', 0)",
+                        ("legacy-sprt",),
+                    )
+                    cdb.conn.execute(
+                        "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, config_json, summary_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("legacy-tourn", "legacy-tourn", "tournament", "queued", 0, 1, json.dumps(tourn_cfg), "{}", now),
+                    )
+                    cdb.conn.execute(
+                        "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state, lease_epoch) "
+                        "VALUES (?, 0, 0, 0, 'op0', '[[7,7],[8,8]]', 'pending', 0)",
+                        ("legacy-tourn",),
+                    )
+            finally:
+                cdb.conn.close()
+
+            upgraded = mc.ClusterStore(db_sqlite)
+            try:
+                for jid in ("legacy-sprt", "legacy-tourn"):
+                    row = upgraded.conn.execute("SELECT status, fault_reason FROM jobs WHERE job_id=?", (jid,)).fetchone()
+                    self.assertEqual(row["status"], "INVALID")
+                    self.assertIn("database", row["fault_reason"].lower())
+                    trow = upgraded.conn.execute("SELECT state FROM tasks WHERE job_id=? AND task_idx=0", (jid,)).fetchone()
+                    self.assertEqual(trow["state"], "cancelled")
+
+                # 1b. Runtime defense-in-depth: even if injected post-startup, claim_tasks and submit_results refuse!
+                with upgraded._tx():
+                    upgraded.conn.execute(
+                        "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, config_json, summary_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("live-db-job", "live-db-job", "sprt", "queued", 10, 1, json.dumps(sprt_cfg), "{}", now),
+                    )
+                    upgraded.conn.execute(
+                        "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state, lease_epoch) "
+                        "VALUES (?, 0, 0, 0, 'op0', '[[7,7],[8,8]]', 'pending', 0)",
+                        ("live-db-job",),
+                    )
+                claimed = upgraded.claim_tasks("w1", 1, 1, has_nnue=False)
+                self.assertIsNone(claimed["job"])
+                live_row = upgraded.conn.execute("SELECT status FROM jobs WHERE job_id='live-db-job'").fetchone()
+                self.assertEqual(live_row["status"], "INVALID")
+
+                with upgraded._tx():
+                    upgraded.conn.execute(
+                        "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, config_json, summary_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("inflight-db-job", "inflight-db-job", "sprt", "running", 10, 1, json.dumps(sprt_cfg), "{}", now),
+                    )
+                    upgraded.conn.execute(
+                        "INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state, lease_worker, lease_epoch) "
+                        "VALUES (?, 0, 0, 0, 'op0', '[[7,7],[8,8]]', 'leased', 'w1', 1)",
+                        ("inflight-db-job",),
+                    )
+                sub = upgraded.submit_results(
+                    "w1",
+                    "inflight-db-job",
+                    [{"task_idx": 0, "lease_epoch": 1, "pair_bin": 2}],
+                )
+                self.assertEqual(sub["accepted"], 0)
+                self.assertEqual(sub["rejected"], 1)
+                self.assertEqual(sub["job_status"], "INVALID")
+                inf_row = upgraded.conn.execute("SELECT status FROM jobs WHERE job_id='inflight-db-job'").fetchone()
+                self.assertEqual(inf_row["status"], "INVALID")
+            finally:
+                upgraded.conn.close()
+
+        # 2. P2-06 / P2-07 / P3-02 / R2-P2-03 / R2-P2-04 / R2-P3-01: build_freestyle_db.py helpers.
         spec = importlib.util.spec_from_file_location(
             "build_freestyle_db_mod",
             Path(__file__).resolve().parents[1] / "scripts" / "openings" / "build_freestyle_db.py",
@@ -1855,35 +1971,97 @@ class TestMomokuTune(unittest.TestCase):
             bfdb.pos_key([(7, 7), (7, 6), (7, 5)]),
         )
 
-        # P3-02: mate token parsing & regex consistency.
+        # [R2-P3-01] Mate token parsing & regex consistency with strict token boundary.
         self.assertEqual(bfdb.parse_rapfi_eval("+M10"), ("l", 29990))
         self.assertEqual(bfdb.parse_rapfi_eval("-M10"), ("w", -29990))
         self.assertEqual(bfdb.parse_rapfi_eval("M10"), ("l", 29990))
-        self.assertIsNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval M10"))
+        m_plain = bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval M10 | Speed 100")
+        self.assertIsNotNone(m_plain)
+        self.assertEqual(m_plain.groups(), ("12", "M10"))
         self.assertIsNotNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval +M10"))
+        self.assertIsNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval +M10foo | Speed 100"))
+        self.assertIsNone(bfdb.DEPTH_EVAL_RE.search("MESSAGE Depth 12-21 | Eval 1.5 | Speed 100"))
         with self.assertRaises(ValueError):
             bfdb.parse_rapfi_eval("not-a-number")
 
-        # P2-07: validate_db_record rejects occupied best, duplicate moves, invalid labels, and out-of-range values.
-        self.assertIsNone(
-            bfdb.validate_db_record(
-                {"moves": [(7, 7), (7, 7)], "label": "none", "value": 0, "depth": 5, "bound": "exact"}
-            )
-        )
-        self.assertIsNone(
-            bfdb.validate_db_record(
-                {"moves": [(7, 7)], "best": [7, 7], "label": "none", "value": 0, "depth": 5, "bound": "exact"}
-            )
-        )
-        self.assertIsNone(
-            bfdb.validate_db_record(
-                {"moves": [(7, 7)], "label": "none\nquit", "value": 0, "depth": 5, "bound": "exact"}
-            )
-        )
+        # [R2-P2-04] Strict validate_db_record rejects floats, 3-tuples, strings, dicts, bools, and bad values.
+        for bad_rec in (
+            {"moves": [(7, 7), (7, 7)], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [(7, 7)], "best": [7, 7], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [(7, 7)], "label": "none\nquit", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [[7.9, 7]], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [[7, 7, 99]], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": ["76"], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [{"x": 7, "y": 7}], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [(7, 7)], "best": [True, 8], "label": "none", "value": 0, "depth": 5, "bound": "exact"},
+            {"moves": [(7, 7)], "label": "none", "value": True, "depth": 5, "bound": "exact"},
+        ):
+            self.assertIsNone(bfdb.validate_db_record(bad_rec), bad_rec)
         valid_rec = bfdb.validate_db_record(
             {"moves": [(7, 7)], "best": [8, 8], "label": "none", "value": -200, "depth": 12, "bound": "exact"}
         )
         self.assertIsNotNone(valid_rec)
+
+        # [R2-P2-04] merge_cached_replies filters out-of-bounds/malformed/occupied cached entries before count check.
+        merged, ok = bfdb.merge_cached_replies(
+            [(7, 7)],
+            {"nodes": 1000, "replies": [[99, 99], ["bad", 1], [7, 7], [8, 8], [8, 8], [7, 8]]},
+            1000,
+            [],
+        )
+        self.assertTrue(ok)
+        self.assertEqual(merged, [(8, 8), (7, 8)])
+        merged_bad, ok_bad = bfdb.merge_cached_replies([(7, 7)], {"nodes": "not-int", "replies": [[8, 8]]}, 100, [])
+        self.assertFalse(ok_bad)
+        self.assertEqual(merged_bad, [])
+
+        # [R2-P2-04] verify_momoku_db_build_receipt enforces exact path, record count, dirty=0, and compress flag.
+        tmp_p = Path("/tmp/test_build.db")
+        good_stdout = (
+            "info string db put ok records 1\n"
+            "info string db put ok records 2\n"
+            f"info string db saved {tmp_p} records 2\n"
+            f"info string db loaded {tmp_p} records 2 dirty 0 readonly 1 compress 1\n"
+        )
+        bfdb.verify_momoku_db_build_receipt(good_stdout, tmp_p, 2, compress=True)
+        for bad_stdout in (
+            good_stdout.replace("dirty 0", "dirty 1"),
+            good_stdout.replace("compress 1", "compress 0"),
+            good_stdout.replace(str(tmp_p), "/tmp/other.db"),
+            good_stdout.replace(f"db saved {tmp_p} records 2", f"db saved {tmp_p} records 1"),
+            good_stdout.replace(f"db loaded {tmp_p} records 2", f"db loaded {tmp_p} records 1"),
+        ):
+            with self.assertRaises(RuntimeError):
+                bfdb.verify_momoku_db_build_receipt(bad_stdout, tmp_p, 2, compress=True)
+
+        # [R2-P2-03] atomic_write_json writes cleanly using unique temp file and leaves no .tmp artifacts behind.
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "cache.json"
+            bfdb.atomic_write_json(jpath, {"ok": True})
+            self.assertEqual(json.loads(jpath.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["cache.json"])
+
+        # Mocked RapfiAnalyst.analyze(): picks last MESSAGE line and handles forced-reply child recursion cleanly.
+        analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        analyst.send = lambda _cmd: None
+        analyst._board = lambda _moves: None
+        scripted_responses = iter([
+            [
+                "MESSAGE Depth 8-12 | Eval +10",
+                "MESSAGE Depth 14-24 | Eval -M8 | Speed 500",
+                "8,8",
+            ],
+            # Forced reply without MESSAGE -> recurses into child which returns +120 @ depth 10 -> negated -120 @ 11
+            ["8,8"],
+            ["MESSAGE Depth 10-16 | Eval +120", "6,6"],
+        ])
+        analyst._until = lambda _pred, timeout=900.0: next(scripted_responses)
+        r_multi = analyst.analyze([(7, 7)], 1000)
+        self.assertIsNotNone(r_multi)
+        self.assertEqual((r_multi["label"], r_multi["value"], r_multi["depth"], r_multi["best"]), ("w", -29992, 14, [8, 8]))
+        r_forced = analyst.analyze([(7, 7)], 1000)
+        self.assertIsNotNone(r_forced)
+        self.assertEqual((r_forced["label"], r_forced["value"], r_forced["depth"], r_forced["best"]), ("none", -120, 11, [8, 8]))
 
 
 if __name__ == "__main__":

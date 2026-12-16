@@ -823,7 +823,7 @@ def check_database_protocol(engine_path: str) -> None:
         assert proc.stdin is not None and proc.stdout is not None
         try:
             def send(cmd: str) -> None:
-                proc.stdin.write((cmd + "\n").encode("ascii"))
+                proc.stdin.write((cmd + "\n").encode("utf-8"))
                 proc.stdin.flush()
 
             def receive(prefix: bytes) -> bytes:
@@ -961,8 +961,29 @@ def check_database_protocol(engine_path: str) -> None:
             if b"\\nbestmove 0,0\\r\\tend\\0tail" not in ctrl_hit:
                 raise AssertionError(f"control characters in DB comment were not escaped cleanly: {ctrl_hit!r}")
             send("isready")
-            if receive(b"readyok").strip() != b"readyok":
-                raise AssertionError("forged bestmove line leaked after sanitized dbquery")
+            leaked_lines = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    raise AssertionError("EOF waiting for readyok after sanitized dbquery")
+                if line.strip() == b"readyok":
+                    break
+                leaked_lines.append(line)
+            if leaked_lines:
+                raise AssertionError(f"unexpected extra UCI lines leaked after sanitized dbquery: {leaked_lines!r}")
+
+            # [R2-P2-05] Switching DatabaseReadonly false -> true over UCI flushes dirty writes cleanly.
+            rw_db = Path(directory) / "uci_rw_flush.db"
+            send("setoption name DatabaseReadonly value false")
+            send(f"setoption name DatabaseFile value {rw_db}")
+            send("position startpos moves 7,7")
+            send("dbput label none value 88 depth 6 bound exact")
+            receive(b"info string db put ok")
+            send("setoption name DatabaseReadonly value true")
+            send("dbinfo")
+            rw_info = receive(b"info string db loaded ")
+            if b"dirty 0 readonly 1" not in rw_info or not rw_db.is_file():
+                raise AssertionError(f"DatabaseReadonly false->true must flush DB cleanly, got {rw_info!r}")
 
             # [T09] Bundled data/freestyle15.db must exist and pass Swap1 & P1-06 losing-move ordering checks.
             bundled_db = Path(__file__).resolve().parents[1] / "data" / "freestyle15.db"

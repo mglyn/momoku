@@ -64,12 +64,14 @@ Key cache_key(const Position& pos, Rule rule) {
 int label_compare(DBLabel lhs, DBLabel rhs) {
 	lhs = normalize_label(lhs);
 	rhs = normalize_label(rhs);
-	if (lhs != rhs) {
-		if (is_determined_label(lhs))
-			return 1;
-		if (is_determined_label(rhs))
-			return -1;
-	}
+	if (lhs == rhs)
+		return 0;
+	const bool lhsDet = is_determined_label(lhs);
+	const bool rhsDet = is_determined_label(rhs);
+	if (lhsDet && !rhsDet)
+		return 1;
+	if (rhsDet)
+		return -1; // Never silently flip one determined outcome (W/L/D) into a contradicting one.
 	return 0;
 }
 
@@ -276,9 +278,9 @@ class Lz4InputStreamBuf final : public std::streambuf {
 			return traits_type::eof();
 
 		while (true) {
+			if (frameComplete)
+				return traits_type::eof();
 			if (inPos == inLen) {
-				if (frameComplete)
-					return traits_type::eof();
 				src.read(inBuf.data(), static_cast<std::streamsize>(inBuf.size()));
 				inLen = static_cast<size_t>(src.gcount());
 				inPos = 0;
@@ -578,8 +580,10 @@ bool DBKey::operator<(const DBKey& rhs) const {
 	if (numBlackStones != rhs.numBlackStones)
 		return numBlackStones < rhs.numBlackStones;
 
-	if (lhsStones > 0) {
-		const int cmp = std::memcmp(stones.data(), rhs.stones.data(), lhsStones * sizeof(StonePos));
+	if (stones.size() != rhs.stones.size())
+		return stones.size() < rhs.stones.size();
+	if (!stones.empty()) {
+		const int cmp = std::memcmp(stones.data(), rhs.stones.data(), stones.size() * sizeof(StonePos));
 		if (cmp != 0)
 			return cmp < 0;
 	}
@@ -594,7 +598,7 @@ bool DBKey::operator==(const DBKey& rhs) const {
 
 void to_smallest_key(DBKey& key) {
 	const size_t total = key.num_stones();
-	if (total == 0)
+	if (total == 0 || key.stones.size() != total || key.boardWidth <= 0 || key.boardHeight <= 0)
 		return;
 
 	std::sort(key.stones.begin(), key.stones.begin() + key.numBlackStones);
@@ -659,6 +663,8 @@ DBKey construct_key(const Position& pos, Rule rule) {
 }
 
 DBKey construct_child_key(const DBKey& rawParent, Square sq) {
+	if (rawParent.stones.size() != rawParent.num_stones())
+		return DBKey{};
 	DBKey child;
 	child.rule = rawParent.rule;
 	child.boardWidth = rawParent.boardWidth;
@@ -704,7 +710,13 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 	version.fetch_add(1, std::memory_order_release);
 	error.clear();
 
-	if (!std::filesystem::exists(filePath))
+	std::error_code existsEc;
+	const bool fileExists = std::filesystem::exists(filePath, existsEc);
+	if (existsEc) {
+		error = "failed to inspect YXDB file " + filePath.string() + ": " + existsEc.message();
+		return false;
+	}
+	if (!fileExists)
 		return true;
 
 	std::ifstream file(filePath, std::ios::binary);
@@ -1025,7 +1037,13 @@ bool YXDBStorage::flush(std::string& error) {
 		error = "no database file path configured";
 		return false;
 	}
-	if (!dirty && std::filesystem::exists(filePath))
+	std::error_code existsEc;
+	const bool fileExists = std::filesystem::exists(filePath, existsEc);
+	if (existsEc) {
+		error = "failed to inspect YXDB file " + filePath.string() + ": " + existsEc.message();
+		return false;
+	}
+	if (!dirty && fileExists)
 		return true;
 
 	if (filePath.has_parent_path()) {
@@ -1046,6 +1064,7 @@ bool YXDBStorage::flush(std::string& error) {
 		std::ofstream outFile(tmpPath, std::ios::binary | std::ios::trunc);
 		if (!outFile.is_open() || !outFile) {
 			error = "failed to open temporary YXDB file for writing: " + tmpPath.string();
+			cleanupTmp();
 			return false;
 		}
 		if (compressedSave) {
@@ -1081,12 +1100,18 @@ bool YXDBStorage::flush(std::string& error) {
 	}
 
 	// Create rolling backups while keeping the live file intact on disk until atomic replacement.
-	if (numBackups > 0 && std::filesystem::exists(filePath)) {
+	if (numBackups > 0 && fileExists) {
 		for (int i = numBackups; i > 1; --i) {
 			const std::filesystem::path src = make_backup_path(filePath, i - 1);
 			const std::filesystem::path dst = make_backup_path(filePath, i);
 			std::error_code ec;
-			if (std::filesystem::exists(src, ec)) {
+			const bool srcExists = std::filesystem::exists(src, ec);
+			if (ec) {
+				error = "failed to inspect YXDB backup " + src.string() + ": " + ec.message();
+				cleanupTmp();
+				return false;
+			}
+			if (srcExists) {
 				if (!atomic_replace_file(src, dst, error)) {
 					cleanupTmp();
 					return false;

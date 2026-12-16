@@ -126,6 +126,7 @@ class Engine {
 	bool load_database(const std::filesystem::path& path, std::string& error);
 	bool close_database(std::string& error);
 	bool save_database(std::string& error);
+	bool set_database_readonly(bool readonly, std::string& error);
 	bool has_database() const;
 	const Database::YXDBStorage* get_database() const;
 	bool db_query(int gameSize, const std::vector<Square>& seq, Database::DBRecord& out) const;

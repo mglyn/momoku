@@ -304,7 +304,7 @@ bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize
 			error = "DatabaseReadonly must be true/false or 1/0";
 			return false;
 		}
-		return engine.set_options("DatabaseReadonly", *flag ? 1 : 0);
+		return engine.set_database_readonly(*flag, error);
 	}
 	if (name == "DatabaseCompress") {
 		auto flag = parse_bool(value);

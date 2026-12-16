@@ -3160,6 +3160,8 @@ def cmd_match(args: argparse.Namespace) -> int:
         common_opts.update(nnue_uci_options(nnue, nnue_black, nnue_white))
     base_opts = {**common_opts, **raw_base_extra}
     cand_opts = {**common_opts, **raw_cand_extra}
+    weight_option_lookup = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
+    side_asset_meta: dict[str, str] = {}
     for side, opts in (("base", base_opts), ("cand", cand_opts)):
         if str(opts.get("Threads", 1)) != "1":
             raise SystemExit(f"--{side}-opt Threads must stay 1: multi-threaded search is not validated yet.")
@@ -3167,6 +3169,16 @@ def cmd_match(args: argparse.Namespace) -> int:
         db_errs = _validate_database_opts(side_canon, f"--{side}-opt", forbid_database=False)
         if db_errs:
             raise SystemExit("; ".join(db_errs))
+        for raw_key in list(opts.keys()):
+            value = opts[raw_key]
+            option = weight_option_lookup.get(str(raw_key).strip().lower())
+            if option and not _is_asset_option_unset(option, value):
+                asset = Path(str(value)).resolve()
+                if not asset.is_file():
+                    raise SystemExit(f"--{side}-opt {option} must reference an existing file: {asset}")
+                opts[raw_key] = str(asset)
+                side_asset_meta[f"{side}_{option}"] = str(asset)
+                side_asset_meta[f"{side}_{option}_sha256"] = sha256_file(asset)
     if mode == "clock":
         probe_clock_support(base_bin, base_opts)
         if cand_bin != base_bin or cand_opts != base_opts:
@@ -3232,16 +3244,7 @@ def cmd_match(args: argparse.Namespace) -> int:
                 meta[f"{side}_bridge_sha256"] = sha256_file(bridge)
                 break
 
-    weight_option_lookup = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
-    for side, opts in (("base", base_opts), ("cand", cand_opts)):
-        for raw_key, value in opts.items():
-            option = weight_option_lookup.get(str(raw_key).strip().lower())
-            if option and not _is_asset_option_unset(option, value):
-                asset = Path(str(value)).resolve()
-                if not asset.is_file():
-                    raise SystemExit(f"--{side}-opt {option} must reference an existing file: {asset}")
-                meta[f"{side}_{option}"] = str(asset)
-                meta[f"{side}_{option}_sha256"] = sha256_file(asset)
+    meta.update(side_asset_meta)
 
     games_log = None
     if out_dir is not None:
@@ -3558,6 +3561,21 @@ def rejudge_game(
     return winner, problems
 
 
+def _resolve_replay_opts(side: str, raw_opts: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+    resolved = dict(raw_opts)
+    weight_lookup = {opt.lower(): opt for opt in WEIGHT_ASSET_OPTIONS}
+    for raw_key in list(resolved.keys()):
+        val = resolved[raw_key]
+        option = weight_lookup.get(str(raw_key).strip().lower())
+        if option and not _is_asset_option_unset(option, val):
+            pinned = meta.get(f"{side}_{option}")
+            candidate = Path(str(pinned)) if pinned else Path(str(val))
+            if not candidate.is_file():
+                raise FileNotFoundError(f"replay {side} {option} file not found: {candidate}")
+            resolved[raw_key] = str(candidate.resolve())
+    return resolved
+
+
 def _replay_one(
     game: dict[str, Any],
     cand_black: bool,
@@ -3569,9 +3587,9 @@ def _replay_one(
     base_bin, cand_bin = Path(meta["base"]), Path(meta["cand"])
     opening = [tuple(map(int, m.split(","))) for m in game["moves"][: game["opening_plies"]]]
     black_bin, white_bin = (cand_bin, base_bin) if cand_black else (base_bin, cand_bin)
-    black_opts, white_opts = (
-        (meta["cand_options"], meta["base_options"]) if cand_black else (meta["base_options"], meta["cand_options"])
-    )
+    base_opts = _resolve_replay_opts("base", meta["base_options"], meta)
+    cand_opts = _resolve_replay_opts("cand", meta["cand_options"], meta)
+    black_opts, white_opts = (cand_opts, base_opts) if cand_black else (base_opts, cand_opts)
     fresh = play_single_game(
         opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog,
         draw_adj=draw_adj, rule=rule,

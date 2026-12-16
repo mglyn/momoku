@@ -21,6 +21,15 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 void check(bool condition, const std::string& message) {
@@ -30,13 +39,22 @@ void check(bool condition, const std::string& message) {
 
 std::filesystem::path unique_temp_dir(const std::string& prefix) {
 	static std::atomic<uint64_t> dirSeq{0};
-	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-	const uint64_t seq = dirSeq.fetch_add(1, std::memory_order_relaxed);
-	const auto dir = std::filesystem::temp_directory_path() /
-					 ("momoku_db_" + prefix + "_" + std::to_string(stamp) + "_" + std::to_string(seq));
-	std::error_code ec;
-	std::filesystem::create_directories(dir, ec);
-	return dir;
+#ifdef _WIN32
+	const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+	const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+	const auto baseTmp = std::filesystem::temp_directory_path();
+	for (int attempt = 0; attempt < 64; ++attempt) {
+		const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+		const uint64_t seq = dirSeq.fetch_add(1, std::memory_order_relaxed);
+		const auto dir = baseTmp / ("momoku_db_" + prefix + "_" + std::to_string(pid) + "_" + std::to_string(stamp) +
+									"_" + std::to_string(seq));
+		std::error_code ec;
+		if (std::filesystem::create_directory(dir, ec) && !ec)
+			return dir;
+	}
+	throw std::runtime_error("failed to create exclusive temporary test directory");
 }
 
 Position make_pos(const std::vector<Square>& moves, Rule rule = Rule::Freestyle) {
@@ -127,6 +145,22 @@ void test_value_depth_and_overwrite_contracts() {
 		  "shorter mate WIN must overwrite longer mate WIN");
 	check(!Database::check_overwrite(fasterWin, winRec, Database::OverwriteRule::BetterValueDepthBound),
 		  "longer mate WIN must not overwrite shorter mate WIN");
+
+	// [R2-P1-03] Automatic Better* overwrite rules must never silently flip one determined outcome into another.
+	Database::DBRecord drawRec{Database::LABEL_DRAW, 0, 0, ""};
+	drawRec.set_depth_bound(10, BOUND_EXACT);
+	Database::DBRecord loseRec{Database::LABEL_LOSE, 29990, 0, ""};
+	loseRec.set_depth_bound(5, BOUND_EXACT);
+	check(!Database::check_overwrite(drawRec, winRec, Database::OverwriteRule::BetterLabel),
+		  "BetterLabel must not overwrite LABEL_DRAW with contradicting LABEL_WIN");
+	check(!Database::check_overwrite(drawRec, winRec, Database::OverwriteRule::BetterValue),
+		  "BetterValue must not overwrite LABEL_DRAW with contradicting LABEL_WIN");
+	check(!Database::check_overwrite(drawRec, winRec, Database::OverwriteRule::BetterValueDepthBound),
+		  "BetterValueDepthBound must not overwrite LABEL_DRAW with contradicting LABEL_WIN");
+	check(!Database::check_overwrite(winRec, loseRec, Database::OverwriteRule::BetterValueDepthBound),
+		  "BetterValueDepthBound must not overwrite LABEL_WIN with contradicting LABEL_LOSE");
+	check(Database::check_overwrite(drawRec, winRec, Database::OverwriteRule::Always),
+		  "OverwriteRule::Always must still allow explicit override of determined labels");
 }
 
 void test_yxdb_roundtrip_raw_and_lz4_and_backups() {
@@ -757,20 +791,23 @@ void test_pr45_review_regressions() {
 		engine.set_options("nodes_limit", 0);
 		engine.db_del(RULE_BOARD_SIZE, losingChild, existed, err);
 
-		// Promoting dbWinMove in single-thread search must emit a matching final PV update.
+		// Promoting dbWinMove in single-thread search must emit a matching final PV update,
+		// including when search itself (nodes=1 on a low-depth DB win) cannot prove the mate.
 		const std::vector<Square> seq2{Square(7, 7), Square(8, 8)};
 		Database::DBRecord winChild{Database::LABEL_WIN, -29990, 0, ""};
-		winChild.set_depth_bound(10, BOUND_EXACT);
+		winChild.set_depth_bound(1, BOUND_EXACT);
 		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, winChild, err),
 			  "db_put winChild failed");
 		sawFull = false;
-		engine.set_options("depth_limit", 6);
+		engine.set_options("depth_limit", 0);
+		engine.set_options("nodes_limit", 1);
 		engine.go(RULE_BOARD_SIZE, seq2);
 		engine.wait_for_search_finished();
-		check(!lastResult.empty() && lastResult.front().pv.front() == Square(2, 2),
-			  "dbWinMove 2,2 must be selected as bestmove");
+		check(!lastResult.empty() && lastResult.front().pv.front() == Square(2, 2) && is_win(lastResult.front().score),
+			  "dbWinMove 2,2 must be promoted even when nodes=1 search cannot prove mate");
 		check(sawFull && !lastFull.pv.empty() && lastFull.pv.front() == Square(2, 2) && is_win(lastFull.score),
 			  "final info PV must match promoted dbWinMove 2,2 and winning score");
+		engine.set_options("nodes_limit", 0);
 		engine.db_del(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, existed, err);
 
 		// Multi-thread search must sync root LABEL_BLOCKMOVE across all worker threads.
@@ -905,6 +942,195 @@ void test_pr45_review_regressions() {
 		// [P2-04] Unknown raw DBLabel must format safely as hex instead of raw control byte.
 		check(Database::format_label(static_cast<Database::DBLabel>('\n')) == "0x0a",
 			  "unknown control DBLabel must format as safe hex escape");
+
+		// [R2-P2-02] Strict LZ4 load must reject a 2nd concatenated LZ4 frame appended after frame 1.
+		const auto frame1Path = dir / "frame1.db";
+		const auto concatPath = dir / "concat_two_frames.db";
+		Database::YXDBStorage frameWriter;
+		check(frameWriter.open(frame1Path, true, 0, false, err), "open frame1.db failed");
+		Database::DBRecord fRec{Database::LABEL_NONE, 42, 0, "f1"};
+		fRec.set_depth_bound(8, BOUND_EXACT);
+		frameWriter.set(Database::construct_key(make_pos({Square(7, 7)})), fRec);
+		check(frameWriter.flush(err), "flush frame1.db failed: " + err);
+		{
+			std::ifstream in1(frame1Path, std::ios::binary);
+			std::string bytes((std::istreambuf_iterator<char>(in1)), std::istreambuf_iterator<char>());
+			check(!bytes.empty(), "frame1.db must be non-empty");
+			std::ofstream outConcat(concatPath, std::ios::binary | std::ios::trunc);
+			outConcat.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+			outConcat.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		}
+		Database::YXDBStorage concatStrict;
+		check(!concatStrict.open(concatPath, true, 0, false, err) && !err.empty(),
+			  "strict LZ4 load must reject concatenated 2nd LZ4 frame");
+
+		// [R2-P2-06] Malformed DBKey (numBlackStones > stones.size()) must never cause UB in compare/canonicalize.
+		Database::DBKey badKeyA;
+		badKeyA.numBlackStones = 1;
+		badKeyA.numWhiteStones = 0;
+		Database::DBKey badKeyB = badKeyA;
+		Database::to_smallest_key(badKeyA);
+		check(!(badKeyA < badKeyB) && !(badKeyB < badKeyA), "malformed empty-stones DBKey compare must be safe");
+		Database::DBKey goodKey = Database::construct_key(make_pos({Square(7, 7)}));
+		check((badKeyA < goodKey) != (goodKey < badKeyA), "malformed vs valid DBKey must maintain strict weak order");
+		const Database::DBKey badChild = Database::construct_child_key(badKeyA, Square(7, 7));
+		check(badChild.stones.empty(), "construct_child_key must safely handle malformed parent DBKey");
+	}
+
+	// 6. [R2-P1-02, R2-P1-03, R2-P1-04, R2-P2-05] Astra Round 2 engine-level regressions.
+	{
+		const auto r2Path = dir / "r2_search.db";
+		Engine engine(16ULL * 1024ULL * 1024ULL);
+		std::vector<RootMove> lastResult;
+		std::vector<InfoFull> pvEvents;
+		engine.set_on_update_no_moves([](const InfoShort&) {});
+		engine.set_on_update_full([&](const InfoFull& info) { pvEvents.push_back(info); });
+		engine.set_on_iter([](const InfoIteration&) {});
+		engine.set_on_bestmove([&](const std::vector<RootMove>& rms) { lastResult = rms; });
+
+		std::string err;
+		check(engine.load_database(r2Path, err), "load r2_search.db failed: " + err);
+
+		// [R2-P1-02] MultiPV=2 on an asymmetric root (trivial D4 stabilizer so every candidate has a unique DBKey):
+		// root moves constrained to [moveA LABEL_LOSE, moveB recursively all-blocked].
+		// moveB must NEVER receive fake VALUE_DRAW (0) and get sorted ahead of moveA as bestmove!
+		const std::vector<Square> r2Parent{Square(7, 7), Square(8, 8)};
+		const std::vector<Square> r2Root{Square(7, 7), Square(8, 8), Square(6, 7)};
+		const Square moveA(7, 6);
+		const Square moveB(9, 8);
+		const auto allCands = genRootMove(make_pos(r2Root));
+		Database::DBRecord blockRec{Database::LABEL_BLOCKMOVE, 0, 0, ""};
+		for (Square sq : allCands) {
+			if (sq == moveA || sq == moveB)
+				continue;
+			std::vector<Square> seq = r2Root;
+			seq.push_back(sq);
+			check(engine.db_put(RULE_BOARD_SIZE, seq, blockRec, err), "db_put root block failed");
+		}
+		std::vector<Square> seqA = r2Root;
+		seqA.push_back(moveA);
+		std::vector<Square> seqB = r2Root;
+		seqB.push_back(moveB);
+		Database::DBRecord loseA{Database::LABEL_LOSE, 29973, 0, "lose-a"};
+		loseA.set_depth_bound(6, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, seqA, loseA, err), "db_put loseA failed");
+		for (Square reply : genRootMove(make_pos(seqB))) {
+			std::vector<Square> seqBChild = seqB;
+			seqBChild.push_back(reply);
+			check(engine.db_put(RULE_BOARD_SIZE, seqBChild, blockRec, err), "db_put moveB child block failed");
+		}
+		check(engine.set_options("MultiPV", 2), "set MultiPV=2 failed");
+		check(engine.set_options("DatabaseReadonly", 1), "set readonly=1 failed");
+		engine.set_options("depth_limit", 6);
+		pvEvents.clear();
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, r2Root);
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().pv.front() == moveA && is_loss(lastResult.front().score),
+			  "MultiPV=2 must keep unblocked moveA as bestmove and never promote recursively blocked moveB");
+		check(!pvEvents.empty() && pvEvents.back().multiPV == 1 && !pvEvents.back().pv.empty() &&
+				  pvEvents.back().pv.front() == moveA,
+			  "MultiPV=2 final PV must truncate to valid unblocked line (moveA) without bogus multipv 2 draw");
+		check(engine.set_options("MultiPV", 1), "restore MultiPV=1 failed");
+
+		// [R2-P1-03] Partial LABEL_BLOCKMOVE search in writable mode must NOT overwrite existing LABEL_DRAW
+		// on r2Root with a fake LABEL_WIN even when every unblocked child is LABEL_LOSE!
+		bool existed = false;
+		for (Square reply : genRootMove(make_pos(seqB))) {
+			std::vector<Square> seqBChild = seqB;
+			seqBChild.push_back(reply);
+			engine.db_del(RULE_BOARD_SIZE, seqBChild, existed, err);
+		}
+		check(engine.db_put(RULE_BOARD_SIZE, seqB, loseA, err), "db_put loseB failed");
+		Database::DBRecord existingDraw{Database::LABEL_DRAW, 0, 0, "known-draw"};
+		existingDraw.set_depth_bound(12, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, r2Root, existingDraw, err), "db_put existingDraw failed");
+		check(engine.set_options("DatabaseReadonly", 0), "set readonly=0 failed");
+		check(engine.set_options("DatabaseWritePly", 3), "set writePly=3 failed");
+		check(engine.set_options("DatabaseWriteMinDepth", 4), "set writeMinDepth=4 failed");
+		engine.set_options("depth_limit", 6);
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, r2Root);
+		engine.wait_for_search_finished();
+		Database::DBRecord afterPartial;
+		check(engine.db_query(RULE_BOARD_SIZE, r2Root, afterPartial) &&
+				  Database::normalize_label(afterPartial.label) == Database::LABEL_DRAW,
+			  "partial LABEL_BLOCKMOVE search must never overwrite existing LABEL_DRAW on root");
+		// Also test interior partial-block propagation from r2Parent -> r2Root (deleting LABEL_DRAW on r2Root
+		// so search enters r2Root and hits its blocked/losing children): neither r2Root nor r2Parent may
+		// auto-record a fake determined win/loss!
+		check(engine.db_del(RULE_BOARD_SIZE, r2Root, existed, err) && existed, "db_del existingDraw failed");
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, r2Parent);
+		engine.wait_for_search_finished();
+		Database::DBRecord parentAfterPartial;
+		check(!engine.db_query(RULE_BOARD_SIZE, r2Parent, parentAfterPartial) ||
+				  !Database::is_determined_label(parentAfterPartial.label),
+			  "ancestor of partial-block subtree must never auto-record a fake determined win/loss");
+		Database::DBRecord childAfterPartial;
+		check(!engine.db_query(RULE_BOARD_SIZE, r2Root, childAfterPartial) ||
+				  !Database::is_determined_label(childAfterPartial.label),
+			  "interior partial-block node must never auto-record a fake determined win/loss");
+
+		// [R2-P2-05] Switching DatabaseReadonly 0 -> 1 must flush dirty edits to disk (not silently drop them),
+		// and a flush failure on 0 -> 1 must keep DatabaseReadonly == 0.
+		const auto rwSwitchPath = dir / "rw_switch.db";
+		check(engine.save_database(err), "save r2_search.db failed");
+		check(engine.set_options("DatabaseReadonly", 0), "ensure readonly=0 failed");
+		check(engine.load_database(rwSwitchPath, err), "load rw_switch.db failed: " + err);
+		Database::DBRecord autoRec{Database::LABEL_NONE, 321, 0, "auto-flush-check"};
+		autoRec.set_depth_bound(10, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, autoRec, err), "db_put autoRec failed");
+		check(engine.get_database()->is_dirty(), "rw_switch.db must be dirty before readonly switch");
+		check(engine.set_database_readonly(true, err), "0 -> 1 readonly transition flush failed: " + err);
+		check(!engine.get_database()->is_dirty() && std::filesystem::exists(rwSwitchPath),
+			  "0 -> 1 readonly transition must flush dirty DB to disk");
+		check(engine.close_database(err), "close rw_switch.db failed");
+		Database::YXDBStorage verifySwitched;
+		check(verifySwitched.open(rwSwitchPath, true, 0, false, err), "reopen rw_switch.db failed");
+		Database::DBRecord verifyRec;
+		check(verifySwitched.get(Database::construct_key(make_pos({Square(7, 7)})), verifyRec) &&
+				  verifyRec.value == 321,
+			  "flushed record on 0 -> 1 readonly switch must persist after reload");
+
+		// Failed flush on 0 -> 1 transition must return false and retain writable mode (DatabaseReadonly == 0).
+		const auto blockedSwitchPath = dir / "blocked_switch.db";
+		check(engine.set_database_readonly(false, err), "set readonly=false failed");
+		check(engine.load_database(blockedSwitchPath, err), "load blocked_switch.db failed");
+		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, autoRec, err), "db_put blocked_switch failed");
+		std::filesystem::create_directory(blockedSwitchPath, ec);
+		check(!engine.set_database_readonly(true, err) && !err.empty(),
+			  "0 -> 1 transition must fail when target path cannot be flushed");
+		check(engine.get_options()["DatabaseReadonly"] == 0,
+			  "failed 0 -> 1 flush must keep DatabaseReadonly == 0 so data is not lost");
+		std::filesystem::remove(blockedSwitchPath, ec);
+		check(engine.set_database_readonly(true, err), "retry 0 -> 1 transition must succeed after unblocking");
+		check(engine.close_database(err), "close blocked_switch.db failed");
+
+		// [R2-P1-04] Shallow dbWinMove (depth 3) must beat DatabaseBookMinDepth=16 normal LABEL_NONE child (depth 20).
+		const auto bookWinPath = dir / "book_vs_win.db";
+		check(engine.load_database(bookWinPath, err), "load book_vs_win.db failed: " + err);
+		const std::vector<Square> bwRoot{Square(7, 7), Square(8, 8)};
+		Database::DBRecord bwRootRec{Database::LABEL_NONE, 100, 0, "root"};
+		bwRootRec.set_depth_bound(20, BOUND_EXACT);
+		Database::DBRecord normalBookChild{Database::LABEL_NONE, -100, 0, "normal-book"};
+		normalBookChild.set_depth_bound(20, BOUND_EXACT);
+		Database::DBRecord shallowWinChild{Database::LABEL_WIN, -29990, 0, "shallow-win"};
+		shallowWinChild.set_depth_bound(3, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, bwRoot, bwRootRec, err), "db_put bwRootRec failed");
+		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(7, 6)}, normalBookChild, err),
+			  "db_put normalBookChild failed");
+		check(engine.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), Square(2, 2)}, shallowWinChild, err),
+			  "db_put shallowWinChild failed");
+		check(engine.set_options("DatabaseBookMinDepth", 16), "set bookMinDepth=16 failed");
+		engine.set_options("depth_limit", 4);
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, bwRoot);
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().pv.front() == Square(2, 2) && is_win(lastResult.front().score),
+			  "instant DatabaseBookMinDepth return must not override already-identified shallow dbWinMove (2,2)");
+		check(engine.set_options("DatabaseBookMinDepth", 0), "restore bookMinDepth=0 failed");
+		check(engine.close_database(err), "close book_vs_win.db failed");
 	}
 
 	std::filesystem::remove_all(dir, ec);
