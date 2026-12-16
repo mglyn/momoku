@@ -59,6 +59,9 @@ struct SearchParams {
 	int policyLmrBias = 486;
 	int policyLmrScale = 252;
 	int policyLmrMax = 500;
+	int policyPruneMaxDepth = 16;
+	int policyPruneBias = 372;
+	int policyPruneSlope = 24;
 
 	// Clock time management (only used for `go btime/wtime/binc/winc`).
 	// moveOverhead: ms reserved per move for protocol / OS latency.
@@ -118,14 +121,17 @@ inline constexpr std::array<TuneParamDesc, 30> TUNE_PARAM_DESCS{{
 	{"HistoryBonusLin", 73, 0, 400, 15, &SearchParams::historyBonusLin, "ordering"},
 }};
 
-// Additional ordering and policy-LMR parameters kept alongside for completeness.
-inline constexpr std::array<TuneParamDesc, 11> EXTRA_TUNE_PARAM_DESCS{{
+// Additional ordering and policy-LMR/pruning parameters kept alongside for completeness.
+inline constexpr std::array<TuneParamDesc, 14> EXTRA_TUNE_PARAM_DESCS{{
 	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
 	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
 	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
 	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
 	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
 	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},
+	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning"},
+	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning"},
+	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning"},
 	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},
 	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time"},
 	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time"},
