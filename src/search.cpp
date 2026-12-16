@@ -108,6 +108,16 @@ bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth d
 	return moveFromPicker && mpHasPolicyScore && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 }
 
+bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, Depth depth, int moveScore,
+						 const SearchParams& params) {
+	if (!moveFromPicker || !mpHasPolicyScore || opT5 || params.policyPruneMaxDepth <= 0 || depth <= 0 ||
+		depth >= params.policyPruneMaxDepth || params.nnuePolicyWeight <= 0)
+		return false;
+	const int64_t rhs =
+		static_cast<int64_t>(params.policyPruneBias - params.policyPruneSlope * depth) * params.nnuePolicyWeight;
+	return static_cast<int64_t>(moveScore) * 32 < rhs;
+}
+
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
@@ -1388,6 +1398,12 @@ moves_loop:
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
 			if (trivialMove && depth <= params.trivialPruneDepth)
 				continue;
+
+			// Direct shallow policy pruning: MovePicker yields NNUE-scored moves in descending
+			// score order, so once curMoveScore() falls below the depth threshold, all remaining
+			// moves in the picker also fall below it and we can break cleanly.
+			if (should_policy_prune(moveFromPicker, mp.hasPolicyScore(), opT5, depth, mp.curMoveScore(), params))
+				break;
 		}
 
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));

@@ -306,6 +306,9 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth depth, int moveCount, bool rootNode,
 							 int opT5, Depth newDepth);
 
+bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, Depth depth, int moveScore,
+						 const SearchParams& params);
+
 Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
 
 struct SingularDecision {
