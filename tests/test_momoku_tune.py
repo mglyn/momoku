@@ -3031,7 +3031,7 @@ class TestMomokuTune(unittest.TestCase):
                 err_analyst.analyze([(7, 7)], 50_000_000)
 
     def test_rapfi_analyst_reader_failure_and_pool_reuse(self):
-        """[R14-P3-01, R15-P3-01 & T15-02] Pure-memory RapfiAnalyst reader error/EOF persistence and AnalystPool reuse."""
+        """[R14-P3-01, R15-P3-01, R16-P3-01 & T15-02, T16-02] Pure-memory reader error/EOF, broken stdin, and pool reuse."""
         import importlib.util
         import threading
         import time
@@ -3044,9 +3044,18 @@ class TestMomokuTune(unittest.TestCase):
         bfdb = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bfdb)
 
+        class FailFastQueue(bfdb.queue.Queue):
+            """Never block for 900s if a regression causes _until() to wait on an empty queue."""
+
+            def get(self, block=True, timeout=None):
+                try:
+                    return super().get(block=False)
+                except bfdb.queue.Empty:
+                    raise AssertionError(f"T16-02: unexpected blocking wait on empty queue (timeout={timeout})") from None
+
         class DummyProc:
-            def __init__(self, stdout_obj):
-                self.stdin = io.StringIO()
+            def __init__(self, stdout_obj, stdin_obj=None):
+                self.stdin = io.StringIO() if stdin_obj is None else stdin_obj
                 self.stdout = stdout_obj
 
         # 1) UnicodeDecodeError: 1st AND repeated subsequent _until() calls fail immediately with chained cause.
@@ -3054,7 +3063,7 @@ class TestMomokuTune(unittest.TestCase):
         dec_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         dec_analyst._read_error = None
         dec_analyst._reader_closed = False
-        dec_analyst.lines = bfdb.queue.Queue()
+        dec_analyst.lines = FailFastQueue()
         dec_analyst.p = DummyProc(bad_utf8_as_gbk)
         dec_analyst._read()
         self.assertEqual(dec_analyst.lines.qsize(), 1, "R14-P3-01: _read() must enqueue None sentinel on decode error")
@@ -3075,7 +3084,7 @@ class TestMomokuTune(unittest.TestCase):
         io_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         io_analyst._read_error = None
         io_analyst._reader_closed = False
-        io_analyst.lines = bfdb.queue.Queue()
+        io_analyst.lines = FailFastQueue()
         io_analyst.p = DummyProc(FailingStdout())
         io_analyst._read()
         for attempt in range(3):
@@ -3087,11 +3096,42 @@ class TestMomokuTune(unittest.TestCase):
                 f"R15-P3-01: OSError cause must persist on call #{attempt + 1}",
             )
 
+        # 2b) [R16-P3-01 & T16-02] Once reader has failed, analyze() must reject immediately BEFORE writing
+        # to stdin (0 bytes written on writable StringIO, and BrokenPipeError on closed stdin never masks the
+        # original reader OSError!).
+        for _ in range(3):
+            with self.assertRaises(RuntimeError) as no_write_ctx:
+                io_analyst.analyze([(7, 7)], 1000)
+            self.assertIsInstance(no_write_ctx.exception.__cause__, OSError)
+        self.assertEqual(io_analyst.p.stdin.tell(), 0, "R16-P3-01: failed analyst must not write commands to stdin")
+
+        class BrokenPipeStdin:
+            def write(self, _data):
+                raise BrokenPipeError("child exited")
+
+            def flush(self):
+                raise BrokenPipeError("child exited")
+
+        pipe_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        pipe_analyst._read_error = None
+        pipe_analyst._reader_closed = False
+        pipe_analyst.lines = FailFastQueue()
+        pipe_analyst.p = DummyProc(FailingStdout(), stdin_obj=BrokenPipeStdin())
+        pipe_analyst._read()
+        with self.assertRaises(RuntimeError) as pipe_ctx:
+            pipe_analyst.analyze([(7, 7)], 1000)
+        self.assertIsInstance(
+            pipe_ctx.exception.__cause__,
+            OSError,
+            "R16-P3-01: closed stdin BrokenPipeError must not mask original reader OSError",
+        )
+        self.assertNotIsInstance(pipe_ctx.exception.__cause__, BrokenPipeError)
+
         # 3) Normal EOF: repeated _until() calls immediately raise 'exited unexpectedly' (no cause).
         eof_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         eof_analyst._read_error = None
         eof_analyst._reader_closed = False
-        eof_analyst.lines = bfdb.queue.Queue()
+        eof_analyst.lines = FailFastQueue()
         eof_analyst.p = DummyProc(io.StringIO(""))
         eof_analyst._read()
         for _ in range(3):
@@ -3104,7 +3144,7 @@ class TestMomokuTune(unittest.TestCase):
         drain_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         drain_analyst._read_error = None
         drain_analyst._reader_closed = False
-        drain_analyst.lines = bfdb.queue.Queue()
+        drain_analyst.lines = FailFastQueue()
         drain_analyst.p = DummyProc(io.StringIO("OK\n"))
         drain_analyst._read()
         self.assertEqual(drain_analyst._until(lambda ln: ln == "OK", timeout=900.0), ["OK"])
@@ -3120,20 +3160,20 @@ class TestMomokuTune(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             to_analyst._until(lambda ln: ln == "OK", timeout=0.02)
 
-        # 6) [R15-P3-01 & T15-02] AnalystPool.run() with 2 engines and 3 tasks: engine #1 stays busy until
-        # engine #2 (whose reader threw OSError but whose stdin remains writable) is returned and reused by
-        # task #3. Task #3 must fail IMMEDIATELY with RuntimeError(cause=OSError), never waiting 900s!
+        # 6) [R15-P3-01, R16-P3-01 & T15-02, T16-02] AnalystPool.run() with 2 engines and 3 tasks: engine #1 stays
+        # busy until engine #2 (reader OSError + BrokenPipeStdin + FailFastQueue) is returned and reused by task #3.
+        # Task #3 must fail IMMEDIATELY with RuntimeError(cause=OSError) without writing or blocking!
         good_eng = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         good_eng._read_error = None
         good_eng._reader_closed = False
-        good_eng.lines = bfdb.queue.Queue()
+        good_eng.lines = FailFastQueue()
         good_eng.p = DummyProc(io.StringIO(""))
 
         bad_eng = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         bad_eng._read_error = None
         bad_eng._reader_closed = False
-        bad_eng.lines = bfdb.queue.Queue()
-        bad_eng.p = DummyProc(FailingStdout())
+        bad_eng.lines = FailFastQueue()
+        bad_eng.p = DummyProc(FailingStdout(), stdin_obj=BrokenPipeStdin())
         bad_eng._read()
 
         pool = bfdb.AnalystPool.__new__(bfdb.AnalystPool)
@@ -3151,7 +3191,6 @@ class TestMomokuTune(unittest.TestCase):
         def pool_fn(eng, item):
             nonlocal bad_seen_count
             if eng is good_eng:
-                # Hold good_eng until bad_eng has been reused by a second task (or safety timeout).
                 release_good.wait(timeout=2.0)
                 return {"item": item, "ok": True}
             with bad_count_lock:
@@ -3174,11 +3213,13 @@ class TestMomokuTune(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 2.0, "R15-P3-01: reused broken engine in AnalystPool must fail immediately")
         self.assertIsInstance(pool_err.exception.__cause__, OSError)
+        self.assertNotIsInstance(pool_err.exception.__cause__, BrokenPipeError)
         self.assertTrue(task3_started_on_bad.is_set(), "T15-02 precondition: bad engine must be reused by task #3")
         self.assertGreaterEqual(len(bad_errors), 2)
         for err in bad_errors:
             self.assertIsInstance(err, RuntimeError)
             self.assertIsInstance(err.__cause__, OSError)
+            self.assertNotIsInstance(err.__cause__, BrokenPipeError)
 
         # 7) Pure-memory RapfiAnalyst.__init__ Popen kwargs check (no temp directory or disk writes).
         popen_kwargs: dict[str, Any] = {}
