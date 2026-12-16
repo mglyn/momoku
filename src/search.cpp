@@ -688,6 +688,22 @@ void Worker::start_searching() {
 			});
 			for (RootMove& rm : rootMoves)
 				rm.dbTier = !rm.pv.empty() ? static_cast<uint8_t>(dbRankOf(rm.pv[0]).first) : uint8_t(1);
+			// Align dbWinMove with rootMoves[0] on equal-score ties so dbWinMove is always
+			// searched first at iteration 1 and gets full verification before any promotion.
+			if (dbWinMove != Square::NONE && !rootMoves.empty() && rootMoves[0].dbTier == 3 &&
+				rootMoves[0].pv[0] != dbWinMove) {
+				const Square topWinSq = rootMoves[0].pv[0];
+				for (const auto& [sq, rec] : childRecords) {
+					if (sq == topWinSq && Database::normalize_label(rec.label) == Database::LABEL_WIN) {
+						const Value term = immediate_child_terminal_score(rootPos, sq);
+						const Value childEval = Database::value_from_db(rec.value, 1);
+						dbWinMove = sq;
+						dbWinValue = term != VALUE_NONE ? term : std::max(-childEval, mate_in(MAX_PLY - 1));
+						dbWinDepth = std::max<Depth>(1, Database::db_ply_to_depth(rec.depth()));
+						break;
+					}
+				}
+			}
 			// Mirror DB-ordered rootMoves (including dbTier tags) to sleeping helper workers
 			// before threads.start_searching() wakes them.
 			for (auto& th : threads) {
@@ -822,10 +838,6 @@ void Worker::start_searching() {
 			rootPos.undo();
 		}
 
-		if (!is_valid(fastScore) && dbWinMove == forcedMove) {
-			fastScore = dbWinValue;
-			fastDepth = dbWinDepth;
-		}
 		if (is_valid(fastScore)) {
 			complete_pv_from_tt(rootPos, tt, rm.pv);
 			rm.score = fastScore;
@@ -896,23 +908,26 @@ void Worker::start_searching() {
 	bool promotedDbWin = false;
 	if (dbWinMove != Square::NONE && !bestThread->rootMoves.empty() &&
 		bestThread->rootMoves[0].score < VALUE_MATE_IN_MAX_PLY) {
+		bool dbWinVisited = false;
 		bool dbWinBlocked = false;
 		bool dbWinProvedLoss = false;
 		for (const auto& th : threads) {
 			const auto& rms = th->worker->rootMoves;
 			auto thIt = std::find(rms.begin(), rms.end(), dbWinMove);
 			if (thIt != rms.end()) {
+				if (thIt->dbVisited)
+					dbWinVisited = true;
 				if (thIt->dbBlocked) {
 					dbWinBlocked = true;
 					break;
 				}
-				if (thIt->score != -VALUE_INFINITE && is_loss(thIt->score))
+				if (thIt->dbWinRefuted || (thIt->score != -VALUE_INFINITE && is_loss(thIt->score)))
 					dbWinProvedLoss = true;
 			}
 		}
 		const Value dbWinTerm = immediate_child_terminal_score(rootPos, dbWinMove);
 		const bool dbWinTermInvalid = (dbWinTerm != VALUE_NONE && !is_win(dbWinTerm));
-		if (!dbWinBlocked && !dbWinProvedLoss && !dbWinTermInvalid) {
+		if (dbWinVisited && !dbWinBlocked && !dbWinProvedLoss && !dbWinTermInvalid) {
 			auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
 			if (it != bestThread->rootMoves.end()) {
 				it->score = it->uciScore = dbWinValue;
@@ -1312,6 +1327,19 @@ MOMOKU_NOINLINE bool Worker::probe_database_qsearch(NType NT, Position& pos, Sta
 		return true;
 	}
 	if (lbl == Database::LABEL_DRAW) {
+		// When facing a single forced T5 reply, run qsearch first so an immediate tactical
+		// counter-mate after the forced reply cannot be masked by a stale LABEL_DRAW.
+		if (pos.st().cntT[T5][~pos.side_to_move()] > 0) {
+			const Value qsVal = qsearch(NT, pos, ss, alpha, beta);
+			if (threads.stop.load(std::memory_order_relaxed)) {
+				outValue = VALUE_ZERO;
+				return true;
+			}
+			if ((is_win(qsVal) && qsVal > alpha) || (is_loss(qsVal) && qsVal < beta)) {
+				outValue = qsVal;
+				return true;
+			}
+		}
 		outValue = VALUE_DRAW;
 		return true;
 	}
@@ -1323,11 +1351,17 @@ MOMOKU_NOINLINE bool Worker::probe_database_qsearch(NType NT, Position& pos, Sta
 		return true;
 	}
 	if (lbl == Database::LABEL_WIN) {
-		const Value cap = std::min(Database::value_from_db(qsRec.value, ss->ply), mated_in(MAX_PLY - 1));
-		qsVal = std::min(qsVal, cap);
+		// Never overwrite a qsearch-proved tactical win with a stale DB upper-bound loss.
+		if (!(is_win(qsVal) && qsVal > alpha)) {
+			const Value cap = std::min(Database::value_from_db(qsRec.value, ss->ply), mated_in(MAX_PLY - 1));
+			qsVal = std::min(qsVal, cap);
+		}
 	} else {
-		const Value floor = std::max(Database::value_from_db(qsRec.value, ss->ply), mate_in(MAX_PLY - 1));
-		qsVal = std::max(qsVal, floor);
+		// Never overwrite a qsearch-proved tactical loss with a stale DB lower-bound win.
+		if (!(is_loss(qsVal) && qsVal < beta)) {
+			const Value floor = std::max(Database::value_from_db(qsRec.value, ss->ply), mate_in(MAX_PLY - 1));
+			qsVal = std::max(qsVal, floor);
+		}
 	}
 	outValue = qsVal;
 	return true;
@@ -1379,7 +1413,11 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 		break;
 	}
 
-	if (tryCut && !rootNode) {
+	// When facing a single forced T5 reply (opT5 == 1), skip non-block early DB cutoffs so
+	// search executes the forced reply and exposes any immediate counter-mate contradicting a
+	// stale DB label (LABEL_BLOCKMOVE already returned -VALUE_BLOCKED above).
+	const bool hasForcedT5Reply = pos.st().cntT[T5][~pos.side_to_move()] > 0;
+	if (tryCut && !rootNode && !hasForcedT5Reply) {
 		const Depth dbDepth = Database::db_ply_to_depth(db.record.depth());
 		// For normal (non-determined) DB evaluations, defer to a strictly deeper TT entry so
 		// pre-TT database checking never overrides deeper search results, while LABEL_BLOCKMOVE
@@ -1472,14 +1510,27 @@ MOMOKU_NOINLINE void Worker::write_database_node(bool PvNode, bool rootNode, Pos
 MOMOKU_NOINLINE void Worker::adjust_pv_database_value(bool PvNode, Value alpha, Value beta, Depth depth,
 													  Square bestMove, Stack* ss, const DBProbeState& db,
 													  Value& bestValue, Bound& bound) const {
+	const bool provedWin = is_win(bestValue) && (bound & BOUND_LOWER);
+	const bool provedLoss = is_loss(bestValue) && (bound & BOUND_UPPER);
+
 	if (db.labelBound == BOUND_LOWER) {
-		bestValue = std::max(bestValue, db.value);
-		if (bestValue >= beta)
-			bound = BOUND_LOWER;
+		// Never overwrite a search-proved tactical loss with a stale DB lower-bound win.
+		if (!provedLoss && db.value > bestValue) {
+			bestValue = db.value;
+			bound = (bestValue >= beta || db.bound != BOUND_EXACT || !PvNode) ? BOUND_LOWER : BOUND_EXACT;
+		}
 	} else if (db.labelBound == BOUND_UPPER) {
-		bestValue = std::min(bestValue, db.value);
-		if (bestValue <= alpha)
-			bound = BOUND_UPPER;
+		// Never overwrite a search-proved tactical win with a stale DB upper-bound loss.
+		if (!provedWin && db.value < bestValue) {
+			bestValue = db.value;
+			bound = (bestValue <= alpha || db.bound != BOUND_EXACT || !PvNode) ? BOUND_UPPER : BOUND_EXACT;
+		}
+	} else if (db.labelBound == BOUND_EXACT) {
+		// Preserve a search-proved tactical mate if a forced T5 reply bypassed an early LABEL_DRAW cut.
+		if (!provedWin && !provedLoss) {
+			bestValue = db.value;
+			bound = bestValue >= beta ? BOUND_LOWER : (bestValue <= alpha ? BOUND_UPPER : BOUND_EXACT);
+		}
 	} else if (PvNode && !db.record.is_null() && bestMove != Square::NONE && !is_decisive(bestValue)) {
 		const int dbFullPly = db.record.depth();
 		const int curFullPly = (int(depth) + 1) / 2;
@@ -1706,14 +1757,23 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && params.iirReduction > 0 &&
 		(PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
 		depth -= params.iirReduction;
-		// Use qsearch if depth <= 0, preserving any determined DB W/L label bound on early return.
+		// Use qsearch if depth <= 0, preserving any determined DB label bound unless qsearch proved
+		// an opposite-sign tactical win/loss.
 		if (depth <= 0) {
 			Value qsVal = qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
 			if (!threads.stop.load(std::memory_order_relaxed) && !rootNode && db.labelBound != BOUND_NONE) {
-				if (db.labelBound == BOUND_LOWER)
-					qsVal = std::max(qsVal, db.value);
-				else if (db.labelBound == BOUND_UPPER)
-					qsVal = std::min(qsVal, db.value);
+				const bool provedWin = is_win(qsVal) && qsVal > alpha;
+				const bool provedLoss = is_loss(qsVal) && qsVal < beta;
+				if (db.labelBound == BOUND_LOWER) {
+					if (!provedLoss)
+						qsVal = std::max(qsVal, db.value);
+				} else if (db.labelBound == BOUND_UPPER) {
+					if (!provedWin)
+						qsVal = std::min(qsVal, db.value);
+				} else if (db.labelBound == BOUND_EXACT) {
+					if (!provedWin && !provedLoss)
+						qsVal = db.value;
+				}
 			}
 			return qsVal;
 		}
@@ -1743,14 +1803,17 @@ moves_loop:
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
-	// On an empty board where DB fallback populated non-center root moves (e.g. center (7,7)
-	// blocked by LABEL_BLOCKMOVE), iterate rootMoves directly instead of MovePicker's fixed center.
-	const bool emptyBoardCustomRoots =
-		rootNode && pos.cntMove() == 0 && !thisThread->rootMoves.empty() &&
-		(thisThread->rootMoves.size() != 1 ||
-		 thisThread->rootMoves[0].pv[0] != Square(pos.gameSize() / 2, pos.gameSize() / 2));
-	bool emptyRootTtSent = false;
-	size_t emptyRootIdx = thisThread->pvIdx;
+	// When DB fallback populated root moves outside MovePicker's default generator (e.g.
+	// empty-board non-center candidates, or quiet-board non-local DB fallbacks when every
+	// local candidate was blocked), iterate rootMoves directly so every root candidate is
+	// guaranteed to be visited by search.
+	const bool customDbRootMoves =
+		rootNode && !thisThread->rootMoves.empty() &&
+		(thisThread->rootHasDbFallbackMoves ||
+		 (pos.cntMove() == 0 && (thisThread->rootMoves.size() != 1 ||
+								 thisThread->rootMoves[0].pv[0] != Square(pos.gameSize() / 2, pos.gameSize() / 2))));
+	bool customRootTtSent = false;
+	size_t customRootIdx = thisThread->pvIdx;
 	// On iteration 1, enforce 4-tier DB demotion of known LABEL_LOSE (tier 0) root moves
 	// behind any unblocked tier >= 1 candidate so MovePicker policy ties cannot pick a known loss first.
 	bool deferDbLoseAtRoot = false;
@@ -1797,16 +1860,16 @@ moves_loop:
 				move = dbSecondaryMoves[dbSecondaryIdx++];
 			else
 				break;
-		} else if (emptyBoardCustomRoots) {
+		} else if (customDbRootMoves) {
 			moveFromPicker = false;
-			if (!emptyRootTtSent && ttData.move != Square::NONE) {
-				emptyRootTtSent = true;
+			if (!customRootTtSent && ttData.move != Square::NONE) {
+				customRootTtSent = true;
 				move = ttData.move;
 			} else {
 				move = Square::NONE;
 				const size_t clampedLast = std::min(thisThread->pvLast, thisThread->rootMoves.size());
-				while (emptyRootIdx < clampedLast) {
-					const Square cand = thisThread->rootMoves[emptyRootIdx++].pv[0];
+				while (customRootIdx < clampedLast) {
+					const Square cand = thisThread->rootMoves[customRootIdx++].pv[0];
 					if (cand != ttData.move) {
 						move = cand;
 						break;
@@ -1956,7 +2019,13 @@ moves_loop:
 		}
 		pos.make_move(move);
 		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
-		uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
+		uint64_t nodeCount = 0;
+		if (rootNode) {
+			nodeCount = uint64_t(nodes);
+			auto rmVisitIt = std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
+			if (rmVisitIt != thisThread->rootMoves.end())
+				rmVisitIt->dbVisited = true;
+		}
 
 		if (!PvNode || bestValue > -VALUE_INFINITE) {
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
@@ -1985,10 +2054,12 @@ moves_loop:
 				(ss + 1)->dbValueDepth = INT16_MIN;
 
 			// Extend move from transposition table if we are about to dive into qsearch.
-			// When a prior sibling at this node returned VALUE_BLOCKED while no unblocked
-			// move has been found yet, also extend the fallback PV candidate to depth 1 so
-			// shallow searches expand replies instead of accepting a stale qsearch DB bound.
-			if ((move == ttData.move || (dbActive && hadBlockedMoveThisNode && bestValue == -VALUE_INFINITE)) &&
+			// When a DB is active, also extend PV candidates following a blocked sibling or
+			// beating alpha with a decisive qsearch/DB score so shallow PV searches expand
+			// replies to verify recursive LABEL_BLOCKMOVE and counter-mates instead of
+			// accepting an unexpanded qsearch DB bound.
+			if ((move == ttData.move ||
+				 (dbActive && (hadBlockedMoveThisNode || (newDepth <= 0 && is_decisive(value))))) &&
 				ss->ply <= thisThread->rootDepth * 2)
 				newDepth = std::max(newDepth, 1);
 
@@ -2012,6 +2083,9 @@ moves_loop:
 				hadBlockedMoveThisNode = true;
 				if (rootNode) {
 					RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
+					rm.dbVisited = true;
+					if (is_loss(value) && value < beta)
+						rm.dbWinRefuted = true;
 					rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
 					rm.scoreLowerbound = rm.scoreUpperbound = false;
 					rm.dbBlocked = true;
@@ -2030,6 +2104,8 @@ moves_loop:
 				++nonMatedCount;
 
 			RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
+			if (is_loss(value) && value < beta)
+				rm.dbWinRefuted = true;
 
 			rm.effort += nodes - nodeCount;
 

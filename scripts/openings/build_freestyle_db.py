@@ -30,6 +30,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,63 @@ def _scan_dir_models(root: Path, prefix: str, out: dict[str, str], seen_resolved
         pass
 
 
+def _resolve_executable(path: Path) -> Path:
+    """Resolve an executable path, honoring PATH lookup for bare command names."""
+    p = Path(path)
+    if not p.is_absolute() and len(p.parts) == 1:
+        found = shutil.which(str(p))
+        if found:
+            return Path(found).resolve()
+    return p.resolve()
+
+
+def _immediate_five_squares(moves: Moves, side: int) -> list[tuple[int, int]]:
+    """Return all empty squares where `side` (0=Black, 1=White) forms >=5 in a row immediately."""
+    board = [[0] * N for _ in range(N)]
+    for i, (x, y) in enumerate(moves):
+        board[x][y] = 1 if (i % 2 == 0) else 2
+    target = 1 if side == 0 else 2
+    wins: list[tuple[int, int]] = []
+    for x in range(N):
+        for y in range(N):
+            if board[x][y] != 0:
+                continue
+            for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+                cnt = 1
+                nx, ny = x + dx, y + dy
+                while 0 <= nx < N and 0 <= ny < N and board[nx][ny] == target:
+                    cnt += 1
+                    nx += dx
+                    ny += dy
+                nx, ny = x - dx, y - dy
+                while 0 <= nx < N and 0 <= ny < N and board[nx][ny] == target:
+                    cnt += 1
+                    nx -= dx
+                    ny -= dy
+                if cnt >= 5:
+                    wins.append((x, y))
+                    break
+    return wins
+
+
+def is_provably_forced_move(moves: Moves, best: tuple[int, int]) -> bool:
+    """Return True iff `best` is independently provably forced in Freestyle:
+      - unique remaining empty square on the board (225th move), OR
+      - side-to-move has NO immediate 5-in-a-row win AND opponent has EXACTLY ONE
+        immediate 5-in-a-row square, which equals `best`.
+    """
+    if not (0 <= best[0] < N and 0 <= best[1] < N) or best in moves:
+        return False
+    if len(moves) == N * N - 1:
+        return True
+    us = len(moves) % 2
+    op = 1 - us
+    if _immediate_five_squares(moves, us):
+        return False
+    op_fives = _immediate_five_squares(moves, op)
+    return len(op_fives) == 1 and op_fives[0] == best
+
+
 def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any] | None:
     """Bind build caches to Rapfi binary, config.toml, all configured/discovered models, and schema.
 
@@ -231,6 +289,8 @@ def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any] | None:
     `rapfi.parent`, supporting extensionless weight names). Returns `None` if an existing
     `config.toml` cannot be parsed reliably, disabling stale cache reuse.
     """
+    rapfi = _resolve_executable(Path(rapfi))
+    rapfi_dir = Path(rapfi_dir).resolve()
     config_path = rapfi_dir / "config.toml"
     exe_dir = rapfi.parent
     models: dict[str, str] = {}
@@ -285,27 +345,33 @@ def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any] | None:
 
 class RapfiAnalyst:
     def __init__(self, exe: Path, workdir: Path):
+        exe_resolved = _resolve_executable(Path(exe))
+        workdir_resolved = Path(workdir).resolve()
         self.p = subprocess.Popen(
-            [str(exe), "--config", str(workdir / "config.toml")],
-            cwd=workdir,
+            [str(exe_resolved), "--config", str(workdir_resolved / "config.toml")],
+            cwd=workdir_resolved,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
         )
-        self.lines: queue.Queue[str | None] = queue.Queue()
-        threading.Thread(target=self._read, daemon=True).start()
-        self.send("START 15")
-        self._until(lambda ln: ln == "OK")
-        for cmd in (
-            "INFO rule 0",
-            "INFO THREAD_NUM 1",
-            "INFO timeout_turn 0",
-            "INFO timeout_match 0",
-            "INFO max_memory 268435456",
-        ):
-            self.send(cmd)
+        try:
+            self.lines: queue.Queue[str | None] = queue.Queue()
+            threading.Thread(target=self._read, daemon=True).start()
+            self.send("START 15")
+            self._until(lambda ln: ln == "OK")
+            for cmd in (
+                "INFO rule 0",
+                "INFO THREAD_NUM 1",
+                "INFO timeout_turn 0",
+                "INFO timeout_match 0",
+                "INFO max_memory 268435456",
+            ):
+                self.send(cmd)
+        except BaseException:
+            self.close()
+            raise
 
     def _read(self) -> None:
         assert self.p.stdout is not None
@@ -369,11 +435,18 @@ class RapfiAnalyst:
                     eval_tok = m.group(2)
                     found = True
         if not found:
-            # Verify whether `best` is an actual immediate 5-in-a-row win.
+            # Verify whether `best` is an actual immediate 5-in-a-row win or full-board draw.
             if moves and bb.has_five(moves + [best]):
                 label, value, depth = "l", 29999, 1
-            elif not block and _recurse < 2 and valid_position(moves + [best]):
-                # Single forced defensive reply returned without MESSAGE output:
+            elif len(moves) == N * N - 1:
+                label, value, depth = "d", 0, 1
+            elif (
+                not block
+                and _recurse < 2
+                and is_provably_forced_move(moves, best)
+                and valid_position(moves + [best])
+            ):
+                # Independently verified unique forced defensive reply returned without MESSAGE:
                 # evaluate the resulting child position and negate back.
                 child_res = self.analyze(moves + [best], nodes, block=None, _recurse=_recurse + 1)
                 if child_res is None:
@@ -419,15 +492,25 @@ class RapfiAnalyst:
             self.send("END")
             self.p.wait(timeout=5)
         except Exception:
-            self.p.kill()
+            try:
+                self.p.kill()
+            finally:
+                try:
+                    self.p.wait(timeout=5)
+                except Exception:
+                    pass
 
 
 class AnalystPool:
     def __init__(self, exe: Path, workdir: Path, size: int):
         self.engines: queue.Queue[RapfiAnalyst] = queue.Queue()
-        for _ in range(size):
-            self.engines.put(RapfiAnalyst(exe, workdir))
         self.size = size
+        try:
+            for _ in range(size):
+                self.engines.put(RapfiAnalyst(exe, workdir))
+        except BaseException:
+            self.close()
+            raise
 
     def run(self, fn, items: list, label: str, on_result=None) -> list:
         if not items:
@@ -757,6 +840,9 @@ def main() -> int:
     ap.add_argument("--max-hours", type=float, default=3.2, help="Soft wall-clock budget in hours (flagship)")
     ap.add_argument("--no-compress", action="store_true")
     args = ap.parse_args()
+    args.rapfi = _resolve_executable(args.rapfi)
+    args.rapfi_dir = args.rapfi_dir.resolve()
+    args.momoku = _resolve_executable(args.momoku)
     args.work.mkdir(parents=True, exist_ok=True)
 
     t_start = time.monotonic()
@@ -833,15 +919,28 @@ def main() -> int:
 
     pool = AnalystPool(args.rapfi, args.rapfi_dir, args.workers)
     try:
+        def verify_manifest_unchanged(stage: str) -> None:
+            current = build_cache_manifest(args.rapfi, args.rapfi_dir)
+            if current != expected_manifest:
+                raise RuntimeError(
+                    f"Rapfi/config/model manifest changed during {stage}; "
+                    "refusing to write mixed-model cache or database"
+                )
+
+        verify_manifest_unchanged("pool-init")
+
         def save_eval_cache() -> None:
+            verify_manifest_unchanged("save-eval-cache")
             atomic_write_json(cache_path, {"manifest": expected_manifest, "records": list(eval_map.values())})
 
         def save_replies_cache() -> None:
+            verify_manifest_unchanged("save-replies-cache")
             atomic_write_json(replies_cache_path, {"manifest": expected_manifest, "replies": replies_cache})
 
         def checkpoint_db(tag: str) -> None:
             save_eval_cache()
             save_replies_cache()
+            verify_manifest_unchanged(f"checkpoint:{tag}")
             print(f"[stage-done] {tag} elapsed={(time.monotonic() - t_start)/60:.1f}m", flush=True)
             write_yxdb_via_momoku(args.momoku, eval_map, args.output, compress=not args.no_compress)
 

@@ -139,7 +139,7 @@ if(BUILD_TESTING AND NOT EMSCRIPTEN)
     add_executable(momoku_database_tests
         tests/database_tests.cpp
     )
-    target_link_libraries(momoku_database_tests PRIVATE momoku_core)
+    target_link_libraries(momoku_database_tests PRIVATE momoku_core lz4)
     add_test(NAME momoku.database COMMAND momoku_database_tests)
 endif()
 

@@ -260,6 +260,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 	const size_t rootMovesBeforeDb = rootMoves.size();
 	const bool hadRootMovesBeforeDb = rootMovesBeforeDb > 0;
 	bool anyBlockedAtRoot = false;
+	bool addedDbFallbackMoves = false;
 	// Synchronize root LABEL_BLOCKMOVE exclusions across all worker threads before dispatching.
 	if (Database::YXDBStorage* db = main_thread()->worker->dbClient.get_storage();
 		db != nullptr && !rootMoves.empty() &&
@@ -294,15 +295,18 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 						continue;
 					Database::DBRecord rec;
 					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL) &&
-						Database::normalize_label(rec.label) == Database::LABEL_WIN)
+						Database::normalize_label(rec.label) == Database::LABEL_WIN) {
 						filtered.emplace_back(sq);
+						addedDbFallbackMoves = true;
+					}
 				}
 			}
 		}
 		// If every default root candidate (e.g. empty-board center (7,7)) was excluded by
-		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE / LABEL_WIN,
-		// or any evaluated non-NULL/non-blocked child on a quiet board) honoring searchmoves before
-		// declaring the position all-blocked.
+		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE when
+		// non-swapable, or any evaluated non-NULL/non-blocked child on a quiet board) honoring
+		// searchmoves before declaring the position all-blocked. Never let LABEL_WIN bypass
+		// mandatory TH4/T4H3 tactical defenses on a non-quiet board.
 		if (filtered.empty() && anyBlockedAtRoot) {
 			const Piece us = pos.side_to_move();
 			const Piece op = ~us;
@@ -320,9 +324,12 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 					Database::DBRecord rec;
 					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
 						const Database::DBLabel lbl = Database::normalize_label(rec.label);
-						if (lbl == Database::LABEL_FORCEMOVE || lbl == Database::LABEL_WIN ||
-							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE))
+						if ((!limits.swapable && lbl == Database::LABEL_FORCEMOVE) ||
+							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)) {
 							filtered.emplace_back(sq);
+							if (lbl != Database::LABEL_FORCEMOVE)
+								addedDbFallbackMoves = true;
+						}
 					}
 				}
 			}
@@ -350,6 +357,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->rolledBackBestPv = false;
 			thread->worker->rootAllBlockedByDb = allBlockedByDb;
 			thread->worker->rootFilteredByDb = filteredByDb;
+			thread->worker->rootHasDbFallbackMoves = addedDbFallbackMoves;
 			thread->worker->activeMultiPV = 0;
 			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
 			thread->worker->rootPos = pos;
