@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
-#include "database.h"
+#include "db/database.h"
 #include "position.h"
 
 #include <lz4frame.h>

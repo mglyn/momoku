@@ -20,8 +20,8 @@
 #define SEARCH
 
 #include "common.h"
-#include "database.h"
-#include "db_search.h"
+#include "db/database.h"
+#include "db/db_search.h"
 #include "history.h"
 #include "move.h"
 #include "position.h"

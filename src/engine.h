@@ -19,7 +19,7 @@
 #ifndef ENGINE
 #define ENGINE
 
-#include "database.h"
+#include "db/database.h"
 #include "nnue.h"
 #include "position.h"
 #include "rule.h"
