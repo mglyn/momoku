@@ -44,6 +44,17 @@ class Position;
 
 namespace Database {
 
+// YXDB Trust Model (matching Rapfi's search/ab/search.cpp):
+// - Storage, serialization, and protocol layers strictly validate file framing (LZ4),
+//   key invariants (rule, board bounds, duplicate coordinates, pass counts), thread-safe
+//   cache invalidation, and harness anti-cheating guardrails.
+// - Within search, loaded YXDB records are trusted authoritative evaluations and labels
+//   (analogous to NNUE weights or endgame tablebases): search enforces board-level terminal
+//   rules (immediate 5-in-a-row / full-board draw) and partial-block write guards, but does
+//   not run adversarial contradiction recovery against logically self-contradictory databases
+//   (e.g. a parent marked LABEL_WIN whose replies are all LABEL_BLOCKMOVE or blunder a forced
+//   counter-mate, or manual LABEL_NONE records populated with mate-magnitude scores).
+
 /// YXDB rule identifier (binary-compatible with Yixin / Rapfi).
 enum class Rule : uint8_t {
 	FREESTYLE = 0,
@@ -293,6 +304,21 @@ class YXDBStorage {
 
 	bool get(const DBKey& key, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
 	bool get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL) const;
+
+	/// Pre-validated raw parent key for repeated child lookups without re-validating rawParent.
+	class ParentQueryContext {
+		DBKey rawParent;
+		bool valid = false;
+		friend class YXDBStorage;
+
+	  public:
+		bool is_valid() const {
+			return valid;
+		}
+	};
+	ParentQueryContext make_parent_context(const DBKey& rawParent) const;
+	bool get_child(const ParentQueryContext& parent, Square sq, DBRecord& record,
+				   DBRecordMask mask = RECORD_MASK_ALL) const;
 	bool get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const;
 	void set(const DBKey& key, const DBRecord& record, DBRecordMask mask = RECORD_MASK_ALL);
 	bool save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule,

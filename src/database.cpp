@@ -1220,15 +1220,28 @@ bool YXDBStorage::get_canonical(const DBKey& canonicalKey, DBRecord& record, DBR
 	return true;
 }
 
-bool YXDBStorage::get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask) const {
-	if (!is_valid_key(rawParent) || !sq.is_ok())
+YXDBStorage::ParentQueryContext YXDBStorage::make_parent_context(const DBKey& rawParent) const {
+	ParentQueryContext ctx;
+	if (is_valid_key(rawParent)) {
+		ctx.rawParent = rawParent;
+		ctx.valid = true;
+	}
+	return ctx;
+}
+
+bool YXDBStorage::get_child(const ParentQueryContext& parent, Square sq, DBRecord& record, DBRecordMask mask) const {
+	if (!parent.valid || !sq.is_ok())
 		return false;
 	const int x = sq.x();
 	const int y = sq.y();
-	if (x < 0 || x >= rawParent.boardWidth || y < 0 || y >= rawParent.boardHeight)
+	if (x < 0 || x >= parent.rawParent.boardWidth || y < 0 || y >= parent.rawParent.boardHeight)
 		return false;
-	const DBKey childKey = construct_child_key(rawParent, sq);
+	const DBKey childKey = construct_child_key(parent.rawParent, sq);
 	return get_canonical(childKey, record, mask);
+}
+
+bool YXDBStorage::get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask) const {
+	return get_child(make_parent_context(rawParent), sq, record, mask);
 }
 
 bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const {
@@ -1431,7 +1444,9 @@ std::vector<std::pair<Square, DBRecord>> DBClient::query_children(const Position
 	if (!storage || pos.cntMove() + 1 > static_cast<int>(storage->max_stones(rule)))
 		return out;
 
-	const DBKey rawParent = construct_raw_key(pos, rule);
+	const auto parentCtx = storage->make_parent_context(construct_raw_key(pos, rule));
+	if (!parentCtx.is_valid())
+		return out;
 	const int n = pos.gameSize();
 	for (int x = 0; x < n; ++x) {
 		for (int y = 0; y < n; ++y) {
@@ -1439,7 +1454,7 @@ std::vector<std::pair<Square, DBRecord>> DBClient::query_children(const Position
 			if (pos[sq] != Empty)
 				continue;
 			DBRecord rec;
-			if (storage->get_child(rawParent, sq, rec, mask))
+			if (storage->get_child(parentCtx, sq, rec, mask))
 				out.emplace_back(sq, std::move(rec));
 		}
 	}

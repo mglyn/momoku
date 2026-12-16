@@ -338,7 +338,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 					   const ContinuationHistory* c2, bool wideRange)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
 	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange), wideExpanded(wideRange),
-	  usedCompactCandidates(false), usedGeneralGen(false), curScore(0), curIdx(0), endIdx(0) {
+	  usedCompactCandidates(false), curScore(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -673,10 +673,8 @@ void MovePicker::genMove() {
 					pushMove(square, useNnue ? int16_t(0) : clampMoveScore(scorePolicy(pos, us, square, params)));
 			});
 		}
-		if (!restrictedT4H3) {
-			usedGeneralGen = true;
+		if (!restrictedT4H3)
 			generateFallbackCandidates(useNnue);
-		}
 	}
 }
 

@@ -798,15 +798,23 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
         payload = "\n".join(lines) + "\n"
         try:
             stdout, stderr = proc.communicate(payload, timeout=300)
-        except BaseException:
-            proc.kill()
+        except BaseException as exc:
+            cleanup_errors: list[str] = []
             try:
-                proc.communicate(timeout=5)
-            except Exception:
+                proc.kill()
+            except OSError as kill_err:
+                cleanup_errors.append(f"kill() failed: {kill_err}")
+            finally:
                 try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
+                    proc.communicate(timeout=5)
+                except Exception as comm_err:
+                    cleanup_errors.append(f"post-kill communicate() failed: {comm_err}")
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception as wait_err:
+                        cleanup_errors.append(f"post-kill wait() failed: {wait_err}")
+            if cleanup_errors and hasattr(exc, "add_note"):
+                exc.add_note("; ".join(cleanup_errors))
             raise
         if proc.returncode != 0:
             raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")

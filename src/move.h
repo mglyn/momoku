@@ -55,7 +55,6 @@ class MovePicker {
 	bool wideRange;
 	bool wideExpanded;
 	bool usedCompactCandidates;
-	bool usedGeneralGen;
 	int16_t curScore;
 	int curIdx;
 	int endIdx;
@@ -101,9 +100,6 @@ class MovePicker {
 	bool tryExpandWide();
 	bool hasPolicyScore() const {
 		return hasPolicy;
-	}
-	bool usedGeneralGeneration() const {
-		return usedGeneralGen;
 	}
 	int curMoveScore() const {
 		return curScore;

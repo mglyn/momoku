@@ -490,17 +490,19 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 		pos.cntMove() + 1 <= static_cast<int>(database->max_stones(Database::from_rule(rule_))) &&
 		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
 		std::bitset<BOARD_SIZE> dbMask;
-		const Database::DBKey rawParent = Database::construct_raw_key(pos);
-		for (int x = 0; x < gameSize; ++x) {
-			for (int y = 0; y < gameSize; ++y) {
-				const Square sq(x, y);
-				if (!pos.isLegalMove(sq) || pos.cand(sq))
-					continue;
-				Database::DBRecord rec;
-				if (database->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
-					const Database::DBLabel lbl = Database::normalize_label(rec.label);
-					if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
-						dbMask.set(sq._sq);
+		const auto parentCtx = database->make_parent_context(Database::construct_raw_key(pos));
+		if (parentCtx.is_valid()) {
+			for (int x = 0; x < gameSize; ++x) {
+				for (int y = 0; y < gameSize; ++y) {
+					const Square sq(x, y);
+					if (!pos.isLegalMove(sq) || pos.cand(sq))
+						continue;
+					Database::DBRecord rec;
+					if (database->get_child(parentCtx, sq, rec, Database::RECORD_MASK_LABEL)) {
+						const Database::DBLabel lbl = Database::normalize_label(rec.label);
+						if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
+							dbMask.set(sq._sq);
+					}
 				}
 			}
 		}

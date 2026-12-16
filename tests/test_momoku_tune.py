@@ -2925,6 +2925,22 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(timeout_proc.killed, 1, "R10-P3-01: timed-out momoku process must be killed")
             self.assertEqual(timeout_proc.comm_calls, 2, "R10-P3-01: timed-out momoku process must be reaped")
 
+            # [R11-P3-01] If proc.kill() itself raises OSError during cleanup, we must still reap via
+            # communicate()/wait() and preserve the original TimeoutExpired exception (not replace it with OSError).
+            class KillErrorMomokuProc(TimeoutMomokuProc):
+                def kill(self):
+                    self.killed += 1
+                    raise OSError("process already exited")
+
+            kill_err_proc = KillErrorMomokuProc()
+            with patch.object(bfdb.subprocess, "Popen", return_value=kill_err_proc):
+                with self.assertRaises(bfdb.subprocess.TimeoutExpired) as ctx:
+                    bfdb.write_yxdb_via_momoku(root_td / "momoku", sample_eval_map, root_td / "timeout_out2.db", True)
+            self.assertEqual(kill_err_proc.killed, 1, "R11-P3-01: kill() must be attempted once")
+            self.assertEqual(kill_err_proc.comm_calls, 2, "R11-P3-01: post-kill communicate() must still run to reap")
+            if hasattr(ctx.exception, "__notes__"):
+                self.assertTrue(any("kill() failed" in n for n in ctx.exception.__notes__))
+
         # [R8-P2-02] RapfiAnalyst._until() and analyze() must reject ERROR / UNKNOWN protocol responses even when
         # followed by valid MESSAGE + coordinate output (never silently cache failed analyses).
         for err_line in ("ERROR model unavailable", "UNKNOWN INFO max_node 50000000", "ERROR invalid YXBLOCK"):
