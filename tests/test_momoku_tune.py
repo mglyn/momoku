@@ -1896,27 +1896,91 @@ class TestMomokuTune(unittest.TestCase):
                 live_report=False,
             )
 
-            def fake_play_pair(*_args, **_kwargs):
-                match_db.unlink(missing_ok=True)
+            valid_moves = ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "8,11", "7,11"]
+            valid_search = [
+                {"depth": 1, "seldepth": 1, "nodes": 10, "score": 0, "bound": None, "pv": [mv], "ms": 1.0}
+                for mv in valid_moves[2:]
+            ]
+
+            def make_valid_pair():
                 game_rec = {
                     "winner": "black",
                     "end": "five",
                     "plies": 9,
                     "opening_plies": 2,
-                    "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "8,11", "7,11"],
-                    "search": [{"depth": 1, "seldepth": 1, "nodes": 10, "score": 0, "ms": 1.0}] * 7,
+                    "moves": list(valid_moves),
+                    "search": [dict(entry) for entry in valid_search],
                 }
                 return {
                     "pair_idx": 0,
                     "opening_id": "op0",
                     "opening_moves": ["7,7", "8,8"],
                     "game_cand_black": game_rec,
-                    "game_cand_white": game_rec,
+                    "game_cand_white": {**game_rec, "moves": list(valid_moves), "search": [dict(e) for e in valid_search]},
                     "cand_wins": 1,
                     "draws": 0,
                     "cand_losses": 1,
                     "pair_bin": 2,
                 }
+
+            # [Sec 7.3 & R5-P2-01] Clean baseline control FIRST: valid per-ply telemetry must audit PASS,
+            # and engines must receive an isolated staged DatabaseFile copy matching the recorded SHA-256
+            # while report.json records the original path & digest (and staging dir is cleaned up after exit).
+            clean_db = td_path / "clean.db"
+            clean_db.write_bytes(b"fake-db-clean")
+            clean_out = td_path / "clean_match"
+            clean_args = argparse.Namespace(**{**vars(match_args), "cand_opt": [f"DatabaseFile={clean_db}"], "output": str(clean_out)})
+            seen_staged_paths: list[Path] = []
+
+            def clean_play_pair(*args, **_kwargs):
+                cand_opts_arg = args[5]
+                staged_p = Path(cand_opts_arg["DatabaseFile"])
+                seen_staged_paths.append(staged_p)
+                self.assertNotEqual(staged_p.resolve(), clean_db.resolve())
+                self.assertTrue(staged_p.is_file())
+                self.assertEqual(mt.sha256_file(staged_p), mt.sha256_file(clean_db))
+                return make_valid_pair()
+
+            with patch.object(mt, "play_opening_pair", side_effect=clean_play_pair):
+                rc_clean = mt.cmd_match(clean_args)
+            self.assertEqual(rc_clean, 0)
+            self.assertEqual(len(seen_staged_paths), 1)
+            self.assertFalse(seen_staged_paths[0].exists(), "staged match DB copy must be cleaned up after cmd_match")
+            clean_rep = json.loads((clean_out / "report.json").read_text(encoding="utf-8"))
+            clean_audit = json.loads((clean_out / "audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(clean_rep["sprt"]["status"], "INCONCLUSIVE")
+            self.assertEqual(clean_rep["cand_options"]["DatabaseFile"], str(clean_db.resolve()))
+            self.assertEqual(clean_audit["status"], "PASS", clean_audit)
+
+            # [R5-P1-03] audit_match_dir() must distinguish missing remote files (PASS when other hashes verify)
+            # from existing files that fail with PermissionError / OSError (MUST FAIL closed!).
+            orig_sha256 = mt.sha256_file
+
+            def perm_err_on_db(p: Path) -> str:
+                if Path(p).resolve() == clean_db.resolve():
+                    raise PermissionError("access denied on existing db")
+                return orig_sha256(p)
+
+            with patch.object(mt, "sha256_file", side_effect=perm_err_on_db):
+                perm_audit = mt.audit_match_dir(clean_out)
+            self.assertEqual(perm_audit["status"], "FAIL", perm_audit)
+            perm_hash_check = next(c for c in perm_audit["checks"] if c["name"] == "artifact_hashes")
+            self.assertEqual(perm_hash_check["status"], "fail", perm_hash_check)
+            self.assertIn("failed to read recorded files", perm_hash_check["detail"])
+            self.assertIn("cand_DatabaseFile", perm_hash_check["detail"])
+
+            # Remote-host missing file (exists() == False on cand_DatabaseFile) keeps PASS while binaries verify.
+            clean_db.unlink()
+            remote_audit = mt.audit_match_dir(clean_out)
+            self.assertEqual(remote_audit["status"], "PASS", remote_audit)
+            remote_hash_check = next(c for c in remote_audit["checks"] if c["name"] == "artifact_hashes")
+            self.assertEqual(remote_hash_check["status"], "pass", remote_hash_check)
+            self.assertIn("not on this host: cand_DatabaseFile", remote_hash_check["detail"])
+
+            # Mid-match vanishing recorded DB must still produce INVALID report.json even with valid telemetry.
+            def fake_play_pair(*_args, **_kwargs):
+                match_db.unlink(missing_ok=True)
+                return make_valid_pair()
 
             with patch.object(mt, "play_opening_pair", side_effect=fake_play_pair):
                 rc_vanish = mt.cmd_match(match_args)
@@ -1932,12 +1996,11 @@ class TestMomokuTune(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 fake_eng.configure({"Threads": 1, "Hash": 16, "DatabaseFile": str(td_path / "transient_missing.db")})
 
-            # [R4-P3-02] Post-match sha256 OSError during asset recheck must still emit INVALID report.json & audit.json.
+            # [R4-P3-02 & Sec 7.3] Post-match sha256 OSError during asset recheck must emit INVALID report.json & FAIL audit.json.
             oserr_db = td_path / "oserr.db"
             oserr_db.write_bytes(b"fake-db-oserr")
             oserr_out = td_path / "oserr_match"
             oserr_args = argparse.Namespace(**{**vars(match_args), "cand_opt": [f"DatabaseFile={oserr_db}"], "output": str(oserr_out)})
-            orig_sha256 = mt.sha256_file
             sha_calls = {"n": 0}
 
             def flaky_sha256(p: Path) -> str:
@@ -1948,25 +2011,7 @@ class TestMomokuTune(unittest.TestCase):
                 return orig_sha256(p)
 
             def ok_play_pair(*_args, **_kwargs):
-                game_rec = {
-                    "winner": "black",
-                    "end": "five",
-                    "plies": 9,
-                    "opening_plies": 2,
-                    "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "8,11", "7,11"],
-                    "search": [{"depth": 1, "seldepth": 1, "nodes": 10, "score": 0, "ms": 1.0}] * 7,
-                }
-                return {
-                    "pair_idx": 0,
-                    "opening_id": "op0",
-                    "opening_moves": ["7,7", "8,8"],
-                    "game_cand_black": game_rec,
-                    "game_cand_white": game_rec,
-                    "cand_wins": 1,
-                    "draws": 0,
-                    "cand_losses": 1,
-                    "pair_bin": 2,
-                }
+                return make_valid_pair()
 
             with (
                 patch.object(mt, "play_opening_pair", side_effect=ok_play_pair),
@@ -1977,8 +2022,40 @@ class TestMomokuTune(unittest.TestCase):
             self.assertTrue((oserr_out / "report.json").is_file())
             self.assertTrue((oserr_out / "audit.json").is_file())
             oserr_rep = json.loads((oserr_out / "report.json").read_text(encoding="utf-8"))
+            oserr_audit = json.loads((oserr_out / "audit.json").read_text(encoding="utf-8"))
             self.assertEqual(oserr_rep["sprt"]["status"], "INVALID")
+            self.assertEqual(oserr_audit["status"], "FAIL")
             self.assertTrue(any("unreadable after match" in e for e in oserr_rep["run_errors"]), oserr_rep["run_errors"])
+
+            # [R5-P1-03] PermissionError occurring ONLY during cmd_match()'s auto-audit (after post-match check succeeds)
+            # must fail cmd_match() with rc != 0 and persist FAIL audit.json (never downgrade to missing/PASS).
+            audit_perm_db = td_path / "audit_perm.db"
+            audit_perm_db.write_bytes(b"fake-db-audit-perm")
+            audit_perm_out = td_path / "audit_perm_match"
+            audit_perm_args = argparse.Namespace(
+                **{**vars(match_args), "cand_opt": [f"DatabaseFile={audit_perm_db}"], "output": str(audit_perm_out)}
+            )
+            audit_sha_calls = {"n": 0}
+
+            def audit_only_perm_err(p: Path) -> str:
+                if Path(p).resolve() == audit_perm_db.resolve():
+                    audit_sha_calls["n"] += 1
+                    # Call 1 = pre-match hash, Call 2 = post-match recheck, Call 3 = auto-audit hash.
+                    if audit_sha_calls["n"] >= 3:
+                        raise PermissionError("denied during auto-audit")
+                return orig_sha256(p)
+
+            with (
+                patch.object(mt, "play_opening_pair", side_effect=ok_play_pair),
+                patch.object(mt, "sha256_file", side_effect=audit_only_perm_err),
+            ):
+                rc_audit_perm = mt.cmd_match(audit_perm_args)
+            self.assertNotEqual(rc_audit_perm, 0)
+            ap_audit = json.loads((audit_perm_out / "audit.json").read_text(encoding="utf-8"))
+            self.assertEqual(ap_audit["status"], "FAIL", ap_audit)
+            ap_hash_check = next(c for c in ap_audit["checks"] if c["name"] == "artifact_hashes")
+            self.assertEqual(ap_hash_check["status"], "fail", ap_hash_check)
+            self.assertIn("failed to read recorded files", ap_hash_check["detail"])
 
         # [R2-P1-01] Legacy SQLite cluster jobs with Database* options must be invalidated on startup,
         # blocked from dispatch, and rejected on result submission (SPRT + tournament).
@@ -2190,6 +2267,28 @@ class TestMomokuTune(unittest.TestCase):
             bfdb.lift_child_eval({"label": "d", "value": 0, "depth": 12, "bound": "exact"}),
             ("d", 0, 13, "exact"),
         )
+        # [R5-P3-02] Lifted depth must stay clamped to YXDB 13-bit max (8191) and remain valid under validate_db_record().
+        for raw_depth, expected_depth in ((8190, 8191), (8191, 8191)):
+            for lbl, val in (("d", 0), ("none", 42)):
+                lifted = bfdb.lift_child_eval({"label": lbl, "value": val, "depth": raw_depth, "bound": "exact"})
+                self.assertEqual(lifted[2], expected_depth)
+                edge_map = {
+                    str(bfdb.pos_key([(7, 7)])): {
+                        "moves": [(7, 7)],
+                        "label": lbl,
+                        "value": val,
+                        "depth": raw_depth,
+                        "bound": "exact",
+                        "nodes": 100,
+                    }
+                }
+                bfdb.derive_empty_board(edge_map)
+                empty_rec = edge_map[str(bfdb.pos_key([]))]
+                self.assertEqual(empty_rec["depth"], expected_depth)
+                self.assertIsNotNone(
+                    bfdb.validate_db_record(empty_rec),
+                    f"derived empty record at raw_depth={raw_depth} label={lbl} must pass validate_db_record",
+                )
         for non_eval in ("null", "x", "!"):
             with self.assertRaises(ValueError):
                 bfdb.lift_child_eval({"label": non_eval, "value": 0, "depth": 12, "bound": "none"})

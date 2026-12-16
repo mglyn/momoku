@@ -1174,8 +1174,7 @@ bool YXDBStorage::flush(std::string& error) {
 	return true;
 }
 
-bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) const {
-	SharedLock lock(mutex);
+std::map<DBKey, DBRecord>::const_iterator YXDBStorage::find_canonical_locked(const DBKey& key) const {
 	auto it = recordsMap.find(key);
 	if (it == recordsMap.end() && is_valid_key(key)) {
 		DBKey canonical = key;
@@ -1183,6 +1182,12 @@ bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) con
 		if (!(canonical == key))
 			it = recordsMap.find(canonical);
 	}
+	return it;
+}
+
+bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) const {
+	SharedLock lock(mutex);
+	const auto it = find_canonical_locked(key);
 	if (it == recordsMap.end())
 		return false;
 	record.update(it->second, mask);
@@ -1192,7 +1197,7 @@ bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) con
 bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const {
 	SharedLock lock(mutex);
 	outVersion = version.load(std::memory_order_relaxed);
-	const auto it = recordsMap.find(key);
+	const auto it = find_canonical_locked(key);
 	if (it == recordsMap.end())
 		return false;
 	record.update(it->second, mask);

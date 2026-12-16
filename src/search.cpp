@@ -809,50 +809,17 @@ void Worker::start_searching() {
 
 	// Propagate any recursively DB-blocked root candidate discovered by any worker thread across
 	// all threads so neither get_best_thread(), dbWinMove promotion, nor final bestmove can ever
-	// select a blocked candidate when an unblocked alternative exists.
+	// select a blocked candidate (or a stale finite score when every root move is blocked).
 	const Square preFilterMainBest =
 		(!rootMoves.empty() && !rootMoves[0].pv.empty()) ? rootMoves[0].pv[0] : Square::NONE;
+	const Value preFilterMainScore = !rootMoves.empty() ? rootMoves[0].score : -VALUE_INFINITE;
+	const size_t preFilterMainMultiPV = activeMultiPV;
 	if (dbClient.attached()) {
-		std::vector<Square> blockedRoots;
-		for (const auto& th : threads) {
-			for (const RootMove& rm : th->worker->rootMoves) {
-				if (rm.dbBlocked && !rm.pv.empty() &&
-					std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) == blockedRoots.end())
-					blockedRoots.push_back(rm.pv[0]);
-			}
-		}
-		if (!blockedRoots.empty()) {
-			for (auto& th : threads) {
-				auto& rms = th->worker->rootMoves;
-				for (RootMove& rm : rms) {
-					if (!rm.pv.empty() &&
-						std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) != blockedRoots.end())
-						rm.dbBlocked = true;
-				}
-				const bool hasUnblocked =
-					std::any_of(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; });
-				if (hasUnblocked) {
-					for (RootMove& rm : rms) {
-						if (rm.dbBlocked) {
-							rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
-							rm.scoreLowerbound = rm.scoreUpperbound = false;
-							if (!rm.pv.empty())
-								rm.pv.resize(1);
-						}
-					}
-					std::stable_sort(rms.begin(), rms.end());
-					const size_t unblockedCnt = static_cast<size_t>(
-						std::count_if(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; }));
-					if (th->worker->activeMultiPV > unblockedCnt)
-						th->worker->activeMultiPV = unblockedCnt;
-				} else if (!rms.empty() && rms[0].score == -VALUE_INFINITE) {
-					rms[0].score = rms[0].uciScore = rms[0].averageScore = VALUE_DRAW;
-					rms[0].scoreLowerbound = rms[0].scoreUpperbound = false;
-					if (!rms[0].pv.empty())
-						rms[0].pv.resize(1);
-				}
-			}
-		}
+		std::vector<Worker*> allWorkers;
+		allWorkers.reserve(threads.size());
+		for (const auto& th : threads)
+			allWorkers.push_back(th->worker.get());
+		reconcile_blocked_root_moves(allWorkers);
 	}
 
 	Worker* bestThread = this;
@@ -893,8 +860,9 @@ void Worker::start_searching() {
 		}
 	}
 
-	const bool demotedBlockedBest =
-		bestThread == this && !rootMoves.empty() && !rootMoves[0].pv.empty() && rootMoves[0].pv[0] != preFilterMainBest;
+	const bool demotedBlockedBest = bestThread == this && !rootMoves.empty() && !rootMoves[0].pv.empty() &&
+									(rootMoves[0].pv[0] != preFilterMainBest ||
+									 rootMoves[0].score != preFilterMainScore || activeMultiPV != preFilterMainMultiPV);
 
 	const bool hasScoredRootMove =
 		bestThread->rootMoves[0].pv[0] != Square::NONE && bestThread->rootMoves[0].score != -VALUE_INFINITE;
@@ -924,7 +892,7 @@ void Worker::start_searching() {
 
 	// Complete the winning thread's final PV only after get_best_thread() has already selected
 	// bestThread using raw search PV lengths, so final bestmove PV matches the last published info PV.
-	if (hasScoredRootMove)
+	if (hasScoredRootMove && !bestThread->rootAllBlockedByDb)
 		complete_pv_from_tt(bestThread->rootPos, tt, bestThread->rootMoves[0].pv);
 
 	if (limits.swapable && !bestThread->rootMoves.empty() && bestThread->rootMoves[0].pv[0] != Square::NONE) {
@@ -1687,7 +1655,8 @@ moves_loop:
 		move = mp.nextMove();
 		if (move == Square::NONE) {
 			const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
-			if (!allowEmptyExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
+			const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
+			if (!allowEmptyExpand && !allowBlockedExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
 				break;
 			if (!mp.tryExpandWide())
 				break;
@@ -2309,8 +2278,66 @@ void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const Tr
 		info.nodes = nodes;
 		info.nps = nodes * 1000 / time;
 		info.pv = rootMoves[i].pv;
-		complete_pv_from_tt(worker.rootPos, tt, info.pv);
+		if (!worker.rootAllBlockedByDb)
+			complete_pv_from_tt(worker.rootPos, tt, info.pv);
 
 		updates.onUpdateFull(info);
+	}
+}
+
+void reconcile_blocked_root_moves(const std::vector<Worker*>& workers) {
+	std::vector<Square> blockedRoots;
+	for (const Worker* w : workers) {
+		if (!w)
+			continue;
+		for (const RootMove& rm : w->rootMoves) {
+			if (rm.dbBlocked && !rm.pv.empty() &&
+				std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) == blockedRoots.end())
+				blockedRoots.push_back(rm.pv[0]);
+		}
+	}
+	if (blockedRoots.empty())
+		return;
+
+	for (Worker* w : workers) {
+		if (!w || w->rootMoves.empty())
+			continue;
+		auto& rms = w->rootMoves;
+		for (RootMove& rm : rms) {
+			if (!rm.pv.empty() && std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) != blockedRoots.end())
+				rm.dbBlocked = true;
+		}
+		const bool hasUnblocked = std::any_of(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; });
+		if (hasUnblocked) {
+			for (RootMove& rm : rms) {
+				if (rm.dbBlocked) {
+					rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
+					rm.scoreLowerbound = rm.scoreUpperbound = false;
+					if (!rm.pv.empty())
+						rm.pv.resize(1);
+				}
+			}
+			std::stable_sort(rms.begin(), rms.end());
+			const size_t unblockedCnt = static_cast<size_t>(
+				std::count_if(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; }));
+			if (w->activeMultiPV > unblockedCnt)
+				w->activeMultiPV = unblockedCnt;
+			w->completedRootScore = rms[0].score != -VALUE_INFINITE ? rms[0].score : VALUE_NONE;
+		} else {
+			for (size_t i = 0; i < rms.size(); ++i) {
+				RootMove& rm = rms[i];
+				rm.scoreLowerbound = rm.scoreUpperbound = false;
+				if (!rm.pv.empty())
+					rm.pv.resize(1);
+				if (i == 0) {
+					rm.score = rm.uciScore = rm.averageScore = rm.previousScore = VALUE_DRAW;
+				} else {
+					rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
+				}
+			}
+			w->completedRootScore = VALUE_DRAW;
+			w->activeMultiPV = 1;
+			w->rootAllBlockedByDb = true;
+		}
 	}
 }

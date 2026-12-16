@@ -101,7 +101,7 @@ def lift_child_eval(child_rec: dict[str, Any]) -> tuple[str, int, int, str]:
     if raw_label not in EVAL_DB_LABELS:
         raise ValueError(f"cannot lift non-evaluation DB label: {raw_label!r}")
     label = invert_label(raw_label)
-    depth = max(1, int(child_rec["depth"]) + 1)
+    depth = min(8191, max(1, int(child_rec["depth"]) + 1))
     if label == "d":
         return "d", 0, depth, "exact"
     value = -int(child_rec["value"])
@@ -225,7 +225,7 @@ class RapfiAnalyst:
             "best": list(best),
             "label": label,
             "value": value,
-            "depth": max(1, depth),
+            "depth": min(8191, max(1, depth)),
             "bound": "exact",
             "nodes": nodes,
         }
