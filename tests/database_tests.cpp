@@ -3449,6 +3449,96 @@ void test_astra_final_r1_regressions() {
 	std::filesystem::remove_all(dir, ec);
 }
 
+void test_shipped_freestyle_swap1_db() {
+#ifdef MOMOKU_SOURCE_DIR
+	const std::filesystem::path dbPath =
+		std::filesystem::path(MOMOKU_SOURCE_DIR) / "data" / "db" / "freestyle15_swap1_kg24.db";
+#else
+	const std::filesystem::path dbPath = std::filesystem::path("data") / "db" / "freestyle15_swap1_kg24.db";
+#endif
+	check(std::filesystem::exists(dbPath), "shipped Swap1 DB missing: " + dbPath.string());
+
+	Engine engine(16ULL * 1024ULL * 1024ULL);
+	std::vector<RootMove> lastResult;
+	engine.set_on_update_no_moves([](const InfoShort&) {});
+	engine.set_on_update_full([](const InfoFull&) {});
+	engine.set_on_iter([](const InfoIteration&) {});
+	engine.set_on_bestmove([&](const std::vector<RootMove>& rms) { lastResult = rms; });
+
+	std::string err;
+	check(engine.set_options("Threads", 1), "set Threads=1 failed");
+	check(engine.set_options("DatabaseReadonly", 1), "set DatabaseReadonly=1 failed");
+	check(engine.set_options("DatabaseBookMinDepth", 16), "set DatabaseBookMinDepth=16 failed");
+	check(engine.load_database(dbPath, err), "load shipped Swap1 DB failed: " + err);
+
+	const Database::YXDBStorage* db = engine.get_database();
+	check(db != nullptr, "shipped Swap1 DB storage null");
+	check(db->is_compressed(), "shipped Swap1 DB must be LZ4 compressed");
+	check(db->size() == 2571, "shipped Swap1 DB record count mismatch: " + std::to_string(db->size()));
+	check(db->max_stones(Database::Rule::FREESTYLE) == 10, "shipped Swap1 DB max_stones mismatch");
+
+	// Verify all 5 Ply-1 Swap1 boundary roots exist with expected Swap/Keep signs and depth 30.
+	const std::vector<std::pair<Square, bool>> expectedRoots{
+		{Square(2, 3), true},  // C4 (-319 cp -> SWAP)
+		{Square(1, 6), true},  // B7 (-4 cp -> SWAP)
+		{Square(1, 5), true},  // B6 (-2 cp -> SWAP)
+		{Square(1, 7), false}, // B8 (+7 cp -> KEEP)
+		{Square(1, 4), false}, // B5 (+185 cp -> KEEP)
+	};
+	for (const auto& [sq, expectSwap] : expectedRoots) {
+		Database::DBRecord rec;
+		check(engine.db_query(RULE_BOARD_SIZE, {sq}, rec), "missing Ply-1 boundary root");
+		check(Database::normalize_label(rec.label) == Database::LABEL_NONE, "expected LABEL_NONE on Ply-1 root");
+		check(rec.depth() == 30 && rec.bound() == BOUND_EXACT, "expected depth=30 exact on Ply-1 root");
+		check((rec.value < 0) == expectSwap, "unexpected Swap/Keep sign on Ply-1 root");
+	}
+
+	// Non-boundary obvious openings must not clutter the DB.
+	Database::DBRecord missRec;
+	check(!engine.db_query(RULE_BOARD_SIZE, {Square(7, 7)}, missRec), "H8 (7,7) should not be in Swap1 DB");
+	check(!engine.db_query(RULE_BOARD_SIZE, {Square(0, 0)}, missRec), "A1 (0,0) should not be in Swap1 DB");
+
+	// Verify D4 symmetry invariance on Momoku's default Swap1 opening (7,1) == D4(1,7).
+	Database::DBRecord rec17, rec71;
+	check(engine.db_query(RULE_BOARD_SIZE, {Square(1, 7)}, rec17), "query (1,7) failed");
+	check(engine.db_query(RULE_BOARD_SIZE, {Square(7, 1)}, rec71), "query (7,1) failed");
+	check(rec17.value == rec71.value && rec17.depth() == rec71.depth() && rec17.bound() == rec71.bound(),
+		  "D4 symmetry mismatch between (1,7) and (7,1)");
+
+	// Verify live `go swapable` decisions on the 5 boundary roots + D4-symmetric (7,1).
+	engine.set_options("swapable", 1);
+	engine.set_options("depth_limit", 1);
+	for (const auto& [sq, expectSwap] : expectedRoots) {
+		lastResult.clear();
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, {sq});
+		engine.wait_for_search_finished();
+		check(!lastResult.empty() && lastResult.front().swap == expectSwap,
+			  "go swapable decision mismatch on boundary root");
+		if (expectSwap)
+			check(engine.nodes_searched() == 0, "expected instant 0-node swap on negative Ply-1 root");
+	}
+
+	// Verify exact instant book reply on (1,7) -> (4,7) and its D4 transpose (7,1) -> (7,4).
+	lastResult.clear();
+	engine.search_clear();
+	engine.go(RULE_BOARD_SIZE, {Square(1, 7)});
+	engine.wait_for_search_finished();
+	check(!lastResult.empty() && !lastResult.front().swap && lastResult.front().pv.front() == Square(4, 7) &&
+			  engine.nodes_searched() == 0,
+		  "expected instant 0-node book reply (4,7) for (1,7)");
+
+	lastResult.clear();
+	engine.search_clear();
+	engine.go(RULE_BOARD_SIZE, {Square(7, 1)});
+	engine.wait_for_search_finished();
+	check(!lastResult.empty() && !lastResult.front().swap && lastResult.front().pv.front() == Square(7, 4) &&
+			  engine.nodes_searched() == 0,
+		  "expected D4-mapped instant 0-node book reply (7,4) for (7,1)");
+
+	check(engine.close_database(err), "close shipped Swap1 DB failed: " + err);
+}
+
 void run_test(const char* name, const std::function<void()>& fn) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	fn();
@@ -3466,6 +3556,7 @@ int main() {
 		run_test("pr45_review_regressions", test_pr45_review_regressions);
 		run_test("multirule_swap1_and_zero_overhead", test_multirule_swap1_and_zero_overhead);
 		run_test("astra_final_r1_regressions", test_astra_final_r1_regressions);
+		run_test("shipped_freestyle_swap1_db", test_shipped_freestyle_swap1_db);
 	} catch (const std::exception& e) {
 		std::cerr << "[  FAILED  ] " << e.what() << '\n';
 		return 1;
