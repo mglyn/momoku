@@ -36,7 +36,7 @@ All 5 boundary roots agree 100% on both the Swap/Keep direction and the best Whi
 
 ## Usage in Momoku
 
-Relative paths for `DatabaseFile` resolve from the engine's current working directory (run from the repository root or pass an absolute path). Enable `swapable` on `go` (or `setoption name Swap1 value true`) to trigger Ply-1 Swap1 decisions:
+Relative paths for `DatabaseFile` resolve from the engine's current working directory (run from the repository root or pass an absolute path). Enable `swapable` on `go` (or `setoption name Swapable value true`) to trigger Ply-1 Swap1 decisions:
 
 ```text
 setoption name DatabaseFile value data/db/freestyle15_swap1_kg24.db
