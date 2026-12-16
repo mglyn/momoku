@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import math
@@ -1776,7 +1777,7 @@ class TestMomokuTune(unittest.TestCase):
             fake_bin.write_bytes(b"bin")
             fake_openings = td_path / "openings.json"
             fake_openings.write_text(
-                json.dumps({"rule": "freestyle", "openings": [{"id": "op0", "moves": [[7, 7], [8, 8]]}]}),
+                json.dumps({"rule": "freestyle", "openings": [{"id": "op0", "moves": ["7,7", "8,8"]}]}),
                 encoding="utf-8",
             )
             meta = {
@@ -1853,6 +1854,76 @@ class TestMomokuTune(unittest.TestCase):
             aud_rw = mt.audit_match_dir(td_path)
             ah_rw = {c["name"]: c for c in aud_rw["checks"]}["artifact_hashes"]
             self.assertEqual(ah_rw["status"], "fail", ah_rw)
+
+            # [R3-P2-01] cmd_match must fail INVALID if DatabaseFile disappears mid-match (no silent empty-DB PASS).
+            match_db = td_path / "vanish.db"
+            match_db.write_bytes(b"fake-db-live")
+            match_out = td_path / "vanish_match"
+            match_args = argparse.Namespace(
+                preset="stc",
+                rule="freestyle",
+                base=str(fake_bin),
+                cand=str(fake_bin),
+                nnue=None,
+                nnue_black=None,
+                nnue_white=None,
+                no_nnue=True,
+                openings=str(fake_openings),
+                mode="nodes",
+                nodes=500,
+                movetime=250,
+                tc=None,
+                tc_scale=None,
+                reference_nps=None,
+                draw_adj_ply=None,
+                draw_adj_count=None,
+                draw_adj_score=None,
+                draw_adj_grace_ply=None,
+                no_draw_adj=True,
+                elo0=0.0,
+                elo1=8.0,
+                alpha=0.05,
+                beta=0.05,
+                seed=1,
+                min_pairs=1,
+                max_pairs=1,
+                workers=1,
+                hash_mb=16,
+                watchdog=30.0,
+                base_opt=[],
+                cand_opt=[f"DatabaseFile={match_db}"],
+                output=str(match_out),
+                live_report=False,
+            )
+
+            def fake_play_pair(*_args, **_kwargs):
+                match_db.unlink(missing_ok=True)
+                game_rec = {
+                    "winner": "black",
+                    "end": "five",
+                    "plies": 9,
+                    "opening_plies": 2,
+                    "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "8,11", "7,11"],
+                    "search": [{"depth": 1, "seldepth": 1, "nodes": 10, "score": 0, "ms": 1.0}] * 7,
+                }
+                return {
+                    "pair_idx": 0,
+                    "opening_id": "op0",
+                    "opening_moves": ["7,7", "8,8"],
+                    "game_cand_black": game_rec,
+                    "game_cand_white": game_rec,
+                    "cand_wins": 1,
+                    "draws": 0,
+                    "cand_losses": 1,
+                    "pair_bin": 2,
+                }
+
+            with patch.object(mt, "play_opening_pair", side_effect=fake_play_pair):
+                rc_vanish = mt.cmd_match(match_args)
+            self.assertNotEqual(rc_vanish, 0)
+            vanish_rep = json.loads((match_out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(vanish_rep["sprt"]["status"], "INVALID")
+            self.assertTrue(any("cand_DatabaseFile" in e for e in vanish_rep["run_errors"]), vanish_rep["run_errors"])
 
         # [R2-P1-01] Legacy SQLite cluster jobs with Database* options must be invalidated on startup,
         # blocked from dispatch, and rejected on result submission (SPRT + tournament).
@@ -2015,7 +2086,8 @@ class TestMomokuTune(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertEqual(merged_bad, [])
 
-        # [R2-P2-04] verify_momoku_db_build_receipt enforces exact path, record count, dirty=0, and compress flag.
+        # [R2-P2-04 & R3-P3-02] verify_momoku_db_build_receipt enforces exact order, incrementing put counts,
+        # exact path, record count, dirty=0, and compress flag.
         tmp_p = Path("/tmp/test_build.db")
         good_stdout = (
             "info string db put ok records 1\n"
@@ -2030,9 +2102,35 @@ class TestMomokuTune(unittest.TestCase):
             good_stdout.replace(str(tmp_p), "/tmp/other.db"),
             good_stdout.replace(f"db saved {tmp_p} records 2", f"db saved {tmp_p} records 1"),
             good_stdout.replace(f"db loaded {tmp_p} records 2", f"db loaded {tmp_p} records 1"),
+            # Swapped order (loaded before saved before put) and bogus put records count
+            (
+                f"info string db loaded {tmp_p} records 2 dirty 0 readonly 1 compress 1\n"
+                f"info string db saved {tmp_p} records 2\n"
+                "info string db put ok records 99\n"
+                "info string db put ok records 99\n"
+            ),
+            good_stdout.replace("db put ok records 2", "db put ok records 99"),
         ):
             with self.assertRaises(RuntimeError):
                 bfdb.verify_momoku_db_build_receipt(bad_stdout, tmp_p, 2, compress=True)
+
+        # [R3-P3-01] derive_empty_board() lifts mate distance & depth identically to RapfiAnalyst forced-reply lift.
+        mate_center = {
+            str(bfdb.pos_key([(7, 7)])): {
+                "moves": [(7, 7)],
+                "label": "w",
+                "value": -29990,
+                "depth": 12,
+                "bound": "exact",
+                "nodes": 100,
+            }
+        }
+        bfdb.derive_empty_board(mate_center)
+        derived_empty = mate_center[str(bfdb.pos_key([]))]
+        self.assertEqual(
+            (derived_empty["label"], derived_empty["value"], derived_empty["depth"], derived_empty["bound"]),
+            ("l", 29989, 13, "exact"),
+        )
 
         # [R2-P2-03] atomic_write_json writes cleanly using unique temp file and leaves no .tmp artifacts behind.
         with tempfile.TemporaryDirectory() as td:

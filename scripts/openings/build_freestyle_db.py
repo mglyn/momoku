@@ -90,6 +90,20 @@ def invert_label(label: str) -> str:
     return "none"
 
 
+def lift_child_eval(child_rec: dict[str, Any]) -> tuple[str, int, int, str]:
+    """Lift a child position's (label, value, depth, bound) up one ply to its parent."""
+    label = invert_label(str(child_rec["label"]))
+    value = -int(child_rec["value"])
+    if label == "l" and value > 29500:
+        value = max(29501, value - 1)
+    elif label == "w" and value < -29500:
+        value = min(-29501, value + 1)
+    depth = max(1, int(child_rec["depth"]) + 1)
+    raw_bound = str(child_rec.get("bound", "exact"))
+    bound = "upper" if raw_bound == "lower" else ("lower" if raw_bound == "upper" else raw_bound)
+    return label, value, depth, bound
+
+
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -191,13 +205,7 @@ class RapfiAnalyst:
                 child_res = self.analyze(moves + [best], nodes, block=None, _recurse=_recurse + 1)
                 if child_res is None:
                     return None
-                label = invert_label(child_res["label"])
-                value = -int(child_res["value"])
-                if label == "l" and value > 29500:
-                    value = max(29501, value - 1)
-                elif label == "w" and value < -29500:
-                    value = min(-29501, value + 1)
-                depth = max(1, int(child_res["depth"]) + 1)
+                label, value, depth, _bound = lift_child_eval(child_res)
             else:
                 return None
         else:
@@ -424,31 +432,17 @@ def merge_cached_replies(
 
 
 def verify_momoku_db_build_receipt(stdout: str, tmp_out: Path, expected_count: int, compress: bool) -> None:
-    """Strictly verify Momoku stdout receipts from dbput / dbsave / dbinfo."""
-    expected_saved = f"info string db saved {tmp_out} records {expected_count}"
-    expected_loaded = (
+    """Strictly verify Momoku stdout receipts from dbput / dbsave / dbinfo in exact order."""
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    expected = [f"info string db put ok records {i}" for i in range(1, expected_count + 1)]
+    expected.append(f"info string db saved {tmp_out} records {expected_count}")
+    expected.append(
         f"info string db loaded {tmp_out} records {expected_count} "
         f"dirty 0 readonly 1 compress {1 if compress else 0}"
     )
-    put_ok_count = 0
-    saved_count = 0
-    loaded_count = 0
-    for ln in stdout.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        if re.fullmatch(r"info string db put ok records \d+", s):
-            put_ok_count += 1
-        elif s == expected_saved:
-            saved_count += 1
-        elif s == expected_loaded:
-            loaded_count += 1
-        else:
-            raise RuntimeError(f"unexpected momoku output while building DB: {s}")
-    if put_ok_count != expected_count or saved_count != 1 or loaded_count != 1:
+    if lines != expected:
         raise RuntimeError(
-            f"momoku DB build receipt mismatch: expected={expected_count}, "
-            f"put_ok={put_ok_count}, saved={saved_count}, loaded={loaded_count}"
+            f"momoku DB build receipt mismatch: got {len(lines)} lines, expected {len(expected)} ordered lines"
         )
 
 
@@ -467,13 +461,14 @@ def derive_empty_board(eval_map: dict[str, dict[str, Any]]) -> None:
     center = eval_map.get(center_key)
     if center is None:
         return
+    label, value, depth, bound = lift_child_eval(center)
     eval_map[str(pos_key([]))] = {
         "moves": [],
         "best": [7, 7],
-        "label": invert_label(center["label"]),
-        "value": -int(center["value"]),
-        "depth": int(center["depth"]),
-        "bound": "exact",
+        "label": label,
+        "value": value,
+        "depth": depth,
+        "bound": bound,
         "nodes": int(center["nodes"]),
     }
 

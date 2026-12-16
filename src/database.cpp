@@ -61,6 +61,34 @@ Key cache_key(const Position& pos, Rule rule) {
 	return pos.key() ^ (static_cast<uint64_t>(rule) * 0x9e3779b97f4a7c15ULL);
 }
 
+bool is_manual_control_label(DBLabel label) {
+	label = normalize_label(label);
+	return label == LABEL_BLOCKMOVE || label == LABEL_FORCEMOVE;
+}
+
+bool is_valid_key(const DBKey& key) {
+	if (static_cast<uint8_t>(key.rule) >= static_cast<uint8_t>(Rule::RULE_NB))
+		return false;
+	if (key.boardWidth <= 0 || key.boardHeight <= 0 || key.boardWidth > DB_MAX_BOARD_SIZE ||
+		key.boardHeight > DB_MAX_BOARD_SIZE)
+		return false;
+	if (key.sideToMove != P1 && key.sideToMove != P2)
+		return false;
+	const size_t total = key.num_stones();
+	if (key.stones.size() != total || total > static_cast<size_t>(key.boardWidth * key.boardHeight))
+		return false;
+	std::array<bool, DB_MAX_BOARD_SIZE * DB_MAX_BOARD_SIZE> occupied{};
+	for (const StonePos& p : key.stones) {
+		if (p.x < 0 || p.y < 0 || p.x >= key.boardWidth || p.y >= key.boardHeight)
+			return false;
+		const size_t idx = static_cast<size_t>(p.x * key.boardHeight + p.y);
+		if (occupied[idx])
+			return false;
+		occupied[idx] = true;
+	}
+	return true;
+}
+
 int label_compare(DBLabel lhs, DBLabel rhs) {
 	lhs = normalize_label(lhs);
 	rhs = normalize_label(rhs);
@@ -548,20 +576,23 @@ bool check_overwrite(const DBRecord& oldRecord, const DBRecord& newRecord, Overw
 	case OverwriteRule::Always:
 		return true;
 	case OverwriteRule::BetterLabel:
-		return labelDiff > 0;
+		return !is_manual_control_label(oldRecord.label) && labelDiff > 0;
 	case OverwriteRule::BetterValue:
-		return labelDiff > 0 ||
-			   (labelDiff == 0 && is_determined_label(oldRecord.label) && mate_rank(newRecord) > mate_rank(oldRecord));
+		return !is_manual_control_label(oldRecord.label) &&
+			   (labelDiff > 0 || (labelDiff == 0 && is_determined_label(oldRecord.label) &&
+								  mate_rank(newRecord) > mate_rank(oldRecord)));
 	case OverwriteRule::BetterDepthBound:
-		return labelDiff > 0 || (labelDiff == 0 && !is_determined_label(oldRecord.label) &&
-								 depth_bound_rank(newRecord, exactBias, depthBoundBias) >=
-									 depth_bound_rank(oldRecord, exactBias, depthBoundBias) + depthBoundBias);
+		return !is_manual_control_label(oldRecord.label) &&
+			   (labelDiff > 0 || (labelDiff == 0 && !is_determined_label(oldRecord.label) &&
+								  depth_bound_rank(newRecord, exactBias, depthBoundBias) >=
+									  depth_bound_rank(oldRecord, exactBias, depthBoundBias) + depthBoundBias));
 	case OverwriteRule::BetterValueDepthBound:
-		return labelDiff > 0 ||
-			   (labelDiff == 0 && (is_determined_label(oldRecord.label)
+		return !is_manual_control_label(oldRecord.label) &&
+			   (labelDiff > 0 || (labelDiff == 0 &&
+								  (is_determined_label(oldRecord.label)
 									   ? mate_rank(newRecord) > mate_rank(oldRecord)
 									   : depth_bound_rank(newRecord, exactBias, depthBoundBias) >=
-											 depth_bound_rank(oldRecord, exactBias, depthBoundBias) + depthBoundBias));
+											 depth_bound_rank(oldRecord, exactBias, depthBoundBias) + depthBoundBias)));
 	}
 }
 
@@ -902,7 +933,7 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 			error = "truncated YXDB record payload at record " + std::to_string(idx);
 			return false;
 		}
-		if (!keyValid || key.num_stones() > static_cast<size_t>(boardXLen * boardYLen)) {
+		if (!keyValid || !is_valid_key(key)) {
 			if (ignoreCorrupted)
 				continue;
 			error = "invalid stone coordinate in YXDB record " + std::to_string(idx);
@@ -957,9 +988,7 @@ bool YXDBStorage::save_stream(std::ostream& os, std::string& error) const {
 
 	const int8_t passMove[2] = {-1, -1};
 	for (const auto& [key, record] : recordsMap) {
-		if (key.stones.size() != key.num_stones() || key.boardWidth <= 0 || key.boardHeight <= 0 ||
-			key.boardWidth > DB_MAX_BOARD_SIZE || key.boardHeight > DB_MAX_BOARD_SIZE ||
-			key.num_stones() > static_cast<size_t>(key.boardWidth * key.boardHeight)) {
+		if (!is_valid_key(key)) {
 			error = "cannot serialize malformed YXDB key";
 			return false;
 		}
@@ -1157,6 +1186,8 @@ bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask
 }
 
 void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mask) {
+	if (!is_valid_key(key))
+		return;
 	UniqueLock lock(mutex);
 	const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
 	auto it = recordsMap.find(key);
@@ -1172,6 +1203,8 @@ void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mas
 }
 
 bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule, DBRecordMask mask) {
+	if (!is_valid_key(key))
+		return false;
 	UniqueLock lock(mutex);
 	const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
 	auto it = recordsMap.find(key);

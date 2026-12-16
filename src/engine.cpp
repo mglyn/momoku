@@ -292,6 +292,8 @@ bool Engine::set_database_readonly(bool readonly, std::string& error) {
 			return false;
 	}
 	options["DatabaseReadonly"] = readonly ? 1 : 0;
+	if (database && wasWritable == readonly)
+		search_clear();
 	return true;
 }
 

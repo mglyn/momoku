@@ -3323,6 +3323,16 @@ def cmd_match(args: argparse.Namespace) -> int:
         if renderer is not None:
             renderer.wait()  # prevent a stale live snapshot replacing the final report
 
+    for asset_key, asset_str in side_asset_meta.items():
+        if asset_key.endswith("_sha256"):
+            continue
+        asset_path = Path(asset_str)
+        expected_sha = side_asset_meta[f"{asset_key}_sha256"]
+        if not asset_path.is_file():
+            errors.append(f"{asset_key} missing after match: {asset_path}")
+        elif sha256_file(asset_path) != expected_sha:
+            errors.append(f"{asset_key} modified during match: {asset_path}")
+
     if errors or forfeits:
         stats = dataclasses.replace(stats, status="INVALID")
     elif stats.status == "running" or stats.pairs < args.min_pairs:
