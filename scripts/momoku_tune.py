@@ -4248,7 +4248,10 @@ def audit_match_dir(
         else:
             pool_items = [(pr, key == "game_cand_black", pr[key]) for pr in pairs for key in ("game_cand_black", "game_cand_white")]
             sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
-            mismatches: list[str] = []
+            game_mismatches: list[str] = []
+            asset_errors: list[str] = []
+            games_attempted = 0
+            games_matched = 0
             with ExitStack() as replay_stack:
                 replay_meta = dict(meta)
                 staged_replay_dbs: list[tuple[str, Path, str]] = []
@@ -4266,9 +4269,9 @@ def audit_match_dir(
                     for asset_key, staged_path, _sha in staged_replay_dbs:
                         replay_meta[asset_key] = str(staged_path)
                 except (OSError, ValueError) as exc:
-                    mismatches.append(f"replay database staging failed: {exc}")
+                    asset_errors.append(f"replay database staging failed: {exc}")
 
-                if not mismatches:
+                if not asset_errors:
                     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
                         if match_rule == "freestyle":
                             futs = {
@@ -4283,20 +4286,39 @@ def audit_match_dir(
                         for fut in concurrent.futures.as_completed(futs):
                             pr, cb, g = futs[fut]
                             label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
+                            games_attempted += 1
                             try:
                                 moves, end = fut.result()
                             except Exception as exc:
-                                mismatches.append(f"{label}: replay failed: {exc}")
+                                game_mismatches.append(f"{label}: replay failed: {exc}")
                                 continue
                             replayed += 1
                             if moves != g["moves"]:
                                 div = next((i for i, (a, b) in enumerate(zip(moves, g["moves"])) if a != b), min(len(moves), len(g["moves"])))
-                                mismatches.append(f"{label} diverges at ply {div + 1}")
+                                game_mismatches.append(f"{label} diverges at ply {div + 1}")
                             elif (ordered or draw_adj is not None or "end" in g) and end != g.get("end"):
-                                mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
-                    mismatches.extend(_verify_staged_database_copies(staged_replay_dbs, phase="replay"))
-            if mismatches:
-                add("determinism_replay", "fail", f"{len(mismatches)}/{len(sample)} games not reproduced: " + "; ".join(mismatches[:5]))
+                                game_mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
+                            else:
+                                games_matched += 1
+                    asset_errors.extend(_verify_staged_database_copies(staged_replay_dbs, phase="replay"))
+            if asset_errors or game_mismatches:
+                detail_parts: list[str] = []
+                if games_attempted == 0 and asset_errors:
+                    detail_parts.append(f"replay not started (0/{len(sample)} games attempted)")
+                elif game_mismatches:
+                    detail_parts.append(
+                        f"{len(game_mismatches)}/{len(sample)} games not reproduced "
+                        f"({games_matched}/{games_attempted} attempted matched)"
+                    )
+                else:
+                    detail_parts.append(
+                        f"{games_matched}/{len(sample)} games matched, but replay asset verification failed"
+                    )
+                if asset_errors:
+                    detail_parts.append("asset errors: " + "; ".join(asset_errors[:3]))
+                if game_mismatches:
+                    detail_parts.append("game mismatches: " + "; ".join(game_mismatches[:5]))
+                add("determinism_replay", "fail", "; ".join(detail_parts))
             else:
                 add("determinism_replay", "pass",
                     f"{replayed} sampled games reproduced with matching moves and recorded end reasons")

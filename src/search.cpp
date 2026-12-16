@@ -206,12 +206,18 @@ Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, 
 			return Square::NONE;
 		return rootMoves[pvIdx].pv[0];
 	}
-	if (rootMoves[pvIdx].dbRanked && !rootMoves[pvIdx].dbBlocked && !rootMoves[pvIdx].pv.empty())
+	if (rootMoves[pvIdx].dbTier >= 2 && !rootMoves[pvIdx].dbBlocked && !rootMoves[pvIdx].pv.empty())
 		return rootMoves[pvIdx].pv[0];
 	if (pvIdx == 0 && ttHit && probedTtMove != Square::NONE) {
 		const auto begin = rootMoves.begin() + static_cast<std::ptrdiff_t>(pvIdx);
 		const auto end = rootMoves.begin() + static_cast<std::ptrdiff_t>(clampedLast);
-		if (auto it = std::find(begin, end, probedTtMove); it != end && !it->dbBlocked)
+		uint8_t bestUnblockedTier = 0;
+		for (auto scan = begin; scan != end; ++scan) {
+			if (!scan->dbBlocked && scan->dbTier > bestUnblockedTier)
+				bestUnblockedTier = scan->dbTier;
+		}
+		if (auto it = std::find(begin, end, probedTtMove);
+			it != end && !it->dbBlocked && it->dbTier >= bestUnblockedTier)
 			return probedTtMove;
 	}
 	return Square::NONE;
@@ -642,8 +648,8 @@ void Worker::start_searching() {
 				return ra.second > rb.second;
 			});
 			for (RootMove& rm : rootMoves)
-				rm.dbRanked = !rm.pv.empty() && dbRankOf(rm.pv[0]).first >= 2;
-			// Mirror DB-ordered rootMoves (including dbRanked tags) to sleeping helper workers
+				rm.dbTier = !rm.pv.empty() ? static_cast<uint8_t>(dbRankOf(rm.pv[0]).first) : uint8_t(1);
+			// Mirror DB-ordered rootMoves (including dbTier tags) to sleeping helper workers
 			// before threads.start_searching() wakes them.
 			for (auto& th : threads) {
 				if (th->worker.get() != this)
@@ -874,9 +880,8 @@ void Worker::start_searching() {
 		}
 	}
 
-	const bool demotedBlockedBest = bestThread == this && !rootMoves.empty() && !rootMoves[0].pv.empty() &&
-									(rootMoves[0].pv[0] != preFilterMainBest ||
-									 rootMoves[0].score != preFilterMainScore || activeMultiPV != preFilterMainMultiPV);
+	const bool demotedBlockedBest = should_republish_reconciled_root_pv(
+		bestThread == this, preFilterMainBest, preFilterMainScore, preFilterMainMultiPV, rootMoves, activeMultiPV);
 
 	const bool hasScoredRootMove =
 		bestThread->rootMoves[0].pv[0] != Square::NONE && bestThread->rootMoves[0].score != -VALUE_INFINITE;
@@ -1245,6 +1250,11 @@ void Worker::clear() {
 
 MOMOKU_NOINLINE bool Worker::probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta,
 													Value& outValue) {
+	// Match depth > 0 Step 2 terminal/mate priority: never let a DB block or stale
+	// evaluation override an already-completed 5-in-a-row, immediate forced mate, or full board.
+	if (checkMate(ss, pos) != VALUE_ZERO || pos.full())
+		return false;
+
 	Database::DBSearchRecord qsRec;
 	if (!dbClient.query_search(pos, qsRec))
 		return false;
@@ -1675,6 +1685,7 @@ moves_loop:
 	int unblockedMoveCount = 0;
 	int nonMatedCount = 0;
 	bool skippedBlockedRootMove = false;
+	bool hadBlockedMoveThisNode = false;
 	const bool singleThread = threads.size() == 1;
 	if (rootNode)
 		thisThread->iterSingularRoot = false;
@@ -1684,6 +1695,39 @@ moves_loop:
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
+	// On an empty board where DB fallback populated non-center root moves (e.g. center (7,7)
+	// blocked by LABEL_BLOCKMOVE), iterate rootMoves directly instead of MovePicker's fixed center.
+	const bool emptyBoardCustomRoots =
+		rootNode && pos.cntMove() == 0 && !thisThread->rootMoves.empty() &&
+		(thisThread->rootMoves.size() != 1 ||
+		 thisThread->rootMoves[0].pv[0] != Square(pos.gameSize() / 2, pos.gameSize() / 2));
+	bool emptyRootTtSent = false;
+	size_t emptyRootIdx = thisThread->pvIdx;
+	// On iteration 1, enforce 4-tier DB demotion of known LABEL_LOSE (tier 0) root moves
+	// behind any unblocked tier >= 1 candidate so MovePicker policy ties cannot pick a known loss first.
+	bool deferDbLoseAtRoot = false;
+	if (rootNode && dbActive && thisThread->completedDepth.load(std::memory_order_relaxed) == 0 &&
+		thisThread->pvIdx < thisThread->pvLast) {
+		bool hasHigherTier = false;
+		bool hasLoseTier = false;
+		const size_t clampedLast = std::min(thisThread->pvLast, thisThread->rootMoves.size());
+		for (size_t i = thisThread->pvIdx; i < clampedLast; ++i) {
+			const RootMove& rm = thisThread->rootMoves[i];
+			if (rm.dbBlocked)
+				continue;
+			if (rm.dbTier == 0)
+				hasLoseTier = true;
+			else
+				hasHigherTier = true;
+			if (hasHigherTier && hasLoseTier) {
+				deferDbLoseAtRoot = true;
+				break;
+			}
+		}
+	}
+	std::vector<Square> deferredDbLoseMoves;
+	size_t deferredDbLoseIdx = 0;
+	bool drainingDeferredDbLose = false;
 	std::vector<Square> dbExtraMoves;
 	size_t dbExtraIdx = 0;
 	bool dbExtraChecked = false;
@@ -1699,30 +1743,70 @@ moves_loop:
 		if (canPruneLoop && !is_loss(bestValue) && (moveCount + 1) > lmpLimit)
 			break;
 
-		if (dbExtraChecked && dbExtraIdx < dbExtraMoves.size()) {
+		bool moveFromPicker = true;
+		if (drainingDeferredDbLose) {
+			moveFromPicker = false;
+			if (deferredDbLoseIdx < deferredDbLoseMoves.size())
+				move = deferredDbLoseMoves[deferredDbLoseIdx++];
+			else
+				break;
+		} else if (emptyBoardCustomRoots) {
+			moveFromPicker = false;
+			if (!emptyRootTtSent && ttData.move != Square::NONE) {
+				emptyRootTtSent = true;
+				move = ttData.move;
+			} else {
+				move = Square::NONE;
+				const size_t clampedLast = std::min(thisThread->pvLast, thisThread->rootMoves.size());
+				while (emptyRootIdx < clampedLast) {
+					const Square cand = thisThread->rootMoves[emptyRootIdx++].pv[0];
+					if (cand != ttData.move) {
+						move = cand;
+						break;
+					}
+				}
+				if (move == Square::NONE) {
+					if (deferDbLoseAtRoot && !deferredDbLoseMoves.empty()) {
+						drainingDeferredDbLose = true;
+						move = deferredDbLoseMoves[deferredDbLoseIdx++];
+					} else {
+						break;
+					}
+				}
+			}
+		} else if (dbExtraChecked && dbExtraIdx < dbExtraMoves.size()) {
+			moveFromPicker = false;
 			move = dbExtraMoves[dbExtraIdx++];
 		} else {
 			move = mp.nextMove();
 			if (move == Square::NONE) {
-				const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
-				const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
-				if (!allowEmptyExpand && !allowBlockedExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
-					break;
-				if (mp.tryExpandWide()) {
-					move = mp.nextMove();
-					if (move == Square::NONE)
-						break;
-				} else if (allowBlockedExpand && !rootNode && !dbExtraChecked && !st.cntT[T5][us] && !opT &&
-						   !pos.effectiveTH4Count(us) && !opHasT4H3 &&
-						   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones)) {
-					dbExtraChecked = true;
-					collect_db_fallback_moves(pos, ttData.move, excludedMove, dbExtraMoves);
-					if (dbExtraIdx < dbExtraMoves.size())
-						move = dbExtraMoves[dbExtraIdx++];
-					else
-						break;
+				if (deferDbLoseAtRoot && !deferredDbLoseMoves.empty()) {
+					drainingDeferredDbLose = true;
+					moveFromPicker = false;
+					move = deferredDbLoseMoves[deferredDbLoseIdx++];
 				} else {
-					break;
+					const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
+					const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
+					if (!allowEmptyExpand && !allowBlockedExpand &&
+						(!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
+						break;
+					if (mp.tryExpandWide()) {
+						move = mp.nextMove();
+						if (move == Square::NONE)
+							break;
+					} else if (allowBlockedExpand && !rootNode && !dbExtraChecked && mp.usedGeneralGeneration() &&
+							   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones)) {
+						dbExtraChecked = true;
+						collect_db_fallback_moves(pos, ttData.move, excludedMove, dbExtraMoves);
+						if (dbExtraIdx < dbExtraMoves.size()) {
+							moveFromPicker = false;
+							move = dbExtraMoves[dbExtraIdx++];
+						} else {
+							break;
+						}
+					} else {
+						break;
+					}
 				}
 			}
 		}
@@ -1741,6 +1825,10 @@ moves_loop:
 			if (rmIt->dbBlocked) {
 				ss->set_db_block_skipped(true);
 				skippedBlockedRootMove = true;
+				continue;
+			}
+			if (deferDbLoseAtRoot && !drainingDeferredDbLose && rmIt->dbTier == 0) {
+				deferredDbLoseMoves.push_back(move);
 				continue;
 			}
 		}
@@ -1827,8 +1915,8 @@ moves_loop:
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
 			// re-search depth from the margin over bestValue and re-search only if deeper.
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
-			const bool applyPolicyLmr =
-				mp.hasPolicyScore() && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+			const bool applyPolicyLmr = moveFromPicker && mp.hasPolicyScore() && depth >= 4 &&
+										moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
@@ -1850,7 +1938,11 @@ moves_loop:
 				(ss + 1)->dbValueDepth = INT16_MIN;
 
 			// Extend move from transposition table if we are about to dive into qsearch.
-			if (move == ttData.move && ss->ply <= thisThread->rootDepth * 2)
+			// When a prior sibling at this node returned VALUE_BLOCKED while no unblocked
+			// move has been found yet, also extend the fallback PV candidate to depth 1 so
+			// shallow searches expand replies instead of accepting a stale qsearch DB bound.
+			if ((move == ttData.move || (dbActive && hadBlockedMoveThisNode && bestValue == -VALUE_INFINITE)) &&
+				ss->ply <= thisThread->rootDepth * 2)
 				newDepth = std::max(newDepth, 1);
 
 			value = -search(PV, pos, ss + 1, -beta, -alpha, newDepth, false);
@@ -1870,6 +1962,7 @@ moves_loop:
 		if (dbActive) {
 			if (value == VALUE_BLOCKED) {
 				ss->set_db_block_skipped(true);
+				hadBlockedMoveThisNode = true;
 				if (rootNode) {
 					RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
 					rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
@@ -2402,4 +2495,10 @@ void reconcile_blocked_root_moves(const std::vector<Worker*>& workers) {
 			w->rootAllBlockedByDb = true;
 		}
 	}
+}
+
+bool should_republish_reconciled_root_pv(bool isMainBestThread, Square preBest, Value preScore, size_t preMultiPV,
+										 const std::vector<RootMove>& postRootMoves, size_t postMultiPV) {
+	return isMainBestThread && !postRootMoves.empty() && !postRootMoves[0].pv.empty() &&
+		   (postRootMoves[0].pv[0] != preBest || postRootMoves[0].score != preScore || postMultiPV != preMultiPV);
 }

@@ -1211,6 +1211,20 @@ bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) con
 	return true;
 }
 
+bool YXDBStorage::get_canonical(const DBKey& canonicalKey, DBRecord& record, DBRecordMask mask) const {
+	SharedLock lock(mutex);
+	const auto it = recordsMap.find(canonicalKey);
+	if (it == recordsMap.end())
+		return false;
+	record.update(it->second, mask);
+	return true;
+}
+
+bool YXDBStorage::get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask) const {
+	const DBKey childKey = construct_child_key(rawParent, sq);
+	return get_canonical(childKey, record, mask);
+}
+
 bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask mask, uint64_t& outVersion) const {
 	SharedLock lock(mutex);
 	outVersion = version.load(std::memory_order_relaxed);
@@ -1416,9 +1430,8 @@ std::vector<std::pair<Square, DBRecord>> DBClient::query_children(const Position
 			const Square sq(x, y);
 			if (pos[sq] != Empty)
 				continue;
-			const DBKey childKey = construct_child_key(rawParent, sq);
 			DBRecord rec;
-			if (storage->get(childKey, rec, mask))
+			if (storage->get_child(rawParent, sq, rec, mask))
 				out.emplace_back(sq, std::move(rec));
 		}
 	}

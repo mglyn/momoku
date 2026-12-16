@@ -1990,7 +1990,25 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(bad_stage_audit["status"], "FAIL", bad_stage_audit)
             det_check = next(c for c in bad_stage_audit["checks"] if c["name"] == "determinism_replay")
             self.assertEqual(det_check["status"], "fail", det_check)
+            self.assertIn("replay not started (0/2 games attempted)", det_check["detail"])
             self.assertIn("staging failed", det_check["detail"])
+            self.assertNotIn("games not reproduced", det_check["detail"])
+
+            # [R7-P3-01] Mutating the staged copy DURING replay must report all games matched + asset verification failed.
+            def tamper_staged_during_replay(_opening, _b_bin, _w_bin, b_opts, w_opts, *_a, **_kw):
+                db_opt = b_opts.get("DatabaseFile") or w_opts.get("DatabaseFile")
+                self.assertIsNotNone(db_opt)
+                Path(str(db_opt)).write_bytes(b"tampered-staged-copy")
+                return {"moves": list(valid_moves), "end": "five"}
+
+            with patch.object(mt, "play_single_game", side_effect=tamper_staged_during_replay):
+                tampered_replay_audit = mt.audit_match_dir(clean_out, replay=2, replay_workers=1)
+            self.assertEqual(tampered_replay_audit["status"], "FAIL", tampered_replay_audit)
+            det_tamper = next(c for c in tampered_replay_audit["checks"] if c["name"] == "determinism_replay")
+            self.assertEqual(det_tamper["status"], "fail", det_tamper)
+            self.assertIn("2/2 games matched, but replay asset verification failed", det_tamper["detail"])
+            self.assertIn("staged copy modified during replay", det_tamper["detail"])
+            self.assertNotIn("games not reproduced", det_tamper["detail"])
 
             # [R5-P1-03] audit_match_dir() must distinguish missing remote files (PASS when other hashes verify)
             # from existing files that fail with PermissionError / OSError (MUST FAIL closed!).
@@ -2373,6 +2391,162 @@ class TestMomokuTune(unittest.TestCase):
         r_forced = analyst.analyze([(7, 7)], 1000)
         self.assertIsNotNone(r_forced)
         self.assertEqual((r_forced["label"], r_forced["value"], r_forced["depth"], r_forced["best"]), ("none", -120, 11, [8, 8]))
+
+        # [R7-P2-03] Cache manifest identity binding + analysis-only label validation in build_freestyle_db.py.
+        for ok_lbl in ("none", "w", "l", "d"):
+            self.assertIsNotNone(
+                bfdb.validate_analysis_record(
+                    {"moves": [(7, 7)], "label": ok_lbl, "value": 0, "depth": 5, "bound": "exact", "nodes": 1000}
+                )
+            )
+        for bad_rec in (
+            {"moves": [(7, 7)], "label": "x", "value": 0, "depth": 5, "bound": "exact", "nodes": 1000},
+            {"moves": [(7, 7)], "label": "!", "value": 0, "depth": 5, "bound": "exact", "nodes": 1000},
+            {"moves": [(7, 7)], "label": "null", "value": 0, "depth": 5, "bound": "none", "nodes": 1000},
+            {"moves": [(7, 7)], "label": "none", "value": 0, "depth": 0, "bound": "exact", "nodes": 1000},
+            {"moves": [(7, 7)], "label": "none", "value": 0, "depth": 5, "bound": "exact", "nodes": 0},
+        ):
+            self.assertIsNone(bfdb.validate_analysis_record(bad_rec), f"must reject non-analysis cache rec {bad_rec}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root_td = Path(td)
+            rapfi_a = root_td / "rapfi_a"
+            rapfi_b = root_td / "rapfi_b"
+            rapfi_a.write_bytes(b"rapfi-binary-v1")
+            rapfi_b.write_bytes(b"rapfi-binary-v2")
+            dir_a = root_td / "dir_a"
+            dir_a.mkdir()
+            (dir_a / "model.bin.lz4").write_bytes(b"mix9-weights-v1")
+            (dir_a / "config.toml").write_text('model_file = "model.bin.lz4"\n', encoding="utf-8")
+
+            m1 = bfdb.build_cache_manifest(rapfi_a, dir_a)
+            m2 = bfdb.build_cache_manifest(rapfi_b, dir_a)
+            self.assertNotEqual(m1, m2, "changing Rapfi binary must change cache manifest")
+            (dir_a / "model.bin.lz4").write_bytes(b"mix9-weights-v2")
+            m3 = bfdb.build_cache_manifest(rapfi_a, dir_a)
+            self.assertNotEqual(m1, m3, "in-place model weight replacement must change cache manifest")
+            (dir_a / "model.bin.lz4").write_bytes(b"mix9-weights-v1")
+            (dir_a / "config.toml").write_text('model_file = "model.bin.lz4"\n# tweaked\n', encoding="utf-8")
+            m4 = bfdb.build_cache_manifest(rapfi_a, dir_a)
+            self.assertNotEqual(m1, m4, "editing config.toml must change cache manifest")
+
+            # Full main() resume check: matching manifest reuses cached anchors; switching Rapfi/config
+            # invalidates evaluated.json + replies_cache.json and forces fresh AnalystPool.run() evaluation!
+            work_dir = root_td / "work"
+            work_dir.mkdir()
+            anchors = (
+                [c["moves"] for c in bfdb.bb.swap1_scan_candidates()]
+                + [[(7, 7), (7, 6)], [(7, 7), (8, 6)]]
+                + bfdb.bb.standard_26_openings()
+            )
+            cached_evals = [
+                {
+                    "moves": mv,
+                    "best": None,
+                    "label": "none",
+                    "value": 10,
+                    "depth": 12,
+                    "bound": "exact",
+                    "nodes": 50_000_000,
+                }
+                for mv in anchors
+            ]
+            # Include a poisoned manual control label ('x') that must be dropped even when manifest matches.
+            cached_evals.append(
+                {
+                    "moves": [(0, 0), (1, 1)],
+                    "best": None,
+                    "label": "x",
+                    "value": 0,
+                    "depth": 1,
+                    "bound": "exact",
+                    "nodes": 50_000_000,
+                }
+            )
+            manifest_a = bfdb.build_cache_manifest(rapfi_a, dir_a)
+            bfdb.atomic_write_json(work_dir / "evaluated.json", {"manifest": manifest_a, "records": cached_evals})
+            bfdb.atomic_write_json(
+                work_dir / "replies_cache.json",
+                {"manifest": manifest_a, "replies": {str([(7, 7)]): {"replies": [[8, 8]], "nodes": 5000}}},
+            )
+
+            run_calls: list[int] = []
+
+            class StopAfterStage1(Exception):
+                pass
+
+            class FakePool:
+                def __init__(self, _exe, _wd, _size):
+                    pass
+
+                def run(self, _fn, items, _label, on_result=None):
+                    run_calls.append(len(items))
+                    return [
+                        {
+                            "moves": mv,
+                            "best": None,
+                            "label": "none",
+                            "value": 20,
+                            "depth": 12,
+                            "bound": "exact",
+                            "nodes": 50_000_000,
+                        }
+                        for mv in items
+                    ]
+
+                def close(self):
+                    pass
+
+            seen_checkpoint_maps: list[dict[str, Any]] = []
+
+            def fake_write_db(_momoku, eval_map, _out, compress=True):
+                seen_checkpoint_maps.append(dict(eval_map))
+                raise StopAfterStage1()
+
+            def invoke_main(rapfi_bin: Path, rdir: Path) -> None:
+                argv = [
+                    "build_freestyle_db.py",
+                    "--rapfi",
+                    str(rapfi_bin),
+                    "--rapfi-dir",
+                    str(rdir),
+                    "--momoku",
+                    str(root_td / "momoku"),
+                    "--work",
+                    str(work_dir),
+                    "--output",
+                    str(root_td / "out.db"),
+                    "--profile",
+                    "flagship",
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(bfdb, "AnalystPool", FakePool),
+                    patch.object(bfdb, "write_yxdb_via_momoku", side_effect=fake_write_db),
+                ):
+                    with self.assertRaises(StopAfterStage1):
+                        bfdb.main()
+
+            # Run 1: matching per-file manifest -> 0 AnalystPool.run() calls, 64 anchors kept, poisoned 'x' dropped!
+            invoke_main(rapfi_a, dir_a)
+            self.assertEqual(run_calls, [])
+            self.assertEqual(len(seen_checkpoint_maps[-1]), 64)
+            self.assertNotIn(str(bfdb.pos_key([(0, 0), (1, 1)])), seen_checkpoint_maps[-1])
+
+            # Run 2: switch to rapfi_b -> per-file manifest mismatch invalidates cache -> all 64 anchors re-evaluated!
+            invoke_main(rapfi_b, dir_a)
+            self.assertEqual(run_calls, [64])
+            self.assertEqual(len(seen_checkpoint_maps[-1]), 64)
+            # And the newly saved replies_cache.json is bound to rapfi_b's manifest with stale rapfi_a replies cleared!
+            saved_replies = json.loads((work_dir / "replies_cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_replies["manifest"], bfdb.build_cache_manifest(rapfi_b, dir_a))
+            self.assertEqual(saved_replies["replies"], {})
+
+            # Run 3: legacy unmanifested list evaluated.json -> rejected -> re-evaluates all 64!
+            run_calls.clear()
+            bfdb.atomic_write_json(work_dir / "evaluated.json", cached_evals)
+            invoke_main(rapfi_b, dir_a)
+            self.assertEqual(run_calls, [64])
 
 
 if __name__ == "__main__":
