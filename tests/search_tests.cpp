@@ -1417,6 +1417,47 @@ void test_nnue_isa_identity() {
 	check(!matches_nnue_isa("", ""), "empty ISA must not match");
 }
 
+void test_policy_pruning_contracts() {
+	SearchParams params;
+	params.nnuePolicyWeight = 32;
+	params.policyPruneMaxDepth = 16;
+	params.policyPruneBias = 372;
+	params.policyPruneSlope = 24;
+
+	// Exact threshold arithmetic at weight=32: threshold(depth) = 372 - 24 * depth.
+	// depth=8 -> threshold=180: 179 prunes, 180 does not.
+	check(should_policy_prune(true, true, 0, 8, 179, params),
+		  "move score below shallow policy pruning threshold must prune");
+	check(!should_policy_prune(true, true, 0, 8, 180, params),
+		  "move score equal to shallow policy pruning threshold must not prune");
+
+	// Depth ceiling (exclusive) and non-positive depth guard.
+	check(should_policy_prune(true, true, 0, 15, 11, params), "depth=15 (threshold=12) should prune score=11");
+	check(!should_policy_prune(true, true, 0, 16, -5000, params), "depth >= policyPruneMaxDepth must not prune");
+	check(!should_policy_prune(true, true, 0, 0, -5000, params), "non-positive depth must not prune");
+
+	// Guards: disabled maxDepth, zero policy weight, opT5, non-picker, or missing NNUE policy score.
+	SearchParams disabled = params;
+	disabled.policyPruneMaxDepth = 0;
+	check(!should_policy_prune(true, true, 0, 4, -5000, disabled), "PolicyPruneMaxDepth=0 must disable pruning");
+	SearchParams zeroWeight = params;
+	zeroWeight.nnuePolicyWeight = 0;
+	check(!should_policy_prune(true, true, 0, 4, -5000, zeroWeight), "NNUEPolicyWeight=0 must disable pruning");
+	check(!should_policy_prune(true, true, 1, 4, -5000, params), "opT5 forced defense must not policy-prune");
+	check(!should_policy_prune(false, true, 0, 4, -5000, params), "non-picker move must not policy-prune");
+	check(!should_policy_prune(true, false, 0, 4, -5000, params), "move without NNUE policy score must not prune");
+
+	// Scaling with NNUEPolicyWeight: doubling weight doubles the effective score threshold.
+	SearchParams scaled = params;
+	scaled.nnuePolicyWeight = 64;
+	check(should_policy_prune(true, true, 0, 8, 359, scaled), "threshold must scale linearly with NNUEPolicyWeight");
+	check(!should_policy_prune(true, true, 0, 8, 360, scaled), "scaled threshold boundary must remain exact");
+
+	// Monotonicity: deeper plies have a strictly lower pruning threshold (harder to prune).
+	check(should_policy_prune(true, true, 0, 4, 250, params) && !should_policy_prune(true, true, 0, 10, 250, params),
+		  "shallow policy pruning threshold must decrease monotonically with depth");
+}
+
 void test_policy_lmr_contracts() {
 	// Pin explicit Policy LMR fixture parameters for exact anchor-point arithmetic checks.
 	SearchParams params;
@@ -3453,6 +3494,7 @@ int main(int argc, char** argv) {
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
+		run_test("policy_pruning_contracts", test_policy_pruning_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
