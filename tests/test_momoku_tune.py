@@ -2610,13 +2610,79 @@ class TestMomokuTune(unittest.TestCase):
             self.assertIsNotNone(mext1)
             self.assertNotEqual(mext1, mext2, "R8-P2-01: replacing extensionless weight file must change cache manifest")
 
-            # Unparseable config.toml -> manifest is None -> cache reuse disabled!
+            # [R10-P2-02 & T10-05H] Unparseable config.toml OR missing tomllib -> manifest is None -> main() MUST fail
+            # closed (raise RuntimeError, 0 pool.run() calls, 0 cache/DB writes) rather than bypassing drift checks!
             (cfg_dir / "config.toml").write_text("invalid = [unclosed\n", encoding="utf-8")
             self.assertIsNone(bfdb.build_cache_manifest(rapfi_exe, cfg_dir))
             bfdb.atomic_write_json(work_dir / "evaluated.json", {"manifest": None, "records": cached_evals})
             run_calls.clear()
+            argv_unverifiable = [
+                "build_freestyle_db.py",
+                "--rapfi",
+                str(rapfi_exe),
+                "--rapfi-dir",
+                str(cfg_dir),
+                "--momoku",
+                str(root_td / "momoku"),
+                "--work",
+                str(work_dir),
+                "--output",
+                str(root_td / "out_unverifiable.db"),
+                "--profile",
+                "flagship",
+            ]
+            with (
+                patch.object(sys, "argv", argv_unverifiable),
+                patch.object(bfdb, "AnalystPool", FakePool),
+                patch.object(bfdb, "write_yxdb_via_momoku", side_effect=fake_write_db),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bfdb.main()
+            self.assertEqual(run_calls, [], "R10-P2-02: corrupt config.toml must fail closed before AnalystPool")
+
+            # Also verify tomllib=None fails closed even with valid config.toml (no None==None drift bypass!).
+            (cfg_dir / "config.toml").write_text('model_file = "black"\n', encoding="utf-8")
+            with (
+                patch.object(bfdb, "tomllib", None),
+                patch.object(sys, "argv", argv_unverifiable),
+                patch.object(bfdb, "AnalystPool", FakePool),
+                patch.object(bfdb, "write_yxdb_via_momoku", side_effect=fake_write_db),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bfdb.main()
+            self.assertEqual(run_calls, [], "R10-P2-02: missing tomllib must fail closed before AnalystPool")
+
+            # [R10-P2-01 & T10-05G] Legacy CACHE_SCHEMA_VERSION=1 cache containing bogus v1 unscored `w` records
+            # must be rejected by CACHE_SCHEMA_VERSION=2 and force full 64-anchor re-evaluation!
+            self.assertGreaterEqual(bfdb.CACHE_SCHEMA_VERSION, 2)
+            v1_manifest = dict(bfdb.build_cache_manifest(rapfi_exe, cfg_dir))
+            v1_manifest["cache_schema_version"] = 1
+            v1_poisoned_records = [
+                {
+                    "moves": [(0, 0), (0, 2), (1, 0), (1, 2), (2, 0), (2, 2), (3, 0), (3, 2)],
+                    "best": [7, 7],
+                    "label": "w",
+                    "value": -29998,
+                    "depth": 2,
+                    "bound": "exact",
+                    "nodes": 50_000_000,
+                },
+                {
+                    "moves": [(7, 7)],
+                    "best": [8, 8],
+                    "label": "w",
+                    "value": -29991,
+                    "depth": 11,
+                    "bound": "exact",
+                    "nodes": 50_000_000,
+                },
+            ]
+            bfdb.atomic_write_json(work_dir / "evaluated.json", {"manifest": v1_manifest, "records": v1_poisoned_records})
+            run_calls.clear()
             invoke_main(rapfi_exe, cfg_dir)
-            self.assertEqual(run_calls, [64])
+            self.assertEqual(run_calls, [64], "R10-P2-01: v1 poisoned cache must be rejected and all 64 re-evaluated")
+            center_rec = seen_checkpoint_maps[-1][str(bfdb.pos_key([(7, 7)]))]
+            self.assertEqual(center_rec["label"], "none", "R10-P2-01: poisoned v1 center 'w' record must not survive")
 
             # [R9-P2-01] Relative `--rapfi-dir` must resolve to the exact same absolute `config.toml` in BOTH
             # build_cache_manifest() and RapfiAnalyst subprocess Popen arguments (never `models/models/config.toml`)!
@@ -2756,6 +2822,108 @@ class TestMomokuTune(unittest.TestCase):
             for idx, proc in enumerate(spawned_procs):
                 self.assertIn("END\n", proc.stdin.getvalue(), f"R9-P3-01: worker {idx} must receive END on cleanup")
                 self.assertGreaterEqual(proc.waited, 1, f"R9-P3-01: worker {idx} must be reaped via wait()")
+
+            # [R10-P2-03 & T10-05I] If a required Stage 1 anchor (e.g. [(7,7)]) fails evaluation (analyze()->None),
+            # main() must retry and raise RuntimeError BEFORE calling write_yxdb_via_momoku (no incomplete DB!).
+            (rel_dir / "m.bin").write_bytes(b"model-A")
+            work_missing = root_td / "work_missing_anchor"
+            work_missing.mkdir()
+            missing_db_writes: list[int] = []
+            missing_attempts: list[int] = []
+
+            class MissingCenterPool:
+                def __init__(self, _exe, _wd, _size):
+                    pass
+
+                def run(self, _fn, items, _label, on_result=None):
+                    missing_attempts.append(len(items))
+                    out = []
+                    for mv in items:
+                        if mv == [(7, 7)]:
+                            out.append(None)
+                        else:
+                            out.append(
+                                {
+                                    "moves": mv,
+                                    "best": None,
+                                    "label": "none",
+                                    "value": 12,
+                                    "depth": 12,
+                                    "bound": "exact",
+                                    "nodes": 50_000_000,
+                                }
+                            )
+                    return out
+
+                def close(self):
+                    pass
+
+            argv_missing = [
+                "build_freestyle_db.py",
+                "--rapfi",
+                str(rapfi_a),
+                "--rapfi-dir",
+                str(rel_dir),
+                "--momoku",
+                str(root_td / "momoku"),
+                "--work",
+                str(work_missing),
+                "--output",
+                str(root_td / "out_missing.db"),
+                "--profile",
+                "flagship",
+            ]
+            with (
+                patch.object(sys, "argv", argv_missing),
+                patch.object(bfdb, "AnalystPool", MissingCenterPool),
+                patch.object(
+                    bfdb,
+                    "write_yxdb_via_momoku",
+                    side_effect=lambda *_a, **_kw: missing_db_writes.append(1),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bfdb.main()
+            self.assertEqual(missing_db_writes, [], "R10-P2-03: must never publish incomplete DB checkpoint")
+            self.assertEqual(missing_attempts, [64, 1, 1], "R10-P2-03: must retry missing required anchor before failing")
+
+            # [R10-P3-01] write_yxdb_via_momoku() must deterministically kill() and reap the momoku child process
+            # when communicate() raises TimeoutExpired!
+            class TimeoutMomokuProc:
+                def __init__(self):
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO()
+                    self.stderr = io.StringIO()
+                    self.killed = 0
+                    self.comm_calls = 0
+                    self.returncode = 0
+
+                def communicate(self, _inp=None, timeout=None):
+                    self.comm_calls += 1
+                    if self.comm_calls == 1:
+                        raise bfdb.subprocess.TimeoutExpired(cmd=["momoku"], timeout=timeout or 300)
+                    return ("", "")
+
+                def kill(self):
+                    self.killed += 1
+
+            timeout_proc = TimeoutMomokuProc()
+            sample_eval_map = {
+                str(bfdb.pos_key([(7, 7)])): {
+                    "moves": [(7, 7)],
+                    "best": None,
+                    "label": "none",
+                    "value": -350,
+                    "depth": 20,
+                    "bound": "exact",
+                    "nodes": 1000,
+                }
+            }
+            with patch.object(bfdb.subprocess, "Popen", return_value=timeout_proc):
+                with self.assertRaises(bfdb.subprocess.TimeoutExpired):
+                    bfdb.write_yxdb_via_momoku(root_td / "momoku", sample_eval_map, root_td / "timeout_out.db", True)
+            self.assertEqual(timeout_proc.killed, 1, "R10-P3-01: timed-out momoku process must be killed")
+            self.assertEqual(timeout_proc.comm_calls, 2, "R10-P3-01: timed-out momoku process must be reaped")
 
         # [R8-P2-02] RapfiAnalyst._until() and analyze() must reject ERROR / UNKNOWN protocol responses even when
         # followed by valid MESSAGE + coordinate output (never silently cache failed analyses).

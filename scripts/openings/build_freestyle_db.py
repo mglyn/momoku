@@ -54,7 +54,7 @@ MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 Moves = list[tuple[int, int]]
 VALID_DB_LABELS = frozenset({"none", "w", "l", "d", "!", "x", "null"})
 VALID_DB_BOUNDS = frozenset({"exact", "lower", "upper", "none"})
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 MODEL_FILE_SUFFIXES = (".bin", ".bin.lz4", ".lz4", ".nnue", ".onnx", ".weights", ".dat")
 
 
@@ -795,7 +795,19 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
         lines.append("dbsave")
         lines.append("dbinfo")
         lines.append("quit")
-        stdout, stderr = proc.communicate("\n".join(lines) + "\n", timeout=300)
+        payload = "\n".join(lines) + "\n"
+        try:
+            stdout, stderr = proc.communicate(payload, timeout=300)
+        except BaseException:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            raise
         if proc.returncode != 0:
             raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")
         verify_momoku_db_build_receipt(stdout, tmp_out, len(ordered), compress)
@@ -852,6 +864,11 @@ def main() -> int:
         return deadline - time.monotonic()
 
     expected_manifest = build_cache_manifest(args.rapfi, args.rapfi_dir)
+    if expected_manifest is None:
+        raise RuntimeError(
+            "Cannot build verifiable Rapfi/config/model manifest (missing tomllib or unparseable config.toml); "
+            "refusing to run or publish unverified caches/database"
+        )
     cache_path = args.work / "evaluated.json"
     replies_cache_path = args.work / "replies_cache.json"
 
@@ -921,9 +938,9 @@ def main() -> int:
     try:
         def verify_manifest_unchanged(stage: str) -> None:
             current = build_cache_manifest(args.rapfi, args.rapfi_dir)
-            if current != expected_manifest:
+            if expected_manifest is None or current is None or current != expected_manifest:
                 raise RuntimeError(
-                    f"Rapfi/config/model manifest changed during {stage}; "
+                    f"Rapfi/config/model manifest unavailable or changed during {stage}; "
                     "refusing to write mixed-model cache or database"
                 )
 
@@ -944,8 +961,10 @@ def main() -> int:
             print(f"[stage-done] {tag} elapsed={(time.monotonic() - t_start)/60:.1f}m", flush=True)
             write_yxdb_via_momoku(args.momoku, eval_map, args.output, compress=not args.no_compress)
 
-        def ensure_evaluated(positions: list[Moves], nodes: int, label: str, allow_truncate: bool = False) -> None:
-            todo: list[Moves] = []
+        def ensure_evaluated(
+            positions: list[Moves], nodes: int, label: str, allow_truncate: bool = False, required: bool = False
+        ) -> None:
+            unique_positions: list[Moves] = []
             seen: set[str] = set()
             for mv in positions:
                 if not mv or not valid_position(mv):
@@ -954,25 +973,48 @@ def main() -> int:
                 if k in seen:
                     continue
                 seen.add(k)
-                prev = eval_map.get(k)
-                if prev is None or prev["nodes"] < nodes:
-                    todo.append(mv)
-            if not todo:
-                print(f"  [{label}] 0/{len(seen)} todo (all cached >= {nodes:,})", flush=True)
-                return
-            print(f"  [{label}] evaluating {len(todo)} positions @ {nodes:,} nodes...", flush=True)
-            chunk_size = 192
-            for start in range(0, len(todo), chunk_size):
-                if allow_truncate and time_left_s() <= 120:
-                    print(f"  [{label}] soft time budget reached ({args.max_hours:.2f}h); stopping cleanly.", flush=True)
+                unique_positions.append(mv)
+
+            def pending_positions() -> list[Moves]:
+                out: list[Moves] = []
+                for mv in unique_positions:
+                    prev = eval_map.get(str(pos_key(mv)))
+                    if prev is None or prev["nodes"] < nodes:
+                        out.append(mv)
+                return out
+
+            max_attempts = 3 if required else 1
+            for attempt in range(max_attempts):
+                todo = pending_positions()
+                if not todo:
+                    if attempt == 0:
+                        print(f"  [{label}] 0/{len(unique_positions)} todo (all cached >= {nodes:,})", flush=True)
                     break
-                chunk = todo[start : start + chunk_size]
-                chunk_label = f"{label} ({start + 1}-{start + len(chunk)}/{len(todo)})"
-                fresh = pool.run(lambda eng, mv: eng.analyze(mv, nodes), chunk, chunk_label)
-                for rec in fresh:
-                    if rec is not None:
-                        eval_map[str(pos_key(rec["moves"]))] = rec
-                save_eval_cache()
+                retry_tag = f" (retry {attempt}/{max_attempts - 1})" if attempt > 0 else ""
+                print(f"  [{label}]{retry_tag} evaluating {len(todo)} positions @ {nodes:,} nodes...", flush=True)
+                chunk_size = 192
+                for start in range(0, len(todo), chunk_size):
+                    if allow_truncate and time_left_s() <= 120:
+                        print(
+                            f"  [{label}] soft time budget reached ({args.max_hours:.2f}h); stopping cleanly.",
+                            flush=True,
+                        )
+                        break
+                    chunk = todo[start : start + chunk_size]
+                    chunk_label = f"{label} ({start + 1}-{start + len(chunk)}/{len(todo)})"
+                    fresh = pool.run(lambda eng, mv: eng.analyze(mv, nodes), chunk, chunk_label)
+                    for rec in fresh:
+                        if rec is not None:
+                            eval_map[str(pos_key(rec["moves"]))] = rec
+                    save_eval_cache()
+
+            if required:
+                missing = pending_positions()
+                if missing:
+                    raise RuntimeError(
+                        f"[{label}] failed to evaluate {len(missing)} required position(s) "
+                        f"after {max_attempts} attempt(s): {missing[:5]}"
+                    )
 
         def expand_top_replies(
             parents: list[Moves], k: int, label: str, reply_nodes: int | None = None, skip_decided: bool = True
@@ -1082,7 +1124,7 @@ def main() -> int:
 
         if args.profile == "small":
             # Original compact profile (for fast smoke / testing)
-            ensure_evaluated(swap1_firsts, args.deep_nodes, "small-swap1-1ply")
+            ensure_evaluated(swap1_firsts, args.deep_nodes, "small-swap1-1ply", required=True)
             swap1_2ply = expand_top_replies(swap1_firsts, 4, "small-swap1-2ply-gen", reply_nodes=500_000)
             ensure_evaluated(swap1_2ply, args.std_nodes, "small-swap1-2ply-eval")
             ranked_firsts = sorted(swap1_firsts, key=lambda mv: abs(eval_map[str(pos_key(mv))]["value"]))
@@ -1092,7 +1134,7 @@ def main() -> int:
             ensure_evaluated(swap1_3ply, args.std_nodes, "small-swap1-3ply-eval")
             ensure_evaluated(best_children_of(swap1_3ply), args.std_nodes, "small-swap1-4ply-eval")
 
-            ensure_evaluated(std2 + std26, args.deep_nodes, "small-std26-3ply")
+            ensure_evaluated(std2 + std26, args.deep_nodes, "small-std26-3ply", required=True)
             std26_4ply = expand_top_replies(std26, 5, "small-std26-4ply-gen", reply_nodes=500_000)
             ensure_evaluated(std26_4ply, args.std_nodes, "small-std26-4ply-eval")
             std26_5ply = expand_top_replies(top_k_per_parent(std26_4ply, 3, 3), 3, "small-std26-5ply-gen", reply_nodes=500_000)
@@ -1115,7 +1157,7 @@ def main() -> int:
 
         # --- Stage 1: Core 64 anchors @ 50M nodes ---
         print("\n=== Stage 1/5: Core 64 Anchors (36 Swap1 + 2-ply + 26 Standard) @ 50M nodes ===", flush=True)
-        ensure_evaluated(swap1_firsts + std2 + std26, 50_000_000, "s1-core-50M")
+        ensure_evaluated(swap1_firsts + std2 + std26, 50_000_000, "s1-core-50M", required=True)
         checkpoint_db("stage1-core-50M")
 
         # --- Stage 2: Swap1 Deep Tree (1 -> 6 ply) ---
