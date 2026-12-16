@@ -3127,6 +3127,64 @@ class TestMomokuTune(unittest.TestCase):
         )
         self.assertNotIsInstance(pipe_ctx.exception.__cause__, BrokenPipeError)
 
+        # 2c) [T17-02] Direct send() guard discrimination tests (bypassing analyze() entry check):
+        #   (i) Recorded reader error -> direct send("BOARD") raises original OSError with 0 bytes written.
+        direct_send_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        direct_orig_err = OSError("reader died before send")
+        direct_send_analyst._read_error = direct_orig_err
+        direct_send_analyst._reader_closed = True
+        direct_send_analyst._eof_seen = False
+        direct_send_analyst.lines = FailFastQueue()
+        direct_send_analyst.p = DummyProc(io.StringIO(""))
+        with self.assertRaises(RuntimeError) as ds_ctx:
+            direct_send_analyst.send("BOARD")
+        self.assertIs(ds_ctx.exception.__cause__, direct_orig_err)
+        self.assertEqual(direct_send_analyst.p.stdin.tell(), 0, "T17-02(i): send() pre-check must write 0 bytes")
+
+        #   (ii) Reader fails mid-write() and stdin.write() raises BrokenPipeError -> send() recovers original error.
+        write_race_err = OSError("reader died during write")
+        write_race_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        write_race_analyst._read_error = None
+        write_race_analyst._reader_closed = False
+        write_race_analyst._eof_seen = False
+        write_race_analyst.lines = FailFastQueue()
+
+        class WriteRaceStdin:
+            def write(self, _data):
+                write_race_analyst._read_error = write_race_err
+                write_race_analyst._reader_closed = True
+                raise BrokenPipeError("write broken")
+
+            def flush(self):
+                pass
+
+        write_race_analyst.p = DummyProc(io.StringIO(""), stdin_obj=WriteRaceStdin())
+        with self.assertRaises(RuntimeError) as wr_ctx:
+            write_race_analyst.send("BOARD")
+        self.assertIs(wr_ctx.exception.__cause__, write_race_err)
+
+        #   (iii) Reader fails mid-flush() and stdin.flush() raises BrokenPipeError -> send() recovers original error.
+        flush_race_err = OSError("reader died during flush")
+        flush_race_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        flush_race_analyst._read_error = None
+        flush_race_analyst._reader_closed = False
+        flush_race_analyst._eof_seen = False
+        flush_race_analyst.lines = FailFastQueue()
+
+        class FlushRaceStdin:
+            def write(self, _data):
+                return len(_data)
+
+            def flush(self):
+                flush_race_analyst._read_error = flush_race_err
+                flush_race_analyst._reader_closed = True
+                raise BrokenPipeError("flush broken")
+
+        flush_race_analyst.p = DummyProc(io.StringIO(""), stdin_obj=FlushRaceStdin())
+        with self.assertRaises(RuntimeError) as fl_ctx:
+            flush_race_analyst.send("BOARD")
+        self.assertIs(fl_ctx.exception.__cause__, flush_race_err)
+
         # 3) Normal EOF: repeated _until() calls immediately raise 'exited unexpectedly' (no cause).
         eof_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         eof_analyst._read_error = None

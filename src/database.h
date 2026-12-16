@@ -44,7 +44,7 @@ class Position;
 
 namespace Database {
 
-// YXDB Trust Model (matching Rapfi's search/ab/search.cpp):
+// YXDB Trust Model & Integration Contract (matching Rapfi's search/ab/search.cpp):
 // - Storage, serialization, and protocol layers strictly validate file framing (LZ4),
 //   key invariants (rule, board bounds, duplicate coordinates, pass counts), thread-safe
 //   cache invalidation, and harness anti-cheating guardrails.
@@ -54,6 +54,10 @@ namespace Database {
 //   not run adversarial contradiction recovery against logically self-contradictory databases
 //   (e.g. a parent marked LABEL_WIN whose replies are all LABEL_BLOCKMOVE or blunder a forced
 //   counter-mate, or manual LABEL_NONE records populated with mate-magnitude scores).
+// - Matching Rapfi, non-local / off-candidate DB moves (e.g. Swap1 & empty-board openings)
+//   are expanded at the root (`Engine::go()` / `Worker::start_searching()`), while interior
+//   nodes strictly search MovePicker's compact/wide candidates and propagate `-VALUE_BLOCKED`
+//   when all generated candidates are marked LABEL_BLOCKMOVE.
 
 /// YXDB rule identifier (binary-compatible with Yixin / Rapfi).
 enum class Rule : uint8_t {
