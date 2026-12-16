@@ -1307,8 +1307,8 @@ MOMOKU_NOINLINE bool Worker::probe_database_qsearch(NType NT, Position& pos, Sta
 }
 
 MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha,
-												 Value beta, Depth depth, Depth ttDepth, Key posKey, TTWriter& ttWriter,
-												 DBProbeState& db, Value& cutValue) {
+												 Value beta, Depth depth, Depth ttDepth, bool ttHasProvenDecisive,
+												 Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue) {
 	const int queryInc = rootDepth / std::max(1, PvNode ? dbConfig.queryPvIterPerPly : dbConfig.queryNonPvIterPerPly);
 	const int maxQueryPly = dbConfig.queryPly + queryInc;
 	if (ss->ply > maxQueryPly || !dbClient.query_search(pos, db.record))
@@ -1354,10 +1354,11 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 
 	if (tryCut && !rootNode) {
 		const Depth dbDepth = Database::db_ply_to_depth(db.record.depth());
-		// For normal (non-determined) DB evaluations, defer to a strictly deeper TT entry so
-		// pre-TT database checking never overrides deeper search results, while LABEL_BLOCKMOVE
-		// and determined WIN/LOSE/DRAW labels always take precedence over heuristic TT scores.
-		const bool dbCut = dbDepth >= depth && dbDepth >= ttDepth &&
+		// For normal (non-determined) DB evaluations, defer to a strictly deeper TT entry or
+		// an already-proven decisive TT bound (win lower bound / loss upper bound) so pre-TT
+		// database checking never degrades a proven mate into a weaker heuristic DB score,
+		// while LABEL_BLOCKMOVE and determined WIN/LOSE/DRAW labels always keep priority.
+		const bool dbCut = !ttHasProvenDecisive && dbDepth >= depth && dbDepth >= ttDepth &&
 						   (db.value >= beta ? (db.bound & BOUND_LOWER) : (db.bound & BOUND_UPPER));
 		if ((!PvNode && dbCut) || (db.labelBound == BOUND_LOWER && db.value >= beta) ||
 			(db.labelBound == BOUND_UPPER && db.value <= alpha) || db.labelBound == BOUND_EXACT) {
@@ -1632,8 +1633,11 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if (dbActive && (!dbConfig.readonly || (!rootNode && pos.cntMove() <= static_cast<int>(dbMaxStones)))) {
 		Value dbCutValue;
 		const Depth ttEffDepth = ttHit ? ttData.depth : DEPTH_UNSEARCHED;
-		if (probe_database_node(PvNode, rootNode, pos, ss, alpha, beta, depth, ttEffDepth, posKey, ttWriter, db,
-								dbCutValue))
+		const bool ttHasProvenDecisive = ttHit && is_valid(ttData.value) &&
+										 ((is_win(ttData.value) && (ttData.bound & BOUND_LOWER)) ||
+										  (is_loss(ttData.value) && (ttData.bound & BOUND_UPPER)));
+		if (probe_database_node(PvNode, rootNode, pos, ss, alpha, beta, depth, ttEffDepth, ttHasProvenDecisive, posKey,
+								ttWriter, db, dbCutValue))
 			return dbCutValue;
 	}
 

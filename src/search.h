@@ -231,7 +231,8 @@ class Worker {
 	// Out-of-line database helpers so the hot search() frame stays small and trivial when no DB is active.
 	bool probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Value& outValue);
 	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
-							 Depth ttDepth, Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
+							 Depth ttDepth, bool ttHasProvenDecisive, Key posKey, TTWriter& ttWriter, DBProbeState& db,
+							 Value& cutValue);
 	void collect_db_fallback_moves(const Position& pos, int ply, Square ttMove, Square excludedMove,
 								   std::vector<Square>& out) const;
 	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,

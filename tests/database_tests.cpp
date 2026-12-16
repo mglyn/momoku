@@ -2317,6 +2317,152 @@ void test_pr45_review_regressions() {
 						  EngineTestAccess::has_root_move(r15Eng, sqB) &&
 						  !EngineTestAccess::root_move_is_blocked(r15Eng, sqB),
 					  "T15-01: continued warm-TT P depth 3 must retain A=DRAW with B present and unblocked");
+
+				// [R16-P1-01 & T16-01] Return-to-Q reverse-overwrite & MultiPV=2 re-entry matrix:
+				// Verify normal (LABEL_NONE) DB lower bounds at depth 124, 125, 8191 (Path A: Q3 -> P2 -> Q3 -> P1)
+				// AND normal depth 6 after MultiPV=2 shallow EXACT (Path B: Q3 -> P2 -> Q1(MultiPV=2) -> Q3 -> P1)
+				// NEVER degrade an already-proven TT win back to -100, and final P depth 1 never selects refuted B.
+				const Square sqD(0, 9), sqX(7, 6);
+				std::vector<Square> seqT = seqP;
+				seqT.push_back(sqD);
+				std::vector<Square> seqTX = seqT;
+				seqTX.push_back(sqX);
+				Database::DBRecord unspecD{Database::LABEL_NONE, -200, 0, "r16-d-unspec"};
+				unspecD.set_depth_bound(0, BOUND_NONE);
+
+				struct R16Case {
+					const char* name;
+					int cDbPly;
+					bool withMultiPvReentry;
+				};
+				const std::array<R16Case, 4> r16Cases{{
+					{"A1(d124)", 124, false},
+					{"A2(d125)", 125, false},
+					{"A3(d8191)", 8191, false},
+					{"B(d6+MultiPV2)", 6, true},
+				}};
+
+				for (const R16Case& tc : r16Cases) {
+					const auto tcPath = dir / ("r16_case_" + std::to_string(tc.cDbPly) + ".db");
+					Engine tcEng(16ULL * 1024ULL * 1024ULL);
+					std::vector<RootMove> tcRes;
+					tcEng.set_on_update_no_moves([](const InfoShort&) {});
+					tcEng.set_on_update_full([](const InfoFull&) {});
+					tcEng.set_on_iter([](const InfoIteration&) {});
+					tcEng.set_on_bestmove([&](const std::vector<RootMove>& rms) { tcRes = rms; });
+					std::string tcErr;
+					check(tcEng.load_database(tcPath, tcErr),
+						  std::string("R16-P1-01 load DB failed for ") + tc.name + ": " + tcErr);
+					check(tcEng.set_options("DatabaseReadonly", 1), "R16-P1-01 set readonly=1 failed");
+					check(tcEng.set_options("DatabaseBookMinDepth", 0), "R16-P1-01 set bookMinDepth=0 failed");
+					check(tcEng.set_options("DatabaseQueryPly", 3), "R16-P1-01 set DatabaseQueryPly=3 failed");
+					check(tcEng.set_options("IIRReduction", 0), "R16-P1-01 set IIRReduction=0 failed");
+					tcEng.set_options("timeout_turn", 0);
+
+					Database::DBRecord cRec{Database::LABEL_NONE, -100, 0, "r16-c-lower"};
+					cRec.set_depth_bound(tc.cDbPly, BOUND_LOWER);
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqC, cRec, tcErr), "R16 put C failed");
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqPA, drawRec6, tcErr), "R16 put P+A failed");
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqQR, winRec6, tcErr), "R16 put Q+R failed");
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqT, unspecD, tcErr), "R16 put P+D failed");
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqTX, drawRec6, tcErr), "R16 put T+X failed");
+					for (Square sq : genRootMove(make_pos(seqP))) {
+						if (sq == sqA || sq == sqB || sq == sqD)
+							continue;
+						std::vector<Square> blk = seqP;
+						blk.push_back(sq);
+						check(tcEng.db_put(RULE_BOARD_SIZE, blk, blockRec, tcErr), "R16 put P block failed");
+					}
+					for (Square sq : genRootMove(make_pos(seqQ))) {
+						if (sq == sqR || sq == sqW)
+							continue;
+						std::vector<Square> blk = seqQ;
+						blk.push_back(sq);
+						check(tcEng.db_put(RULE_BOARD_SIZE, blk, blockRec, tcErr), "R16 put Q block failed");
+					}
+					for (Square sq : genRootMove(make_pos(seqC))) {
+						std::vector<Square> blk = seqC;
+						blk.push_back(sq);
+						check(tcEng.db_put(RULE_BOARD_SIZE, blk, blockRec, tcErr), "R16 put C block failed");
+					}
+					for (Square sq : genRootMove(make_pos(seqT))) {
+						if (sq == sqX)
+							continue;
+						std::vector<Square> blk = seqT;
+						blk.push_back(sq);
+						check(tcEng.db_put(RULE_BOARD_SIZE, blk, blockRec, tcErr), "R16 put T block failed");
+					}
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqCF, drawRec6, tcErr), "R16 put C+F failed");
+					check(tcEng.db_put(RULE_BOARD_SIZE, seqCG, winRec6, tcErr), "R16 put C+G failed");
+
+					// 1) Initial Q depth 3 (cold TT): seeds C with (-100, BOUND_LOWER, min(dbDepth, MAX_PLY-1)).
+					tcEng.search_clear();
+					check(tcEng.set_options("MultiPV", 1), "R16 set MultiPV=1 failed");
+					tcEng.set_options("depth_limit", 3);
+					tcRes.clear();
+					tcEng.go(RULE_BOARD_SIZE, seqQ);
+					tcEng.wait_for_search_finished();
+					const Key tcKeyC = EngineTestAccess::last_root_child_key(tcEng, sqW);
+					Value cVal = VALUE_NONE;
+					Bound cBnd = BOUND_NONE;
+					Depth cDep = DEPTH_UNSEARCHED;
+					const Depth expectedInitDep = std::min<Depth>(Database::db_ply_to_depth(tc.cDbPly), MAX_PLY - 1);
+					check(EngineTestAccess::probe_tt_entry(tcEng, tcKeyC, cVal, cBnd, cDep) && cVal == -100 &&
+							  cBnd == BOUND_LOWER && cDep == expectedInitDep,
+						  std::string("T16-01 ") + tc.name + " step 1: Q d3 must seed C with (-100, LOWER)");
+
+					// 2) Warm-TT P depth 2: discovers C+G=LABEL_WIN and upgrades C to (is_win, LOWER, MAX_PLY-1, G).
+					tcEng.set_options("depth_limit", 2);
+					tcRes.clear();
+					tcEng.go(RULE_BOARD_SIZE, seqP);
+					tcEng.wait_for_search_finished();
+					check(!tcRes.empty() && tcRes.front().pv.front() != sqB && tcRes.front().score == VALUE_DRAW &&
+							  EngineTestAccess::probe_tt_entry(tcEng, tcKeyC, cVal, cBnd, cDep) &&
+							  cBnd == BOUND_LOWER && is_win(cVal) && cDep == Depth(MAX_PLY - 1) &&
+							  EngineTestAccess::verify_tt_move(tcEng, tcKeyC, sqG),
+						  std::string("T16-01 ") + tc.name +
+							  " step 2: P d2 must upgrade C to (win, LOWER, MAX_PLY-1, G) and avoid refuted B");
+
+					// 2b) Path B: intermediate Q depth 1 with MultiPV=2 re-enters C at PV depth=1 -> (win, EXACT, d1,
+					// G).
+					if (tc.withMultiPvReentry) {
+						check(tcEng.set_options("MultiPV", 2), "R16 Path B set MultiPV=2 failed");
+						tcEng.set_options("depth_limit", 1);
+						tcRes.clear();
+						tcEng.go(RULE_BOARD_SIZE, seqQ);
+						tcEng.wait_for_search_finished();
+						check(EngineTestAccess::probe_tt_entry(tcEng, tcKeyC, cVal, cBnd, cDep) &&
+								  cBnd == BOUND_EXACT && is_win(cVal) && cDep == 1 &&
+								  EngineTestAccess::verify_tt_move(tcEng, tcKeyC, sqG),
+							  "T16-01 B(d6+MultiPV2) step 2b: Q d1 MultiPV=2 must transition C to (win, EXACT, d1, G)");
+						check(tcEng.set_options("MultiPV", 1), "R16 Path B restore MultiPV=1 failed");
+					}
+
+					// 3) Return to Q depth 3 (warm TT): normal DB lower bound on C MUST NOT overwrite proven TT win!
+					tcEng.set_options("depth_limit", 3);
+					tcRes.clear();
+					tcEng.go(RULE_BOARD_SIZE, seqQ);
+					tcEng.wait_for_search_finished();
+					const Bound expectedAfterQ3Bnd = tc.withMultiPvReentry ? BOUND_EXACT : BOUND_LOWER;
+					const Depth expectedAfterQ3Dep = tc.withMultiPvReentry ? Depth(1) : Depth(MAX_PLY - 1);
+					check(EngineTestAccess::probe_tt_entry(tcEng, tcKeyC, cVal, cBnd, cDep) &&
+							  cBnd == expectedAfterQ3Bnd && is_win(cVal) && cDep == expectedAfterQ3Dep &&
+							  EngineTestAccess::verify_tt_move(tcEng, tcKeyC, sqG),
+						  std::string("R16-P1-01 ") + tc.name +
+							  " step 3: returning to Q d3 must NOT let normal DB record overwrite proven TT win on C");
+
+					// 4) Final warm-TT P depth 1: D returns 0 first, B hits proven TT win in qsearch -> NEVER picks B!
+					tcEng.set_options("depth_limit", 1);
+					tcRes.clear();
+					tcEng.go(RULE_BOARD_SIZE, seqP);
+					tcEng.wait_for_search_finished();
+					check(!tcRes.empty() && (tcRes.front().pv.front() == sqD || tcRes.front().pv.front() == sqA) &&
+							  tcRes.front().pv.front() != sqB && tcRes.front().score == VALUE_DRAW &&
+							  EngineTestAccess::has_root_move(tcEng, sqB) &&
+							  !EngineTestAccess::root_move_is_blocked(tcEng, sqB),
+						  std::string("R16-P1-01 ") + tc.name +
+							  " step 4: final warm-TT P d1 must keep DRAW (D/A) and never promote refuted B (+72)");
+				}
 			}
 
 			// [T14-02] Independent discrimination tests for BOTH `!dbExtraChecked` pruning guards

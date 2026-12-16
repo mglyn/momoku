@@ -349,6 +349,7 @@ class RapfiAnalyst:
         workdir_resolved = Path(workdir).resolve()
         self._read_error: BaseException | None = None
         self._reader_closed = False
+        self._eof_seen = False
         self.p = subprocess.Popen(
             [str(exe_resolved), "--config", str(workdir_resolved / "config.toml")],
             cwd=workdir_resolved,
@@ -399,9 +400,16 @@ class RapfiAnalyst:
         raise RuntimeError("rapfi exited unexpectedly")
 
     def send(self, cmd: str) -> None:
+        if cmd != "END" and (getattr(self, "_read_error", None) is not None or getattr(self, "_eof_seen", False)):
+            self._raise_reader_closed()
         assert self.p.stdin is not None
-        self.p.stdin.write(cmd + "\n")
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(cmd + "\n")
+            self.p.stdin.flush()
+        except OSError:
+            if cmd != "END" and getattr(self, "_reader_closed", False):
+                self._raise_reader_closed()
+            raise
 
     def _until(self, pred, timeout: float = 900.0) -> list[str]:
         out, deadline = [], time.monotonic() + timeout
@@ -421,6 +429,7 @@ class RapfiAnalyst:
                 # Persist EOF/failure state and re-post sentinel so any subsequent consumer
                 # reusing this instance fails immediately instead of waiting for timeout.
                 self._reader_closed = True
+                self._eof_seen = True
                 self.lines.put(None)
                 self._raise_reader_closed()
             upper = ln.upper()
@@ -440,6 +449,8 @@ class RapfiAnalyst:
         self.send("DONE")
 
     def analyze(self, moves: Moves, nodes: int, block: Moves | None = None, _recurse: int = 0) -> dict[str, Any] | None:
+        if getattr(self, "_reader_closed", False):
+            self._raise_reader_closed()
         self.send("YXHASHCLEAR")
         self.send(f"INFO max_node {nodes}")
         self.send("YXBLOCKRESET")
