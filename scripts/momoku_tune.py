@@ -30,6 +30,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -3182,149 +3183,187 @@ def cmd_match(args: argparse.Namespace) -> int:
                 opts[raw_key] = str(asset)
                 side_asset_meta[f"{side}_{option}"] = str(asset)
                 side_asset_meta[f"{side}_{option}_sha256"] = sha256_file(asset)
-    if mode == "clock":
-        probe_clock_support(base_bin, base_opts)
-        if cand_bin != base_bin or cand_opts != base_opts:
-            probe_clock_support(cand_bin, cand_opts)
-
-    out_dir = Path(args.output).resolve() if args.output else None
-    meta: dict[str, Any] = {
-        "schema": "momoku-sprt-match-v3",
-        "git_rev": git_rev_short(),
-        "preset": args.preset,
-        "rule": rule,
-        "mode": mode,
-        "nodes": nodes_budget,
-        "movetime": movetime_ms,
-        "tc": tc_nominal if mode == "clock" else None,
-        "tc_ms": list(tc_ms) if tc_ms else None,
-        "tc_scale": round(tc_scale, 4),
-        "reference_nps": reference_nps if mode == "clock" else None,
-        "nps_probe": nps_probe,
-        "draw_adjudication": draw_adj,
-        "hash_mb": args.hash_mb,
-        "elo0": elo0,
-        "elo1": elo1,
-        "alpha": alpha,
-        "beta": beta,
-        "seed": args.seed,
-        "min_pairs": args.min_pairs,
-        "planned_pairs": len(openings),
-        "workers": args.workers,
-        "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
-        "host": platform.node(),
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "base": str(base_bin),
-        "base_sha256": sha256_file(base_bin),
-        "cand": str(cand_bin),
-        "cand_sha256": sha256_file(cand_bin),
-        "nnue": str(nnue) if (nnue and use_nnue) else None,
-        "nnue_sha256": sha256_file(nnue) if (nnue and use_nnue) else None,
-        **(
-            {
-                "nnue_black": str(nnue_black),
-                "nnue_white": str(nnue_white),
-                "nnue_black_sha256": sha256_file(nnue_black),
-                "nnue_white_sha256": sha256_file(nnue_white),
-            }
-            if (use_nnue and nnue_black and nnue_white)
-            else {}
-        ),
-        "openings": str(openings_path),
-        "openings_sha256": sha256_file(openings_path),
-        "base_options": base_opts,
-        "cand_options": cand_opts,
-    }
-
-    if args.preset == "simplify" and mode == "movetime":
-        meta["base_supports_game_clock"] = supports_game_clock(base_bin, base_opts)
-
-    for side, binary in (("base", base_bin), ("cand", cand_bin)):
-        for name in ("libmomoku_rapfi.so", "libmomoku_rapfi.dylib", "momoku_rapfi.dll", "libmomoku_rapfi.dll"):
-            bridge = binary.parent / name
-            if bridge.is_file():
-                meta[f"{side}_bridge"] = str(bridge)
-                meta[f"{side}_bridge_sha256"] = sha256_file(bridge)
-                break
-
-    meta.update(side_asset_meta)
-
-    games_log = None
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        if any((out_dir / name).exists() for name in ("games.jsonl", "report.json", "unscored.jsonl")):
-            raise FileExistsError(f"existing match evidence in {out_dir}; choose a new output directory")
-        with (out_dir / "match_meta.json").open("x", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
-        games_log = (out_dir / "games.jsonl").open("x", encoding="utf-8")
-
-    pentanomial = [0, 0, 0, 0, 0]
-    wins = draws = losses = forfeits = unscored = 0
-    errors: list[str] = []
-    stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
-    t_start = time.monotonic()
-    print(f"[match:{args.preset}:{rule}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
-    anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=tc_ms)
-    renderer = None
-    last_render = -math.inf
-    pending = deque()
-    next_idx = 0
-    stopped = False
+    run_base_opts = dict(base_opts)
+    run_cand_opts = dict(cand_opts)
+    staged_db_copies: list[tuple[str, Path, str]] = []
+    staging_stack = ExitStack()
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            while pending or (not stopped and next_idx < len(openings)):
-                while not stopped and len(pending) < args.workers and next_idx < len(openings):
-                    future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
-                                         base_opts, cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms,
-                                         draw_adj, rule)
-                    pending.append((next_idx, future))
-                    next_idx += 1
-                idx, future = pending.popleft()
-                if stopped and future.cancel():
-                    continue
-                try:
-                    pair = future.result()
-                except Exception as exc:
-                    errors.append(f"pair {idx}: {type(exc).__name__}: {exc}")
-                    stopped = True
-                    continue
-                flags = sum(pair[k]["end"] == "time_forfeit" for k in ("game_cand_black", "game_cand_white"))
-                if stopped:
-                    unscored += 1
-                    if flags:
-                        errors.append(f"unscored pair {idx}: {flags} time forfeit(s)")
-                    if out_dir:
-                        with (out_dir / "unscored.jsonl").open("a", encoding="utf-8") as f:
-                            f.write(json.dumps(pair, separators=(",", ":")) + "\n")
-                    continue
-                forfeits += flags
-                pentanomial[pair["pair_bin"]] += 1
-                wins += pair["cand_wins"]
-                draws += pair["draws"]
-                losses += pair["cand_losses"]
-                stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
-                pair["seq"] = stats.pairs
-                pair["elapsed_s"] = round(time.monotonic() - t_start, 2)
-                pair_anoms = anomaly_tracker.add_pair(pair)
-                if games_log:
-                    games_log.write(json.dumps(pair, separators=(",", ":")) + "\n")
-                    games_log.flush()
-                print(f"  pairs={stats.pairs}/{len(openings)} W/D/L={wins}/{draws}/{losses} "
-                      f"Elo={stats.elo:+.2f}±{stats.elo_err95:.2f} LLR={stats.llr:+.3f}", flush=True)
-                for ev in pair_anoms:
-                    if ev["severity"] == "high":
-                        print(f"    ! {format_anomaly_event(ev)}", flush=True)
-                if out_dir and getattr(args, "live_report", False) and time.monotonic() - last_render >= 5:
-                    if renderer is None or renderer.poll() is not None:
-                        renderer = subprocess.Popen([sys.executable, __file__, "render-report", "--dir", str(out_dir)],
-                                                    stdout=subprocess.DEVNULL)
-                        last_render = time.monotonic()
-                stopped = flags > 0 or (stats.status != "running" and stats.pairs >= args.min_pairs)
+        staged_db_dir: Path | None = None
+        for side, run_opts in (("base", run_base_opts), ("cand", run_cand_opts)):
+            for raw_key in list(run_opts.keys()):
+                if str(raw_key).strip().lower() == "databasefile" and not _is_asset_option_unset(
+                    "DatabaseFile", run_opts[raw_key]
+                ):
+                    if staged_db_dir is None:
+                        staged_db_dir = Path(
+                            staging_stack.enter_context(tempfile.TemporaryDirectory(prefix="momoku_match_db_"))
+                        )
+                    src_db = Path(str(run_opts[raw_key]))
+                    expected_sha = side_asset_meta[f"{side}_DatabaseFile_sha256"]
+                    staged_path = staged_db_dir / f"{side}_database.db"
+                    shutil.copyfile(src_db, staged_path)
+                    staged_sha = sha256_file(staged_path)
+                    if staged_sha != expected_sha:
+                        raise SystemExit(
+                            f"--{side}-opt DatabaseFile changed while staging verified match copy: {src_db}"
+                        )
+                    run_opts[raw_key] = str(staged_path)
+                    staged_db_copies.append((f"{side}_DatabaseFile", staged_path, expected_sha))
+
+        if mode == "clock":
+            probe_clock_support(base_bin, run_base_opts)
+            if cand_bin != base_bin or run_cand_opts != run_base_opts:
+                probe_clock_support(cand_bin, run_cand_opts)
+
+        out_dir = Path(args.output).resolve() if args.output else None
+        meta: dict[str, Any] = {
+            "schema": "momoku-sprt-match-v3",
+            "git_rev": git_rev_short(),
+            "preset": args.preset,
+            "rule": rule,
+            "mode": mode,
+            "nodes": nodes_budget,
+            "movetime": movetime_ms,
+            "tc": tc_nominal if mode == "clock" else None,
+            "tc_ms": list(tc_ms) if tc_ms else None,
+            "tc_scale": round(tc_scale, 4),
+            "reference_nps": reference_nps if mode == "clock" else None,
+            "nps_probe": nps_probe,
+            "draw_adjudication": draw_adj,
+            "hash_mb": args.hash_mb,
+            "elo0": elo0,
+            "elo1": elo1,
+            "alpha": alpha,
+            "beta": beta,
+            "seed": args.seed,
+            "min_pairs": args.min_pairs,
+            "planned_pairs": len(openings),
+            "workers": args.workers,
+            "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+            "host": platform.node(),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "base": str(base_bin),
+            "base_sha256": sha256_file(base_bin),
+            "cand": str(cand_bin),
+            "cand_sha256": sha256_file(cand_bin),
+            "nnue": str(nnue) if (nnue and use_nnue) else None,
+            "nnue_sha256": sha256_file(nnue) if (nnue and use_nnue) else None,
+            **(
+                {
+                    "nnue_black": str(nnue_black),
+                    "nnue_white": str(nnue_white),
+                    "nnue_black_sha256": sha256_file(nnue_black),
+                    "nnue_white_sha256": sha256_file(nnue_white),
+                }
+                if (use_nnue and nnue_black and nnue_white)
+                else {}
+            ),
+            "openings": str(openings_path),
+            "openings_sha256": sha256_file(openings_path),
+            "base_options": base_opts,
+            "cand_options": cand_opts,
+        }
+
+        if args.preset == "simplify" and mode == "movetime":
+            meta["base_supports_game_clock"] = supports_game_clock(base_bin, run_base_opts)
+
+        for side, binary in (("base", base_bin), ("cand", cand_bin)):
+            for name in ("libmomoku_rapfi.so", "libmomoku_rapfi.dylib", "momoku_rapfi.dll", "libmomoku_rapfi.dll"):
+                bridge = binary.parent / name
+                if bridge.is_file():
+                    meta[f"{side}_bridge"] = str(bridge)
+                    meta[f"{side}_bridge_sha256"] = sha256_file(bridge)
+                    break
+
+        meta.update(side_asset_meta)
+
+        games_log = None
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if any((out_dir / name).exists() for name in ("games.jsonl", "report.json", "unscored.jsonl")):
+                raise FileExistsError(f"existing match evidence in {out_dir}; choose a new output directory")
+            with (out_dir / "match_meta.json").open("x", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2)
+            games_log = (out_dir / "games.jsonl").open("x", encoding="utf-8")
+
+        pentanomial = [0, 0, 0, 0, 0]
+        wins = draws = losses = forfeits = unscored = 0
+        errors: list[str] = []
+        stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
+        t_start = time.monotonic()
+        print(f"[match:{args.preset}:{rule}] {budget_label(meta)}, {len(openings)} scheduled pairs, workers={args.workers}", flush=True)
+        anomaly_tracker = MatchAnomalyTracker(cand_label="cand", base_label="base", tc_ms=tc_ms)
+        renderer = None
+        last_render = -math.inf
+        pending = deque()
+        next_idx = 0
+        stopped = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+                while pending or (not stopped and next_idx < len(openings)):
+                    while not stopped and len(pending) < args.workers and next_idx < len(openings):
+                        future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
+                                             run_base_opts, run_cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms,
+                                             draw_adj, rule)
+                        pending.append((next_idx, future))
+                        next_idx += 1
+                    idx, future = pending.popleft()
+                    if stopped and future.cancel():
+                        continue
+                    try:
+                        pair = future.result()
+                    except Exception as exc:
+                        errors.append(f"pair {idx}: {type(exc).__name__}: {exc}")
+                        stopped = True
+                        continue
+                    flags = sum(pair[k]["end"] == "time_forfeit" for k in ("game_cand_black", "game_cand_white"))
+                    if stopped:
+                        unscored += 1
+                        if flags:
+                            errors.append(f"unscored pair {idx}: {flags} time forfeit(s)")
+                        if out_dir:
+                            with (out_dir / "unscored.jsonl").open("a", encoding="utf-8") as f:
+                                f.write(json.dumps(pair, separators=(",", ":")) + "\n")
+                        continue
+                    forfeits += flags
+                    pentanomial[pair["pair_bin"]] += 1
+                    wins += pair["cand_wins"]
+                    draws += pair["draws"]
+                    losses += pair["cand_losses"]
+                    stats = compute_pentanomial_sprt(pentanomial, wins, draws, losses, elo0, elo1, alpha, beta)
+                    pair["seq"] = stats.pairs
+                    pair["elapsed_s"] = round(time.monotonic() - t_start, 2)
+                    pair_anoms = anomaly_tracker.add_pair(pair)
+                    if games_log:
+                        games_log.write(json.dumps(pair, separators=(",", ":")) + "\n")
+                        games_log.flush()
+                    print(f"  pairs={stats.pairs}/{len(openings)} W/D/L={wins}/{draws}/{losses} "
+                          f"Elo={stats.elo:+.2f}±{stats.elo_err95:.2f} LLR={stats.llr:+.3f}", flush=True)
+                    for ev in pair_anoms:
+                        if ev["severity"] == "high":
+                            print(f"    ! {format_anomaly_event(ev)}", flush=True)
+                    if out_dir and getattr(args, "live_report", False) and time.monotonic() - last_render >= 5:
+                        if renderer is None or renderer.poll() is not None:
+                            renderer = subprocess.Popen([sys.executable, __file__, "render-report", "--dir", str(out_dir)],
+                                                        stdout=subprocess.DEVNULL)
+                            last_render = time.monotonic()
+                    stopped = flags > 0 or (stats.status != "running" and stats.pairs >= args.min_pairs)
+        finally:
+            if games_log:
+                games_log.close()
+            if renderer is not None:
+                renderer.wait()  # prevent a stale live snapshot replacing the final report
+
+        for asset_key, staged_path, expected_sha in staged_db_copies:
+            try:
+                if not staged_path.is_file():
+                    errors.append(f"{asset_key} staged copy missing after match: {staged_path}")
+                elif sha256_file(staged_path) != expected_sha:
+                    errors.append(f"{asset_key} staged copy modified during match: {staged_path}")
+            except OSError as exc:
+                errors.append(f"{asset_key} staged copy unreadable after match ({exc}): {staged_path}")
     finally:
-        if games_log:
-            games_log.close()
-        if renderer is not None:
-            renderer.wait()  # prevent a stale live snapshot replacing the final report
+        staging_stack.close()
 
     for asset_key, asset_str in side_asset_meta.items():
         if asset_key.endswith("_sha256"):
@@ -3799,7 +3838,7 @@ def audit_match_dir(
             if not meta.get(asset_key) or not _is_valid_sha256(meta.get(asset_sha_key)):
                 if asset_sha_key not in missing_identity:
                     missing_identity.append(asset_sha_key)
-    present, missing, mismatched = [], [], []
+    present, missing, mismatched, unreadable = [], [], [], []
     verified_keys: set[str] = set()
     for key, sha_key in hashed:
         if not meta.get(key) and not meta.get(sha_key):
@@ -3813,17 +3852,27 @@ def audit_match_dir(
             continue
         path = Path(meta[key])
         try:
-            if not path.exists():
-                missing.append(key)
-            elif sha256_file(path) != meta[sha_key]:
-                mismatched.append(key)
-            else:
-                present.append(key)
-                verified_keys.add(key)
-        except OSError:
+            exists = path.exists()
+        except OSError as exc:
+            unreadable.append(f"{key} ({exc})")
+            continue
+        if not exists:
             missing.append(key)
+            continue
+        try:
+            actual_sha = sha256_file(path)
+        except OSError as exc:
+            unreadable.append(f"{key} ({exc})")
+            continue
+        if actual_sha != meta[sha_key]:
+            mismatched.append(key)
+        else:
+            present.append(key)
+            verified_keys.add(key)
     if missing_identity:
         add("artifact_hashes", "fail", f"missing or invalid sha256 identity: {', '.join(missing_identity)}")
+    elif unreadable:
+        add("artifact_hashes", "fail", f"failed to read recorded files: {', '.join(unreadable)}")
     elif mismatched:
         add("artifact_hashes", "fail", f"files changed since the match: {', '.join(mismatched)}")
     elif present:
@@ -3836,21 +3885,48 @@ def audit_match_dir(
     schedule: list[dict[str, Any]] | None = None
     schedule_errors: list[str] = []
     if expected_book is not None:
-        if not expected_book.is_file():
-            schedule_errors.append(f"expected opening book unavailable: {expected_book}")
+        try:
+            if not expected_book.is_file():
+                schedule_errors.append(f"expected opening book unavailable: {expected_book}")
+                book_path = None
+            elif sha256_file(expected_book) != meta.get("openings_sha256"):
+                schedule_errors.append(f"openings_sha256 does not match expected book {expected_book.name}")
+                book_path = None
+            else:
+                book_path = expected_book
+        except OSError as exc:
+            schedule_errors.append(f"failed to read expected opening book {expected_book}: {exc}")
             book_path = None
-        elif sha256_file(expected_book) != meta.get("openings_sha256"):
-            schedule_errors.append(f"openings_sha256 does not match expected book {expected_book.name}")
+    else:
+        try:
+            book_missing = not book_path or not book_path.exists()
+        except OSError as exc:
+            schedule_errors.append(f"failed to inspect opening book {book_path}: {exc}")
             book_path = None
-        else:
-            book_path = expected_book
-    elif (not book_path or not book_path.exists()) and meta.get("openings_sha256"):
-        for public in _all_public_opening_books():
-            if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
-                book_path = public
-                break
-    if book_path and book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256"):
-        book_data = json.loads(book_path.read_text(encoding="utf-8"))
+            book_missing = False
+        if book_missing and meta.get("openings_sha256"):
+            for public in _all_public_opening_books():
+                try:
+                    if public.is_file() and sha256_file(public) == meta.get("openings_sha256"):
+                        book_path = public
+                        break
+                except OSError:
+                    continue
+    book_verified = False
+    if book_path is not None:
+        try:
+            book_verified = book_path.exists() and sha256_file(book_path) == meta.get("openings_sha256")
+        except OSError as exc:
+            schedule_errors.append(f"failed to read opening book {book_path}: {exc}")
+    if book_verified and book_path is not None:
+        try:
+            book_data = json.loads(book_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            schedule_errors.append(f"failed to parse opening book {book_path}: {exc}")
+            book_data = None
+    else:
+        book_data = None
+    if book_data is not None:
         raw_book_rule = book_data.get("rule")
         if raw_book_rule is None:
             if expected_book is not None and match_rule != "freestyle":

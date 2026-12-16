@@ -273,6 +273,7 @@ class YXDBStorage {
 	std::map<DBKey, DBRecord> recordsMap;
 
 	void update_max_stones(Rule rule, uint16_t keyStones);
+	std::map<DBKey, DBRecord>::const_iterator find_canonical_locked(const DBKey& key) const;
 	bool load_stream(std::istream& is, bool ignoreCorrupted, std::string& error);
 	bool save_stream(std::ostream& os, std::string& error) const;
 

@@ -284,6 +284,7 @@ class Worker {
 	friend class ThreadPool;
 	friend class SearchManager;
 	friend class EngineTestAccess;
+	friend void reconcile_blocked_root_moves(const std::vector<Worker*>& workers);
 
   public:
 	Worker(SharedState&, std::unique_ptr<ISearchManager>, size_t);
@@ -357,5 +358,7 @@ struct CompletedBestRootState {
 
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,
 								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth);
+
+void reconcile_blocked_root_moves(const std::vector<Worker*>& workers);
 
 #endif

@@ -22,6 +22,7 @@
 #include "search_params.h"
 
 #include <algorithm>
+#include <optional>
 
 namespace {
 constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
@@ -35,6 +36,49 @@ constexpr size_t MAX_THREADS = 128;
 
 size_t normalized_hash_bytes(size_t bytes) {
 	return std::max(bytes, MIN_HASH_BYTES);
+}
+
+bool build_db_position(int gameSize, Rule rule, const std::vector<Square>& seq, std::optional<Position>& outPos,
+					   std::string* error = nullptr) {
+	if (gameSize != RULE_BOARD_SIZE) {
+		if (error)
+			*error = "unsupported board size " + std::to_string(gameSize) + " (expected " +
+					 std::to_string(RULE_BOARD_SIZE) + ")";
+		return false;
+	}
+	if (seq.size() > static_cast<size_t>(RULE_BOARD_SIZE * RULE_BOARD_SIZE)) {
+		if (error)
+			*error = "move sequence length " + std::to_string(seq.size()) + " exceeds board capacity";
+		return false;
+	}
+	outPos.emplace(gameSize, false, rule);
+	Position& pos = *outPos;
+	for (size_t i = 0; i < seq.size(); ++i) {
+		const Square sq = seq[i];
+		if (sq._sq < 0 || sq._sq >= BOARD_SIZE || sq == Square::NONE) {
+			if (error)
+				*error = "move " + std::to_string(i + 1) + " is not a valid board square";
+			outPos.reset();
+			return false;
+		}
+		const int x = sq.x();
+		const int y = sq.y();
+		if (x < 0 || x >= gameSize || y < 0 || y >= gameSize || pos.notin(sq)) {
+			if (error)
+				*error = "move " + std::to_string(i + 1) + " is out of board bounds";
+			outPos.reset();
+			return false;
+		}
+		if (pos[sq] != Empty) {
+			if (error)
+				*error = "move " + std::to_string(i + 1) + " (" + std::to_string(x) + "," + std::to_string(y) +
+						 ") duplicates an occupied square";
+			outPos.reset();
+			return false;
+		}
+		pos.make_move(sq);
+	}
+	return true;
 }
 } // namespace
 
@@ -308,10 +352,10 @@ const Database::YXDBStorage* Engine::get_database() const {
 bool Engine::db_query(int gameSize, const std::vector<Square>& seq, Database::DBRecord& out) const {
 	if (!database)
 		return false;
-	Position pos(gameSize, false, rule_);
-	for (Square sq : seq)
-		pos.make_move(sq);
-	const Database::DBKey key = Database::construct_key(pos);
+	std::optional<Position> pos;
+	if (!build_db_position(gameSize, rule_, seq, pos))
+		return false;
+	const Database::DBKey key = Database::construct_key(*pos);
 	return database->get(key, out, Database::RECORD_MASK_ALL);
 }
 
@@ -320,16 +364,16 @@ std::vector<std::pair<Square, Database::DBRecord>> Engine::db_query_children(int
 	std::vector<std::pair<Square, Database::DBRecord>> out;
 	if (!database)
 		return out;
-	Position pos(gameSize, false, rule_);
-	for (Square sq : seq)
-		pos.make_move(sq);
-	if (pos.cntMove() + 1 > static_cast<int>(database->max_stones(Database::from_rule(rule_))))
+	std::optional<Position> pos;
+	if (!build_db_position(gameSize, rule_, seq, pos))
 		return out;
-	const Database::DBKey rawParent = Database::construct_raw_key(pos);
+	if (pos->cntMove() + 1 > static_cast<int>(database->max_stones(Database::from_rule(rule_))))
+		return out;
+	const Database::DBKey rawParent = Database::construct_raw_key(*pos);
 	for (int x = 0; x < gameSize; ++x) {
 		for (int y = 0; y < gameSize; ++y) {
 			const Square sq(x, y);
-			if (pos[sq] != Empty)
+			if ((*pos)[sq] != Empty)
 				continue;
 			const Database::DBKey childKey = Database::construct_child_key(rawParent, sq);
 			Database::DBRecord rec;
@@ -350,10 +394,10 @@ bool Engine::db_put(int gameSize, const std::vector<Square>& seq, const Database
 		error = "database comment exceeds maximum " + std::to_string(Database::DB_MAX_TEXT_BYTES) + " bytes";
 		return false;
 	}
-	Position pos(gameSize, false, rule_);
-	for (Square sq : seq)
-		pos.make_move(sq);
-	const Database::DBKey key = Database::construct_key(pos);
+	std::optional<Position> pos;
+	if (!build_db_position(gameSize, rule_, seq, pos, &error))
+		return false;
+	const Database::DBKey key = Database::construct_key(*pos);
 	database->set(key, rec, Database::RECORD_MASK_ALL);
 	// Invalidate TT once after any search, coalescing consecutive batch dbput edits.
 	if (ttDirtyForDb_) {
@@ -370,10 +414,10 @@ bool Engine::db_del(int gameSize, const std::vector<Square>& seq, bool& existed,
 		error = "no database loaded";
 		return false;
 	}
-	Position pos(gameSize, false, rule_);
-	for (Square sq : seq)
-		pos.make_move(sq);
-	const Database::DBKey key = Database::construct_key(pos);
+	std::optional<Position> pos;
+	if (!build_db_position(gameSize, rule_, seq, pos, &error))
+		return false;
+	const Database::DBKey key = Database::construct_key(*pos);
 	existed = database->del(key);
 	if (existed && ttDirtyForDb_) {
 		tt.clear();
