@@ -1925,6 +1925,61 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(vanish_rep["sprt"]["status"], "INVALID")
             self.assertTrue(any("cand_DatabaseFile" in e for e in vanish_rep["run_errors"]), vanish_rep["run_errors"])
 
+            # [R4-P2-02] UciEngine.configure must immediately reject a missing DatabaseFile (even if restored later).
+            fake_eng = mt.UciEngine.__new__(mt.UciEngine)
+            fake_eng.send = lambda _cmd: None
+            fake_eng.wait = lambda _prefix, allow_info_string=False: []
+            with self.assertRaises(FileNotFoundError):
+                fake_eng.configure({"Threads": 1, "Hash": 16, "DatabaseFile": str(td_path / "transient_missing.db")})
+
+            # [R4-P3-02] Post-match sha256 OSError during asset recheck must still emit INVALID report.json & audit.json.
+            oserr_db = td_path / "oserr.db"
+            oserr_db.write_bytes(b"fake-db-oserr")
+            oserr_out = td_path / "oserr_match"
+            oserr_args = argparse.Namespace(**{**vars(match_args), "cand_opt": [f"DatabaseFile={oserr_db}"], "output": str(oserr_out)})
+            orig_sha256 = mt.sha256_file
+            sha_calls = {"n": 0}
+
+            def flaky_sha256(p: Path) -> str:
+                if Path(p).resolve() == oserr_db.resolve():
+                    sha_calls["n"] += 1
+                    if sha_calls["n"] >= 2:
+                        raise FileNotFoundError("gone on open")
+                return orig_sha256(p)
+
+            def ok_play_pair(*_args, **_kwargs):
+                game_rec = {
+                    "winner": "black",
+                    "end": "five",
+                    "plies": 9,
+                    "opening_plies": 2,
+                    "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "8,11", "7,11"],
+                    "search": [{"depth": 1, "seldepth": 1, "nodes": 10, "score": 0, "ms": 1.0}] * 7,
+                }
+                return {
+                    "pair_idx": 0,
+                    "opening_id": "op0",
+                    "opening_moves": ["7,7", "8,8"],
+                    "game_cand_black": game_rec,
+                    "game_cand_white": game_rec,
+                    "cand_wins": 1,
+                    "draws": 0,
+                    "cand_losses": 1,
+                    "pair_bin": 2,
+                }
+
+            with (
+                patch.object(mt, "play_opening_pair", side_effect=ok_play_pair),
+                patch.object(mt, "sha256_file", side_effect=flaky_sha256),
+            ):
+                rc_oserr = mt.cmd_match(oserr_args)
+            self.assertNotEqual(rc_oserr, 0)
+            self.assertTrue((oserr_out / "report.json").is_file())
+            self.assertTrue((oserr_out / "audit.json").is_file())
+            oserr_rep = json.loads((oserr_out / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(oserr_rep["sprt"]["status"], "INVALID")
+            self.assertTrue(any("unreadable after match" in e for e in oserr_rep["run_errors"]), oserr_rep["run_errors"])
+
         # [R2-P1-01] Legacy SQLite cluster jobs with Database* options must be invalidated on startup,
         # blocked from dispatch, and rejected on result submission (SPRT + tournament).
         with tempfile.TemporaryDirectory() as td:
@@ -2114,7 +2169,7 @@ class TestMomokuTune(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bfdb.verify_momoku_db_build_receipt(bad_stdout, tmp_p, 2, compress=True)
 
-        # [R3-P3-01] derive_empty_board() lifts mate distance & depth identically to RapfiAnalyst forced-reply lift.
+        # [R3-P3-01 & R4-P3-03] derive_empty_board() lifts mate & draw cleanly and skips non-evaluation labels.
         mate_center = {
             str(bfdb.pos_key([(7, 7)])): {
                 "moves": [(7, 7)],
@@ -2131,6 +2186,25 @@ class TestMomokuTune(unittest.TestCase):
             (derived_empty["label"], derived_empty["value"], derived_empty["depth"], derived_empty["bound"]),
             ("l", 29989, 13, "exact"),
         )
+        self.assertEqual(
+            bfdb.lift_child_eval({"label": "d", "value": 0, "depth": 12, "bound": "exact"}),
+            ("d", 0, 13, "exact"),
+        )
+        for non_eval in ("null", "x", "!"):
+            with self.assertRaises(ValueError):
+                bfdb.lift_child_eval({"label": non_eval, "value": 0, "depth": 12, "bound": "none"})
+            skip_map = {
+                str(bfdb.pos_key([(7, 7)])): {
+                    "moves": [(7, 7)],
+                    "label": non_eval,
+                    "value": 0,
+                    "depth": 0,
+                    "bound": "none",
+                    "nodes": 0,
+                }
+            }
+            bfdb.derive_empty_board(skip_map)
+            self.assertNotIn(str(bfdb.pos_key([])), skip_map)
 
         # [R2-P2-03] atomic_write_json writes cleanly using unique temp file and leaves no .tmp artifacts behind.
         with tempfile.TemporaryDirectory() as td:

@@ -105,6 +105,13 @@ if (WIN32)
     )
 endif()
 
+# Legacy GBK/CP936 YXDB comment transcoding uses iconv on non-Windows native targets
+# (built into glibc on Linux, separate libiconv on macOS/BSD).
+if(NOT WIN32 AND NOT EMSCRIPTEN)
+    find_package(Iconv REQUIRED)
+    target_link_libraries(momoku_core PRIVATE Iconv::Iconv)
+endif()
+
 # ---- UCI-like Gomoku protocol engine ----
 if(NOT EMSCRIPTEN)
     add_executable(momoku

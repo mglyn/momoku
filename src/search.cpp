@@ -239,6 +239,10 @@ bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedS
 		}
 		auto it = std::find_if(rootMoves.begin(), rootMoves.end(),
 							   [pv = lastBest.pv[0]](const auto& rm) { return rm == pv; });
+		if (it != rootMoves.end() && it->dbBlocked) {
+			// Never roll back to a candidate now known to be recursively blocked by DB.
+			return false;
+		}
 		if (it != rootMoves.end())
 			std::rotate(rootMoves.begin(), it, it + 1);
 		rootMoves[0].pv = lastBest.pv;
@@ -803,6 +807,54 @@ void Worker::start_searching() {
 	// Wait until all threads have finished
 	threads.wait_for_search_finished();
 
+	// Propagate any recursively DB-blocked root candidate discovered by any worker thread across
+	// all threads so neither get_best_thread(), dbWinMove promotion, nor final bestmove can ever
+	// select a blocked candidate when an unblocked alternative exists.
+	const Square preFilterMainBest =
+		(!rootMoves.empty() && !rootMoves[0].pv.empty()) ? rootMoves[0].pv[0] : Square::NONE;
+	if (dbClient.attached()) {
+		std::vector<Square> blockedRoots;
+		for (const auto& th : threads) {
+			for (const RootMove& rm : th->worker->rootMoves) {
+				if (rm.dbBlocked && !rm.pv.empty() &&
+					std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) == blockedRoots.end())
+					blockedRoots.push_back(rm.pv[0]);
+			}
+		}
+		if (!blockedRoots.empty()) {
+			for (auto& th : threads) {
+				auto& rms = th->worker->rootMoves;
+				for (RootMove& rm : rms) {
+					if (!rm.pv.empty() &&
+						std::find(blockedRoots.begin(), blockedRoots.end(), rm.pv[0]) != blockedRoots.end())
+						rm.dbBlocked = true;
+				}
+				const bool hasUnblocked =
+					std::any_of(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; });
+				if (hasUnblocked) {
+					for (RootMove& rm : rms) {
+						if (rm.dbBlocked) {
+							rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
+							rm.scoreLowerbound = rm.scoreUpperbound = false;
+							if (!rm.pv.empty())
+								rm.pv.resize(1);
+						}
+					}
+					std::stable_sort(rms.begin(), rms.end());
+					const size_t unblockedCnt = static_cast<size_t>(
+						std::count_if(rms.begin(), rms.end(), [](const RootMove& rm) { return !rm.dbBlocked; }));
+					if (th->worker->activeMultiPV > unblockedCnt)
+						th->worker->activeMultiPV = unblockedCnt;
+				} else if (!rms.empty() && rms[0].score == -VALUE_INFINITE) {
+					rms[0].score = rms[0].uciScore = rms[0].averageScore = VALUE_DRAW;
+					rms[0].scoreLowerbound = rms[0].scoreUpperbound = false;
+					if (!rms[0].pv.empty())
+						rms[0].pv.resize(1);
+				}
+			}
+		}
+	}
+
 	Worker* bestThread = this;
 
 	if (int(options["MultiPV"]) == 1 && rootMoves[0].pv[0] != Square::NONE &&
@@ -841,6 +893,9 @@ void Worker::start_searching() {
 		}
 	}
 
+	const bool demotedBlockedBest =
+		bestThread == this && !rootMoves.empty() && !rootMoves[0].pv.empty() && rootMoves[0].pv[0] != preFilterMainBest;
+
 	const bool hasScoredRootMove =
 		bestThread->rootMoves[0].pv[0] != Square::NONE && bestThread->rootMoves[0].score != -VALUE_INFINITE;
 	if (hasScoredRootMove) {
@@ -860,7 +915,7 @@ void Worker::start_searching() {
 	// Send again PV info if we have a new best thread, promoted a DB winning move, or rolled back
 	// an incomplete iteration's unproven loss to the last completed depth (republish only
 	// the restored primary PV line so untouched completed MultiPV lines keep their depth).
-	if (bestThread != this || promotedDbWin)
+	if (bestThread != this || promotedDbWin || demotedBlockedBest)
 		main_manager()->pv(*bestThread, threads, tt,
 						   std::max<Depth>(1, bestThread->completedDepth.load(std::memory_order_relaxed)));
 	else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
@@ -1607,6 +1662,7 @@ moves_loop:
 	int moveCount = 0;
 	int unblockedMoveCount = 0;
 	int nonMatedCount = 0;
+	bool skippedBlockedRootMove = false;
 	const bool singleThread = threads.size() == 1;
 	if (rootNode)
 		thisThread->iterSingularRoot = false;
@@ -1644,10 +1700,19 @@ moves_loop:
 			continue;
 
 		// At root obey the "searchmoves" option and skip moves not listed in Root Move List.
-		// In MultiPV mode we also skip PV moves that have been already searched.
-		if (rootNode && !std::count(thisThread->rootMoves.begin() + thisThread->pvIdx,
-									thisThread->rootMoves.begin() + thisThread->pvLast, move))
-			continue;
+		// In MultiPV mode we also skip PV moves that have been already searched, as well as
+		// any root move already proven recursively DB-blocked in an earlier iteration of this search.
+		if (rootNode) {
+			const auto rmEnd = thisThread->rootMoves.begin() + thisThread->pvLast;
+			auto rmIt = std::find(thisThread->rootMoves.begin() + thisThread->pvIdx, rmEnd, move);
+			if (rmIt == rmEnd)
+				continue;
+			if (rmIt->dbBlocked) {
+				ss->set_db_block_skipped(true);
+				skippedBlockedRootMove = true;
+				continue;
+			}
+		}
 
 		moveCount++;
 
@@ -1700,12 +1765,18 @@ moves_loop:
 			if (threads.stop.load(std::memory_order_relaxed))
 				return VALUE_ZERO;
 
-			const SingularDecision decision = compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
-																		ss->ply < thisThread->rootDepth);
-			if (decision.multiCut)
-				return singularBeta;
-			if (decision.extension != 0)
-				newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
+			if (dbActive && value == -VALUE_BLOCKED) {
+				// All non-excluded alternatives were blocked by LABEL_BLOCKMOVE; do not treat
+				// the blocked sentinel (+32002) as a multi-cut high score.
+				ss->set_db_block_skipped(true);
+			} else {
+				const SingularDecision decision = compute_singular_decision(value, singularBeta, ttData.value, beta,
+																			PvNode, ss->ply < thisThread->rootDepth);
+				if (decision.multiCut)
+					return singularBeta;
+				if (decision.extension != 0)
+					newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
+			}
 		}
 
 		// Step 15. Make the move
@@ -1770,7 +1841,7 @@ moves_loop:
 				ss->set_db_block_skipped(true);
 				if (rootNode) {
 					RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
-					rm.score = rm.uciScore = -VALUE_INFINITE;
+					rm.score = rm.uciScore = rm.previousScore = -VALUE_INFINITE;
 					rm.scoreLowerbound = rm.scoreUpperbound = false;
 					rm.dbBlocked = true;
 					rm.pv.resize(1);
@@ -1788,7 +1859,6 @@ moves_loop:
 				++nonMatedCount;
 
 			RootMove& rm = *std::find(thisThread->rootMoves.begin(), thisThread->rootMoves.end(), move);
-			rm.dbBlocked = false;
 
 			rm.effort += nodes - nodeCount;
 
@@ -1869,7 +1939,7 @@ moves_loop:
 	// If every legal move at this node was blocked by LABEL_BLOCKMOVE, propagate
 	// the blocked sentinel upward (or synchronize VALUE_DRAW into RootMove[0] when all root
 	// moves are blocked) without writing fake mates or promoting a blocked 2nd+ MultiPV line.
-	if (dbActive && moveCount && bestValue == -VALUE_INFINITE) {
+	if (dbActive && (moveCount > 0 || skippedBlockedRootMove) && bestValue == -VALUE_INFINITE) {
 		if (rootNode && thisThread->pvIdx == 0) {
 			RootMove& rm = thisThread->rootMoves[0];
 			rm.score = rm.uciScore = rm.averageScore = VALUE_DRAW;

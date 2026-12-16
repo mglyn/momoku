@@ -999,8 +999,13 @@ def check_database_protocol(engine_path: str) -> None:
             send("position startpos")
             send("dbquery")
             empty_hit = receive(b"info string db hit ")
-            if b"label none" not in empty_hit:
-                raise AssertionError(f"bundled DB empty board must be label none: {empty_hit!r}")
+            if b"label none value 352 depth 30 bound exact" not in empty_hit:
+                raise AssertionError(f"bundled DB empty board must match lifted center eval (depth 30): {empty_hit!r}")
+            send("position startpos moves 7,7")
+            send("dbquery")
+            center_hit = receive(b"info string db hit ")
+            if b"label none value -352 depth 29 bound exact" not in center_hit:
+                raise AssertionError(f"bundled DB center (7,7) mismatch: {center_hit!r}")
             send("position startpos moves 2,11")
             send("dbquery")
             receive(b"info string db hit ")

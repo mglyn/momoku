@@ -82,23 +82,33 @@ def parse_rapfi_eval(token: str) -> tuple[str, int]:
     return "none", max(-29000, min(29000, val))
 
 
+EVAL_DB_LABELS = frozenset({"none", "w", "l", "d"})
+
+
 def invert_label(label: str) -> str:
     if label == "w":
         return "l"
     if label == "l":
         return "w"
+    if label == "d":
+        return "d"
     return "none"
 
 
 def lift_child_eval(child_rec: dict[str, Any]) -> tuple[str, int, int, str]:
-    """Lift a child position's (label, value, depth, bound) up one ply to its parent."""
-    label = invert_label(str(child_rec["label"]))
+    """Lift a child position's evaluated (label, value, depth, bound) up one ply to its parent."""
+    raw_label = str(child_rec["label"]).strip()
+    if raw_label not in EVAL_DB_LABELS:
+        raise ValueError(f"cannot lift non-evaluation DB label: {raw_label!r}")
+    label = invert_label(raw_label)
+    depth = max(1, int(child_rec["depth"]) + 1)
+    if label == "d":
+        return "d", 0, depth, "exact"
     value = -int(child_rec["value"])
     if label == "l" and value > 29500:
         value = max(29501, value - 1)
     elif label == "w" and value < -29500:
         value = min(-29501, value + 1)
-    depth = max(1, int(child_rec["depth"]) + 1)
     raw_bound = str(child_rec.get("bound", "exact"))
     bound = "upper" if raw_bound == "lower" else ("lower" if raw_bound == "upper" else raw_bound)
     return label, value, depth, bound
@@ -459,7 +469,7 @@ def valid_position(moves: Moves) -> bool:
 def derive_empty_board(eval_map: dict[str, dict[str, Any]]) -> None:
     center_key = str(pos_key([(7, 7)]))
     center = eval_map.get(center_key)
-    if center is None:
+    if center is None or str(center.get("label", "")).strip() not in EVAL_DB_LABELS:
         return
     label, value, depth, bound = lift_child_eval(center)
     eval_map[str(pos_key([]))] = {
