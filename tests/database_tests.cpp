@@ -43,6 +43,11 @@ class EngineTestAccess {
 		return engine.threads.main_thread()->worker->iterSingularRoot;
 	}
 
+	static bool has_root_move(const Engine& engine, Square sq) {
+		const auto& rms = engine.threads.main_thread()->worker->rootMoves;
+		return std::find(rms.begin(), rms.end(), sq) != rms.end();
+	}
+
 	static bool root_move_is_blocked(const Engine& engine, Square sq) {
 		const auto& rms = engine.threads.main_thread()->worker->rootMoves;
 		auto it = std::find(rms.begin(), rms.end(), sq);
@@ -110,6 +115,12 @@ class EngineTestAccess {
 
 	static Key last_root_pos_key(const Engine& engine) {
 		return engine.threads.main_thread()->worker->rootPos.key();
+	}
+
+	static Key last_root_child_key(const Engine& engine, Square childMove) {
+		Position pos = engine.threads.main_thread()->worker->rootPos;
+		pos.make_move(childMove);
+		return pos.key();
 	}
 
 	static Value run_node_probe(Engine& engine, NType nt, Position& pos, Depth depth, Value alpha, Value beta,
@@ -2042,13 +2053,278 @@ void test_pr45_review_regressions() {
 						dualEng.wait_for_search_finished();
 						check(!dualRes.empty() && dualRes.front().pv.front() == rotA &&
 								  dualRes.front().score == VALUE_DRAW &&
+								  EngineTestAccess::has_root_move(dualEng, rotB) &&
 								  !EngineTestAccess::root_move_is_blocked(dualEng, rotB),
 							  "R13-P1-01 (normalFirst=" + std::to_string(normalFirst) +
 								  ", mirror=" + std::to_string(mirror) + ", turns=" + std::to_string(turns) +
 								  "): dual non-local replies must discover G=LABEL_WIN past F without LMP/trivial "
-								  "pruning, select drawing A', and keep B' unblocked");
+								  "pruning, select drawing A', and keep B' present and unblocked");
 					}
 				}
+			}
+
+			// [R14-P1-01 & T14-01] Cross-iteration retention of a discovered non-local DB winning refutation:
+			// P = {(7,7), (8,8), (0,12)}, B = (9,8) (none/0/d0/none), A = (10,7) (draw/d6/exact),
+			// P+B wide replies = x, P+B+F(0,0) = draw, P+B+G(0,1) = LABEL_WIN(-29990, d6, exact).
+			// Because staticEval(P+B) = -72 (White sees +72 > 0), dropping the sound BOUND_LOWER refutation on P+B
+			// after depth=1 causes depth=2 qsearch to flip back from drawing A to refuted B!
+			{
+				const auto r14Path = dir / "r14_partial_lower_bound.db";
+				Engine r14Eng(16ULL * 1024ULL * 1024ULL);
+				std::vector<RootMove> r14Res;
+				std::vector<InfoFull> r14Pvs;
+				r14Eng.set_on_update_no_moves([](const InfoShort&) {});
+				r14Eng.set_on_update_full([&](const InfoFull& info) { r14Pvs.push_back(info); });
+				r14Eng.set_on_iter([](const InfoIteration&) {});
+				r14Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { r14Res = rms; });
+				std::string rErr;
+				check(r14Eng.load_database(r14Path, rErr), "load r14_partial_lower_bound.db failed: " + rErr);
+				check(r14Eng.set_options("DatabaseReadonly", 1), "set readonly=1 for R14-P1-01 failed");
+				check(r14Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R14-P1-01 failed");
+				check(r14Eng.set_options("IIRReduction", 0), "set IIRReduction=0 for R14-P1-01 failed");
+				r14Eng.set_options("timeout_turn", 0);
+
+				const std::vector<Square> baseP{Square(7, 7), Square(8, 8), Square(0, 12)};
+				const Square baseB(9, 8), baseA(10, 7), baseF(0, 0), baseG(0, 1);
+				std::vector<Square> pB = baseP, pA = baseP;
+				pB.push_back(baseB);
+				pA.push_back(baseA);
+				std::vector<Square> pBF = pB, pBG = pB;
+				pBF.push_back(baseF);
+				pBG.push_back(baseG);
+
+				Database::DBRecord unspecB{Database::LABEL_NONE, 0, 0, "r14-unspec-b"};
+				unspecB.set_depth_bound(0, BOUND_NONE);
+				Database::DBRecord drawRec6{Database::LABEL_DRAW, 0, 0, "r14-draw-6"};
+				drawRec6.set_depth_bound(6, BOUND_EXACT);
+				Database::DBRecord winRecG{Database::LABEL_WIN, -29990, 0, "r14-win-g"};
+				winRecG.set_depth_bound(6, BOUND_EXACT);
+
+				check(r14Eng.db_put(RULE_BOARD_SIZE, pB, unspecB, rErr), "R14-P1-01 put pB failed");
+				check(r14Eng.db_put(RULE_BOARD_SIZE, pA, drawRec6, rErr), "R14-P1-01 put pA failed");
+				for (Square sq : genRootMove(make_pos(baseP))) {
+					if (sq == baseA || sq == baseB)
+						continue;
+					std::vector<Square> blk = baseP;
+					blk.push_back(sq);
+					check(r14Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, rErr), "R14-P1-01 put baseP block failed");
+				}
+				for (Square sq : genRootMove(make_pos(pB))) {
+					std::vector<Square> blk = pB;
+					blk.push_back(sq);
+					check(r14Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, rErr), "R14-P1-01 put pB block failed");
+				}
+				check(r14Eng.db_put(RULE_BOARD_SIZE, pBF, drawRec6, rErr), "R14-P1-01 put pBF failed");
+				check(r14Eng.db_put(RULE_BOARD_SIZE, pBG, winRecG, rErr), "R14-P1-01 put pBG failed");
+
+				auto transformSq = [](Square s, int mirror, int turns) -> Square {
+					int x = mirror ? (RULE_BOARD_SIZE - 1 - s.x()) : s.x();
+					int y = s.y();
+					for (int t = 0; t < turns; ++t) {
+						const int nx = y;
+						const int ny = RULE_BOARD_SIZE - 1 - x;
+						x = nx;
+						y = ny;
+					}
+					return Square(x, y);
+				};
+
+				for (const auto& [mirror, turns] :
+					 std::array<std::pair<int, int>, 5>{{{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 0}}}) {
+					std::vector<Square> rotP;
+					rotP.reserve(baseP.size());
+					for (Square sq : baseP)
+						rotP.push_back(transformSq(sq, mirror, turns));
+					const Square rotA = transformSq(baseA, mirror, turns);
+					const Square rotB = transformSq(baseB, mirror, turns);
+					const Square rotG = transformSq(baseG, mirror, turns);
+					const bool bFirst = (mirror == 0 && (turns == 0 || turns == 3));
+
+					// Continuous deepening go depth 3: check every completed iteration PV, final bestmove,
+					// root candidate presence, and TT BOUND_LOWER win proof for P+B -> rotG.
+					r14Res.clear();
+					r14Pvs.clear();
+					r14Eng.set_options("depth_limit", 3);
+					r14Eng.search_clear();
+					r14Eng.go(RULE_BOARD_SIZE, rotP);
+					r14Eng.wait_for_search_finished();
+					check(!r14Res.empty() && r14Res.front().pv.front() == rotA && r14Res.front().score == VALUE_DRAW &&
+							  EngineTestAccess::has_root_move(r14Eng, rotB) &&
+							  !EngineTestAccess::root_move_is_blocked(r14Eng, rotB),
+						  "R14-P1-01 (depth 3, mirror=" + std::to_string(mirror) + ", turns=" + std::to_string(turns) +
+							  "): must select drawing A', keep B' present and unblocked");
+					const Key pbKey = EngineTestAccess::last_root_child_key(r14Eng, rotB);
+					Value ttVal = VALUE_NONE;
+					Bound ttBnd = BOUND_NONE;
+					Depth ttDep = DEPTH_UNSEARCHED;
+					check(EngineTestAccess::probe_tt_entry(r14Eng, pbKey, ttVal, ttBnd, ttDep) &&
+							  ttBnd == BOUND_LOWER && is_win(ttVal) &&
+							  EngineTestAccess::verify_tt_move(r14Eng, pbKey, rotG),
+						  "R14-P1-01 (mirror=" + std::to_string(mirror) + ", turns=" + std::to_string(turns) +
+							  "): P+B must cache sound BOUND_LOWER winning refutation with ttMove=G'");
+					bool sawD1A = false, sawD2A = false, sawD3A = false;
+					for (const InfoFull& ev : r14Pvs) {
+						if (ev.multiPV != 1 || ev.pv.empty())
+							continue;
+						if (ev.depth == 1 && ev.pv.front() == rotA && ev.score == VALUE_DRAW)
+							sawD1A = true;
+						if (ev.depth == 2 && ev.pv.front() == rotA && ev.score == VALUE_DRAW)
+							sawD2A = true;
+						if (ev.depth == 3 && ev.pv.front() == rotA && ev.score == VALUE_DRAW)
+							sawD3A = true;
+					}
+					check((!bFirst || sawD1A) && sawD2A && sawD3A,
+						  "T14-01 (mirror=" + std::to_string(mirror) + ", turns=" + std::to_string(turns) +
+							  "): iterative deepening must hold A'=DRAW at depth 2 and depth 3 (and depth 1 when B' "
+							  "leads) without flipping back to refuted B'");
+
+					// Explicit standalone go depth 2 check (original R14-P1-01 repro command).
+					r14Res.clear();
+					r14Eng.set_options("depth_limit", 2);
+					r14Eng.search_clear();
+					r14Eng.go(RULE_BOARD_SIZE, rotP);
+					r14Eng.wait_for_search_finished();
+					check(!r14Res.empty() && r14Res.front().pv.front() == rotA && r14Res.front().score == VALUE_DRAW &&
+							  EngineTestAccess::has_root_move(r14Eng, rotB) &&
+							  !EngineTestAccess::root_move_is_blocked(r14Eng, rotB),
+						  "R14-P1-01 standalone go depth 2 (mirror=" + std::to_string(mirror) +
+							  ", turns=" + std::to_string(turns) + "): must retain A'=DRAW across depth 1 -> 2");
+				}
+			}
+
+			// [T14-02] Independent discrimination tests for BOTH `!dbExtraChecked` pruning guards
+			// (line 1790 pre-picker LMP & line 1901 shallow trivial pruning) plus negative control proving a
+			// block-induced child win (`bestChildBlockSkipped == true`) must NOT write a partial TT bound.
+			{
+				const auto t14GuardPath = dir / "t14_fallback_guards.db";
+				Engine gEng(16ULL * 1024ULL * 1024ULL);
+				gEng.set_on_update_no_moves([](const InfoShort&) {});
+				gEng.set_on_update_full([](const InfoFull&) {});
+				gEng.set_on_iter([](const InfoIteration&) {});
+				gEng.set_on_bestmove([](const std::vector<RootMove>&) {});
+				std::string gErr;
+				check(gEng.load_database(t14GuardPath, gErr), "load t14_fallback_guards.db failed: " + gErr);
+				check(gEng.set_options("DatabaseReadonly", 1), "T14-02 set readonly=1 failed");
+				check(gEng.set_options("DatabaseBookMinDepth", 0), "T14-02 set bookMinDepth=0 failed");
+				check(gEng.set_options("IIRReduction", 0), "T14-02 set IIRReduction=0 failed");
+				check(gEng.set_options("RazorMaxDepth", 0), "T14-02 set RazorMaxDepth=0 failed");
+				check(gEng.set_options("FutilityMaxDepth", 0), "T14-02 set FutilityMaxDepth=0 failed");
+
+				const std::vector<Square> cornerSeq{Square(0, 0)};
+				const Position cornerPos = make_pos(cornerSeq);
+				const auto cornerWide = genRootMove(cornerPos);
+				check(cornerWide.size() == 18, "T14-02 precondition: corner (0,0) must have exactly 18 wide replies");
+				for (Square sq : cornerWide) {
+					check(gEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, gErr),
+						  "T14-02 put corner wide block failed");
+				}
+				// Two non-determined LABEL_NONE non-local replies:
+				//   F = (14,14): rec(none, -300, d0, none) -> ranked 1st (ourEst=+300), actual search score ~0 (<200).
+				//   G = (14,13): rec(none, -250, d35, exact) -> ranked 2nd (ourEst=+250), actual DB value = +250.
+				Database::DBRecord recF{Database::LABEL_NONE, -300, 0, "t14-first-worse"};
+				recF.set_depth_bound(0, BOUND_NONE);
+				Database::DBRecord recG{Database::LABEL_NONE, -250, 0, "t14-second-better"};
+				recG.set_depth_bound(50, BOUND_EXACT);
+				check(gEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), Square(14, 14)}, recF, gErr), "T14-02 put F failed");
+
+				// Baseline with only F present: confirm F is non-losing and strictly below +200.
+				{
+					Position pOnlyF = cornerPos;
+					bool skF = false;
+					const Value vOnlyF = EngineTestAccess::run_node_probe(gEng, PV, pOnlyF, /*depth=*/3,
+																		  -VALUE_INFINITE, VALUE_INFINITE, false, skF);
+					check(skF && !is_loss(vOnlyF) && vOnlyF < 200,
+						  "T14-02 precondition: first-ranked non-local reply F must be non-losing and < +200");
+				}
+				check(gEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), Square(14, 13)}, recG, gErr), "T14-02 put G failed");
+
+				// Sub-probe A: isolate pre-picker LMP `!dbExtraChecked` (TrivialPruneDepth=0 disables trivial pruning;
+				// depth=3 with default LMP has lmpLimit ~2.15 < moveCount+1 = 20).
+				check(gEng.set_options("TrivialPruneDepth", 0), "T14-02A set TrivialPruneDepth=0 failed");
+				check(gEng.set_options("LMPDepthCoeff", 11), "T14-02A set LMPDepthCoeff=11 failed");
+				check(gEng.set_options("LMPBase", 1), "T14-02A set LMPBase=1 failed");
+				{
+					Position pNonPv = cornerPos;
+					bool skA1 = false;
+					const Value vA1 =
+						EngineTestAccess::run_nonpv_probe(gEng, pNonPv, /*depth=*/3, 200, 201, true, skA1);
+					Position pPv = cornerPos;
+					bool skA2 = false;
+					const Value vA2 = EngineTestAccess::run_node_probe(gEng, PV, pPv, /*depth=*/3, -VALUE_INFINITE,
+																	   VALUE_INFINITE, false, skA2);
+					check(skA1 && vA1 == 250 && skA2 && vA2 == 250,
+						  "T14-02A (LMP guard isolated): second non-local LABEL_NONE reply G (+250) must NOT be "
+						  "LMP-broken after F in NonPV or PV (skA1=" +
+							  std::to_string(skA1) + ", vA1=" + std::to_string(vA1) + ", skA2=" + std::to_string(skA2) +
+							  ", vA2=" + std::to_string(vA2) + ")");
+				}
+
+				// Sub-probe B: isolate shallow trivial-pruning `!dbExtraChecked` (LMPDepthCoeff=60, LMPBase=20 at
+				// depth=4 gives lmpLimit >= 22.0 > moveCount+1 = 20 so LMP cannot fire; TrivialPruneDepth=4 would
+				// prune trivial move G=(14,13) without `!dbExtraChecked`).
+				check(gEng.set_options("LMPDepthCoeff", 60), "T14-02B set LMPDepthCoeff=60 failed");
+				check(gEng.set_options("LMPBase", 20), "T14-02B set LMPBase=20 failed");
+				check(gEng.set_options("TrivialPruneDepth", 4), "T14-02B set TrivialPruneDepth=4 failed");
+				{
+					Position pNonPv = cornerPos;
+					bool skB1 = false;
+					const Value vB1 =
+						EngineTestAccess::run_nonpv_probe(gEng, pNonPv, /*depth=*/4, 200, 201, true, skB1);
+					Position pPv = cornerPos;
+					bool skB2 = false;
+					const Value vB2 = EngineTestAccess::run_node_probe(gEng, PV, pPv, /*depth=*/4, -VALUE_INFINITE,
+																	   VALUE_INFINITE, false, skB2);
+					check(skB1 && vB1 == 250 && skB2 && vB2 == 250,
+						  "T14-02B (trivial-pruning guard isolated): second non-local LABEL_NONE reply G (+250) must "
+						  "NOT be shallow trivial-pruned after F in NonPV or PV (skB1=" +
+							  std::to_string(skB1) + ", vB1=" + std::to_string(vB1) + ", skB2=" + std::to_string(skB2) +
+							  ", vB2=" + std::to_string(vB2) + ")");
+				}
+
+				// Negative control for soundPartialLowerBound: if the winning child G itself relied on blocked
+				// opponent defenses (`bestChildBlockSkipped == true`), parent must NOT cache any TT entry!
+				const auto t14NegPath = dir / "t14_child_blocked_neg.db";
+				Engine negEng(16ULL * 1024ULL * 1024ULL);
+				negEng.set_on_update_no_moves([](const InfoShort&) {});
+				negEng.set_on_update_full([](const InfoFull&) {});
+				negEng.set_on_iter([](const InfoIteration&) {});
+				negEng.set_on_bestmove([](const std::vector<RootMove>&) {});
+				check(negEng.load_database(t14NegPath, gErr), "load t14_child_blocked_neg.db failed: " + gErr);
+				check(negEng.set_options("DatabaseReadonly", 1), "T14-neg set readonly=1 failed");
+				check(negEng.set_options("DatabaseBookMinDepth", 0), "T14-neg set bookMinDepth=0 failed");
+				check(negEng.set_options("IIRReduction", 0), "T14-neg set IIRReduction=0 failed");
+				for (Square sq : cornerWide) {
+					check(negEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, gErr),
+						  "T14-neg put corner wide block failed");
+				}
+				Database::DBRecord unspecG{Database::LABEL_NONE, 0, 0, "neg-g"};
+				unspecG.set_depth_bound(0, BOUND_NONE);
+				check(negEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), Square(14, 13)}, unspecG, gErr),
+					  "T14-neg put G failed");
+				const std::vector<Square> cgSeq{Square(0, 0), Square(14, 13)};
+				const Square onlyChildReply(14, 12);
+				Database::DBRecord loseChildRec{Database::LABEL_LOSE, 29990, 0, "neg-child-lose"};
+				loseChildRec.set_depth_bound(6, BOUND_EXACT);
+				for (Square sq : genRootMove(make_pos(cgSeq))) {
+					std::vector<Square> s = cgSeq;
+					s.push_back(sq);
+					if (sq == onlyChildReply)
+						check(negEng.db_put(RULE_BOARD_SIZE, s, loseChildRec, gErr), "T14-neg put child lose failed");
+					else
+						check(negEng.db_put(RULE_BOARD_SIZE, s, blockRec, gErr), "T14-neg put child block failed");
+				}
+				Position pNeg = cornerPos;
+				bool skNeg = false;
+				const Value vNeg =
+					EngineTestAccess::run_nonpv_probe(negEng, pNeg, /*depth=*/3, 0, 1, /*cutNode=*/true, skNeg);
+				Value negTtVal = VALUE_NONE;
+				Bound negTtBnd = BOUND_NONE;
+				Depth negTtDep = DEPTH_UNSEARCHED;
+				const bool hasNegTt =
+					EngineTestAccess::probe_tt_entry(negEng, cornerPos.key(), negTtVal, negTtBnd, negTtDep);
+				check(skNeg && is_win(vNeg) && (!hasNegTt || !is_valid(negTtVal)),
+					  "R14-P1-01 negative control: block-induced child win (bestChildBlockSkipped==true) must NEVER "
+					  "cache a partial BOUND_LOWER win in TT");
 			}
 		}
 
@@ -2097,10 +2373,12 @@ void test_pr45_review_regressions() {
 					  rCtx2.bound() == rec2.bound() && rCtx2.text == rec2.text,
 				  "T12-05: same ParentQueryContext must accurately query multiple distinct children");
 			rMaskLbl.value = 777;
+			rMaskLbl.depthbound = 0x55;
 			rMaskLbl.text = "keep";
 			check(ctxDb.get_child(asymCtx, Square(5, 5), rMaskLbl, Database::RECORD_MASK_LABEL) &&
-					  rMaskLbl.label == rec2.label && rMaskLbl.value == 777 && rMaskLbl.text == "keep",
-				  "T12-05: RECORD_MASK_LABEL must update only label");
+					  rMaskLbl.label == rec2.label && rMaskLbl.value == 777 && rMaskLbl.depthbound == 0x55 &&
+					  rMaskLbl.text == "keep",
+				  "T12-05 & T13-06: RECORD_MASK_LABEL must update only label and preserve value, depthbound, and text");
 			check(!ctxDb.get_child(asymCtx, Square(7, 8), rCtx1),
 				  "T12-05: ParentQueryContext must return false on missing child");
 
@@ -2518,21 +2796,20 @@ void test_pr45_review_regressions() {
 				wrEng.search_clear();
 				wrEng.go(RULE_BOARD_SIZE, {});
 				wrEng.wait_for_search_finished();
-				const InfoFull* lastMpv1 = nullptr;
-				const InfoFull* lastMpv2 = nullptr;
-				for (const InfoFull& ev : mpvPvs) {
-					if (ev.multiPV == 1)
-						lastMpv1 = &ev;
-					else if (ev.multiPV == 2)
-						lastMpv2 = &ev;
-				}
-				check(lastMpv1 != nullptr && !lastMpv1->pv.empty() && isCornerD4(lastMpv1->pv.front()) &&
-						  is_win(lastMpv1->score) && lastMpv1->depth == Database::db_ply_to_depth(6),
-					  "R13-P2-01: MultiPV=2 off-center LABEL_WIN must publish corner win as PV 1 with dbWinDepth");
-				check(lastMpv2 != nullptr && !lastMpv2->pv.empty() && lastMpv2->pv.front() == Square(7, 7) &&
-						  lastMpv2->score == VALUE_DRAW && lastMpv2->depth == 2,
-					  "R13-P2-01: MultiPV=2 off-center LABEL_WIN must also publish (7,7) draw as PV 2 at its true "
-					  "searched depth=2");
+				const Value expectedWinScore = -Database::value_from_db(-29990, 1);
+				check(expectedWinScore == 31989, "T14-03 precondition: expected off-center LABEL_WIN score is 31989");
+				check(mpvPvs.size() >= 2 && mpvPvs[mpvPvs.size() - 2].multiPV == 1 && mpvPvs.back().multiPV == 2,
+					  "T14-03: final MultiPV publication must emit PV 1 immediately followed by PV 2");
+				const InfoFull& finalMpv1 = mpvPvs[mpvPvs.size() - 2];
+				const InfoFull& finalMpv2 = mpvPvs.back();
+				check(!finalMpv1.pv.empty() && isCornerD4(finalMpv1.pv.front()) &&
+						  finalMpv1.score == expectedWinScore && finalMpv1.depth == Database::db_ply_to_depth(6),
+					  "R13-P2-01 & T14-03: MultiPV=2 off-center LABEL_WIN must publish corner win as PV 1 with exact "
+					  "score +31989 and dbWinDepth=12");
+				check(!finalMpv2.pv.empty() && finalMpv2.pv.front() == Square(7, 7) && finalMpv2.score == VALUE_DRAW &&
+						  finalMpv2.depth == 2,
+					  "R13-P2-01 & T14-03: MultiPV=2 off-center LABEL_WIN must also publish (7,7) draw as PV 2 at its "
+					  "true searched depth=2");
 			}
 
 			// [R10-P2-04 & T10-05F] Unrelated normal DB record (0,0)=LABEL_NONE(+100, d6) with IIRReduction=0,

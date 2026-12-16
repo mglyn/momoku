@@ -1731,6 +1731,7 @@ moves_loop:
 	int unblockedMoveCount = 0;
 	int nonMatedCount = 0;
 	bool skippedBlockedRootMove = false;
+	bool bestChildBlockSkipped = false;
 	const bool singleThread = threads.size() == 1;
 	if (rootNode)
 		thisThread->iterSingularRoot = false;
@@ -2076,6 +2077,8 @@ moves_loop:
 		if (value > bestValue) {
 
 			bestValue = value;
+			if (dbActive)
+				bestChildBlockSkipped = (ss + 1)->db_block_skipped();
 
 			if (dbActive && PvNode)
 				ss->dbValueDepth = (ss + 1)->dbValueDepth > INT16_MIN
@@ -2183,6 +2186,15 @@ moves_loop:
 
 	Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
 
+	// A win proven by an unblocked legal child (`!bestChildBlockSkipped`) is a mathematically
+	// sound lower bound for the full unblocked game tree even when sibling moves were skipped
+	// by LABEL_BLOCKMOVE (adding blocked moves back can only raise or keep the maximizer's score).
+	// Caching strictly BOUND_LOWER keeps discovered non-local DB refutations across iterations
+	// (e.g. shallow qsearch on depth=2) while still forbidding BOUND_EXACT / BOUND_UPPER / loss
+	// writes and DB auto-writes on partial-block subtrees.
+	const bool searchedWinLowerBound = dbActive && !rootNode && ss->db_block_skipped() && !bestChildBlockSkipped &&
+									   bestMove != Square::NONE && is_win(bestValue) && (bound & BOUND_LOWER);
+
 	if (dbActive) {
 		if (!dbConfig.readonly && !threads.stop.load(std::memory_order_relaxed) && !(rootNode && thisThread->pvIdx))
 			write_database_node(PvNode, rootNode, pos, ss, depth, bestValue, bound, excludedMove,
@@ -2194,11 +2206,14 @@ moves_loop:
 	// Write gathered information in transposition table. Under opT, ss->staticEval
 	// is only a parent-negated proxy rather than a true static evaluation, so never
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
-	// Never cache block-skipped subtrees in TT so partial move-sets excluded by
-	// LABEL_BLOCKMOVE cannot later produce fake mates through TT cutoffs.
-	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && !(dbActive && ss->db_block_skipped())) {
-		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttEval,
+	// Never cache partial-block upper/exact bounds or losses in TT so excluded moves
+	// cannot create fake mates; only permit a sound unblocked-child winning BOUND_LOWER.
+	const bool blockSkipped = dbActive && ss->db_block_skipped();
+	const bool soundPartialLowerBound = searchedWinLowerBound && is_win(bestValue) && (bound & BOUND_LOWER);
+	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && (!blockSkipped || soundPartialLowerBound)) {
+		const Value ttEval = (opT || soundPartialLowerBound) ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
+		const Bound ttBound = soundPartialLowerBound ? BOUND_LOWER : bound;
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, ttBound, depth, bestMove, ttEval,
 					   tt.generation());
 	}
 
