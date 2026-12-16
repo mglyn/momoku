@@ -141,6 +141,7 @@ if(BUILD_TESTING AND NOT EMSCRIPTEN)
         tests/database_tests.cpp
     )
     target_link_libraries(momoku_database_tests PRIVATE momoku_core lz4)
+    target_compile_definitions(momoku_database_tests PRIVATE MOMOKU_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME momoku.database COMMAND momoku_database_tests)
 endif()
 
