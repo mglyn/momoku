@@ -3289,7 +3289,7 @@ void test_astra_final_r1_regressions() {
 		const Database::DBKey keyBase = Database::construct_key(make_pos({Square(7, 7)}));
 		const Database::DBKey keyX = Database::construct_key(make_pos({Square(7, 7), Square(7, 8)}));
 		const Database::DBKey keyY = Database::construct_key(make_pos({Square(7, 7), Square(8, 8)}));
-		const Database::DBKey keyZ = Database::construct_key(make_pos({Square(7, 7), Square(6, 7)}));
+		const Database::DBKey keyZ = Database::construct_key(make_pos({Square(7, 7), Square(7, 9)}));
 
 		Database::DBRecord recBase{Database::LABEL_NONE, 10, 0, "base"};
 		recBase.set_depth_bound(6, BOUND_EXACT);
@@ -3343,9 +3343,11 @@ void test_astra_final_r1_regressions() {
 		{
 			Database::YXDBStorage verify;
 			check(verify.open(sharedDb, true, 0, false, err), "verify reload 2 failed: " + err);
-			Database::DBRecord got;
-			check(verify.get(keyX, got) && verify.get(keyZ, got) && !verify.get(keyY, got),
-				  "disk DB must contain S + X + Z");
+			Database::DBRecord gotBase, gotX, gotZ, gotY;
+			check(verify.get(keyBase, gotBase) && gotBase.text == "base" && verify.get(keyX, gotX) &&
+					  gotX.text == "from-A" && verify.get(keyZ, gotZ) && gotZ.text == "from-A-2" &&
+					  !verify.get(keyY, gotY),
+				  "disk DB must contain distinct S + X + Z records without Y");
 		}
 
 		// Sibling lock file must not be left behind after flush.
