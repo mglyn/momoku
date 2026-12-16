@@ -152,80 +152,134 @@ def _file_identity(path: Path) -> str:
     return f"missing:{path}"
 
 
-def _collect_strings(obj: Any, out: list[str]) -> None:
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _collect_strings(v, out)
-    elif isinstance(obj, list):
-        for v in obj:
-            _collect_strings(v, out)
+def _collect_config_model_names(cfg: dict[str, Any]) -> list[str]:
+    """Extract all explicit Rapfi model/weight path fields (without extension restrictions)."""
+    names: list[str] = []
+    model = cfg.get("model")
+    if isinstance(model, dict):
+        bf = model.get("binary_file")
+        if isinstance(bf, str) and bf.strip():
+            names.append(bf.strip())
+        evaluator = model.get("evaluator")
+        if isinstance(evaluator, dict):
+            weights = evaluator.get("weights")
+            if isinstance(weights, list):
+                for entry in weights:
+                    if not isinstance(entry, dict):
+                        continue
+                    for key in ("weight_file", "weight_file_black", "weight_file_white", "binary_file", "model_file"):
+                        val = entry.get(key)
+                        if isinstance(val, str) and val.strip():
+                            names.append(val.strip())
+
+    # Also capture any nested model/weight path keys (e.g. model_file, weight_file*) anywhere in config.toml.
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, str) and v.strip():
+                    kl = str(k).lower()
+                    if kl in ("model_file", "binary_file", "weight_file", "weight_file_black", "weight_file_white"):
+                        names.append(v.strip())
+                    elif any(v.strip().lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                        names.append(v.strip())
+                else:
+                    walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(cfg)
+    return sorted(set(names))
 
 
-def discover_model_files(config_path: Path, rapfi_dir: Path) -> dict[str, str]:
-    """Return sorted {label: sha256} for model/weight files referenced by config.toml or inside rapfi_dir."""
-    candidates: dict[Path, str] = {}
+def _resolve_rapfi_asset(name: str, rapfi_dir: Path, exe_dir: Path) -> Path:
+    """Resolve a Rapfi config asset path in Rapfi's exact lookup order: absolute -> workdir -> exe.parent."""
+    p = Path(name)
+    if p.is_absolute():
+        return p
+    cand = rapfi_dir / p
+    if cand.exists():
+        return cand
+    return exe_dir / p
 
-    def consider(raw: Path, label: str) -> None:
-        try:
-            if raw.is_file():
-                resolved = raw.resolve()
-                candidates.setdefault(resolved, label)
-        except OSError:
-            pass
 
-    if config_path.is_file():
-        strings: list[str] = []
-        try:
-            text = config_path.read_text(encoding="utf-8")
-            if tomllib is not None:
-                _collect_strings(tomllib.loads(text), strings)
-            else:
-                strings.extend(m[0] or m[1] for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', text))
-        except Exception:
-            try:
-                text = config_path.read_text(encoding="utf-8", errors="replace")
-                strings.extend(m[0] or m[1] for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', text))
-            except OSError:
-                pass
-        for raw_s in strings:
-            s = raw_s if isinstance(raw_s, str) else ""
-            if not s or "\n" in s or "\r" in s:
-                continue
-            low = s.lower()
-            if any(low.endswith(suf) for suf in MODEL_FILE_SUFFIXES):
-                p = Path(s)
-                if not p.is_absolute():
-                    p = rapfi_dir / p
-                consider(p, f"config:{s}")
-
+def _scan_dir_models(root: Path, prefix: str, out: dict[str, str], seen_resolved: set[Path]) -> None:
     try:
-        if rapfi_dir.is_dir():
-            for entry in sorted(rapfi_dir.iterdir()):
-                if entry.is_file() and any(entry.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
-                    consider(entry, entry.name)
-                elif entry.is_dir():
-                    for sub in sorted(entry.iterdir()):
-                        if sub.is_file() and any(sub.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
-                            consider(sub, f"{entry.name}/{sub.name}")
+        if not root.is_dir():
+            return
+        for entry in sorted(root.iterdir()):
+            if entry.is_file() and any(entry.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                resolved = entry.resolve()
+                if resolved not in seen_resolved:
+                    seen_resolved.add(resolved)
+                    out[f"{prefix}{entry.name}"] = _file_identity(resolved)
+            elif entry.is_dir():
+                for sub in sorted(entry.iterdir()):
+                    if sub.is_file() and any(sub.name.lower().endswith(suf) for suf in MODEL_FILE_SUFFIXES):
+                        resolved = sub.resolve()
+                        if resolved not in seen_resolved:
+                            seen_resolved.add(resolved)
+                            out[f"{prefix}{entry.name}/{sub.name}"] = _file_identity(resolved)
     except OSError:
         pass
 
-    identities: dict[str, str] = {}
-    for resolved, label in sorted(candidates.items(), key=lambda kv: kv[1]):
-        identities[label] = _file_identity(resolved)
-    return identities
 
+def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any] | None:
+    """Bind build caches to Rapfi binary, config.toml, all configured/discovered models, and schema.
 
-def build_cache_manifest(rapfi: Path, rapfi_dir: Path) -> dict[str, Any]:
-    """Bind build caches to Rapfi binary, config.toml, referenced Mix9SVQ models, and cache schema."""
+    Matches `build_books.verifier_identity()` lookup semantics (checking `rapfi_dir` before
+    `rapfi.parent`, supporting extensionless weight names). Returns `None` if an existing
+    `config.toml` cannot be parsed reliably, disabling stale cache reuse.
+    """
     config_path = rapfi_dir / "config.toml"
+    exe_dir = rapfi.parent
+    models: dict[str, str] = {}
+    seen_resolved: set[Path] = set()
+    verifier: dict[str, Any] | None = None
+
+    if config_path.is_file():
+        if tomllib is None:
+            return None
+        try:
+            raw_cfg_bytes = config_path.read_bytes()
+            parsed_cfg = tomllib.loads(raw_cfg_bytes.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(parsed_cfg, dict):
+            return None
+        if rapfi.is_file():
+            try:
+                verifier = bb.verifier_identity(rapfi, rapfi_dir)
+            except Exception:
+                return None
+            if verifier is None:
+                return None
+        for name in _collect_config_model_names(parsed_cfg):
+            if "\n" in name or "\r" in name:
+                continue
+            asset = _resolve_rapfi_asset(name, rapfi_dir, exe_dir)
+            ident = _file_identity(asset)
+            models[f"config:{name}"] = ident
+            try:
+                if asset.is_file():
+                    seen_resolved.add(asset.resolve())
+            except OSError:
+                pass
+
+    _scan_dir_models(rapfi_dir, "workdir:", models, seen_resolved)
+    try:
+        same_dir = exe_dir.is_dir() and rapfi_dir.is_dir() and exe_dir.resolve() == rapfi_dir.resolve()
+    except OSError:
+        same_dir = exe_dir == rapfi_dir
+    if not same_dir:
+        _scan_dir_models(exe_dir, "exedir:", models, seen_resolved)
+
     return {
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "rapfi": _file_identity(rapfi),
         "config_toml": _file_identity(config_path),
-        "models": discover_model_files(config_path, rapfi_dir),
+        "verifier": verifier,
+        "models": dict(sorted(models.items())),
     }
 
 
@@ -270,6 +324,9 @@ class RapfiAnalyst:
             ln = self.lines.get(timeout=max(1.0, deadline - time.monotonic()))
             if ln is None:
                 raise RuntimeError("rapfi exited unexpectedly")
+            upper = ln.upper()
+            if upper.startswith("ERROR") or upper.startswith("UNKNOWN"):
+                raise RuntimeError(f"rapfi protocol error: {ln}")
             out.append(ln)
             if pred(ln):
                 return out
@@ -294,6 +351,10 @@ class RapfiAnalyst:
             self.send("DONE")
         self._board(moves)
         out = self._until(lambda ln: MOVE_RE.match(ln) is not None)
+        for ln in out:
+            upper = ln.upper()
+            if upper.startswith("ERROR") or upper.startswith("UNKNOWN"):
+                raise RuntimeError(f"rapfi protocol error: {ln}")
         best = tuple(map(int, out[-1].split(",")))
         if not (0 <= best[0] < N and 0 <= best[1] < N) or best in moves:
             return None
@@ -715,7 +776,8 @@ def main() -> int:
         except Exception:
             raw_eval_payload = None
         if (
-            isinstance(raw_eval_payload, dict)
+            expected_manifest is not None
+            and isinstance(raw_eval_payload, dict)
             and raw_eval_payload.get("manifest") == expected_manifest
             and isinstance(raw_eval_payload.get("records"), list)
         ):
@@ -755,7 +817,8 @@ def main() -> int:
         except Exception:
             raw_replies_payload = None
         if (
-            isinstance(raw_replies_payload, dict)
+            expected_manifest is not None
+            and isinstance(raw_replies_payload, dict)
             and raw_replies_payload.get("manifest") == expected_manifest
             and isinstance(raw_replies_payload.get("replies"), dict)
         ):

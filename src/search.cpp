@@ -53,6 +53,28 @@ static int checkMate(const Stack* ss, const Position& pos) {
 	return VALUE_ZERO;
 }
 
+// Evaluate immediate terminal or forced-mate status after playing `sq` from `pos`
+// (matching search() Step 2 and clock fast-path priority). Returns VALUE_NONE when
+// the resulting child position is neither terminal nor immediately decided by checkMate().
+static Value immediate_child_terminal_score(const Position& pos, Square sq) {
+	if (!pos.isLegalMove(sq))
+		return VALUE_NONE;
+	const Piece us = pos.side_to_move();
+	const FType moveFT = pos.type(us, sq);
+	if (moveFT == T5)
+		return mate_in(0);
+	Position child(pos);
+	child.make_move(sq);
+	if (child.full())
+		return VALUE_DRAW;
+	Stack miniStack[2] = {};
+	miniStack[0].ply = 0;
+	miniStack[0].moveFT[us] = moveFT;
+	miniStack[1].ply = 1;
+	const Value childMate = checkMate(&miniStack[1], child);
+	return childMate != VALUE_ZERO ? -childMate : VALUE_NONE;
+}
+
 static int staticEval(const Position& pos, const SearchParams& params) {
 	if (Nnue::enabled())
 		return std::clamp(int(Nnue::evaluate(pos) * params.nnueValueScale / 100), -VALUE_MATE_IN_MAX_PLY + 1,
@@ -100,6 +122,11 @@ inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int m
 	const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
 	const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
 	return lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f);
+}
+
+bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth depth, int moveCount, bool rootNode,
+							 int opT5, Depth newDepth) {
+	return moveFromPicker && mpHasPolicyScore && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
 }
 
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
@@ -573,15 +600,21 @@ void Worker::start_searching() {
 			const Database::DBLabel lbl = Database::normalize_label(rec.label);
 			if (lbl == Database::LABEL_FORCEMOVE && !hasImmediateFive && allowedBySearchMoves(sq)) {
 				// Child record values are from the child's side-to-move perspective (opponent of root).
-				const Value v = -Database::value_from_db(rec.value, 1);
+				const Value term = immediate_child_terminal_score(rootPos, sq);
+				const Value v = term != VALUE_NONE ? term : -Database::value_from_db(rec.value, 1);
 				if (forceMove == Square::NONE || v > forceValue) {
 					forceMove = sq;
 					forceValue = v;
 				}
-			} else if (lbl == Database::LABEL_WIN && !hasImmediateFive && allowedBySearchMoves(sq)) {
+			} else if (lbl == Database::LABEL_WIN && !hasImmediateFive && allowedBySearchMoves(sq) &&
+					   std::find(rootMoves.begin(), rootMoves.end(), sq) != rootMoves.end()) {
+				// Reject stale LABEL_WIN children contradicted by immediate terminal draw or tactical loss.
+				const Value term = immediate_child_terminal_score(rootPos, sq);
+				if (term != VALUE_NONE && !is_win(term))
+					continue;
 				// Child LABEL_WIN means the side that moved to reach the child (us) wins.
 				const Value childEval = Database::value_from_db(rec.value, 1);
-				const Value ourValue = std::max(-childEval, mate_in(MAX_PLY - 1));
+				const Value ourValue = term != VALUE_NONE ? term : std::max(-childEval, mate_in(MAX_PLY - 1));
 				if (dbWinMove == Square::NONE || ourValue > dbWinValue) {
 					dbWinMove = sq;
 					dbWinValue = ourValue;
@@ -622,8 +655,14 @@ void Worker::start_searching() {
 			int tier = 2;
 			Value ourEst = -Database::value_from_db(rec.value, 1);
 			if (lbl == Database::LABEL_WIN) {
-				tier = 3;
-				ourEst = std::max(ourEst, mate_in(MAX_PLY - 1));
+				const Value term = immediate_child_terminal_score(rootPos, sq);
+				if (term != VALUE_NONE && !is_win(term)) {
+					tier = is_loss(term) ? 0 : 2;
+					ourEst = term;
+				} else {
+					tier = 3;
+					ourEst = term != VALUE_NONE ? term : std::max(ourEst, mate_in(MAX_PLY - 1));
+				}
 			} else if (lbl == Database::LABEL_LOSE) {
 				tier = 0;
 				ourEst = std::min(ourEst, mated_in(MAX_PLY - 1));
@@ -679,10 +718,16 @@ void Worker::start_searching() {
 						continue;
 					if (rec.bound() != BOUND_EXACT || rec.depth() < minChildDepth)
 						continue;
-					if (!allowedBySearchMoves(sq))
+					if (!allowedBySearchMoves(sq) ||
+						std::find(rootMoves.begin(), rootMoves.end(), sq) == rootMoves.end())
+						continue;
+					const Value term = immediate_child_terminal_score(rootPos, sq);
+					if (lbl == Database::LABEL_WIN && term != VALUE_NONE && !is_win(term))
 						continue;
 					Value ourVal = -Database::value_from_db(rec.value, 1);
-					if (lbl == Database::LABEL_WIN)
+					if (term != VALUE_NONE)
+						ourVal = term;
+					else if (lbl == Database::LABEL_WIN)
 						ourVal = std::max(ourVal, mate_in(MAX_PLY - 1));
 					else if (lbl == Database::LABEL_DRAW)
 						ourVal = VALUE_DRAW;
@@ -852,15 +897,22 @@ void Worker::start_searching() {
 	if (dbWinMove != Square::NONE && !bestThread->rootMoves.empty() &&
 		bestThread->rootMoves[0].score < VALUE_MATE_IN_MAX_PLY) {
 		bool dbWinBlocked = false;
+		bool dbWinProvedLoss = false;
 		for (const auto& th : threads) {
 			const auto& rms = th->worker->rootMoves;
 			auto thIt = std::find(rms.begin(), rms.end(), dbWinMove);
-			if (thIt != rms.end() && thIt->dbBlocked) {
-				dbWinBlocked = true;
-				break;
+			if (thIt != rms.end()) {
+				if (thIt->dbBlocked) {
+					dbWinBlocked = true;
+					break;
+				}
+				if (thIt->score != -VALUE_INFINITE && is_loss(thIt->score))
+					dbWinProvedLoss = true;
 			}
 		}
-		if (!dbWinBlocked) {
+		const Value dbWinTerm = immediate_child_terminal_score(rootPos, dbWinMove);
+		const bool dbWinTermInvalid = (dbWinTerm != VALUE_NONE && !is_win(dbWinTerm));
+		if (!dbWinBlocked && !dbWinProvedLoss && !dbWinTermInvalid) {
 			auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
 			if (it != bestThread->rootMoves.end()) {
 				it->score = it->uciScore = dbWinValue;
@@ -868,15 +920,11 @@ void Worker::start_searching() {
 				if (it->pv.empty())
 					it->pv.push_back(dbWinMove);
 				std::stable_sort(bestThread->rootMoves.begin(), bestThread->rootMoves.end());
-			} else {
-				RootMove winMove(dbWinMove);
-				winMove.score = winMove.previousScore = winMove.averageScore = winMove.uciScore = dbWinValue;
-				bestThread->rootMoves.insert(bestThread->rootMoves.begin(), std::move(winMove));
+				const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
+				bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
+				bestThread->completedRootScore = dbWinValue;
+				promotedDbWin = true;
 			}
-			const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
-			bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
-			bestThread->completedRootScore = dbWinValue;
-			promotedDbWin = true;
 		}
 	}
 
@@ -1725,11 +1773,10 @@ moves_loop:
 			}
 		}
 	}
-	std::vector<Square> deferredDbLoseMoves;
-	size_t deferredDbLoseIdx = 0;
+	// Shared cold move buffer (mutually exclusive: root tier-0 deferral vs interior DB fallback).
+	std::vector<Square> dbSecondaryMoves;
+	size_t dbSecondaryIdx = 0;
 	bool drainingDeferredDbLose = false;
-	std::vector<Square> dbExtraMoves;
-	size_t dbExtraIdx = 0;
 	bool dbExtraChecked = false;
 
 	while (true) {
@@ -1746,8 +1793,8 @@ moves_loop:
 		bool moveFromPicker = true;
 		if (drainingDeferredDbLose) {
 			moveFromPicker = false;
-			if (deferredDbLoseIdx < deferredDbLoseMoves.size())
-				move = deferredDbLoseMoves[deferredDbLoseIdx++];
+			if (dbSecondaryIdx < dbSecondaryMoves.size())
+				move = dbSecondaryMoves[dbSecondaryIdx++];
 			else
 				break;
 		} else if (emptyBoardCustomRoots) {
@@ -1766,24 +1813,24 @@ moves_loop:
 					}
 				}
 				if (move == Square::NONE) {
-					if (deferDbLoseAtRoot && !deferredDbLoseMoves.empty()) {
+					if (deferDbLoseAtRoot && !dbSecondaryMoves.empty()) {
 						drainingDeferredDbLose = true;
-						move = deferredDbLoseMoves[deferredDbLoseIdx++];
+						move = dbSecondaryMoves[dbSecondaryIdx++];
 					} else {
 						break;
 					}
 				}
 			}
-		} else if (dbExtraChecked && dbExtraIdx < dbExtraMoves.size()) {
+		} else if (dbExtraChecked && dbSecondaryIdx < dbSecondaryMoves.size()) {
 			moveFromPicker = false;
-			move = dbExtraMoves[dbExtraIdx++];
+			move = dbSecondaryMoves[dbSecondaryIdx++];
 		} else {
 			move = mp.nextMove();
 			if (move == Square::NONE) {
-				if (deferDbLoseAtRoot && !deferredDbLoseMoves.empty()) {
+				if (deferDbLoseAtRoot && !dbSecondaryMoves.empty()) {
 					drainingDeferredDbLose = true;
 					moveFromPicker = false;
-					move = deferredDbLoseMoves[deferredDbLoseIdx++];
+					move = dbSecondaryMoves[dbSecondaryIdx++];
 				} else {
 					const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
 					const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
@@ -1797,10 +1844,10 @@ moves_loop:
 					} else if (allowBlockedExpand && !rootNode && !dbExtraChecked && mp.usedGeneralGeneration() &&
 							   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones)) {
 						dbExtraChecked = true;
-						collect_db_fallback_moves(pos, ttData.move, excludedMove, dbExtraMoves);
-						if (dbExtraIdx < dbExtraMoves.size()) {
+						collect_db_fallback_moves(pos, ttData.move, excludedMove, dbSecondaryMoves);
+						if (dbSecondaryIdx < dbSecondaryMoves.size()) {
 							moveFromPicker = false;
-							move = dbExtraMoves[dbExtraIdx++];
+							move = dbSecondaryMoves[dbSecondaryIdx++];
 						} else {
 							break;
 						}
@@ -1828,7 +1875,7 @@ moves_loop:
 				continue;
 			}
 			if (deferDbLoseAtRoot && !drainingDeferredDbLose && rmIt->dbTier == 0) {
-				deferredDbLoseMoves.push_back(move);
+				dbSecondaryMoves.push_back(move);
 				continue;
 			}
 		}
@@ -1915,8 +1962,8 @@ moves_loop:
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
 			// re-search depth from the margin over bestValue and re-search only if deeper.
 			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
-			const bool applyPolicyLmr = moveFromPicker && mp.hasPolicyScore() && depth >= 4 &&
-										moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
+																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
 			const Depth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,

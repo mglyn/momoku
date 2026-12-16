@@ -7,9 +7,11 @@
 #include "database.h"
 #include "engine.h"
 #include "move.h"
+#include "opening.h"
 #include "position.h"
 
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -46,12 +48,87 @@ class EngineTestAccess {
 		return engine.threads.main_thread()->worker->rootMoves.size();
 	}
 
-	static void seed_tt(Engine& engine, const Position& pos, Square move, Value value, Depth depth, Bound bound) {
+	static Key seed_root_tt(Engine& engine, int gameSize, const std::vector<Square>& seq, Square move, Value value,
+							Depth depth, Bound bound) {
 		engine.wait_for_search_finished();
-		auto [hit, data, writer] = engine.tt.probe(pos.key());
+		Position pos(gameSize, !Nnue::enabled(), engine.rule_);
+		for (Square sq : seq)
+			pos.make_move(sq);
+		if (!seq.empty())
+			Opening::expandBorderCandidates(pos, seq);
+		if (engine.database && !seq.empty() &&
+			pos.cntMove() + 1 <= static_cast<int>(engine.database->max_stones(Database::from_rule(engine.rule_))) &&
+			!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
+			std::bitset<BOARD_SIZE> dbMask;
+			const Database::DBKey rawParent = Database::construct_raw_key(pos);
+			for (int x = 0; x < gameSize; ++x) {
+				for (int y = 0; y < gameSize; ++y) {
+					const Square sq(x, y);
+					if (!pos.isLegalMove(sq) || pos.cand(sq))
+						continue;
+					Database::DBRecord rec;
+					if (engine.database->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
+						const Database::DBLabel lbl = Database::normalize_label(rec.label);
+						if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
+							dbMask.set(sq._sq);
+					}
+				}
+			}
+			pos.apply_candidate_expansion(dbMask);
+		}
+		const Key k = pos.key();
+		auto [hit, data, writer] = engine.tt.probe(k);
 		(void)hit;
 		(void)data;
-		writer.write(pos.key(), value, false, bound, depth, move, value, engine.tt.generation());
+		writer.write(k, value, false, bound, depth, move, value, engine.tt.generation());
+		return k;
+	}
+
+	static bool verify_tt_move(const Engine& engine, Key key, Square expectedMove) {
+		const auto [hit, data] = engine.tt.probe_readonly(key);
+		return hit && data.move == expectedMove;
+	}
+
+	static Key last_root_pos_key(const Engine& engine) {
+		return engine.threads.main_thread()->worker->rootPos.key();
+	}
+
+	static Value run_nonpv_probe(Engine& engine, Position& pos, Depth depth, Value alpha, Value beta, bool cutNode,
+								 bool& outDbBlockSkipped, uint64_t* outNodes = nullptr) {
+		engine.wait_for_search_finished();
+		Worker& w = *engine.threads.main_thread()->worker;
+		w.params = SearchParams{};
+		w.rootDepth = depth;
+		w.limits = LimitsType{};
+		w.dbSearchActive = w.dbClient.attached();
+		w.dbMaxStones =
+			(w.dbSearchActive && engine.database) ? engine.database->max_stones(Database::from_rule(pos.rule())) : 0;
+		w.threads.stop = false;
+		w.threads.abortedSearch = false;
+		w.nodes = 0;
+		w.selDepth = 0;
+		engine.tt.clear();
+
+		constexpr int STACK_PREFIX = 7;
+		constexpr int STACK_SUFFIX = 2;
+		Stack stack[MAX_PLY + STACK_PREFIX + STACK_SUFFIX] = {};
+		std::array<Square, MAX_PLY + 1> pvTable[MAX_PLY + STACK_SUFFIX] = {};
+		Stack* ss = stack + STACK_PREFIX;
+		for (int i = -STACK_PREFIX; i < 0; ++i)
+			(ss + i)->staticEval = VALUE_NONE;
+		for (int i = 0; i <= MAX_PLY + 1; ++i) {
+			(ss + i)->ply = static_cast<int16_t>(i);
+			(ss + i)->pv = pvTable[i].data();
+			(ss + i)->excludedMove = Square::NONE;
+			(ss + i)->dbValueDepth = INT16_MIN;
+			(ss + i)->dbFlags = 0;
+		}
+		Stack* s1 = ss + 1;
+		const Value v = w.search(NonPV, pos, s1, alpha, beta, depth, cutNode);
+		outDbBlockSkipped = s1->db_block_skipped();
+		if (outNodes)
+			*outNodes = w.nodes.load(std::memory_order_relaxed);
+		return v;
 	}
 
 	static Value run_singular_probe(Engine& engine, Position& pos, Depth depth, Value alpha, Value beta, Square ttMove,
@@ -1432,8 +1509,14 @@ void test_pr45_review_regressions() {
 					  got2.text.empty(),
 				  "initial save_with_rule(RECORD_MASK_LVDB) must omit unmasked text");
 
-			// [R7-P3-02] Verify YXDBStorage::get_child matches get(construct_child_key(...)) on hits & misses.
+			// [R7-P3-02 & R8-P3-01] Verify YXDBStorage::get_child matches get(construct_child_key(...)) on hits &
+			// misses, and rejects malformed parent keys even when an empty-board record exists in storage!
 			{
+				const Database::DBKey emptyKey = Database::construct_key(make_pos({}));
+				Database::DBRecord emptyRec{Database::LABEL_NONE, 352, 0, "empty-board"};
+				emptyRec.set_depth_bound(30, BOUND_EXACT);
+				ms.set(emptyKey, emptyRec);
+
 				const Position rootP = make_pos({Square(7, 7)});
 				const Database::DBKey rawP = Database::construct_raw_key(rootP);
 				Database::DBRecord directRec, childRec;
@@ -1444,9 +1527,57 @@ void test_pr45_review_regressions() {
 				Database::DBRecord missRec;
 				check(!ms.get_child(rawP, Square(0, 0), missRec),
 					  "YXDBStorage::get_child must return false on missing canonical child");
+
+				// Malformed parent key (numBlackStones=1, stones empty) must NOT fall back to DBKey{} empty board!
+				Database::DBKey malformedParent;
+				malformedParent.numBlackStones = 1;
+				Database::DBRecord badRec;
+				check(
+					!ms.get_child(malformedParent, Square(7, 7), badRec),
+					"R8-P3-01: get_child() with malformed parent key must return false, never hit empty-board record");
+				check(!ms.get_child(rawP, Square(-1, 0), badRec) && !ms.get_child(rawP, Square(15, 0), badRec),
+					  "R8-P3-01: get_child() with out-of-bounds square must return false");
 			}
 
-			// [Sec 7.5] Concurrent config read/write + flush under shared_mutex with start handshake and work count.
+			// [R8-P2-03] save_with_rule() must evaluate check_overwrite() on the masked & normalized candidate,
+			// never letting an unmasked label in `record` downgrade depth/value under BetterValueDepthBound!
+			{
+				const Database::DBKey kMask = Database::construct_key(make_pos({Square(6, 6), Square(7, 7)}));
+				Database::DBRecord deepNorm{Database::LABEL_NONE, 120, 0, "deep-norm"};
+				deepNorm.set_depth_bound(20, BOUND_EXACT);
+				ms.set(kMask, deepNorm);
+
+				Database::DBRecord shallowWin{Database::LABEL_WIN, -29990, 0, "shallow-win"};
+				shallowWin.set_depth_bound(1, BOUND_EXACT);
+
+				// Depth-only mask: candidate keeps LABEL_NONE & value 120, downgrades depth 20 -> 1 -> MUST REJECT!
+				check(!ms.save_with_rule(kMask, shallowWin, Database::OverwriteRule::BetterValueDepthBound,
+										 Database::RECORD_MASK_DEPTHBOUND),
+					  "R8-P2-03: save_with_rule(RECORD_MASK_DEPTHBOUND) must reject depth 20->1 downgrade");
+				Database::DBRecord afterReject;
+				check(ms.get(kMask, afterReject) && afterReject.label == Database::LABEL_NONE &&
+						  afterReject.value == 120 && afterReject.depth() == 20,
+					  "R8-P2-03: rejected depth-only mask must leave existing depth-20 record intact");
+
+				// Value-only mask: same label (none) & same depth (20) & same bound (exact) -> MUST REJECT!
+				check(!ms.save_with_rule(kMask, shallowWin, Database::OverwriteRule::BetterValueDepthBound,
+										 Database::RECORD_MASK_VALUE),
+					  "R8-P2-03: save_with_rule(RECORD_MASK_VALUE) with equal depth/label must reject");
+				check(ms.get(kMask, afterReject) && afterReject.value == 120 && afterReject.depth() == 20,
+					  "R8-P2-03: rejected value-only mask must preserve value 120");
+
+				// Label-only mask: upgrading none -> w while preserving depth 20 -> MUST ACCEPT!
+				check(ms.save_with_rule(kMask, shallowWin, Database::OverwriteRule::BetterValueDepthBound,
+										Database::RECORD_MASK_LABEL),
+					  "R8-P2-03: save_with_rule(RECORD_MASK_LABEL) upgrading none->w must accept");
+				Database::DBRecord afterAccept;
+				check(ms.get(kMask, afterAccept) && afterAccept.label == Database::LABEL_WIN &&
+						  afterAccept.value == 120 && afterAccept.depth() == 20,
+					  "R8-P2-03: label-only upgrade must keep depth 20 and value 120");
+			}
+
+			// [Sec 7.5 & T8-05] Concurrent config read/write + flush with phased interleaving handshake guaranteeing
+			// config accessors execute strictly between flushes (not purely serialized before or after).
 			std::atomic<bool> cfgStarted{false};
 			std::atomic<bool> stopCfg{false};
 			std::atomic<int> cfgIters{0};
@@ -1457,22 +1588,28 @@ void test_pr45_review_regressions() {
 					ms.set_backups(i % 2);
 					(void)ms.is_compressed();
 					(void)ms.path();
-					cfgIters.fetch_add(1, std::memory_order_relaxed);
-					if (i >= 512 && stopCfg.load(std::memory_order_relaxed))
-						break;
+					cfgIters.fetch_add(1, std::memory_order_release);
 				}
 			});
-			while (!cfgStarted.load(std::memory_order_acquire))
+			while (!cfgStarted.load(std::memory_order_acquire) || cfgIters.load(std::memory_order_acquire) == 0)
 				std::this_thread::yield();
+			int prevObservedCfg = 0;
+			int observedInterleaves = 0;
 			for (int i = 0; i < 4; ++i) {
 				std::string flushErr;
 				check(ms.flush(flushErr), "concurrent flush failed: " + flushErr);
 				ms.set(k1, richRec, Database::RECORD_MASK_LABEL);
+				if (i < 3) {
+					prevObservedCfg = cfgIters.load(std::memory_order_acquire);
+					while (cfgIters.load(std::memory_order_acquire) == prevObservedCfg)
+						std::this_thread::yield();
+					++observedInterleaves;
+				}
 			}
 			stopCfg.store(true, std::memory_order_relaxed);
 			cfgThread.join();
-			check(cfgIters.load(std::memory_order_relaxed) >= 64,
-				  "concurrent config thread must execute at least 64 guarded iterations");
+			check(cfgIters.load(std::memory_order_relaxed) >= 64 && observedInterleaves == 3,
+				  "T8-05: concurrent config thread must interleave strictly between flushes");
 		}
 
 		// [R3-P1-02 & R4-P1-01 & R4-P1-02] Even if moveB ALSO carries LABEL_WIN (identified as dbWinMove),
@@ -1931,14 +2068,48 @@ void test_pr45_review_regressions() {
 				  "R7-P1-02: empty-board MultiPV=2 must search and publish two distinct non-center root moves");
 			check(efEngine.set_options("MultiPV", 1), "restore MultiPV=1 failed");
 
-			// (e) [R7-P1-02 Min Counterexample 2] (7,7)=x, (0,0)=w (-29990), (1,1)=d (0), ALL wide replies
-			//     under (0,0) = x, IIRReduction=0, depth=1 -> MUST enter (0,0) subtree, prove all 4 D4 corners
-			//     recursively blocked, refuse dbWinMove promotion, and select a (1,1) D4 square with VALUE_DRAW!
+			// (e) [R7-P1-02, R8-P1-02 & T8-04] Complete 5-row empty-board LABEL_WIN matrix (fixed-depth & pure-clock),
+			//     checking ALL 4 D4 corners individually plus actual search nodes & onIter visits:
+			//       1. center=x,       (0,0)=w, replies unblocked -> searches & wins with (0,0) D4 corner
+			//       2. center=x,       (0,0)=w, all 18 replies=x, (1,1)=d -> blocks all 4 corners, picks (1,1) D4 draw
+			//       3. center=d,       (0,0)=w, replies unblocked -> BOTH depth=1 & pure-clock search & win with corner
+			//       4. center=d,       (0,0)=w, all 18 replies=x  -> BOTH depth=1 & pure-clock block all 4 corners,
+			//       pick (7,7)=d
+			//       5. center=unknown, (0,0)=w, all 18 replies=x  -> blocks all 4 corners, picks (7,7) non-win
 			Database::DBRecord winCorner{Database::LABEL_WIN, -29990, 0, "win-0-0"};
 			winCorner.set_depth_bound(6, BOUND_EXACT);
 			Database::DBRecord drawInner{Database::LABEL_DRAW, 0, 0, "draw-1-1"};
 			drawInner.set_depth_bound(6, BOUND_EXACT);
+			const auto isCornerD4 = [](Square s) {
+				return s == Square(0, 0) || s == Square(0, 14) || s == Square(14, 0) || s == Square(14, 14);
+			};
+			const auto isInnerD4 = [](Square s) {
+				return s == Square(1, 1) || s == Square(1, 13) || s == Square(13, 1) || s == Square(13, 13);
+			};
+			const auto allFourCornersBlocked = [&]() {
+				return EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 0)) &&
+					   EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 14)) &&
+					   EngineTestAccess::root_move_is_blocked(efEngine, Square(14, 0)) &&
+					   EngineTestAccess::root_move_is_blocked(efEngine, Square(14, 14));
+			};
+			bool delExisted = false;
+			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(1, 1)}, delExisted, efErr) && delExisted,
+				  "del (1,1) before matrix failed");
+
+			// Row 1 [T8-04 positive control]: (7,7)=x, (0,0)=w, replies unblocked -> genuine search & win with corner!
 			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, winCorner, efErr), "put win (0,0) failed");
+			efPvs.clear();
+			efVisited.clear();
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(efEngine.nodes_searched() > 0 &&
+					  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
+				  "T8-04 Row 1: (7,7)=x, (0,0)=w unblocked must genuinely enter search and visit (0,0)");
+			check(!efResult.empty() && isCornerD4(efResult.front().pv.front()) && is_win(efResult.front().score),
+				  "T8-04 Row 1: (7,7)=x, (0,0)=w unblocked must select corner with win score");
+
+			// Row 2: (7,7)=x, (0,0)=w, all 18 wide replies=x, (1,1)=d -> blocks ALL 4 corners, picks (1,1)=d!
 			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(1, 1)}, drawInner, efErr), "put draw (1,1) failed");
 			for (Square sq : genRootMove(make_pos({Square(0, 0)}))) {
 				check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, efErr),
@@ -1950,31 +2121,94 @@ void test_pr45_review_regressions() {
 			efEngine.search_clear();
 			efEngine.go(RULE_BOARD_SIZE, {});
 			efEngine.wait_for_search_finished();
-			const auto isCornerD4 = [](Square s) {
-				return s == Square(0, 0) || s == Square(0, 14) || s == Square(14, 0) || s == Square(14, 14);
-			};
-			const auto isInnerD4 = [](Square s) {
-				return s == Square(1, 1) || s == Square(1, 13) || s == Square(13, 1) || s == Square(13, 13);
-			};
 			check(efEngine.nodes_searched() > 0 &&
 					  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-				  "R7-P1-02: recursively blocked (0,0)=w must genuinely be entered and searched");
+				  "R7-P1-02 Row 2: recursively blocked (0,0)=w must genuinely be entered and searched");
 			check(!efResult.empty() && !isCornerD4(efResult.front().pv.front()) &&
 					  isInnerD4(efResult.front().pv.front()) && efResult.front().score == VALUE_DRAW,
-				  "R7-P1-02: recursively blocked empty-board (0,0)=w must demote all 4 corners and pick (1,1)=d");
-			check(EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 0)) &&
-					  EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 14)),
-				  "R7-P1-02: all D4-equivalent blocked corners must be marked dbBlocked");
+				  "R7-P1-02 Row 2: recursively blocked empty-board (0,0)=w must demote all 4 corners and pick (1,1)=d");
+			check(allFourCornersBlocked(), "T8-04 Row 2: ALL 4 D4-equivalent blocked corners must be marked dbBlocked");
 
-			// (f) Clean up non-center records so only (7,7)=x remains -> preserves all-blocked bestmove none / DRAW.
-			bool delExisted = false;
+			// Row 4 [R8-P1-02]: center=(7,7)=d, (0,0)=w, all 18 replies=x -> BOTH depth=1 & pure-clock pick (7,7)=d!
+			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(1, 1)}, delExisted, efErr) && delExisted,
+				  "del (1,1) for Row 4 failed");
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, efErr), "put (7,7)=d failed");
+			for (bool pureClock : {false, true}) {
+				efEngine.set_options("timeout_turn", pureClock ? 0 : 1000);
+				efEngine.set_options("clock_p1", pureClock ? 10000 : 0);
+				efEngine.set_options("clock_p2", pureClock ? 10000 : 0);
+				efEngine.set_options("depth_limit", pureClock ? 0 : 1);
+				efPvs.clear();
+				efVisited.clear();
+				efEngine.search_clear();
+				efEngine.go(RULE_BOARD_SIZE, {});
+				efEngine.wait_for_search_finished();
+				check(efEngine.nodes_searched() > 0 &&
+						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
+					  std::string("R8-P1-02 Row 4 (") + (pureClock ? "clock" : "depth") +
+						  "): center=d + (0,0)=w must genuinely enter search and visit (0,0)");
+				check(!efResult.empty() && efResult.front().pv.front() == Square(7, 7) &&
+						  efResult.front().score == VALUE_DRAW && !efPvs.empty() &&
+						  efPvs.back().pv.front() == Square(7, 7) && efPvs.back().score == VALUE_DRAW,
+					  std::string("R8-P1-02 Row 4 (") + (pureClock ? "clock" : "depth") +
+						  "): center=d + recursively blocked (0,0)=w must demote all 4 corners and pick (7,7)=d");
+				check(allFourCornersBlocked(), std::string("R8-P1-02 Row 4 (") + (pureClock ? "clock" : "depth") +
+												   "): all 4 D4 corners must be marked dbBlocked");
+			}
+
+			// Row 5 [R8-P1-02]: center=(7,7) unknown (deleted), (0,0)=w, all 18 replies=x -> blocks all 4, picks (7,7)!
+			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(7, 7)}, delExisted, efErr) && delExisted,
+				  "del (7,7) for Row 5 failed");
+			efEngine.set_options("timeout_turn", 1000);
+			efEngine.set_options("clock_p1", 0);
+			efEngine.set_options("clock_p2", 0);
+			efEngine.set_options("depth_limit", 1);
+			efPvs.clear();
+			efVisited.clear();
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(efEngine.nodes_searched() > 0 &&
+					  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
+				  "R8-P1-02 Row 5: unknown center + blocked (0,0)=w must visit (0,0)");
+			check(!efResult.empty() && efResult.front().pv.front() == Square(7, 7) && !is_win(efResult.front().score) &&
+					  allFourCornersBlocked(),
+				  "R8-P1-02 Row 5: unknown center + blocked (0,0)=w must block all 4 corners and pick (7,7)");
+
+			// Row 3 [R8-P1-02]: center=(7,7)=d, (0,0)=w, replies UNBLOCKED -> BOTH depth=1 & pure-clock win with
+			// corner!
 			for (Square sq : genRootMove(make_pos({Square(0, 0)})))
 				efEngine.db_del(RULE_BOARD_SIZE, {Square(0, 0), sq}, delExisted, efErr);
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, efErr),
+				  "restore (7,7)=d for Row 3 failed");
+			for (bool pureClock : {false, true}) {
+				efEngine.set_options("timeout_turn", pureClock ? 0 : 1000);
+				efEngine.set_options("clock_p1", pureClock ? 10000 : 0);
+				efEngine.set_options("clock_p2", pureClock ? 10000 : 0);
+				efEngine.set_options("depth_limit", pureClock ? 0 : 1);
+				efPvs.clear();
+				efVisited.clear();
+				efEngine.search_clear();
+				efEngine.go(RULE_BOARD_SIZE, {});
+				efEngine.wait_for_search_finished();
+				check(efEngine.nodes_searched() > 0 &&
+						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
+					  std::string("R8-P1-02 Row 3 (") + (pureClock ? "clock" : "depth") +
+						  "): center=d + unblocked (0,0)=w must genuinely search (0,0) (never single-move fast-path)");
+				check(!efResult.empty() && isCornerD4(efResult.front().pv.front()) && is_win(efResult.front().score),
+					  std::string("R8-P1-02 Row 3 (") + (pureClock ? "clock" : "depth") +
+						  "): center=d + unblocked (0,0)=w must win with corner consistently across modes");
+			}
+
+			// (f) Clean up non-center records so only (7,7)=x remains -> preserves all-blocked bestmove none / DRAW.
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, blockRec, efErr), "restore (7,7)=x failed");
 			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(0, 0)}, delExisted, efErr) && delExisted,
 				  "del (0,0) failed");
-			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(1, 1)}, delExisted, efErr) && delExisted,
-				  "del (1,1) failed");
 			efEngine.clear_tune_param_overrides();
+			efEngine.set_options("timeout_turn", 1000);
+			efEngine.set_options("clock_p1", 0);
+			efEngine.set_options("clock_p2", 0);
+			efEngine.set_options("depth_limit", 1);
 			efEngine.search_clear();
 			efEngine.go(RULE_BOARD_SIZE, {});
 			efEngine.wait_for_search_finished();
@@ -2052,14 +2286,36 @@ void test_pr45_review_regressions() {
 			check(!loseVisited.empty() && !isKnownLoseCorner(loseVisited.front()),
 				  "R7-P1-04: first searched move at nodes=1 must not be a tier-0 LABEL_LOSE square");
 
-			// Warm TT pointing directly at tier-0 (3,3) + nodes=1
+			// [T8-01] Positive control: warm TT with an unknown tier-1 move (5,7) using the EXACT expanded root key
+			// proves warm TT hits and steers the first searched move to (5,7) under zero policy weights!
 			loseVisited.clear();
 			loseEng.search_clear();
-			EngineTestAccess::seed_tt(loseEng, make_pos({Square(7, 7)}), Square(3, 3), 0, 2, BOUND_LOWER);
+			const Key posTtKey = EngineTestAccess::seed_root_tt(loseEng, RULE_BOARD_SIZE, {Square(7, 7)}, Square(5, 7),
+																0, 2, BOUND_LOWER);
+			check(EngineTestAccess::verify_tt_move(loseEng, posTtKey, Square(5, 7)),
+				  "T8-01 precondition: seeded warm TT entry for (5,7) must be readable");
 			loseEng.go(RULE_BOARD_SIZE, {Square(7, 7)});
 			loseEng.wait_for_search_finished();
-			check(!loseRes.empty() && !isKnownLoseCorner(loseRes.front().pv.front()),
-				  "R7-P1-04: warm TT pointing to tier-0 LABEL_LOSE (3,3) must not bypass tier-0 deferral at nodes=1");
+			check(EngineTestAccess::last_root_pos_key(loseEng) == posTtKey,
+				  "T8-01: Engine::go() rootPos.key() must match the DB-expanded seeded TT key");
+			check(!loseVisited.empty() && loseVisited.front() == Square(5, 7),
+				  "T8-01 positive control: warm TT unknown move (5,7) must actually be searched first");
+
+			// [T8-01] Negative control: warm TT pointing directly at tier-0 (3,3) on the EXACT expanded root key!
+			loseVisited.clear();
+			loseEng.search_clear();
+			const Key negTtKey = EngineTestAccess::seed_root_tt(loseEng, RULE_BOARD_SIZE, {Square(7, 7)}, Square(3, 3),
+																0, 2, BOUND_LOWER);
+			check(EngineTestAccess::verify_tt_move(loseEng, negTtKey, Square(3, 3)),
+				  "T8-01 precondition: seeded warm TT entry for (3,3) must be readable");
+			loseEng.go(RULE_BOARD_SIZE, {Square(7, 7)});
+			loseEng.wait_for_search_finished();
+			check(EngineTestAccess::last_root_pos_key(loseEng) == negTtKey,
+				  "T8-01: Engine::go() rootPos.key() must match the DB-expanded seeded TT key on negative control");
+			check(!loseVisited.empty() && !isKnownLoseCorner(loseVisited.front()) && !loseRes.empty() &&
+					  !isKnownLoseCorner(loseRes.front().pv.front()),
+				  "R7-P1-04 & T8-01: warm TT pointing to tier-0 LABEL_LOSE (3,3) must not bypass tier-0 deferral at "
+				  "nodes=1");
 		}
 
 		// [R7-P1-01 & Sec 7.3] Neutralized vs Unneutralized T4H3 interior non-local DB fallback 3-way matrix:
@@ -2180,9 +2436,10 @@ void test_pr45_review_regressions() {
 			Engine t5Eng(16ULL * 1024ULL * 1024ULL);
 			std::vector<RootMove> t5Res;
 			std::vector<InfoFull> t5Pvs;
+			std::vector<Square> t5Visited;
 			t5Eng.set_on_update_no_moves([](const InfoShort&) {});
 			t5Eng.set_on_update_full([&](const InfoFull& info) { t5Pvs.push_back(info); });
-			t5Eng.set_on_iter([](const InfoIteration&) {});
+			t5Eng.set_on_iter([&](const InfoIteration& it) { t5Visited.push_back(it.currmove); });
 			t5Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { t5Res = rms; });
 			std::string fErr;
 			check(t5Eng.load_database(t5Path, fErr), "load r7_immediate_five.db failed: " + fErr);
@@ -2219,16 +2476,127 @@ void test_pr45_review_regressions() {
 						  std::string("R7-P1-03: immediate five-in-a-row must beat DB ") + tag +
 							  " at depth=" + std::to_string(d));
 				}
-				// Clock fast-path (single forced winning move)
+				// [T8-02] True pure-clock fast-path (timeout_turn=0 -> !limits.movetime, nodes==0, zero onIter!)
+				t5Eng.set_options("timeout_turn", 0);
 				t5Eng.set_options("depth_limit", 0);
 				t5Eng.set_options("clock_p1", 10000);
 				t5Eng.set_options("clock_p2", 10000);
 				t5Pvs.clear();
+				t5Visited.clear();
 				t5Eng.search_clear();
 				t5Eng.go(RULE_BOARD_SIZE, G);
 				t5Eng.wait_for_search_finished();
-				check(!t5Res.empty() && t5Res.front().pv.front() == W && t5Res.front().score == mate_in(0),
-					  std::string("R7-P1-03: clock fast-path immediate five must beat DB ") + tag);
+				check(t5Eng.nodes_searched() == 0 && t5Visited.empty() && !t5Res.empty() &&
+						  t5Res.front().pv.front() == W && t5Res.front().score == mate_in(0) && !t5Pvs.empty() &&
+						  t5Pvs.back().score == mate_in(0),
+					  std::string("R7-P1-03 & T8-02: pure-clock fast-path immediate five must take 0-node fast path "
+								  "and beat DB ") +
+						  tag);
+				t5Eng.set_options("timeout_turn", 1000);
+			}
+
+			// [R8-P1-01 Counterexample A] Stale LABEL_WIN on a move (3,7) that leaves White an immediate open-four
+			// (TH4 at (8,7)): search proves (3,7) loses (-31997), and post-search dbWinMove promotion AND direct book
+			// MUST NOT overwrite it to +31989 over drawing defense (4,7)!
+			{
+				const std::vector<Square> gTh4{Square(0, 0), Square(5, 7),	Square(12, 2),
+											   Square(6, 7), Square(1, 13), Square(7, 7)};
+				std::vector<Square> gWinStale = gTh4;
+				gWinStale.emplace_back(3, 7);
+				std::vector<Square> gDrawDef = gTh4;
+				gDrawDef.emplace_back(4, 7);
+				std::vector<Square> gBlk1 = gTh4;
+				gBlk1.emplace_back(8, 7);
+				std::vector<Square> gBlk2 = gTh4;
+				gBlk2.emplace_back(9, 7);
+				Database::DBRecord staleWinRec{Database::LABEL_WIN, -29990, 0, "stale-w-misses-th4"};
+				staleWinRec.set_depth_bound(6, BOUND_EXACT);
+				check(t5Eng.db_put(RULE_BOARD_SIZE, gWinStale, staleWinRec, fErr), "put gWinStale failed");
+				check(t5Eng.db_put(RULE_BOARD_SIZE, gDrawDef, staleDraw, fErr), "put gDrawDef failed");
+				check(t5Eng.db_put(RULE_BOARD_SIZE, gBlk1, blockRec, fErr), "put gBlk1 failed");
+				check(t5Eng.db_put(RULE_BOARD_SIZE, gBlk2, blockRec, fErr), "put gBlk2 failed");
+				check(t5Eng.db_put(RULE_BOARD_SIZE, gTh4, staleDraw, fErr), "put gTh4 root draw failed");
+				for (int bookDepth : {0, 6}) {
+					check(t5Eng.set_options("DatabaseBookMinDepth", bookDepth),
+						  "set bookMinDepth for R8-P1-01A failed");
+					t5Eng.set_options("timeout_turn", 1000);
+					t5Eng.set_options("clock_p1", 0);
+					t5Eng.set_options("clock_p2", 0);
+					t5Eng.set_options("depth_limit", 1);
+					t5Pvs.clear();
+					t5Eng.search_clear();
+					t5Eng.go(RULE_BOARD_SIZE, gTh4);
+					t5Eng.wait_for_search_finished();
+					check(!t5Res.empty() && t5Res.front().pv.front() == Square(4, 7) &&
+							  t5Res.front().score == VALUE_DRAW && !t5Pvs.empty() &&
+							  t5Pvs.back().pv.front() == Square(4, 7) && t5Pvs.back().score == VALUE_DRAW,
+						  "R8-P1-01A (bookMinDepth=" + std::to_string(bookDepth) +
+							  "): stale LABEL_WIN allowing opponent TH4 must never be promoted over drawing (4,7)");
+				}
+				check(t5Eng.set_options("DatabaseBookMinDepth", 0), "restore bookMinDepth=0 failed");
+			}
+
+			// [R8-P1-01 Counterexample B] 224-stone board whose only remaining move (14,13) fills the board without
+			// making 5 (terminal full-board DRAW) carries stale LABEL_WIN (-29990): BOTH fixed-depth, pure-clock
+			// fast-path, and direct-book modes MUST report VALUE_DRAW, never +31989 win!
+			{
+				std::vector<Square> black224, white224, seq224;
+				for (int x = 0; x < 15; ++x) {
+					for (int y = 0; y < 15; ++y) {
+						if ((x + 2 * y) % 4 < 2)
+							black224.emplace_back(x, y);
+						else
+							white224.emplace_back(x, y);
+					}
+				}
+				for (size_t i = 0; i < white224.size(); ++i) {
+					seq224.push_back(black224[i]);
+					seq224.push_back(white224[i]);
+				}
+				const Square lastEmpty = black224.back();
+				check(seq224.size() == 224 && lastEmpty == Square(14, 13),
+					  "R8-P1-01B precondition: expected 224 stones and unique empty square (14,13)");
+				std::vector<Square> seq225 = seq224;
+				seq225.push_back(lastEmpty);
+				Database::DBRecord fullWinStale{Database::LABEL_WIN, -29990, 0, "stale-full-win"};
+				fullWinStale.set_depth_bound(6, BOUND_EXACT);
+				check(t5Eng.db_put(RULE_BOARD_SIZE, seq225, fullWinStale, fErr), "put seq225 stale win failed");
+				check(t5Eng.db_put(RULE_BOARD_SIZE, seq224, staleDraw, fErr), "put seq224 draw failed");
+
+				// Fixed-depth (depth=1) & direct-book (bookMinDepth=6)
+				for (int bookDepth : {0, 6}) {
+					check(t5Eng.set_options("DatabaseBookMinDepth", bookDepth),
+						  "set bookMinDepth for R8-P1-01B failed");
+					t5Eng.set_options("timeout_turn", 1000);
+					t5Eng.set_options("clock_p1", 0);
+					t5Eng.set_options("clock_p2", 0);
+					t5Eng.set_options("depth_limit", 1);
+					t5Pvs.clear();
+					t5Eng.search_clear();
+					t5Eng.go(RULE_BOARD_SIZE, seq224);
+					t5Eng.wait_for_search_finished();
+					check(!t5Res.empty() && t5Res.front().pv.front() == lastEmpty &&
+							  t5Res.front().score == VALUE_DRAW && !t5Pvs.empty() && t5Pvs.back().score == VALUE_DRAW,
+						  "R8-P1-01B (bookMinDepth=" + std::to_string(bookDepth) +
+							  "): 224-stone full-board draw must never be promoted to win");
+				}
+				check(t5Eng.set_options("DatabaseBookMinDepth", 0), "restore bookMinDepth=0 failed");
+
+				// Pure-clock single-move fast-path (timeout_turn=0 -> 0 nodes, VALUE_DRAW)
+				t5Eng.set_options("timeout_turn", 0);
+				t5Eng.set_options("depth_limit", 0);
+				t5Eng.set_options("clock_p1", 10000);
+				t5Eng.set_options("clock_p2", 10000);
+				t5Pvs.clear();
+				t5Visited.clear();
+				t5Eng.search_clear();
+				t5Eng.go(RULE_BOARD_SIZE, seq224);
+				t5Eng.wait_for_search_finished();
+				check(t5Eng.nodes_searched() == 0 && t5Visited.empty() && !t5Res.empty() &&
+						  t5Res.front().pv.front() == lastEmpty && t5Res.front().score == VALUE_DRAW &&
+						  !t5Pvs.empty() && t5Pvs.back().score == VALUE_DRAW,
+					  "R8-P1-01B (pure-clock): 224-stone full-board draw must match fixed-depth VALUE_DRAW");
+				t5Eng.set_options("timeout_turn", 1000);
 			}
 
 			// Writable mode with stale LABEL_LOSE (+29990) on G+W at depth=1 must NOT persist inverted LABEL_WIN on G!
@@ -2299,15 +2667,55 @@ void test_pr45_review_regressions() {
 				  "R7-P2-01: record flushed via lowercase databasereadonly=1 must survive close and reload");
 		}
 
-		// [R7-P2-02] Disabled Policy-LMR (used for dbExtraMoves / deferredDbLoseMoves) must ignore arbitrary
-		// stale MovePicker::curMoveScore() values across deep NonPV reductions.
+		// [R7-P2-02 & T8-03] Callsite Policy-LMR guard (`should_apply_policy_lmr`) + real deep (depth=12) NonPV
+		// `dbExtraMoves` integration probe exercising non-local DB fallback when all wide moves are blocked.
 		{
+			check(!should_apply_policy_lmr(/*moveFromPicker=*/false, /*mpHasPolicyScore=*/true, /*depth=*/12,
+										   /*moveCount=*/91, /*rootNode=*/false, /*opT5=*/0, /*newDepth=*/10),
+				  "T8-03: non-picker move sources (dbExtraMoves/deferredDbLoseMoves) must disable Policy-LMR");
+			check(should_apply_policy_lmr(/*moveFromPicker=*/true, /*mpHasPolicyScore=*/true, /*depth=*/12,
+										  /*moveCount=*/91, /*rootNode=*/false, /*opT5=*/0, /*newDepth=*/10),
+				  "T8-03: normal MovePicker late moves must keep Policy-LMR enabled");
 			SearchParams sp{};
 			const Depth rNeg = compute_lmr_reduction(12, 91, 2, false, -1000, false, true, false, false, sp);
 			const Depth rZero = compute_lmr_reduction(12, 91, 2, false, 0, false, true, false, false, sp);
 			const Depth rPos = compute_lmr_reduction(12, 91, 2, false, 2000, false, true, false, false, sp);
 			check(rNeg == 2 && rZero == 2 && rPos == 2,
 				  "R7-P2-02: applyPolicyLmr=false must keep baseReduction=2 independent of stale moveScore");
+
+			// Real deep NonPV probe on seqB in a clean DB (no record on seqB itself so Step 4b cannot cut early;
+			// all 90 wide replies = x, non-local (0,0) = LABEL_LOSE -> enters moves_loop, checks all 90 wide
+			// candidates, then falls back to dbExtraMoves (0,0) as move #91 at depth=12 NonPV cutNode=true!).
+			const auto deepNlPath = dir / "t8_deep_nonpv_extra.db";
+			Engine deepEng(16ULL * 1024ULL * 1024ULL);
+			deepEng.set_on_update_no_moves([](const InfoShort&) {});
+			deepEng.set_on_update_full([](const InfoFull&) {});
+			deepEng.set_on_iter([](const InfoIteration&) {});
+			deepEng.set_on_bestmove([](const std::vector<RootMove>&) {});
+			std::string dErr;
+			check(deepEng.load_database(deepNlPath, dErr), "load t8_deep_nonpv_extra.db failed: " + dErr);
+			check(deepEng.set_options("DatabaseReadonly", 1), "set readonly=1 for T8-03 failed");
+			const Position posSeqB = make_pos(seqB);
+			const auto seqBWide = genRootMove(posSeqB);
+			for (Square sq : seqBWide) {
+				std::vector<Square> blk = seqB;
+				blk.push_back(sq);
+				check(deepEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put deepEng wide block failed");
+			}
+			std::vector<Square> seqBDeepNl = seqB;
+			seqBDeepNl.emplace_back(0, 0);
+			Database::DBRecord deepNlLose{Database::LABEL_LOSE, 29992, 0, "deep-nonpv-nl"};
+			deepNlLose.set_depth_bound(6, BOUND_EXACT);
+			check(deepEng.db_put(RULE_BOARD_SIZE, seqBDeepNl, deepNlLose, dErr), "put seqBDeepNl failed");
+			Position probePos = posSeqB;
+			bool deepBlockSkipped = false;
+			uint64_t deepNodes = 0;
+			const Value deepNonPvVal =
+				EngineTestAccess::run_nonpv_probe(deepEng, probePos, /*depth=*/12, /*alpha=*/0, /*beta=*/1,
+												  /*cutNode=*/true, deepBlockSkipped, &deepNodes);
+			check(is_loss(deepNonPvVal) && deepBlockSkipped && deepNodes > seqBWide.size(),
+				  "T8-03: real depth=12 NonPV search on all-wide-blocked seqB must expand all wide moves and enter "
+				  "dbExtraMoves (0,0) cleanly");
 		}
 
 		// [R5-P1-02 & Sec 7.5 & Sec 7.6] Direct multi-worker reconciliation regression + real Threads=2 search.

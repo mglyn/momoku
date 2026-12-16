@@ -277,6 +277,28 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			}
 			filtered.push_back(rm);
 		}
+		// On an empty board (outside Swap1 fixed opening), also include any legal non-center
+		// LABEL_WIN DB candidate honoring searchmoves so it enters real search (and recursive
+		// block / multi-candidate clock handling) even when center (7,7) is not blocked.
+		if (pos.cntMove() == 0 && !limits.swap1 && !filtered.empty()) {
+			const int n = pos.gameSize();
+			for (int x = 0; x < n; ++x) {
+				for (int y = 0; y < n; ++y) {
+					const Square sq(x, y);
+					if (!pos.isLegalMove(sq))
+						continue;
+					if (!limits.searchmoves.empty() &&
+						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
+						continue;
+					if (std::find(filtered.begin(), filtered.end(), sq) != filtered.end())
+						continue;
+					Database::DBRecord rec;
+					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL) &&
+						Database::normalize_label(rec.label) == Database::LABEL_WIN)
+						filtered.emplace_back(sq);
+				}
+			}
+		}
 		// If every default root candidate (e.g. empty-board center (7,7)) was excluded by
 		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE / LABEL_WIN,
 		// or any evaluated non-NULL/non-blocked child on a quiet board) honoring searchmoves before

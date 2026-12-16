@@ -1221,6 +1221,12 @@ bool YXDBStorage::get_canonical(const DBKey& canonicalKey, DBRecord& record, DBR
 }
 
 bool YXDBStorage::get_child(const DBKey& rawParent, Square sq, DBRecord& record, DBRecordMask mask) const {
+	if (!is_valid_key(rawParent) || !sq.is_ok())
+		return false;
+	const int x = sq.x();
+	const int y = sq.y();
+	if (x < 0 || x >= rawParent.boardWidth || y < 0 || y >= rawParent.boardHeight)
+		return false;
 	const DBKey childKey = construct_child_key(rawParent, sq);
 	return get_canonical(childKey, record, mask);
 }
@@ -1276,10 +1282,12 @@ bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, Overw
 	const uint16_t keyStones = static_cast<uint16_t>(canonical.num_stones());
 	auto it = recordsMap.find(canonical);
 	if (it != recordsMap.end()) {
-		if (!check_overwrite(it->second, record, rule))
+		DBRecord candidate = it->second;
+		candidate.update(record, mask);
+		candidate = normalized_record(std::move(candidate));
+		if (!check_overwrite(it->second, candidate, rule))
 			return false;
-		it->second.update(record, mask);
-		it->second = normalized_record(std::move(it->second));
+		it->second = std::move(candidate);
 	} else {
 		DBRecord masked{};
 		masked.update(record, mask);

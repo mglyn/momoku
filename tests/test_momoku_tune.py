@@ -2548,6 +2548,63 @@ class TestMomokuTune(unittest.TestCase):
             invoke_main(rapfi_b, dir_a)
             self.assertEqual(run_calls, [64])
 
+            # [R8-P2-01] Model in Rapfi executable directory (absent in config dir) + extensionless model names +
+            # unparseable config.toml must all invalidate/disable cache reuse!
+            exe_dir = root_td / "bin_dir"
+            cfg_dir = root_td / "cfg_dir"
+            exe_dir.mkdir()
+            cfg_dir.mkdir()
+            rapfi_exe = exe_dir / "pbrain-rapfi"
+            rapfi_exe.write_bytes(b"rapfi-exe-bytes")
+            (exe_dir / "mix.bin.lz4").write_bytes(b"exe-dir-model-v1")
+            (cfg_dir / "config.toml").write_text(
+                '[[model.evaluator.weights]]\nweight_file = "mix.bin.lz4"\n',
+                encoding="utf-8",
+            )
+            me1 = bfdb.build_cache_manifest(rapfi_exe, cfg_dir)
+            self.assertIsNotNone(me1)
+            bfdb.atomic_write_json(work_dir / "evaluated.json", {"manifest": me1, "records": cached_evals})
+            bfdb.atomic_write_json(work_dir / "replies_cache.json", {"manifest": me1, "replies": {}})
+            # Replace model inside exe_dir in-place -> manifest MUST change and main() MUST re-evaluate all 64!
+            (exe_dir / "mix.bin.lz4").write_bytes(b"exe-dir-model-v2")
+            me2 = bfdb.build_cache_manifest(rapfi_exe, cfg_dir)
+            self.assertNotEqual(me1, me2, "R8-P2-01: replacing model in exe.parent must change cache manifest")
+            run_calls.clear()
+            invoke_main(rapfi_exe, cfg_dir)
+            self.assertEqual(run_calls, [64])
+
+            # Extensionless weight file in config dir replaced in-place -> manifest MUST change!
+            (cfg_dir / "black").write_bytes(b"extensionless-black-v1")
+            (cfg_dir / "config.toml").write_text(
+                '[[model.evaluator.weights]]\nweight_file_black = "black"\n',
+                encoding="utf-8",
+            )
+            mext1 = bfdb.build_cache_manifest(rapfi_exe, cfg_dir)
+            (cfg_dir / "black").write_bytes(b"extensionless-black-v2")
+            mext2 = bfdb.build_cache_manifest(rapfi_exe, cfg_dir)
+            self.assertIsNotNone(mext1)
+            self.assertNotEqual(mext1, mext2, "R8-P2-01: replacing extensionless weight file must change cache manifest")
+
+            # Unparseable config.toml -> manifest is None -> cache reuse disabled!
+            (cfg_dir / "config.toml").write_text("invalid = [unclosed\n", encoding="utf-8")
+            self.assertIsNone(bfdb.build_cache_manifest(rapfi_exe, cfg_dir))
+            bfdb.atomic_write_json(work_dir / "evaluated.json", {"manifest": None, "records": cached_evals})
+            run_calls.clear()
+            invoke_main(rapfi_exe, cfg_dir)
+            self.assertEqual(run_calls, [64])
+
+        # [R8-P2-02] RapfiAnalyst._until() and analyze() must reject ERROR / UNKNOWN protocol responses even when
+        # followed by valid MESSAGE + coordinate output (never silently cache failed analyses).
+        for err_line in ("ERROR model unavailable", "UNKNOWN INFO max_node 50000000", "ERROR invalid YXBLOCK"):
+            err_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+            err_analyst.send = lambda _cmd: None
+            err_analyst._board = lambda _moves: None
+            err_analyst.lines = bfdb.queue.Queue()
+            for ln in (err_line, "MESSAGE Depth 5-7 | Eval 120", "8,8"):
+                err_analyst.lines.put(ln)
+            with self.assertRaises(RuntimeError):
+                err_analyst.analyze([(7, 7)], 50_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()
