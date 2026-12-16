@@ -1837,6 +1837,26 @@ void test_pr45_review_regressions() {
 				  "empty board with only (7,7)=x must preserve all-blocked bestmove none / VALUE_DRAW");
 		}
 
+		// [Rebase onto 1c1bb84] select_search_tt_move() must preserve iteration-1 policy ordering when
+		// dbRanked == false, seed positively DB-ranked moves (tier >= 2), and never seed dbBlocked moves.
+		{
+			std::vector<RootMove> rms{RootMove(Square(7, 7)), RootMove(Square(8, 8))};
+			check(select_search_tt_move(true, 0, 0, 2, false, Square::NONE, rms) == Square::NONE,
+				  "unranked iteration-1 rootMoves[0] must not seed ttMove");
+			rms[0].dbRanked = true;
+			check(select_search_tt_move(true, 0, 0, 2, false, Square::NONE, rms) == Square(7, 7),
+				  "positively DB-ranked iteration-1 rootMoves[0] must seed ttMove");
+			rms[0].dbBlocked = true;
+			check(select_search_tt_move(true, 0, 0, 2, false, Square::NONE, rms) == Square::NONE,
+				  "DB-blocked rootMoves[0] must never seed ttMove even when dbRanked");
+			check(select_search_tt_move(true, 1, 0, 2, false, Square::NONE, rms) == Square::NONE,
+				  "DB-blocked rootMoves[0] must never seed ttMove on later iterations");
+			check(select_search_tt_move(true, 0, 0, 2, true, Square(7, 7), rms) == Square::NONE,
+				  "warm probed TT move that is DB-blocked must not seed ttMove");
+			check(select_search_tt_move(true, 0, 0, 2, true, Square(8, 8), rms) == Square(8, 8),
+				  "unblocked warm probed TT move must still seed ttMove");
+		}
+
 		// [R5-P1-02 & Sec 7.5] Direct multi-worker reconciliation regression + real Threads=2 all-blocked search.
 		{
 			Engine mtEngine(16ULL * 1024ULL * 1024ULL);
