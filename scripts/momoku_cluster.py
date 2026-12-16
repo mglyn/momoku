@@ -458,6 +458,29 @@ def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:
             )
 
 
+def find_forbidden_database_opts_in_job_cfg(job_kind: str, cfg: dict[str, Any]) -> list[str]:
+    """Return any forbidden per-side Database* UCI options embedded in a cluster job config."""
+    if not isinstance(cfg, dict):
+        return []
+    found: list[str] = []
+    sides: list[tuple[str, Any]] = []
+    if job_kind == "sprt":
+        sides.append(("base_opts", cfg.get("base_opts")))
+        sides.append(("cand_opts", cfg.get("cand_opts")))
+    else:
+        for p in cfg.get("participants") or []:
+            if isinstance(p, dict):
+                sides.append((f"participant {p.get('label', '?')!r} opts", p.get("opts")))
+    for label, opts in sides:
+        if not isinstance(opts, dict):
+            continue
+        for k in opts.keys():
+            lk = str(k).strip().lower()
+            if lk in mt.DATABASE_OPTION_NAMES:
+                found.append(f"{label}.{k}")
+    return found
+
+
 def normalize_job_nnue_pins(
     use_nnue: bool,
     nnue_sha256_raw: Any = None,
@@ -1723,7 +1746,33 @@ class ClusterStore:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
 
             # Defense-in-depth startup audit: invalidate any non-freestyle job containing completed
-            # non-fault tasks without verified matching rule identity (including NULL / malformed rows).
+            # non-fault tasks without verified matching rule identity (including NULL / malformed rows),
+            # and invalidate any pre-upgrade job carrying forbidden per-side Database* UCI options.
+            db_opt_audit_jobs = self.conn.execute(
+                "SELECT job_id, kind, status, config_json FROM jobs WHERE status != 'INVALID'"
+            ).fetchall()
+            for drow in db_opt_audit_jobs:
+                jid = drow["job_id"]
+                try:
+                    dcfg = json.loads(drow["config_json"])
+                except Exception:
+                    continue
+                bad_db_opts = find_forbidden_database_opts_in_job_cfg(drow["kind"], dcfg)
+                if bad_db_opts:
+                    reason = (
+                        "legacy cluster job carries forbidden database UCI option(s): "
+                        + ", ".join(bad_db_opts[:5])
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+
             rule_audit_jobs = self.conn.execute(
                 "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
             ).fetchall()
@@ -2450,6 +2499,8 @@ class ClusterStore:
         local_bin_digests: dict[str, str] | None,
         worker_capabilities: list[str] | set[str] | None = None,
     ) -> bool:
+        if find_forbidden_database_opts_in_job_cfg(job_kind, cfg):
+            return False
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
         has_dual_nnue = bool(
             (cfg.get("nnue_black_sha256") or "").strip() or (cfg.get("nnue_white_sha256") or "").strip()
@@ -2549,6 +2600,22 @@ class ClusterStore:
                 if jid in skip_set:
                     continue
                 cfg = json.loads(job["config_json"])
+                bad_db_opts = find_forbidden_database_opts_in_job_cfg(job["kind"], cfg)
+                if bad_db_opts:
+                    reason = (
+                        "cluster job carries forbidden database UCI option(s): "
+                        + ", ".join(bad_db_opts[:5])
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+                    continue
                 if not self._worker_can_run_job(
                     job["kind"],
                     cfg,
@@ -2855,6 +2922,29 @@ class ClusterStore:
                     "UPDATE workers SET pairs_done = pairs_done + ?, last_seen=? WHERE worker_id=?",
                     (accepted, now, worker_id),
                 )
+                return {
+                    "accepted": accepted,
+                    "duplicates": duplicates,
+                    "rejected": rejected + len(non_fault_raw),
+                    "job_status": "INVALID",
+                }
+
+            bad_db_opts = find_forbidden_database_opts_in_job_cfg(job["kind"], cfg)
+            if bad_db_opts:
+                if job_active:
+                    reason = (
+                        "cluster job carries forbidden database UCI option(s): "
+                        + ", ".join(bad_db_opts[:5])
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, job_id),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (job_id,),
+                    )
                 return {
                     "accepted": accepted,
                     "duplicates": duplicates,

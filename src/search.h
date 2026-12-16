@@ -62,7 +62,25 @@ struct Stack {
 	int16_t dbValueDepth = INT16_MIN;
 	FType moveFT[2];
 	bool ttPv;
-	bool dbChildWritten = false;
+	uint8_t dbFlags = 0; // bit 0: child DB record written, bit 1: LABEL_BLOCKMOVE skipped in subtree
+
+	static constexpr uint8_t DB_FLAG_CHILD_WRITTEN = 1u << 0;
+	static constexpr uint8_t DB_FLAG_BLOCK_SKIPPED = 1u << 1;
+
+	bool db_child_written() const {
+		return (dbFlags & DB_FLAG_CHILD_WRITTEN) != 0;
+	}
+	void set_db_child_written(bool v) {
+		dbFlags = v ? static_cast<uint8_t>(dbFlags | DB_FLAG_CHILD_WRITTEN)
+					: static_cast<uint8_t>(dbFlags & ~DB_FLAG_CHILD_WRITTEN);
+	}
+	bool db_block_skipped() const {
+		return (dbFlags & DB_FLAG_BLOCK_SKIPPED) != 0;
+	}
+	void set_db_block_skipped(bool v) {
+		dbFlags = v ? static_cast<uint8_t>(dbFlags | DB_FLAG_BLOCK_SKIPPED)
+					: static_cast<uint8_t>(dbFlags & ~DB_FLAG_BLOCK_SKIPPED);
+	}
 };
 static_assert(sizeof(Stack) <= 24, "Keep Stack compact so adjacent search plies share cache lines");
 
@@ -211,7 +229,7 @@ class Worker {
 	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
 							 Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
 	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
-							 Bound bound, Square excludedMove, const DBProbeState& db);
+							 Bound bound, Square excludedMove, bool partialSearch, const DBProbeState& db);
 	void adjust_pv_database_value(bool PvNode, Value alpha, Value beta, Depth depth, Square bestMove, Stack* ss,
 								  const DBProbeState& db, Value& bestValue, Bound& bound) const;
 
@@ -242,8 +260,10 @@ class Worker {
 	bool rolledBackBestPv = false;
 	bool iterSingularRoot = false;
 	bool rootAllBlockedByDb = false;
+	bool rootFilteredByDb = false;
 	bool dbSearchActive = false;
 	uint16_t dbMaxStones = 0;
+	size_t activeMultiPV = 0;
 	Value rootDelta;
 
 	size_t threadIdx;

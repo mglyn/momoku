@@ -31,6 +31,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -41,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_books as bb  # noqa: E402
 
 N = 15
-DEPTH_EVAL_RE = re.compile(r"Depth\s+(\d+)-\d+\s*\|\s*Eval\s+([+-]M\d+|[+-]?\d+)")
+DEPTH_EVAL_RE = re.compile(r"Depth\s+(\d+)-\d+\s*\|\s*Eval\s+([+-]?M\d+|[+-]?\d+)(?=\s|$)")
 MOVE_RE = re.compile(r"^(\d+),(\d+)$")
 Moves = list[tuple[int, int]]
 VALID_DB_LABELS = frozenset({"none", "w", "l", "d", "!", "x", "null"})
@@ -90,9 +91,16 @@ def invert_label(label: str) -> str:
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class RapfiAnalyst:
@@ -311,15 +319,32 @@ def canonical_with_transform(moves: Moves) -> tuple[tuple, int, int]:
     return (len(moves), best_tuple), best_mirror, best_turns
 
 
+def _parse_coord_pair(raw: Any) -> tuple[int, int] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    x, y = raw[0], raw[1]
+    if type(x) is not int or type(y) is not int:
+        return None
+    if not (0 <= x < N and 0 <= y < N):
+        return None
+    return (x, y)
+
+
 def mapped_best_for(moves: Moves, rec: dict[str, Any]) -> tuple[int, int] | None:
     """Map rec['best'] from rec['moves']'s orientation into `moves`'s D4 frame."""
-    raw_best = rec.get("best")
-    if not raw_best or len(raw_best) != 2:
+    parsed_best = _parse_coord_pair(rec.get("best"))
+    if parsed_best is None:
         return None
-    bx, by = int(raw_best[0]), int(raw_best[1])
-    if not (0 <= bx < N and 0 <= by < N):
+    bx, by = parsed_best
+    raw_rec_moves = rec.get("moves")
+    if not isinstance(raw_rec_moves, list):
         return None
-    rec_moves = [tuple(m) for m in rec["moves"]]
+    rec_moves: Moves = []
+    for m in raw_rec_moves:
+        pt = _parse_coord_pair(m)
+        if pt is None:
+            return None
+        rec_moves.append(pt)
     if (bx, by) in rec_moves:
         return None
     k_rec, m_rec, t_rec = canonical_with_transform(rec_moves)
@@ -339,36 +364,35 @@ def validate_db_record(rec: dict[str, Any]) -> dict[str, Any] | None:
     raw_moves = rec.get("moves")
     if not isinstance(raw_moves, list):
         return None
-    try:
-        mv = [(int(m[0]), int(m[1])) for m in raw_moves]
-    except (TypeError, ValueError, IndexError):
-        return None
+    mv: Moves = []
+    for m in raw_moves:
+        pt = _parse_coord_pair(m)
+        if pt is None:
+            return None
+        mv.append(pt)
     if not valid_position(mv):
         return None
-    label = str(rec.get("label", "")).strip()
-    bound = str(rec.get("bound", "")).strip()
+    raw_label = rec.get("label")
+    raw_bound = rec.get("bound")
+    if not isinstance(raw_label, str) or not isinstance(raw_bound, str):
+        return None
+    label = raw_label.strip()
+    bound = raw_bound.strip()
     if label not in VALID_DB_LABELS or bound not in VALID_DB_BOUNDS:
         return None
-    try:
-        value = int(rec["value"])
-        depth = int(rec["depth"])
-        nodes = int(rec.get("nodes", 0))
-    except (KeyError, TypeError, ValueError):
+    value = rec.get("value")
+    depth = rec.get("depth")
+    nodes = rec.get("nodes", 0)
+    if type(value) is not int or type(depth) is not int or type(nodes) is not int:
         return None
     if not (-30000 <= value <= 30000) or not (0 <= depth <= 8191) or nodes < 0:
         return None
     best = None
     if rec.get("best") is not None:
-        raw_best = rec["best"]
-        if not isinstance(raw_best, (list, tuple)) or len(raw_best) != 2:
+        parsed_best = _parse_coord_pair(rec["best"])
+        if parsed_best is None or parsed_best in mv:
             return None
-        try:
-            bx, by = int(raw_best[0]), int(raw_best[1])
-        except (TypeError, ValueError):
-            return None
-        if not (0 <= bx < N and 0 <= by < N) or (bx, by) in mv:
-            return None
-        best = [bx, by]
+        best = [parsed_best[0], parsed_best[1]]
     return {
         "moves": mv,
         "best": best,
@@ -378,6 +402,54 @@ def validate_db_record(rec: dict[str, Any]) -> dict[str, Any] | None:
         "bound": bound,
         "nodes": nodes,
     }
+
+
+def merge_cached_replies(
+    mv: Moves, entry: Any, rnodes: int, seed: list[tuple[int, int]]
+) -> tuple[list[tuple[int, int]], bool]:
+    """Merge validated cached replies from replies_cache.json into `seed`."""
+    merged = list(seed)
+    if not isinstance(entry, dict):
+        return merged, False
+    raw_nodes = entry.get("nodes", 0)
+    raw_replies = entry.get("replies")
+    if type(raw_nodes) is not int or raw_nodes < rnodes or not isinstance(raw_replies, list):
+        return merged, False
+    for r in raw_replies:
+        rt = _parse_coord_pair(r)
+        if rt is None or rt in mv or rt in merged:
+            continue
+        merged.append(rt)
+    return merged, True
+
+
+def verify_momoku_db_build_receipt(stdout: str, tmp_out: Path, expected_count: int, compress: bool) -> None:
+    """Strictly verify Momoku stdout receipts from dbput / dbsave / dbinfo."""
+    expected_saved = f"info string db saved {tmp_out} records {expected_count}"
+    expected_loaded = (
+        f"info string db loaded {tmp_out} records {expected_count} "
+        f"dirty 0 readonly 1 compress {1 if compress else 0}"
+    )
+    put_ok_count = 0
+    saved_count = 0
+    loaded_count = 0
+    for ln in stdout.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if re.fullmatch(r"info string db put ok records \d+", s):
+            put_ok_count += 1
+        elif s == expected_saved:
+            saved_count += 1
+        elif s == expected_loaded:
+            loaded_count += 1
+        else:
+            raise RuntimeError(f"unexpected momoku output while building DB: {s}")
+    if put_ok_count != expected_count or saved_count != 1 or loaded_count != 1:
+        raise RuntimeError(
+            f"momoku DB build receipt mismatch: expected={expected_count}, "
+            f"put_ok={put_ok_count}, saved={saved_count}, loaded={loaded_count}"
+        )
 
 
 def pos_key(moves: Moves) -> tuple:
@@ -433,62 +505,40 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
         validated_ordered.append(vr)
     ordered = validated_ordered
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp_out.unlink(missing_ok=True)
-    proc = subprocess.Popen(
-        [str(momoku_bin)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    lines = [
-        "setoption name Hash value 16",
-        f"setoption name DatabaseCompress value {'true' if compress else 'false'}",
-        "setoption name DatabaseBackups value 0",
-        f"setoption name DatabaseFile value {tmp_out}",
-    ]
-    for r in ordered:
-        mv_str = " ".join(f"{x},{y}" for x, y in r["moves"])
-        if mv_str:
-            lines.append(f"position startpos moves {mv_str}")
-        else:
-            lines.append("position startpos")
-        lines.append(f"dbput label {r['label']} value {r['value']} depth {r['depth']} bound {r['bound']}")
-    lines.append("dbsave")
-    lines.append("dbinfo")
-    lines.append("quit")
-    stdout, stderr = proc.communicate("\n".join(lines) + "\n", timeout=300)
-    if proc.returncode != 0:
-        tmp_out.unlink(missing_ok=True)
-        raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")
-    put_ok_count = 0
-    saw_saved = False
-    loaded_records: int | None = None
-    for ln in stdout.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        if s.startswith("info string db put ok"):
-            put_ok_count += 1
-        elif s.startswith("info string db saved "):
-            saw_saved = True
-        elif s.startswith("info string db loaded "):
-            m = re.search(r"\brecords\s+(\d+)\b", s)
-            if m:
-                loaded_records = int(m.group(1))
-        else:
-            tmp_out.unlink(missing_ok=True)
-            raise RuntimeError(f"unexpected momoku output while building DB: {s}")
-    if put_ok_count != len(ordered) or not saw_saved or loaded_records != len(ordered):
-        tmp_out.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"momoku DB build receipt mismatch: expected={len(ordered)}, "
-            f"put_ok={put_ok_count}, saved={saw_saved}, loaded_records={loaded_records}"
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=f".{out_path.name}.") as tmp_dir:
+        tmp_out = Path(tmp_dir) / out_path.name
+        proc = subprocess.Popen(
+            [str(momoku_bin)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
         )
-    os.replace(tmp_out, out_path)
+        assert proc.stdin is not None and proc.stdout is not None
+        lines = [
+            "setoption name Hash value 16",
+            f"setoption name DatabaseCompress value {'true' if compress else 'false'}",
+            "setoption name DatabaseBackups value 0",
+            f"setoption name DatabaseFile value {tmp_out}",
+        ]
+        for r in ordered:
+            mv_str = " ".join(f"{x},{y}" for x, y in r["moves"])
+            if mv_str:
+                lines.append(f"position startpos moves {mv_str}")
+            else:
+                lines.append("position startpos")
+            lines.append(f"dbput label {r['label']} value {r['value']} depth {r['depth']} bound {r['bound']}")
+        lines.append("dbsave")
+        lines.append("dbinfo")
+        lines.append("quit")
+        stdout, stderr = proc.communicate("\n".join(lines) + "\n", timeout=300)
+        if proc.returncode != 0:
+            raise RuntimeError(f"momoku exited {proc.returncode}: {stderr}\n{stdout[-500:]}")
+        verify_momoku_db_build_receipt(stdout, tmp_out, len(ordered), compress)
+        if not tmp_out.is_file():
+            raise RuntimeError(f"momoku reported save success but temp DB file is missing: {tmp_out}")
+        os.replace(tmp_out, out_path)
     size_kb = out_path.stat().st_size / 1024.0
     evaluated_cnt = sum(1 for r in ordered if r["label"] != "null")
     label_counts: dict[str, int] = {}
@@ -642,12 +692,8 @@ def main() -> int:
                     bm = mapped_best_for(mv, rec)
                     if bm is not None:
                         seed.append(bm)
-                if entry is not None and entry.get("nodes", 0) >= rnodes:
-                    for r in entry["replies"]:
-                        rt = (int(r[0]), int(r[1]))
-                        if rt not in mv and rt not in seed:
-                            seed.append(rt)
-                if len(seed) >= k and entry is not None and entry.get("nodes", 0) >= rnodes:
+                seed, cache_ok = merge_cached_replies(mv, entry, rnodes, seed)
+                if cache_ok and len(seed) >= k:
                     cached_out[mkey] = seed[:k]
                 else:
                     todo_items.append((mv, seed))

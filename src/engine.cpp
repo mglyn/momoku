@@ -103,8 +103,11 @@ Engine::Engine(std::size_t initialHashBytes) {
 Engine::~Engine() {
 	wait_for_search_finished();
 	if (database && database->is_dirty() && options["DatabaseReadonly"] == 0) {
-		std::string ignoredError;
-		database->flush(ignoredError);
+		try {
+			std::string ignoredError;
+			database->flush(ignoredError);
+		} catch (...) {
+		}
 	}
 }
 
@@ -130,6 +133,10 @@ bool Engine::set_options(std::string option, size_t value) {
 	}
 
 	if (options.count(option)) {
+		if (option == "DatabaseReadonly") {
+			std::string ignoredError;
+			return set_database_readonly(value != 0, ignoredError);
+		}
 		wait_for_search_finished();
 		if (option == "Threads")
 			value = std::max<size_t>(1, value);
@@ -274,6 +281,18 @@ bool Engine::save_database(std::string& error) {
 		return false;
 	}
 	return database->flush(error);
+}
+
+bool Engine::set_database_readonly(bool readonly, std::string& error) {
+	wait_for_search_finished();
+	error.clear();
+	const bool wasWritable = options["DatabaseReadonly"] == 0;
+	if (readonly && wasWritable && database && database->is_dirty()) {
+		if (!database->flush(error))
+			return false;
+	}
+	options["DatabaseReadonly"] = readonly ? 1 : 0;
+	return true;
 }
 
 bool Engine::has_database() const {

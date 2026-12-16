@@ -257,7 +257,8 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		for (const auto& m : legalmoves)
 			rootMoves.emplace_back(m);
 
-	const bool hadRootMovesBeforeDb = !rootMoves.empty();
+	const size_t rootMovesBeforeDb = rootMoves.size();
+	const bool hadRootMovesBeforeDb = rootMovesBeforeDb > 0;
 	// Synchronize root LABEL_BLOCKMOVE exclusions across all worker threads before dispatching.
 	if (Database::YXDBStorage* db = main_thread()->worker->dbClient.get_storage();
 		db != nullptr && !rootMoves.empty() &&
@@ -276,6 +277,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		rootMoves.swap(filtered);
 	}
 	const bool allBlockedByDb = hadRootMovesBeforeDb && rootMoves.empty();
+	const bool filteredByDb = rootMoves.size() < rootMovesBeforeDb;
 
 	SearchParams snapshotParams;
 	forEachTuneParam([&](const TuneParamDesc& desc) {
@@ -294,6 +296,8 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->completedRootScore = VALUE_NONE;
 			thread->worker->rolledBackBestPv = false;
 			thread->worker->rootAllBlockedByDb = allBlockedByDb;
+			thread->worker->rootFilteredByDb = filteredByDb;
+			thread->worker->activeMultiPV = 0;
 			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
 			thread->worker->rootPos = pos;
 		});
