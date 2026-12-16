@@ -1743,6 +1743,25 @@ void test_opt_does_not_pollute_tt_eval(SearchHarness& harness) {
 	check(stored == VALUE_NONE, "opT node must store VALUE_NONE rather than parent-negated proxy eval in TT");
 }
 
+void test_tt_threat_history_contracts() {
+	// TT cutoff history bucket selection: threat moves route to HIST_THREAT, quiet moves
+	// route to HIST_QUIET, and non-threat non-quiet patterns (e.g. Renju Forbid) are skipped.
+	check(select_tt_cutoff_history_bucket(true, TH3) == HIST_THREAT, "TH3 threat TT move must use HIST_THREAT");
+	check(select_tt_cutoff_history_bucket(true, T4) == HIST_THREAT, "T4 threat TT move must use HIST_THREAT");
+	check(select_tt_cutoff_history_bucket(true, TH4) == HIST_THREAT, "TH4 threat TT move must use HIST_THREAT");
+	check(select_tt_cutoff_history_bucket(false, TNone) == HIST_QUIET, "quiet TT move must use HIST_QUIET");
+	check(select_tt_cutoff_history_bucket(false, Forbid) == -1, "forbidden TT move must skip history update");
+
+	// Fail-high margin bonus depth: skip <= 1-ply leaf cutoffs (depth <= 2),
+	// reward strong beta cutoffs (> beta + 100) by +2 half-plies at depth >= 3.
+	check(compute_history_bonus_depth(1, 500, 100) == 1, "depth-1 leaf cutoff must not get bonus depth");
+	check(compute_history_bonus_depth(2, 500, 100) == 2, "depth-2 1-ply leaf cutoff must not get bonus depth");
+	check(compute_history_bonus_depth(3, 200, 100) == 3, "exact beta+100 boundary must not get bonus depth");
+	check(compute_history_bonus_depth(3, 201, 100) == 5, "depth-3 bestValue > beta+100 must add +2 half-plies");
+	check(compute_history_bonus_depth(10, VALUE_MATE - 6, VALUE_INFINITE) == 10,
+		  "PV node with beta == VALUE_INFINITE must not get bonus depth");
+}
+
 void test_tt_cutoff_contracts() {
 	check(can_tt_cutoff(false, 8, 8, 150, 100, BOUND_LOWER),
 		  "non-PV exact-depth fail-high TT entry (ttValue > beta) must cut off");
@@ -3404,6 +3423,7 @@ int main(int argc, char** argv) {
 		run_test("opt_defense_countermove_ordering", test_opt_defense_countermove_ordering);
 		run_test("opt_does_not_pollute_tt_eval", [&] { test_opt_does_not_pollute_tt_eval(harness); });
 		run_test("tt_cutoff_contracts", test_tt_cutoff_contracts);
+		run_test("tt_threat_history_contracts", test_tt_threat_history_contracts);
 		run_test("root_first_iteration_tt_move_contracts",
 				 [&] { test_root_first_iteration_tt_move_contracts(harness); });
 		run_test("root_pv_and_aborted_fallback_contracts",

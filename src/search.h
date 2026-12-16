@@ -332,6 +332,10 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
 
+Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta);
+
+int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT);
+
 Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
 							 Square probedTtMove, const std::vector<RootMove>& rootMoves);
 

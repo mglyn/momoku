@@ -200,6 +200,20 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
+Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta) {
+	// Skip <= 1-ply leaf cutoffs (depth <= 2) where statBonus(1) == 0 and a +2 jump
+	// magnifies leaf static-eval noise; above 1 ply, reward decisive fail-highs (> beta + 100).
+	return depth + (depth >= 3 && bestValue > beta + 100 ? 2 : 0);
+}
+
+int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT) {
+	if (isThreat)
+		return HIST_THREAT;
+	if (ttFT == TNone)
+		return HIST_QUIET;
+	return -1;
+}
+
 Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
 							 Square probedTtMove, const std::vector<RootMove>& rootMoves) {
 	if (!rootNode)
@@ -1161,18 +1175,20 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At non-PV nodes we check for an early TT cutoff
 	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
-		// Update move heuristics for ttMove
+		// Update move heuristics for ttMove (quiet and threat moves alike; skip Renju Forbid)
 		// Validate ttMove first
-		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5 && pos.type(us, ttData.move) == TNone) {
-
-			int bonus = statBonus(depth, params);
-
-			const int ttDelta = ttData.value >= beta ? bonus : -bonus;
-			mainHistory[us][ttData.move][HIST_QUIET] << ttDelta;
-			if (st.move != Square::NONE)
-				cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
-			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
-				cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5) {
+			const FType ttFT = pos.type(us, ttData.move);
+			const int histBucket = select_tt_cutoff_history_bucket(pos.isThreatType(us, ttFT), ttFT);
+			if (histBucket >= 0) {
+				const int bonus = statBonus(depth, params);
+				const int ttDelta = ttData.value >= beta ? bonus : -bonus;
+				mainHistory[us][ttData.move][histBucket] << ttDelta;
+				if (st.move != Square::NONE)
+					cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+				if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+					cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+			}
 		}
 
 		return ttData.value;
@@ -1596,7 +1612,7 @@ moves_loop:
 	// we update the stats of searched moves.
 	else if (bestMove) {
 
-		int bonus = statBonus(depth, params);
+		const int bonus = statBonus(compute_history_bonus_depth(depth, bestValue, beta), params);
 
 		const int prev1Idx = st.move != Square::NONE ? st.move.moveIndex() : -1;
 		const int prev2Idx =
