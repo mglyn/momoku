@@ -98,6 +98,8 @@ struct RootMove {
 	bool scoreUpperbound = false;
 	bool swap = false;
 	bool dbBlocked = false;
+	bool dbVisited = false;
+	bool dbWinRefuted = false;
 	uint8_t dbTier = 1; // 3 = LABEL_WIN, 2 = evaluated/draw, 1 = unknown (default), 0 = LABEL_LOSE
 	int selDepth = 0;
 	std::vector<Square> pv;
@@ -267,6 +269,7 @@ class Worker {
 	bool iterSingularRoot = false;
 	bool rootAllBlockedByDb = false;
 	bool rootFilteredByDb = false;
+	bool rootHasDbFallbackMoves = false;
 	bool dbSearchActive = false;
 	uint16_t dbMaxStones = 0;
 	size_t activeMultiPV = 0;

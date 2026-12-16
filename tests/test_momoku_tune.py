@@ -2370,27 +2370,52 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(json.loads(jpath.read_text(encoding="utf-8")), {"ok": True})
             self.assertEqual([p.name for p in Path(td).iterdir()], ["cache.json"])
 
-        # Mocked RapfiAnalyst.analyze(): picks last MESSAGE line and handles forced-reply child recursion cleanly.
+        # [T9-04 & R9-P2-03] Mocked RapfiAnalyst.analyze(): picks last MESSAGE line; unscored replies lift child
+        # evaluations ONLY when the move is independently provably forced (unique opponent 5-in-a-row threat with no
+        # own immediate 5-in-a-row win), rejecting arbitrary non-forced unscored replies!
         analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
         analyst.send = lambda _cmd: None
         analyst._board = lambda _moves: None
+        # Forced defense position: Black has 3 stones at (0,0)-(2,0) + distant (14,14) (NO immediate Black win);
+        # White has 4 in a row at (0,2)-(3,2) -> UNIQUE immediate White 5-in-a-row square is (4,2).
+        forced_pos = [(0, 0), (0, 2), (1, 0), (1, 2), (2, 0), (2, 2), (14, 14), (3, 2)]
+        # Non-forced counterexample (R9-P2-03): Black ALREADY has immediate win at (4,0), so unscored (7,7) is NOT forced!
+        win_available_pos = [(0, 0), (0, 2), (1, 0), (1, 2), (2, 0), (2, 2), (3, 0), (3, 2)]
+        self.assertTrue(bfdb.is_provably_forced_move(forced_pos, (4, 2)))
+        self.assertFalse(bfdb.is_provably_forced_move(forced_pos, (7, 7)))
+        self.assertFalse(bfdb.is_provably_forced_move(win_available_pos, (7, 7)))
+        self.assertFalse(bfdb.is_provably_forced_move(win_available_pos, (4, 2)))
+        self.assertFalse(bfdb.is_provably_forced_move([(7, 7)], (8, 8)))
+
         scripted_responses = iter([
             [
                 "MESSAGE Depth 8-12 | Eval +10",
                 "MESSAGE Depth 14-24 | Eval -M8 | Speed 500",
                 "8,8",
             ],
-            # Forced reply without MESSAGE -> recurses into child which returns +120 @ depth 10 -> negated -120 @ 11
-            ["8,8"],
+            # Truly unique forced defense (4,2) without MESSAGE -> recurses into child (+120 @ d10 -> -120 @ d11)
+            ["4,2"],
             ["MESSAGE Depth 10-16 | Eval +120", "6,6"],
+            # Negative control 1 (R9-P2-03): Black has immediate win (4,0), unscored (7,7) must return None (NOT fake loss)!
+            ["7,7"],
+            # Negative control 2 (T9-04): 224 legal replies after [(7,7)], unscored (8,8) must return None!
+            ["8,8"],
         ])
         analyst._until = lambda _pred, timeout=900.0: next(scripted_responses)
         r_multi = analyst.analyze([(7, 7)], 1000)
         self.assertIsNotNone(r_multi)
         self.assertEqual((r_multi["label"], r_multi["value"], r_multi["depth"], r_multi["best"]), ("w", -29992, 14, [8, 8]))
-        r_forced = analyst.analyze([(7, 7)], 1000)
+        r_forced = analyst.analyze(forced_pos, 1000)
         self.assertIsNotNone(r_forced)
-        self.assertEqual((r_forced["label"], r_forced["value"], r_forced["depth"], r_forced["best"]), ("none", -120, 11, [8, 8]))
+        self.assertEqual((r_forced["label"], r_forced["value"], r_forced["depth"], r_forced["best"]), ("none", -120, 11, [4, 2]))
+        self.assertIsNone(
+            analyst.analyze(win_available_pos, 1000),
+            "R9-P2-03: unscored non-forced reply when side-to-move has immediate win must return None",
+        )
+        self.assertIsNone(
+            analyst.analyze([(7, 7)], 1000),
+            "T9-04: unscored reply on non-forced 1-stone position must return None",
+        )
 
         # [R7-P2-03] Cache manifest identity binding + analysis-only label validation in build_freestyle_db.py.
         for ok_lbl in ("none", "w", "l", "d"):
@@ -2592,6 +2617,145 @@ class TestMomokuTune(unittest.TestCase):
             run_calls.clear()
             invoke_main(rapfi_exe, cfg_dir)
             self.assertEqual(run_calls, [64])
+
+            # [R9-P2-01] Relative `--rapfi-dir` must resolve to the exact same absolute `config.toml` in BOTH
+            # build_cache_manifest() and RapfiAnalyst subprocess Popen arguments (never `models/models/config.toml`)!
+            rel_dir = root_td / "rel_models"
+            rel_dir.mkdir()
+            (rel_dir / "config.toml").write_text('model_file = "m.bin"\n', encoding="utf-8")
+            (rel_dir / "m.bin").write_bytes(b"rel-model-v1")
+            captured_popen: list[tuple[list[str], Path]] = []
+
+            class DummyProc:
+                def __init__(self, reply: str = "OK"):
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO(reply + "\n")
+                    self.waited = 0
+                    self.killed = 0
+
+                def wait(self, timeout=None):
+                    self.waited += 1
+                    return 0
+
+                def kill(self):
+                    self.killed += 1
+
+            def fake_popen(cmd, cwd=None, **_kw):
+                captured_popen.append((list(cmd), Path(cwd)))
+                return DummyProc("OK")
+
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(root_td)
+                m_rel = bfdb.build_cache_manifest(rapfi_a, Path("rel_models"))
+                m_abs = bfdb.build_cache_manifest(rapfi_a, rel_dir.resolve())
+                self.assertEqual(m_rel, m_abs)
+                with patch.object(bfdb.subprocess, "Popen", side_effect=fake_popen):
+                    ra_rel = bfdb.RapfiAnalyst(rapfi_a, Path("rel_models"))
+                    ra_rel.close()
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(len(captured_popen), 1)
+            cmd_used, cwd_used = captured_popen[0]
+            self.assertEqual(cwd_used, rel_dir.resolve())
+            self.assertEqual(Path(cmd_used[2]), (rel_dir / "config.toml").resolve())
+            self.assertTrue(Path(cmd_used[2]).is_absolute())
+
+            # [R9-P2-02] Replacing model weights during AnalystPool.__init__() OR during pool.run() must raise
+            # RuntimeError, close the pool, and refuse to write mixed-model results under the old manifest!
+            (rel_dir / "m.bin").write_bytes(b"model-A")
+            work_r9 = root_td / "work_r9"
+            work_r9.mkdir()
+            pool_closed_flags: list[bool] = []
+
+            class SwapOnInitPool:
+                def __init__(self, _exe, wd, _size):
+                    (Path(wd) / "m.bin").write_bytes(b"model-B")
+
+                def run(self, _fn, items, _label, on_result=None):
+                    raise AssertionError("pool.run() must not execute when manifest changed during pool init")
+
+                def close(self):
+                    pool_closed_flags.append(True)
+
+            argv_r9 = [
+                "build_freestyle_db.py",
+                "--rapfi",
+                str(rapfi_a),
+                "--rapfi-dir",
+                str(rel_dir),
+                "--momoku",
+                str(root_td / "momoku"),
+                "--work",
+                str(work_r9),
+                "--output",
+                str(root_td / "out_r9.db"),
+                "--profile",
+                "flagship",
+            ]
+            with (
+                patch.object(sys, "argv", argv_r9),
+                patch.object(bfdb, "AnalystPool", SwapOnInitPool),
+                patch.object(bfdb, "write_yxdb_via_momoku", side_effect=fake_write_db),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bfdb.main()
+            self.assertEqual(pool_closed_flags, [True], "R9-P2-02: pool must still be closed on manifest drift")
+            self.assertFalse((work_r9 / "evaluated.json").exists(), "R9-P2-02: must not write cache on init drift")
+
+            # Also verify drift during pool.run() before save_eval_cache() refuses to overwrite cache!
+            (rel_dir / "m.bin").write_bytes(b"model-A")
+            pool_closed_flags.clear()
+
+            class SwapOnRunPool:
+                def __init__(self, _exe, wd, _size):
+                    self.wd = Path(wd)
+
+                def run(self, _fn, items, _label, on_result=None):
+                    (self.wd / "m.bin").write_bytes(b"model-B")
+                    return [
+                        {
+                            "moves": mv,
+                            "best": None,
+                            "label": "none",
+                            "value": 99,
+                            "depth": 12,
+                            "bound": "exact",
+                            "nodes": 50_000_000,
+                        }
+                        for mv in items
+                    ]
+
+                def close(self):
+                    pool_closed_flags.append(True)
+
+            with (
+                patch.object(sys, "argv", argv_r9),
+                patch.object(bfdb, "AnalystPool", SwapOnRunPool),
+                patch.object(bfdb, "write_yxdb_via_momoku", side_effect=fake_write_db),
+            ):
+                with self.assertRaises(RuntimeError):
+                    bfdb.main()
+            self.assertEqual(pool_closed_flags, [True])
+            self.assertFalse((work_r9 / "evaluated.json").exists(), "R9-P2-02: must not write cache on mid-run drift")
+
+            # [R9-P3-01] Partial AnalystPool startup failure (worker 1 OK, worker 2 ERROR startup) must close and
+            # reap BOTH worker 1 and worker 2 before propagating RuntimeError!
+            spawned_procs: list[DummyProc] = []
+            replies_seq = iter(["OK", "ERROR startup"])
+
+            def fake_pool_popen(_cmd, **_kw):
+                proc = DummyProc(next(replies_seq))
+                spawned_procs.append(proc)
+                return proc
+
+            with patch.object(bfdb.subprocess, "Popen", side_effect=fake_pool_popen):
+                with self.assertRaises(RuntimeError):
+                    bfdb.AnalystPool(rapfi_a, rel_dir, 2)
+            self.assertEqual(len(spawned_procs), 2)
+            for idx, proc in enumerate(spawned_procs):
+                self.assertIn("END\n", proc.stdin.getvalue(), f"R9-P3-01: worker {idx} must receive END on cleanup")
+                self.assertGreaterEqual(proc.waited, 1, f"R9-P3-01: worker {idx} must be reaped via wait()")
 
         # [R8-P2-02] RapfiAnalyst._until() and analyze() must reject ERROR / UNKNOWN protocol responses even when
         # followed by valid MESSAGE + coordinate output (never silently cache failed analyses).
