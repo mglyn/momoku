@@ -598,6 +598,15 @@ void Worker::start_searching() {
 			}
 		}
 
+		// If a trusted off-candidate DB winning move exists (e.g. non-center empty-board LABEL_WIN),
+		// mark the root candidate set incomplete so iterative search does not write an inconsistent
+		// non-winning root eval/TT entry before post-search dbWinMove promotion.
+		if (dbWinMove != Square::NONE && std::find(rootMoves.begin(), rootMoves.end(), dbWinMove) == rootMoves.end()) {
+			rootFilteredByDb = true;
+			for (auto& th : threads)
+				th->worker->rootFilteredByDb = true;
+		}
+
 		if (forceMove != Square::NONE && (!limits.swapable || dbKeepSwap1)) {
 			rootMoves.assign(1, RootMove(forceMove));
 			RootMove& forced = rootMoves.front();
@@ -1352,6 +1361,28 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 	return false;
 }
 
+MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
+													   std::vector<Square>& out) const {
+	std::bitset<BOARD_SIZE> alreadyTried;
+	if (ttMove.is_ok())
+		alreadyTried.set(ttMove._sq);
+	if (excludedMove.is_ok())
+		alreadyTried.set(excludedMove._sq);
+	for (Square sq : genRootMove(pos))
+		alreadyTried.set(sq._sq);
+
+	const auto childRecords = dbClient.query_children(pos, Database::RECORD_MASK_LVDB);
+	for (const auto& [sq, rec] : childRecords) {
+		const Database::DBLabel lbl = Database::normalize_label(rec.label);
+		if (lbl == Database::LABEL_NULL || lbl == Database::LABEL_BLOCKMOVE)
+			continue;
+		if (!pos.isLegalMove(sq) || alreadyTried.test(sq._sq))
+			continue;
+		alreadyTried.set(sq._sq);
+		out.push_back(sq);
+	}
+}
+
 MOMOKU_NOINLINE void Worker::write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth,
 												 Value bestValue, Bound bound, Square excludedMove, bool partialSearch,
 												 const DBProbeState& db) {
@@ -1639,8 +1670,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	// Step 9. Internal iterative reductions
 	// For non-root PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
-	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && params.iirReduction > 0 &&
-		(PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
+	// Skip IIR on nodes with a determined DB label (matching Razoring/RFP) so shallow PV searches
+	// never dive straight into raw qsearch() and drop an already-hit trusted LABEL_WIN/LABEL_LOSE.
+	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && db.labelBound == BOUND_NONE &&
+		params.iirReduction > 0 && (PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
 		depth -= params.iirReduction;
 		if (depth <= 0)
 			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
@@ -1702,10 +1735,11 @@ moves_loop:
 			}
 		}
 	}
-	// Cold buffer for deferring root tier-0 (LABEL_LOSE) moves behind unknown moves on iteration 1.
+	// Shared cold move buffer (mutually exclusive: root tier-0 deferral vs interior DB fallback).
 	std::vector<Square> dbSecondaryMoves;
 	size_t dbSecondaryIdx = 0;
 	bool drainingDeferredDbLose = false;
+	bool dbExtraChecked = false;
 
 	while (true) {
 		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
@@ -1749,6 +1783,9 @@ moves_loop:
 					}
 				}
 			}
+		} else if (dbExtraChecked && dbSecondaryIdx < dbSecondaryMoves.size()) {
+			moveFromPicker = false;
+			move = dbSecondaryMoves[dbSecondaryIdx++];
 		} else {
 			move = mp.nextMove();
 			if (move == Square::NONE) {
@@ -1759,13 +1796,27 @@ moves_loop:
 				} else {
 					const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
 					const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
-					if ((!allowEmptyExpand && !allowBlockedExpand &&
-						 (!is_loss(bestValue) || bestValue == -VALUE_INFINITE)) ||
-						!mp.tryExpandWide())
+					if (!allowEmptyExpand && !allowBlockedExpand &&
+						(!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
 						break;
-					move = mp.nextMove();
-					if (move == Square::NONE)
+					if (mp.tryExpandWide()) {
+						move = mp.nextMove();
+						if (move == Square::NONE)
+							break;
+					} else if (allowBlockedExpand && !rootNode && !dbExtraChecked &&
+							   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones) && !st.cntT[T5][us] && !opT &&
+							   !pos.effectiveTH4Count(us) && (!opHasT4H3 || genT4H3Defence(pos).empty())) {
+						dbExtraChecked = true;
+						collect_db_fallback_moves(pos, ttData.move, excludedMove, dbSecondaryMoves);
+						if (dbSecondaryIdx < dbSecondaryMoves.size()) {
+							moveFromPicker = false;
+							move = dbSecondaryMoves[dbSecondaryIdx++];
+						} else {
+							break;
+						}
+					} else {
 						break;
+					}
 				}
 			}
 		}

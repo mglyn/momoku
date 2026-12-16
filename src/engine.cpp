@@ -377,14 +377,16 @@ std::vector<std::pair<Square, Database::DBRecord>> Engine::db_query_children(int
 		return out;
 	if (pos->cntMove() + 1 > static_cast<int>(database->max_stones(Database::from_rule(rule_))))
 		return out;
-	const Database::DBKey rawParent = Database::construct_raw_key(*pos);
+	const auto parentCtx = database->make_parent_context(Database::construct_raw_key(*pos));
+	if (!parentCtx.is_valid())
+		return out;
 	for (int x = 0; x < gameSize; ++x) {
 		for (int y = 0; y < gameSize; ++y) {
 			const Square sq(x, y);
 			if ((*pos)[sq] != Empty)
 				continue;
 			Database::DBRecord rec;
-			if (database->get_child(rawParent, sq, rec, Database::RECORD_MASK_ALL))
+			if (database->get_child(parentCtx, sq, rec, Database::RECORD_MASK_ALL))
 				out.emplace_back(sq, std::move(rec));
 		}
 	}

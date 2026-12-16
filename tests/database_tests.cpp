@@ -8,8 +8,11 @@
 #include "engine.h"
 #include "move.h"
 #include "nnue.h"
+#include "nnue/network.h"
 #include "opening.h"
 #include "position.h"
+
+#include <lz4frame.h>
 
 #include <atomic>
 #include <bitset>
@@ -1123,6 +1126,47 @@ void test_pr45_review_regressions() {
 		check(!lastResult.empty() && lastResult.front().pv.front() != Square(4, 5),
 			  "LABEL_LOSE child (4,5) must be sorted behind unknown moves and never chosen at nodes=1");
 		engine.set_options("nodes_limit", 0);
+
+		// [R12-P1-01 & T12-01] Continuous depth 1..6 regression on real freestyle15.db LABEL_LOSE (+29973, d28, exact):
+		// With all sibling root moves of losingSeq blocked so (4,5) is the sole candidate, both default IIRReduction=2
+		// and IIRReduction=0 must preserve the trusted losing score at EVERY depth 1, 2, 3, 4, 5, 6 (never dropping
+		// LABEL_LOSE into raw qsearch at depths 2..4!).
+		{
+			const auto iirLosePath = dir / "r12_iir_lose_matrix.db";
+			Engine iirEng(16ULL * 1024ULL * 1024ULL);
+			std::vector<RootMove> iirRes;
+			std::vector<InfoFull> iirPvs;
+			iirEng.set_on_update_no_moves([](const InfoShort&) {});
+			iirEng.set_on_update_full([&](const InfoFull& info) { iirPvs.push_back(info); });
+			iirEng.set_on_iter([](const InfoIteration&) {});
+			iirEng.set_on_bestmove([&](const std::vector<RootMove>& rms) { iirRes = rms; });
+			std::string iirErr;
+			check(iirEng.load_database(iirLosePath, iirErr), "load r12_iir_lose_matrix.db failed: " + iirErr);
+			check(iirEng.set_options("DatabaseReadonly", 1), "set readonly=1 for R12-P1-01 failed");
+			check(iirEng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R12-P1-01 failed");
+			check(iirEng.db_put(RULE_BOARD_SIZE, losingChild, loseSingle, iirErr), "put losingChild failed");
+			for (Square sq : genRootMove(make_pos(losingSeq))) {
+				if (sq == Square(4, 5))
+					continue;
+				std::vector<Square> blk = losingSeq;
+				blk.push_back(sq);
+				check(iirEng.db_put(RULE_BOARD_SIZE, blk, blockRec, iirErr), "put losingSeq sibling block failed");
+			}
+			for (int iirRed : {2, 0}) {
+				check(iirEng.set_options("IIRReduction", iirRed), "set IIRReduction for R12-P1-01 failed");
+				for (int d : {1, 2, 3, 4, 5, 6}) {
+					iirEng.set_options("depth_limit", d);
+					iirPvs.clear();
+					iirEng.search_clear();
+					iirEng.go(RULE_BOARD_SIZE, losingSeq);
+					iirEng.wait_for_search_finished();
+					check(!iirRes.empty() && iirRes.front().pv.front() == Square(4, 5) &&
+							  is_loss(iirRes.front().score) && !iirPvs.empty() && is_loss(iirPvs.back().score),
+						  "R12-P1-01 (IIR=" + std::to_string(iirRed) + ", depth=" + std::to_string(d) +
+							  "): trusted LABEL_LOSE must remain a loss across all depths 1..6");
+				}
+			}
+		}
 		engine.db_del(RULE_BOARD_SIZE, losingChild, existed, err);
 
 		// Promoting dbWinMove in single-thread search must genuinely fire the post-search promotion branch
@@ -1712,12 +1756,14 @@ void test_pr45_review_regressions() {
 		}
 		engine.set_options("nodes_limit", 0);
 
-		// [R5-P1-01 & R6-P1-01] Complete 4-case interior expansion matrix under seqB:
+		// [R5-P1-01 & R12-P1-02 & T12-02] Complete 4-case interior expansion matrix under seqB:
 		//   1. All 90 wide replies = x, no extra DB reply -> moveB blocked, picks moveA (verified above);
 		//   2. 89 wide replies = x, 1 strictly wide-only reply = LABEL_LOSE -> expands wide, wins with moveB;
-		//   3. All 90 wide replies = x, non-local (0,0) = LABEL_LOSE -> interior DB fallback finds (0,0), wins with
-		//   moveB;
-		//   4. All 90 wide replies = x, non-local (0,0) = LABEL_NULL -> ignores NULL, keeps moveB blocked, picks moveA.
+		//   3. Trusted consistent DB (moveB = LABEL_NONE(0), no LABEL_WIN): all 90 wide replies = x, non-local
+		//      (0,0) = LABEL_DRAW -> interior DB fallback discovers (0,0), keeps moveB unblocked, draws with moveB;
+		//   4. Non-local (0,0) = LABEL_NULL -> ignores NULL, keeps moveB blocked, picks moveA.
+		//   Plus neutralized vs unneutralized T4H3 interior non-local check verifying mandatory T4H3 defense is
+		//   never bypassed by a non-local quiet DB move.
 		{
 			const Position posB = make_pos(seqB);
 			const auto wideReplies = genRootMove(posB);
@@ -1772,32 +1818,221 @@ void test_pr45_review_regressions() {
 			// Restore wideOnlyReply back to LABEL_BLOCKMOVE (now all 90 wide replies under seqB are blocked).
 			check(engine.db_put(RULE_BOARD_SIZE, seqBWide, blockRec, err), "restore seqBWide block failed");
 
-			// Also verify ParentQueryContext batch child lookups match public get_child() and reject invalid parents.
-			{
-				const auto ctxPath = dir / "parent_ctx_test.db";
-				Database::YXDBStorage ctxDb;
-				std::string ctxErr;
-				check(ctxDb.open(ctxPath, true, 0, false, ctxErr), "open parent_ctx_test.db failed: " + ctxErr);
-				const Position pRoot = make_pos({Square(7, 7)});
-				Database::DBRecord childRec{Database::LABEL_NONE, 42, 0, "ctx"};
-				childRec.set_depth_bound(8, BOUND_EXACT);
-				ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), childRec);
-				const auto validCtx = ctxDb.make_parent_context(Database::construct_raw_key(pRoot));
-				check(validCtx.is_valid(), "valid parent key must produce valid ParentQueryContext");
-				Database::DBRecord rCtx{}, rDirect{};
-				check(ctxDb.get_child(validCtx, Square(8, 8), rCtx) &&
-						  ctxDb.get_child(Database::construct_raw_key(pRoot), Square(8, 8), rDirect) &&
-						  rCtx.value == 42 && rCtx.value == rDirect.value,
-					  "ParentQueryContext get_child must match direct get_child");
-				check(!ctxDb.get_child(validCtx, Square(7, 8), rCtx),
-					  "ParentQueryContext get_child must return false on missing child");
-				Database::DBKey badParent{};
-				badParent.boardWidth = 0;
-				badParent.boardHeight = 0;
-				const auto invalidCtx = ctxDb.make_parent_context(badParent);
-				check(!invalidCtx.is_valid() && !ctxDb.get_child(invalidCtx, Square(8, 8), rCtx),
-					  "invalid parent key must produce invalid ParentQueryContext and fail closed");
+			// [R12-P1-02 & T12-02 Case 3 & 4] Trusted consistent DB (seqB = LABEL_NONE(0), NOT LABEL_WIN;
+			// seqB + (0,0) = LABEL_DRAW): must discover non-local (0,0), pick moveB with VALUE_DRAW, and
+			// keep moveB unblocked; replacing (0,0) with LABEL_NULL must ignore NULL and pick moveA.
+			Database::DBRecord neutralB{Database::LABEL_NONE, 0, 0, "neutral-b"};
+			neutralB.set_depth_bound(6, BOUND_EXACT);
+			Database::DBRecord drawNonLocal{Database::LABEL_DRAW, 0, 0, "nl-draw"};
+			drawNonLocal.set_depth_bound(6, BOUND_EXACT);
+			check(engine.db_put(RULE_BOARD_SIZE, seqB, neutralB, err), "put neutralB failed");
+			const Square nonLocalReply(0, 0);
+			check(std::find(wideReplies.begin(), wideReplies.end(), nonLocalReply) == wideReplies.end(),
+				  "(0,0) must lie outside SQUARE3_LINE4 wide candidates of seqB");
+			std::vector<Square> seqBNonLocal = seqB;
+			seqBNonLocal.push_back(nonLocalReply);
+			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, drawNonLocal, err), "db_put seqBNonLocal draw failed");
+			for (int d : {1, 2, 3}) {
+				engine.set_options("depth_limit", d);
+				for (size_t mpv : {size_t(1), size_t(2)}) {
+					check(engine.set_options("MultiPV", mpv), "set MultiPV for non-local draw test failed");
+					pvEvents.clear();
+					engine.search_clear();
+					engine.go(RULE_BOARD_SIZE, r2Root);
+					engine.wait_for_search_finished();
+					check(!lastResult.empty() && lastResult.front().pv.front() == moveB &&
+							  lastResult.front().score == VALUE_DRAW &&
+							  !EngineTestAccess::root_move_is_blocked(engine, moveB),
+						  "R12-P1-02 (depth=" + std::to_string(d) + ", MultiPV=" + std::to_string(mpv) +
+							  "): consistent DB with non-local (0,0)=d must draw with moveB, never block moveB");
+				}
 			}
+
+			Database::DBRecord nullRec{};
+			nullRec.label = Database::LABEL_NULL;
+			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, nullRec, err), "db_put seqBNonLocal null failed");
+			engine.set_options("depth_limit", 2);
+			check(engine.set_options("MultiPV", 1), "set MultiPV=1 for non-local NULL test failed");
+			engine.search_clear();
+			engine.go(RULE_BOARD_SIZE, r2Root);
+			engine.wait_for_search_finished();
+			check(!lastResult.empty() && lastResult.front().pv.front() == moveA &&
+					  EngineTestAccess::root_move_is_blocked(engine, moveB),
+				  "R12-P1-02 Case 4: non-local LABEL_NULL placeholder must be ignored, keeping moveB blocked");
+			bool delNlExisted = false;
+			check(engine.db_del(RULE_BOARD_SIZE, seqBNonLocal, delNlExisted, err) && delNlExisted,
+				  "cleanup seqBNonLocal failed");
+			check(engine.db_put(RULE_BOARD_SIZE, seqB, winB, err), "restore winB failed");
+
+			// Interior T4H3 guard: neutralized T4H3 allows non-local DB fallback, whereas unneutralized T4H3
+			// restricts replies to mandatory T4H3 defenses and must NOT bypass defense with quiet (14,14).
+			{
+				const auto t4IntPath = dir / "r12_t4h3_interior.db";
+				Engine t4Eng(16ULL * 1024ULL * 1024ULL);
+				std::vector<RootMove> t4Res;
+				t4Eng.set_on_update_no_moves([](const InfoShort&) {});
+				t4Eng.set_on_update_full([](const InfoFull&) {});
+				t4Eng.set_on_iter([](const InfoIteration&) {});
+				t4Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { t4Res = rms; });
+				std::string tErr;
+				check(t4Eng.load_database(t4IntPath, tErr), "load r12_t4h3_interior.db failed: " + tErr);
+				check(t4Eng.set_options("DatabaseReadonly", 1), "set readonly=1 failed");
+				check(t4Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 failed");
+				check(t4Eng.set_options("IIRReduction", 0), "set IIRReduction=0 failed");
+
+				const std::vector<Square> P{Square(3, 7), Square(4, 7),	 Square(8, 8),	Square(5, 7),
+											Square(8, 9), Square(6, 7),	 Square(8, 10), Square(7, 6),
+											Square(0, 0), Square(8, 11), Square(4, 1)};
+				const Square moveA_t4(3, 5), moveB_t4(7, 8), nonLocalC(14, 14);
+				std::vector<Square> PA = P, N = P;
+				PA.push_back(moveA_t4);
+				N.push_back(moveB_t4);
+				std::vector<Square> NC = N;
+				NC.push_back(nonLocalC);
+
+				Database::DBRecord losePA{Database::LABEL_LOSE, 29990, 0, "pa-lose"};
+				losePA.set_depth_bound(6, BOUND_EXACT);
+				check(t4Eng.db_put(RULE_BOARD_SIZE, PA, losePA, tErr), "put PA lose failed");
+				check(t4Eng.db_put(RULE_BOARD_SIZE, N, neutralB, tErr), "put N neutral failed");
+				for (Square sq : genRootMove(make_pos(P))) {
+					if (sq == moveA_t4 || sq == moveB_t4)
+						continue;
+					std::vector<Square> blk = P;
+					blk.push_back(sq);
+					check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put P sibling block failed");
+				}
+				const auto wideN = genRootMove(make_pos(N));
+				check(std::find(wideN.begin(), wideN.end(), nonLocalC) == wideN.end(),
+					  "(14,14) must lie outside wide candidates of neutralized T4H3 node N");
+				for (Square sq : wideN) {
+					std::vector<Square> blk = N;
+					blk.push_back(sq);
+					check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put N wide block failed");
+				}
+				check(t4Eng.db_put(RULE_BOARD_SIZE, NC, drawNonLocal, tErr), "put NC draw failed");
+				t4Eng.set_options("depth_limit", 1);
+				t4Eng.search_clear();
+				t4Eng.go(RULE_BOARD_SIZE, P);
+				t4Eng.wait_for_search_finished();
+				check(!t4Res.empty() && t4Res.front().pv.front() == moveB_t4 && t4Res.front().score == VALUE_DRAW &&
+						  !EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
+					  "R12-P1-02 T4H3 neutralized: non-local DB fallback (14,14)=d must keep moveB unblocked and draw");
+
+				// Unneutralized T4H3: move counter-four stone (8,10) -> (0,1); all T4H3 defenses blocked, (14,14)=d
+				// must NOT bypass mandatory T4H3 defense -> moveB stays blocked and search picks moveA.
+				const std::vector<Square> Pu{Square(3, 7), Square(4, 7),  Square(8, 8), Square(5, 7),
+											 Square(8, 9), Square(6, 7),  Square(0, 1), Square(7, 6),
+											 Square(0, 0), Square(8, 11), Square(4, 1)};
+				std::vector<Square> PuA = Pu, Nu = Pu;
+				PuA.push_back(moveA_t4);
+				Nu.push_back(moveB_t4);
+				std::vector<Square> NuC = Nu;
+				NuC.push_back(nonLocalC);
+				const auto t4Defs = genT4H3Defence(make_pos(Nu));
+				check(!t4Defs.empty() && std::find(t4Defs.begin(), t4Defs.end(), nonLocalC) == t4Defs.end(),
+					  "R12-P1-02 T4H3 unneutralized precondition failed");
+				check(t4Eng.db_put(RULE_BOARD_SIZE, PuA, losePA, tErr), "put PuA lose failed");
+				check(t4Eng.db_put(RULE_BOARD_SIZE, Nu, neutralB, tErr), "put Nu neutral failed");
+				for (Square sq : genRootMove(make_pos(Pu))) {
+					if (sq == moveA_t4 || sq == moveB_t4)
+						continue;
+					std::vector<Square> blk = Pu;
+					blk.push_back(sq);
+					check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put Pu sibling block failed");
+				}
+				for (Square sq : t4Defs) {
+					std::vector<Square> blk = Nu;
+					blk.push_back(sq);
+					check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put Nu T4H3 defense block failed");
+				}
+				check(t4Eng.db_put(RULE_BOARD_SIZE, NuC, drawNonLocal, tErr), "put NuC draw failed");
+				t4Eng.search_clear();
+				t4Eng.go(RULE_BOARD_SIZE, Pu);
+				t4Eng.wait_for_search_finished();
+				check(!t4Res.empty() && t4Res.front().pv.front() == moveA_t4 &&
+						  EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
+					  "R12-P1-02 T4H3 unneutralized: must NOT bypass mandatory T4H3 defense with non-local (14,14)");
+			}
+		}
+
+		// [R12-P3-01 & T12-05] Dedicated ParentQueryContext storage API + Engine::db_query_children() tests:
+		// Full-field equality (label, value, depth, bound, text), RECORD_MASK_LABEL vs RECORD_MASK_ALL,
+		// multiple children on the same context, asymmetric parent + D4-symmetric child, cross-rule isolation,
+		// and invalid parent fail-closed behavior.
+		{
+			const auto ctxPath = dir / "parent_ctx_test.db";
+			Database::YXDBStorage ctxDb;
+			std::string ctxErr;
+			check(ctxDb.open(ctxPath, true, 0, false, ctxErr), "open parent_ctx_test.db failed: " + ctxErr);
+			const Position pAsym = make_pos({Square(7, 7), Square(8, 7), Square(6, 8)});
+			Database::DBRecord rec1{Database::LABEL_NONE, 42, 0, "child-1"};
+			rec1.set_depth_bound(8, BOUND_EXACT);
+			Database::DBRecord rec2{Database::LABEL_DRAW, 0, 0, "child-2"};
+			rec2.set_depth_bound(12, BOUND_LOWER);
+			ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 7), Square(6, 8), Square(9, 6)})),
+					  rec1);
+			ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 7), Square(6, 8), Square(5, 5)})),
+					  rec2);
+			// Cross-rule record with identical coordinates under Standard rule.
+			Database::DBRecord stdRec{Database::LABEL_WIN, -29990, 0, "std-only"};
+			stdRec.set_depth_bound(14, BOUND_UPPER);
+			ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 7), Square(6, 8), Square(9, 6)}),
+											  Database::Rule::STANDARD),
+					  stdRec);
+			// Symmetric parent with D4-equivalent child check.
+			const Position pSym = make_pos({Square(7, 7)});
+			Database::DBRecord symRec{Database::LABEL_LOSE, 29970, 0, "sym-diag"};
+			symRec.set_depth_bound(10, BOUND_EXACT);
+			ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), symRec);
+
+			const auto asymCtx = ctxDb.make_parent_context(Database::construct_raw_key(pAsym));
+			check(asymCtx.is_valid(), "asymmetric parent key must produce valid ParentQueryContext");
+			Database::DBRecord rCtx1{}, rDir1{}, rCtx2{}, rMaskLbl{};
+			check(ctxDb.get_child(asymCtx, Square(9, 6), rCtx1, Database::RECORD_MASK_ALL) &&
+					  ctxDb.get_child(Database::construct_raw_key(pAsym), Square(9, 6), rDir1,
+									  Database::RECORD_MASK_ALL) &&
+					  rCtx1.label == rec1.label && rCtx1.value == rec1.value && rCtx1.depth() == rec1.depth() &&
+					  rCtx1.bound() == rec1.bound() && rCtx1.text == rec1.text && rCtx1.label == rDir1.label &&
+					  rCtx1.value == rDir1.value && rCtx1.depthbound == rDir1.depthbound && rCtx1.text == rDir1.text,
+				  "T12-05: ParentQueryContext RECORD_MASK_ALL must match all fields of direct get_child");
+			check(ctxDb.get_child(asymCtx, Square(5, 5), rCtx2, Database::RECORD_MASK_ALL) &&
+					  rCtx2.label == rec2.label && rCtx2.value == rec2.value && rCtx2.depth() == rec2.depth() &&
+					  rCtx2.bound() == rec2.bound() && rCtx2.text == rec2.text,
+				  "T12-05: same ParentQueryContext must accurately query multiple distinct children");
+			rMaskLbl.value = 777;
+			rMaskLbl.text = "keep";
+			check(ctxDb.get_child(asymCtx, Square(5, 5), rMaskLbl, Database::RECORD_MASK_LABEL) &&
+					  rMaskLbl.label == rec2.label && rMaskLbl.value == 777 && rMaskLbl.text == "keep",
+				  "T12-05: RECORD_MASK_LABEL must update only label");
+			check(!ctxDb.get_child(asymCtx, Square(7, 8), rCtx1),
+				  "T12-05: ParentQueryContext must return false on missing child");
+
+			const auto stdCtx = ctxDb.make_parent_context(Database::construct_raw_key(pAsym, Database::Rule::STANDARD));
+			Database::DBRecord rStd{};
+			check(stdCtx.is_valid() && ctxDb.get_child(stdCtx, Square(9, 6), rStd, Database::RECORD_MASK_ALL) &&
+					  rStd.label == stdRec.label && rStd.value == stdRec.value && rStd.depth() == stdRec.depth() &&
+					  rStd.bound() == stdRec.bound() && rStd.text == stdRec.text,
+				  "T12-05: cross-rule ParentQueryContext must isolate Standard record from Freestyle");
+
+			const auto symCtx = ctxDb.make_parent_context(Database::construct_raw_key(pSym));
+			Database::DBRecord rSym66{};
+			check(symCtx.is_valid() && ctxDb.get_child(symCtx, Square(6, 6), rSym66, Database::RECORD_MASK_ALL) &&
+					  rSym66.label == symRec.label && rSym66.value == symRec.value && rSym66.text == symRec.text,
+				  "T12-05: ParentQueryContext must resolve D4-equivalent child (6,6) from stored (8,8)");
+
+			Database::DBKey badParent{};
+			badParent.boardWidth = 0;
+			badParent.boardHeight = 0;
+			const auto invalidCtx = ctxDb.make_parent_context(badParent);
+			check(!invalidCtx.is_valid() && !ctxDb.get_child(invalidCtx, Square(8, 8), rCtx1),
+				  "T12-05: invalid parent key must produce invalid ParentQueryContext and fail closed");
+			check(ctxDb.flush(ctxErr), "flush parent_ctx_test.db failed: " + ctxErr);
+
+			// Verify Engine::db_query_children() using ParentQueryContext returns both stored Freestyle children.
+			Engine chEng(8ULL * 1024ULL * 1024ULL);
+			check(chEng.load_database(ctxPath, ctxErr), "load parent_ctx_test.db in Engine failed: " + ctxErr);
+			const auto kids = chEng.db_query_children(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 7), Square(6, 8)});
+			check(kids.size() == 2, "R12-P3-01: Engine::db_query_children must find both Freestyle children");
 		}
 		engine.clear_tune_param_overrides();
 
@@ -2127,6 +2362,50 @@ void test_pr45_review_regressions() {
 						  !efPvs.empty() && isCornerD4(efPvs.back().pv.front()) && is_win(efPvs.back().score),
 					  "off-center LABEL_WIN (" + mode +
 						  "): center=d + (0,0)=w must promote corner win consistently across modes");
+			}
+
+			// [R12-P2-01 & T12-04] Writable mode + root TT consistency for off-center empty-board LABEL_WIN:
+			// With DatabaseReadonly=false and DatabaseWriteMinDepth=2, searching `go depth 2` must promote the
+			// corner win AND MUST NOT persist an inconsistent root `none/0` record in DB (in memory or after
+			// save/reload) or exact `(7,7)=0` in root TT!
+			{
+				const auto r12WrPath = dir / "r12_offroot_win_writable.db";
+				Engine wrEng(16ULL * 1024ULL * 1024ULL);
+				std::vector<RootMove> wrRes;
+				wrEng.set_on_update_no_moves([](const InfoShort&) {});
+				wrEng.set_on_update_full([](const InfoFull&) {});
+				wrEng.set_on_iter([](const InfoIteration&) {});
+				wrEng.set_on_bestmove([&](const std::vector<RootMove>& rms) { wrRes = rms; });
+				std::string wrErr;
+				check(wrEng.load_database(r12WrPath, wrErr), "load r12_offroot_win_writable.db failed: " + wrErr);
+				check(wrEng.set_options("DatabaseReadonly", 0), "set readonly=0 for R12-P2-01 failed");
+				check(wrEng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R12-P2-01 failed");
+				check(wrEng.set_options("DatabaseWriteMinDepth", 2), "set writeMinDepth=2 for R12-P2-01 failed");
+				check(wrEng.set_options("swap1", 0), "set swap1=0 for R12-P2-01 failed");
+				check(wrEng.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, wrErr), "put (7,7)=d failed");
+				check(wrEng.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, winCorner, wrErr), "put (0,0)=w failed");
+				wrEng.set_options("depth_limit", 2);
+				wrEng.search_clear();
+				wrEng.go(RULE_BOARD_SIZE, {});
+				wrEng.wait_for_search_finished();
+				check(!wrRes.empty() && isCornerD4(wrRes.front().pv.front()) && is_win(wrRes.front().score),
+					  "R12-P2-01: writable depth=2 off-center LABEL_WIN must promote corner win");
+				const Key emptyRootKey = EngineTestAccess::last_root_pos_key(wrEng);
+				Value ttVal = VALUE_NONE;
+				Bound ttBnd = BOUND_NONE;
+				Depth ttDep = DEPTH_UNSEARCHED;
+				const bool hasRootTt = EngineTestAccess::probe_tt_entry(wrEng, emptyRootKey, ttVal, ttBnd, ttDep);
+				check(!hasRootTt || !is_valid(ttVal),
+					  "R12-P2-01: incomplete root search before off-center dbWinMove must not cache exact 0 in TT");
+				Database::DBRecord emptyMem;
+				check(!wrEng.db_query(RULE_BOARD_SIZE, {}, emptyMem) || emptyMem.is_null(),
+					  "R12-P2-01: incomplete root search before off-center dbWinMove must not write root eval in DB");
+				check(wrEng.save_database(wrErr), "R12-P2-01 save failed: " + wrErr);
+				check(wrEng.close_database(wrErr), "R12-P2-01 close failed: " + wrErr);
+				check(wrEng.load_database(r12WrPath, wrErr), "R12-P2-01 reload failed: " + wrErr);
+				Database::DBRecord emptyReload;
+				check(!wrEng.db_query(RULE_BOARD_SIZE, {}, emptyReload) || emptyReload.is_null(),
+					  "R12-P2-01: saved/reloaded DB must not hold inconsistent root draw record");
 			}
 
 			// [R10-P2-04 & T10-05F] Unrelated normal DB record (0,0)=LABEL_NONE(+100, d6) with IIRReduction=0,
@@ -2583,7 +2862,8 @@ void test_pr45_review_regressions() {
 				  "R7-P2-01: record flushed via lowercase databasereadonly=1 must survive close and reload");
 		}
 
-		// [R7-P2-02] Callsite Policy-LMR guard (`should_apply_policy_lmr`) + all-wide-blocked NonPV propagation.
+		// [R7-P2-02 & T12-03] Callsite Policy-LMR guard (`should_apply_policy_lmr`) + real deep NonPV
+		// `collect_db_fallback_moves()` integration probe in BOTH classical and real synthetic Mix9SVQ NNUE modes.
 		{
 			check(!should_apply_policy_lmr(/*moveFromPicker=*/false, /*mpHasPolicyScore=*/true, /*depth=*/12,
 										   /*moveCount=*/91, /*rootNode=*/false, /*opT5=*/0, /*newDepth=*/10),
@@ -2598,17 +2878,17 @@ void test_pr45_review_regressions() {
 			check(rNeg == 2 && rZero == 2 && rPos == 2,
 				  "R7-P2-02: applyPolicyLmr=false must keep baseReduction=2 independent of stale moveScore");
 
-			// Real deep NonPV probe on seqB where all 90 wide replies are LABEL_BLOCKMOVE: must expand
-			// all wide replies and cleanly propagate -VALUE_BLOCKED with dbBlockSkipped==true.
-			const auto deepNlPath = dir / "t8_deep_nonpv_blocked.db";
+			// Classical depth=12 NonPV probe on seqB: all 90 wide replies = x, non-local (0,0) = LABEL_LOSE ->
+			// enters moves_loop, checks all 90 wide candidates, then falls back to (0,0) as move #91 cleanly.
+			const auto deepNlPath = dir / "t8_deep_nonpv_extra.db";
 			Engine deepEng(16ULL * 1024ULL * 1024ULL);
 			deepEng.set_on_update_no_moves([](const InfoShort&) {});
 			deepEng.set_on_update_full([](const InfoFull&) {});
 			deepEng.set_on_iter([](const InfoIteration&) {});
 			deepEng.set_on_bestmove([](const std::vector<RootMove>&) {});
 			std::string dErr;
-			check(deepEng.load_database(deepNlPath, dErr), "load t8_deep_nonpv_blocked.db failed: " + dErr);
-			check(deepEng.set_options("DatabaseReadonly", 1), "set readonly=1 for NonPV block probe failed");
+			check(deepEng.load_database(deepNlPath, dErr), "load t8_deep_nonpv_extra.db failed: " + dErr);
+			check(deepEng.set_options("DatabaseReadonly", 1), "set readonly=1 for NonPV fallback probe failed");
 			const Position posSeqB = make_pos(seqB);
 			const auto seqBWide = genRootMove(posSeqB);
 			for (Square sq : seqBWide) {
@@ -2616,14 +2896,106 @@ void test_pr45_review_regressions() {
 				blk.push_back(sq);
 				check(deepEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put deepEng wide block failed");
 			}
+			std::vector<Square> seqBDeepNl = seqB;
+			seqBDeepNl.emplace_back(0, 0);
+			Database::DBRecord deepNlLose{Database::LABEL_LOSE, 29992, 0, "deep-nonpv-nl"};
+			deepNlLose.set_depth_bound(6, BOUND_EXACT);
+			check(deepEng.db_put(RULE_BOARD_SIZE, seqBDeepNl, deepNlLose, dErr), "put seqBDeepNl failed");
 			Position probePos = posSeqB;
 			bool deepBlockSkipped = false;
 			uint64_t deepNodes = 0;
 			const Value deepNonPvVal =
 				EngineTestAccess::run_nonpv_probe(deepEng, probePos, /*depth=*/12, /*alpha=*/0, /*beta=*/1,
 												  /*cutNode=*/true, deepBlockSkipped, &deepNodes);
-			check(deepNonPvVal == -VALUE_BLOCKED && deepBlockSkipped && deepNodes == seqBWide.size(),
-				  "all-wide-blocked NonPV search on seqB must expand all wide moves and propagate -VALUE_BLOCKED");
+			check(is_loss(deepNonPvVal) && deepBlockSkipped && deepNodes > seqBWide.size(),
+				  "classical depth=12 NonPV search on all-wide-blocked seqB must expand all wide moves and enter "
+				  "non-local DB fallback (0,0) cleanly");
+
+			// [T12-03] Real NNUE Policy-LMR callsite integration test (`Nnue::enabled() == true`,
+			// `mp.hasPolicyScore() == true`, `depth = 12`, `moveCount = 91`, `moveFromPicker = false`):
+			{
+				Nnue::ScopedState nnueGuard;
+				const auto synthWeightPath = dir / "t9_synth_mix9svq.bin.lz4";
+				{
+					constexpr uint32_t ArchHash = Momoku::NNUE::ArchHashBase ^
+												  ((Momoku::NNUE::FeatDWConvDim / 8) << 20) ^
+												  ((Momoku::NNUE::ValueDim / 8) << 14) ^
+												  ((Momoku::NNUE::PolicyDim / 8) << 8) ^ (Momoku::NNUE::FeatureDim / 8);
+					constexpr uint32_t WeightMagic = 0xacd8cc6a;
+					constexpr uint32_t BoardSize15Bit = 1u << 14;
+					constexpr size_t PackedBytes = sizeof(Momoku::NNUE::Weight::codebook) / sizeof(int16_t) * 10 / 8;
+					constexpr size_t PayloadBytes = PackedBytes + sizeof(Momoku::NNUE::Weight::mapping_index) +
+													sizeof(Momoku::NNUE::Weight::feature_dwconv_weight) +
+													sizeof(Momoku::NNUE::Weight::feature_dwconv_bias) +
+													sizeof(Momoku::NNUE::Weight::buckets);
+					const std::array<uint32_t, 5> hdr{WeightMagic, ArchHash, 0x1u, BoardSize15Bit, 0u};
+					std::vector<char> raw(sizeof(hdr) + PayloadBytes, 0);
+					std::memcpy(raw.data(), hdr.data(), sizeof(hdr));
+					const size_t maxDst = LZ4F_compressFrameBound(raw.size(), nullptr);
+					std::vector<char> compressed(maxDst);
+					const size_t compSize =
+						LZ4F_compressFrame(compressed.data(), compressed.size(), raw.data(), raw.size(), nullptr);
+					check(!LZ4F_isError(compSize), "T12-03: LZ4F_compressFrame failed for synthetic Mix9SVQ weight");
+					std::ofstream wf(synthWeightPath, std::ios::binary);
+					wf.write(compressed.data(), static_cast<std::streamsize>(compSize));
+					check(wf.good(), "T12-03: failed writing synthetic Mix9SVQ weight");
+				}
+				std::string nErr;
+				check(Nnue::load(synthWeightPath.string(), nErr, Rule::Freestyle) && Nnue::enabled(),
+					  "T12-03: failed loading synthetic Mix9SVQ weight: " + nErr);
+				{
+					MainHistory mh{};
+					CounterMoveHistory cmh{};
+					ContinuationHistory c1{}, c2{};
+					MovePicker polMp(P_main, posSeqB, &mh, &cmh, Square::NONE, &sp, /*depth=*/12, &c1, &c2,
+									 /*wideRange=*/false);
+					check(polMp.nextMove() != Square::NONE && polMp.hasPolicyScore(),
+						  "T12-03 precondition: MovePicker at depth=12 with NNUE loaded must enable Policy scores");
+					const Depth rNoPol = compute_lmr_reduction(12, 91, 2, false, 0, false, true, false, false, sp);
+					const Depth rWithPol = compute_lmr_reduction(12, 91, 2, true, 0, false, true, false, false, sp);
+					check(
+						10 - rNoPol == 8 && std::max<Depth>(1, 10 - rWithPol) <= 6,
+						"T12-03 precondition: Policy-LMR off (lmrDepth=8) vs on (lmrDepth<=6) must straddle dbDepth=6");
+				}
+				const auto nnueNlPath = dir / "t9_nnue_policy_nonpv_extra.db";
+				Engine nnueEng(16ULL * 1024ULL * 1024ULL);
+				nnueEng.set_on_update_no_moves([](const InfoShort&) {});
+				nnueEng.set_on_update_full([](const InfoFull&) {});
+				nnueEng.set_on_iter([](const InfoIteration&) {});
+				nnueEng.set_on_bestmove([](const std::vector<RootMove>&) {});
+				std::string nnDbErr;
+				check(nnueEng.load_database(nnueNlPath, nnDbErr), "load t9_nnue_policy_nonpv_extra.db failed");
+				check(nnueEng.set_options("DatabaseReadonly", 1), "set readonly=1 for T12-03 failed");
+				for (Square sq : seqBWide) {
+					std::vector<Square> blk = seqB;
+					blk.push_back(sq);
+					check(nnueEng.db_put(RULE_BOARD_SIZE, blk, blockRec, nnDbErr), "put T12-03 wide block failed");
+				}
+				Database::DBRecord depthGateRec{Database::LABEL_NONE, 500, 0, "depth6-gate"};
+				depthGateRec.set_depth_bound(3, BOUND_LOWER); // db_ply_to_depth(3) == 6
+				check(nnueEng.db_put(RULE_BOARD_SIZE, seqBDeepNl, depthGateRec, nnDbErr),
+					  "put T12-03 depth6 gate failed");
+				Database::DBRecord whiteReplyWin{Database::LABEL_WIN, -29990, 0, "white-reply-win"};
+				whiteReplyWin.set_depth_bound(6, BOUND_EXACT);
+				for (Square sq : genRootMove(make_pos(seqBDeepNl))) {
+					std::vector<Square> replySeq = seqBDeepNl;
+					replySeq.push_back(sq);
+					check(nnueEng.db_put(RULE_BOARD_SIZE, replySeq, whiteReplyWin, nnDbErr),
+						  "put T12-03 white reply win failed");
+				}
+				Position nnueProbePos(RULE_BOARD_SIZE, /*evalEnabled=*/false, Rule::Freestyle);
+				for (Square sq : seqB)
+					nnueProbePos.make_move(sq);
+				bool nnueBlockSkipped = false;
+				uint64_t nnueNodes = 0;
+				const Value nnueNonPvVal =
+					EngineTestAccess::run_nonpv_probe(nnueEng, nnueProbePos, /*depth=*/14, /*alpha=*/0, /*beta=*/1,
+													  /*cutNode=*/true, nnueBlockSkipped, &nnueNodes);
+				check(
+					is_loss(nnueNonPvVal) && nnueBlockSkipped && nnueNodes > seqBWide.size() + 1,
+					"T12-03: real NNUE-policy depth=12 NonPV move #91 must bypass Policy-LMR (lmrDepth=8 > dbDepth=6), "
+					"expand seqB+(0,0), and return proven loss");
+			}
 		}
 
 		// [R5-P1-02 & Sec 7.5 & Sec 7.6] Direct multi-worker reconciliation regression + real Threads=2 search.
