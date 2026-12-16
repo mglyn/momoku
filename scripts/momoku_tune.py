@@ -712,7 +712,10 @@ class UciEngine:
             return 2
 
         ordered = sorted(canonical.items(), key=_opt_priority)
-        for _norm, (k_clean, v_clean) in ordered:
+        for norm, (k_clean, v_clean) in ordered:
+            if norm == "databasefile" and not _is_asset_option_unset("DatabaseFile", v_clean):
+                if not Path(v_clean).is_file():
+                    raise FileNotFoundError(f"DatabaseFile does not exist at engine configure time: {v_clean}")
             self.send(f"setoption name {k_clean} value {v_clean}")
         self.send("isready")
         self.wait("readyok")
@@ -3328,10 +3331,13 @@ def cmd_match(args: argparse.Namespace) -> int:
             continue
         asset_path = Path(asset_str)
         expected_sha = side_asset_meta[f"{asset_key}_sha256"]
-        if not asset_path.is_file():
-            errors.append(f"{asset_key} missing after match: {asset_path}")
-        elif sha256_file(asset_path) != expected_sha:
-            errors.append(f"{asset_key} modified during match: {asset_path}")
+        try:
+            if not asset_path.is_file():
+                errors.append(f"{asset_key} missing after match: {asset_path}")
+            elif sha256_file(asset_path) != expected_sha:
+                errors.append(f"{asset_key} modified during match: {asset_path}")
+        except OSError as exc:
+            errors.append(f"{asset_key} unreadable after match ({exc}): {asset_path}")
 
     if errors or forfeits:
         stats = dataclasses.replace(stats, status="INVALID")
@@ -3806,13 +3812,16 @@ def audit_match_dir(
             missing.append(key)
             continue
         path = Path(meta[key])
-        if not path.exists():
+        try:
+            if not path.exists():
+                missing.append(key)
+            elif sha256_file(path) != meta[sha_key]:
+                mismatched.append(key)
+            else:
+                present.append(key)
+                verified_keys.add(key)
+        except OSError:
             missing.append(key)
-        elif sha256_file(path) != meta[sha_key]:
-            mismatched.append(key)
-        else:
-            present.append(key)
-            verified_keys.add(key)
     if missing_identity:
         add("artifact_hashes", "fail", f"missing or invalid sha256 identity: {', '.join(missing_identity)}")
     elif mismatched:

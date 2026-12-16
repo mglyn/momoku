@@ -817,9 +817,10 @@ void test_pr45_review_regressions() {
 
 		// Promoting dbWinMove in single-thread search must genuinely fire the post-search promotion branch
 		// and emit a matching final PV update. Here White has a live 3-in-a-row at (0,0)-(0,2) so ply-1
-		// qsearch enters a VCF move and immediately trips `nodes_limit=1` (`threads.stop=true`), leaving
-		// iterative_deepening() with 0 PV updates and unscored rootMoves[0]; ONLY the post-search
-		// dbWinMove promotion branch can produce bestmove (2,2) with a winning score and final info PV!
+		// qsearch enters a VCF move and immediately trips `nodes_limit=1` (`threads.stop=true`):
+		// iterative_deepening() emits 1 aborted depth-1 non-winning PV (score 0), leaving rootMoves[0]
+		// unscored; ONLY the post-search dbWinMove promotion branch emits the 2nd PV with bestmove (2,2),
+		// winning score, and depth = db_ply_to_depth(10) = 20!
 		const std::vector<Square> seq2{Square(7, 7), Square(8, 8)};
 		const std::vector<Square> seqVcf{Square(7, 7), Square(0, 0),  Square(7, 10),
 										 Square(0, 1), Square(10, 7), Square(0, 2)};
@@ -1057,6 +1058,33 @@ void test_pr45_review_regressions() {
 		check(!guardedStore.save_with_rule(dupKey, fRec, Database::OverwriteRule::Always),
 			  "save_with_rule must reject duplicate stone coordinates");
 		check(guardedStore.size() == 0, "invalid DBKeys must never be inserted by YXDBStorage::set");
+
+		// [R4-P2-03] Non-canonical D4-equivalent keys written via public API must canonicalize on write
+		// (so size stays 1 and flush/reload preserves exact count and latest value without silent loss).
+		Database::DBKey rawA;
+		rawA.boardWidth = 15;
+		rawA.boardHeight = 15;
+		rawA.sideToMove = P2;
+		rawA.numBlackStones = 1;
+		rawA.numWhiteStones = 0;
+		rawA.stones = {{0, 0}};
+		Database::DBKey rawB = rawA;
+		rawB.stones = {{14, 14}};
+		Database::DBRecord recA1{Database::LABEL_NONE, 11, 0, "a1"};
+		recA1.set_depth_bound(6, BOUND_EXACT);
+		Database::DBRecord recB2{Database::LABEL_NONE, 77, 0, "b2"};
+		recB2.set_depth_bound(8, BOUND_EXACT);
+		guardedStore.set(rawA, recA1);
+		guardedStore.set(rawB, recB2);
+		Database::DBRecord gotA, gotB;
+		check(guardedStore.size() == 1, "D4-equivalent non-canonical keys must merge to 1 canonical entry");
+		check(guardedStore.get(rawA, gotA) && gotA.value == 77, "get(rawA) must see canonical update");
+		check(guardedStore.get(rawB, gotB) && gotB.value == 77, "get(rawB) must see canonical update");
+		check(guardedStore.flush(err), "flush guardedStore failed: " + err);
+		Database::YXDBStorage reloadGuarded;
+		check(reloadGuarded.open(validApiPath, true, 0, false, err), "reload guardedStore failed: " + err);
+		check(reloadGuarded.size() == 1 && reloadGuarded.get(rawB, gotB) && gotB.value == 77,
+			  "reloaded DB must preserve canonical single entry and latest value");
 	}
 
 	// 6. [R2-P1-02, R2-P1-03, R2-P1-04, R2-P2-05] Astra Round 2 engine-level regressions.
@@ -1114,33 +1142,65 @@ void test_pr45_review_regressions() {
 				  pvEvents.back().pv.front() == moveA,
 			  "MultiPV=2 final PV must truncate to valid unblocked line (moveA) without bogus multipv 2 draw");
 
-		// [T05] Direct iterSingularRoot check: blocking all other moves leaves only 1 unblocked move,
-		// so iterSingularRoot must stay false (unlike a true singular root with >=2 unblocked moves).
-		check(!EngineTestAccess::iter_singular_root(engine),
-			  "iterSingularRoot must be false when recursive blocking leaves only 1 unblocked move");
-
-		// [R3-P1-02] Even if moveB ALSO carries LABEL_WIN (identified as dbWinMove), once search confirms all
-		// replies under moveB are LABEL_BLOCKMOVE, post-search dbWinMove promotion MUST NOT resurrect moveB
-		// (tested in both MultiPV=2 and MultiPV=1)!
+		// [R3-P1-02 & R4-P1-01 & R4-P1-02] Even if moveB ALSO carries LABEL_WIN (identified as dbWinMove),
+		// once search confirms all replies under moveB are LABEL_BLOCKMOVE, neither shallow depth=2 re-search,
+		// post-search dbWinMove promotion, nor node-budget expiry (nodes=58/59/60 right after blocking moveB)
+		// may ever resurrect moveB in MultiPV=1 or MultiPV=2!
 		Database::DBRecord winB{Database::LABEL_WIN, -29990, 0, "win-b-blocked"};
 		winB.set_depth_bound(6, BOUND_EXACT);
 		check(engine.db_put(RULE_BOARD_SIZE, seqB, winB, err), "db_put winB failed");
 		check(engine.set_options("IIRReduction", 0), "set IIRReduction=0 failed");
-		engine.set_options("depth_limit", 3);
-		for (size_t mpv : {size_t(2), size_t(1)}) {
-			check(engine.set_options("MultiPV", mpv), "set MultiPV failed");
-			pvEvents.clear();
+		for (int d : {1, 2, 3}) {
+			engine.set_options("depth_limit", d);
+			engine.set_options("nodes_limit", 0);
+			for (size_t mpv : {size_t(2), size_t(1)}) {
+				check(engine.set_options("MultiPV", mpv), "set MultiPV failed");
+				pvEvents.clear();
+				engine.search_clear();
+				engine.go(RULE_BOARD_SIZE, r2Root);
+				engine.wait_for_search_finished();
+				check(!lastResult.empty() && lastResult.front().pv.front() == moveA &&
+						  is_loss(lastResult.front().score),
+					  "depth=" + std::to_string(d) + " MultiPV=" + std::to_string(mpv) +
+						  " must never resurrect recursively blocked moveB");
+				for (const InfoFull& ev : pvEvents) {
+					check(!ev.pv.empty() && ev.pv.front() == moveA, "every published PV at depth=" + std::to_string(d) +
+																		" must select moveA, never blocked moveB");
+				}
+			}
+		}
+		// [R4-P1-02] Exact node-budget cutoff right after moveB (1 + 58 = 59 nodes) and adjacent budgets 58/60:
+		// moveB is proven blocked before moveA is searched, so final bestmove MUST choose unblocked moveA!
+		check(engine.set_options("MultiPV", 1), "set MultiPV=1 for nodes=59 test failed");
+		engine.set_options("depth_limit", 0);
+		for (size_t nodeCap : {size_t(59), size_t(60)}) {
+			engine.set_options("nodes_limit", nodeCap);
 			engine.search_clear();
 			engine.go(RULE_BOARD_SIZE, r2Root);
 			engine.wait_for_search_finished();
-			check(!lastResult.empty() && lastResult.front().pv.front() == moveA && is_loss(lastResult.front().score),
-				  "post-search dbWinMove promotion must never resurrect recursively blocked moveB");
+			check(!lastResult.empty() && lastResult.front().pv.front() == moveA,
+				  "nodes=" + std::to_string(nodeCap) + " abort after blocking moveB must return unblocked moveA");
 		}
+		engine.set_options("nodes_limit", 0);
 		engine.clear_tune_param_overrides();
-		check(engine.set_options("MultiPV", 1), "restore MultiPV=1 failed");
 
-		// [R2-P1-03 & T05] Separate partial-block auto-write tests without mutual masking:
-		//   (a) initial NO record on r2Root, (b) initial LABEL_NONE on r2Root, (c) initial LABEL_DRAW on r2Root.
+		// [T05] Non-false-positive iterSingularRoot checks (single-PV):
+		//   (a) Negative control: moveA=LABEL_DRAW (nonMatedCount == 1!) while moveB is recursively blocked
+		//       (unblockedMoveCount == 1) -> ONLY `unblockedMoveCount > 1` keeps iterSingularRoot == false!
+		//   (b) Positive control: unblock moveB's children and set moveB=LABEL_LOSE (unblockedMoveCount == 2,
+		//       nonMatedCount == 1) -> iterSingularRoot MUST become true!
+		Database::DBRecord drawA{Database::LABEL_DRAW, 0, 0, "draw-a"};
+		drawA.set_depth_bound(6, BOUND_EXACT);
+		check(engine.db_put(RULE_BOARD_SIZE, seqA, drawA, err), "db_put drawA failed");
+		check(engine.set_options("MultiPV", 1), "set MultiPV=1 for singular test failed");
+		check(engine.set_options("IIRReduction", 0), "set IIRReduction=0 for singular test failed");
+		engine.set_options("depth_limit", 3);
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, r2Root);
+		engine.wait_for_search_finished();
+		check(!EngineTestAccess::iter_singular_root(engine),
+			  "iterSingularRoot must stay false when nonMatedCount==1 only because the other move was blocked");
+
 		bool existed = false;
 		for (Square reply : genRootMove(make_pos(seqB))) {
 			std::vector<Square> seqBChild = seqB;
@@ -1148,6 +1208,18 @@ void test_pr45_review_regressions() {
 			engine.db_del(RULE_BOARD_SIZE, seqBChild, existed, err);
 		}
 		check(engine.db_put(RULE_BOARD_SIZE, seqB, loseA, err), "db_put loseB failed");
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, r2Root);
+		engine.wait_for_search_finished();
+		check(EngineTestAccess::iter_singular_root(engine),
+			  "iterSingularRoot must become true when >=2 unblocked moves exist and exactly 1 is non-mated");
+		engine.clear_tune_param_overrides();
+		// Restore moveA=LABEL_LOSE for partial-block auto-write tests below.
+		check(engine.db_put(RULE_BOARD_SIZE, seqA, loseA, err), "restore loseA failed");
+
+		// [R2-P1-03 & T05] Separate partial-block auto-write tests without mutual masking:
+		//   (a) initial NO record on r2Root, (b) initial LABEL_NONE on r2Root, (c) initial LABEL_DRAW on r2Root
+		//   (with save/close/reload BEFORE deletion), plus forced-visit ancestor propagation from r2Parent.
 		check(engine.set_database_readonly(false, err), "set readonly=false failed");
 		check(engine.set_options("DatabaseWritePly", 3), "set writePly=3 failed");
 		check(engine.set_options("DatabaseWriteMinDepth", 4), "set writeMinDepth=4 failed");
@@ -1174,21 +1246,44 @@ void test_pr45_review_regressions() {
 				  Database::normalize_label(afterPartial.label) == Database::LABEL_NONE && afterPartial.value == 50,
 			  "partial LABEL_BLOCKMOVE search must not overwrite existing LABEL_NONE on root");
 
-		// (c) Initial LABEL_DRAW on r2Root -> must stay LABEL_DRAW even across save/close/reload!
+		// (c) Initial LABEL_DRAW on r2Root -> must stay LABEL_DRAW even after save/close/reload!
 		Database::DBRecord existingDraw{Database::LABEL_DRAW, 0, 0, "known-draw"};
 		existingDraw.set_depth_bound(12, BOUND_EXACT);
 		check(engine.db_put(RULE_BOARD_SIZE, r2Root, existingDraw, err), "db_put existingDraw failed");
 		engine.search_clear();
 		engine.go(RULE_BOARD_SIZE, r2Root);
 		engine.wait_for_search_finished();
+		check(engine.save_database(err), "save r2_search.db after partial-block DRAW test failed");
+		check(engine.close_database(err), "close r2_search.db after partial-block DRAW test failed");
+		check(engine.load_database(r2Path, err), "reload r2_search.db after partial-block DRAW test failed");
 		check(engine.db_query(RULE_BOARD_SIZE, r2Root, afterPartial) &&
 				  Database::normalize_label(afterPartial.label) == Database::LABEL_DRAW,
-			  "partial LABEL_BLOCKMOVE search must never overwrite existing LABEL_DRAW on root");
-		// Also test interior partial-block propagation from r2Parent -> r2Root.
+			  "partial LABEL_BLOCKMOVE search must never overwrite existing LABEL_DRAW on root across reload");
+
+		// (d) Pure interior partial-block propagation from r2Parent -> r2Root (with ZERO root blocks on r2Parent!):
+		//     Mark every non-D4-equivalent sibling of r2Root under r2Parent as LABEL_LOSE so r2Parent has
+		//     rootFilteredByDb == false, searches r2Root (6,7)/(7,6) first as its only unknown child, observes
+		//     a block-induced win from r2Root's partial-block subtree (proving r2Root was genuinely visited!),
+		//     and yet persists NO determined win/loss on either r2Parent or r2Root across save/close/reload.
 		check(engine.db_del(RULE_BOARD_SIZE, r2Root, existed, err) && existed, "db_del existingDraw failed");
+		const Database::DBKey r2RootKey = Database::construct_key(make_pos(r2Root));
+		for (Square sq : genRootMove(make_pos(r2Parent))) {
+			std::vector<Square> pSib = r2Parent;
+			pSib.push_back(sq);
+			if (Database::construct_key(make_pos(pSib)) == r2RootKey)
+				continue;
+			check(engine.db_put(RULE_BOARD_SIZE, pSib, loseA, err), "db_put r2Parent sibling lose failed");
+		}
 		engine.search_clear();
 		engine.go(RULE_BOARD_SIZE, r2Parent);
 		engine.wait_for_search_finished();
+		check(!lastResult.empty() &&
+				  (lastResult.front().pv.front() == Square(6, 7) || lastResult.front().pv.front() == Square(7, 6)) &&
+				  is_win(lastResult.front().score),
+			  "r2Parent search must genuinely visit r2Root and observe its block-induced winning score");
+		check(engine.save_database(err), "save r2_search.db after interior propagation test failed");
+		check(engine.close_database(err), "close r2_search.db after interior propagation test failed");
+		check(engine.load_database(r2Path, err), "reload r2_search.db after interior propagation test failed");
 		Database::DBRecord parentAfterPartial;
 		check(!engine.db_query(RULE_BOARD_SIZE, r2Parent, parentAfterPartial) ||
 				  !Database::is_determined_label(parentAfterPartial.label),
@@ -1197,6 +1292,44 @@ void test_pr45_review_regressions() {
 		check(!engine.db_query(RULE_BOARD_SIZE, r2Root, childAfterPartial) ||
 				  !Database::is_determined_label(childAfterPartial.label),
 			  "interior partial-block node must never auto-record a fake determined win/loss");
+
+		// [R4-P2-01] Singular search returning -VALUE_BLOCKED (+32002) when all non-excluded moves are
+		// blocked must never trigger a bogus multi-cut at depth >= 10!
+		{
+			const auto singPath = dir / "r4_singular_block.db";
+			check(engine.save_database(err), "save r2_search.db before singular test failed");
+			check(engine.set_database_readonly(true, err), "set readonly=true for singular test failed");
+			check(engine.load_database(singPath, err), "load r4_singular_block.db failed");
+			// Position P = {7,7, 8,8}, child C = {7,7, 8,8, 6,7}. Under C, leave ONLY (7,6) unblocked
+			// (with LABEL_LOSE so C's sole unblocked move loses), and block all other children of C!
+			// First search C at depth 8 to populate TT with (7,6), then search P at depth 12 so C runs
+			// singular extension excluding (7,6): all remaining children of C are blocked (-VALUE_BLOCKED),
+			// which must NOT trigger a multi-cut returning a fake high singularBeta!
+			const std::vector<Square> sP{Square(7, 7), Square(8, 8)};
+			const std::vector<Square> sC{Square(7, 7), Square(8, 8), Square(6, 7)};
+			const Square sKeep(7, 6);
+			for (Square sq : genRootMove(make_pos(sC))) {
+				if (sq == sKeep)
+					continue;
+				std::vector<Square> sBlk = sC;
+				sBlk.push_back(sq);
+				check(engine.db_put(RULE_BOARD_SIZE, sBlk, blockRec, err), "db_put singular block failed");
+			}
+			std::vector<Square> sKeepSeq = sC;
+			sKeepSeq.push_back(sKeep);
+			Database::DBRecord sKeepRec{Database::LABEL_NONE, -150, 0, "keep-s"};
+			sKeepRec.set_depth_bound(12, BOUND_EXACT);
+			check(engine.db_put(RULE_BOARD_SIZE, sKeepSeq, sKeepRec, err), "db_put sKeepRec failed");
+			engine.set_options("depth_limit", 12);
+			engine.search_clear();
+			engine.go(RULE_BOARD_SIZE, sP);
+			engine.wait_for_search_finished();
+			check(!lastResult.empty() && lastResult.front().pv.front() != Square::NONE &&
+					  std::abs(lastResult.front().score) < VALUE_INFINITE,
+				  "singular search with all-blocked alternatives must finish cleanly with valid score");
+			check(engine.close_database(err), "close r4_singular_block.db failed");
+			check(engine.load_database(r2Path, err), "reload r2_search.db after singular test failed");
+		}
 
 		// [R3-P1-01] Exact two-phase cross-mode TT contamination test (readonly -> writable WITHOUT ucinewgame):
 		//   P = {7,7}, C = {7,7, 8,9}, L = {7,7, 8,9, 7,6} (LABEL_LOSE), A = {7,7, 7,6} (LABEL_DRAW),

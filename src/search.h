@@ -105,8 +105,10 @@ struct RootMove {
 	bool operator==(const Square& m) const {
 		return pv[0] == m;
 	}
-	// Sort in descending order
+	// Sort unblocked moves ahead of DB-blocked moves, then descending by score / previousScore.
 	bool operator<(const RootMove& m) const {
+		if (dbBlocked != m.dbBlocked)
+			return !dbBlocked;
 		return m.score != score ? m.score < score : m.previousScore < previousScore;
 	}
 };

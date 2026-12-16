@@ -954,7 +954,15 @@ bool YXDBStorage::load_stream(std::istream& is, bool ignoreCorrupted, std::strin
 
 		const Rule keyRule = key.rule;
 		const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
+		const size_t beforeSize = recordsMap.size();
 		hint = recordsMap.emplace_hint(hint, std::move(key), std::move(record));
+		if (recordsMap.size() == beforeSize) {
+			if (!ignoreCorrupted) {
+				error = "duplicate canonical key in YXDB record " + std::to_string(idx);
+				return false;
+			}
+			continue;
+		}
 		update_max_stones(keyRule, keyStones);
 	}
 
@@ -1168,7 +1176,13 @@ bool YXDBStorage::flush(std::string& error) {
 
 bool YXDBStorage::get(const DBKey& key, DBRecord& record, DBRecordMask mask) const {
 	SharedLock lock(mutex);
-	const auto it = recordsMap.find(key);
+	auto it = recordsMap.find(key);
+	if (it == recordsMap.end() && is_valid_key(key)) {
+		DBKey canonical = key;
+		to_smallest_key(canonical);
+		if (!(canonical == key))
+			it = recordsMap.find(canonical);
+	}
 	if (it == recordsMap.end())
 		return false;
 	record.update(it->second, mask);
@@ -1188,14 +1202,16 @@ bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask
 void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mask) {
 	if (!is_valid_key(key))
 		return;
+	DBKey canonical = key;
+	to_smallest_key(canonical);
 	UniqueLock lock(mutex);
-	const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
-	auto it = recordsMap.find(key);
+	const uint16_t keyStones = static_cast<uint16_t>(canonical.num_stones());
+	auto it = recordsMap.find(canonical);
 	if (it != recordsMap.end()) {
 		it->second.update(record, mask);
 		it->second = normalized_record(std::move(it->second));
 	} else {
-		recordsMap.emplace(key, normalized_record(record));
+		recordsMap.emplace(std::move(canonical), normalized_record(record));
 	}
 	update_max_stones(key.rule, keyStones);
 	dirty = true;
@@ -1205,16 +1221,18 @@ void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mas
 bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, OverwriteRule rule, DBRecordMask mask) {
 	if (!is_valid_key(key))
 		return false;
+	DBKey canonical = key;
+	to_smallest_key(canonical);
 	UniqueLock lock(mutex);
-	const uint16_t keyStones = static_cast<uint16_t>(key.num_stones());
-	auto it = recordsMap.find(key);
+	const uint16_t keyStones = static_cast<uint16_t>(canonical.num_stones());
+	auto it = recordsMap.find(canonical);
 	if (it != recordsMap.end()) {
 		if (!check_overwrite(it->second, record, rule))
 			return false;
 		it->second.update(record, mask);
 		it->second = normalized_record(std::move(it->second));
 	} else {
-		recordsMap.emplace(key, normalized_record(record));
+		recordsMap.emplace(std::move(canonical), normalized_record(record));
 	}
 	update_max_stones(key.rule, keyStones);
 	dirty = true;
@@ -1224,7 +1242,13 @@ bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, Overw
 
 bool YXDBStorage::del(const DBKey& key) {
 	UniqueLock lock(mutex);
-	const auto it = recordsMap.find(key);
+	auto it = recordsMap.find(key);
+	if (it == recordsMap.end() && is_valid_key(key)) {
+		DBKey canonical = key;
+		to_smallest_key(canonical);
+		if (!(canonical == key))
+			it = recordsMap.find(canonical);
+	}
 	if (it == recordsMap.end())
 		return false;
 	const Rule keyRule = it->first.rule;
