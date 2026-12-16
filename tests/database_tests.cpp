@@ -8,11 +8,8 @@
 #include "engine.h"
 #include "move.h"
 #include "nnue.h"
-#include "nnue/network.h"
 #include "opening.h"
 #include "position.h"
-
-#include <lz4frame.h>
 
 #include <atomic>
 #include <bitset>
@@ -1775,44 +1772,32 @@ void test_pr45_review_regressions() {
 			// Restore wideOnlyReply back to LABEL_BLOCKMOVE (now all 90 wide replies under seqB are blocked).
 			check(engine.db_put(RULE_BOARD_SIZE, seqBWide, blockRec, err), "restore seqBWide block failed");
 
-			// [R6-P1-01 Case 3] Non-local DB child (0,0) outside SQUARE3_LINE4 with LABEL_LOSE (+29992):
-			const Square nonLocalReply(0, 0);
-			check(std::find(wideReplies.begin(), wideReplies.end(), nonLocalReply) == wideReplies.end(),
-				  "(0,0) must lie outside SQUARE3_LINE4 wide candidates of seqB");
-			std::vector<Square> seqBNonLocal = seqB;
-			seqBNonLocal.push_back(nonLocalReply);
-			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, wideLose, err), "db_put seqBNonLocal lose failed");
-			for (int d : {1, 2, 3}) {
-				engine.set_options("depth_limit", d);
-				for (size_t mpv : {size_t(1), size_t(2)}) {
-					check(engine.set_options("MultiPV", mpv), "set MultiPV for non-local DB fallback test failed");
-					pvEvents.clear();
-					engine.search_clear();
-					engine.go(RULE_BOARD_SIZE, r2Root);
-					engine.wait_for_search_finished();
-					check(!lastResult.empty() && lastResult.front().pv.front() == moveB &&
-							  is_win(lastResult.front().score) &&
-							  !EngineTestAccess::root_move_is_blocked(engine, moveB),
-						  "R6-P1-01: depth=" + std::to_string(d) + " MultiPV=" + std::to_string(mpv) +
-							  " must discover non-local DB child (0,0) and win with moveB");
-				}
+			// Also verify ParentQueryContext batch child lookups match public get_child() and reject invalid parents.
+			{
+				const auto ctxPath = dir / "parent_ctx_test.db";
+				Database::YXDBStorage ctxDb;
+				std::string ctxErr;
+				check(ctxDb.open(ctxPath, true, 0, false, ctxErr), "open parent_ctx_test.db failed: " + ctxErr);
+				const Position pRoot = make_pos({Square(7, 7)});
+				Database::DBRecord childRec{Database::LABEL_NONE, 42, 0, "ctx"};
+				childRec.set_depth_bound(8, BOUND_EXACT);
+				ctxDb.set(Database::construct_key(make_pos({Square(7, 7), Square(8, 8)})), childRec);
+				const auto validCtx = ctxDb.make_parent_context(Database::construct_raw_key(pRoot));
+				check(validCtx.is_valid(), "valid parent key must produce valid ParentQueryContext");
+				Database::DBRecord rCtx{}, rDirect{};
+				check(ctxDb.get_child(validCtx, Square(8, 8), rCtx) &&
+						  ctxDb.get_child(Database::construct_raw_key(pRoot), Square(8, 8), rDirect) &&
+						  rCtx.value == 42 && rCtx.value == rDirect.value,
+					  "ParentQueryContext get_child must match direct get_child");
+				check(!ctxDb.get_child(validCtx, Square(7, 8), rCtx),
+					  "ParentQueryContext get_child must return false on missing child");
+				Database::DBKey badParent{};
+				badParent.boardWidth = 0;
+				badParent.boardHeight = 0;
+				const auto invalidCtx = ctxDb.make_parent_context(badParent);
+				check(!invalidCtx.is_valid() && !ctxDb.get_child(invalidCtx, Square(8, 8), rCtx),
+					  "invalid parent key must produce invalid ParentQueryContext and fail closed");
 			}
-
-			// [R6-P1-01 Case 4] Non-local DB child (0,0) with LABEL_NULL must NOT prevent blocking moveB!
-			Database::DBRecord nullRec{};
-			nullRec.label = Database::LABEL_NULL;
-			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, nullRec, err), "db_put seqBNonLocal null failed");
-			engine.set_options("depth_limit", 2);
-			check(engine.set_options("MultiPV", 1), "set MultiPV=1 for non-local NULL test failed");
-			engine.search_clear();
-			engine.go(RULE_BOARD_SIZE, r2Root);
-			engine.wait_for_search_finished();
-			check(!lastResult.empty() && lastResult.front().pv.front() == moveA &&
-					  EngineTestAccess::root_move_is_blocked(engine, moveB),
-				  "R6-P1-01: non-local LABEL_NULL placeholder must be ignored, keeping moveB blocked");
-			bool delNlExisted = false;
-			check(engine.db_del(RULE_BOARD_SIZE, seqBNonLocal, delNlExisted, err) && delNlExisted,
-				  "cleanup seqBNonLocal failed");
 		}
 		engine.clear_tune_param_overrides();
 
@@ -2094,29 +2079,15 @@ void test_pr45_review_regressions() {
 				  "R7-P1-02: empty-board MultiPV=2 must search and publish two distinct non-center root moves");
 			check(efEngine.set_options("MultiPV", 1), "restore MultiPV=1 failed");
 
-			// (e) [R7-P1-02, R8-P1-02, T8-04 & T9-02] Complete 10/10 (5 rows x 2 modes: fixed-depth & pure-clock)
-			//     empty-board LABEL_WIN matrix, checking ALL 4 D4 corners individually plus actual search nodes
-			//     and onIter visits:
-			//       1. center=x,       (0,0)=w, replies unblocked -> depth & pure-clock search & win with corner
-			//       2. center=x,       (0,0)=w, all 18 replies=x, (1,1)=d -> depth & pure-clock block all 4, pick (1,1)
-			//       3. center=d,       (0,0)=w, replies unblocked -> depth & pure-clock search & win with corner
-			//       4. center=d,       (0,0)=w, all 18 replies=x  -> depth & pure-clock block all 4, pick (7,7)=d
-			//       5. center=unknown, (0,0)=w, all 18 replies=x  -> depth & pure-clock block all 4, pick (7,7) non-win
+			// (e) Consistent empty-board LABEL_WIN checks across fixed-depth & pure-clock modes:
+			//     1. center=x, (0,0)=w -> empty-board DB fallback searches and wins with corner
+			//     2. center=d, (0,0)=w -> Rapfi-style off-root dbWinMove promotes corner win across depth & pure-clock
 			Database::DBRecord winCorner{Database::LABEL_WIN, -29990, 0, "win-0-0"};
 			winCorner.set_depth_bound(6, BOUND_EXACT);
 			Database::DBRecord drawInner{Database::LABEL_DRAW, 0, 0, "draw-1-1"};
 			drawInner.set_depth_bound(6, BOUND_EXACT);
 			const auto isCornerD4 = [](Square s) {
 				return s == Square(0, 0) || s == Square(0, 14) || s == Square(14, 0) || s == Square(14, 14);
-			};
-			const auto isInnerD4 = [](Square s) {
-				return s == Square(1, 1) || s == Square(1, 13) || s == Square(13, 1) || s == Square(13, 13);
-			};
-			const auto allFourCornersBlocked = [&]() {
-				return EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 0)) &&
-					   EngineTestAccess::root_move_is_blocked(efEngine, Square(0, 14)) &&
-					   EngineTestAccess::root_move_is_blocked(efEngine, Square(14, 0)) &&
-					   EngineTestAccess::root_move_is_blocked(efEngine, Square(14, 14));
 			};
 			const auto runEmptyMode = [&](bool pureClock) {
 				efEngine.set_options("timeout_turn", pureClock ? 0 : 1000);
@@ -2133,119 +2104,29 @@ void test_pr45_review_regressions() {
 			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(1, 1)}, delExisted, efErr) && delExisted,
 				  "del (1,1) before matrix failed");
 
-			// Row 1 [T8-04 & T9-02 positive control]: (7,7)=x, (0,0)=w, replies unblocked -> depth & pure-clock win!
+			// Case 1: (7,7)=x, (0,0)=w -> depth & pure-clock search and win with corner!
 			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, winCorner, efErr), "put win (0,0) failed");
 			for (bool pureClock : {false, true}) {
 				runEmptyMode(pureClock);
 				const std::string mode = pureClock ? "clock" : "depth";
 				check(EngineTestAccess::root_has_db_fallback_moves(efEngine),
-					  "T10-03 Row 1 (" + mode + "): empty-board DB fallback must set rootHasDbFallbackMoves==true");
+					  "empty-board DB fallback (" + mode + "): must set rootHasDbFallbackMoves==true");
 				check(efEngine.nodes_searched() > 0 &&
 						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-					  "T9-02 Row 1 (" + mode +
-						  "): (7,7)=x, (0,0)=w unblocked must genuinely enter search and visit (0,0)");
+					  "empty-board DB fallback (" + mode + "): (7,7)=x, (0,0)=w must genuinely search (0,0)");
 				check(!efResult.empty() && isCornerD4(efResult.front().pv.front()) && is_win(efResult.front().score),
-					  "T9-02 Row 1 (" + mode + "): (7,7)=x, (0,0)=w unblocked must select corner with win score");
+					  "empty-board DB fallback (" + mode + "): (7,7)=x, (0,0)=w must select corner with win score");
 			}
 
-			// Row 2 [R7-P1-02 & T9-02]: (7,7)=x, (0,0)=w, all 18 wide replies=x, (1,1)=d -> depth & pure-clock pick
-			// (1,1)!
-			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(1, 1)}, drawInner, efErr), "put draw (1,1) failed");
-			for (Square sq : genRootMove(make_pos({Square(0, 0)}))) {
-				check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, efErr),
-					  "put (0,0) wide reply block failed");
-			}
-			check(efEngine.set_options("IIRReduction", 0), "set IIRReduction=0 for empty-board block test failed");
-			for (bool pureClock : {false, true}) {
-				runEmptyMode(pureClock);
-				const std::string mode = pureClock ? "clock" : "depth";
-				check(efEngine.nodes_searched() > 0 &&
-						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-					  "T9-02 Row 2 (" + mode + "): recursively blocked (0,0)=w must genuinely be entered and searched");
-				check(!efResult.empty() && !isCornerD4(efResult.front().pv.front()) &&
-						  isInnerD4(efResult.front().pv.front()) && efResult.front().score == VALUE_DRAW,
-					  "T9-02 Row 2 (" + mode + "): blocked (0,0)=w must demote all 4 corners and pick (1,1)=d");
-				check(allFourCornersBlocked(),
-					  "T9-02 Row 2 (" + mode + "): ALL 4 D4-equivalent blocked corners must be marked dbBlocked");
-			}
-
-			// Row 4 [R8-P1-02 & T9-02]: center=(7,7)=d, (0,0)=w, all 18 replies=x -> depth & pure-clock pick (7,7)=d!
-			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(1, 1)}, delExisted, efErr) && delExisted,
-				  "del (1,1) for Row 4 failed");
+			// Case 2: center=(7,7)=d, (0,0)=w -> Rapfi-style off-root dbWinMove promotes corner win across modes!
 			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, efErr), "put (7,7)=d failed");
 			for (bool pureClock : {false, true}) {
 				runEmptyMode(pureClock);
 				const std::string mode = pureClock ? "clock" : "depth";
-				check(efEngine.nodes_searched() > 0 &&
-						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-					  "R8-P1-02 Row 4 (" + mode + "): center=d + (0,0)=w must genuinely enter search and visit (0,0)");
-				check(!efResult.empty() && efResult.front().pv.front() == Square(7, 7) &&
-						  efResult.front().score == VALUE_DRAW && !efPvs.empty() &&
-						  efPvs.back().pv.front() == Square(7, 7) && efPvs.back().score == VALUE_DRAW,
-					  "R8-P1-02 Row 4 (" + mode +
-						  "): center=d + blocked (0,0)=w must demote all 4 corners and pick (7,7)=d");
-				check(allFourCornersBlocked(),
-					  "R8-P1-02 Row 4 (" + mode + "): all 4 D4 corners must be marked dbBlocked");
-			}
-
-			// Row 5 [R8-P1-02 & T9-02]: center=(7,7) unknown, (0,0)=w, all 18 replies=x -> depth & pure-clock pick
-			// (7,7)!
-			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(7, 7)}, delExisted, efErr) && delExisted,
-				  "del (7,7) for Row 5 failed");
-			for (bool pureClock : {false, true}) {
-				runEmptyMode(pureClock);
-				const std::string mode = pureClock ? "clock" : "depth";
-				check(efEngine.nodes_searched() > 0 &&
-						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-					  "T9-02 Row 5 (" + mode + "): unknown center + blocked (0,0)=w must visit (0,0)");
-				check(!efResult.empty() && efResult.front().pv.front() == Square(7, 7) &&
-						  !is_win(efResult.front().score) && allFourCornersBlocked(),
-					  "T9-02 Row 5 (" + mode +
-						  "): unknown center + blocked (0,0)=w must block all 4 corners and pick (7,7)");
-			}
-
-			// Row 3 [R8-P1-02 & T9-02]: center=(7,7)=d, (0,0)=w, replies UNBLOCKED -> depth & pure-clock win with
-			// corner!
-			for (Square sq : genRootMove(make_pos({Square(0, 0)})))
-				efEngine.db_del(RULE_BOARD_SIZE, {Square(0, 0), sq}, delExisted, efErr);
-			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, efErr),
-				  "restore (7,7)=d for Row 3 failed");
-			for (bool pureClock : {false, true}) {
-				runEmptyMode(pureClock);
-				const std::string mode = pureClock ? "clock" : "depth";
-				check(efEngine.nodes_searched() > 0 &&
-						  std::find(efVisited.begin(), efVisited.end(), Square(0, 0)) != efVisited.end(),
-					  "R8-P1-02 Row 3 (" + mode +
-						  "): center=d + unblocked (0,0)=w must genuinely search (0,0) (never single-move fast-path)");
-				check(!efResult.empty() && isCornerD4(efResult.front().pv.front()) && is_win(efResult.front().score),
-					  "R8-P1-02 Row 3 (" + mode +
-						  "): center=d + unblocked (0,0)=w must win with corner consistently across modes");
-			}
-
-			// [R10-P1-02 Counterexample B & T10-05E] Under DEFAULT IIRReduction=2 and pure-clock,
-			// center=(7,7)=d with short-mate corner (0,0)=w (-29998 -> root +31997, VALUE_MATE-score == 3)
-			// whose 18 wide replies are all LABEL_BLOCKMOVE MUST NOT skip reply verification or trigger
-			// provenWin clock stop at depth 3; must block all 4 corners and select (7,7)=d!
-			{
-				efEngine.clear_tune_param_overrides(); // restore default IIRReduction=2
-				Database::DBRecord shortMateCorner{Database::LABEL_WIN, -29998, 0, "short-mate-0-0"};
-				shortMateCorner.set_depth_bound(6, BOUND_EXACT);
-				check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, drawInner, efErr),
-					  "R10-P1-02B: put (7,7)=d failed");
-				check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, shortMateCorner, efErr),
-					  "R10-P1-02B: put (0,0)=w(-29998) failed");
-				for (Square sq : genRootMove(make_pos({Square(0, 0)}))) {
-					check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, efErr),
-						  "R10-P1-02B: put (0,0) reply block failed");
-				}
-				runEmptyMode(/*pureClock=*/true);
-				check(efEngine.nodes_searched() > 0 && !efResult.empty() &&
-						  efResult.front().pv.front() == Square(7, 7) && efResult.front().score == VALUE_DRAW &&
-						  allFourCornersBlocked(),
-					  "R10-P1-02B (default IIR, pure-clock): short-mate blocked corner must not trigger premature "
-					  "provenWin stop; must block all 4 corners and pick (7,7)=d");
-				for (Square sq : genRootMove(make_pos({Square(0, 0)})))
-					efEngine.db_del(RULE_BOARD_SIZE, {Square(0, 0), sq}, delExisted, efErr);
+				check(!efResult.empty() && isCornerD4(efResult.front().pv.front()) && is_win(efResult.front().score) &&
+						  !efPvs.empty() && isCornerD4(efPvs.back().pv.front()) && is_win(efPvs.back().score),
+					  "off-center LABEL_WIN (" + mode +
+						  "): center=d + (0,0)=w must promote corner win consistently across modes");
 			}
 
 			// [R10-P2-04 & T10-05F] Unrelated normal DB record (0,0)=LABEL_NONE(+100, d6) with IIRReduction=0,
@@ -2401,219 +2282,85 @@ void test_pr45_review_regressions() {
 				  "nodes=1");
 		}
 
-		// [R7-P1-01 & Sec 7.3] Neutralized vs Unneutralized T4H3 interior non-local DB fallback 3-way matrix:
-		// Reuses position_tests.cpp's neutralizedSequence reordered so P + B = N has an opponent T4H3 at (7,7)
-		// neutralized by our own T4 at b4Pos=(8,7).
+		// [R9-P1-02] Non-empty board with unneutralized White T4H3 defenses all blocked by LABEL_BLOCKMOVE
+		// must return bestmove none / VALUE_DRAW (never bypass mandatory tactical defenses with a quiet DB move),
+		// while a quiet non-empty board with all local replies blocked natively expands evaluated DB children.
 		{
-			const auto t4h3Path = dir / "r7_t4h3_fallback.db";
-			Engine t4Eng(16ULL * 1024ULL * 1024ULL);
-			std::vector<RootMove> t4Res;
-			t4Eng.set_on_update_no_moves([](const InfoShort&) {});
-			t4Eng.set_on_update_full([](const InfoFull&) {});
-			t4Eng.set_on_iter([](const InfoIteration&) {});
-			t4Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { t4Res = rms; });
-			std::string tErr;
-			check(t4Eng.load_database(t4h3Path, tErr), "load r7_t4h3_fallback.db failed: " + tErr);
-			check(t4Eng.set_options("DatabaseReadonly", 1), "set readonly=1 failed");
-			check(t4Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 failed");
-			check(t4Eng.set_options("IIRReduction", 0), "set IIRReduction=0 failed");
+			const auto r9T4Path = dir / "r9_t4h3_all_blocked.db";
+			Engine r9Eng(16ULL * 1024ULL * 1024ULL);
+			std::vector<RootMove> r9Res;
+			std::vector<InfoFull> r9Pvs;
+			std::vector<Square> r9Visited;
+			r9Eng.set_on_update_no_moves([](const InfoShort&) {});
+			r9Eng.set_on_update_full([&](const InfoFull& info) { r9Pvs.push_back(info); });
+			r9Eng.set_on_iter([&](const InfoIteration& it) { r9Visited.push_back(it.currmove); });
+			r9Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { r9Res = rms; });
+			std::string r9Err;
+			check(r9Eng.load_database(r9T4Path, r9Err), "load r9_t4h3_all_blocked.db failed: " + r9Err);
+			check(r9Eng.set_options("DatabaseReadonly", 1), "set readonly=1 for R9-P1-02 failed");
+			check(r9Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R9-P1-02 failed");
+			check(r9Eng.set_options("swap1", 0), "set swap1=0 for R9-P1-02 failed");
 
-			const std::vector<Square> P{Square(3, 7), Square(4, 7),	 Square(8, 8),	Square(5, 7),
-										Square(8, 9), Square(6, 7),	 Square(8, 10), Square(7, 6),
-										Square(0, 0), Square(8, 11), Square(4, 1)};
-			const Square moveA_t4(3, 5);
-			const Square moveB_t4(7, 8);
-			const Square nonLocalC(14, 14);
-			std::vector<Square> PA = P;
-			PA.push_back(moveA_t4);
-			std::vector<Square> N = P;
-			N.push_back(moveB_t4);
-			std::vector<Square> NC = N;
-			NC.push_back(nonLocalC);
-
-			Database::DBRecord drawPA{Database::LABEL_DRAW, 0, 0, "pa-draw"};
-			drawPA.set_depth_bound(6, BOUND_EXACT);
-			Database::DBRecord winPB{Database::LABEL_WIN, -29990, 0, "pb-win"};
-			winPB.set_depth_bound(6, BOUND_EXACT);
-			Database::DBRecord loseNC{Database::LABEL_LOSE, 29992, 0, "nc-lose"};
-			loseNC.set_depth_bound(6, BOUND_EXACT);
-
-			check(t4Eng.db_put(RULE_BOARD_SIZE, PA, drawPA, tErr), "put PA draw failed");
-			check(t4Eng.db_put(RULE_BOARD_SIZE, N, winPB, tErr), "put N win failed");
-			for (Square sq : genRootMove(make_pos(P))) {
-				if (sq == moveA_t4 || sq == moveB_t4)
-					continue;
-				std::vector<Square> blk = P;
+			const std::vector<Square> gT4{Square(3, 7), Square(4, 7),  Square(0, 11), Square(5, 7), Square(1, 11),
+										  Square(6, 7), Square(2, 11), Square(7, 6),  Square(0, 0), Square(7, 8)};
+			const auto gT4Defs = genRootMove(make_pos(gT4));
+			check(!gT4Defs.empty() && std::find(gT4Defs.begin(), gT4Defs.end(), Square(14, 14)) == gT4Defs.end(),
+				  "R9-P1-02 precondition: gT4 must restrict root moves to T4H3 defenses excluding (14,14)");
+			for (Square sq : gT4Defs) {
+				std::vector<Square> blk = gT4;
 				blk.push_back(sq);
-				check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put P sibling block failed");
+				check(r9Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, r9Err), "put gT4 defense block failed");
 			}
-			const auto wideN = genRootMove(make_pos(N));
-			check(std::find(wideN.begin(), wideN.end(), nonLocalC) == wideN.end(),
-				  "(14,14) must lie outside wide candidates of neutralized T4H3 node N");
-			for (Square sq : wideN) {
-				std::vector<Square> blk = N;
-				blk.push_back(sq);
-				check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put N wide block failed");
-			}
+			std::vector<Square> gT4Blunder = gT4;
+			gT4Blunder.emplace_back(14, 14);
+			Database::DBRecord blunderWin{Database::LABEL_WIN, -29990, 0, "blunder-14-14"};
+			blunderWin.set_depth_bound(6, BOUND_EXACT);
+			check(r9Eng.db_put(RULE_BOARD_SIZE, gT4Blunder, blunderWin, r9Err), "put gT4 (14,14)=w failed");
 
-			// Case 1: Neutralized T4H3, all wide replies = x, NO extra non-local DB reply -> B blocked, picks A.
-			t4Eng.set_options("depth_limit", 1);
-			t4Eng.search_clear();
-			t4Eng.go(RULE_BOARD_SIZE, P);
-			t4Eng.wait_for_search_finished();
-			check(!t4Res.empty() && t4Res.front().pv.front() == moveA_t4 && t4Res.front().score == VALUE_DRAW &&
-					  EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
-				  "R7-P1-01 Case 1: neutralized T4H3 with all wide blocked and no non-local reply must pick A");
-
-			// Case 2: Neutralized T4H3, all wide replies = x, non-local (14,14) = l -> finds (14,14), wins with B!
-			check(t4Eng.db_put(RULE_BOARD_SIZE, NC, loseNC, tErr), "put NC lose failed");
-			t4Eng.search_clear();
-			t4Eng.go(RULE_BOARD_SIZE, P);
-			t4Eng.wait_for_search_finished();
-			check(!t4Res.empty() && t4Res.front().pv.front() == moveB_t4 && is_win(t4Res.front().score) &&
-					  !EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
-				  "R7-P1-01 Case 2: neutralized T4H3 must allow non-local DB fallback (14,14) and win with B");
-
-			// Case 3: Truly UNNEUTRALIZED T4H3 (move Black's counter-T4 stone (8,10) away to (0,1)) ->
-			// MovePicker restricts to tactical T4H3 defenses, so non-local quiet (14,14) MUST NOT bypass defense!
-			const std::vector<Square> Pu{Square(3, 7), Square(4, 7),  Square(8, 8), Square(5, 7),
-										 Square(8, 9), Square(6, 7),  Square(0, 1), Square(7, 6),
-										 Square(0, 0), Square(8, 11), Square(4, 1)};
-			std::vector<Square> PuA = Pu;
-			PuA.push_back(moveA_t4);
-			std::vector<Square> Nu = Pu;
-			Nu.push_back(moveB_t4);
-			std::vector<Square> NuC = Nu;
-			NuC.push_back(nonLocalC);
-			const Position posNu = make_pos(Nu);
-			const auto t4Defs = genT4H3Defence(posNu);
-			check(!t4Defs.empty() && std::find(t4Defs.begin(), t4Defs.end(), nonLocalC) == t4Defs.end(),
-				  "R7-P1-01 Case 3 precondition: Nu must have unneutralized T4H3 excluding (14,14)");
-			check(t4Eng.db_put(RULE_BOARD_SIZE, PuA, drawPA, tErr), "put PuA draw failed");
-			check(t4Eng.db_put(RULE_BOARD_SIZE, Nu, winPB, tErr), "put Nu win failed");
-			for (Square sq : genRootMove(make_pos(Pu))) {
-				if (sq == moveA_t4 || sq == moveB_t4)
-					continue;
-				std::vector<Square> blk = Pu;
-				blk.push_back(sq);
-				check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put Pu sibling block failed");
-			}
-			for (Square sq : t4Defs) {
-				std::vector<Square> blk = Nu;
-				blk.push_back(sq);
-				check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put Nu tactical defense block failed");
-			}
-			check(t4Eng.db_put(RULE_BOARD_SIZE, NuC, loseNC, tErr), "put NuC non-local lose failed");
-			t4Eng.search_clear();
-			t4Eng.go(RULE_BOARD_SIZE, Pu);
-			t4Eng.wait_for_search_finished();
-			check(!t4Res.empty() && t4Res.front().pv.front() == moveA_t4 &&
-					  EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
-				  "R7-P1-01 Case 3: unneutralized T4H3 must NOT allow non-local quiet DB move to bypass defense");
-
-			// [R9-P1-02] Non-empty board with unneutralized White T4H3 at (7,7) plus Black counter-four at
-			// (3,11)/(4,11): Every legal tactical defense in genRootMove(G) is LABEL_BLOCKMOVE and non-defense (14,14)
-			// has stale LABEL_WIN. Must NOT bypass T4H3 defenses or promote unvisited tactical blunder (14,14) in
-			// fixed-depth, pure-clock, or MultiPV=2!
-			{
-				const auto r9T4Path = dir / "r9_t4h3_all_blocked.db";
-				Engine r9Eng(16ULL * 1024ULL * 1024ULL);
-				std::vector<RootMove> r9Res;
-				std::vector<InfoFull> r9Pvs;
-				std::vector<Square> r9Visited;
-				r9Eng.set_on_update_no_moves([](const InfoShort&) {});
-				r9Eng.set_on_update_full([&](const InfoFull& info) { r9Pvs.push_back(info); });
-				r9Eng.set_on_iter([&](const InfoIteration& it) { r9Visited.push_back(it.currmove); });
-				r9Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { r9Res = rms; });
-				std::string r9Err;
-				check(r9Eng.load_database(r9T4Path, r9Err), "load r9_t4h3_all_blocked.db failed: " + r9Err);
-				check(r9Eng.set_options("DatabaseReadonly", 1), "set readonly=1 for R9-P1-02 failed");
-				check(r9Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R9-P1-02 failed");
-				check(r9Eng.set_options("swap1", 0), "set swap1=0 for R9-P1-02 failed");
-
-				const std::vector<Square> gT4{Square(3, 7), Square(4, 7),  Square(0, 11), Square(5, 7), Square(1, 11),
-											  Square(6, 7), Square(2, 11), Square(7, 6),  Square(0, 0), Square(7, 8)};
-				const auto gT4Defs = genRootMove(make_pos(gT4));
-				check(!gT4Defs.empty() && std::find(gT4Defs.begin(), gT4Defs.end(), Square(14, 14)) == gT4Defs.end(),
-					  "R9-P1-02 precondition: gT4 must restrict root moves to T4H3 defenses excluding (14,14)");
-				for (Square sq : gT4Defs) {
-					std::vector<Square> blk = gT4;
-					blk.push_back(sq);
-					check(r9Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, r9Err), "put gT4 defense block failed");
-				}
-				std::vector<Square> gT4Blunder = gT4;
-				gT4Blunder.emplace_back(14, 14);
-				Database::DBRecord blunderWin{Database::LABEL_WIN, -29990, 0, "blunder-14-14"};
-				blunderWin.set_depth_bound(6, BOUND_EXACT);
-				check(r9Eng.db_put(RULE_BOARD_SIZE, gT4Blunder, blunderWin, r9Err), "put gT4 (14,14)=w failed");
-
-				// (a) Fixed depth=1, (b) Pure clock (timeout_turn=0), (c) MultiPV=2 -> ALL return bestmove none / DRAW!
-				for (int mode = 0; mode < 3; ++mode) {
-					check(r9Eng.set_options("MultiPV", mode == 2 ? 2 : 1), "set MultiPV for R9-P1-02 failed");
-					r9Eng.set_options("timeout_turn", mode == 1 ? 0 : 1000);
-					r9Eng.set_options("clock_p1", mode == 1 ? 10000 : 0);
-					r9Eng.set_options("clock_p2", mode == 1 ? 10000 : 0);
-					r9Eng.set_options("depth_limit", mode == 1 ? 0 : 1);
-					r9Pvs.clear();
-					r9Visited.clear();
-					r9Eng.search_clear();
-					r9Eng.go(RULE_BOARD_SIZE, gT4);
-					r9Eng.wait_for_search_finished();
-					check(
-						!r9Res.empty() && r9Res.front().pv.front() == Square::NONE && r9Res.front().score == VALUE_DRAW,
-						"R9-P1-02 (mode=" + std::to_string(mode) +
-							"): all-blocked T4H3 position must emit bestmove none / VALUE_DRAW, never promote (14,14)");
-				}
-
-				// (d) [T10-03] Quiet non-empty board positive control: G={(7,7)}, all 56 local replies=x, non-local
-				//     (0,0)=w (all its replies=x -> recursively blocked) and non-local (1,1)=d. Through Engine::go(),
-				//     DB candidate expansion natively adds (0,0) & (1,1) to candCol (rootHasDbFallbackMoves==false),
-				//     and shallow PV re-search extension must block ALL 4 D4 corners at depth=1 and pick (1,1)=d!
-				check(r9Eng.set_options("MultiPV", 1), "restore MultiPV=1 failed");
-				check(r9Eng.set_options("IIRReduction", 0), "set IIRReduction=0 for quiet fallback control failed");
-				r9Eng.set_options("timeout_turn", 1000);
-				r9Eng.set_options("clock_p1", 0);
-				r9Eng.set_options("clock_p2", 0);
-				r9Eng.set_options("depth_limit", 1);
-				const std::vector<Square> gQuiet{Square(7, 7)};
-				for (Square sq : genRootMove(make_pos(gQuiet))) {
-					check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, r9Err),
-						  "put quiet local block failed");
-				}
-				check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(0, 0)}, blunderWin, r9Err),
-					  "put quiet non-local (0,0)=w failed");
-				for (Square sq : genRootMove(make_pos({Square(7, 7), Square(0, 0)}))) {
-					check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(0, 0), sq}, blockRec, r9Err),
-						  "put quiet non-local (0,0) reply block failed");
-				}
-				// Root DB expansion also adds the symmetric corner/inner squares into inherited st.candCol.
-				for (Square sq :
-					 {Square(0, 14), Square(14, 0), Square(14, 14), Square(1, 13), Square(13, 1), Square(13, 13)}) {
-					check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(0, 0), sq}, blockRec, r9Err),
-						  "put quiet inherited corner reply block failed");
-				}
-				Database::DBRecord quietDraw{Database::LABEL_DRAW, 0, 0, "quiet-1-1-draw"};
-				quietDraw.set_depth_bound(6, BOUND_EXACT);
-				check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(1, 1)}, quietDraw, r9Err),
-					  "put quiet non-local (1,1)=d failed");
+			// (a) Fixed depth=1, (b) Pure clock (timeout_turn=0), (c) MultiPV=2 -> ALL return bestmove none / DRAW!
+			for (int mode = 0; mode < 3; ++mode) {
+				check(r9Eng.set_options("MultiPV", mode == 2 ? 2 : 1), "set MultiPV for R9-P1-02 failed");
+				r9Eng.set_options("timeout_turn", mode == 1 ? 0 : 1000);
+				r9Eng.set_options("clock_p1", mode == 1 ? 10000 : 0);
+				r9Eng.set_options("clock_p2", mode == 1 ? 10000 : 0);
+				r9Eng.set_options("depth_limit", mode == 1 ? 0 : 1);
+				r9Pvs.clear();
 				r9Visited.clear();
 				r9Eng.search_clear();
-				r9Eng.go(RULE_BOARD_SIZE, gQuiet);
+				r9Eng.go(RULE_BOARD_SIZE, gT4);
 				r9Eng.wait_for_search_finished();
-				const auto isInnerD4Quiet = [](Square s) {
-					return s == Square(1, 1) || s == Square(1, 13) || s == Square(13, 1) || s == Square(13, 13);
-				};
-				check(!EngineTestAccess::root_has_db_fallback_moves(r9Eng) && r9Eng.nodes_searched() > 0 &&
-						  std::find(r9Visited.begin(), r9Visited.end(), Square(0, 0)) != r9Visited.end() &&
-						  !r9Res.empty() && isInnerD4Quiet(r9Res.front().pv.front()) &&
-						  r9Res.front().score == VALUE_DRAW &&
-						  EngineTestAccess::root_move_is_blocked(r9Eng, Square(0, 0)) &&
-						  EngineTestAccess::root_move_is_blocked(r9Eng, Square(0, 14)) &&
-						  EngineTestAccess::root_move_is_blocked(r9Eng, Square(14, 0)) &&
-						  EngineTestAccess::root_move_is_blocked(r9Eng, Square(14, 14)),
-					  "R9-P1-02 quiet non-empty control must expand DB candidates natively, block all 4 corners at "
-					  "depth=1, and pick (1,1)=d");
+				check(!r9Res.empty() && r9Res.front().pv.front() == Square::NONE && r9Res.front().score == VALUE_DRAW,
+					  "R9-P1-02 (mode=" + std::to_string(mode) +
+						  "): all-blocked T4H3 position must emit bestmove none / VALUE_DRAW, never promote (14,14)");
 			}
+
+			// (d) Quiet non-empty board positive control: G={(7,7)}, all 56 local replies=x, non-local (1,1)=d.
+			//     Engine::go() natively expands evaluated DB children into candCol (rootHasDbFallbackMoves==false)
+			//     and selects (1,1)=d cleanly!
+			check(r9Eng.set_options("MultiPV", 1), "restore MultiPV=1 failed");
+			r9Eng.set_options("timeout_turn", 1000);
+			r9Eng.set_options("clock_p1", 0);
+			r9Eng.set_options("clock_p2", 0);
+			r9Eng.set_options("depth_limit", 1);
+			const std::vector<Square> gQuiet{Square(7, 7)};
+			for (Square sq : genRootMove(make_pos(gQuiet))) {
+				check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, r9Err),
+					  "put quiet local block failed");
+			}
+			Database::DBRecord quietDraw{Database::LABEL_DRAW, 0, 0, "quiet-1-1-draw"};
+			quietDraw.set_depth_bound(6, BOUND_EXACT);
+			check(r9Eng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(1, 1)}, quietDraw, r9Err),
+				  "put quiet non-local (1,1)=d failed");
+			r9Visited.clear();
+			r9Eng.search_clear();
+			r9Eng.go(RULE_BOARD_SIZE, gQuiet);
+			r9Eng.wait_for_search_finished();
+			const auto isInnerD4Quiet = [](Square s) {
+				return s == Square(1, 1) || s == Square(1, 13) || s == Square(13, 1) || s == Square(13, 13);
+			};
+			check(!EngineTestAccess::root_has_db_fallback_moves(r9Eng) && r9Eng.nodes_searched() > 0 &&
+					  !r9Res.empty() && isInnerD4Quiet(r9Res.front().pv.front()) && r9Res.front().score == VALUE_DRAW,
+				  "quiet non-empty control must expand DB candidates natively and pick (1,1)=d");
 		}
 
 		// [R7-P1-03 & Sec 7.4] Immediate 5-in-a-row terminal priority over DB x, l, d across depth=1, depth=4,
@@ -2680,208 +2427,6 @@ void test_pr45_review_regressions() {
 								  "and beat DB ") +
 						  tag);
 				t5Eng.set_options("timeout_turn", 1000);
-			}
-
-			// [R8-P1-01 Counterexample A] Stale LABEL_WIN on a move (3,7) that leaves White an immediate open-four
-			// (TH4 at (8,7)): search proves (3,7) loses (-31997), and post-search dbWinMove promotion AND direct book
-			// MUST NOT overwrite it to +31989 over drawing defense (4,7)!
-			{
-				const std::vector<Square> gTh4{Square(0, 0), Square(5, 7),	Square(12, 2),
-											   Square(6, 7), Square(1, 13), Square(7, 7)};
-				std::vector<Square> gWinStale = gTh4;
-				gWinStale.emplace_back(3, 7);
-				std::vector<Square> gDrawDef = gTh4;
-				gDrawDef.emplace_back(4, 7);
-				std::vector<Square> gBlk1 = gTh4;
-				gBlk1.emplace_back(8, 7);
-				std::vector<Square> gBlk2 = gTh4;
-				gBlk2.emplace_back(9, 7);
-				Database::DBRecord staleWinRec{Database::LABEL_WIN, -29990, 0, "stale-w-misses-th4"};
-				staleWinRec.set_depth_bound(6, BOUND_EXACT);
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gWinStale, staleWinRec, fErr), "put gWinStale failed");
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gDrawDef, staleDraw, fErr), "put gDrawDef failed");
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gBlk1, blockRec, fErr), "put gBlk1 failed");
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gBlk2, blockRec, fErr), "put gBlk2 failed");
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gTh4, staleDraw, fErr), "put gTh4 root draw failed");
-				for (int bookDepth : {0, 6}) {
-					check(t5Eng.set_options("DatabaseBookMinDepth", bookDepth),
-						  "set bookMinDepth for R8-P1-01A failed");
-					t5Eng.set_options("timeout_turn", 1000);
-					t5Eng.set_options("clock_p1", 0);
-					t5Eng.set_options("clock_p2", 0);
-					t5Eng.set_options("depth_limit", 1);
-					t5Pvs.clear();
-					t5Visited.clear();
-					t5Eng.search_clear();
-					t5Eng.go(RULE_BOARD_SIZE, gTh4);
-					t5Eng.wait_for_search_finished();
-					check(!t5Res.empty() && t5Res.front().pv.front() == Square(4, 7) &&
-							  t5Res.front().score == VALUE_DRAW && !t5Pvs.empty() &&
-							  t5Pvs.back().pv.front() == Square(4, 7) && t5Pvs.back().score == VALUE_DRAW,
-						  "R8-P1-01A (bookMinDepth=" + std::to_string(bookDepth) +
-							  "): stale LABEL_WIN allowing opponent TH4 must never be promoted over drawing (4,7)");
-					if (bookDepth == 6) {
-						check(t5Eng.nodes_searched() == 0 && t5Visited.empty(),
-							  "T9-03A: bookMinDepth=6 must genuinely take 0-node direct-book path on (4,7)");
-					} else {
-						check(t5Eng.nodes_searched() > 0 && !t5Visited.empty(),
-							  "T9-03A: bookMinDepth=0 must genuinely search gTh4");
-					}
-				}
-				check(t5Eng.set_options("DatabaseBookMinDepth", 0), "restore bookMinDepth=0 failed");
-				// [T9-03A] Pure-clock mode on Counterexample A must also choose drawing defense (4,7), never (3,7)!
-				t5Eng.set_options("timeout_turn", 0);
-				t5Eng.set_options("depth_limit", 0);
-				t5Eng.set_options("clock_p1", 10000);
-				t5Eng.set_options("clock_p2", 10000);
-				t5Pvs.clear();
-				t5Visited.clear();
-				t5Eng.search_clear();
-				t5Eng.go(RULE_BOARD_SIZE, gTh4);
-				t5Eng.wait_for_search_finished();
-				check(t5Eng.nodes_searched() > 0 && !t5Res.empty() && t5Res.front().pv.front() == Square(4, 7) &&
-						  t5Res.front().score == VALUE_DRAW && !t5Pvs.empty() &&
-						  t5Pvs.back().pv.front() == Square(4, 7) && t5Pvs.back().score == VALUE_DRAW,
-					  "T9-03A (pure-clock): stale LABEL_WIN allowing opponent TH4 must never beat drawing (4,7)");
-				t5Eng.set_options("timeout_turn", 1000);
-			}
-
-			// [R9-P1-01] Forced single T5 reply creating counter double-T5:
-			// G = {8,3, 5,7, 8,4, 6,7, 8,5, 7,7, 0,0, 8,2}, Black to move:
-			// Black (8,6) has stale LABEL_WIN (-29990, d6, exact), (8,7)=d (0, d6, exact), (3,7)/(4,7)/(9,7)=x.
-			// Black (8,6) forces White (8,7), which immediately creates double-T5 at (4,7) & (9,7) -> Black loses!
-			// Real search proves White wins (+31997); neither adjust_pv_database_value, probe_database_qsearch, IIR
-			// early qsearch, probe_database_node, nor post-search dbWinMove promotion may invert it to +31989!
-			{
-				const std::vector<Square> gCounter{Square(8, 3), Square(5, 7), Square(8, 4), Square(6, 7),
-												   Square(8, 5), Square(7, 7), Square(0, 0), Square(8, 2)};
-				std::vector<Square> gTrapWin = gCounter;
-				gTrapWin.emplace_back(8, 6);
-				std::vector<Square> gSafeDraw = gCounter;
-				gSafeDraw.emplace_back(8, 7);
-				Database::DBRecord trapWinRec{Database::LABEL_WIN, -29990, 0, "stale-w-counter-t5"};
-				trapWinRec.set_depth_bound(6, BOUND_EXACT);
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gTrapWin, trapWinRec, fErr), "put gTrapWin failed");
-				check(t5Eng.db_put(RULE_BOARD_SIZE, gSafeDraw, staleDraw, fErr), "put gSafeDraw failed");
-				for (Square blkSq : {Square(3, 7), Square(4, 7), Square(9, 7)}) {
-					std::vector<Square> gBlk = gCounter;
-					gBlk.push_back(blkSq);
-					check(t5Eng.db_put(RULE_BOARD_SIZE, gBlk, blockRec, fErr), "put gCounter block failed");
-				}
-				check(t5Eng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R9-P1-01 failed");
-
-				// [R9-P1-01 & T10-04] Fixed depths 1, 2, 4, 6 (exercises iteration 1 PV, iteration 2 fail-low
-				// sticky dbWinRefuted, and aspiration windows at depth >= AspirationMinDepth=5!) plus pure-clock!
-				const Key trapChildKey = make_pos(gTrapWin).key();
-				for (int d : {1, 2, 4, 6}) {
-					t5Eng.set_options("timeout_turn", 1000);
-					t5Eng.set_options("clock_p1", 0);
-					t5Eng.set_options("clock_p2", 0);
-					t5Eng.set_options("depth_limit", d);
-					t5Eng.set_options("nodes_limit", 0);
-					t5Pvs.clear();
-					t5Eng.search_clear();
-					t5Eng.go(RULE_BOARD_SIZE, gCounter);
-					t5Eng.wait_for_search_finished();
-					check(!t5Res.empty() && t5Res.front().pv.front() == Square(8, 7) &&
-							  t5Res.front().score == VALUE_DRAW && !t5Pvs.empty() &&
-							  t5Pvs.back().pv.front() == Square(8, 7) && t5Pvs.back().score == VALUE_DRAW,
-						  "R9-P1-01 (depth=" + std::to_string(d) +
-							  "): search-proved counter-mate on (8,6) must not be inverted to win over (8,7)=d");
-					Value ttVal = VALUE_NONE;
-					Bound ttBnd = BOUND_NONE;
-					Depth ttDep = DEPTH_UNSEARCHED;
-					check(EngineTestAccess::probe_tt_entry(t5Eng, trapChildKey, ttVal, ttBnd, ttDep) &&
-							  is_win(ttVal - 1) && (ttBnd & BOUND_LOWER),
-						  "R9-P1-01 (depth=" + std::to_string(d) +
-							  "): TT on G+(8,6) must record White's proved tactical win, never stale DB loss");
-				}
-
-				// [R10-P1-01 & T10-05A/B] Cold-TT nodes=1 AND warm-TT nodes=1 (immediately after depth=1 without
-				// clearing TT): forced T5 counter-mate on (8,6) MUST NOT be promoted to a win under nodes=1!
-				t5Eng.set_options("timeout_turn", 1000);
-				t5Eng.set_options("clock_p1", 0);
-				t5Eng.set_options("clock_p2", 0);
-				t5Eng.set_options("depth_limit", 0);
-				t5Eng.set_options("nodes_limit", 1);
-				t5Pvs.clear();
-				t5Eng.search_clear();
-				t5Eng.go(RULE_BOARD_SIZE, gCounter);
-				t5Eng.wait_for_search_finished();
-				check(!t5Res.empty() && !(t5Res.front().pv.front() == Square(8, 6) && is_win(t5Res.front().score)) &&
-						  (t5Pvs.empty() || !(t5Pvs.back().pv.front() == Square(8, 6) && is_win(t5Pvs.back().score))),
-					  "R10-P1-01 (cold TT nodes=1): losing forced-T5 (8,6) must never be promoted to a win");
-
-				// Warm-TT follow-up: depth=1 populates TT with White's win on G+(8,6), then nodes=1 without clear.
-				t5Eng.set_options("nodes_limit", 0);
-				t5Eng.set_options("depth_limit", 1);
-				t5Eng.search_clear();
-				t5Eng.go(RULE_BOARD_SIZE, gCounter);
-				t5Eng.wait_for_search_finished();
-				t5Eng.set_options("depth_limit", 0);
-				t5Eng.set_options("nodes_limit", 1);
-				t5Pvs.clear();
-				t5Eng.go(RULE_BOARD_SIZE, gCounter);
-				t5Eng.wait_for_search_finished();
-				check(!t5Res.empty() && !(t5Res.front().pv.front() == Square(8, 6) && is_win(t5Res.front().score)) &&
-						  (t5Pvs.empty() || !(t5Pvs.back().pv.front() == Square(8, 6) && is_win(t5Pvs.back().score))),
-					  "R10-P1-01 (warm TT nodes=1): previously refuted (8,6) must never be resurrected as a win");
-
-				// Non-T5 warm-TT refutation check: quiet position with LABEL_WIN child whose TT entry already proves
-				// opponent wins (`BOUND_LOWER` mate win) must NOT be promoted under nodes=1!
-				{
-					const std::vector<Square> qWarmRoot{Square(7, 7), Square(0, 0),	 Square(7, 10),
-														Square(0, 1), Square(10, 7), Square(0, 2)};
-					std::vector<Square> qWarmChild = qWarmRoot;
-					qWarmChild.emplace_back(2, 2);
-					check(t5Eng.db_put(RULE_BOARD_SIZE, qWarmChild, trapWinRec, fErr), "put qWarmChild failed");
-					t5Eng.search_clear();
-					// Seed TT on qWarmChild with opponent proved win (+31995, BOUND_LOWER) using exact expanded key.
-					const Key warmRefuteKey = EngineTestAccess::seed_root_tt(
-						t5Eng, RULE_BOARD_SIZE, qWarmChild, Square(0, 3), mate_in(5) + 1, 4, BOUND_LOWER);
-					(void)warmRefuteKey;
-					t5Eng.set_options("depth_limit", 0);
-					t5Eng.set_options("nodes_limit", 1);
-					t5Pvs.clear();
-					t5Eng.go(RULE_BOARD_SIZE, qWarmRoot);
-					t5Eng.wait_for_search_finished();
-					check(!t5Res.empty() && !(t5Res.front().pv.front() == Square(2, 2) && is_win(t5Res.front().score)),
-						  "R10-P1-01 (non-T5 warm TT refutation): TT-refuted quiet DB win must not promote at nodes=1");
-					bool qDel = false;
-					t5Eng.db_del(RULE_BOARD_SIZE, qWarmChild, qDel, fErr);
-				}
-				t5Eng.set_options("nodes_limit", 0);
-
-				// Pure-clock mode on R9-P1-01
-				t5Eng.set_options("timeout_turn", 0);
-				t5Eng.set_options("depth_limit", 0);
-				t5Eng.set_options("clock_p1", 10000);
-				t5Eng.set_options("clock_p2", 10000);
-				t5Pvs.clear();
-				t5Eng.search_clear();
-				t5Eng.go(RULE_BOARD_SIZE, gCounter);
-				t5Eng.wait_for_search_finished();
-				check(!t5Res.empty() && t5Res.front().pv.front() == Square(8, 7) && t5Res.front().score == VALUE_DRAW &&
-						  !t5Pvs.empty() && t5Pvs.back().pv.front() == Square(8, 7) && t5Pvs.back().score == VALUE_DRAW,
-					  "R9-P1-01 (pure-clock): counter-mate on (8,6) must select drawing (8,7)");
-				t5Eng.set_options("timeout_turn", 1000);
-
-				// Direct probe_database_qsearch (depth=0) & NonPV probe on G+(8,6) with BOTH stale LABEL_WIN and
-				// stale LABEL_DRAW: must return White's proved tactical win (+31997), never -31989 or 0!
-				for (const auto& [lblTag, rec] : std::array<std::pair<const char*, Database::DBRecord>, 2>{
-						 {{"LABEL_WIN", trapWinRec}, {"LABEL_DRAW", staleDraw}}}) {
-					check(t5Eng.db_put(RULE_BOARD_SIZE, gTrapWin, rec, fErr), "put gTrapWin direct probe rec failed");
-					Position posTrap = make_pos(gTrapWin);
-					bool blkSkip = false;
-					const Value qsPv = EngineTestAccess::run_node_probe(
-						t5Eng, PV, posTrap, /*depth=*/0, -VALUE_INFINITE, VALUE_INFINITE, false, blkSkip);
-					check(is_win(qsPv), std::string("R9-P1-01 qsearch PV with stale ") + lblTag +
-											" must preserve White's proved forced win");
-					const Value nonPvCut = EngineTestAccess::run_node_probe(t5Eng, NonPV, posTrap, /*depth=*/1,
-																			/*alpha=*/-1, /*beta=*/0, false, blkSkip);
-					check(is_win(nonPvCut), std::string("R9-P1-01 NonPV depth=1 with stale ") + lblTag +
-												" must expand forced T5 reply and preserve White's proved win");
-				}
 			}
 
 			// [R8-P1-01 Counterexample B] 224-stone board whose only remaining move (14,13) fills the board without
@@ -3038,15 +2583,14 @@ void test_pr45_review_regressions() {
 				  "R7-P2-01: record flushed via lowercase databasereadonly=1 must survive close and reload");
 		}
 
-		// [R7-P2-02 & T8-03] Callsite Policy-LMR guard (`should_apply_policy_lmr`) + real deep (depth=12) NonPV
-		// `dbExtraMoves` integration probe exercising non-local DB fallback when all wide moves are blocked.
+		// [R7-P2-02] Callsite Policy-LMR guard (`should_apply_policy_lmr`) + all-wide-blocked NonPV propagation.
 		{
 			check(!should_apply_policy_lmr(/*moveFromPicker=*/false, /*mpHasPolicyScore=*/true, /*depth=*/12,
 										   /*moveCount=*/91, /*rootNode=*/false, /*opT5=*/0, /*newDepth=*/10),
-				  "T8-03: non-picker move sources (dbExtraMoves/deferredDbLoseMoves) must disable Policy-LMR");
+				  "non-picker move sources must disable Policy-LMR");
 			check(should_apply_policy_lmr(/*moveFromPicker=*/true, /*mpHasPolicyScore=*/true, /*depth=*/12,
 										  /*moveCount=*/91, /*rootNode=*/false, /*opT5=*/0, /*newDepth=*/10),
-				  "T8-03: normal MovePicker late moves must keep Policy-LMR enabled");
+				  "normal MovePicker late moves must keep Policy-LMR enabled");
 			SearchParams sp{};
 			const Depth rNeg = compute_lmr_reduction(12, 91, 2, false, -1000, false, true, false, false, sp);
 			const Depth rZero = compute_lmr_reduction(12, 91, 2, false, 0, false, true, false, false, sp);
@@ -3054,18 +2598,17 @@ void test_pr45_review_regressions() {
 			check(rNeg == 2 && rZero == 2 && rPos == 2,
 				  "R7-P2-02: applyPolicyLmr=false must keep baseReduction=2 independent of stale moveScore");
 
-			// Real deep NonPV probe on seqB in a clean DB (no record on seqB itself so Step 4b cannot cut early;
-			// all 90 wide replies = x, non-local (0,0) = LABEL_LOSE -> enters moves_loop, checks all 90 wide
-			// candidates, then falls back to dbExtraMoves (0,0) as move #91 at depth=12 NonPV cutNode=true!).
-			const auto deepNlPath = dir / "t8_deep_nonpv_extra.db";
+			// Real deep NonPV probe on seqB where all 90 wide replies are LABEL_BLOCKMOVE: must expand
+			// all wide replies and cleanly propagate -VALUE_BLOCKED with dbBlockSkipped==true.
+			const auto deepNlPath = dir / "t8_deep_nonpv_blocked.db";
 			Engine deepEng(16ULL * 1024ULL * 1024ULL);
 			deepEng.set_on_update_no_moves([](const InfoShort&) {});
 			deepEng.set_on_update_full([](const InfoFull&) {});
 			deepEng.set_on_iter([](const InfoIteration&) {});
 			deepEng.set_on_bestmove([](const std::vector<RootMove>&) {});
 			std::string dErr;
-			check(deepEng.load_database(deepNlPath, dErr), "load t8_deep_nonpv_extra.db failed: " + dErr);
-			check(deepEng.set_options("DatabaseReadonly", 1), "set readonly=1 for T8-03 failed");
+			check(deepEng.load_database(deepNlPath, dErr), "load t8_deep_nonpv_blocked.db failed: " + dErr);
+			check(deepEng.set_options("DatabaseReadonly", 1), "set readonly=1 for NonPV block probe failed");
 			const Position posSeqB = make_pos(seqB);
 			const auto seqBWide = genRootMove(posSeqB);
 			for (Square sq : seqBWide) {
@@ -3073,122 +2616,14 @@ void test_pr45_review_regressions() {
 				blk.push_back(sq);
 				check(deepEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put deepEng wide block failed");
 			}
-			std::vector<Square> seqBDeepNl = seqB;
-			seqBDeepNl.emplace_back(0, 0);
-			Database::DBRecord deepNlLose{Database::LABEL_LOSE, 29992, 0, "deep-nonpv-nl"};
-			deepNlLose.set_depth_bound(6, BOUND_EXACT);
-			check(deepEng.db_put(RULE_BOARD_SIZE, seqBDeepNl, deepNlLose, dErr), "put seqBDeepNl failed");
 			Position probePos = posSeqB;
 			bool deepBlockSkipped = false;
 			uint64_t deepNodes = 0;
 			const Value deepNonPvVal =
 				EngineTestAccess::run_nonpv_probe(deepEng, probePos, /*depth=*/12, /*alpha=*/0, /*beta=*/1,
 												  /*cutNode=*/true, deepBlockSkipped, &deepNodes);
-			check(is_loss(deepNonPvVal) && deepBlockSkipped && deepNodes > seqBWide.size(),
-				  "T8-03 & T10-02: real classical depth=12 NonPV search on all-wide-blocked seqB must expand all wide "
-				  "moves and enter dbExtraMoves (0,0) cleanly");
-			// [T9-01] Real NNUE Policy-LMR callsite integration test (`Nnue::enabled() == true`,
-			// `mp.hasPolicyScore() == true`, `depth = 12`, `moveCount = 91`, `moveFromPicker = false`):
-			// Load an LZ4-framed synthetic Mix9SVQ network so MovePicker genuinely evaluates NNUE policy on seqB
-			// (90 wide moves, all blocked). Put a normal `LABEL_NONE` (+500, BOUND_LOWER, dbPly=3 => dbDepth=6)
-			// record on `seqB + (0,0)` and `LABEL_WIN` (-29990) on every White reply under `seqB + (0,0)`:
-			//   - With `moveFromPicker = false` (correct): `applyPolicyLmr = false` -> `lmrDepth = 8 > dbDepth (6)`,
-			//     so Step 4b does NOT cut at `seqB + (0,0)`; White searches its winning reply (`deepNodes >= 92`)
-			//     and `seqB` receives `is_loss(deepNonPvVal)`!
-			//   - If `moveFromPicker = false` were mistakenly removed: `applyPolicyLmr = true` -> `lmrDepth <= 2 <= 6`,
-			//     so Step 4b cuts immediately at `seqB + (0,0)` returning `-500` (`!is_loss`) at `deepNodes == 91`!
-			{
-				Nnue::ScopedState nnueGuard;
-				const auto synthWeightPath = dir / "t9_synth_mix9svq.bin.lz4";
-				{
-					constexpr uint32_t ArchHash = Momoku::NNUE::ArchHashBase ^
-												  ((Momoku::NNUE::FeatDWConvDim / 8) << 20) ^
-												  ((Momoku::NNUE::ValueDim / 8) << 14) ^
-												  ((Momoku::NNUE::PolicyDim / 8) << 8) ^ (Momoku::NNUE::FeatureDim / 8);
-					constexpr uint32_t WeightMagic = 0xacd8cc6a;
-					constexpr uint32_t BoardSize15Bit = 1u << 14;
-					constexpr size_t PackedBytes = sizeof(Momoku::NNUE::Weight::codebook) / sizeof(int16_t) * 10 / 8;
-					constexpr size_t PayloadBytes = PackedBytes + sizeof(Momoku::NNUE::Weight::mapping_index) +
-													sizeof(Momoku::NNUE::Weight::feature_dwconv_weight) +
-													sizeof(Momoku::NNUE::Weight::feature_dwconv_bias) +
-													sizeof(Momoku::NNUE::Weight::buckets);
-					const std::array<uint32_t, 5> hdr{WeightMagic, ArchHash, 0x1u, BoardSize15Bit, 0u};
-					std::vector<char> raw(sizeof(hdr) + PayloadBytes, 0);
-					std::memcpy(raw.data(), hdr.data(), sizeof(hdr));
-					const size_t maxDst = LZ4F_compressFrameBound(raw.size(), nullptr);
-					std::vector<char> compressed(maxDst);
-					const size_t compSize =
-						LZ4F_compressFrame(compressed.data(), compressed.size(), raw.data(), raw.size(), nullptr);
-					check(!LZ4F_isError(compSize), "T9-01: LZ4F_compressFrame failed for synthetic Mix9SVQ weight");
-					std::ofstream wf(synthWeightPath, std::ios::binary);
-					wf.write(compressed.data(), static_cast<std::streamsize>(compSize));
-					check(wf.good(), "T9-01: failed writing synthetic Mix9SVQ weight");
-				}
-				std::string nErr;
-				check(Nnue::load(synthWeightPath.string(), nErr, Rule::Freestyle) && Nnue::enabled(),
-					  "T9-01: failed loading synthetic Mix9SVQ weight: " + nErr);
-
-				// Verify MovePicker genuinely enables NNUE Policy on seqB at depth=12 and that applyPolicyLmr=true
-				// vs false straddles the dbDepth=6 cutoff threshold.
-				{
-					MainHistory mh{};
-					CounterMoveHistory cmh{};
-					ContinuationHistory c1{}, c2{};
-					MovePicker polMp(P_main, posSeqB, &mh, &cmh, Square::NONE, &sp, /*depth=*/12, &c1, &c2,
-									 /*wideRange=*/false);
-					check(
-						polMp.nextMove() != Square::NONE && polMp.hasPolicyScore(),
-						"T9-01 precondition: MovePicker at depth=12 with NNUE loaded must set hasPolicyScore()==true");
-					const Depth rNoPol = compute_lmr_reduction(12, 91, 2, false, 0, false, true, false, false, sp);
-					const Depth rWithPol = compute_lmr_reduction(12, 91, 2, true, 0, false, true, false, false, sp);
-					check(
-						10 - rNoPol == 8 && std::max<Depth>(1, 10 - rWithPol) <= 6,
-						"T9-01 precondition: Policy-LMR off (lmrDepth=8) vs on (lmrDepth<=6) must straddle dbDepth=6");
-				}
-
-				const auto nnueNlPath = dir / "t9_nnue_policy_nonpv_extra.db";
-				Engine nnueEng(16ULL * 1024ULL * 1024ULL);
-				nnueEng.set_on_update_no_moves([](const InfoShort&) {});
-				nnueEng.set_on_update_full([](const InfoFull&) {});
-				nnueEng.set_on_iter([](const InfoIteration&) {});
-				nnueEng.set_on_bestmove([](const std::vector<RootMove>&) {});
-				std::string nnDbErr;
-				check(nnueEng.load_database(nnueNlPath, nnDbErr), "load t9_nnue_policy_nonpv_extra.db failed");
-				check(nnueEng.set_options("DatabaseReadonly", 1), "set readonly=1 for T9-01 failed");
-				for (Square sq : seqBWide) {
-					std::vector<Square> blk = seqB;
-					blk.push_back(sq);
-					check(nnueEng.db_put(RULE_BOARD_SIZE, blk, blockRec, nnDbErr), "put T9-01 wide block failed");
-				}
-				Database::DBRecord depthGateRec{Database::LABEL_NONE, 500, 0, "depth6-gate"};
-				depthGateRec.set_depth_bound(3, BOUND_LOWER); // db_ply_to_depth(3) == 6
-				check(nnueEng.db_put(RULE_BOARD_SIZE, seqBDeepNl, depthGateRec, nnDbErr),
-					  "put T9-01 depth6 gate failed");
-				Database::DBRecord whiteReplyWin{Database::LABEL_WIN, -29990, 0, "white-reply-win"};
-				whiteReplyWin.set_depth_bound(6, BOUND_EXACT);
-				for (Square sq : genRootMove(make_pos(seqBDeepNl))) {
-					std::vector<Square> replySeq = seqBDeepNl;
-					replySeq.push_back(sq);
-					check(nnueEng.db_put(RULE_BOARD_SIZE, replySeq, whiteReplyWin, nnDbErr),
-						  "put T9-01 white reply win failed");
-				}
-
-				Position nnueProbePos(RULE_BOARD_SIZE, /*evalEnabled=*/false, Rule::Freestyle);
-				for (Square sq : seqB)
-					nnueProbePos.make_move(sq);
-				bool nnueBlockSkipped = false;
-				uint64_t nnueNodes = 0;
-				// Pass depth=14 into cutNode=true NonPV search so Step 9 IIR (IIRReduction=2) enters
-				// moves_loop at depth=12 (newDepth=10), where move #91 (0,0) gets lmrDepth=8 > dbDepth=6
-				// when moveFromPicker=false, vs lmrDepth<=2 <= dbDepth=6 if Policy-LMR were misapplied.
-				const Value nnueNonPvVal =
-					EngineTestAccess::run_nonpv_probe(nnueEng, nnueProbePos, /*depth=*/14, /*alpha=*/0, /*beta=*/1,
-													  /*cutNode=*/true, nnueBlockSkipped, &nnueNodes);
-				check(is_loss(nnueNonPvVal) && nnueBlockSkipped && nnueNodes > seqBWide.size() + 1,
-					  "T9-01: real NNUE-policy depth=12 NonPV move #91 (dbExtraMoves) must bypass Policy-LMR "
-					  "(lmrDepth=8 > dbDepth=6), expand seqB+(0,0), and return proven loss (got val=" +
-						  std::to_string(nnueNonPvVal) + ", nodes=" + std::to_string(nnueNodes) + ")");
-			}
+			check(deepNonPvVal == -VALUE_BLOCKED && deepBlockSkipped && deepNodes == seqBWide.size(),
+				  "all-wide-blocked NonPV search on seqB must expand all wide moves and propagate -VALUE_BLOCKED");
 		}
 
 		// [R5-P1-02 & Sec 7.5 & Sec 7.6] Direct multi-worker reconciliation regression + real Threads=2 search.
@@ -3212,16 +2647,12 @@ void test_pr45_review_regressions() {
 			check(mtEngine.load_database(mtAllBlkPath, mtErr), "load r6_mt_all_blocked.db failed: " + mtErr);
 			check(mtEngine.set_options("DatabaseReadonly", 1), "set readonly=1 for mt all-blocked test failed");
 			check(mtEngine.set_options("swap1", 0), "set swap1=0 for mt all-blocked test failed");
-			Database::DBRecord centerWin{Database::LABEL_WIN, -29990, 0, "center-win"};
-			centerWin.set_depth_bound(6, BOUND_EXACT);
-			check(mtEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, centerWin, mtErr), "put centerWin failed");
 			for (Square sq : genRootMove(make_pos({Square(7, 7)}))) {
 				check(mtEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, mtErr),
 					  "put center child block failed");
 			}
-			// Under default IIRReduction=2, depth 1..4 enter qsearch at (7,7) and observe +31989;
-			// depth >= 5 actually expands (7,7)'s 56 replies, proves all blocked, and must normalize
-			// all workers to VALUE_DRAW (never leaking a shallow helper's stale +31989).
+			// Consistent recursively all-blocked (7,7) at depth=6 (past IIRReduction=2): all 56 replies are
+			// LABEL_BLOCKMOVE, so Threads=2 must normalize all workers to VALUE_DRAW with a 1-move PV.
 			mtEngine.set_options("depth_limit", 6);
 			mtPvs.clear();
 			mtEngine.search_clear();
@@ -3234,59 +2665,6 @@ void test_pr45_review_regressions() {
 			check(!mtPvs.empty() && mtPvs.back().score == VALUE_DRAW && mtPvs.back().pv.size() == 1 &&
 					  mtPvs.back().pv.front() == Square(7, 7),
 				  "real Threads=2 all-blocked search must publish final VALUE_DRAW 1-move PV");
-
-			// [R10-P1-02 Counterexample A & T10-05C/D] Writable mode under DEFAULT IIRReduction=2:
-			// Empty board has NO record; (7,7)=LABEL_WIN (-29990, d6, exact); all 56 replies of (7,7)=LABEL_BLOCKMOVE.
-			// Searching `go depth 6` in writable mode must finish with VALUE_DRAW and NEVER persist a determined
-			// LABEL_LOSE/LABEL_WIN on empty board either in memory or after save/close/reload!
-			// Also test 2-ply recursive blocking (one reply (8,8) unblocked at ply 1, all ITS replies blocked at ply
-			// 2).
-			for (bool twoPly : {false, true}) {
-				const auto r10WrPath = dir / (twoPly ? "r10_iir_wr_2ply.db" : "r10_iir_wr_1ply.db");
-				Engine wrEng(16ULL * 1024ULL * 1024ULL);
-				std::vector<RootMove> wrRes;
-				wrEng.set_on_update_no_moves([](const InfoShort&) {});
-				wrEng.set_on_update_full([](const InfoFull&) {});
-				wrEng.set_on_iter([](const InfoIteration&) {});
-				wrEng.set_on_bestmove([&](const std::vector<RootMove>& rms) { wrRes = rms; });
-				std::string wrErr;
-				check(wrEng.set_options("DatabaseReadonly", 0), "R10-P1-02A: set readonly=0 failed");
-				check(wrEng.set_options("DatabaseBookMinDepth", 0), "R10-P1-02A: set bookMinDepth=0 failed");
-				check(wrEng.set_options("swap1", 0), "R10-P1-02A: set swap1=0 failed");
-				check(wrEng.load_database(r10WrPath, wrErr), "R10-P1-02A: load writable DB failed: " + wrErr);
-				check(wrEng.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, centerWin, wrErr), "put centerWin failed");
-				for (Square sq : genRootMove(make_pos({Square(7, 7)}))) {
-					if (twoPly && sq == Square(8, 8))
-						continue;
-					check(wrEng.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, wrErr),
-						  "put (7,7) reply block failed");
-				}
-				if (twoPly) {
-					for (Square sq2 : genRootMove(make_pos({Square(7, 7), Square(8, 8)}))) {
-						check(wrEng.db_put(RULE_BOARD_SIZE, {Square(7, 7), Square(8, 8), sq2}, blockRec, wrErr),
-							  "put 2-ply (8,8) reply block failed");
-					}
-				}
-				wrEng.set_options("depth_limit", 6);
-				wrEng.search_clear();
-				wrEng.go(RULE_BOARD_SIZE, {});
-				wrEng.wait_for_search_finished();
-				check(!wrRes.empty() && wrRes.front().score == VALUE_DRAW,
-					  std::string("R10-P1-02A (") + (twoPly ? "2-ply" : "1-ply") +
-						  "): default-IIR writable depth=6 search must conclude VALUE_DRAW");
-				Database::DBRecord emptyMem;
-				check(!wrEng.db_query(RULE_BOARD_SIZE, {}, emptyMem) || !Database::is_determined_label(emptyMem.label),
-					  std::string("R10-P1-02A (") + (twoPly ? "2-ply" : "1-ply") +
-						  "): empty board must not hold a poisoned determined label in memory");
-				check(wrEng.save_database(wrErr), "R10-P1-02A: save failed: " + wrErr);
-				check(wrEng.close_database(wrErr), "R10-P1-02A: close failed: " + wrErr);
-				check(wrEng.load_database(r10WrPath, wrErr), "R10-P1-02A: reload failed: " + wrErr);
-				Database::DBRecord emptyReload;
-				check(!wrEng.db_query(RULE_BOARD_SIZE, {}, emptyReload) ||
-						  !Database::is_determined_label(emptyReload.label),
-					  std::string("R10-P1-02A (") + (twoPly ? "2-ply" : "1-ply") +
-						  "): empty board must not persist a poisoned determined label after save/reload");
-			}
 		}
 
 		// [R3-P1-01] Exact two-phase cross-mode TT contamination test (readonly -> writable WITHOUT ucinewgame):

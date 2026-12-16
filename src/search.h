@@ -62,11 +62,10 @@ struct Stack {
 	int16_t dbValueDepth = INT16_MIN;
 	FType moveFT[2];
 	bool ttPv;
-	uint8_t dbFlags = 0; // bit 0: child DB written, bit 1: LABEL_BLOCKMOVE skipped, bit 2: DB-derived mate
+	uint8_t dbFlags = 0; // bit 0: child DB written, bit 1: LABEL_BLOCKMOVE skipped
 
 	static constexpr uint8_t DB_FLAG_CHILD_WRITTEN = 1u << 0;
 	static constexpr uint8_t DB_FLAG_BLOCK_SKIPPED = 1u << 1;
-	static constexpr uint8_t DB_FLAG_SYNTHETIC_MATE = 1u << 2;
 
 	bool db_child_written() const {
 		return (dbFlags & DB_FLAG_CHILD_WRITTEN) != 0;
@@ -81,13 +80,6 @@ struct Stack {
 	void set_db_block_skipped(bool v) {
 		dbFlags = v ? static_cast<uint8_t>(dbFlags | DB_FLAG_BLOCK_SKIPPED)
 					: static_cast<uint8_t>(dbFlags & ~DB_FLAG_BLOCK_SKIPPED);
-	}
-	bool db_synthetic_mate() const {
-		return (dbFlags & DB_FLAG_SYNTHETIC_MATE) != 0;
-	}
-	void set_db_synthetic_mate(bool v) {
-		dbFlags = v ? static_cast<uint8_t>(dbFlags | DB_FLAG_SYNTHETIC_MATE)
-					: static_cast<uint8_t>(dbFlags & ~DB_FLAG_SYNTHETIC_MATE);
 	}
 };
 static_assert(sizeof(Stack) <= 24, "Keep Stack compact so adjacent search plies share cache lines");
@@ -106,10 +98,6 @@ struct RootMove {
 	bool scoreUpperbound = false;
 	bool swap = false;
 	bool dbBlocked = false;
-	bool dbVisited = false;
-	bool dbCompleted = false;
-	bool dbWinRefuted = false;
-	bool dbSyntheticScore = false;
 	uint8_t dbTier = 1; // 3 = LABEL_WIN, 2 = evaluated/draw, 1 = unknown (default), 0 = LABEL_LOSE
 	int selDepth = 0;
 	std::vector<Square> pv;
@@ -244,8 +232,6 @@ class Worker {
 	bool probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Value& outValue);
 	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
 							 Depth ttDepth, Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
-	void collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
-								   std::vector<Square>& out) const;
 	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
 							 Bound bound, Square excludedMove, bool partialSearch, const DBProbeState& db);
 	void adjust_pv_database_value(bool PvNode, Value alpha, Value beta, Depth depth, Square bestMove, Stack* ss,
@@ -373,7 +359,6 @@ struct CompletedBestRootState {
 	int selDepth = 0;
 	bool scoreLowerbound = false;
 	bool scoreUpperbound = false;
-	bool dbSyntheticScore = false;
 };
 
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,

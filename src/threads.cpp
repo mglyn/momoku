@@ -266,48 +266,24 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		db != nullptr && !rootMoves.empty() &&
 		pos.cntMove() + 1 <= static_cast<int>(db->max_stones(Database::from_rule(pos.rule()))) &&
 		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
-		const Database::DBKey rawParent = Database::construct_raw_key(pos);
+		const auto parentCtx = db->make_parent_context(Database::construct_raw_key(pos));
 		std::vector<RootMove> filtered;
 		filtered.reserve(rootMoves.size());
 		for (const RootMove& rm : rootMoves) {
 			Database::DBRecord rec;
-			if (db->get_child(rawParent, rm.pv[0], rec, Database::RECORD_MASK_LABEL) &&
+			if (parentCtx.is_valid() && db->get_child(parentCtx, rm.pv[0], rec, Database::RECORD_MASK_LABEL) &&
 				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE) {
 				anyBlockedAtRoot = true;
 				continue;
 			}
 			filtered.push_back(rm);
 		}
-		// On an empty board (outside Swap1 fixed opening), also include any legal non-center
-		// LABEL_WIN DB candidate honoring searchmoves so it enters real search (and recursive
-		// block / multi-candidate clock handling) even when center (7,7) is not blocked.
-		if (pos.cntMove() == 0 && !limits.swap1 && !filtered.empty()) {
-			const int n = pos.gameSize();
-			for (int x = 0; x < n; ++x) {
-				for (int y = 0; y < n; ++y) {
-					const Square sq(x, y);
-					if (!pos.isLegalMove(sq))
-						continue;
-					if (!limits.searchmoves.empty() &&
-						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
-						continue;
-					if (std::find(filtered.begin(), filtered.end(), sq) != filtered.end())
-						continue;
-					Database::DBRecord rec;
-					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL) &&
-						Database::normalize_label(rec.label) == Database::LABEL_WIN) {
-						filtered.emplace_back(sq);
-						addedDbFallbackMoves = true;
-					}
-				}
-			}
-		}
 		// If every default root candidate (e.g. empty-board center (7,7)) was excluded by
 		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE when
 		// non-swapable, or any evaluated non-NULL/non-blocked child on a quiet board) honoring
-		// searchmoves before declaring the position all-blocked. Never let LABEL_WIN bypass
+		// searchmoves before declaring the position all-blocked. Never let DB fallbacks bypass
 		// mandatory TH4/T4H3 tactical defenses on a non-quiet board.
-		if (filtered.empty() && anyBlockedAtRoot) {
+		if (filtered.empty() && anyBlockedAtRoot && parentCtx.is_valid()) {
 			const Piece us = pos.side_to_move();
 			const Piece op = ~us;
 			const bool quietBoard =
@@ -322,7 +298,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
 						continue;
 					Database::DBRecord rec;
-					if (db->get_child(rawParent, sq, rec, Database::RECORD_MASK_LABEL)) {
+					if (db->get_child(parentCtx, sq, rec, Database::RECORD_MASK_LABEL)) {
 						const Database::DBLabel lbl = Database::normalize_label(rec.label);
 						if ((!limits.swapable && lbl == Database::LABEL_FORCEMOVE) ||
 							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)) {
