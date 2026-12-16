@@ -13,7 +13,7 @@
 | Hybrid Triage & Mate Audit | Momoku `0.0.9` + Rapfi Mix9SVQ NNUE (`mix9svqfreestyle_bsmix.bin.lz4`) |
 | Total Retained MCTS Visits | `44,854,286` visits across all 2,571 entries |
 | Value Calibration | Side-to-move centipawns `cp = round(260 * ln(p / (1 - p)))`, `bound = exact` |
-| Depth Calibration | Full-ply depth `14–30` mapped monotonically from visit count (`>=200k -> 30`, `>=100k -> 26`, `>=50k -> 24`, `>=30k -> 22`, `>=18k -> 20`, `>=10k -> 18`, `>=5k -> 16`) |
+| Depth Calibration | Stored full-ply depth `18–30` mapped monotonically from visit count (`>=200k -> 30`, `>=100k -> 26`, `>=50k -> 24`, `>=30k -> 22`, `>=18k -> 20`, `>=10k -> 18`) |
 
 ## Ply-1 Swap1 Balance Boundary (D4-Canonical)
 
@@ -36,8 +36,15 @@ All 5 boundary roots agree 100% on both the Swap/Keep direction and the best Whi
 
 ## Usage in Momoku
 
+Relative paths for `DatabaseFile` resolve from the engine's current working directory (run from the repository root or pass an absolute path). Enable `swapable` on `go` (or `setoption name Swap1 value true`) to trigger Ply-1 Swap1 decisions:
+
 ```text
 setoption name DatabaseFile value data/db/freestyle15_swap1_kg24.db
 setoption name DatabaseReadonly value true
 setoption name DatabaseBookMinDepth value 16
+dbinfo
+position startpos moves 2,3
+go depth 12 swapable
 ```
+
+Expected response on `(2,3)`: instant `bestmove swap` at 0 search nodes.
