@@ -269,7 +269,7 @@ bool Engine::load_database(const std::filesystem::path& path, std::string& error
 	wait_for_search_finished();
 	error.clear();
 
-	const std::string pathText = path.string();
+	const std::string pathText = Database::path_to_utf8(path);
 	if (pathText.empty() || pathText == "<none>" || pathText == "none")
 		return close_database(error);
 

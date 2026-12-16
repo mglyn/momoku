@@ -252,8 +252,13 @@ struct SearchConfig {
 	OverwriteRule overwriteRule = OverwriteRule::BetterValueDepthBound;
 };
 
+/// Convert between UTF-8 protocol strings and native filesystem paths (avoiding ACP mojibake on Windows).
+std::filesystem::path path_from_utf8(std::string_view utf8);
+std::string path_to_utf8(const std::filesystem::path& path);
+
 /// Thread-safe Yixin/Rapfi-compatible `.db` (YXDB) storage supporting both raw and LZ4 frame formats.
 class YXDBStorage {
+	friend class DBClient;
 	std::filesystem::path filePath;
 	bool compressedSave = true;
 	int numBackups = 1;
@@ -274,6 +279,8 @@ class YXDBStorage {
 
 	void update_max_stones(Rule rule, uint16_t keyStones);
 	std::map<DBKey, DBRecord>::const_iterator find_canonical_locked(const DBKey& key) const;
+	bool get_canonical_versioned(const DBKey& canonicalKey, DBRecord& record, DBRecordMask mask,
+								 uint64_t& outVersion) const;
 	bool load_stream(std::istream& is, bool ignoreCorrupted, std::string& error);
 	bool save_stream(std::ostream& os, std::string& error) const;
 
@@ -302,18 +309,10 @@ class YXDBStorage {
 		return version.load(std::memory_order_acquire);
 	}
 	bool is_dirty() const;
-	bool is_compressed() const {
-		return compressedSave;
-	}
-	void set_compressed(bool compress) {
-		compressedSave = compress;
-	}
-	void set_backups(int backups) {
-		numBackups = std::max(0, backups);
-	}
-	const std::filesystem::path& path() const {
-		return filePath;
-	}
+	bool is_compressed() const;
+	void set_compressed(bool compress);
+	void set_backups(int backups);
+	std::filesystem::path path() const;
 };
 
 /// Per-worker thread-local cache wrapper over a shared YXDBStorage.

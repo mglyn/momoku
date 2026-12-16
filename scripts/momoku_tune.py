@@ -3185,30 +3185,17 @@ def cmd_match(args: argparse.Namespace) -> int:
                 side_asset_meta[f"{side}_{option}_sha256"] = sha256_file(asset)
     run_base_opts = dict(base_opts)
     run_cand_opts = dict(cand_opts)
-    staged_db_copies: list[tuple[str, Path, str]] = []
     staging_stack = ExitStack()
     try:
-        staged_db_dir: Path | None = None
-        for side, run_opts in (("base", run_base_opts), ("cand", run_cand_opts)):
-            for raw_key in list(run_opts.keys()):
-                if str(raw_key).strip().lower() == "databasefile" and not _is_asset_option_unset(
-                    "DatabaseFile", run_opts[raw_key]
-                ):
-                    if staged_db_dir is None:
-                        staged_db_dir = Path(
-                            staging_stack.enter_context(tempfile.TemporaryDirectory(prefix="momoku_match_db_"))
-                        )
-                    src_db = Path(str(run_opts[raw_key]))
-                    expected_sha = side_asset_meta[f"{side}_DatabaseFile_sha256"]
-                    staged_path = staged_db_dir / f"{side}_database.db"
-                    shutil.copyfile(src_db, staged_path)
-                    staged_sha = sha256_file(staged_path)
-                    if staged_sha != expected_sha:
-                        raise SystemExit(
-                            f"--{side}-opt DatabaseFile changed while staging verified match copy: {src_db}"
-                        )
-                    run_opts[raw_key] = str(staged_path)
-                    staged_db_copies.append((f"{side}_DatabaseFile", staged_path, expected_sha))
+        try:
+            staged_db_copies = _stage_database_copies(
+                staging_stack,
+                {"base": run_base_opts, "cand": run_cand_opts},
+                side_asset_meta,
+                prefix="momoku_match_db_",
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
         if mode == "clock":
             probe_clock_support(base_bin, run_base_opts)
@@ -3354,14 +3341,7 @@ def cmd_match(args: argparse.Namespace) -> int:
             if renderer is not None:
                 renderer.wait()  # prevent a stale live snapshot replacing the final report
 
-        for asset_key, staged_path, expected_sha in staged_db_copies:
-            try:
-                if not staged_path.is_file():
-                    errors.append(f"{asset_key} staged copy missing after match: {staged_path}")
-                elif sha256_file(staged_path) != expected_sha:
-                    errors.append(f"{asset_key} staged copy modified during match: {staged_path}")
-            except OSError as exc:
-                errors.append(f"{asset_key} staged copy unreadable after match ({exc}): {staged_path}")
+        errors.extend(_verify_staged_database_copies(staged_db_copies, phase="match"))
     finally:
         staging_stack.close()
 
@@ -3614,6 +3594,53 @@ def rejudge_game(
     if game.get("plies") not in (None, len(raw)):
         problems.append(f"logged plies {game.get('plies')} != {len(raw)} recorded moves")
     return winner, problems
+
+
+def _stage_database_copies(
+    staging_stack: ExitStack,
+    side_opts: dict[str, dict[str, Any]],
+    expected_hashes: dict[str, Any],
+    *,
+    prefix: str = "momoku_db_stage_",
+) -> list[tuple[str, Path, str]]:
+    """Copy active DatabaseFile options into a match/replay-private verified snapshot directory."""
+    staged_dir: Path | None = None
+    staged: list[tuple[str, Path, str]] = []
+    for side, opts in side_opts.items():
+        for raw_key in list(opts.keys()):
+            if str(raw_key).strip().lower() == "databasefile" and not _is_asset_option_unset(
+                "DatabaseFile", opts[raw_key]
+            ):
+                if staged_dir is None:
+                    staged_dir = Path(staging_stack.enter_context(tempfile.TemporaryDirectory(prefix=prefix)))
+                src_db = Path(str(opts[raw_key]))
+                asset_key = f"{side}_DatabaseFile"
+                expected_sha = expected_hashes.get(f"{asset_key}_sha256")
+                if not expected_sha:
+                    raise ValueError(f"missing recorded SHA-256 for {asset_key}: {src_db}")
+                staged_path = staged_dir / f"{side}_database.db"
+                shutil.copyfile(src_db, staged_path)
+                staged_sha = sha256_file(staged_path)
+                if staged_sha != expected_sha:
+                    raise ValueError(
+                        f"{asset_key} changed while staging verified copy ({staged_sha[:12]} != {expected_sha[:12]}): {src_db}"
+                    )
+                opts[raw_key] = str(staged_path)
+                staged.append((asset_key, staged_path, str(expected_sha)))
+    return staged
+
+
+def _verify_staged_database_copies(staged: list[tuple[str, Path, str]], phase: str = "match") -> list[str]:
+    errs: list[str] = []
+    for asset_key, staged_path, expected_sha in staged:
+        try:
+            if not staged_path.is_file():
+                errs.append(f"{asset_key} staged copy missing after {phase}: {staged_path}")
+            elif sha256_file(staged_path) != expected_sha:
+                errs.append(f"{asset_key} staged copy modified during {phase}: {staged_path}")
+        except OSError as exc:
+            errs.append(f"{asset_key} staged copy unreadable after {phase} ({exc}): {staged_path}")
+    return errs
 
 
 def _resolve_replay_opts(side: str, raw_opts: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
@@ -4222,31 +4249,52 @@ def audit_match_dir(
             pool_items = [(pr, key == "game_cand_black", pr[key]) for pr in pairs for key in ("game_cand_black", "game_cand_white")]
             sample = random.Random(20261201).sample(pool_items, min(replay, len(pool_items)))
             mismatches: list[str] = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
-                if match_rule == "freestyle":
-                    futs = {
-                        pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj): (pr, cb, g)
-                        for pr, cb, g in sample
-                    }
-                else:
-                    futs = {
-                        pool.submit(_replay_one, g, cb, meta, watchdog, draw_adj, rule=match_rule): (pr, cb, g)
-                        for pr, cb, g in sample
-                    }
-                for fut in concurrent.futures.as_completed(futs):
-                    pr, cb, g = futs[fut]
-                    label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
-                    try:
-                        moves, end = fut.result()
-                    except Exception as exc:
-                        mismatches.append(f"{label}: replay failed: {exc}")
-                        continue
-                    replayed += 1
-                    if moves != g["moves"]:
-                        div = next((i for i, (a, b) in enumerate(zip(moves, g["moves"])) if a != b), min(len(moves), len(g["moves"])))
-                        mismatches.append(f"{label} diverges at ply {div + 1}")
-                    elif (ordered or draw_adj is not None or "end" in g) and end != g.get("end"):
-                        mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
+            with ExitStack() as replay_stack:
+                replay_meta = dict(meta)
+                staged_replay_dbs: list[tuple[str, Path, str]] = []
+                try:
+                    replay_base_opts = _resolve_replay_opts("base", meta["base_options"], meta)
+                    replay_cand_opts = _resolve_replay_opts("cand", meta["cand_options"], meta)
+                    staged_replay_dbs = _stage_database_copies(
+                        replay_stack,
+                        {"base": replay_base_opts, "cand": replay_cand_opts},
+                        meta,
+                        prefix="momoku_replay_db_",
+                    )
+                    replay_meta["base_options"] = replay_base_opts
+                    replay_meta["cand_options"] = replay_cand_opts
+                    for asset_key, staged_path, _sha in staged_replay_dbs:
+                        replay_meta[asset_key] = str(staged_path)
+                except (OSError, ValueError) as exc:
+                    mismatches.append(f"replay database staging failed: {exc}")
+
+                if not mismatches:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, replay_workers)) as pool:
+                        if match_rule == "freestyle":
+                            futs = {
+                                pool.submit(_replay_one, g, cb, replay_meta, watchdog, draw_adj): (pr, cb, g)
+                                for pr, cb, g in sample
+                            }
+                        else:
+                            futs = {
+                                pool.submit(_replay_one, g, cb, replay_meta, watchdog, draw_adj, rule=match_rule): (pr, cb, g)
+                                for pr, cb, g in sample
+                            }
+                        for fut in concurrent.futures.as_completed(futs):
+                            pr, cb, g = futs[fut]
+                            label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
+                            try:
+                                moves, end = fut.result()
+                            except Exception as exc:
+                                mismatches.append(f"{label}: replay failed: {exc}")
+                                continue
+                            replayed += 1
+                            if moves != g["moves"]:
+                                div = next((i for i, (a, b) in enumerate(zip(moves, g["moves"])) if a != b), min(len(moves), len(g["moves"])))
+                                mismatches.append(f"{label} diverges at ply {div + 1}")
+                            elif (ordered or draw_adj is not None or "end" in g) and end != g.get("end"):
+                                mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
+                    mismatches.extend(_verify_staged_database_copies(staged_replay_dbs, phase="replay"))
             if mismatches:
                 add("determinism_replay", "fail", f"{len(mismatches)}/{len(sample)} games not reproduced: " + "; ".join(mismatches[:5]))
             else:

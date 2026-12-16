@@ -259,6 +259,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 
 	const size_t rootMovesBeforeDb = rootMoves.size();
 	const bool hadRootMovesBeforeDb = rootMovesBeforeDb > 0;
+	bool anyBlockedAtRoot = false;
 	// Synchronize root LABEL_BLOCKMOVE exclusions across all worker threads before dispatching.
 	if (Database::YXDBStorage* db = main_thread()->worker->dbClient.get_storage();
 		db != nullptr && !rootMoves.empty() &&
@@ -270,14 +271,44 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		for (const RootMove& rm : rootMoves) {
 			Database::DBRecord rec;
 			if (db->get(Database::construct_child_key(rawParent, rm.pv[0]), rec, Database::RECORD_MASK_LABEL) &&
-				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE)
+				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE) {
+				anyBlockedAtRoot = true;
 				continue;
+			}
 			filtered.push_back(rm);
+		}
+		// If every default root candidate (e.g. empty-board center (7,7)) was excluded by
+		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE / LABEL_WIN,
+		// or any evaluated non-NULL/non-blocked child on a quiet board) honoring searchmoves before
+		// declaring the position all-blocked.
+		if (filtered.empty() && anyBlockedAtRoot) {
+			const Piece us = pos.side_to_move();
+			const Piece op = ~us;
+			const bool quietBoard =
+				!pos.effectiveTH4Count(us) && !pos.effectiveTH4Count(op) && !pos.hasAnyT4H3Candidate(op);
+			const int n = pos.gameSize();
+			for (int x = 0; x < n; ++x) {
+				for (int y = 0; y < n; ++y) {
+					const Square sq(x, y);
+					if (!pos.isLegalMove(sq))
+						continue;
+					if (!limits.searchmoves.empty() &&
+						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
+						continue;
+					Database::DBRecord rec;
+					if (db->get(Database::construct_child_key(rawParent, sq), rec, Database::RECORD_MASK_LABEL)) {
+						const Database::DBLabel lbl = Database::normalize_label(rec.label);
+						if (lbl == Database::LABEL_FORCEMOVE || lbl == Database::LABEL_WIN ||
+							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE))
+							filtered.emplace_back(sq);
+					}
+				}
+			}
 		}
 		rootMoves.swap(filtered);
 	}
 	const bool allBlockedByDb = hadRootMovesBeforeDb && rootMoves.empty();
-	const bool filteredByDb = rootMoves.size() < rootMovesBeforeDb;
+	const bool filteredByDb = anyBlockedAtRoot;
 
 	SearchParams snapshotParams;
 	forEachTuneParam([&](const TuneParamDesc& desc) {

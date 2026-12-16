@@ -47,7 +47,9 @@ class EngineTestAccess {
 	}
 
 	static Value run_singular_probe(Engine& engine, Position& pos, Depth depth, Value alpha, Value beta, Square ttMove,
-									Value ttValue, Depth ttDepth, Bound ttBound, bool& outDbBlockSkipped) {
+									Value ttValue, Depth ttDepth, Bound ttBound, bool& outDbBlockSkipped,
+									const Position* extraTtPos = nullptr, Value extraTtValue = VALUE_NONE,
+									Depth extraTtDepth = 0, Bound extraTtBound = BOUND_NONE) {
 		engine.wait_for_search_finished();
 		Worker& w = *engine.threads.main_thread()->worker;
 		w.params = SearchParams{};
@@ -62,10 +64,19 @@ class EngineTestAccess {
 		w.selDepth = 0;
 
 		engine.tt.clear();
-		auto [hit, data, writer] = engine.tt.probe(pos.key());
-		(void)hit;
-		(void)data;
-		writer.write(pos.key(), ttValue, false, ttBound, ttDepth, ttMove, ttValue, engine.tt.generation());
+		{
+			auto [hit, data, writer] = engine.tt.probe(pos.key());
+			(void)hit;
+			(void)data;
+			writer.write(pos.key(), ttValue, false, ttBound, ttDepth, ttMove, ttValue, engine.tt.generation());
+		}
+		if (extraTtPos != nullptr) {
+			auto [hit, data, writer] = engine.tt.probe(extraTtPos->key());
+			(void)hit;
+			(void)data;
+			writer.write(extraTtPos->key(), extraTtValue, false, extraTtBound, extraTtDepth, Square::NONE, extraTtValue,
+						 engine.tt.generation());
+		}
 
 		constexpr int STACK_PREFIX = 7;
 		constexpr int STACK_SUFFIX = 2;
@@ -97,26 +108,32 @@ class EngineTestAccess {
 		Worker* mainW = workers[0];
 		Worker* helperW = workers[1];
 
-		// Case 1 [R5-P1-02]: All root moves blocked; helper still holds stale finite win score (+31989).
-		// reconcile_blocked_root_moves() must unconditionally normalize EVERY worker to VALUE_DRAW
-		// so get_best_thread() never picks the helper's stale win.
+		// Case 1 [R5-P1-02 & Sec 7.5]: Multi-move all-blocked root where helper holds stale finite win (+31989)
+		// on rms[0] and stale positive (+500) on rms[1]. reconcile_blocked_root_moves() must unconditionally
+		// normalize EVERY worker's rms[0] to VALUE_DRAW and clear rms[1..] to -VALUE_INFINITE.
 		mainW->rootMoves.clear();
 		helperW->rootMoves.clear();
-		RootMove mainRm(Square(7, 7));
-		mainRm.score = mainRm.uciScore = mainRm.averageScore = mainRm.previousScore = VALUE_DRAW;
-		mainRm.dbBlocked = true;
-		mainW->rootMoves.push_back(mainRm);
+		RootMove mainRm0(Square(7, 7)), mainRm1(Square(8, 8));
+		mainRm0.score = mainRm0.uciScore = mainRm0.averageScore = mainRm0.previousScore = VALUE_DRAW;
+		mainRm0.dbBlocked = true;
+		mainRm1.score = mainRm1.uciScore = mainRm1.previousScore = -VALUE_INFINITE;
+		mainRm1.dbBlocked = true;
+		mainW->rootMoves = {mainRm0, mainRm1};
 		mainW->completedDepth.store(4, std::memory_order_relaxed);
 		mainW->completedRootScore = VALUE_DRAW;
 		mainW->activeMultiPV = 1;
 		mainW->rootAllBlockedByDb = true;
 
-		RootMove helperRm(Square(7, 7));
-		helperRm.pv.push_back(Square(8, 8));
-		helperRm.score = helperRm.uciScore = helperRm.averageScore = helperRm.previousScore = 31989;
-		helperRm.scoreLowerbound = true;
-		helperRm.dbBlocked = false;
-		helperW->rootMoves.push_back(helperRm);
+		RootMove helperRm0(Square(7, 7)), helperRm1(Square(8, 8));
+		helperRm0.pv.push_back(Square(8, 8));
+		helperRm0.score = helperRm0.uciScore = helperRm0.averageScore = helperRm0.previousScore = 31989;
+		helperRm0.scoreLowerbound = true;
+		helperRm0.dbBlocked = false;
+		helperRm1.pv.push_back(Square(9, 9));
+		helperRm1.score = helperRm1.uciScore = helperRm1.previousScore = 500;
+		helperRm1.scoreUpperbound = true;
+		helperRm1.dbBlocked = false;
+		helperW->rootMoves = {helperRm0, helperRm1};
 		helperW->completedDepth.store(2, std::memory_order_relaxed);
 		helperW->completedRootScore = 31989;
 		helperW->activeMultiPV = 2;
@@ -125,13 +142,17 @@ class EngineTestAccess {
 		reconcile_blocked_root_moves(workers);
 
 		for (const Worker* w : workers) {
-			chk(w->rootMoves.size() == 1 && w->rootMoves[0].dbBlocked,
-				"all-blocked worker must mark root move blocked");
+			chk(w->rootMoves.size() == 2 && w->rootMoves[0].dbBlocked && w->rootMoves[1].dbBlocked,
+				"all-blocked worker must mark every root move blocked");
 			chk(w->rootMoves[0].score == VALUE_DRAW && w->rootMoves[0].uciScore == VALUE_DRAW &&
 					w->rootMoves[0].averageScore == VALUE_DRAW && w->rootMoves[0].previousScore == VALUE_DRAW,
-				"all-blocked reconciliation must unconditionally normalize every worker score to VALUE_DRAW");
+				"all-blocked reconciliation must unconditionally normalize every worker rms[0] to VALUE_DRAW");
 			chk(!w->rootMoves[0].scoreLowerbound && !w->rootMoves[0].scoreUpperbound && w->rootMoves[0].pv.size() == 1,
-				"all-blocked reconciliation must clear stale bounds and truncate PV to 1 move");
+				"all-blocked reconciliation must clear stale bounds and truncate rms[0] PV to 1 move");
+			chk(w->rootMoves[1].score == -VALUE_INFINITE && w->rootMoves[1].uciScore == -VALUE_INFINITE &&
+					w->rootMoves[1].previousScore == -VALUE_INFINITE && !w->rootMoves[1].scoreLowerbound &&
+					!w->rootMoves[1].scoreUpperbound && w->rootMoves[1].pv.size() == 1,
+				"all-blocked reconciliation must clear stale scores/bounds/PV on non-primary rms[1..]");
 			chk(w->completedRootScore == VALUE_DRAW && w->activeMultiPV == 1 && w->rootAllBlockedByDb,
 				"all-blocked reconciliation must sync completedRootScore, activeMultiPV, and rootAllBlockedByDb");
 		}
@@ -1322,16 +1343,72 @@ void test_pr45_review_regressions() {
 				badErr.clear();
 				check(!engine.db_put(badSize, badSeq, putRec, badErr) && !badErr.empty(),
 					  "db_put must fail cleanly with error on invalid board/move input");
+				if (badSeq.size() > size_t(RULE_BOARD_SIZE * RULE_BOARD_SIZE))
+					check(badErr.find("capacity") != std::string::npos,
+						  "oversized move sequence must be rejected by capacity check before duplicate check, got: " +
+							  badErr);
 				badErr.clear();
 				badExisted = true;
 				check(!engine.db_del(badSize, badSeq, badExisted, badErr) && !badExisted && !badErr.empty(),
 					  "db_del must fail cleanly with error on invalid board/move input");
+				if (badSeq.size() > size_t(RULE_BOARD_SIZE * RULE_BOARD_SIZE))
+					check(badErr.find("capacity") != std::string::npos,
+						  "db_del oversized sequence must report capacity error, got: " + badErr);
 			}
+		}
+
+		// [R6-P3-01 & R6-P2-03] Field mask parity on initial insert vs update for set() and save_with_rule(),
+		// plus concurrent thread-safe config accessors during flush().
+		{
+			const auto maskPath = dir / "r6_mask_and_sync.db";
+			Database::YXDBStorage ms;
+			check(ms.open(maskPath, true, 0, false, err), "open maskPath failed: " + err);
+			Database::DBKey k1 = Database::construct_key(make_pos({Square(7, 7), Square(7, 8)}));
+			Database::DBKey k2 = Database::construct_key(make_pos({Square(7, 7), Square(8, 8)}));
+			Database::DBRecord richRec{Database::LABEL_NONE, 123, 0, "private comment"};
+			richRec.set_depth_bound(12, BOUND_EXACT);
+
+			// Initial insert with RECORD_MASK_LABEL must NOT copy value, depth/bound, or text!
+			ms.set(k1, richRec, Database::RECORD_MASK_LABEL);
+			Database::DBRecord got1;
+			check(ms.get(k1, got1) && got1.label == Database::LABEL_NONE && got1.value == 0 && got1.depthbound == 0 &&
+					  got1.text.empty(),
+				  "initial set(RECORD_MASK_LABEL) must only populate label, leaving value/depth/text default");
+			// Subsequent update with RECORD_MASK_TEXT must preserve existing label/value/depth while adding text.
+			ms.set(k1, richRec, Database::RECORD_MASK_TEXT);
+			check(ms.get(k1, got1) && got1.value == 0 && got1.depthbound == 0 && got1.text == "private comment",
+				  "update set(RECORD_MASK_TEXT) must update only text");
+
+			// Initial save_with_rule(RECORD_MASK_LVDB) must populate label/value/depthbound but NOT text!
+			check(ms.save_with_rule(k2, richRec, Database::OverwriteRule::Always, Database::RECORD_MASK_LVDB),
+				  "initial save_with_rule(RECORD_MASK_LVDB) failed");
+			Database::DBRecord got2;
+			check(ms.get(k2, got2) && got2.value == 123 && got2.depth() == 12 && got2.bound() == BOUND_EXACT &&
+					  got2.text.empty(),
+				  "initial save_with_rule(RECORD_MASK_LVDB) must omit unmasked text");
+
+			// Concurrent config read/write + flush under shared_mutex synchronization.
+			std::atomic<bool> stopCfg{false};
+			std::thread cfgThread([&]() {
+				for (int i = 0; i < 64 && !stopCfg.load(std::memory_order_relaxed); ++i) {
+					ms.set_compressed((i & 1) == 0);
+					ms.set_backups(i % 2);
+					(void)ms.is_compressed();
+					(void)ms.path();
+				}
+			});
+			for (int i = 0; i < 4; ++i) {
+				std::string flushErr;
+				check(ms.flush(flushErr), "concurrent flush failed: " + flushErr);
+				ms.set(k1, richRec, Database::RECORD_MASK_LABEL);
+			}
+			stopCfg.store(true, std::memory_order_relaxed);
+			cfgThread.join();
 		}
 
 		// [R3-P1-02 & R4-P1-01 & R4-P1-02] Even if moveB ALSO carries LABEL_WIN (identified as dbWinMove),
 		// once search confirms all replies under moveB are LABEL_BLOCKMOVE, neither shallow depth=1/2/3 re-search,
-		// post-search dbWinMove promotion, nor node-budget expiry right after blocking moveB (nodes=59/60)
+		// post-search dbWinMove promotion, nor node-budget expiry right after blocking moveB (wideReplyCnt+1/+2)
 		// may ever resurrect moveB in MultiPV=1 or MultiPV=2!
 		Database::DBRecord winB{Database::LABEL_WIN, -29990, 0, "win-b-blocked"};
 		winB.set_depth_bound(6, BOUND_EXACT);
@@ -1358,24 +1435,30 @@ void test_pr45_review_regressions() {
 				}
 			}
 		}
-		// [R4-P1-02 & R5-P1-01 & Sec 7.4] Exact node-budget cutoffs with wide-expansion block proof:
+		// [R4-P1-02 & R5-P1-01 & Sec 7.3] Exact node-budget cutoffs with wide-expansion block proof:
 		//   Proving moveB recursively blocked requires 1 (moveB) + wideReplyCnt (all SQUARE3_LINE4 replies):
-		//   - nodes = wideReplyCnt stops 1 node before all wide replies under moveB are checked (must finish
-		//     cleanly without a sentinel score or crash);
-		//   - nodes = wideReplyCnt + 1 / wideReplyCnt + 2 abort right after moveB is proven recursively blocked
-		//     and MUST pick unblocked moveA in BOTH MultiPV=1 and MultiPV=2!
+		//   - nodes = wideReplyCnt stops 1 node before all wide replies under moveB are checked: moveB MUST NOT
+		//     be prematurely marked dbBlocked in MultiPV=1 or MultiPV=2!
+		//   - nodes = wideReplyCnt + 1 / wideReplyCnt + 2 abort right after moveB is proven recursively blocked:
+		//     moveB MUST be marked dbBlocked, bestmove MUST be moveA, and final multiPV=1 PV MUST be moveA!
 		const size_t wideReplyCnt = genRootMove(make_pos(seqB)).size();
 		check(wideReplyCnt > 58, "expected seqB wide reply count to exceed compact count");
 		engine.set_options("depth_limit", 0);
-		check(engine.set_options("MultiPV", 1), "set MultiPV=1 for pre-proof boundary test failed");
-		engine.set_options("nodes_limit", wideReplyCnt);
-		engine.search_clear();
-		engine.go(RULE_BOARD_SIZE, r2Root);
-		engine.wait_for_search_finished();
-		check(!lastResult.empty() &&
-				  (lastResult.front().pv.front() == moveA || lastResult.front().pv.front() == moveB) &&
-				  lastResult.front().score != -VALUE_BLOCKED && lastResult.front().score != VALUE_BLOCKED,
-			  "nodes=wideReplyCnt pre-proof boundary abort must finish cleanly without sentinel score");
+		for (size_t mpv : {size_t(1), size_t(2)}) {
+			check(engine.set_options("MultiPV", mpv), "set MultiPV for pre-proof boundary test failed");
+			engine.set_options("nodes_limit", wideReplyCnt);
+			engine.search_clear();
+			engine.go(RULE_BOARD_SIZE, r2Root);
+			engine.wait_for_search_finished();
+			check(!lastResult.empty() &&
+					  (lastResult.front().pv.front() == moveA || lastResult.front().pv.front() == moveB) &&
+					  lastResult.front().score != -VALUE_BLOCKED && lastResult.front().score != VALUE_BLOCKED,
+				  "MultiPV=" + std::to_string(mpv) +
+					  " nodes=wideReplyCnt pre-proof boundary abort must finish cleanly without sentinel score");
+			check(!EngineTestAccess::root_move_is_blocked(engine, moveB),
+				  "MultiPV=" + std::to_string(mpv) +
+					  " nodes=wideReplyCnt must not prematurely mark moveB blocked before all wide replies finish");
+		}
 		for (size_t mpv : {size_t(1), size_t(2)}) {
 			check(engine.set_options("MultiPV", mpv), "set MultiPV for post-proof node-cap test failed");
 			for (size_t nodeCap : {wideReplyCnt + 1, wideReplyCnt + 2}) {
@@ -1384,16 +1467,28 @@ void test_pr45_review_regressions() {
 				engine.search_clear();
 				engine.go(RULE_BOARD_SIZE, r2Root);
 				engine.wait_for_search_finished();
-				check(!lastResult.empty() && lastResult.front().pv.front() == moveA,
+				check(!lastResult.empty() && lastResult.front().pv.front() == moveA &&
+						  EngineTestAccess::root_move_is_blocked(engine, moveB),
 					  "MultiPV=" + std::to_string(mpv) + " nodes=" + std::to_string(nodeCap) +
-						  " abort after blocking moveB must return unblocked moveA");
+						  " abort after blocking moveB must mark moveB blocked and return unblocked moveA");
+				const InfoFull* lastPv1 = nullptr;
+				for (const InfoFull& ev : pvEvents) {
+					if (ev.multiPV == 1)
+						lastPv1 = &ev;
+				}
+				check(lastPv1 != nullptr && !lastPv1->pv.empty() && lastPv1->pv.front() == moveA,
+					  "MultiPV=" + std::to_string(mpv) + " nodes=" + std::to_string(nodeCap) +
+						  " final multiPV=1 PV must select unblocked moveA");
 			}
 		}
 		engine.set_options("nodes_limit", 0);
 
-		// [R5-P1-01] When ALL compact (SQUARE2_LINE3) replies under moveB are LABEL_BLOCKMOVE, an unblocked
-		// wide-only (SQUARE3_LINE4 \ SQUARE2_LINE3) reply MUST trigger lazy wide expansion at interior ply
-		// instead of falsely marking moveB recursively blocked!
+		// [R5-P1-01 & R6-P1-01] Complete 4-case interior expansion matrix under seqB:
+		//   1. All 90 wide replies = x, no extra DB reply -> moveB blocked, picks moveA (verified above);
+		//   2. 89 wide replies = x, 1 strictly wide-only reply = LABEL_LOSE -> expands wide, wins with moveB;
+		//   3. All 90 wide replies = x, non-local (0,0) = LABEL_LOSE -> interior DB fallback finds (0,0), wins with
+		//   moveB;
+		//   4. All 90 wide replies = x, non-local (0,0) = LABEL_NULL -> ignores NULL, keeps moveB blocked, picks moveA.
 		{
 			const Position posB = make_pos(seqB);
 			const auto wideReplies = genRootMove(posB);
@@ -1445,8 +1540,47 @@ void test_pr45_review_regressions() {
 						  "wide-expand test must publish winning moveB as multiPV=1");
 				}
 			}
-			// Restore wideOnlyReply back to LABEL_BLOCKMOVE for subsequent tests.
+			// Restore wideOnlyReply back to LABEL_BLOCKMOVE (now all 90 wide replies under seqB are blocked).
 			check(engine.db_put(RULE_BOARD_SIZE, seqBWide, blockRec, err), "restore seqBWide block failed");
+
+			// [R6-P1-01 Case 3] Non-local DB child (0,0) outside SQUARE3_LINE4 with LABEL_LOSE (+29992):
+			const Square nonLocalReply(0, 0);
+			check(std::find(wideReplies.begin(), wideReplies.end(), nonLocalReply) == wideReplies.end(),
+				  "(0,0) must lie outside SQUARE3_LINE4 wide candidates of seqB");
+			std::vector<Square> seqBNonLocal = seqB;
+			seqBNonLocal.push_back(nonLocalReply);
+			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, wideLose, err), "db_put seqBNonLocal lose failed");
+			for (int d : {1, 2, 3}) {
+				engine.set_options("depth_limit", d);
+				for (size_t mpv : {size_t(1), size_t(2)}) {
+					check(engine.set_options("MultiPV", mpv), "set MultiPV for non-local DB fallback test failed");
+					pvEvents.clear();
+					engine.search_clear();
+					engine.go(RULE_BOARD_SIZE, r2Root);
+					engine.wait_for_search_finished();
+					check(!lastResult.empty() && lastResult.front().pv.front() == moveB &&
+							  is_win(lastResult.front().score) &&
+							  !EngineTestAccess::root_move_is_blocked(engine, moveB),
+						  "R6-P1-01: depth=" + std::to_string(d) + " MultiPV=" + std::to_string(mpv) +
+							  " must discover non-local DB child (0,0) and win with moveB");
+				}
+			}
+
+			// [R6-P1-01 Case 4] Non-local DB child (0,0) with LABEL_NULL must NOT prevent blocking moveB!
+			Database::DBRecord nullRec{};
+			nullRec.label = Database::LABEL_NULL;
+			check(engine.db_put(RULE_BOARD_SIZE, seqBNonLocal, nullRec, err), "db_put seqBNonLocal null failed");
+			engine.set_options("depth_limit", 2);
+			check(engine.set_options("MultiPV", 1), "set MultiPV=1 for non-local NULL test failed");
+			engine.search_clear();
+			engine.go(RULE_BOARD_SIZE, r2Root);
+			engine.wait_for_search_finished();
+			check(!lastResult.empty() && lastResult.front().pv.front() == moveA &&
+					  EngineTestAccess::root_move_is_blocked(engine, moveB),
+				  "R6-P1-01: non-local LABEL_NULL placeholder must be ignored, keeping moveB blocked");
+			bool delNlExisted = false;
+			check(engine.db_del(RULE_BOARD_SIZE, seqBNonLocal, delNlExisted, err) && delNlExisted,
+				  "cleanup seqBNonLocal failed");
 		}
 		engine.clear_tune_param_overrides();
 
@@ -1577,14 +1711,16 @@ void test_pr45_review_regressions() {
 				  !Database::is_determined_label(childAfterPartial.label),
 			  "interior partial-block node must never auto-record a fake determined win/loss");
 
-		// [R4-P2-01 & Sec 7.2] Deterministic Step-14 singular-verification blocked-sentinel regression:
+		// [R4-P2-01, R6-P1-02 & Sec 7.2] Deterministic Step-14 singular-verification blocked-sentinel regressions:
 		// Seed TT on sC with (move=sKeep, value=200, depth=8, BOUND_LOWER) and probe NonPV search at
 		// depth=10, alpha=49, beta=50 (singularBeta = 200 - 15 = 185 >= beta = 50):
-		//   (a) All non-excluded children of sC are LABEL_BLOCKMOVE and sKeep loses (LABEL_WIN -29990 for
-		//       the child / side-after-sKeep -> parent loses): singular search returns -VALUE_BLOCKED (+32002),
-		//       which MUST NOT multi-cut to +185; search must set db_block_skipped and return proven loss!
-		//   (b) Positive control: unblock one sibling sAlt with LABEL_LOSE (+29990, parent wins) -> singular
-		//       search finds the winning alternative and MUST trigger genuine multi-cut returning +185!
+		//   (a) All non-excluded children of sC are LABEL_BLOCKMOVE and sKeep has LABEL_LOSE (+29990, parent loses):
+		//       singular search returns -VALUE_BLOCKED (+32002), which MUST NOT multi-cut to +185; search must set
+		//       db_block_skipped and return sKeep's proven loss!
+		//   (b) [R6-P1-02] Same all-blocked DB, PLUS pre-warmed TT on blocked child sC + sAlt (-500, depth=8, EXACT):
+		//       NonPV TT cutoff MUST NOT bypass LABEL_BLOCKMOVE to return +500 / multi-cut to +185!
+		//   (c) Positive control: unblock sAlt with LABEL_WIN (-29990, parent wins) -> singular search finds the
+		//       winning alternative and MUST trigger genuine multi-cut returning +185!
 		{
 			const auto singPath = dir / "r4_singular_block.db";
 			check(engine.save_database(err), "save r2_search.db before singular test failed");
@@ -1615,9 +1751,21 @@ void test_pr45_review_regressions() {
 				  "never multi-cut to singularBeta=185 (got " +
 					  std::to_string(negVal) + ")");
 
-			// Positive control: unblocking sAlt as a winning move (LABEL_WIN -29990 for parent) must multi-cut!
+			// [R6-P1-02] Pre-warm TT on blocked child sC + sAlt with EXACT -500 @ depth 8 (would negate to +500
+			// and trigger bogus 185 multi-cut if NonPV TT cutoff ran before LABEL_BLOCKMOVE check!).
 			std::vector<Square> sAltSeq = sC;
 			sAltSeq.push_back(sAlt);
+			Position posAlt = make_pos(sAltSeq);
+			bool ttBypassBlockSkipped = false;
+			const Value ttBypassVal = EngineTestAccess::run_singular_probe(
+				engine, posC, /*depth=*/10, /*alpha=*/49, /*beta=*/50, sKeep, /*ttValue=*/200, /*ttDepth=*/8,
+				BOUND_LOWER, ttBypassBlockSkipped, &posAlt, /*extraTtValue=*/-500, /*extraTtDepth=*/8, BOUND_EXACT);
+			check(ttBypassVal != 185 && is_loss(ttBypassVal) && ttBypassBlockSkipped,
+				  "R6-P1-02: pre-warmed NonPV TT on LABEL_BLOCKMOVE child sAlt must not bypass block and trigger "
+				  "bogus multi-cut 185 (got " +
+					  std::to_string(ttBypassVal) + ")");
+
+			// Positive control: unblocking sAlt as a winning move (LABEL_WIN -29990 for parent) must multi-cut!
 			Database::DBRecord sAltWinParent{Database::LABEL_WIN, -29990, 0, "alt-win-parent"};
 			sAltWinParent.set_depth_bound(12, BOUND_EXACT);
 			check(engine.db_put(RULE_BOARD_SIZE, sAltSeq, sAltWinParent, err), "db_put sAltWinParent failed");
@@ -1632,11 +1780,102 @@ void test_pr45_review_regressions() {
 			check(engine.load_database(r2Path, err), "reload r2_search.db after singular test failed");
 		}
 
-		// [R5-P1-02] Direct multi-worker reconciliation regression (all-blocked stale win + partial-blocked stale win).
+		// [R6-P1-03] Empty board with center (7,7) blocked by LABEL_BLOCKMOVE must still honor explicit
+		// non-local LABEL_FORCEMOVE / LABEL_WIN (and keep returning bestmove none when no DB alternative exists).
+		{
+			const auto emptyForcePath = dir / "r6_empty_force.db";
+			Engine efEngine(16ULL * 1024ULL * 1024ULL);
+			std::vector<RootMove> efResult;
+			efEngine.set_on_update_no_moves([](const InfoShort&) {});
+			efEngine.set_on_update_full([](const InfoFull&) {});
+			efEngine.set_on_iter([](const InfoIteration&) {});
+			efEngine.set_on_bestmove([&](const std::vector<RootMove>& rms) { efResult = rms; });
+			std::string efErr;
+			check(efEngine.load_database(emptyForcePath, efErr), "load r6_empty_force.db failed: " + efErr);
+			check(efEngine.set_options("DatabaseReadonly", 1), "set readonly=1 failed");
+			check(efEngine.set_options("swap1", 0), "set swap1=0 failed");
+			efEngine.set_options("depth_limit", 1);
+
+			Database::DBRecord forceCorner{Database::LABEL_FORCEMOVE, -500, 0, "force-0-0"};
+			forceCorner.set_depth_bound(6, BOUND_EXACT);
+
+			// (a) Only (0,0) = LABEL_FORCEMOVE -> plays (0,0).
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, forceCorner, efErr), "put force (0,0) failed");
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(!efResult.empty() && efResult.front().pv.front() == Square(0, 0) && efResult.front().score == 500,
+				  "empty board with only (0,0) LABEL_FORCEMOVE must play (0,0) with +500");
+
+			// (b) Both (7,7) = LABEL_BLOCKMOVE AND (0,0) = LABEL_FORCEMOVE -> MUST still play (0,0), never none!
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, blockRec, efErr), "put block (7,7) failed");
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(!efResult.empty() && efResult.front().pv.front() == Square(0, 0) && efResult.front().score == 500,
+				  "R6-P1-03: empty board with (7,7)=x and (0,0)=! must play (0,0), never bestmove none");
+
+			// (c) (7,7) = LABEL_BLOCKMOVE AND (0,0) = LABEL_WIN (-29990) -> MUST play (0,0), never none!
+			Database::DBRecord winCorner{Database::LABEL_WIN, -29990, 0, "win-0-0"};
+			winCorner.set_depth_bound(6, BOUND_EXACT);
+			check(efEngine.db_put(RULE_BOARD_SIZE, {Square(0, 0)}, winCorner, efErr), "put win (0,0) failed");
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(!efResult.empty() && efResult.front().pv.front() == Square(0, 0) && is_win(efResult.front().score),
+				  "R6-P1-03: empty board with (7,7)=x and (0,0)=w must play (0,0) with win score");
+
+			// (d) Only (7,7) = LABEL_BLOCKMOVE (delete (0,0)) -> preserves existing all-blocked bestmove none / DRAW.
+			bool delCornerExisted = false;
+			check(efEngine.db_del(RULE_BOARD_SIZE, {Square(0, 0)}, delCornerExisted, efErr) && delCornerExisted,
+				  "del (0,0) failed");
+			efEngine.search_clear();
+			efEngine.go(RULE_BOARD_SIZE, {});
+			efEngine.wait_for_search_finished();
+			check(!efResult.empty() && efResult.front().pv.front() == Square::NONE &&
+					  efResult.front().score == VALUE_DRAW,
+				  "empty board with only (7,7)=x must preserve all-blocked bestmove none / VALUE_DRAW");
+		}
+
+		// [R5-P1-02 & Sec 7.5] Direct multi-worker reconciliation regression + real Threads=2 all-blocked search.
 		{
 			Engine mtEngine(16ULL * 1024ULL * 1024ULL);
+			std::vector<RootMove> mtResult;
+			std::vector<InfoFull> mtPvs;
+			mtEngine.set_on_update_no_moves([](const InfoShort&) {});
+			mtEngine.set_on_update_full([&](const InfoFull& info) { mtPvs.push_back(info); });
+			mtEngine.set_on_iter([](const InfoIteration&) {});
+			mtEngine.set_on_bestmove([&](const std::vector<RootMove>& rms) { mtResult = rms; });
 			check(mtEngine.set_options("Threads", 2), "set Threads=2 for reconcile_blocked_root_moves test failed");
 			EngineTestAccess::test_reconcile_blocked_workers(mtEngine, check);
+
+			const auto mtAllBlkPath = dir / "r6_mt_all_blocked.db";
+			std::string mtErr;
+			check(mtEngine.load_database(mtAllBlkPath, mtErr), "load r6_mt_all_blocked.db failed: " + mtErr);
+			check(mtEngine.set_options("DatabaseReadonly", 1), "set readonly=1 for mt all-blocked test failed");
+			check(mtEngine.set_options("swap1", 0), "set swap1=0 for mt all-blocked test failed");
+			Database::DBRecord centerWin{Database::LABEL_WIN, -29990, 0, "center-win"};
+			centerWin.set_depth_bound(6, BOUND_EXACT);
+			check(mtEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7)}, centerWin, mtErr), "put centerWin failed");
+			for (Square sq : genRootMove(make_pos({Square(7, 7)}))) {
+				check(mtEngine.db_put(RULE_BOARD_SIZE, {Square(7, 7), sq}, blockRec, mtErr),
+					  "put center child block failed");
+			}
+			// Under default IIRReduction=2, depth 1..4 enter qsearch at (7,7) and observe +31989;
+			// depth >= 5 actually expands (7,7)'s 56 replies, proves all blocked, and must normalize
+			// all workers to VALUE_DRAW (never leaking a shallow helper's stale +31989).
+			mtEngine.set_options("depth_limit", 6);
+			mtPvs.clear();
+			mtEngine.search_clear();
+			mtEngine.go(RULE_BOARD_SIZE, {});
+			mtEngine.wait_for_search_finished();
+			check(!mtResult.empty() && mtResult.front().pv.size() == 1 && mtResult.front().pv.front() == Square(7, 7) &&
+					  mtResult.front().score == VALUE_DRAW,
+				  "real Threads=2 search on recursively all-blocked center root must finish with VALUE_DRAW and 1-move "
+				  "PV");
+			check(!mtPvs.empty() && mtPvs.back().score == VALUE_DRAW && mtPvs.back().pv.size() == 1 &&
+					  mtPvs.back().pv.front() == Square(7, 7),
+				  "real Threads=2 all-blocked search must publish final VALUE_DRAW 1-move PV");
 		}
 
 		// [R3-P1-01] Exact two-phase cross-mode TT contamination test (readonly -> writable WITHOUT ucinewgame):

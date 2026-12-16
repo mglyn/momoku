@@ -1952,6 +1952,46 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(clean_rep["cand_options"]["DatabaseFile"], str(clean_db.resolve()))
             self.assertEqual(clean_audit["status"], "PASS", clean_audit)
 
+            # [R6-P2-01] Deterministic replay in audit_match_dir(..., replay > 0) must ALSO stage a verified private
+            # copy of DatabaseFile, never read the mutable original path, and fail closed if the file mutates before staging!
+            replay_staged_paths: list[Path] = []
+            replay_orig_bytes = clean_db.read_bytes()
+
+            def fake_replay_single_game(_opening, _b_bin, _w_bin, b_opts, w_opts, *_a, **_kw):
+                db_opt = b_opts.get("DatabaseFile") or w_opts.get("DatabaseFile")
+                self.assertIsNotNone(db_opt)
+                staged_rp = Path(str(db_opt))
+                replay_staged_paths.append(staged_rp)
+                self.assertNotEqual(staged_rp.resolve(), clean_db.resolve())
+                self.assertEqual(staged_rp.read_bytes(), replay_orig_bytes)
+                # Mutating the live original file during replay must not affect the staged snapshot!
+                clean_db.write_bytes(b"live-update-during-replay")
+                return {"moves": list(valid_moves), "end": "five"}
+
+            with patch.object(mt, "play_single_game", side_effect=fake_replay_single_game):
+                replay_audit = mt.audit_match_dir(clean_out, replay=2, replay_workers=1)
+            self.assertEqual(replay_audit["status"], "PASS", replay_audit)
+            self.assertEqual(len(replay_staged_paths), 2)
+            self.assertFalse(replay_staged_paths[0].exists(), "replay staged DB copy must be cleaned up after audit")
+            # Now clean_db contains mutated bytes -> a subsequent audit fails artifact_hashes; restore clean_db
+            # and verify mutation between artifact_hashes and replay staging is also rejected!
+            clean_db.write_bytes(replay_orig_bytes)
+            orig_copyfile = mt.shutil.copyfile
+
+            def mutate_on_stage_copy(src, dst, *a, **kw):
+                Path(dst).write_bytes(b"mutated-before-replay-stage")
+                return dst
+
+            with (
+                patch.object(mt.shutil, "copyfile", side_effect=mutate_on_stage_copy),
+                patch.object(mt, "play_single_game", side_effect=fake_replay_single_game),
+            ):
+                bad_stage_audit = mt.audit_match_dir(clean_out, replay=2, replay_workers=1)
+            self.assertEqual(bad_stage_audit["status"], "FAIL", bad_stage_audit)
+            det_check = next(c for c in bad_stage_audit["checks"] if c["name"] == "determinism_replay")
+            self.assertEqual(det_check["status"], "fail", det_check)
+            self.assertIn("staging failed", det_check["detail"])
+
             # [R5-P1-03] audit_match_dir() must distinguish missing remote files (PASS when other hashes verify)
             # from existing files that fail with PermissionError / OSError (MUST FAIL closed!).
             orig_sha256 = mt.sha256_file

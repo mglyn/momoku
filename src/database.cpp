@@ -497,7 +497,7 @@ bool create_exclusive_temp_path(const std::filesystem::path& targetPath, std::fi
 		const DWORD errCode = GetLastError();
 		if (errCode == ERROR_FILE_EXISTS || errCode == ERROR_ALREADY_EXISTS)
 			continue;
-		error = "failed to create unique temporary YXDB file " + candidate.string() + " (Win32 error " +
+		error = "failed to create unique temporary YXDB file " + path_to_utf8(candidate) + " (Win32 error " +
 				std::to_string(errCode) + ")";
 		return false;
 #else
@@ -509,7 +509,7 @@ bool create_exclusive_temp_path(const std::filesystem::path& targetPath, std::fi
 		}
 		if (errno == EEXIST)
 			continue;
-		error = "failed to create unique temporary YXDB file " + candidate.string() + ": " + std::strerror(errno);
+		error = "failed to create unique temporary YXDB file " + path_to_utf8(candidate) + ": " + std::strerror(errno);
 		return false;
 #endif
 	}
@@ -520,14 +520,14 @@ bool create_exclusive_temp_path(const std::filesystem::path& targetPath, std::fi
 bool atomic_replace_file(const std::filesystem::path& src, const std::filesystem::path& dst, std::string& error) {
 #ifdef _WIN32
 	if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-		error =
-			"failed to atomically replace " + dst.string() + " (Win32 error " + std::to_string(GetLastError()) + ")";
+		error = "failed to atomically replace " + path_to_utf8(dst) + " (Win32 error " +
+				std::to_string(GetLastError()) + ")";
 		return false;
 	}
 	return true;
 #else
 	if (::rename(src.c_str(), dst.c_str()) != 0) {
-		error = "failed to atomically replace " + dst.string() + ": " + std::strerror(errno);
+		error = "failed to atomically replace " + path_to_utf8(dst) + ": " + std::strerror(errno);
 		return false;
 	}
 	return true;
@@ -535,6 +535,23 @@ bool atomic_replace_file(const std::filesystem::path& src, const std::filesystem
 }
 
 } // namespace
+
+std::filesystem::path path_from_utf8(std::string_view utf8) {
+#ifdef _WIN32
+	return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
+#else
+	return std::filesystem::path(utf8);
+#endif
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+	const auto u8 = path.u8string();
+	return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+	return path.string();
+#endif
+}
 
 DBValue value_to_db(Value v, int ply) {
 	if (!is_valid(v))
@@ -744,7 +761,7 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 	std::error_code existsEc;
 	const bool fileExists = std::filesystem::exists(filePath, existsEc);
 	if (existsEc) {
-		error = "failed to inspect YXDB file " + filePath.string() + ": " + existsEc.message();
+		error = "failed to inspect YXDB file " + path_to_utf8(filePath) + ": " + existsEc.message();
 		return false;
 	}
 	if (!fileExists)
@@ -752,7 +769,7 @@ bool YXDBStorage::open(const std::filesystem::path& path, bool compress, int bac
 
 	std::ifstream file(filePath, std::ios::binary);
 	if (!file.is_open() || !file) {
-		error = "failed to open YXDB file: " + filePath.string();
+		error = "failed to open YXDB file: " + path_to_utf8(filePath);
 		return false;
 	}
 
@@ -1077,7 +1094,7 @@ bool YXDBStorage::flush(std::string& error) {
 	std::error_code existsEc;
 	const bool fileExists = std::filesystem::exists(filePath, existsEc);
 	if (existsEc) {
-		error = "failed to inspect YXDB file " + filePath.string() + ": " + existsEc.message();
+		error = "failed to inspect YXDB file " + path_to_utf8(filePath) + ": " + existsEc.message();
 		return false;
 	}
 	if (!dirty && fileExists)
@@ -1100,7 +1117,7 @@ bool YXDBStorage::flush(std::string& error) {
 	{
 		std::ofstream outFile(tmpPath, std::ios::binary | std::ios::trunc);
 		if (!outFile.is_open() || !outFile) {
-			error = "failed to open temporary YXDB file for writing: " + tmpPath.string();
+			error = "failed to open temporary YXDB file for writing: " + path_to_utf8(tmpPath);
 			cleanupTmp();
 			return false;
 		}
@@ -1130,7 +1147,7 @@ bool YXDBStorage::flush(std::string& error) {
 		outFile.flush();
 		outFile.close();
 		if (!outFile) {
-			error = "failed to flush and close temporary YXDB file: " + tmpPath.string();
+			error = "failed to flush and close temporary YXDB file: " + path_to_utf8(tmpPath);
 			cleanupTmp();
 			return false;
 		}
@@ -1144,7 +1161,7 @@ bool YXDBStorage::flush(std::string& error) {
 			std::error_code ec;
 			const bool srcExists = std::filesystem::exists(src, ec);
 			if (ec) {
-				error = "failed to inspect YXDB backup " + src.string() + ": " + ec.message();
+				error = "failed to inspect YXDB backup " + path_to_utf8(src) + ": " + ec.message();
 				cleanupTmp();
 				return false;
 			}
@@ -1159,7 +1176,7 @@ bool YXDBStorage::flush(std::string& error) {
 		std::error_code ec;
 		std::filesystem::copy_file(filePath, bak1, std::filesystem::copy_options::overwrite_existing, ec);
 		if (ec) {
-			error = "failed to create YXDB backup " + bak1.string() + ": " + ec.message();
+			error = "failed to create YXDB backup " + path_to_utf8(bak1) + ": " + ec.message();
 			cleanupTmp();
 			return false;
 		}
@@ -1204,6 +1221,17 @@ bool YXDBStorage::get_versioned(const DBKey& key, DBRecord& record, DBRecordMask
 	return true;
 }
 
+bool YXDBStorage::get_canonical_versioned(const DBKey& canonicalKey, DBRecord& record, DBRecordMask mask,
+										  uint64_t& outVersion) const {
+	SharedLock lock(mutex);
+	outVersion = version.load(std::memory_order_relaxed);
+	const auto it = recordsMap.find(canonicalKey);
+	if (it == recordsMap.end())
+		return false;
+	record.update(it->second, mask);
+	return true;
+}
+
 void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mask) {
 	if (!is_valid_key(key))
 		return;
@@ -1216,7 +1244,9 @@ void YXDBStorage::set(const DBKey& key, const DBRecord& record, DBRecordMask mas
 		it->second.update(record, mask);
 		it->second = normalized_record(std::move(it->second));
 	} else {
-		recordsMap.emplace(std::move(canonical), normalized_record(record));
+		DBRecord masked{};
+		masked.update(record, mask);
+		recordsMap.emplace(std::move(canonical), normalized_record(std::move(masked)));
 	}
 	update_max_stones(key.rule, keyStones);
 	dirty = true;
@@ -1237,7 +1267,9 @@ bool YXDBStorage::save_with_rule(const DBKey& key, const DBRecord& record, Overw
 		it->second.update(record, mask);
 		it->second = normalized_record(std::move(it->second));
 	} else {
-		recordsMap.emplace(std::move(canonical), normalized_record(record));
+		DBRecord masked{};
+		masked.update(record, mask);
+		recordsMap.emplace(std::move(canonical), normalized_record(std::move(masked)));
 	}
 	update_max_stones(key.rule, keyStones);
 	dirty = true;
@@ -1288,6 +1320,26 @@ bool YXDBStorage::is_dirty() const {
 	return dirty;
 }
 
+bool YXDBStorage::is_compressed() const {
+	SharedLock lock(mutex);
+	return compressedSave;
+}
+
+void YXDBStorage::set_compressed(bool compress) {
+	UniqueLock lock(mutex);
+	compressedSave = compress;
+}
+
+void YXDBStorage::set_backups(int backups) {
+	UniqueLock lock(mutex);
+	numBackups = std::max(0, backups);
+}
+
+std::filesystem::path YXDBStorage::path() const {
+	SharedLock lock(mutex);
+	return filePath;
+}
+
 bool DBClient::query_search(const Position& pos, DBSearchRecord& out) {
 	return query_search(pos, out, from_rule(pos.rule()));
 }
@@ -1312,7 +1364,7 @@ bool DBClient::query_search(const Position& pos, DBSearchRecord& out, Rule rule)
 	const DBKey key = construct_key(pos, rule);
 	DBRecord rec;
 	uint64_t readVersion = 0;
-	const bool found = storage->get_versioned(key, rec, RECORD_MASK_LVDB, readVersion);
+	const bool found = storage->get_canonical_versioned(key, rec, RECORD_MASK_LVDB, readVersion);
 	if (readVersion != cachedVersion) {
 		clear_cache();
 		cachedVersion = readVersion;
