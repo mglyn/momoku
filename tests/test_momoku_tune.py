@@ -3030,6 +3030,84 @@ class TestMomokuTune(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 err_analyst.analyze([(7, 7)], 50_000_000)
 
+        # [R14-P3-01] RapfiAnalyst reader thread must always enqueue EOF sentinel on decode/IO error,
+        # propagate the underlying exception immediately without waiting 900s, convert queue.Empty to
+        # TimeoutError, and configure Popen with explicit UTF-8 replacement decoding.
+        class DummyProc:
+            def __init__(self, stdout_obj):
+                self.stdout = stdout_obj
+
+        # 1) UnicodeDecodeError in reader (e.g., 3-byte UTF-8 Chinese char decoded under strict GBK)
+        bad_utf8_as_gbk = io.TextIOWrapper(io.BytesIO("中\n".encode("utf-8")), encoding="gbk", errors="strict")
+        dec_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        dec_analyst._read_error = None
+        dec_analyst.lines = bfdb.queue.Queue()
+        dec_analyst.p = DummyProc(bad_utf8_as_gbk)
+        dec_analyst._read()
+        self.assertEqual(dec_analyst.lines.qsize(), 1, "R14-P3-01: _read() must enqueue None sentinel on decode error")
+        with self.assertRaises(RuntimeError) as dec_ctx:
+            dec_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+        self.assertIsInstance(dec_ctx.exception.__cause__, UnicodeDecodeError)
+
+        # 2) OSError in reader
+        class FailingStdout:
+            def __iter__(self):
+                raise OSError("broken pipe")
+
+        io_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        io_analyst._read_error = None
+        io_analyst.lines = bfdb.queue.Queue()
+        io_analyst.p = DummyProc(FailingStdout())
+        io_analyst._read()
+        with self.assertRaises(RuntimeError) as io_ctx:
+            io_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+        self.assertIsInstance(io_ctx.exception.__cause__, OSError)
+
+        # 3) Normal EOF
+        eof_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        eof_analyst._read_error = None
+        eof_analyst.lines = bfdb.queue.Queue()
+        eof_analyst.p = DummyProc(io.StringIO(""))
+        eof_analyst._read()
+        with self.assertRaises(RuntimeError) as eof_ctx:
+            eof_analyst._until(lambda ln: ln == "OK", timeout=900.0)
+        self.assertIn("exited unexpectedly", str(eof_ctx.exception))
+        self.assertIsNone(eof_ctx.exception.__cause__)
+
+        # 4) Genuine timeout raises TimeoutError (not raw queue.Empty)
+        to_analyst = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        to_analyst._read_error = None
+        to_analyst.lines = bfdb.queue.Queue()
+        with self.assertRaises(TimeoutError):
+            to_analyst._until(lambda ln: ln == "OK", timeout=0.02)
+
+        # 5) RapfiAnalyst.__init__ passes explicit encoding="utf-8", errors="replace" to Popen
+        popen_kwargs: dict[str, Any] = {}
+
+        class InitFakeProc:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("OK\n")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def capture_popen(*_args, **kwargs):
+            popen_kwargs.update(kwargs)
+            return InitFakeProc()
+
+        with tempfile.TemporaryDirectory() as rtd:
+            rbin = Path(rtd) / "rapfi"
+            rbin.write_bytes(b"fake")
+            with patch.object(bfdb.subprocess, "Popen", side_effect=capture_popen):
+                inst = bfdb.RapfiAnalyst(rbin, Path(rtd))
+                inst.close()
+        self.assertEqual(popen_kwargs.get("encoding"), "utf-8")
+        self.assertEqual(popen_kwargs.get("errors"), "replace")
+
 
 if __name__ == "__main__":
     unittest.main()

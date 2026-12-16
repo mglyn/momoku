@@ -347,6 +347,7 @@ class RapfiAnalyst:
     def __init__(self, exe: Path, workdir: Path):
         exe_resolved = _resolve_executable(Path(exe))
         workdir_resolved = Path(workdir).resolve()
+        self._read_error: BaseException | None = None
         self.p = subprocess.Popen(
             [str(exe_resolved), "--config", str(workdir_resolved / "config.toml")],
             cwd=workdir_resolved,
@@ -354,6 +355,8 @@ class RapfiAnalyst:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         try:
@@ -379,9 +382,13 @@ class RapfiAnalyst:
 
     def _read(self) -> None:
         assert self.p.stdout is not None
-        for line in self.p.stdout:
-            self.lines.put(line.strip())
-        self.lines.put(None)
+        try:
+            for line in self.p.stdout:
+                self.lines.put(line.strip())
+        except BaseException as exc:
+            self._read_error = exc
+        finally:
+            self.lines.put(None)
 
     def send(self, cmd: str) -> None:
         assert self.p.stdin is not None
@@ -391,8 +398,17 @@ class RapfiAnalyst:
     def _until(self, pred, timeout: float = 900.0) -> list[str]:
         out, deadline = [], time.monotonic() + timeout
         while True:
-            ln = self.lines.get(timeout=max(1.0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"rapfi timed out after {timeout:.1f}s")
+            try:
+                ln = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"rapfi timed out after {timeout:.1f}s") from None
             if ln is None:
+                read_err = getattr(self, "_read_error", None)
+                if read_err is not None:
+                    raise RuntimeError(f"rapfi output reader failed: {read_err}") from read_err
                 raise RuntimeError("rapfi exited unexpectedly")
             upper = ln.upper()
             if upper.startswith("ERROR") or upper.startswith("UNKNOWN"):
@@ -401,7 +417,7 @@ class RapfiAnalyst:
             if pred(ln):
                 return out
             if time.monotonic() > deadline:
-                raise TimeoutError("rapfi timed out")
+                raise TimeoutError(f"rapfi timed out after {timeout:.1f}s")
 
     def _board(self, moves: Moves) -> None:
         side = len(moves) % 2
