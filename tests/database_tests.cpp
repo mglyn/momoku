@@ -1152,18 +1152,21 @@ void test_pr45_review_regressions() {
 				blk.push_back(sq);
 				check(iirEng.db_put(RULE_BOARD_SIZE, blk, blockRec, iirErr), "put losingSeq sibling block failed");
 			}
+			iirEng.set_options("timeout_turn", 0);
 			for (int iirRed : {2, 0}) {
 				check(iirEng.set_options("IIRReduction", iirRed), "set IIRReduction for R12-P1-01 failed");
 				for (int d : {1, 2, 3, 4, 5, 6}) {
 					iirEng.set_options("depth_limit", d);
+					iirRes.clear();
 					iirPvs.clear();
 					iirEng.search_clear();
 					iirEng.go(RULE_BOARD_SIZE, losingSeq);
 					iirEng.wait_for_search_finished();
 					check(!iirRes.empty() && iirRes.front().pv.front() == Square(4, 5) &&
-							  is_loss(iirRes.front().score) && !iirPvs.empty() && is_loss(iirPvs.back().score),
-						  "R12-P1-01 (IIR=" + std::to_string(iirRed) + ", depth=" + std::to_string(d) +
-							  "): trusted LABEL_LOSE must remain a loss across all depths 1..6");
+							  iirRes.front().score == -31972 && !iirPvs.empty() && iirPvs.back().depth == d &&
+							  iirPvs.back().score == -31972,
+						  "R12-P1-01 & T13-04 (IIR=" + std::to_string(iirRed) + ", depth=" + std::to_string(d) +
+							  "): trusted LABEL_LOSE must reach target depth and return exact -31972");
 				}
 			}
 		}
@@ -1918,8 +1921,9 @@ void test_pr45_review_regressions() {
 						  !EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
 					  "R12-P1-02 T4H3 neutralized: non-local DB fallback (14,14)=d must keep moveB unblocked and draw");
 
-				// Unneutralized T4H3: move counter-four stone (8,10) -> (0,1); all T4H3 defenses blocked, (14,14)=d
-				// must NOT bypass mandatory T4H3 defense -> moveB stays blocked and search picks moveA.
+				// [T13-02] Unneutralized T4H3: move counter-four stone (8,10) -> (0,1); White has a real forced win
+				// after quiet (14,14), so label NuC truthfully as LABEL_LOSE (consistent with board truth) while
+				// verifying all T4H3 defenses blocked keeps moveB blocked and picks moveA (never bypassing defense).
 				const std::vector<Square> Pu{Square(3, 7), Square(4, 7),  Square(8, 8), Square(5, 7),
 											 Square(8, 9), Square(6, 7),  Square(0, 1), Square(7, 6),
 											 Square(0, 0), Square(8, 11), Square(4, 1)};
@@ -1945,13 +1949,106 @@ void test_pr45_review_regressions() {
 					blk.push_back(sq);
 					check(t4Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, tErr), "put Nu T4H3 defense block failed");
 				}
-				check(t4Eng.db_put(RULE_BOARD_SIZE, NuC, drawNonLocal, tErr), "put NuC draw failed");
+				check(t4Eng.db_put(RULE_BOARD_SIZE, NuC, losePA, tErr), "put NuC lose failed");
 				t4Eng.search_clear();
 				t4Eng.go(RULE_BOARD_SIZE, Pu);
 				t4Eng.wait_for_search_finished();
 				check(!t4Res.empty() && t4Res.front().pv.front() == moveA_t4 &&
 						  EngineTestAccess::root_move_is_blocked(t4Eng, moveB_t4),
 					  "R12-P1-02 T4H3 unneutralized: must NOT bypass mandatory T4H3 defense with non-local (14,14)");
+			}
+
+			// [R13-P1-01 & T13-01] Dual non-local DB fallback replies across D4 orientations (0/90/180/270 deg +
+			// mirror): P+B = none(0, d0, none), P+A = draw(d6, exact), P+B wide replies = x, P+B+F = draw or none(0),
+			// P+B+G = LABEL_WIN(-29990, d6, exact). Must NEVER allow accumulated blocked moveCount LMP or shallow
+			// trivial pruning to drop G after F; must choose drawing A' with VALUE_DRAW and keep B' unblocked in ALL
+			// orientations!
+			{
+				const auto dualPath = dir / "r13_dual_nonlocal_d4.db";
+				Engine dualEng(16ULL * 1024ULL * 1024ULL);
+				std::vector<RootMove> dualRes;
+				dualEng.set_on_update_no_moves([](const InfoShort&) {});
+				dualEng.set_on_update_full([](const InfoFull&) {});
+				dualEng.set_on_iter([](const InfoIteration&) {});
+				dualEng.set_on_bestmove([&](const std::vector<RootMove>& rms) { dualRes = rms; });
+				std::string dErr;
+				check(dualEng.load_database(dualPath, dErr), "load r13_dual_nonlocal_d4.db failed: " + dErr);
+				check(dualEng.set_options("DatabaseReadonly", 1), "set readonly=1 for R13-P1-01 failed");
+				check(dualEng.set_options("DatabaseBookMinDepth", 0), "set bookMinDepth=0 for R13-P1-01 failed");
+				check(dualEng.set_options("IIRReduction", 0), "set IIRReduction=0 for R13-P1-01 failed");
+				dualEng.set_options("timeout_turn", 0);
+				dualEng.set_options("depth_limit", 1);
+
+				const std::vector<Square> baseP{Square(7, 7), Square(8, 8), Square(6, 7)};
+				const Square baseB(9, 8), baseA(10, 7), baseF(0, 0), baseG(0, 1);
+				std::vector<Square> pB = baseP, pA = baseP;
+				pB.push_back(baseB);
+				pA.push_back(baseA);
+				std::vector<Square> pBF = pB, pBG = pB;
+				pBF.push_back(baseF);
+				pBG.push_back(baseG);
+
+				Database::DBRecord unspecB{Database::LABEL_NONE, 0, 0, "unspec-b"};
+				unspecB.set_depth_bound(0, BOUND_NONE);
+				Database::DBRecord drawRec6{Database::LABEL_DRAW, 0, 0, "draw-6"};
+				drawRec6.set_depth_bound(6, BOUND_EXACT);
+				Database::DBRecord evalZero6{Database::LABEL_NONE, 0, 0, "eval-0-6"};
+				evalZero6.set_depth_bound(6, BOUND_EXACT);
+				Database::DBRecord winRecG{Database::LABEL_WIN, -29990, 0, "win-g"};
+				winRecG.set_depth_bound(6, BOUND_EXACT);
+
+				check(dualEng.db_put(RULE_BOARD_SIZE, pB, unspecB, dErr), "put pB failed");
+				check(dualEng.db_put(RULE_BOARD_SIZE, pA, drawRec6, dErr), "put pA failed");
+				for (Square sq : genRootMove(make_pos(baseP))) {
+					if (sq == baseA || sq == baseB)
+						continue;
+					std::vector<Square> blk = baseP;
+					blk.push_back(sq);
+					check(dualEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put baseP block failed");
+				}
+				for (Square sq : genRootMove(make_pos(pB))) {
+					std::vector<Square> blk = pB;
+					blk.push_back(sq);
+					check(dualEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put pB wide block failed");
+				}
+				check(dualEng.db_put(RULE_BOARD_SIZE, pBG, winRecG, dErr), "put pBG win failed");
+
+				auto transformSq = [](Square s, int mirror, int turns) -> Square {
+					int x = mirror ? (RULE_BOARD_SIZE - 1 - s.x()) : s.x();
+					int y = s.y();
+					for (int t = 0; t < turns; ++t) {
+						const int nx = y;
+						const int ny = RULE_BOARD_SIZE - 1 - x;
+						x = nx;
+						y = ny;
+					}
+					return Square(x, y);
+				};
+
+				for (bool normalFirst : {false, true}) {
+					check(dualEng.db_put(RULE_BOARD_SIZE, pBF, normalFirst ? evalZero6 : drawRec6, dErr),
+						  "put pBF first reply failed");
+					for (const auto& [mirror, turns] :
+						 std::array<std::pair<int, int>, 5>{{{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 0}}}) {
+						std::vector<Square> rotP;
+						rotP.reserve(baseP.size());
+						for (Square sq : baseP)
+							rotP.push_back(transformSq(sq, mirror, turns));
+						const Square rotA = transformSq(baseA, mirror, turns);
+						const Square rotB = transformSq(baseB, mirror, turns);
+						dualRes.clear();
+						dualEng.search_clear();
+						dualEng.go(RULE_BOARD_SIZE, rotP);
+						dualEng.wait_for_search_finished();
+						check(!dualRes.empty() && dualRes.front().pv.front() == rotA &&
+								  dualRes.front().score == VALUE_DRAW &&
+								  !EngineTestAccess::root_move_is_blocked(dualEng, rotB),
+							  "R13-P1-01 (normalFirst=" + std::to_string(normalFirst) +
+								  ", mirror=" + std::to_string(mirror) + ", turns=" + std::to_string(turns) +
+								  "): dual non-local replies must discover G=LABEL_WIN past F without LMP/trivial "
+								  "pruning, select drawing A', and keep B' unblocked");
+					}
+				}
 			}
 		}
 
@@ -2406,6 +2503,36 @@ void test_pr45_review_regressions() {
 				Database::DBRecord emptyReload;
 				check(!wrEng.db_query(RULE_BOARD_SIZE, {}, emptyReload) || emptyReload.is_null(),
 					  "R12-P2-01: saved/reloaded DB must not hold inconsistent root draw record");
+
+				// [R13-P2-01 & T13-05] MultiPV=2 with off-center empty-board LABEL_WIN:
+				// Searching `go depth 2` must publish BOTH PV 1 (corner, depth=12, +31989) AND PV 2 ((7,7), depth=2,
+				// VALUE_DRAW) without truncating MultiPV to 1 or inflating PV 2's depth to 12!
+				std::vector<InfoFull> mpvPvs;
+				wrEng.set_on_update_full([&](const InfoFull& info) { mpvPvs.push_back(info); });
+				check(wrEng.set_options("DatabaseReadonly", 1), "set readonly=1 for R13-P2-01 failed");
+				check(wrEng.set_options("MultiPV", 2), "set MultiPV=2 for R13-P2-01 failed");
+				wrEng.set_options("timeout_turn", 0);
+				wrEng.set_options("depth_limit", 2);
+				wrRes.clear();
+				mpvPvs.clear();
+				wrEng.search_clear();
+				wrEng.go(RULE_BOARD_SIZE, {});
+				wrEng.wait_for_search_finished();
+				const InfoFull* lastMpv1 = nullptr;
+				const InfoFull* lastMpv2 = nullptr;
+				for (const InfoFull& ev : mpvPvs) {
+					if (ev.multiPV == 1)
+						lastMpv1 = &ev;
+					else if (ev.multiPV == 2)
+						lastMpv2 = &ev;
+				}
+				check(lastMpv1 != nullptr && !lastMpv1->pv.empty() && isCornerD4(lastMpv1->pv.front()) &&
+						  is_win(lastMpv1->score) && lastMpv1->depth == Database::db_ply_to_depth(6),
+					  "R13-P2-01: MultiPV=2 off-center LABEL_WIN must publish corner win as PV 1 with dbWinDepth");
+				check(lastMpv2 != nullptr && !lastMpv2->pv.empty() && lastMpv2->pv.front() == Square(7, 7) &&
+						  lastMpv2->score == VALUE_DRAW && lastMpv2->depth == 2,
+					  "R13-P2-01: MultiPV=2 off-center LABEL_WIN must also publish (7,7) draw as PV 2 at its true "
+					  "searched depth=2");
 			}
 
 			// [R10-P2-04 & T10-05F] Unrelated normal DB record (0,0)=LABEL_NONE(+100, d6) with IIRReduction=0,
@@ -2895,6 +3022,19 @@ void test_pr45_review_regressions() {
 				std::vector<Square> blk = seqB;
 				blk.push_back(sq);
 				check(deepEng.db_put(RULE_BOARD_SIZE, blk, blockRec, dErr), "put deepEng wide block failed");
+			}
+			// [T13-03] First verify exact all-blocked NonPV propagation BEFORE adding any non-local fallback reply:
+			// must expand all wide replies once each and return exact -VALUE_BLOCKED with dbBlockSkipped==true.
+			{
+				Position allBlkPos = posSeqB;
+				bool allBlkSkipped = false;
+				uint64_t allBlkNodes = 0;
+				const Value allBlkVal =
+					EngineTestAccess::run_nonpv_probe(deepEng, allBlkPos, /*depth=*/12, /*alpha=*/0, /*beta=*/1,
+													  /*cutNode=*/true, allBlkSkipped, &allBlkNodes);
+				check(allBlkVal == -VALUE_BLOCKED && allBlkSkipped && allBlkNodes == seqBWide.size(),
+					  "T13-03: classical depth=12 NonPV with all wide moves blocked and no non-local reply must "
+					  "propagate exact -VALUE_BLOCKED with nodes==seqBWide.size()");
 			}
 			std::vector<Square> seqBDeepNl = seqB;
 			seqBDeepNl.emplace_back(0, 0);

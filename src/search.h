@@ -211,7 +211,7 @@ class SearchManager final : public ISearchManager {
 	void check_time(Worker& worker) override;
 
 	void pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable& tt, Depth depth,
-			size_t maxMultiPV = 0) const;
+			size_t maxMultiPV = 0, Depth secondaryDepth = 0) const;
 };
 
 class NullSearchManager : public ISearchManager {
@@ -232,7 +232,7 @@ class Worker {
 	bool probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Value& outValue);
 	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
 							 Depth ttDepth, Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
-	void collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
+	void collect_db_fallback_moves(const Position& pos, int ply, Square ttMove, Square excludedMove,
 								   std::vector<Square>& out) const;
 	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
 							 Bound bound, Square excludedMove, bool partialSearch, const DBProbeState& db);

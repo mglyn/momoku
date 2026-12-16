@@ -2931,7 +2931,7 @@ class ClusterStore:
 
             bad_db_opts = find_forbidden_database_opts_in_job_cfg(job["kind"], cfg)
             if bad_db_opts:
-                if job_active:
+                if str(job["status"]) != "INVALID":
                     reason = (
                         "cluster job carries forbidden database UCI option(s): "
                         + ", ".join(bad_db_opts[:5])

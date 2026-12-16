@@ -866,28 +866,36 @@ void Worker::start_searching() {
 
 	// Promote a trusted DB winning move if search did not already find a mate (matching Rapfi).
 	bool promotedDbWin = false;
+	Depth prePromoteDoneDepth = 0;
 	if (dbWinMove != Square::NONE && !bestThread->rootMoves.empty() &&
 		bestThread->rootMoves[0].score < VALUE_MATE_IN_MAX_PLY) {
 		auto it = std::find(bestThread->rootMoves.begin(), bestThread->rootMoves.end(), dbWinMove);
 		if (it != bestThread->rootMoves.end()) {
 			if (!it->dbBlocked) {
+				prePromoteDoneDepth = bestThread->completedDepth.load(std::memory_order_relaxed);
 				it->score = it->uciScore = dbWinValue;
 				it->scoreLowerbound = it->scoreUpperbound = false;
 				if (it->pv.empty())
 					it->pv.push_back(dbWinMove);
 				std::stable_sort(bestThread->rootMoves.begin(), bestThread->rootMoves.end());
-				const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
-				bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
+				bestThread->completedDepth.store(std::max<Depth>(prePromoteDoneDepth, dbWinDepth),
+												 std::memory_order_relaxed);
 				bestThread->completedRootScore = dbWinValue;
 				promotedDbWin = true;
 			}
 		} else {
+			prePromoteDoneDepth = bestThread->completedDepth.load(std::memory_order_relaxed);
 			RootMove wm(dbWinMove);
 			wm.score = wm.previousScore = wm.averageScore = wm.uciScore = dbWinValue;
 			bestThread->rootMoves.insert(bestThread->rootMoves.begin(), std::move(wm));
 			bestThread->rootAllBlockedByDb = false;
-			const Depth prevDone = bestThread->completedDepth.load(std::memory_order_relaxed);
-			bestThread->completedDepth.store(std::max<Depth>(prevDone, dbWinDepth), std::memory_order_relaxed);
+			const size_t reqMultiPV = static_cast<size_t>(options["MultiPV"]);
+			const size_t validMultiPV = static_cast<size_t>(
+				std::count_if(bestThread->rootMoves.begin(), bestThread->rootMoves.end(),
+							  [](const RootMove& rm) { return !rm.dbBlocked && rm.score != -VALUE_INFINITE; }));
+			bestThread->activeMultiPV = std::min(reqMultiPV, std::max<size_t>(1, validMultiPV));
+			bestThread->completedDepth.store(std::max<Depth>(prePromoteDoneDepth, dbWinDepth),
+											 std::memory_order_relaxed);
 			bestThread->completedRootScore = dbWinValue;
 			promotedDbWin = true;
 		}
@@ -915,11 +923,14 @@ void Worker::start_searching() {
 	// Send again PV info if we have a new best thread, promoted a DB winning move, or rolled back
 	// an incomplete iteration's unproven loss to the last completed depth (republish only
 	// the restored primary PV line so untouched completed MultiPV lines keep their depth).
-	if (bestThread != this || promotedDbWin || demotedBlockedBest)
-		main_manager()->pv(*bestThread, threads, tt,
-						   std::max<Depth>(1, bestThread->completedDepth.load(std::memory_order_relaxed)));
-	else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
-			 rootMoves[0].score != -VALUE_INFINITE)
+	if (bestThread != this || promotedDbWin || demotedBlockedBest) {
+		const Depth pubDepth = std::max<Depth>(1, bestThread->completedDepth.load(std::memory_order_relaxed));
+		const Depth secDepth = (promotedDbWin && prePromoteDoneDepth > 0 && prePromoteDoneDepth < pubDepth)
+								   ? prePromoteDoneDepth
+								   : Depth(0);
+		main_manager()->pv(*bestThread, threads, tt, pubDepth, 0, secDepth);
+	} else if (rolledBackBestPv && completedDepth.load(std::memory_order_relaxed) > 0 &&
+			   rootMoves[0].score != -VALUE_INFINITE)
 		main_manager()->pv(*this, threads, tt, completedDepth.load(std::memory_order_relaxed), 1);
 
 	// Complete the winning thread's final PV only after get_best_thread() has already selected
@@ -1361,7 +1372,7 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 	return false;
 }
 
-MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
+MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, int ply, Square ttMove, Square excludedMove,
 													   std::vector<Square>& out) const {
 	std::bitset<BOARD_SIZE> alreadyTried;
 	if (ttMove.is_ok())
@@ -1371,7 +1382,14 @@ MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, Squa
 	for (Square sq : genRootMove(pos))
 		alreadyTried.set(sq._sq);
 
+	struct RankedFallback {
+		Square sq;
+		int tier;
+		Value score;
+	};
+	std::vector<RankedFallback> ranked;
 	const auto childRecords = dbClient.query_children(pos, Database::RECORD_MASK_LVDB);
+	ranked.reserve(childRecords.size());
 	for (const auto& [sq, rec] : childRecords) {
 		const Database::DBLabel lbl = Database::normalize_label(rec.label);
 		if (lbl == Database::LABEL_NULL || lbl == Database::LABEL_BLOCKMOVE)
@@ -1379,8 +1397,28 @@ MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, Squa
 		if (!pos.isLegalMove(sq) || alreadyTried.test(sq._sq))
 			continue;
 		alreadyTried.set(sq._sq);
-		out.push_back(sq);
+		int tier = 2;
+		Value ourEst = -Database::value_from_db(rec.value, ply + 1);
+		if (lbl == Database::LABEL_WIN) {
+			tier = 3;
+			ourEst = std::max(ourEst, mate_in(MAX_PLY - 1));
+		} else if (lbl == Database::LABEL_LOSE) {
+			tier = 0;
+			ourEst = std::min(ourEst, mated_in(MAX_PLY - 1));
+		} else if (lbl == Database::LABEL_DRAW) {
+			ourEst = VALUE_DRAW;
+		}
+		ranked.push_back({sq, tier, ourEst});
 	}
+	// Order explicit non-local DB replies by label tier and score (LABEL_WIN > eval/draw > LABEL_LOSE)
+	// so exploration is independent of D4 coordinate enumeration order.
+	std::stable_sort(ranked.begin(), ranked.end(), [](const RankedFallback& a, const RankedFallback& b) {
+		if (a.tier != b.tier)
+			return a.tier > b.tier;
+		return a.score > b.score;
+	});
+	for (const auto& entry : ranked)
+		out.push_back(entry.sq);
 }
 
 MOMOKU_NOINLINE void Worker::write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth,
@@ -1749,7 +1787,7 @@ moves_loop:
 		//     immediately break after incrementing `moveCount` (or `nextMove()` returns `NONE`).
 		// Breaking before `mp.nextMove()` skips full move generation and `Nnue::evaluatePolicy()`
 		// at shallow non-improving nodes (`lmpLimit < 2`) right after a non-losing TT move.
-		if (canPruneLoop && !is_loss(bestValue) && (moveCount + 1) > lmpLimit)
+		if (canPruneLoop && !dbExtraChecked && !is_loss(bestValue) && (moveCount + 1) > lmpLimit)
 			break;
 
 		bool moveFromPicker = true;
@@ -1783,9 +1821,12 @@ moves_loop:
 					}
 				}
 			}
-		} else if (dbExtraChecked && dbSecondaryIdx < dbSecondaryMoves.size()) {
+		} else if (dbExtraChecked) {
 			moveFromPicker = false;
-			move = dbSecondaryMoves[dbSecondaryIdx++];
+			if (dbSecondaryIdx < dbSecondaryMoves.size())
+				move = dbSecondaryMoves[dbSecondaryIdx++];
+			else
+				break;
 		} else {
 			move = mp.nextMove();
 			if (move == Square::NONE) {
@@ -1807,7 +1848,7 @@ moves_loop:
 							   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones) && !st.cntT[T5][us] && !opT &&
 							   !pos.effectiveTH4Count(us) && (!opHasT4H3 || genT4H3Defence(pos).empty())) {
 						dbExtraChecked = true;
-						collect_db_fallback_moves(pos, ttData.move, excludedMove, dbSecondaryMoves);
+						collect_db_fallback_moves(pos, ss->ply, ttData.move, excludedMove, dbSecondaryMoves);
 						if (dbSecondaryIdx < dbSecondaryMoves.size()) {
 							moveFromPicker = false;
 							move = dbSecondaryMoves[dbSecondaryIdx++];
@@ -1856,8 +1897,8 @@ moves_loop:
 
 		bool trivialMove = ss->moveFT[P1] == TNone && ss->moveFT[P2] == TNone;
 
-		// pruning at shallow depth
-		if (canPruneLoop && !is_loss(bestValue)) {
+		// pruning at shallow depth (never prune explicitly collected non-local DB fallback replies)
+		if (canPruneLoop && !dbExtraChecked && !is_loss(bestValue)) {
 
 			// Prune distracted defence move which is likely to delay a winning line
 			if (opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
@@ -2398,7 +2439,7 @@ void SearchManager::check_time(Worker& worker) {
 }
 
 void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const TranspositionTable& tt, Depth depth,
-					   size_t maxMultiPV) const {
+					   size_t maxMultiPV, Depth secondaryDepth) const {
 
 	const auto nodes = threads.nodes_searched();
 	const auto& rootMoves = worker.rootMoves;
@@ -2416,7 +2457,8 @@ void SearchManager::pv(const Worker& worker, const ThreadPool& threads, const Tr
 		if (!updated && i > 0 && (depth == 1 || rootMoves[i].previousScore == -VALUE_INFINITE))
 			continue;
 
-		Depth d = updated ? depth : std::max(1, depth - 1);
+		const Depth lineDepth = (i > 0 && secondaryDepth > 0) ? secondaryDepth : depth;
+		Depth d = updated ? lineDepth : std::max(1, lineDepth - 1);
 		Value v = updated ? rootMoves[i].uciScore : rootMoves[i].previousScore;
 
 		if (v == -VALUE_INFINITE)
