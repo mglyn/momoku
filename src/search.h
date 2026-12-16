@@ -232,6 +232,8 @@ class Worker {
 	bool probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Value& outValue);
 	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
 							 Depth ttDepth, Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
+	void collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
+								   std::vector<Square>& out) const;
 	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
 							 Bound bound, Square excludedMove, bool partialSearch, const DBProbeState& db);
 	void adjust_pv_database_value(bool PvNode, Value alpha, Value beta, Depth depth, Square bestMove, Stack* ss,
