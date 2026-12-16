@@ -431,12 +431,31 @@ void test_value_depth_and_overwrite_contracts() {
 	check(Database::value_from_db(-456, 4) == -456, "standard negative score must round-trip unchanged");
 
 	const Database::DBValue dbMate = Database::value_to_db(mate_in(10), 4);
-	check(dbMate == Database::DB_VALUE_MATE - 6, "mate_in(10) at ply 4 must encode as DB mate-in-6");
-	check(Database::value_from_db(dbMate, 4) == mate_in(10), "DB mate-in-6 at ply 4 must decode to mate_in(10)");
+	check(dbMate == Database::DB_VALUE_MATE - 7,
+		  "mate_in(10) at ply 4 (Momoku step 6) must encode as YXDB/Rapfi mate-in-7");
+	check(Database::value_from_db(dbMate, 4) == mate_in(10), "DB mate-in-7 at ply 4 must decode to mate_in(10)");
 
 	const Database::DBValue dbMated = Database::value_to_db(mated_in(12), 5);
-	check(dbMated == -Database::DB_VALUE_MATE + 7, "mated_in(12) at ply 5 must encode as DB mated-in-7");
-	check(Database::value_from_db(dbMated, 5) == mated_in(12), "DB mated-in-7 at ply 5 must decode to mated_in(12)");
+	check(dbMated == -Database::DB_VALUE_MATE + 8,
+		  "mated_in(12) at ply 5 (Momoku step 7) must encode as YXDB/Rapfi mated-in-8");
+	check(Database::value_from_db(dbMated, 5) == mated_in(12), "DB mated-in-8 at ply 5 must decode to mated_in(12)");
+
+	// Cross-check exact Rapfi/YXDB mate-distance origin against Momoku checkMate() semantics:
+	//   immediate 5-in-a-row:  Momoku mate_in(0)   <-> YXDB +29999 (+M1)
+	//   already 5 on board:    Momoku mated_in(0)@1 <-> YXDB -30000 (-M0) -> root -mated_in(0) == mate_in(0)
+	//   opponent double-five:  Momoku mated_in(1)  <-> YXDB -29998 (-M2)
+	//   flex-four (3-ply win): Momoku mate_in(2)   <-> YXDB +29997 (+M3)
+	check(Database::value_to_db(mate_in(0), 0) == 29999, "immediate five mate_in(0) must encode as YXDB +29999");
+	check(Database::value_from_db(29999, 0) == mate_in(0), "YXDB +29999 at ply 0 must decode to mate_in(0)");
+	check(Database::value_to_db(mated_in(0), 1) == -30000, "already-five mated_in(0) at ply 1 must encode as -30000");
+	check(Database::value_from_db(-30000, 1) == mated_in(0), "YXDB -30000 at ply 1 must decode to mated_in(0)");
+	check(Database::value_to_db(mated_in(1), 0) == -29998, "double-five loss mated_in(1) must encode as YXDB -29998");
+	check(Database::value_from_db(-29998, 0) == mated_in(1), "YXDB -29998 at ply 0 must decode to mated_in(1)");
+	check(Database::value_to_db(mate_in(2), 0) == 29997, "3-ply flex-four win mate_in(2) must encode as YXDB +29997");
+	check(Database::value_from_db(29997, 0) == mate_in(2), "YXDB +29997 at ply 0 must decode to mate_in(2)");
+	// Clamping safety at ply 0 for extreme DB mate values (must never exceed ±VALUE_MATE into ±VALUE_INFINITE).
+	check(Database::value_from_db(30000, 0) == mate_in(0), "YXDB +30000 at ply 0 must clamp safely to mate_in(0)");
+	check(Database::value_from_db(-30000, 0) == mated_in(0), "YXDB -30000 at ply 0 must clamp safely to mated_in(0)");
 
 	check(Database::depth_to_db_ply(14) == 7, "14 half-ply must encode as 7 full-ply");
 	check(Database::db_ply_to_depth(7) == 14, "7 full-ply must decode as 14 half-ply");
@@ -726,15 +745,16 @@ void test_engine_search_integration_and_autorecord() {
 			  lastFull.score == 500,
 		  "LABEL_FORCEMOVE must pick highest root-perspective move (child -500 -> root +500)");
 
-	// Also verify mate distance adjustment for LABEL_FORCEMOVE (child DB mated-in-10 -> root mate_in(11)).
+	// Also verify mate distance adjustment for LABEL_FORCEMOVE (child DB -29990 = Rapfi mated-in-10 ->
+	// Momoku child mated_in(10) at ply 1 -> root mate_in(10) = Rapfi mate-in-11).
 	Database::DBRecord forceMate{Database::LABEL_FORCEMOVE, -29990, 0, "forced mate"};
 	forceMate.set_depth_bound(6, BOUND_EXACT);
 	check(engine.db_put(RULE_BOARD_SIZE, forcedGoodChild, forceMate, err), "db_put forceMate failed");
 	engine.go(RULE_BOARD_SIZE, baseSeq);
 	engine.wait_for_search_finished();
 	check(!lastResult.empty() && lastResult.front().pv.front() == forcedGoodSq &&
-			  lastResult.front().score == mate_in(11),
-		  "LABEL_FORCEMOVE mate distance must adjust by ply=1 from child");
+			  lastResult.front().score == mate_in(10),
+		  "LABEL_FORCEMOVE mate distance must adjust by ply=1 from child under aligned Rapfi/Momoku origin");
 
 	bool existed = false;
 	check(engine.db_del(RULE_BOARD_SIZE, forcedGoodChild, existed, err) && existed, "db_del forcedGood failed");
@@ -1159,11 +1179,13 @@ void test_pr45_review_regressions() {
 					iirEng.search_clear();
 					iirEng.go(RULE_BOARD_SIZE, losingSeq);
 					iirEng.wait_for_search_finished();
-					check(!iirRes.empty() && iirRes.front().pv.front() == Square(4, 5) &&
-							  iirRes.front().score == -31972 && !iirPvs.empty() && iirPvs.back().depth == d &&
-							  iirPvs.back().score == -31972,
-						  "R12-P1-01 & T13-04 (IIR=" + std::to_string(iirRed) + ", depth=" + std::to_string(d) +
-							  "): trusted LABEL_LOSE must reach target depth and return exact -31972");
+					const Value expectedLoseScore = -Database::value_from_db(29973, 1);
+					check(
+						!iirRes.empty() && iirRes.front().pv.front() == Square(4, 5) &&
+							iirRes.front().score == expectedLoseScore && !iirPvs.empty() && iirPvs.back().depth == d &&
+							iirPvs.back().score == expectedLoseScore,
+						"R12-P1-01 & T13-04 (IIR=" + std::to_string(iirRed) + ", depth=" + std::to_string(d) +
+							"): trusted LABEL_LOSE must reach target depth and return exact -value_from_db(29973, 1)");
 				}
 			}
 		}
@@ -2312,7 +2334,8 @@ void test_pr45_review_regressions() {
 				wrEng.go(RULE_BOARD_SIZE, {});
 				wrEng.wait_for_search_finished();
 				const Value expectedWinScore = -Database::value_from_db(-29990, 1);
-				check(expectedWinScore == 31989, "T14-03 precondition: expected off-center LABEL_WIN score is 31989");
+				check(expectedWinScore == 31990,
+					  "T14-03 precondition: expected off-center LABEL_WIN score is 31990 (mate_in(10))");
 				check(mpvPvs.size() >= 2 && mpvPvs[mpvPvs.size() - 2].multiPV == 1 && mpvPvs.back().multiPV == 2,
 					  "T14-03: final MultiPV publication must emit PV 1 immediately followed by PV 2");
 				const InfoFull& finalMpv1 = mpvPvs[mpvPvs.size() - 2];
@@ -3254,6 +3277,176 @@ void test_multirule_swap1_and_zero_overhead() {
 	std::filesystem::remove_all(dir, ec);
 }
 
+void test_astra_final_r1_regressions() {
+	const auto dir = unique_temp_dir("astra_final_r1");
+	std::error_code ec;
+	std::string err;
+
+	// 1. [P1-01] Independent YXDBStorage instances sharing the same path must never silently
+	//    overwrite each other's saved records (both existing-file and new-file creation races).
+	{
+		const auto sharedDb = dir / "shared_writers.db";
+		const Database::DBKey keyBase = Database::construct_key(make_pos({Square(7, 7)}));
+		const Database::DBKey keyX = Database::construct_key(make_pos({Square(7, 7), Square(7, 8)}));
+		const Database::DBKey keyY = Database::construct_key(make_pos({Square(7, 7), Square(8, 8)}));
+		const Database::DBKey keyZ = Database::construct_key(make_pos({Square(7, 7), Square(6, 7)}));
+
+		Database::DBRecord recBase{Database::LABEL_NONE, 10, 0, "base"};
+		recBase.set_depth_bound(6, BOUND_EXACT);
+		Database::DBRecord recX{Database::LABEL_FORCEMOVE, 25, 0, "from-A"};
+		recX.set_depth_bound(8, BOUND_EXACT);
+		Database::DBRecord recY{Database::LABEL_NONE, -15, 0, "from-B"};
+		recY.set_depth_bound(8, BOUND_EXACT);
+		Database::DBRecord recZ{Database::LABEL_NONE, 40, 0, "from-A-2"};
+		recZ.set_depth_bound(9, BOUND_EXACT);
+
+		// Seed initial file S.
+		{
+			Database::YXDBStorage seed;
+			check(seed.open(sharedDb, true, 1, false, err), "seed open failed: " + err);
+			seed.set(keyBase, recBase);
+			check(seed.flush(err), "seed flush failed: " + err);
+		}
+
+		// Both A and B load snapshot S independently.
+		Database::YXDBStorage writerA;
+		Database::YXDBStorage writerB;
+		check(writerA.open(sharedDb, true, 1, false, err), "writerA open failed: " + err);
+		check(writerB.open(sharedDb, true, 1, false, err), "writerB open failed: " + err);
+
+		// A commits S + X.
+		writerA.set(keyX, recX);
+		check(writerA.flush(err), "writerA first flush failed: " + err);
+		check(!writerA.is_dirty(), "writerA must be clean after flush");
+
+		// B attempts to commit S + Y on stale baseline -> must refuse and keep dirty=true.
+		writerB.set(keyY, recY);
+		err.clear();
+		check(!writerB.flush(err) && !err.empty(),
+			  "P1-01: stale independent writerB must refuse to overwrite writerA's saved DB");
+		check(writerB.is_dirty(), "P1-01: refused flush must preserve writerB dirty state");
+
+		// On-disk DB must still contain S + X and NOT Y.
+		{
+			Database::YXDBStorage verify;
+			check(verify.open(sharedDb, true, 0, false, err), "verify reload failed: " + err);
+			Database::DBRecord got;
+			check(verify.get(keyBase, got) && got.text == "base", "base record must remain intact");
+			check(verify.get(keyX, got) && got.text == "from-A" && got.label == Database::LABEL_FORCEMOVE,
+				  "P1-01: writerA's saved record X must remain intact after writerB refusal");
+			check(!verify.get(keyY, got), "P1-01: writerB's unmerged record Y must not overwrite disk");
+		}
+
+		// A can still commit another incremental update S + X + Z cleanly.
+		writerA.set(keyZ, recZ);
+		check(writerA.flush(err), "writerA second flush must succeed against its own baseline: " + err);
+		{
+			Database::YXDBStorage verify;
+			check(verify.open(sharedDb, true, 0, false, err), "verify reload 2 failed: " + err);
+			Database::DBRecord got;
+			check(verify.get(keyX, got) && verify.get(keyZ, got) && !verify.get(keyY, got),
+				  "disk DB must contain S + X + Z");
+		}
+
+		// Sibling lock file must not be left behind after flush.
+		auto lockPath = sharedDb;
+		lockPath += ".lock";
+		check(!std::filesystem::exists(lockPath, ec), "flush commit lock file must be cleaned up on exit");
+
+		// Also verify concurrent creation of a brand-new non-existent DB path.
+		const auto newDb = dir / "concurrent_create.db";
+		Database::YXDBStorage creatorA;
+		Database::YXDBStorage creatorB;
+		check(creatorA.open(newDb, true, 0, false, err), "creatorA open failed: " + err);
+		check(creatorB.open(newDb, true, 0, false, err), "creatorB open failed: " + err);
+		creatorA.set(keyX, recX);
+		check(creatorA.flush(err), "creatorA flush failed: " + err);
+		creatorB.set(keyY, recY);
+		err.clear();
+		check(!creatorB.flush(err) && !err.empty() && creatorB.is_dirty(),
+			  "P1-01: creatorB must refuse to clobber newly created DB written by creatorA");
+	}
+
+	// 2. [P2-01] Verify real immediate-five position (1,1 0,0 1,3 3,1 1,4 3,3 1,5 3,5) produces
+	//    the exact same score natively (mate_in(0)) as decoding YXDB +29999, and writes back +29999.
+	{
+		const std::vector<Square> immFiveSeq = {
+			Square(1, 1), Square(0, 0), Square(1, 3), Square(3, 1),
+			Square(1, 4), Square(3, 3), Square(1, 5), Square(3, 5),
+		};
+		Engine engine(8 * 1024 * 1024);
+		std::vector<RootMove> res;
+		engine.set_on_update_no_moves([](const InfoShort&) {});
+		engine.set_on_update_full([](const InfoFull&) {});
+		engine.set_on_iter([](const InfoIteration&) {});
+		engine.set_on_bestmove([&](const std::vector<RootMove>& rms) { res = rms; });
+		engine.set_options("Threads", 1);
+		engine.set_options("depth_limit", 1);
+		engine.go(RULE_BOARD_SIZE, immFiveSeq);
+		engine.wait_for_search_finished();
+		check(!res.empty() && res.front().pv.front() == Square(1, 2) &&
+				  res.front().score == Database::value_from_db(29999, 0),
+			  "P2-01: native immediate-five score must equal value_from_db(+29999, 0)");
+		check(Database::value_to_db(res.front().score, 0) == 29999,
+			  "P2-01: native immediate-five score must encode back to YXDB +29999 (not +30000)");
+	}
+
+	// 3. [P2-02] On iteration 1 with classical eval and zero policy weights, ALL tier-2 DB moves
+	//    must be visited in descending DB-score order ahead of unknown tier-1 moves, tier-0 moves
+	//    last, and every root move must be visited at most once (zero duplicates).
+	{
+		const auto tierDb = dir / "tier_order.db";
+		Engine engine(8 * 1024 * 1024);
+		engine.set_on_update_no_moves([](const InfoShort&) {});
+		engine.set_on_update_full([](const InfoFull&) {});
+		engine.set_on_bestmove([](const std::vector<RootMove>&) {});
+		check(engine.load_database(tierDb, err), "load tier_order.db failed: " + err);
+		check(engine.set_database_readonly(false, err), "writable tier_order.db failed: " + err);
+
+		// Mirror the real (0,0) corner opening: (4,4) = -352, (3,4) = -336, (4,3) = -336 (tier 2),
+		// (1,1) = LABEL_LOSE (tier 0), and (0,1) left unknown (tier 1).
+		auto putChild = [&](Square sq, Database::DBLabel lbl, Database::DBValue val) {
+			Database::DBRecord rec{lbl, val, 0, ""};
+			rec.set_depth_bound(10, BOUND_EXACT);
+			check(engine.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, rec, err), "db_put tier child failed: " + err);
+		};
+		putChild(Square(4, 4), Database::LABEL_NONE, -352);	 // root +352 (best tier 2)
+		putChild(Square(3, 4), Database::LABEL_NONE, -336);	 // root +336 (tier 2)
+		putChild(Square(4, 3), Database::LABEL_NONE, -336);	 // root +336 (tier 2)
+		putChild(Square(1, 1), Database::LABEL_LOSE, 29990); // tier 0 (known loss)
+		check(engine.set_database_readonly(true, err), "readonly tier_order.db failed: " + err);
+
+		std::vector<Square> visitedOrder;
+		engine.set_on_iter([&](const InfoIteration& info) {
+			if (info.depth == 1)
+				visitedOrder.push_back(info.currmove);
+		});
+		engine.set_options("Threads", 1);
+		engine.set_options("PolicySelfWeight", 0);
+		engine.set_options("PolicyOppWeight", 0);
+		engine.set_options("depth_limit", 1);
+		engine.search_clear();
+		engine.go(RULE_BOARD_SIZE, {Square(0, 0)});
+		engine.wait_for_search_finished();
+
+		check(visitedOrder.size() >= 5, "expected at least 5 root moves visited at depth 1");
+		// Verify zero duplicates.
+		for (size_t i = 0; i < visitedOrder.size(); ++i) {
+			for (size_t j = i + 1; j < visitedOrder.size(); ++j)
+				check(visitedOrder[i] != visitedOrder[j], "P2-02: duplicate root move visited on iteration 1");
+		}
+		// Top 3 visited moves must be all three tier-2 moves, with (4,4) strictly first.
+		check(visitedOrder[0] == Square(4, 4), "P2-02: highest-scored tier-2 move (4,4) must be visited first");
+		const bool secondThirdMatch = (visitedOrder[1] == Square(3, 4) && visitedOrder[2] == Square(4, 3)) ||
+									  (visitedOrder[1] == Square(4, 3) && visitedOrder[2] == Square(3, 4));
+		check(secondThirdMatch, "P2-02: remaining tier-2 moves (3,4) and (4,3) must precede unknown tier-1 moves");
+		check(visitedOrder.back() == Square(1, 1), "P2-02: tier-0 LABEL_LOSE move (1,1) must be visited last");
+		check(engine.close_database(err), "close tier_order.db failed");
+	}
+
+	std::filesystem::remove_all(dir, ec);
+}
+
 void run_test(const char* name, const std::function<void()>& fn) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	fn();
@@ -3270,6 +3463,7 @@ int main() {
 		run_test("engine_search_integration_and_autorecord", test_engine_search_integration_and_autorecord);
 		run_test("pr45_review_regressions", test_pr45_review_regressions);
 		run_test("multirule_swap1_and_zero_overhead", test_multirule_swap1_and_zero_overhead);
+		run_test("astra_final_r1_regressions", test_astra_final_r1_regressions);
 	} catch (const std::exception& e) {
 		std::cerr << "[  FAILED  ] " << e.what() << '\n';
 		return 1;

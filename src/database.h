@@ -273,11 +273,26 @@ std::string path_to_utf8(const std::filesystem::path& path);
 
 /// Thread-safe Yixin/Rapfi-compatible `.db` (YXDB) storage supporting both raw and LZ4 frame formats.
 class YXDBStorage {
+	struct DiskBaseline {
+		bool existed = false;
+		uint64_t size = 0;
+		uint64_t hashLo = 0;
+		uint64_t hashHi = 0;
+
+		bool operator==(const DiskBaseline& rhs) const {
+			return existed == rhs.existed && size == rhs.size && hashLo == rhs.hashLo && hashHi == rhs.hashHi;
+		}
+		bool operator!=(const DiskBaseline& rhs) const {
+			return !(*this == rhs);
+		}
+	};
+
 	friend class DBClient;
 	std::filesystem::path filePath;
 	bool compressedSave = true;
 	int numBackups = 1;
 	bool dirty = false;
+	DiskBaseline diskBaseline{};
 	std::atomic<uint16_t> maxStones{0};
 	std::array<std::atomic<uint16_t>, static_cast<size_t>(Rule::RULE_NB)> maxStonesByRule{};
 	std::atomic<uint64_t> version{0};

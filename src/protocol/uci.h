@@ -46,6 +46,9 @@ class UciSession {
 	// Non-blocking search interruption.
 	void stop_async();
 
+	// Stop any active search and flush a dirty writable database before CLI exit.
+	bool flush_database_on_exit(std::string& error);
+
 	size_t hash_size_mb() const {
 		return engine_.hash_size_mb();
 	}

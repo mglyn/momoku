@@ -99,5 +99,12 @@ int main(int argc, char** argv) {
 			break;
 	}
 
+	std::string exitError;
+	if (!session.flush_database_on_exit(exitError)) {
+		sync_cout << "info string db error " << exitError << sync_endl;
+		std::cerr << "database flush on exit failed: " << exitError << '\n';
+		return 1;
+	}
+
 	return 0;
 }
