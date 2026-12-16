@@ -1030,6 +1030,27 @@ def check_database_protocol(engine_path: str) -> None:
             if lose_guard_reply == b"bestmove 4,5":
                 raise AssertionError("bundled DB must not promote known LABEL_LOSE move 4,5 ahead of unknown moves")
 
+            # [R6-P2-02] Non-ASCII UTF-8 DatabaseFile path (e.g. Windows ACP 936 temp dir) must load the
+            # real non-empty database rather than mojibake-creating an empty DB, and echo exact UTF-8 path.
+            utf8_dir = Path(directory) / "测试_中文_db"
+            utf8_dir.mkdir(parents=True, exist_ok=True)
+            utf8_db = utf8_dir / "freestyle15.db"
+            shutil.copyfile(bundled_db, utf8_db)
+            send("setoption name DatabaseReadonly value true")
+            send(f"setoption name DatabaseFile value {utf8_db}")
+            send("dbinfo")
+            utf8_info = receive(b"info string db loaded ")
+            expected_utf8_path = str(utf8_db).encode("utf-8")
+            if expected_utf8_path not in utf8_info or b"records 6160 " not in utf8_info:
+                raise AssertionError(
+                    f"UTF-8 non-ASCII DatabaseFile path failed to load 6160 records or echoed wrong path: {utf8_info!r}"
+                )
+            send("position startpos")
+            send("dbquery")
+            utf8_hit = receive(b"info string db hit ")
+            if b"label none value 352 depth 30 bound exact" not in utf8_hit:
+                raise AssertionError(f"UTF-8 non-ASCII DB query mismatch: {utf8_hit!r}")
+
             send("quit")
             if proc.wait(timeout=10) != 0:
                 raise AssertionError(f"engine exit {proc.returncode} in check_database_protocol")

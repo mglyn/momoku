@@ -518,6 +518,8 @@ def write_yxdb_via_momoku(momoku_bin: Path, eval_map: dict[str, dict[str, Any]],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         assert proc.stdin is not None and proc.stdout is not None

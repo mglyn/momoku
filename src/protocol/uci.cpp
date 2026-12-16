@@ -296,7 +296,7 @@ bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize
 		return engine.load_weight_table(kind, value, error);
 	}
 	if (name == "DatabaseFile") {
-		return engine.load_database(value, error);
+		return engine.load_database(Database::path_from_utf8(value), error);
 	}
 	if (name == "DatabaseReadonly") {
 		auto flag = parse_bool(value);
@@ -799,9 +799,9 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 			const Database::YXDBStorage* db = engine_.get_database();
 			const Options& opts = engine_.get_options();
 			std::ostringstream out;
-			out << "info string db loaded " << db->path().string() << " records " << db->size() << " dirty "
-				<< (db->is_dirty() ? 1 : 0) << " readonly " << (opts["DatabaseReadonly"] != 0 ? 1 : 0) << " compress "
-				<< (db->is_compressed() ? 1 : 0);
+			out << "info string db loaded " << Database::path_to_utf8(db->path()) << " records " << db->size()
+				<< " dirty " << (db->is_dirty() ? 1 : 0) << " readonly " << (opts["DatabaseReadonly"] != 0 ? 1 : 0)
+				<< " compress " << (db->is_compressed() ? 1 : 0);
 			emit(out.str());
 		}
 	} else if (line == "dbquery") {
@@ -949,7 +949,7 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		if (!engine_.save_database(error))
 			emit("info string db error " + error);
 		else
-			emit("info string db saved " + engine_.get_database()->path().string() + " records " +
+			emit("info string db saved " + Database::path_to_utf8(engine_.get_database()->path()) + " records " +
 				 std::to_string(engine_.get_database()->size()));
 	} else if (line == "stop") {
 		engine_.stop();

@@ -24,6 +24,7 @@
 #include "threads.h"
 #include "tt.h"
 
+#include <bitset>
 #include <cmath>
 
 static int checkMate(const Stack* ss, const Position& pos) {
@@ -1262,7 +1263,7 @@ MOMOKU_NOINLINE bool Worker::probe_database_qsearch(NType NT, Position& pos, Sta
 }
 
 MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha,
-												 Value beta, Depth depth, Key posKey, TTWriter& ttWriter,
+												 Value beta, Depth depth, Depth ttDepth, Key posKey, TTWriter& ttWriter,
 												 DBProbeState& db, Value& cutValue) {
 	const int queryInc = rootDepth / std::max(1, PvNode ? dbConfig.queryPvIterPerPly : dbConfig.queryNonPvIterPerPly);
 	const int maxQueryPly = dbConfig.queryPly + queryInc;
@@ -1309,7 +1310,11 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 
 	if (tryCut && !rootNode) {
 		const Depth dbDepth = Database::db_ply_to_depth(db.record.depth());
-		const bool dbCut = dbDepth >= depth && (db.value >= beta ? (db.bound & BOUND_LOWER) : (db.bound & BOUND_UPPER));
+		// For normal (non-determined) DB evaluations, defer to a strictly deeper TT entry so
+		// pre-TT database checking never overrides deeper search results, while LABEL_BLOCKMOVE
+		// and determined WIN/LOSE/DRAW labels always take precedence over heuristic TT scores.
+		const bool dbCut = dbDepth >= depth && dbDepth >= ttDepth &&
+						   (db.value >= beta ? (db.bound & BOUND_LOWER) : (db.bound & BOUND_UPPER));
 		if ((!PvNode && dbCut) || (db.labelBound == BOUND_LOWER && db.value >= beta) ||
 			(db.labelBound == BOUND_UPPER && db.value <= alpha) || db.labelBound == BOUND_EXACT) {
 			static_assert(MAX_PLY - 1 < DEPTH_ENTRY_OFFSET + 256, "MAX_PLY must fit in TTEntry depth");
@@ -1321,6 +1326,28 @@ MOMOKU_NOINLINE bool Worker::probe_database_node(bool PvNode, bool rootNode, Pos
 		}
 	}
 	return false;
+}
+
+MOMOKU_NOINLINE void Worker::collect_db_fallback_moves(const Position& pos, Square ttMove, Square excludedMove,
+													   std::vector<Square>& out) const {
+	std::bitset<BOARD_SIZE> alreadyTried;
+	if (ttMove.is_ok())
+		alreadyTried.set(ttMove._sq);
+	if (excludedMove.is_ok())
+		alreadyTried.set(excludedMove._sq);
+	for (Square sq : genRootMove(pos))
+		alreadyTried.set(sq._sq);
+
+	const auto childRecords = dbClient.query_children(pos, Database::RECORD_MASK_LVDB);
+	for (const auto& [sq, rec] : childRecords) {
+		const Database::DBLabel lbl = Database::normalize_label(rec.label);
+		if (lbl == Database::LABEL_NULL || lbl == Database::LABEL_BLOCKMOVE)
+			continue;
+		if (!pos.isLegalMove(sq) || alreadyTried.test(sq._sq))
+			continue;
+		alreadyTried.set(sq._sq);
+		out.push_back(sq);
+	}
 }
 
 MOMOKU_NOINLINE void Worker::write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth,
@@ -1523,6 +1550,17 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At this point, if excluded, skip straight to step 5, static eval. However,
 	// to save indentation, we list the condition in all code between here and there.
 
+	// Step 4b. Database lookup at shallow plies BEFORE NonPV TT cutoff so LABEL_BLOCKMOVE
+	// (and proven determined DB labels) can never be bypassed by pre-existing TT entries,
+	// matching depth <= 0 qsearch semantics (zero-cost skip when unloaded or past max_stones).
+	if (dbActive && (!dbConfig.readonly || (!rootNode && pos.cntMove() <= static_cast<int>(dbMaxStones)))) {
+		Value dbCutValue;
+		const Depth ttEffDepth = ttHit ? ttData.depth : DEPTH_UNSEARCHED;
+		if (probe_database_node(PvNode, rootNode, pos, ss, alpha, beta, depth, ttEffDepth, posKey, ttWriter, db,
+								dbCutValue))
+			return dbCutValue;
+	}
+
 	// At non-PV nodes we check for an early TT cutoff
 	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
@@ -1541,13 +1579,6 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		}
 
 		return ttData.value;
-	}
-
-	// Step 4b. Database lookup at shallow plies (zero-cost skip when unloaded or past max_stones)
-	if (dbActive && (!dbConfig.readonly || (!rootNode && pos.cntMove() <= static_cast<int>(dbMaxStones)))) {
-		Value dbCutValue;
-		if (probe_database_node(PvNode, rootNode, pos, ss, alpha, beta, depth, posKey, ttWriter, db, dbCutValue))
-			return dbCutValue;
 	}
 
 	// Step 5. Static evaluation of the position
@@ -1640,6 +1671,9 @@ moves_loop:
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
 	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
+	std::vector<Square> dbExtraMoves;
+	size_t dbExtraIdx = 0;
+	bool dbExtraChecked = false;
 
 	while (true) {
 		// Pre-picker LMP guard: strictly equivalent to checking `moveCount > lmpLimit`
@@ -1652,17 +1686,32 @@ moves_loop:
 		if (canPruneLoop && !is_loss(bestValue) && (moveCount + 1) > lmpLimit)
 			break;
 
-		move = mp.nextMove();
-		if (move == Square::NONE) {
-			const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
-			const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
-			if (!allowEmptyExpand && !allowBlockedExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
-				break;
-			if (!mp.tryExpandWide())
-				break;
+		if (dbExtraChecked && dbExtraIdx < dbExtraMoves.size()) {
+			move = dbExtraMoves[dbExtraIdx++];
+		} else {
 			move = mp.nextMove();
-			if (move == Square::NONE)
-				break;
+			if (move == Square::NONE) {
+				const bool allowEmptyExpand = RenjuRule::needsEmptyWideExpand(pos, excludedMove, moveCount);
+				const bool allowBlockedExpand = dbActive && ss->db_block_skipped() && bestValue == -VALUE_INFINITE;
+				if (!allowEmptyExpand && !allowBlockedExpand && (!is_loss(bestValue) || bestValue == -VALUE_INFINITE))
+					break;
+				if (mp.tryExpandWide()) {
+					move = mp.nextMove();
+					if (move == Square::NONE)
+						break;
+				} else if (allowBlockedExpand && !rootNode && !dbExtraChecked && !st.cntT[T5][us] && !opT &&
+						   !pos.effectiveTH4Count(us) && !opHasT4H3 &&
+						   pos.cntMove() + 1 <= static_cast<int>(dbMaxStones)) {
+					dbExtraChecked = true;
+					collect_db_fallback_moves(pos, ttData.move, excludedMove, dbExtraMoves);
+					if (dbExtraIdx < dbExtraMoves.size())
+						move = dbExtraMoves[dbExtraIdx++];
+					else
+						break;
+				} else {
+					break;
+				}
+			}
 		}
 
 		if (move == excludedMove)
