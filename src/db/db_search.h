@@ -20,7 +20,7 @@
 #define DB_SEARCH_H
 
 #include "common.h"
-#include "database.h"
+#include "db/database.h"
 
 #include <cstddef>
 #include <cstdint>

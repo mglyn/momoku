@@ -4,7 +4,7 @@
 //
 // This file is part of Momoku.
 
-#include "database.h"
+#include "db/database.h"
 #include "engine.h"
 #include "move.h"
 #include "nnue.h"
@@ -1840,7 +1840,7 @@ void test_pr45_review_regressions() {
 			// Restore wideOnlyReply back to LABEL_BLOCKMOVE (now all 90 wide replies under seqB are blocked).
 			check(engine.db_put(RULE_BOARD_SIZE, seqBWide, blockRec, err), "restore seqBWide block failed");
 
-			// Matching Rapfi's interior-node contract (`src/database.h`), once ALL compact and wide
+			// Matching Rapfi's interior-node contract (`src/db/database.h`), once ALL compact and wide
 			// candidates under interior node `seqB` are marked LABEL_BLOCKMOVE, `moveB` propagates
 			// `-VALUE_BLOCKED` cleanly even if an unrelated distant corner DB record `(0,0)` exists
 			// (non-local / Swap1 DB candidates are expanded at root only).

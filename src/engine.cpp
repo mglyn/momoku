@@ -17,7 +17,7 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "engine.h"
-#include "db_search.h"
+#include "db/db_search.h"
 #include "nnue.h"
 #include "opening.h"
 #include "search_params.h"

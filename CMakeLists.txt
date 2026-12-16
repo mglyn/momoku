@@ -55,8 +55,8 @@ endif()
 add_library(momoku_core STATIC)
 
 target_sources(momoku_core PRIVATE
-    src/database.cpp
-    src/db_search.cpp
+    src/db/database.cpp
+    src/db/db_search.cpp
     src/engine.cpp
     src/eval.cpp
     src/misc.cpp

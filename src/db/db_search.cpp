@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
-#include "db_search.h"
+#include "db/db_search.h"
 #include "engine.h"
 #include "move.h"
 #include "position.h"
