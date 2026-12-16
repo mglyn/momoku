@@ -2941,6 +2941,83 @@ class TestMomokuTune(unittest.TestCase):
             if hasattr(ctx.exception, "__notes__"):
                 self.assertTrue(any("kill() failed" in n for n in ctx.exception.__notes__))
 
+        # [R13-P3-01] RapfiAnalyst.close() and AnalystPool.close() must survive kill() OSError without
+        # replacing the original exception or skipping cleanup of remaining pool engines.
+        class FailingKillProc:
+            def __init__(self):
+                self.wait_calls = 0
+                self.kill_calls = 0
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    raise bfdb.subprocess.TimeoutExpired(cmd=["rapfi"], timeout=timeout or 5)
+                return 0
+
+            def kill(self):
+                self.kill_calls += 1
+                raise OSError("process already gone")
+
+        eng1 = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        eng1.p = FailingKillProc()
+        eng1.send = lambda _cmd: None
+        eng2_closed = []
+        eng2 = bfdb.RapfiAnalyst.__new__(bfdb.RapfiAnalyst)
+        eng2.close = lambda: eng2_closed.append(1)
+
+        pool = bfdb.AnalystPool.__new__(bfdb.AnalystPool)
+        pool.engines = bfdb.queue.Queue()
+        pool.engines.put(eng1)
+        pool.engines.put(eng2)
+        with self.assertRaises(RuntimeError) as pool_exc:
+            try:
+                raise RuntimeError("original analysis failure")
+            finally:
+                pool.close()
+        self.assertIn("original analysis failure", str(pool_exc.exception))
+        self.assertEqual(eng1.p.kill_calls, 1, "R13-P3-01: first engine kill() must be attempted")
+        self.assertEqual(eng1.p.wait_calls, 2, "R13-P3-01: first engine wait() must still run in finally")
+        self.assertEqual(eng2_closed, [1], "R13-P3-01: remaining pool engines must still be closed")
+        self.assertTrue(pool.engines.empty(), "R13-P3-01: pool queue must be fully drained")
+
+        # [R13-P3-02] Submitting results against a historical CANCELLED forbidden-DB cluster job must
+        # persist status='INVALID' in SQLite so response and DB terminal state stay consistent.
+        with tempfile.TemporaryDirectory() as ctd:
+            cstore = mc.ClusterStore(Path(ctd) / "cluster_r13.db")
+            try:
+                bad_cfg = {
+                    "kind": "sprt",
+                    "rule": "freestyle",
+                    "preset": "stc",
+                    "base_opts": {"Threads": 1, "Hash": 16, "DatabaseReadonly": "true"},
+                    "cand_opts": {"Threads": 1, "Hash": 16},
+                }
+                cstore.conn.execute(
+                    "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, "
+                    "finished_at, config_json, summary_json, fault_reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "job-r13-cancelled",
+                        "r13-cancelled",
+                        "sprt",
+                        "CANCELLED",
+                        0,
+                        1,
+                        1.0,
+                        2.0,
+                        json.dumps(bad_cfg),
+                        "{}",
+                        "",
+                    ),
+                )
+                cstore.conn.commit()
+                resp = cstore.submit_results("w-test", "job-r13-cancelled", [])
+                self.assertEqual(resp["job_status"], "INVALID")
+                row = cstore.conn.execute("SELECT status FROM jobs WHERE job_id=?", ("job-r13-cancelled",)).fetchone()
+                self.assertEqual(row["status"], "INVALID", "R13-P3-02: SQLite job status must match response INVALID")
+            finally:
+                cstore.close()
+
         # [R8-P2-02] RapfiAnalyst._until() and analyze() must reject ERROR / UNKNOWN protocol responses even when
         # followed by valid MESSAGE + coordinate output (never silently cache failed analyses).
         for err_line in ("ERROR model unavailable", "UNKNOWN INFO max_node 50000000", "ERROR invalid YXBLOCK"):

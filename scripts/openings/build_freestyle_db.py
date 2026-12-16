@@ -369,8 +369,12 @@ class RapfiAnalyst:
                 "INFO max_memory 268435456",
             ):
                 self.send(cmd)
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as close_err:
+                if hasattr(exc, "add_note"):
+                    exc.add_note(f"RapfiAnalyst cleanup failed: {close_err}")
             raise
 
     def _read(self) -> None:
@@ -494,6 +498,8 @@ class RapfiAnalyst:
         except Exception:
             try:
                 self.p.kill()
+            except OSError:
+                pass
             finally:
                 try:
                     self.p.wait(timeout=5)
@@ -508,8 +514,12 @@ class AnalystPool:
         try:
             for _ in range(size):
                 self.engines.put(RapfiAnalyst(exe, workdir))
-        except BaseException:
-            self.close()
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as close_err:
+                if hasattr(exc, "add_note"):
+                    exc.add_note(f"AnalystPool cleanup failed: {close_err}")
             raise
 
     def run(self, fn, items: list, label: str, on_result=None) -> list:
@@ -545,8 +555,15 @@ class AnalystPool:
         return results
 
     def close(self) -> None:
+        errors: list[str] = []
         while not self.engines.empty():
-            self.engines.get().close()
+            eng = self.engines.get()
+            try:
+                eng.close()
+            except Exception as err:
+                errors.append(str(err))
+        if errors:
+            print(f"[warn] AnalystPool cleanup encountered {len(errors)} error(s): {errors[0]}", flush=True)
 
 
 def d4_point(x: int, y: int, mirror: int, turns: int) -> tuple[int, int]:
