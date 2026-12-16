@@ -98,6 +98,7 @@ struct RootMove {
 	bool scoreUpperbound = false;
 	bool swap = false;
 	bool dbBlocked = false;
+	bool dbRanked = false;
 	int selDepth = 0;
 	std::vector<Square> pv;
 

@@ -201,12 +201,17 @@ Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, 
 	const size_t clampedLast = std::min(pvLast, rootMoves.size());
 	if (pvIdx >= clampedLast)
 		return Square::NONE;
-	if (completedDepth > 0)
-		return rootMoves[pvIdx].pv.empty() ? Square::NONE : rootMoves[pvIdx].pv[0];
+	if (completedDepth > 0) {
+		if (rootMoves[pvIdx].dbBlocked || rootMoves[pvIdx].pv.empty())
+			return Square::NONE;
+		return rootMoves[pvIdx].pv[0];
+	}
+	if (rootMoves[pvIdx].dbRanked && !rootMoves[pvIdx].dbBlocked && !rootMoves[pvIdx].pv.empty())
+		return rootMoves[pvIdx].pv[0];
 	if (pvIdx == 0 && ttHit && probedTtMove != Square::NONE) {
 		const auto begin = rootMoves.begin() + static_cast<std::ptrdiff_t>(pvIdx);
 		const auto end = rootMoves.begin() + static_cast<std::ptrdiff_t>(clampedLast);
-		if (std::find(begin, end, probedTtMove) != end)
+		if (auto it = std::find(begin, end, probedTtMove); it != end && !it->dbBlocked)
 			return probedTtMove;
 	}
 	return Square::NONE;
@@ -636,6 +641,14 @@ void Worker::start_searching() {
 					return ra.first > rb.first;
 				return ra.second > rb.second;
 			});
+			for (RootMove& rm : rootMoves)
+				rm.dbRanked = !rm.pv.empty() && dbRankOf(rm.pv[0]).first >= 2;
+			// Mirror DB-ordered rootMoves (including dbRanked tags) to sleeping helper workers
+			// before threads.start_searching() wakes them.
+			for (auto& th : threads) {
+				if (th->worker.get() != this)
+					th->worker->rootMoves = rootMoves;
+			}
 
 			// If both the root position and its best child have deep exact DB evaluations
 			// and the best child preserves the root evaluation (within 10 cp), play it
