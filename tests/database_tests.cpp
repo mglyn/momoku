@@ -3458,6 +3458,16 @@ void test_shipped_freestyle_swap1_db() {
 #endif
 	check(std::filesystem::exists(dbPath), "shipped Swap1 DB missing: " + dbPath.string());
 
+	// Verify on-disk LZ4 frame magic (04 22 4D 18) directly rather than relying on DatabaseCompress save config.
+	{
+		std::ifstream in(dbPath, std::ios::binary);
+		unsigned char magic[4]{};
+		check(in.good() && in.read(reinterpret_cast<char*>(magic), 4).gcount() == 4,
+			  "failed to read shipped Swap1 DB header");
+		check(magic[0] == 0x04 && magic[1] == 0x22 && magic[2] == 0x4D && magic[3] == 0x18,
+			  "shipped Swap1 DB file on disk must be LZ4 frame compressed");
+	}
+
 	Engine engine(16ULL * 1024ULL * 1024ULL);
 	std::vector<RootMove> lastResult;
 	engine.set_on_update_no_moves([](const InfoShort&) {});
