@@ -2208,12 +2208,18 @@ moves_loop:
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
 	// Never cache partial-block upper/exact bounds or losses in TT so excluded moves
 	// cannot create fake mates; only permit a sound unblocked-child winning BOUND_LOWER.
+	// Store a proven DB-active unblocked winning BOUND_LOWER at MAX_PLY - 1 because a
+	// forced win is depth-independent and must not be rejected by a deeper weaker normal
+	// TT lower bound (TTEntry::save depth protection) or preempted by a weaker DB eval.
 	const bool blockSkipped = dbActive && ss->db_block_skipped();
 	const bool soundPartialLowerBound = searchedWinLowerBound && is_win(bestValue) && (bound & BOUND_LOWER);
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && (!blockSkipped || soundPartialLowerBound)) {
 		const Value ttEval = (opT || soundPartialLowerBound) ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
 		const Bound ttBound = soundPartialLowerBound ? BOUND_LOWER : bound;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, ttBound, depth, bestMove, ttEval,
+		const bool provenDbWinLowerBound = dbActive && !rootNode && ttBound == BOUND_LOWER && !bestChildBlockSkipped &&
+										   bestMove != Square::NONE && is_win(bestValue);
+		const Depth ttWriteDepth = provenDbWinLowerBound ? Depth(MAX_PLY - 1) : depth;
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, ttBound, ttWriteDepth, bestMove, ttEval,
 					   tt.generation());
 	}
 

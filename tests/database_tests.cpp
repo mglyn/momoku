@@ -2192,6 +2192,133 @@ void test_pr45_review_regressions() {
 				}
 			}
 
+			// [R15-P1-01 & T15-01] Warm-TT transposition test (Q -> P without clearing TT):
+			// Searching Q = {(7,7), (9,8), (0,12)} at depth=3 seeds C = Q+W = P+B with a deeper weaker
+			// normal TT lower bound (-100 / LOWER / depth 12) from DB. Then searching P = {(7,7), (8,8), (0,12)}
+			// at depth=2 WITHOUT clearing TT discovers C+G = LABEL_WIN at depth=1 and must upgrade C's TT entry
+			// past TTEntry::save's depth+2 protection (to BOUND_LOWER / MAX_PLY-1 / move=G) so depth=2 qsearch
+			// keeps drawing A instead of flipping back to refuted B!
+			{
+				const auto r15Path = dir / "r15_warm_tt_lower_bound.db";
+				Engine r15Eng(16ULL * 1024ULL * 1024ULL);
+				std::vector<RootMove> r15Res;
+				std::vector<InfoFull> r15Pvs;
+				r15Eng.set_on_update_no_moves([](const InfoShort&) {});
+				r15Eng.set_on_update_full([&](const InfoFull& info) { r15Pvs.push_back(info); });
+				r15Eng.set_on_iter([](const InfoIteration&) {});
+				r15Eng.set_on_bestmove([&](const std::vector<RootMove>& rms) { r15Res = rms; });
+				std::string r15Err;
+				check(r15Eng.load_database(r15Path, r15Err), "load r15_warm_tt_lower_bound.db failed: " + r15Err);
+				check(r15Eng.set_options("DatabaseReadonly", 1), "R15-P1-01 set readonly=1 failed");
+				check(r15Eng.set_options("DatabaseBookMinDepth", 0), "R15-P1-01 set bookMinDepth=0 failed");
+				check(r15Eng.set_options("DatabaseQueryPly", 3), "R15-P1-01 set DatabaseQueryPly=3 failed");
+				check(r15Eng.set_options("IIRReduction", 0), "R15-P1-01 set IIRReduction=0 failed");
+				r15Eng.set_options("timeout_turn", 0);
+
+				const std::vector<Square> seqP{Square(7, 7), Square(8, 8), Square(0, 12)};
+				const std::vector<Square> seqQ{Square(7, 7), Square(9, 8), Square(0, 12)};
+				const Square sqB(9, 8), sqW(8, 8), sqA(10, 7), sqR(6, 7), sqF(0, 0), sqG(0, 1);
+				std::vector<Square> seqC = seqP;
+				seqC.push_back(sqB);
+				std::vector<Square> seqPA = seqP;
+				seqPA.push_back(sqA);
+				std::vector<Square> seqQR = seqQ;
+				seqQR.push_back(sqR);
+				std::vector<Square> seqCF = seqC;
+				seqCF.push_back(sqF);
+				std::vector<Square> seqCG = seqC;
+				seqCG.push_back(sqG);
+
+				Database::DBRecord weakLowerC{Database::LABEL_NONE, -100, 0, "r15-c-lower"};
+				weakLowerC.set_depth_bound(6, BOUND_LOWER);
+				Database::DBRecord drawRec6{Database::LABEL_DRAW, 0, 0, "r15-draw-6"};
+				drawRec6.set_depth_bound(6, BOUND_EXACT);
+				Database::DBRecord winRec6{Database::LABEL_WIN, -29990, 0, "r15-win-6"};
+				winRec6.set_depth_bound(6, BOUND_EXACT);
+
+				check(r15Eng.db_put(RULE_BOARD_SIZE, seqC, weakLowerC, r15Err), "R15-P1-01 put C failed");
+				check(r15Eng.db_put(RULE_BOARD_SIZE, seqPA, drawRec6, r15Err), "R15-P1-01 put P+A failed");
+				check(r15Eng.db_put(RULE_BOARD_SIZE, seqQR, winRec6, r15Err), "R15-P1-01 put Q+R failed");
+				for (Square sq : genRootMove(make_pos(seqP))) {
+					if (sq == sqA || sq == sqB)
+						continue;
+					std::vector<Square> blk = seqP;
+					blk.push_back(sq);
+					check(r15Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, r15Err), "R15-P1-01 put P block failed");
+				}
+				for (Square sq : genRootMove(make_pos(seqQ))) {
+					if (sq == sqR || sq == sqW)
+						continue;
+					std::vector<Square> blk = seqQ;
+					blk.push_back(sq);
+					check(r15Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, r15Err), "R15-P1-01 put Q block failed");
+				}
+				for (Square sq : genRootMove(make_pos(seqC))) {
+					std::vector<Square> blk = seqC;
+					blk.push_back(sq);
+					check(r15Eng.db_put(RULE_BOARD_SIZE, blk, blockRec, r15Err), "R15-P1-01 put C block failed");
+				}
+				check(r15Eng.db_put(RULE_BOARD_SIZE, seqCF, drawRec6, r15Err), "R15-P1-01 put C+F failed");
+				check(r15Eng.db_put(RULE_BOARD_SIZE, seqCG, winRec6, r15Err), "R15-P1-01 put C+G failed");
+
+				// Step 1: search Q at depth 3 (cold TT) to naturally seed C = Q+W with (-100, BOUND_LOWER, depth 12).
+				r15Eng.search_clear();
+				r15Eng.set_options("depth_limit", 3);
+				r15Res.clear();
+				r15Pvs.clear();
+				r15Eng.go(RULE_BOARD_SIZE, seqQ);
+				r15Eng.wait_for_search_finished();
+				const Key keyCFromQ = EngineTestAccess::last_root_child_key(r15Eng, sqW);
+				Value warmVal = VALUE_NONE;
+				Bound warmBnd = BOUND_NONE;
+				Depth warmDep = DEPTH_UNSEARCHED;
+				check(EngineTestAccess::probe_tt_entry(r15Eng, keyCFromQ, warmVal, warmBnd, warmDep) &&
+						  warmVal == -100 && warmBnd == BOUND_LOWER && warmDep == Database::db_ply_to_depth(6),
+					  "T15-01 precondition: Q depth 3 must seed C=Q+W in TT with (-100, BOUND_LOWER, depth=12)");
+
+				// Step 2: search P at depth 2 WITHOUT clearing TT (warm TT!) — must upgrade C's TT entry
+				// past depth=12 protection and keep drawing A across both depth=1 and depth=2!
+				r15Eng.set_options("depth_limit", 2);
+				r15Res.clear();
+				r15Pvs.clear();
+				r15Eng.go(RULE_BOARD_SIZE, seqP);
+				r15Eng.wait_for_search_finished();
+				const Key keyCFromP = EngineTestAccess::last_root_child_key(r15Eng, sqB);
+				check(keyCFromP == keyCFromQ, "T15-01 precondition: P+B and Q+W must share exact Zobrist key");
+				bool sawWarmD1A = false, sawWarmD2A = false;
+				for (const InfoFull& ev : r15Pvs) {
+					if (ev.multiPV != 1 || ev.pv.empty())
+						continue;
+					if (ev.depth == 1 && ev.pv.front() == sqA && ev.score == VALUE_DRAW)
+						sawWarmD1A = true;
+					if (ev.depth == 2 && ev.pv.front() == sqA && ev.score == VALUE_DRAW)
+						sawWarmD2A = true;
+				}
+				check(!r15Res.empty() && r15Res.front().pv.front() == sqA && r15Res.front().score == VALUE_DRAW &&
+						  sawWarmD1A && sawWarmD2A && EngineTestAccess::has_root_move(r15Eng, sqB) &&
+						  !EngineTestAccess::root_move_is_blocked(r15Eng, sqB),
+					  "R15-P1-01 & T15-01: warm-TT P depth 2 after Q depth 3 must keep A=DRAW at both depth 1 and "
+					  "depth 2 without flipping back to refuted B");
+				Value upgVal = VALUE_NONE;
+				Bound upgBnd = BOUND_NONE;
+				Depth upgDep = DEPTH_UNSEARCHED;
+				check(EngineTestAccess::probe_tt_entry(r15Eng, keyCFromP, upgVal, upgBnd, upgDep) &&
+						  upgBnd == BOUND_LOWER && is_win(upgVal) && upgDep == Depth(MAX_PLY - 1) &&
+						  EngineTestAccess::verify_tt_move(r15Eng, keyCFromP, sqG),
+					  "R15-P1-01 & T15-01: C's TT entry must upgrade from (-100, LOWER, d12) to proven winning "
+					  "BOUND_LOWER at depth MAX_PLY-1 with ttMove=G");
+
+				// Step 3: continued warm-TT depth 3 on P also preserves A=DRAW.
+				r15Eng.set_options("depth_limit", 3);
+				r15Res.clear();
+				r15Eng.go(RULE_BOARD_SIZE, seqP);
+				r15Eng.wait_for_search_finished();
+				check(!r15Res.empty() && r15Res.front().pv.front() == sqA && r15Res.front().score == VALUE_DRAW &&
+						  EngineTestAccess::has_root_move(r15Eng, sqB) &&
+						  !EngineTestAccess::root_move_is_blocked(r15Eng, sqB),
+					  "T15-01: continued warm-TT P depth 3 must retain A=DRAW with B present and unblocked");
+			}
+
 			// [T14-02] Independent discrimination tests for BOTH `!dbExtraChecked` pruning guards
 			// (line 1790 pre-picker LMP & line 1901 shallow trivial pruning) plus negative control proving a
 			// block-induced child win (`bestChildBlockSkipped == true`) must NOT write a partial TT bound.
@@ -2218,9 +2345,10 @@ void test_pr45_review_regressions() {
 					check(gEng.db_put(RULE_BOARD_SIZE, {Square(0, 0), sq}, blockRec, gErr),
 						  "T14-02 put corner wide block failed");
 				}
-				// Two non-determined LABEL_NONE non-local replies:
+				// Two non-determined LABEL_NONE DB records (3 non-local fallback moves under diagonal D4 symmetry of
+				// corner (0,0), since recG maps identically to both (13,14) and (14,13)):
 				//   F = (14,14): rec(none, -300, d0, none) -> ranked 1st (ourEst=+300), actual search score ~0 (<200).
-				//   G = (14,13): rec(none, -250, d35, exact) -> ranked 2nd (ourEst=+250), actual DB value = +250.
+				//   G = (14,13)/(13,14): rec(none, -250, d50, exact) -> ranked after F (ourEst=+250), DB value = +250.
 				Database::DBRecord recF{Database::LABEL_NONE, -300, 0, "t14-first-worse"};
 				recF.set_depth_bound(0, BOUND_NONE);
 				Database::DBRecord recG{Database::LABEL_NONE, -250, 0, "t14-second-better"};
