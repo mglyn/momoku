@@ -257,63 +257,9 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		for (const auto& m : legalmoves)
 			rootMoves.emplace_back(m);
 
-	const size_t rootMovesBeforeDb = rootMoves.size();
-	const bool hadRootMovesBeforeDb = rootMovesBeforeDb > 0;
-	bool anyBlockedAtRoot = false;
-	bool addedDbFallbackMoves = false;
 	// Synchronize root LABEL_BLOCKMOVE exclusions across all worker threads before dispatching.
-	if (Database::YXDBStorage* db = main_thread()->worker->dbClient.get_storage();
-		db != nullptr && !rootMoves.empty() &&
-		pos.cntMove() + 1 <= static_cast<int>(db->max_stones(Database::from_rule(pos.rule()))) &&
-		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
-		const auto parentCtx = db->make_parent_context(Database::construct_raw_key(pos));
-		std::vector<RootMove> filtered;
-		filtered.reserve(rootMoves.size());
-		for (const RootMove& rm : rootMoves) {
-			Database::DBRecord rec;
-			if (parentCtx.is_valid() && db->get_child(parentCtx, rm.pv[0], rec, Database::RECORD_MASK_LABEL) &&
-				Database::normalize_label(rec.label) == Database::LABEL_BLOCKMOVE) {
-				anyBlockedAtRoot = true;
-				continue;
-			}
-			filtered.push_back(rm);
-		}
-		// If every default root candidate (e.g. empty-board center (7,7)) was excluded by
-		// LABEL_BLOCKMOVE, fall back to legal explicit DB candidates (LABEL_FORCEMOVE when
-		// non-swapable, or any evaluated non-NULL/non-blocked child on a quiet board) honoring
-		// searchmoves before declaring the position all-blocked. Never let DB fallbacks bypass
-		// mandatory TH4/T4H3 tactical defenses on a non-quiet board.
-		if (filtered.empty() && anyBlockedAtRoot && parentCtx.is_valid()) {
-			const Piece us = pos.side_to_move();
-			const Piece op = ~us;
-			const bool quietBoard =
-				!pos.effectiveTH4Count(us) && !pos.effectiveTH4Count(op) && genT4H3Defence(pos).empty();
-			const int n = pos.gameSize();
-			for (int x = 0; x < n; ++x) {
-				for (int y = 0; y < n; ++y) {
-					const Square sq(x, y);
-					if (!pos.isLegalMove(sq))
-						continue;
-					if (!limits.searchmoves.empty() &&
-						std::find(limits.searchmoves.begin(), limits.searchmoves.end(), sq) == limits.searchmoves.end())
-						continue;
-					Database::DBRecord rec;
-					if (db->get_child(parentCtx, sq, rec, Database::RECORD_MASK_LABEL)) {
-						const Database::DBLabel lbl = Database::normalize_label(rec.label);
-						if ((!limits.swapable && lbl == Database::LABEL_FORCEMOVE) ||
-							(quietBoard && lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)) {
-							filtered.emplace_back(sq);
-							if (lbl != Database::LABEL_FORCEMOVE)
-								addedDbFallbackMoves = true;
-						}
-					}
-				}
-			}
-		}
-		rootMoves.swap(filtered);
-	}
-	const bool allBlockedByDb = hadRootMovesBeforeDb && rootMoves.empty();
-	const bool filteredByDb = anyBlockedAtRoot;
+	const DbSearch::RootFilterResult dbFilter =
+		DbSearch::filter_root_moves(main_thread()->worker->dbClient.get_storage(), pos, limits, rootMoves);
 
 	SearchParams snapshotParams;
 	forEachTuneParam([&](const TuneParamDesc& desc) {
@@ -331,9 +277,9 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->completedDepth.store(0, std::memory_order_relaxed);
 			thread->worker->completedRootScore = VALUE_NONE;
 			thread->worker->rolledBackBestPv = false;
-			thread->worker->rootAllBlockedByDb = allBlockedByDb;
-			thread->worker->rootFilteredByDb = filteredByDb;
-			thread->worker->rootHasDbFallbackMoves = addedDbFallbackMoves;
+			thread->worker->rootAllBlockedByDb = dbFilter.allBlocked;
+			thread->worker->rootFilteredByDb = dbFilter.filtered;
+			thread->worker->rootHasDbFallbackMoves = dbFilter.hasFallbackMoves;
 			thread->worker->activeMultiPV = 0;
 			thread->worker->rootMoves.assign(rootMoves.begin(), rootMoves.end());
 			thread->worker->rootPos = pos;

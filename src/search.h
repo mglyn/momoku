@@ -21,6 +21,7 @@
 
 #include "common.h"
 #include "database.h"
+#include "db_search.h"
 #include "history.h"
 #include "move.h"
 #include "position.h"
@@ -36,17 +37,8 @@
 enum NType { NonPV, PV, Root };
 
 class TranspositionTable;
-struct TTWriter;
 class ThreadPool;
 class Options;
-
-struct DBProbeState {
-	Database::DBSearchRecord record{};
-	Value value = VALUE_NONE;
-	Bound bound = BOUND_NONE;
-	Bound labelBound = BOUND_NONE;
-	bool hit = false;
-};
 
 constexpr int threadNum = 1;
 
@@ -225,17 +217,13 @@ class Worker {
 
 	void iterative_deepening();
 
-	// This is the main search function, for both PV and non-PV nodes
-	Value search(NType, Position&, Stack*, Value, Value, Depth, bool cutNode);
-
-	// Out-of-line database helpers so the hot search() frame stays small and trivial when no DB is active.
-	bool probe_database_qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Value& outValue);
-	bool probe_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth,
-							 Depth ttDepth, Key posKey, TTWriter& ttWriter, DBProbeState& db, Value& cutValue);
-	void write_database_node(bool PvNode, bool rootNode, Position& pos, Stack* ss, Depth depth, Value bestValue,
-							 Bound bound, Square excludedMove, bool partialSearch, const DBProbeState& db);
-	void adjust_pv_database_value(bool PvNode, Value alpha, Value beta, Depth depth, Square bestMove, Stack* ss,
-								  const DBProbeState& db, Value& bestValue, Bound& bound) const;
+	// This is the main search function, templated on `UseDb` so all DB hooks
+	// compile out to zero instructions when no opening database is active.
+	template <bool UseDb> Value search(NType, Position&, Stack*, Value, Value, Depth, bool cutNode);
+	Value search(NType nt, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cutNode) {
+		return dbSearchActive ? search<true>(nt, pos, ss, alpha, beta, depth, cutNode)
+							  : search<false>(nt, pos, ss, alpha, beta, depth, cutNode);
+	}
 
 	// This is the qsearch function, which is called by the main search
 	Value qsearch(NType, Position&, Stack*, Value, Value);
@@ -286,7 +274,8 @@ class Worker {
 	friend class ThreadPool;
 	friend class SearchManager;
 	friend class EngineTestAccess;
-	friend void reconcile_blocked_root_moves(const std::vector<Worker*>& workers);
+	friend bool DbSearch::promote_winning_move(const DbSearch::RootPlan&, size_t, Worker&, Depth&);
+	friend void DbSearch::reconcile_blocked_root_moves(const std::vector<Worker*>&);
 
   public:
 	Worker(SharedState&, std::unique_ptr<ISearchManager>, size_t);
@@ -364,9 +353,7 @@ struct CompletedBestRootState {
 bool reconcile_iteration_best_pv(std::vector<RootMove>& rootMoves, bool abortedSearch, bool searchStopped,
 								 int rootDepth, CompletedBestRootState& lastBest, int& lastBestMoveDepth);
 
-void reconcile_blocked_root_moves(const std::vector<Worker*>& workers);
-
-bool should_republish_reconciled_root_pv(bool isMainBestThread, Square preBest, Value preScore, size_t preMultiPV,
-										 const std::vector<RootMove>& postRootMoves, size_t postMultiPV);
+using DbSearch::reconcile_blocked_root_moves;
+using DbSearch::should_republish_reconciled_root_pv;
 
 #endif

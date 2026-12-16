@@ -17,6 +17,7 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "engine.h"
+#include "db_search.h"
 #include "nnue.h"
 #include "opening.h"
 #include "search_params.h"
@@ -488,28 +489,8 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 
 	// Expand root candidates to include any evaluated legal DB child outside the default local box
 	// (e.g. Swap1 far-corner refutations like (0,0) -> (4,4)) unless a forced 5-in-a-row exists.
-	if (database && !seq.empty() &&
-		pos.cntMove() + 1 <= static_cast<int>(database->max_stones(Database::from_rule(rule_))) &&
-		!pos.st().cntT[T5][pos.side_to_move()] && !pos.st().cntT[T5][~pos.side_to_move()]) {
-		std::bitset<BOARD_SIZE> dbMask;
-		const auto parentCtx = database->make_parent_context(Database::construct_raw_key(pos));
-		if (parentCtx.is_valid()) {
-			for (int x = 0; x < gameSize; ++x) {
-				for (int y = 0; y < gameSize; ++y) {
-					const Square sq(x, y);
-					if (!pos.isLegalMove(sq) || pos.cand(sq))
-						continue;
-					Database::DBRecord rec;
-					if (database->get_child(parentCtx, sq, rec, Database::RECORD_MASK_LABEL)) {
-						const Database::DBLabel lbl = Database::normalize_label(rec.label);
-						if (lbl != Database::LABEL_NULL && lbl != Database::LABEL_BLOCKMOVE)
-							dbMask.set(sq._sq);
-					}
-				}
-			}
-		}
-		pos.apply_candidate_expansion(dbMask);
-	}
+	if (database && !seq.empty())
+		DbSearch::expand_root_candidates(database.get(), pos);
 
 	ttDirtyForDb_ = true;
 	threads.start_thinking(pos, limits);
