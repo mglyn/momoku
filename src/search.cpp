@@ -1175,7 +1175,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// At non-PV nodes we check for an early TT cutoff
 	if (can_tt_cutoff(PvNode, ttData.depth, depth, ttData.value, beta, ttData.bound)) {
 
-		// Update move heuristics for ttMove (quiet and threat moves alike; skip Renju Forbid)
+		// Update move heuristics for ttMove (quiet and threat moves alike, matching regular history)
 		// Validate ttMove first
 		if (ttData.move.is_ok() && pos[ttData.move] == Empty && !opT5) {
 			const FType ttFT = pos.type(us, ttData.move);

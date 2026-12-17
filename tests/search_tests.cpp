@@ -1744,13 +1744,20 @@ void test_opt_does_not_pollute_tt_eval(SearchHarness& harness) {
 }
 
 void test_tt_threat_history_contracts() {
-	// TT cutoff history bucket selection: threat moves route to HIST_THREAT, quiet moves
-	// route to HIST_QUIET, and non-threat non-quiet patterns (e.g. Renju Forbid) are skipped.
+	// TT cutoff history bucket selection: threat moves (including legal Renju Black static-Forbid
+	// false-forbidden threats classified via Position::isThreatType) route to HIST_THREAT, quiet
+	// moves route to HIST_QUIET, and non-threat non-quiet entries are skipped.
 	check(select_tt_cutoff_history_bucket(true, TH3) == HIST_THREAT, "TH3 threat TT move must use HIST_THREAT");
 	check(select_tt_cutoff_history_bucket(true, T4) == HIST_THREAT, "T4 threat TT move must use HIST_THREAT");
 	check(select_tt_cutoff_history_bucket(true, TH4) == HIST_THREAT, "TH4 threat TT move must use HIST_THREAT");
 	check(select_tt_cutoff_history_bucket(false, TNone) == HIST_QUIET, "quiet TT move must use HIST_QUIET");
-	check(select_tt_cutoff_history_bucket(false, Forbid) == -1, "forbidden TT move must skip history update");
+	check(select_tt_cutoff_history_bucket(false, Forbid) == -1, "non-threat Forbid TT entry must skip history update");
+
+	const Position renjuPos(RULE_BOARD_SIZE, true, Rule::Renju);
+	check(select_tt_cutoff_history_bucket(renjuPos.isThreatType(P1, Forbid), Forbid) == HIST_THREAT,
+		  "Renju Black static-Forbid legal threat must route to HIST_THREAT");
+	check(select_tt_cutoff_history_bucket(renjuPos.isThreatType(P2, Forbid), Forbid) == -1,
+		  "Renju White non-threat Forbid entry must skip history update");
 
 	// Fail-high margin bonus depth: skip <= 1-ply leaf cutoffs (depth <= 2),
 	// reward strong beta cutoffs (> beta + 100) by +2 half-plies at depth >= 3.
