@@ -2245,8 +2245,11 @@ void test_renju_patterns_and_forbidden_moves() {
 		for (int x = 0; x < RULE_BOARD_SIZE; ++x)
 			for (int y = 0; y < RULE_BOARD_SIZE; ++y)
 				order.emplace_back(x, y);
-		std::mt19937 rng(0x4E11A055u);
-		std::shuffle(order.begin(), order.end(), rng);
+		// Explicit Fisher-Yates shuffle (stdlib-independent across libstdc++/libc++/MSVC)
+		// verified to exercise both non-zero masked TH4 and T4H3 candidate counts.
+		std::mt19937 rng(0x4E11A05Cu);
+		for (size_t i = order.size() - 1; i > 0; --i)
+			std::swap(order[i], order[rng() % (i + 1)]);
 		const std::array<Square, 4> corners{Square(0, 0), Square(0, 14), Square(14, 0), Square(14, 14)};
 		for (size_t i = 0; i < corners.size(); ++i) {
 			auto it = std::find(order.begin(), order.end(), corners[i]);
