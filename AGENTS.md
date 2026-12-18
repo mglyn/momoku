@@ -16,10 +16,10 @@ python3 scripts/momoku_tune.py bench --engine build/cmake/linux-nnue-avx2/bin/re
 # 3. Paired alternating A/B speed test (for [perf] patches)
 python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/bench_ab.json
 
-# 4. Stage 1 STC Pentanomial SPRT [0, +8] on stc_tune_256.json, fishtest clock 10+0.1 (auto-scaled by NPS)
+# 4. Stage 1 STC Pentanomial SPRT [0, +4] on stc_tune_256.json, clock 20+0.2 (auto-scaled to REF_NPS 450k)
 python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/stc
 
-# 5. Stage 2 LTC Pentanomial SPRT [0, +8] on HELD-OUT ltc_validate_256.json, fishtest clock 60+0.6
+# 5. Stage 2 LTC Pentanomial SPRT [0, +4] on HELD-OUT ltc_validate_256.json, clock 60+0.6 (or --preset vltc 180+1.8)
 python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4 --output /tmp/ltc
 
 # 5b. Independent audit of a match directory: re-judges every game from raw moves, re-derives the
@@ -62,8 +62,8 @@ Every PR must represent **one clean, attributable hypothesis** (do not mix unrel
 
 | PR Type | Commit Prefix | Required Gates |
 |---|---|---|
-| **Functional Gain** (search/pruning/ordering/params) | `[feature]` or `[tune]` | 1. `verify --asan` PASS<br>2. **STC** Pentanomial SPRT `[0, +8]` (`stc_tune_256.json`) → `H1_ACCEPTED`<br>3. **Held-out LTC** Pentanomial SPRT `[0, +8]` (`ltc_validate_256.json`) → `H1_ACCEPTED` (default game-clock mode, so speed and per-node cost both count)<br>4. Report old & new `bench` node count + signature |
-| **Simplification / Non-Regression** | `[refactor]` | 1. `verify --asan` PASS<br>2. **Held-out LTC** `simplify` SPRT `[-8, +2]` → `H1_ACCEPTED` |
+| **Functional Gain** (search/pruning/ordering/params) | `[feature]` or `[tune]` | 1. `verify --asan` PASS<br>2. **STC** Pentanomial SPRT `[0, +4]` (`20+0.2` on `stc_*_256.json`) → `H1_ACCEPTED` (or direct **Held-out LTC** for SPSA/deep-scaling patches)<br>3. **Held-out LTC** Pentanomial SPRT `[0, +4]` (`60+0.6` on `ltc_*_256.json`, or `vltc` `180+1.8`) → `H1_ACCEPTED` (default game-clock mode, so speed and per-node cost both count)<br>4. Report old & new `bench` node count + signature |
+| **Simplification / Non-Regression** | `[refactor]` | 1. `verify --asan` PASS<br>2. **Held-out LTC** `simplify` SPRT `[-4, +2]` → `H1_ACCEPTED` |
 | **Pure Speedup (NFC)** | `[perf]` | 1. `verify --asan` PASS<br>2. `bench-ab --rounds 9` → `non_functional_identical == true` AND median NPS gain `>= +1.5%` |
 | **Bugfix** | `[bugfix]` | 1. New regression test in `tests/`<br>2. `verify --asan` PASS (plus `simplify` / `stc` if search output changed) |
 
@@ -82,30 +82,30 @@ only report once every required SPRT has **reached a bound**.
    - identical signature -> *no functional change*: run `bench-ab --rounds 9`; a `[perf]` PR needs a median
      NPS gain >= +1.5%. If the change also touched protocol / time handling, add step 4's `simplify` gate.
    - different signature -> *functional change*: run step 3.
-3. **Functional gate**: `match --preset stc` (clock 10+0.1, `[0, +8]`), and only after `H1_ACCEPTED`,
-   `match --preset ltc` (clock 60+0.6, `[0, +8]`, held-out book). Both use the default `--mode clock`.
+3. **Functional gate**: `match --preset stc` (clock `20+0.2`, `[0, +4]`), and only after `H1_ACCEPTED`,
+   `match --preset ltc` (clock `60+0.6`, `[0, +4]`, held-out book; `vltc` `180+1.8` optional for deep scaling). Both use the default `--mode clock`. SPSA / deep-scaling patches may run **Held-out LTC directly** (matching Rapfi / Stockfish practice).
 4. **Non-regression gate** (`[refactor]`, protocol/time-management changes, or when the baseline cannot
-   play the candidate's mode): `match --preset simplify` (`[-8, +2]`). `match` refuses clock mode if
+   play the candidate's mode): `match --preset simplify` (`[-4, +2]`). `match` refuses clock mode if
    `master` predates `go btime/wtime` support; then use `--mode movetime` (both sides search a fixed
    250 ms per move), as in the first evaluation of the time-management PR. New runs record the baseline clock probe. For an older report without the probe, pass
    `pr-check --legacy-clock-base <trusted-baseline-binary>` to check its digest and probe it locally.
-5. **Run settings**: `--workers 48` on a 104-thread host (never more than half the logical CPUs; check
-   `uptime` first and lower it if the box is busy), presets' default caps (`stc` 10000 pairs, `ltc`/`simplify`
-   8000 pairs), `Threads=1`. Do not stop a match by hand and do not restart it with a new seed to get a
+5. **Run settings**: cap concurrency to `<= physical_cores` (never more than half the logical CPUs; check
+   `uptime` first and lower it if the box is busy), presets' default caps (`stc` 20000 pairs, `ltc`/`simplify`
+   16000 pairs, `vltc` 12000 pairs), `Threads=1`. Do not stop a match by hand and do not restart it with a new seed to get a
    different answer; the only valid conclusions are the LLR bounds.
 6. **When to conclude**: as soon as `match` exits. `H1_ACCEPTED` = gate passed, `H0_REJECTED` = gate
    failed (discard or revise), `INCONCLUSIVE` = cap reached without a decision, which is **not** a pass.
    Then confirm `verify-games` (auto-run by `match`) is `PASS`, open `report.html`, and report: status,
    LLR, Elo ± CI, pentanomial, number of games, wall time, and the report path.
 
-**Expected length** (analytical/Monte-Carlo of `[0, +8]` SPRT on mature NNUE variance `sigma_STC ≈ 145`, `sigma_LTC ≈ 111`):
+**Expected length** (analytical/Monte-Carlo of `[0, +4]` SPRT on mature NNUE variance `sigma_STC ≈ 130`, `sigma_LTC ≈ 111`):
 
-| True gain | STC `[0, +8]` median pairs | LTC `[0, +8]` median pairs |
+| True gain | STC `[0, +4]` (`20+0.2`) median pairs | LTC `[0, +4]` (`60+0.6`) median pairs |
 |---|---|---|
-| 0 Elo | 1200-2000 | 800-1300 |
-| +5 Elo | 1600-3500 | 1100-2400 |
-| +8 Elo | 1200-2000 | 800-1300 |
-| +15 Elo | 450-850 | 320-600 |
+| 0 Elo | 3500-5500 | 2600-4200 |
+| +2 Elo | 5000-9500 | 3800-7200 |
+| +4 Elo | 3500-5500 | 2600-4200 |
+| +8 Elo | 1200-2000 | 900-1500 |
 
 Calibration point, `feat/auditable-match-report` vs `master` (2026-12-02, NNUE, `simplify`, movetime
 250 ms, 48 workers): `H1_ACCEPTED` after **472 pairs / 944 games in 201 s**, Elo +7.4 ± 17.2,
@@ -121,7 +121,7 @@ LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
 - **NEVER bump `VERSION`** in contributor PRs (maintainers bump `VERSION` only on release).
 - **NEVER download model weights automatically** — always use local weights provided via `MOMOKU_NNUE_WEIGHT` or `--nnue`.
 - **Zero faults allowed**: any illegal move, crash, timeout, or node-budget overrun invalidates a match immediately; a time forfeit in clock mode scores as a loss and fails the audit.
-- **Time controls follow Fishtest**: gate matches run a real game clock (`--mode clock`, STC 10+0.1 / LTC 60+0.6) scaled by the measured NPS (`REFERENCE_NPS` in `scripts/momoku_tune.py`). `--mode nodes` is only for deterministic debugging / replay, never as the final gate. Engines always run with `Threads=1` (multi-threaded search is not validated).
+- **Time controls follow Fishtest**: gate matches run a real game clock (`--mode clock`, STC `20+0.2` / LTC `60+0.6` / VLTC `180+1.8`) scaled by the measured NPS (`REFERENCE_NPS` = `450,000` NNUE / `1,280,000` classical in `scripts/momoku_tune.py`). `--mode nodes` is only for deterministic debugging / replay, never as the final gate. Engines always run with `Threads=1` (multi-threaded search is not validated).
 - For a performance gate, run the candidate harness's `verify --worktree /tmp/momoku-base --preset <preset> --output /tmp/base-verify.json` on the clean checkout of `--base-ref`, then `verify --asan` on the clean candidate.
   Supply `--base-verify-report /tmp/base-verify.json`, `--verify-report` and `--bench-ab-report` to `pr-check`. Both builds, weight digests, sampled NNUE modes and compiler settings must match the intended comparison.
   Declare an intentional NNUE ISA change with e.g. `--isa-comparison AVX512 AVX512VNNI`; this only relaxes ISA equality.
