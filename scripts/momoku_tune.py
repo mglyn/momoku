@@ -95,40 +95,52 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Fast inner-loop screening on STC book (up to 128 games; INCONCLUSIVE is normal)",
     },
     "stc": {
-        "tc": "10+0.1",
+        "tc": "20+0.2",
         "openings": DEFAULT_STC_OPENINGS,
         "elo0": 0.0,
-        "elo1": 8.0,
+        "elo1": 4.0,
         "alpha": 0.05,
         "beta": 0.05,
-        "nodes": 20_000,
-        "movetime": 150,
-        "max_pairs": 10000,
-        "description": "Short-control Pentanomial SPRT [0, +8] on STC book (runs to a bound; cap 20000 games)",
+        "nodes": 40_000,
+        "movetime": 250,
+        "max_pairs": 20000,
+        "description": "Short-control Pentanomial SPRT [0, +4] on STC book (20+0.2 @ REF_NPS 450k; cap 40000 games)",
     },
     "ltc": {
         "tc": "60+0.6",
         "openings": DEFAULT_LTC_OPENINGS,
         "elo0": 0.0,
-        "elo1": 8.0,
+        "elo1": 4.0,
         "alpha": 0.05,
         "beta": 0.05,
-        "nodes": 60_000,
-        "movetime": 400,
-        "max_pairs": 8000,
-        "description": "Long-control Pentanomial SPRT [0, +8] on HELD-OUT LTC book (runs to a bound; cap 16000 games)",
+        "nodes": 120_000,
+        "movetime": 600,
+        "max_pairs": 16000,
+        "description": "Long-control Pentanomial SPRT [0, +4] on HELD-OUT LTC book (60+0.6 @ REF_NPS 450k; cap 32000 games)",
+    },
+    "vltc": {
+        "tc": "180+1.8",
+        "openings": DEFAULT_LTC_OPENINGS,
+        "elo0": 0.0,
+        "elo1": 4.0,
+        "alpha": 0.05,
+        "beta": 0.05,
+        "nodes": 360_000,
+        "movetime": 1800,
+        "max_pairs": 12000,
+        "description": "Very-long-control Pentanomial SPRT [0, +4] on HELD-OUT LTC book (180+1.8 @ REF_NPS 450k; cap 24000 games)",
     },
     "simplify": {
         "tc": "60+0.6",
         "openings": DEFAULT_LTC_OPENINGS,
-        "elo0": -8.0,
+        "elo0": -4.0,
         "elo1": 2.0,
         "alpha": 0.05,
         "beta": 0.05,
-        "nodes": 40_000,
+        "nodes": 60_000,
         "movetime": 250,
-        "max_pairs": 8000,
-        "description": "Stockfish-style non-regression / simplification SPRT [-8, +2] on HELD-OUT LTC book",
+        "max_pairs": 16000,
+        "description": "Stockfish-style non-regression / simplification SPRT [-4, +2] on HELD-OUT LTC book",
     },
 }
 
@@ -137,8 +149,9 @@ PRESETS: dict[str, dict[str, Any]] = {
 # single-thread NPS while `workers` copies run concurrently (the same load as the match) and
 # multiplies the nominal TC by REFERENCE_NPS / measured, so a slower or busier machine gets
 # proportionally more time and results stay comparable across hosts.
-# Reference: dell03 (2x Xeon, 104 logical CPUs), 16 concurrent `bench --depth 16`, 2026-12-02.
-REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
+# Reference: 32-core AMD EPYC AVX512VNNI concurrent single-core NPS (~450k NNUE / 1.28M classical),
+# calibrated 2026-12-19 so modern 32-core hosts run STC at ~200k nodes/move and LTC at ~600k nodes/move.
+REFERENCE_NPS = {"nnue": 450_000, "classical": 1_280_000}
 NPS_PROBE_DEPTH = 16
 
 
@@ -177,7 +190,7 @@ def normalize_rule(raw: Any, *, context: str = "rule") -> str:
 
 def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
     eff_rule = normalize_rule(rule, context="openings rule")
-    is_ltc = preset in ("ltc", "simplify")
+    is_ltc = preset in ("ltc", "vltc", "simplify")
     if eff_rule == "freestyle":
         return DEFAULT_LTC_OPENINGS if is_ltc else DEFAULT_STC_OPENINGS
     if eff_rule == "standard":
@@ -5349,7 +5362,7 @@ def cmd_review_pr(args: argparse.Namespace) -> int:
         verdict, reason = evaluate_review_verdict(guardrail_errors, bench_ab, match_report)
         if match_report and verdict == "APPROVE_SPRT_PASS":
             issues = gate_configuration(match_report, args.preset_match, book_used, expected_rule=rule)
-            if not private_book or args.preset_match not in ("ltc", "simplify"):
+            if not private_book or args.preset_match not in ("ltc", "vltc", "simplify"):
                 issues.append("authoritative review requires a private LTC or simplify gate")
             if issues:
                 verdict, reason = "NEEDS_MANUAL_REVIEW", "; ".join(issues)
@@ -5751,7 +5764,12 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 violations.append(f"{label}: match binaries differ from bench")
             if args.bench_ab_report and str(mr.get("rule") or DEFAULT_RULE).strip().lower() != str(ab.get("rule") or DEFAULT_RULE).strip().lower():
                 violations.append(f"{label}: match rule differs from bench-ab")
-            preset = "simplify" if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify" else label.lower()
+            if label == "LTC" and not args.stc_report and mr.get("preset") == "simplify":
+                preset = "simplify"
+            elif label == "LTC" and mr.get("preset") == "vltc":
+                preset = "vltc"
+            else:
+                preset = label.lower()
             mr_rule: str | None = None
             expected_book: Path | None = None
             try:

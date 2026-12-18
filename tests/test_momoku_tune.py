@@ -138,10 +138,18 @@ class TestMomokuTune(unittest.TestCase):
     def test_default_gate_presets_contract(self):
         stc = mt.PRESETS["stc"]
         ltc = mt.PRESETS["ltc"]
+        vltc = mt.PRESETS["vltc"]
         simplify = mt.PRESETS["simplify"]
-        self.assertEqual((stc["elo0"], stc["elo1"], stc["max_pairs"]), (0.0, 8.0, 10000))
-        self.assertEqual((ltc["elo0"], ltc["elo1"], ltc["max_pairs"]), (0.0, 8.0, 8000))
-        self.assertEqual((simplify["elo0"], simplify["elo1"], simplify["max_pairs"]), (-8.0, 2.0, 8000))
+        self.assertEqual((stc["tc"], stc["elo0"], stc["elo1"], stc["max_pairs"]), ("20+0.2", 0.0, 4.0, 20000))
+        self.assertEqual((ltc["tc"], ltc["elo0"], ltc["elo1"], ltc["max_pairs"]), ("60+0.6", 0.0, 4.0, 16000))
+        self.assertEqual((vltc["tc"], vltc["elo0"], vltc["elo1"], vltc["max_pairs"]), ("180+1.8", 0.0, 4.0, 12000))
+        self.assertEqual((simplify["tc"], simplify["elo0"], simplify["elo1"], simplify["max_pairs"]), ("60+0.6", -4.0, 2.0, 16000))
+        self.assertEqual(mt.REFERENCE_NPS, {"nnue": 450_000, "classical": 1_280_000})
+        for rule in ("freestyle", "standard", "renju"):
+            self.assertEqual(
+                mt.default_openings_for_rule("vltc", rule),
+                mt.default_openings_for_rule("ltc", rule),
+            )
 
     def test_frozen_opening_books_valid_and_d4_disjoint(self):
         book_specs = [
@@ -1714,8 +1722,8 @@ class TestMomokuTune(unittest.TestCase):
             "preset": "stc",
             "rule": "freestyle",
             "mode": "clock",
-            "elo0": 0.0,
-            "elo1": 8.0,
+            "elo0": mt.PRESETS["stc"]["elo0"],
+            "elo1": mt.PRESETS["stc"]["elo1"],
             "alpha": 0.05,
             "beta": 0.05,
             "seed": 20260401,
@@ -1723,8 +1731,8 @@ class TestMomokuTune(unittest.TestCase):
             "planned_pairs": 256,
             "workers": 1,
             "hash_mb": 64,
-            "tc": "10+0.1",
-            "tc_ms": [10000, 100],
+            "tc": mt.PRESETS["stc"]["tc"],
+            "tc_ms": list(mt.parse_tc(mt.PRESETS["stc"]["tc"])),
             "tc_scale": 1.0,
             "reference_nps": mt.REFERENCE_NPS["classical"],
             "nps_probe": {"median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 1, "rule": "freestyle"},

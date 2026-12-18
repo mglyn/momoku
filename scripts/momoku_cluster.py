@@ -2118,7 +2118,7 @@ class ClusterStore:
         )
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
-        openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "simplify") else "stc"))
+        openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
         max_pairs = len(scheduled)

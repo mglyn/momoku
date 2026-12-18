@@ -130,7 +130,7 @@ class MatchIntegrityTests(unittest.TestCase):
     def test_gate_checks_measured_clock_and_equal_resources(self):
         preset = mt.PRESETS["stc"]
         opts = {"Threads": 1, "Hash": 32}
-        report = {**preset, "preset": "stc", "mode": "clock", "tc_ms": [10000, 100], "workers": 4, "hash_mb": 32,
+        report = {**preset, "preset": "stc", "mode": "clock", "tc_ms": list(mt.parse_tc(preset["tc"])), "workers": 4, "hash_mb": 32,
                   "openings_sha256": mt.sha256_file(preset["openings"]), "base_options": opts, "cand_options": opts,
                   "reference_nps": mt.REFERENCE_NPS["classical"],
                   "nps_probe": {"median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 4}}
@@ -861,7 +861,7 @@ class MatchIntegrityTests(unittest.TestCase):
             **preset,
             "preset": "stc",
             "mode": "clock",
-            "tc_ms": [10000, 100],
+            "tc_ms": list(mt.parse_tc(preset["tc"])),
             "workers": 4,
             "hash_mb": 32,
             "openings_sha256": mt.sha256_file(preset["openings"]),
@@ -1293,8 +1293,8 @@ class MatchIntegrityTests(unittest.TestCase):
             "preset": "stc",
             "rule": "standard",
             "mode": "clock",
-            "tc": "10+0.1",
-            "tc_ms": [10000.0, 100.0],
+            "tc": mt.PRESETS["stc"]["tc"],
+            "tc_ms": list(mt.parse_tc(mt.PRESETS["stc"]["tc"])),
             "reference_nps": mt.REFERENCE_NPS["classical"],
             "nps_probe": {"rule": "standard", "median_nps": mt.REFERENCE_NPS["classical"], "concurrency": 4, "depth": 16},
             "min_pairs": 12,
@@ -1580,7 +1580,9 @@ class MatchIntegrityTests(unittest.TestCase):
                 losses += cl
             games_file = out_d / "games.jsonl"
             games_file.write_text("".join(pair_lines), encoding="utf-8")
-            sprt_obj = mt.compute_pentanomial_sprt(pent, wins, draws, losses, 0.0, 8.0, 0.05, 0.05)
+            p_elo0 = mt.PRESETS[preset_name]["elo0"]
+            p_elo1 = mt.PRESETS[preset_name]["elo1"]
+            sprt_obj = mt.compute_pentanomial_sprt(pent, wins, draws, losses, p_elo0, p_elo1, 0.05, 0.05)
             sprt_dict = mt.dataclasses.asdict(sprt_obj)
             sprt_dict["status"] = (
                 sprt_obj.status if (sprt_obj.status != "running" and sprt_obj.pairs >= min_pairs) else "INCONCLUSIVE"
@@ -1596,8 +1598,8 @@ class MatchIntegrityTests(unittest.TestCase):
                 "preset": preset_name,
                 "rule": rule,
                 "mode": mode,
-                "elo0": 0.0,
-                "elo1": 8.0,
+                "elo0": p_elo0,
+                "elo1": p_elo1,
                 "alpha": 0.05,
                 "beta": 0.05,
                 "seed": seed,
@@ -1640,18 +1642,19 @@ class MatchIntegrityTests(unittest.TestCase):
             (out_d / "report.json").write_text(json.dumps(rep), encoding="utf-8")
             return out_d
 
-        # Compute exact first H1_ACCEPTED crossing for [0, +8] all-WW, and exact H0->H1 reversal sequence.
+        # Compute exact first H1_ACCEPTED crossing for STC/LTC all-WW, and exact H0->H1 reversal sequence.
+        stc_elo0, stc_elo1 = mt.PRESETS["stc"]["elo0"], mt.PRESETS["stc"]["elo1"]
         h1_ww_n = next(
-            n for n in range(17, 400)
-            if mt.compute_pentanomial_sprt([0, 0, 0, 0, n], 2 * n, 0, 0, 0.0, 8.0).status == "H1_ACCEPTED"
+            n for n in range(17, 600)
+            if mt.compute_pentanomial_sprt([0, 0, 0, 0, n], 2 * n, 0, 0, stc_elo0, stc_elo1).status == "H1_ACCEPTED"
         )
         h0_ll_n = next(
-            n for n in range(17, 400)
-            if mt.compute_pentanomial_sprt([n, 0, 0, 0, 0], 0, 0, 2 * n, 0.0, 8.0).status == "H0_REJECTED"
+            n for n in range(17, 600)
+            if mt.compute_pentanomial_sprt([n, 0, 0, 0, 0], 0, 0, 2 * n, stc_elo0, stc_elo1).status == "H0_REJECTED"
         )
         h0_then_h1_ww = next(
-            m for m in range(1, 1000)
-            if mt.compute_pentanomial_sprt([h0_ll_n, 0, 0, 0, m], 2 * m, 0, 2 * h0_ll_n, 0.0, 8.0).status == "H1_ACCEPTED"
+            m for m in range(1, 2000)
+            if mt.compute_pentanomial_sprt([h0_ll_n, 0, 0, 0, m], 2 * m, 0, 2 * h0_ll_n, stc_elo0, stc_elo1).status == "H1_ACCEPTED"
         )
         h0_h1_seq = ([0] * h0_ll_n) + ([4] * h0_then_h1_ww)
 
