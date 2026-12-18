@@ -7,9 +7,74 @@
   const BOARD_SIZE = 15;
   const MATE_THRESHOLD = 30000;
   const VALUE_MATE = 32000;
-  const WEIGHT_URL = "./weights/mix9svqfreestyle_bsmix.bin.lz4";
-  const WEIGHT_NAME = "mix9svqfreestyle_bsmix.bin.lz4";
-  const WEIGHT_SHA256 = "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62";
+  const VALID_RULES = new Set(["freestyle", "standard", "renju"]);
+  const RULE_META = {
+    freestyle: {
+      id: "freestyle",
+      label: "无禁手",
+      shortLabel: "无禁手",
+      desc: "黑白五连及以上即胜",
+      dualWeight: false,
+      weights: [
+        {
+          slot: "shared",
+          name: "mix9svqfreestyle_bsmix.bin.lz4",
+          url: "./weights/mix9svqfreestyle_bsmix.bin.lz4",
+          sha256: "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62",
+          idbKey: "active-mix9svq-freestyle",
+          legacyIdbKey: "active-mix9svq",
+          approxMb: "9.6",
+        },
+      ],
+    },
+    standard: {
+      id: "standard",
+      label: "长连不胜",
+      shortLabel: "长连不胜",
+      desc: "黑白恰好五连胜，六连及以上不算胜",
+      dualWeight: false,
+      weights: [
+        {
+          slot: "shared",
+          name: "mix9svqstandard_bs15.bin.lz4",
+          url: "./weights/mix9svqstandard_bs15.bin.lz4",
+          sha256: "84334f5db96f45b3e36ebdde06d2259d878ae1eb347b7cf74574ac908b8d9e7d",
+          idbKey: "active-mix9svq-standard",
+          approxMb: "9.9",
+        },
+      ],
+    },
+    renju: {
+      id: "renju",
+      label: "有禁手",
+      shortLabel: "有禁手",
+      desc: "黑长连/四四/三三禁手，白五连及以上胜",
+      dualWeight: true,
+      weights: [
+        {
+          slot: "black",
+          name: "mix9svqrenju_bs15_black.bin.lz4",
+          url: "./weights/mix9svqrenju_bs15_black.bin.lz4",
+          sha256: "7ab8c974c30da07717ce6a504616a62ac8c981500503f0ced0fadefd3f46c5ec",
+          idbKey: "active-mix9svq-renju-black",
+          approxMb: "9.5",
+        },
+        {
+          slot: "white",
+          name: "mix9svqrenju_bs15_white.bin.lz4",
+          url: "./weights/mix9svqrenju_bs15_white.bin.lz4",
+          sha256: "a31f318518d3b5630489054d9eb013fd5353c553999640c2bcfd8d95e6fe4e4e",
+          idbKey: "active-mix9svq-renju-white",
+          approxMb: "9.4",
+        },
+      ],
+    },
+  };
+  const FORBID_LABELS = {
+    overline: "长连禁手",
+    "double-four": "四四禁手",
+    "double-three": "三三禁手",
+  };
   const ASSET_VERSION = (() => {
     try {
       const src = document.currentScript?.src;
@@ -20,8 +85,17 @@
   })();
   const IDB_NAME = "momoku-calculator-cache";
   const IDB_STORE = "weights";
-  const IDB_KEY = "active-mix9svq";
+  const SHOW_FORBID_KEY = "momoku-show-forbidden";
   const COLS = "ABCDEFGHIJKLMNO";
+
+  function normalizeRule(rule) {
+    const r = String(rule || "").toLowerCase();
+    return VALID_RULES.has(r) ? r : "freestyle";
+  }
+
+  function getRuleMeta(rule = state.rule) {
+    return RULE_META[normalizeRule(rule)] || RULE_META.freestyle;
+  }
 
   const $ = (id) => document.getElementById(id);
   const esc = (t) =>
@@ -161,35 +235,231 @@
     return `${blackCp > 0 ? "黑优 +" : blackCp < 0 ? "白优 " : "均势 "}${blackCp === 0 ? "0" : Math.abs(blackCp)}`;
   }
 
-  /* ---------- Win detection (Freestyle 15x15: 5 or more in a row) ---------- */
-  function detectFiveInARow(moves) {
-    if (moves.length < 9) return null;
-    const grid = Array.from({ length: BOARD_SIZE }, () => new Int8Array(BOARD_SIZE));
+  /* ---------- Rule Engine: Win Detection (Freestyle / Standard / Renju) & Forbidden Moves ---------- */
+  const FIVE_DIRS = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  const EMPTY_FORBID_MAP = new Map();
+
+  function inBounds(x, y) {
+    return x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE;
+  }
+
+  function buildBoardGrid(moves) {
+    const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
     for (let i = 0; i < moves.length; i++) {
       const [x, y] = moves[i];
-      grid[y][x] = i % 2 === 0 ? 1 : 2;
+      grid[y * BOARD_SIZE + x] = i % 2 === 0 ? 1 : 2;
     }
-    const lastIdx = moves.length - 1;
-    const [lx, ly] = moves[lastIdx];
-    const color = lastIdx % 2 === 0 ? 1 : 2;
-    const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
-    for (const [dx, dy] of dirs) {
-      const line = [[lx, ly]];
-      for (const sign of [-1, 1]) {
-        let nx = lx + sign * dx;
-        let ny = ly + sign * dy;
-        while (nx >= 0 && nx < BOARD_SIZE && ny >= 0 && ny < BOARD_SIZE && grid[ny][nx] === color) {
-          line.push([nx, ny]);
-          nx += sign * dx;
-          ny += sign * dy;
+    return grid;
+  }
+
+  function runBounds(grid, x, y, dx, dy, color) {
+    let neg = 0;
+    let nx = x - dx;
+    let ny = y - dy;
+    while (inBounds(nx, ny) && grid[ny * BOARD_SIZE + nx] === color) {
+      neg += 1;
+      nx -= dx;
+      ny -= dy;
+    }
+    let pos = 0;
+    nx = x + dx;
+    ny = y + dy;
+    while (inBounds(nx, ny) && grid[ny * BOARD_SIZE + nx] === color) {
+      pos += 1;
+      nx += dx;
+      ny += dy;
+    }
+    return [neg, pos];
+  }
+
+  // Exact Renju Black forbidden-move classifier matching Momoku C++ (Position::isForbidden):
+  // - Exact-5 overrides all forbidden rules.
+  // - Overline (6+), in-line double-four, and cross-line double-four are forbidden.
+  // - Double-three is verified recursively: a line counts as an open three iff it can extend
+  //   to a legal (non-forbidden) straight open four not preempted by a perpendicular exact-5.
+  // Returns "overline" | "double-four" | "double-three" | null.
+  function getRenjuForbiddenKind(grid, x, y) {
+    if (!inBounds(x, y) || grid[y * BOARD_SIZE + x] !== 0) return null;
+
+    let hasOverline = false;
+    for (let d = 0; d < 4; d++) {
+      const [dx, dy] = FIVE_DIRS[d];
+      const [neg, pos] = runBounds(grid, x, y, dx, dy, 1);
+      const runLen = 1 + neg + pos;
+      if (runLen === 5) return null; // Exact-5 overrides all forbidden rules.
+      if (runLen >= 6) hasOverline = true;
+    }
+    if (hasOverline) return "overline";
+
+    grid[y * BOARD_SIZE + x] = 1;
+    try {
+      let fours = 0;
+      const openThreeCandidates = [];
+
+      for (let d = 0; d < 4; d++) {
+        const [dx, dy] = FIVE_DIRS[d];
+        const f5Offsets = [];
+        for (const sign of [-1, 1]) {
+          for (let step = 1; step <= 4; step++) {
+            const k = sign * step;
+            const px = x + k * dx;
+            const py = y + k * dy;
+            if (!inBounds(px, py)) break;
+            const cell = grid[py * BOARD_SIZE + px];
+            if (cell === 2) break;
+            if (cell === 0) {
+              const [neg, pos] = runBounds(grid, px, py, dx, dy, 1);
+              const lo = k - neg;
+              const hi = k + pos;
+              if (hi - lo + 1 === 5 && lo <= 0 && 0 <= hi) {
+                f5Offsets.push(k);
+              }
+            }
+          }
+        }
+
+        if (f5Offsets.length > 0) {
+          f5Offsets.sort((a, b) => a - b);
+          if (f5Offsets.length >= 2 && (f5Offsets.length >= 3 || f5Offsets[f5Offsets.length - 1] - f5Offsets[0] < 5)) {
+            return "double-four"; // In-line double-four
+          }
+          fours += 1;
+          if (fours >= 2) return "double-four"; // Cross-line double-four
+          continue;
+        }
+
+        const f4Points = [];
+        for (const sign of [-1, 1]) {
+          for (let step = 1; step <= 3; step++) {
+            const k = sign * step;
+            const px = x + k * dx;
+            const py = y + k * dy;
+            if (!inBounds(px, py)) break;
+            const cell = grid[py * BOARD_SIZE + px];
+            if (cell === 2) break;
+            if (cell === 0) {
+              grid[py * BOARD_SIZE + px] = 1;
+              const [neg, pos] = runBounds(grid, x, y, dx, dy, 1);
+              grid[py * BOARD_SIZE + px] = 0;
+              const lo = -neg;
+              const hi = pos;
+              if (hi - lo + 1 === 4 && lo <= k && k <= hi) {
+                const lx = x + (lo - 1) * dx;
+                const ly = y + (lo - 1) * dy;
+                const rx = x + (hi + 1) * dx;
+                const ry = y + (hi + 1) * dy;
+                const lOutX = lx - dx;
+                const lOutY = ly - dy;
+                const rOutX = rx + dx;
+                const rOutY = ry + dy;
+                if (
+                  inBounds(lx, ly) &&
+                  inBounds(rx, ry) &&
+                  grid[ly * BOARD_SIZE + lx] === 0 &&
+                  grid[ry * BOARD_SIZE + rx] === 0 &&
+                  (!inBounds(lOutX, lOutY) || grid[lOutY * BOARD_SIZE + lOutX] !== 1) &&
+                  (!inBounds(rOutX, rOutY) || grid[rOutY * BOARD_SIZE + rOutX] !== 1)
+                ) {
+                  f4Points.push([px, py]);
+                }
+              }
+            }
+          }
+        }
+        if (f4Points.length > 0) {
+          openThreeCandidates.push({ dx, dy, f4Points });
         }
       }
-      if (line.length >= 5) {
-        return { winner: color === 1 ? "black" : "white", line };
+
+      if (openThreeCandidates.length < 2) return null;
+
+      const hasPerpExactFive = (px, py, lineDx, lineDy) => {
+        for (let d = 0; d < 4; d++) {
+          const [odx, ody] = FIVE_DIRS[d];
+          if (odx === lineDx && ody === lineDy) continue;
+          const [neg, pos] = runBounds(grid, px, py, odx, ody, 1);
+          if (1 + neg + pos === 5) return true;
+        }
+        return false;
+      };
+
+      let validThrees = 0;
+      for (const cand of openThreeCandidates) {
+        let ok = false;
+        for (const [px, py] of cand.f4Points) {
+          if (!hasPerpExactFive(px, py, cand.dx, cand.dy) && !getRenjuForbiddenKind(grid, px, py)) {
+            ok = true;
+            break;
+          }
+        }
+        if (ok) {
+          validThrees += 1;
+          if (validThrees >= 2) return "double-three";
+        }
+      }
+      return null;
+    } finally {
+      grid[y * BOARD_SIZE + x] = 0;
+    }
+  }
+
+  let forbidCacheKey = "";
+  let forbidCacheMap = EMPTY_FORBID_MAP;
+
+  function getForbiddenMap(moves, rule = state.rule) {
+    if (rule !== "renju" || moves.length % 2 !== 0) return EMPTY_FORBID_MAP;
+    const blackCount = Math.ceil(moves.length / 2);
+    if (blackCount < 4) return EMPTY_FORBID_MAP;
+    const key = `${rule}|${movesKey(moves)}`;
+    if (key === forbidCacheKey) return forbidCacheMap;
+
+    const grid = buildBoardGrid(moves);
+    const map = new Map();
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        if (grid[y * BOARD_SIZE + x] !== 0) continue;
+        const kind = getRenjuForbiddenKind(grid, x, y);
+        if (kind) map.set(`${x},${y}`, kind);
+      }
+    }
+    forbidCacheKey = key;
+    forbidCacheMap = map;
+    return map;
+  }
+
+  function detectOutcome(moves, rule = state.rule) {
+    const effRule = normalizeRule(rule);
+    if (moves.length >= 9) {
+      const grid = buildBoardGrid(moves);
+      const lastIdx = moves.length - 1;
+      const [lx, ly] = moves[lastIdx];
+      const color = lastIdx % 2 === 0 ? 1 : 2;
+      const exactFive = effRule === "standard" || (effRule === "renju" && color === 1);
+      for (const [dx, dy] of FIVE_DIRS) {
+        const line = [[lx, ly]];
+        for (const sign of [-1, 1]) {
+          let nx = lx + sign * dx;
+          let ny = ly + sign * dy;
+          while (inBounds(nx, ny) && grid[ny * BOARD_SIZE + nx] === color) {
+            line.push([nx, ny]);
+            nx += sign * dx;
+            ny += sign * dy;
+          }
+        }
+        if (exactFive ? line.length === 5 : line.length >= 5) {
+          return { winner: color === 1 ? "black" : "white", line, reason: "five" };
+        }
       }
     }
     if (moves.length >= BOARD_SIZE * BOARD_SIZE) {
-      return { winner: "draw", line: [] };
+      return { winner: "draw", line: [], reason: "draw" };
+    }
+    if (effRule === "renju" && moves.length % 2 === 0 && Math.ceil(moves.length / 2) >= 4) {
+      const emptyCount = BOARD_SIZE * BOARD_SIZE - moves.length;
+      const forbidMap = getForbiddenMap(moves, effRule);
+      if (forbidMap.size >= emptyCount) {
+        return { winner: "white", line: [], reason: "no-legal" };
+      }
     }
     return null;
   }
@@ -212,6 +482,7 @@
     scoresByKey: new Map(), // key("x,y ...") -> black-perspective cp
 
     // Modes & toggles
+    rule: "freestyle",   // 'freestyle' | 'standard' | 'renju'
     mode: "analyze",     // 'analyze' | 'play-black' | 'play-white' | 'ai-vs-ai'
     analyzing: false,
     thinking: false,
@@ -227,6 +498,8 @@
     deviceMemory: null,
     swap1: false,
     swap1ResolvedKey: null, // 1-ply movesKey where Swap1 was already exercised (prevents re-swap loops)
+    showForbidden: true,
+    renjuStaged: { black: null, white: null }, // staged local Renju dual-weight buffers before pair load
     showNumbers: true,
     showCand: true,
     showWinMode: false,
@@ -282,7 +555,7 @@
   }
 
   function isAiTurn(moves) {
-    if (detectFiveInARow(moves)) return false;
+    if (detectOutcome(moves)) return false;
     const blackToMove = moves.length % 2 === 0;
     if (state.mode === "ai-vs-ai") return true;
     if (state.mode === "play-black") return !blackToMove;
@@ -332,7 +605,7 @@
     appendLog(`[RESTART ${workerRestartCount}/${MAX_WORKER_RESTARTS}] ${reason}`);
     showToast(`引擎异常，正在自动重启 (${workerRestartCount}/${MAX_WORKER_RESTARTS})…`);
     createWorker();
-    worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm" });
+    worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
     return true;
   }
 
@@ -417,6 +690,7 @@
       // Sync only user options actually modified before WASM finished initializing so
       // tweaking MultiPV/Swap1 never re-sends Hash and clears startup fallback hints.
       const syncOpts = {};
+      if (normalizeRule(msg.rule) !== state.rule) syncOpts.rule = state.rule;
       if (state.hash !== actualHash) syncOpts.hash = state.hash;
       if (state.multiPV !== 4) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
@@ -432,16 +706,16 @@
       }
 
       appendLog(
-        `Engine ready: ${msg.variant} (${msg.isa}), pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}`
+        `Engine ready: ${msg.variant} (${msg.isa}), rule=${state.rule}, pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}`
       );
       maybeShowPerfHint(msg);
-      initWeightAutoLoad();
+      initWeightAutoLoad(state.rule);
       return;
     }
 
     if (msg.type === "optionsApplied") {
-      if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
       if (typeof msg.hash === "number" && msg.hash >= 0) {
+        if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
         state.hash = msg.hash;
         const hint = msg.hashFallback ? `(内存不足，已回退 ${msg.hash}M)` : "";
         syncHashControls(hint);
@@ -454,23 +728,45 @@
     }
 
     if (msg.type === "weightLoaded") {
+      const msgRule = msg.rule ? normalizeRule(msg.rule) : state.rule;
+      if (msg.stale || msgRule !== state.rule) {
+        if (pendingWeightCache && pendingWeightCache.rule === msgRule) {
+          pendingWeightCache = null;
+        }
+        return;
+      }
       $("weight-prog-wrap").classList.add("hidden");
-      const toCache = pendingWeightCache;
+      const toCache = pendingWeightCache && pendingWeightCache.rule === msgRule ? pendingWeightCache : null;
       pendingWeightCache = null;
+      const meta = getRuleMeta(msgRule);
       if (msg.ok) {
-        if (toCache && toCache.name === msg.name) {
-          idbSet(IDB_KEY, { name: toCache.name, buffer: toCache.buffer, savedAt: Date.now() });
+        if (toCache) {
+          if (toCache.dual && toCache.black && toCache.white) {
+            const [bSpec, wSpec] = meta.weights;
+            idbSet(bSpec.idbKey, { name: toCache.black.name, buffer: toCache.black.buffer, savedAt: Date.now() });
+            idbSet(wSpec.idbKey, { name: toCache.white.name, buffer: toCache.white.buffer, savedAt: Date.now() });
+          } else if (!toCache.dual && toCache.buffer) {
+            const spec = meta.weights[0];
+            idbSet(spec.idbKey, { name: toCache.name, buffer: toCache.buffer, savedAt: Date.now() });
+          }
         }
         state.nnueLoaded = true;
         state.nnueName = msg.name;
+        if (msg.dual) {
+          updateRenjuSlotButtons(msg.blackName, msg.whiteName);
+        }
         $("badge-nnue").className = "status-pill pill-ok";
         $("badge-nnue").innerHTML = `<span class="dot"></span><span>NNUE</span>`;
         const mb = (msg.bytes / (1024 * 1024)).toFixed(2);
-        $("weight-status").innerHTML = `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
-        showToast("Mix9SVQ NNUE 权重加载完成");
+        $("weight-status").innerHTML = msg.dual
+          ? `已加载有禁手双权重：<code class="mono">${esc(msg.blackName || "black")}</code> + <code class="mono">${esc(msg.whiteName || "white")}</code>（共 ${mb} MB，已缓存）`
+          : `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
+        showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
         triggerEngineForPosition();
       } else {
-        if (!toCache) idbDelete(IDB_KEY);
+        if (!toCache) {
+          clearRuleWeightCache(msgRule);
+        }
         if (!state.nnueLoaded) {
           setNnueBadge("pill-err", "权重失败");
         } else {
@@ -484,11 +780,19 @@
     }
 
     if (msg.type === "weightUnloaded") {
+      if (msg.rule && normalizeRule(msg.rule) !== state.rule) return;
       state.nnueLoaded = false;
       state.nnueName = "";
+      if (state.rule === "renju") {
+        state.renjuStaged = { black: null, white: null };
+        updateRenjuSlotButtons();
+      }
       $("badge-nnue").className = "status-pill pill-warn";
       $("badge-nnue").innerHTML = `<span class="dot"></span><span>经典</span>`;
-      $("weight-status").textContent = "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
+      const meta = getRuleMeta(state.rule);
+      $("weight-status").textContent = meta.dualWeight
+        ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
+        : "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
       showToast("已切换为内置经典评估");
       triggerEngineForPosition();
       return;
@@ -679,6 +983,7 @@
 
   let pendingWeightCache = null;
   let activeWeightDownloadCtrl = null;
+  let weightLoadEpoch = 0;
 
   function setNnueBadge(cls, text) {
     const el = $("badge-nnue");
@@ -701,15 +1006,71 @@
     }
   }
 
-  async function sendWeightBuffer(buffer, name, saveToCache = true) {
+  async function clearRuleWeightCache(rule = state.rule) {
+    const meta = getRuleMeta(rule);
+    for (const spec of meta.weights) {
+      await idbDelete(spec.idbKey);
+      if (spec.legacyIdbKey) await idbDelete(spec.legacyIdbKey);
+    }
+  }
+
+  function updateRenjuSlotButtons(loadedBlackName = null, loadedWhiteName = null) {
+    const bBtn = $("btn-pick-weight-black");
+    const wBtn = $("btn-pick-weight-white");
+    if (!bBtn || !wBtn) return;
+    const bName = state.renjuStaged.black?.name || loadedBlackName;
+    const wName = state.renjuStaged.white?.name || loadedWhiteName;
+    bBtn.textContent = bName ? "黑方权重 ✓" : "黑方权重…";
+    wBtn.textContent = wName ? "白方权重 ✓" : "白方权重…";
+    bBtn.title = bName ? `黑方权重：${bName}` : "选择有禁手黑方 Mix9SVQ 权重";
+    wBtn.title = wName ? `白方权重：${wName}` : "选择有禁手白方 Mix9SVQ 权重";
+  }
+
+  async function sendWeightBuffer(buffer, name, rule = state.rule, saveToCache = true) {
     if (!state.engineReady) {
       showToast("引擎正在初始化，请稍候…");
       return false;
     }
-    pendingWeightCache = saveToCache ? { name, buffer: buffer.slice(0) } : null;
+    const targetRule = normalizeRule(rule);
+    if (targetRule !== state.rule) return false;
+    pendingWeightCache = saveToCache ? { rule: targetRule, dual: false, name, buffer: buffer.slice(0) } : null;
     setNnueBadge("pill-info", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化 ${name}…`;
-    worker.postMessage({ type: "loadWeight", name, buffer }, [buffer]);
+    worker.postMessage({ type: "loadWeight", rule: targetRule, name, buffer }, [buffer]);
+    return true;
+  }
+
+  async function sendWeightPairBuffers(blackBuffer, blackName, whiteBuffer, whiteName, rule = state.rule, saveToCache = true) {
+    if (!state.engineReady) {
+      showToast("引擎正在初始化，请稍候…");
+      return false;
+    }
+    const targetRule = normalizeRule(rule);
+    if (targetRule !== state.rule) return false;
+    const pairName = `${blackName} + ${whiteName}`;
+    pendingWeightCache = saveToCache
+      ? {
+          rule: targetRule,
+          dual: true,
+          name: pairName,
+          black: { name: blackName, buffer: blackBuffer.slice(0) },
+          white: { name: whiteName, buffer: whiteBuffer.slice(0) },
+        }
+      : null;
+    setNnueBadge("pill-info", "NNUE 加载中");
+    $("weight-status").textContent = `正在解压并初始化有禁手黑/白双权重…`;
+    worker.postMessage(
+      {
+        type: "loadWeightPair",
+        rule: targetRule,
+        name: pairName,
+        blackName,
+        whiteName,
+        blackBuffer,
+        whiteBuffer,
+      },
+      [blackBuffer, whiteBuffer]
+    );
     return true;
   }
 
@@ -918,22 +1279,38 @@
       .join("");
   }
 
-  function getWeightSources() {
+  function getWeightSources(weightSpec) {
     const sources = [];
-    const mirrorMeta = document.querySelector('meta[name="momoku-weight-mirror"]')?.getAttribute("content")?.trim();
-    if (mirrorMeta && crypto?.subtle?.digest) {
-      try {
-        const parsed = new URL(mirrorMeta, location.href);
-        if (parsed.protocol === "https:" && parsed.origin !== location.origin) {
-          sources.push({ url: parsed.href, verifySha: true });
-        }
-      } catch {}
+    const mirrorBaseMeta = document.querySelector('meta[name="momoku-weight-mirror-base"]')?.getAttribute("content")?.trim();
+    const legacyMirrorMeta = document.querySelector('meta[name="momoku-weight-mirror"]')?.getAttribute("content")?.trim();
+    if (crypto?.subtle?.digest) {
+      let mirrorHref = null;
+      if (mirrorBaseMeta) {
+        try {
+          const base = mirrorBaseMeta.replace(/\/+$/, "");
+          const parsed = new URL(`${base}/${weightSpec.name}`, location.href);
+          if (parsed.protocol === "https:" && parsed.origin !== location.origin) {
+            mirrorHref = parsed.href;
+          }
+        } catch {}
+      } else if (legacyMirrorMeta) {
+        try {
+          const parsedLegacy = new URL(legacyMirrorMeta, location.href);
+          if (parsedLegacy.protocol === "https:" && parsedLegacy.origin !== location.origin) {
+            const dir = parsedLegacy.href.replace(/\/[^/]*$/, "");
+            mirrorHref = `${dir}/${weightSpec.name}`;
+          }
+        } catch {}
+      }
+      if (mirrorHref) {
+        sources.push({ url: mirrorHref, verifySha: Boolean(weightSpec.sha256) });
+      }
     }
-    sources.push({ url: WEIGHT_URL, verifySha: false });
+    sources.push({ url: weightSpec.url, verifySha: false });
     return sources;
   }
 
-  async function downloadWeightFromSource(source, signal, onProgress) {
+  async function downloadWeightFromSource(source, expectedSha256, signal, onProgress) {
     let total = 0;
     let supportsRange = false;
     try {
@@ -965,95 +1342,160 @@
       buf = await downloadWeightSingleStream(source.url, signal, onProgress);
     }
 
-    if (source.verifySha) {
+    if (source.verifySha && expectedSha256) {
       const digest = await sha256Hex(buf);
-      if (digest !== WEIGHT_SHA256) {
+      if (digest !== expectedSha256) {
         throw new Error(`Mirror SHA-256 mismatch (${digest.slice(0, 12)})`);
       }
     }
     return buf;
   }
 
-  async function fetchRemoteWeight() {
+  async function fetchOneSpec(spec, signal, onProgress) {
+    const sources = getWeightSources(spec);
+    let lastErr = null;
+    for (const source of sources) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      try {
+        return await downloadWeightFromSource(source, spec.sha256, signal, onProgress);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        lastErr = err;
+        appendLog(`Weight source failed (${source.url}): ${err}`);
+      }
+    }
+    throw lastErr || new Error(`No weight source succeeded for ${spec.name}`);
+  }
+
+  async function fetchRemoteWeight(targetRule = state.rule) {
     if (!state.engineReady) {
       showToast("引擎正在初始化，请稍候…");
       return false;
     }
+    const rule = normalizeRule(targetRule);
+    const meta = getRuleMeta(rule);
     abortActiveWeightDownload();
+    const myEpoch = ++weightLoadEpoch;
     const ctrl = new AbortController();
     activeWeightDownloadCtrl = ctrl;
 
-    let lastUiUpdate = 0;
-    const onProgress = (loaded, total) => {
-      if (ctrl.signal.aborted) return;
-      const now = performance.now();
-      const finished = total > 0 && loaded >= total;
-      if (!finished && now - lastUiUpdate < 75) return;
-      lastUiUpdate = now;
+    const specs = meta.weights;
+    const totalCount = specs.length;
+    const approxTotalMb = specs.reduce((s, w) => s + Number(w.approxMb || 9.6), 0).toFixed(1);
 
-      if (total > 0) {
-        const pct = Math.min(100, (loaded / total) * 100);
-        const pctInt = Math.floor(pct);
-        $("weight-prog").style.width = `${pct.toFixed(1)}%`;
-        $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pctInt}%)`;
-        setNnueBadge("pill-info", `NNUE ${pctInt}%`);
-      } else {
-        const mb = (loaded / 1048576).toFixed(1);
-        $("weight-status").textContent = `正在下载 Mix9SVQ NNUE… ${mb} MB`;
-        setNnueBadge("pill-info", `NNUE ${mb}M`);
-      }
-    };
-
-    $("weight-status").textContent = "正在连接并下载 Mix9SVQ NNUE 权重 (~9.6 MB)…";
+    $("weight-status").textContent = meta.dualWeight
+      ? `正在连接并下载${meta.label}双权重 (~${approxTotalMb} MB)…`
+      : `正在连接并下载${meta.label} Mix9SVQ 权重 (~${approxTotalMb} MB)…`;
     $("weight-prog-wrap").classList.remove("hidden");
     $("weight-prog").style.width = "0%";
     setNnueBadge("pill-info", "NNUE 0%");
 
-    const sources = getWeightSources();
-    let lastErr = null;
     try {
-      let buf = null;
-      for (const source of sources) {
-        if (ctrl.signal.aborted) return false;
-        try {
-          buf = await downloadWeightFromSource(source, ctrl.signal, onProgress);
-          break;
-        } catch (err) {
-          if (ctrl.signal.aborted) throw err;
-          lastErr = err;
-          appendLog(`Weight source failed (${source.url}): ${err}`);
-          lastUiUpdate = 0;
-        }
-      }
-      if (!buf) throw lastErr || new Error("No weight source succeeded");
+      const downloaded = [];
+      for (let i = 0; i < totalCount; i++) {
+        const spec = specs[i];
+        const partLabel = spec.slot === "black" ? "黑方权重 (1/2)" : spec.slot === "white" ? "白方权重 (2/2)" : `${meta.label}权重`;
+        let lastUiUpdate = 0;
+        const onProgress = (loaded, total) => {
+          if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return;
+          const now = performance.now();
+          const finished = total > 0 && loaded >= total;
+          if (!finished && now - lastUiUpdate < 75) return;
+          lastUiUpdate = now;
 
-      if (ctrl.signal.aborted) return false;
+          if (total > 0) {
+            const fileFrac = Math.min(1, loaded / total);
+            const overallPct = Math.min(100, ((i + fileFrac) / totalCount) * 100);
+            const pctInt = Math.floor(overallPct);
+            $("weight-prog").style.width = `${overallPct.toFixed(1)}%`;
+            $("weight-status").textContent = `正在下载${partLabel}… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pctInt}%)`;
+            setNnueBadge("pill-info", `NNUE ${pctInt}%`);
+          } else {
+            const mb = (loaded / 1048576).toFixed(1);
+            $("weight-status").textContent = `正在下载${partLabel}… ${mb} MB`;
+            setNnueBadge("pill-info", `NNUE ${mb}M`);
+          }
+        };
+        const buf = await fetchOneSpec(spec, ctrl.signal, onProgress);
+        if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+        downloaded.push({ spec, buffer: buf });
+      }
+
       if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
-      return await sendWeightBuffer(buf, WEIGHT_NAME, true);
+      if (myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+
+      if (meta.dualWeight) {
+        state.renjuStaged = { black: null, white: null };
+        return await sendWeightPairBuffers(
+          downloaded[0].buffer,
+          downloaded[0].spec.name,
+          downloaded[1].buffer,
+          downloaded[1].spec.name,
+          rule,
+          true
+        );
+      }
+      return await sendWeightBuffer(downloaded[0].buffer, downloaded[0].spec.name, rule, true);
     } catch (err) {
       if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
-      if (ctrl.signal.aborted) return false;
+      if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
       $("weight-prog-wrap").classList.add("hidden");
       restoreNnueBadge();
       $("weight-status").textContent = state.nnueLoaded
         ? `拉取在线权重失败，继续使用当前 ${state.nnueName}`
+        : meta.dualWeight
+        ? "未检测到在线有禁手权重，当前使用内置经典评估（可拖入或分别导入黑/白 .bin.lz4 权重）"
         : "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
-      appendLog(`Remote weight unavailable: ${err}`);
+      appendLog(`Remote weight unavailable (${rule}): ${err}`);
       return false;
     }
   }
 
-  async function initWeightAutoLoad() {
-    const cached = await idbGet(IDB_KEY);
+  async function initWeightAutoLoad(targetRule = state.rule) {
+    const rule = normalizeRule(targetRule);
+    const meta = getRuleMeta(rule);
+    const myEpoch = ++weightLoadEpoch;
+
+    if (meta.dualWeight) {
+      const [bSpec, wSpec] = meta.weights;
+      const [cachedB, cachedW] = await Promise.all([idbGet(bSpec.idbKey), idbGet(wSpec.idbKey)]);
+      if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
+      if (cachedB?.buffer?.byteLength > 100000 && cachedW?.buffer?.byteLength > 100000) {
+        $("weight-status").textContent = `从本地缓存加载有禁手双权重…`;
+        const dispatched = await sendWeightPairBuffers(
+          cachedB.buffer.slice(0),
+          cachedB.name || bSpec.name,
+          cachedW.buffer.slice(0),
+          cachedW.name || wSpec.name,
+          rule,
+          false
+        );
+        if (!dispatched) triggerEngineForPosition();
+        return;
+      }
+      triggerEngineForPosition();
+      fetchRemoteWeight(rule);
+      return;
+    }
+
+    const spec = meta.weights[0];
+    let cached = await idbGet(spec.idbKey);
+    if (!cached && spec.legacyIdbKey) {
+      cached = await idbGet(spec.legacyIdbKey);
+      if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
+        idbSet(spec.idbKey, cached);
+      }
+    }
+    if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
     if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
-      $("weight-status").textContent = `从本地缓存加载 ${cached.name || WEIGHT_NAME}…`;
-      const dispatched = await sendWeightBuffer(cached.buffer.slice(0), cached.name || WEIGHT_NAME, false);
+      $("weight-status").textContent = `从本地缓存加载 ${cached.name || spec.name}…`;
+      const dispatched = await sendWeightBuffer(cached.buffer.slice(0), cached.name || spec.name, rule, false);
       if (!dispatched) triggerEngineForPosition();
       return;
     }
     // Start classical analysis immediately while downloading NNUE in parallel in the background.
     triggerEngineForPosition();
-    fetchRemoteWeight();
+    fetchRemoteWeight(rule);
   }
 
   function updateWasmBadge() {
@@ -1070,7 +1512,7 @@
     if (!diagEl || !state.engineReady) return;
     const ramText = state.deviceMemory ? `${state.deviceMemory}GB` : "?";
     const verText = ASSET_VERSION ? ` | v=${ASSET_VERSION}` : "";
-    diagEl.textContent = `${state.variant} | ${state.isa} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}${verText}`;
+    diagEl.textContent = `${state.variant} | ${state.isa} | rule=${state.rule} | pthreads=${state.hasPthreads ? "on" : "off"} | hw=${state.hardwareConcurrency || "?"} | threads=${state.threads}/${state.maxThreads} | hash=${state.hash}M | ram=${ramText}${verText}`;
   }
 
   const MOVETIME_MIN_S = 1;
@@ -1279,12 +1721,17 @@
     clearTransientAnalysis();
     const moves = currentMoves();
     const rawMoves = moves.map(([x, y]) => toRawCoord(x, y));
-    const outcome = detectFiveInARow(moves);
+    const outcome = detectOutcome(moves);
 
     if (outcome) {
       state.thinking = false;
       worker.postMessage({ type: "stop", seq: state.seq });
-      $("search-state").textContent = outcome.winner === "draw" ? "满盘和棋" : `${outcome.winner === "black" ? "黑" : "白"}方已五连`;
+      $("search-state").textContent =
+        outcome.winner === "draw"
+          ? "满盘和棋"
+          : outcome.reason === "no-legal"
+          ? "黑方无合法落点"
+          : `${outcome.winner === "black" ? "黑" : "白"}方已五连`;
       renderAll();
       return;
     }
@@ -1327,8 +1774,17 @@
   function playMove(x, y, fromAi = false) {
     stopAutoPlay();
     const cur = currentMoves();
-    if (detectFiveInARow(cur)) return;
+    if (detectOutcome(cur)) return;
     if (cur.some(([mx, my]) => mx === x && my === y)) return;
+    if (state.rule === "renju" && cur.length % 2 === 0) {
+      const forbidKind = getForbiddenMap(cur, "renju").get(`${x},${y}`);
+      if (forbidKind) {
+        if (!fromAi) {
+          showToast(`${FORBID_LABELS[forbidKind] || "禁手"}（${fmtCoord(x, y)}），黑方不可落子`);
+        }
+        return;
+      }
+    }
     if (cur.length === 0) {
       state.swap1ResolvedKey = null;
     }
@@ -1356,7 +1812,7 @@
     }
 
     syncUrlHash();
-    if (fromAi && state.mode === "ai-vs-ai" && !detectFiveInARow(currentMoves())) {
+    if (fromAi && state.mode === "ai-vs-ai" && !detectOutcome(currentMoves())) {
       // Advance seq immediately so no stray message from the finished search can land during the 120ms gap,
       // and drop the previous ply's PV/ghosts before rendering the new ply while holding state.lastAiEval.
       state.seq += 1;
@@ -1417,6 +1873,94 @@
 
   const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   const ICON_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+
+  function updateRuleControls() {
+    const meta = getRuleMeta(state.rule);
+    document.querySelectorAll("#rule-seg button[data-rule]").forEach((btn) => {
+      btn.classList.toggle("on", btn.dataset.rule === state.rule);
+    });
+    const optGroup = $("opt-rule-group");
+    if (optGroup) {
+      optGroup.querySelectorAll("button[data-val]").forEach((btn) => {
+        btn.classList.toggle("on", btn.dataset.val === state.rule);
+      });
+    }
+    const hint = $("rule-hint");
+    if (hint) hint.textContent = `(${meta.desc})`;
+
+    const titleEl = $("weight-group-title");
+    if (titleEl) {
+      titleEl.textContent = meta.dualWeight
+        ? `Mix9SVQ NNUE 权重 · ${meta.label}（黑/白双权重）`
+        : `Mix9SVQ NNUE 权重 · ${meta.label}`;
+    }
+    const pickLabel = $("btn-pick-weight-label");
+    if (pickLabel) {
+      pickLabel.textContent = meta.dualWeight ? "导入双权重" : "本地权重";
+    }
+    const slotsEl = $("renju-weight-slots");
+    if (slotsEl) {
+      slotsEl.classList.toggle("hidden", !meta.dualWeight);
+    }
+    const forbidToggle = $("opt-show-forbid");
+    if (forbidToggle) {
+      forbidToggle.setAttribute("aria-checked", String(state.showForbidden));
+    }
+    updateRenjuSlotButtons();
+  }
+
+  function setRule(nextRule, silent = false) {
+    const normalized = normalizeRule(nextRule);
+    if (normalized === state.rule) return;
+
+    stopAutoPlay();
+    clearTimeout(state.aiNextTimer);
+    abortActiveWeightDownload();
+    weightLoadEpoch += 1;
+
+    const hadMoves = activeLine().length > 0;
+    state.rule = normalized;
+    state.renjuStaged = { black: null, white: null };
+    state.nnueLoaded = false;
+    state.nnueName = "";
+    pendingWeightCache = null;
+    forbidCacheKey = "";
+    forbidCacheMap = EMPTY_FORBID_MAP;
+
+    if (hadMoves) {
+      state.mainMoves = [];
+      state.branchMoves = null;
+      state.branchOrigin = 0;
+      state.ply = 0;
+      state.swap1ResolvedKey = null;
+      state.scoresByKey.clear();
+      state.lastAiEval = null;
+    }
+
+    $("weight-prog-wrap").classList.add("hidden");
+    restoreNnueBadge();
+    updateRuleControls();
+    updateDiagRuntime();
+    syncUrlHash();
+
+    const meta = getRuleMeta(normalized);
+    if (!silent) {
+      showToast(hadMoves ? `已切换为${meta.label}并开启新对局` : `已切换为${meta.label}（${meta.desc}）`);
+    }
+
+    if (state.engineReady) {
+      clearTransientAnalysis();
+      renderAll();
+      worker.postMessage({ type: "options", seq: ++state.seq, options: { rule: normalized } });
+      if (hadMoves) {
+        worker.postMessage({ type: "newGame", seq: ++state.seq });
+      }
+      initWeightAutoLoad(normalized);
+    } else {
+      clearTransientAnalysis();
+      renderAll();
+    }
+  }
 
   function setMode(mode, startAnalyzing = false) {
     state.mode = mode;
@@ -1637,7 +2181,8 @@
 
   function renderBoard() {
     const moves = currentMoves();
-    const outcome = detectFiveInARow(moves);
+    const outcome = detectOutcome(moves);
+    const forbiddenMap = !outcome ? getForbiddenMap(moves, state.rule) : EMPTY_FORBID_MAP;
     const stoneAt = new Map();
     moves.forEach(([x, y], i) => stoneAt.set(`${x},${y}`, i));
 
@@ -1763,6 +2308,32 @@
         }
       }
 
+      // 5b. Renju Black forbidden-move markers (red X on empty forbidden intersections)
+      if (state.rule === "renju" && state.showForbidden && forbiddenMap.size > 0) {
+        const arm = cell * 0.21;
+        const ringR = cell * 0.3;
+        const lw = Math.max(1.8, cell * 0.085);
+        for (const k of forbiddenMap.keys()) {
+          if (stoneAt.has(k)) continue;
+          const [fx, fy] = k.split(",").map(Number);
+          const cx = cxOf(fx);
+          const cy = cyOf(fy);
+          ctx.beginPath();
+          ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+          ctx.fillStyle = isLightBoard ? "rgba(220, 38, 38, 0.14)" : "rgba(239, 68, 68, 0.18)";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(cx - arm, cy - arm);
+          ctx.lineTo(cx + arm, cy + arm);
+          ctx.moveTo(cx + arm, cy - arm);
+          ctx.lineTo(cx - arm, cy + arm);
+          ctx.strokeStyle = isLightBoard ? "#dc2626" : "#ef4444";
+          ctx.lineWidth = lw;
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+      }
+
       // 6. Desktop hover preview stone
       const canPlayNow = !outcome && state.mode !== "ai-vs-ai" && !(isAiTurn(moves) && state.thinking);
       let hoverTitle = "15x15 五子棋棋盘";
@@ -1774,6 +2345,10 @@
         if (hIdx != null) {
           hoverTitle = `${label} · 第 ${hIdx + 1} 手 (${hIdx % 2 === 0 ? "黑" : "白"})`;
           canvas.style.cursor = "default";
+        } else if (forbiddenMap.has(hk)) {
+          const reason = FORBID_LABELS[forbiddenMap.get(hk)] || "禁手";
+          hoverTitle = `${label} · ${reason}（黑方不可落子）`;
+          canvas.style.cursor = "not-allowed";
         } else {
           const hCand = candMap.get(hk);
           hoverTitle = hCand
@@ -1967,6 +2542,8 @@
       winEl.innerHTML =
         outcome.winner === "draw"
           ? "<b>满盘和棋</b>（225 手无五连）"
+          : outcome.reason === "no-legal"
+          ? `<b>白方获胜！</b>（黑方无合法落点，共 ${moves.length} 手）`
           : `<b>${outcome.winner === "black" ? "黑方" : "白方"}五连获胜！</b>（共 ${moves.length} 手）`;
     } else {
       winEl.classList.add("hidden");
@@ -2317,28 +2894,44 @@
   /* ---------- URL hash & import/export ---------- */
   function syncUrlHash() {
     const moves = currentMoves();
-    if (!moves.length) {
+    const parts = [];
+    if (state.rule !== "freestyle") {
+      parts.push(`r=${state.rule}`);
+    }
+    if (moves.length) {
+      parts.push(`m=${moves.map(([x, y]) => `${x},${y}`).join("_")}`);
+    }
+    if (!parts.length) {
       history.replaceState(null, "", location.pathname + location.search);
     } else {
-      const encoded = moves.map(([x, y]) => `${x},${y}`).join("_");
-      history.replaceState(null, "", `#m=${encoded}`);
+      history.replaceState(null, "", `#${parts.join("&")}`);
     }
   }
 
   function loadFromUrlHash() {
     const h = new URLSearchParams(location.hash.slice(1));
+    const rawRule = h.get("r");
+    if (rawRule && VALID_RULES.has(rawRule.toLowerCase())) {
+      state.rule = normalizeRule(rawRule);
+    }
     const raw = h.get("m");
     if (!raw) return;
     const tokens = raw.split(/[_\s]+/).filter(Boolean);
     const seen = new Set();
     const parsed = [];
+    const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
     for (const tok of tokens) {
       const xy = parseCoordToken(tok);
       if (!xy) break;
       const k = `${xy[0]},${xy[1]}`;
       if (seen.has(k)) break;
+      if (state.rule === "renju" && parsed.length % 2 === 0 && getRenjuForbiddenKind(grid, xy[0], xy[1])) {
+        break;
+      }
       seen.add(k);
+      grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
       parsed.push(xy);
+      if (detectOutcome(parsed, state.rule)) break;
     }
     if (parsed.length) {
       state.mainMoves = parsed;
@@ -2354,6 +2947,7 @@
       .filter(Boolean);
     const seen = new Set();
     const parsed = [];
+    const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
     for (const tok of tokens) {
       // Strip optional move number prefixes like "1." or "12)"
       const cleaned = tok.replace(/^\d+[.)]/, "");
@@ -2368,7 +2962,15 @@
         showToast(`存在重复落子：${tok}`);
         return;
       }
+      if (state.rule === "renju" && parsed.length % 2 === 0) {
+        const forbidKind = getRenjuForbiddenKind(grid, xy[0], xy[1]);
+        if (forbidKind) {
+          showToast(`第 ${parsed.length + 1} 手 ${fmtCoord(xy[0], xy[1])} 为${FORBID_LABELS[forbidKind]}，无法按有禁手规则导入`);
+          return;
+        }
+      }
       seen.add(k);
+      grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
       parsed.push(xy);
     }
     state.mainMoves = parsed;
@@ -2566,6 +3168,10 @@
       btn.onclick = () => setMode(btn.dataset.mode);
     });
 
+    document.querySelectorAll("#rule-seg button[data-rule]").forEach((btn) => {
+      btn.onclick = () => setRule(btn.dataset.rule);
+    });
+
     $("btn-toggle-analyze").onclick = () => {
       if (state.mode !== "analyze") {
         setMode("analyze", true);
@@ -2602,6 +3208,13 @@
           const valBtn = e.target.closest("button[data-val]");
           if (valBtn && !valBtn.disabled) {
             setMovetimeMs(Number(valBtn.dataset.val));
+          }
+          return;
+        }
+        if (opt === "rule") {
+          const valBtn = e.target.closest("button[data-val]");
+          if (valBtn && !valBtn.disabled) {
+            setRule(valBtn.dataset.val);
           }
           return;
         }
@@ -2648,18 +3261,107 @@
       }
     };
 
-    // Weight file picker & drag-drop
-    const handleWeightFile = async (file) => {
+    const optShowForbid = $("opt-show-forbid");
+    if (optShowForbid) {
+      optShowForbid.onclick = () => {
+        state.showForbidden = !state.showForbidden;
+        optShowForbid.setAttribute("aria-checked", String(state.showForbidden));
+        try {
+          localStorage.setItem(SHOW_FORBID_KEY, state.showForbidden ? "1" : "0");
+        } catch {}
+        renderBoard();
+      };
+    }
+
+    // Weight file picker & drag-drop (supports single weight & Renju Black/White dual weights)
+    const inferRenjuSlot = (name) => {
+      const lower = String(name || "").toLowerCase();
+      const hasB = /black|黑/.test(lower);
+      const hasW = /white|白/.test(lower);
+      if (hasB && !hasW) return "black";
+      if (hasW && !hasB) return "white";
+      return null;
+    };
+
+    const handleRenjuSlotFile = async (file, slot) => {
       if (!file) return;
+      const meta = getRuleMeta("renju");
+      const [bSpec, wSpec] = meta.weights;
+      const buf = await file.arrayBuffer();
+      state.renjuStaged[slot] = { name: file.name, buffer: buf };
+
+      const otherSlot = slot === "black" ? "white" : "black";
+      let other = state.renjuStaged[otherSlot];
+      if (!other) {
+        const cachedOther = await idbGet(otherSlot === "black" ? bSpec.idbKey : wSpec.idbKey);
+        if (cachedOther?.buffer?.byteLength > 100000) {
+          other = { name: cachedOther.name || (otherSlot === "black" ? bSpec.name : wSpec.name), buffer: cachedOther.buffer.slice(0) };
+        }
+      }
+      updateRenjuSlotButtons();
+
+      if (other) {
+        const black = slot === "black" ? state.renjuStaged.black : other;
+        const white = slot === "white" ? state.renjuStaged.white : other;
+        state.renjuStaged = { black: null, white: null };
+        await sendWeightPairBuffers(black.buffer.slice(0), black.name, white.buffer.slice(0), white.name, "renju", true);
+      } else {
+        const needText = otherSlot === "black" ? "黑方" : "白方";
+        $("weight-status").innerHTML = `已选择${slot === "black" ? "黑方" : "白方"}权重 <code class="mono">${esc(file.name)}</code>，请继续选择${needText}权重`;
+        showToast(`已暂存${slot === "black" ? "黑方" : "白方"}权重，请继续导入${needText}权重`);
+      }
+    };
+
+    const handleWeightFiles = async (fileList, forcedSlot = null) => {
+      const files = Array.from(fileList || []).filter(Boolean);
+      if (!files.length) return;
       if (!state.engineReady) {
         showToast("引擎正在初始化，请稍候…");
         return;
       }
       abortActiveWeightDownload();
+      weightLoadEpoch += 1;
       $("weight-prog-wrap").classList.add("hidden");
-      const buf = await file.arrayBuffer();
-      await sendWeightBuffer(buf, file.name, true);
+
+      if (state.rule !== "renju") {
+        const file = files[0];
+        const buf = await file.arrayBuffer();
+        await sendWeightBuffer(buf, file.name, state.rule, true);
+        return;
+      }
+
+      if (forcedSlot === "black" || forcedSlot === "white") {
+        await handleRenjuSlotFile(files[0], forcedSlot);
+        return;
+      }
+
+      if (files.length >= 2) {
+        let blackFile = null;
+        let whiteFile = null;
+        for (const f of files) {
+          const s = inferRenjuSlot(f.name);
+          if (s === "black" && !blackFile) blackFile = f;
+          else if (s === "white" && !whiteFile) whiteFile = f;
+        }
+        if (!blackFile || !whiteFile) {
+          showToast("无法根据文件名识别黑/白权重，请分别点击「黑方权重」「白方权重」导入");
+          return;
+        }
+        const [bBuf, wBuf] = await Promise.all([blackFile.arrayBuffer(), whiteFile.arrayBuffer()]);
+        state.renjuStaged = { black: null, white: null };
+        await sendWeightPairBuffers(bBuf, blackFile.name, wBuf, whiteFile.name, "renju", true);
+        return;
+      }
+
+      const single = files[0];
+      const guessed = inferRenjuSlot(single.name);
+      if (guessed) {
+        await handleRenjuSlotFile(single, guessed);
+      } else {
+        showToast("有禁手需黑/白两份权重，请一次选择两份或分别点击「黑方权重」「白方权重」导入");
+      }
     };
+
     $("btn-pick-weight").onclick = () => {
       if (!state.engineReady) {
         showToast("引擎正在初始化，请稍候…");
@@ -2668,29 +3370,53 @@
       $("weight-file").click();
     };
     $("weight-file").onchange = (e) => {
-      const f = e.target.files?.[0];
-      if (f) handleWeightFile(f);
+      if (e.target.files?.length) handleWeightFiles(e.target.files);
       e.target.value = "";
     };
+    const btnPickBlack = $("btn-pick-weight-black");
+    const btnPickWhite = $("btn-pick-weight-white");
+    const fileBlack = $("weight-file-black");
+    const fileWhite = $("weight-file-white");
+    if (btnPickBlack && fileBlack) {
+      btnPickBlack.onclick = () => {
+        if (!state.engineReady) { showToast("引擎正在初始化，请稍候…"); return; }
+        fileBlack.click();
+      };
+      fileBlack.onchange = (e) => {
+        if (e.target.files?.length) handleWeightFiles(e.target.files, "black");
+        e.target.value = "";
+      };
+    }
+    if (btnPickWhite && fileWhite) {
+      btnPickWhite.onclick = () => {
+        if (!state.engineReady) { showToast("引擎正在初始化，请稍候…"); return; }
+        fileWhite.click();
+      };
+      fileWhite.onchange = (e) => {
+        if (e.target.files?.length) handleWeightFiles(e.target.files, "white");
+        e.target.value = "";
+      };
+    }
     const dz = $("weight-dropzone");
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
     dz.addEventListener("drop", (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
-      const f = e.dataTransfer?.files?.[0];
-      if (f) handleWeightFile(f);
+      if (e.dataTransfer?.files?.length) handleWeightFiles(e.dataTransfer.files);
     });
-    $("btn-reload-remote").onclick = () => fetchRemoteWeight();
+    $("btn-reload-remote").onclick = () => fetchRemoteWeight(state.rule);
     $("btn-clear-weight").onclick = async () => {
       if (!state.engineReady) {
         showToast("引擎正在初始化，请稍候…");
         return;
       }
       abortActiveWeightDownload();
+      weightLoadEpoch += 1;
       $("weight-prog-wrap").classList.add("hidden");
       pendingWeightCache = null;
-      await idbDelete(IDB_KEY);
+      state.renjuStaged = { black: null, white: null };
+      await clearRuleWeightCache(state.rule);
       worker.postMessage({ type: "unloadWeight", seq: ++state.seq });
     };
 
@@ -2827,14 +3553,18 @@
   }
 
   /* ---------- Bootstrap ---------- */
+  try {
+    if (localStorage.getItem(SHOW_FORBID_KEY) === "0") state.showForbidden = false;
+  } catch {}
   initTheme();
   buildBoardChrome();
   loadFromUrlHash();
   bindEvents();
+  updateRuleControls();
   renderMovetimeControls();
   updateAnalyzeButton();
   renderAll();
 
   createWorker();
-  worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm" });
+  worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
 })();

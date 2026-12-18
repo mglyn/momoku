@@ -65,20 +65,29 @@ jobs:
 
           ls -lh build/wasm/*/wasm/*
 
-      - name: Fetch optional NNUE weight from nnue-weights release (for Pages same-origin serving)
+      - name: Fetch optional NNUE weights from nnue-weights release (for Pages same-origin serving)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p _site/weights
-          if gh release download nnue-weights \
-              -R "${{ github.repository }}" \
-              -p "mix9svqfreestyle_bsmix.bin.lz4" \
-              -D _site/weights 2>/dev/null; then
-            echo "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62  _site/weights/mix9svqfreestyle_bsmix.bin.lz4" | sha256sum -c -
-            echo "WEIGHT_PATH=_site/weights/mix9svqfreestyle_bsmix.bin.lz4" >> "$GITHUB_ENV"
-            echo "Bundled verified Mix9SVQ NNUE weight for GitHub Pages."
-          else
-            echo "::notice::Release 'nnue-weights' not found; deploying classical-default site (users can drag-drop local .bin.lz4 weights)."
+          fetch_weight() {
+            local file="$1" sha="$2" env_var="$3"
+            if gh release download nnue-weights \
+                -R "${{ github.repository }}" \
+                -p "$file" \
+                -D _site/weights 2>/dev/null; then
+              echo "${sha}  _site/weights/${file}" | sha256sum -c -
+              echo "${env_var}=_site/weights/${file}" >> "$GITHUB_ENV"
+              echo "Bundled verified Mix9SVQ weight: ${file}"
+            else
+              echo "::notice::Weight '${file}' not found in release 'nnue-weights'; skipping."
+            fi
+          }
+          fetch_weight "mix9svqfreestyle_bsmix.bin.lz4"   "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62" "WEIGHT_FREESTYLE"
+          fetch_weight "mix9svqstandard_bs15.bin.lz4"     "84334f5db96f45b3e36ebdde06d2259d878ae1eb347b7cf74574ac908b8d9e7d" "WEIGHT_STANDARD"
+          fetch_weight "mix9svqrenju_bs15_black.bin.lz4"  "7ab8c974c30da07717ce6a504616a62ac8c981500503f0ced0fadefd3f46c5ec" "WEIGHT_RENJU_BLACK"
+          fetch_weight "mix9svqrenju_bs15_white.bin.lz4"  "a31f318518d3b5630489054d9eb013fd5353c553999640c2bcfd8d95e6fe4e4e" "WEIGHT_RENJU_WHITE"
+          if [ -z "$(ls -A _site/weights)" ]; then
             rmdir _site/weights
           fi
 
@@ -86,15 +95,21 @@ jobs:
         run: |
           node build/wasm/single-relaxed-simd128/wasm/momoku_nnue_simd_tests.js
           node build/wasm/single-simd128/wasm/momoku_nnue_simd_tests.js
-          WEIGHT_ARG=""
-          if [ -n "${WEIGHT_PATH:-}" ] && [ -f "$WEIGHT_PATH" ]; then
-            WEIGHT_ARG="--weight $WEIGHT_PATH"
+          WEIGHT_ARGS=()
+          if [ -n "${WEIGHT_FREESTYLE:-}" ] && [ -f "$WEIGHT_FREESTYLE" ]; then
+            WEIGHT_ARGS+=(--weight "$WEIGHT_FREESTYLE")
           fi
-          node web/smoke_test.mjs build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.js $WEIGHT_ARG
-          node web/smoke_test.mjs build/wasm/multi-simd128/wasm/momoku-multi-simd128.js $WEIGHT_ARG
-          node web/smoke_test.mjs build/wasm/single-relaxed-simd128/wasm/momoku-single-relaxed-simd128.js $WEIGHT_ARG
-          node web/smoke_test.mjs build/wasm/single-simd128/wasm/momoku-single-simd128.js $WEIGHT_ARG
-          node web/smoke_test.mjs build/wasm/single-scalar/wasm/momoku-single.js $WEIGHT_ARG
+          if [ -n "${WEIGHT_STANDARD:-}" ] && [ -f "$WEIGHT_STANDARD" ]; then
+            WEIGHT_ARGS+=(--standard-weight "$WEIGHT_STANDARD")
+          fi
+          if [ -n "${WEIGHT_RENJU_BLACK:-}" ] && [ -f "$WEIGHT_RENJU_BLACK" ] && [ -n "${WEIGHT_RENJU_WHITE:-}" ] && [ -f "$WEIGHT_RENJU_WHITE" ]; then
+            WEIGHT_ARGS+=(--renju-black "$WEIGHT_RENJU_BLACK" --renju-white "$WEIGHT_RENJU_WHITE")
+          fi
+          node web/smoke_test.mjs build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.js "${WEIGHT_ARGS[@]}"
+          node web/smoke_test.mjs build/wasm/multi-simd128/wasm/momoku-multi-simd128.js "${WEIGHT_ARGS[@]}"
+          node web/smoke_test.mjs build/wasm/single-relaxed-simd128/wasm/momoku-single-relaxed-simd128.js "${WEIGHT_ARGS[@]}"
+          node web/smoke_test.mjs build/wasm/single-simd128/wasm/momoku-single-simd128.js "${WEIGHT_ARGS[@]}"
+          node web/smoke_test.mjs build/wasm/single-scalar/wasm/momoku-single.js "${WEIGHT_ARGS[@]}"
 
       - name: Assemble static site bundle (cache-busted assets + Cloudflare _headers)
         if: github.event_name != 'pull_request'
@@ -122,7 +137,7 @@ jobs:
               assert old in html, f"Expected {old} in index.html"
               html = html.replace(old, new, 1)
           if cf_url:
-              meta = f'  <meta name="momoku-weight-mirror" content="{cf_url}/weights/mix9svqfreestyle_bsmix.bin.lz4">\n'
+              meta = f'  <meta name="momoku-weight-mirror-base" content="{cf_url}/weights">\n'
               html = html.replace("</head>", meta + "</head>", 1)
           idx.write_text(html, encoding="utf-8")
           print(f"Stamped cache-busting ?v={ver}; weight mirror={'enabled' if cf_url else 'none'}")

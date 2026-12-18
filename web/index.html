@@ -152,6 +152,13 @@
         <button type="button" data-mode="play-white">执白对弈</button>
         <button type="button" data-mode="ai-vs-ai">AI 互搏</button>
       </div>
+
+      <!-- Rule Segmented Control -->
+      <div class="ios-seg rule-seg" id="rule-seg" role="tablist" aria-label="对局规则">
+        <button type="button" class="on" data-rule="freestyle" title="无禁手 (Freestyle)：黑白五连及以上即胜">无禁手</button>
+        <button type="button" data-rule="standard" title="长连不胜 (Standard)：黑白恰好五连胜，长连不胜">长连不胜</button>
+        <button type="button" data-rule="renju" title="有禁手 (Renju)：黑有长连/四四/三三禁手，白五连及以上胜">有禁手</button>
+      </div>
     </div>
   </section>
 
@@ -281,6 +288,15 @@
       <div class="group-title">引擎参数</div>
 
       <div class="setting-row">
+        <span class="setting-label">对局规则 <small id="rule-hint" class="muted">(无禁手)</small></span>
+        <div class="pill-group" id="opt-rule-group" data-opt="rule">
+          <button type="button" data-val="freestyle" class="on">无禁手</button>
+          <button type="button" data-val="standard">长连不胜</button>
+          <button type="button" data-val="renju">有禁手</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
         <span class="setting-label">候选数量 (Multi-PV)</span>
         <div class="pill-group" data-opt="multipv">
           <button type="button" data-val="1">1</button>
@@ -339,6 +355,11 @@
         <button id="opt-swap1" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="启用 Swap1 一手交换"></button>
       </div>
 
+      <div class="setting-row row-inline">
+        <span class="setting-label">显示禁手标记（有禁手）</span>
+        <button id="opt-show-forbid" class="ios-switch" type="button" role="switch" aria-checked="true" aria-label="在有禁手规则下显示黑方禁手标记"></button>
+      </div>
+
       <div class="setting-row">
         <span class="setting-label">界面主题</span>
         <div class="pill-group" id="opt-theme-group" data-opt="theme">
@@ -350,15 +371,17 @@
 
     <!-- Group 2: NNUE Weights -->
     <div class="sheet-group">
-      <div class="group-title">Mix9SVQ NNUE 权重</div>
+      <div id="weight-group-title" class="group-title">Mix9SVQ NNUE 权重</div>
       <div id="weight-dropzone" class="dropzone">
         <div id="weight-status" class="weight-status">正在检查本地缓存与在线权重…</div>
         <div id="weight-prog-wrap" class="prog hidden"><i id="weight-prog"></i></div>
-        <input id="weight-file" type="file" accept=".lz4,.bin" class="hidden">
+        <input id="weight-file" type="file" accept=".lz4,.bin" multiple class="hidden">
+        <input id="weight-file-black" type="file" accept=".lz4,.bin" class="hidden">
+        <input id="weight-file-white" type="file" accept=".lz4,.bin" class="hidden">
         <div class="weight-btn-row">
           <button id="btn-pick-weight" class="ios-tile tile-compact tile-primary" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-            <span>本地权重</span>
+            <span id="btn-pick-weight-label">本地权重</span>
           </button>
           <button id="btn-reload-remote" class="ios-tile tile-compact" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -368,6 +391,10 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
             <span>用经典评估</span>
           </button>
+        </div>
+        <div id="renju-weight-slots" class="renju-weight-slots hidden">
+          <button id="btn-pick-weight-black" class="ios-pill" type="button">黑方权重…</button>
+          <button id="btn-pick-weight-white" class="ios-pill" type="button">白方权重…</button>
         </div>
       </div>
     </div>
