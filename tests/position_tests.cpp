@@ -2235,6 +2235,25 @@ void test_renju_patterns_and_forbidden_moves() {
 				for (int t = 0; t < FTYPE_NUM; ++t)
 					for (int s = 0; s < SIDE_NUM; ++s)
 						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s], "Renju NNUE vs Classical cntT mismatch");
+				check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
+						  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
+					  "Renju NNUE vs Classical masked candidate count mismatch");
+				int expectedMaskedTH4Cand = 0;
+				int expectedMaskedT4H3Cand = 0;
+				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
+					for (int y = 0; y < RULE_BOARD_SIZE; ++y) {
+						const Square sq(x, y);
+						if (pClass[sq] == Empty && pClass.type(P1, sq) == Forbid) {
+							const uint8_t kind = RenjuRule::maskedCandKind(PositionTestAccess::unit_at(pClass, x, y));
+							if (kind == 1)
+								++expectedMaskedTH4Cand;
+							else if (kind == 2)
+								++expectedMaskedT4H3Cand;
+						}
+					}
+				check(pClass.st().cntMaskedTH4Cand == expectedMaskedTH4Cand &&
+						  pClass.st().cntMaskedT4H3Cand == expectedMaskedT4H3Cand,
+					  "Renju incremental masked candidate count mismatch vs brute force");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical key mismatch");
 				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
 					for (int y = 0; y < RULE_BOARD_SIZE; ++y)
@@ -2260,6 +2279,9 @@ void test_renju_patterns_and_forbidden_moves() {
 					for (int s = 0; s < SIDE_NUM; ++s)
 						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s],
 							  "Renju NNUE vs Classical undo cntT mismatch");
+				check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
+						  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
+					  "Renju NNUE vs Classical undo masked candidate count mismatch");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical undo key mismatch");
 				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
 					for (int y = 0; y < RULE_BOARD_SIZE; ++y)

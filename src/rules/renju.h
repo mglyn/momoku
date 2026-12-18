@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace RenjuDetail {
@@ -170,6 +171,15 @@ static_assert(
 						if (actualBlack != expectedBlack)
 							return false;
 
+						// Verify exact bijection for masked TH4 (L_OPEN_FOUR + >=2 F3, no OL/DF4/B4/F5)
+						// and masked T4H3 (L_BLOCK_FOUR + >=2 F3, no OL/DF4/F4/F5) candidates.
+						const bool expectMaskedTH4 = (c5 == 0 && col == 0 && cf4 == 1 && c4 == 1 && c3 >= 2);
+						const bool expectMaskedT4H3 = (c5 == 0 && col == 0 && cf4 == 0 && c4 == 1 && c3 >= 2);
+						if ((bSum == 23u || bSum == 24u) != expectMaskedTH4)
+							return false;
+						if ((bSum == 7u || bSum == 8u) != expectMaskedT4H3)
+							return false;
+
 						int w5 = 0, wh4 = 0, w4 = 0, w3 = 0;
 						for (Eval::LinePattern p : pats) {
 							const FType lt = Eval::lineThreat(p);
@@ -229,6 +239,28 @@ struct RenjuRule {
 		const uint32_t bSum = sum & 0xFFFFu;
 		return {RenjuDetail::RENJU_BLACK_SUM_TO_FTYPE[bSum < 200u ? bSum : 200u],
 				RenjuDetail::RENJU_WHITE_SUM_TO_FTYPE[sum >> 16]};
+	}
+
+	// Returns 1 if `packedLines` is a Renju Black masked-TH4 candidate (1 F4 + >=2 F3),
+	// 2 if it is a masked-T4H3 candidate (1 B4 + >=2 F3), or 0 otherwise.
+	// Only invoked on the cold path when old or new Black FType is Forbid.
+	static inline uint8_t maskedCandKind(uint32_t packedLines) noexcept {
+		const uint32_t sum = RenjuDetail::LINE_PAIR_THREAT_RENJU[packedLines & 0xFFu] +
+							 RenjuDetail::LINE_PAIR_THREAT_RENJU[(packedLines >> 8) & 0xFFu] +
+							 RenjuDetail::LINE_PAIR_THREAT_RENJU[(packedLines >> 16) & 0xFFu] +
+							 RenjuDetail::LINE_PAIR_THREAT_RENJU[packedLines >> 24];
+		const uint32_t bSum = sum & 0xFFFFu;
+		if (bSum == 23u || bSum == 24u)
+			return 1;
+		if (bSum == 7u || bSum == 8u)
+			return 2;
+		return 0;
+	}
+
+	static inline uint8_t maskedCandKind(const Unit& u) noexcept {
+		uint32_t packedLines = 0;
+		std::memcpy(&packedLines, u.line, sizeof(packedLines));
+		return maskedCandKind(packedLines);
 	}
 
 	// Core forbidden-move and masked-threat queries (used by Position).

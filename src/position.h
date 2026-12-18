@@ -95,6 +95,11 @@ struct StateInfo {
 	// Valid only for positions that maintain classical evaluation.
 	int32_t valueP1 = 0;
 	Square T5Square;
+	// Renju-only incremental counts of empty static-Forbid squares that hold
+	// L_OPEN_FOUR + >=2 F3 (masked TH4 candidates) or L_BLOCK_FOUR + >=2 F3
+	// (masked T4H3 candidates). Fits in existing padding (zero size growth).
+	uint8_t cntMaskedTH4Cand = 0;
+	uint8_t cntMaskedT4H3Cand = 0;
 
 	// Not copied when making a move (will be recomputed anyhow)
 	uint8_t restoredNeighbors = 0;
@@ -228,7 +233,7 @@ class Position {
 	bool isForbidden(Square sq) const;
 	// True iff an already-verified empty square `sq` is legal for the current side to move.
 	bool isLegalEmpty(Square sq) const {
-		return rule_ != Rule::Renju || _side_to_move != P1 || !isForbidden(sq);
+		return rule_ != Rule::Renju || _side_to_move != P1 || type(P1, sq) != Forbid || !isForbidden(sq);
 	}
 	// True iff `sq` is an empty legal move for the current side to move under `rule_`.
 	bool isLegalMove(Square sq) const {
@@ -289,10 +294,11 @@ class Position {
 		}
 		return false;
 	}
-	// Number of effective TH4 squares for `side` (fast O(1) unless Renju Black has Forbid squares).
+	// Number of effective TH4 squares for `side` (fast O(1) unless Renju Black has
+	// a static-Forbid square carrying L_OPEN_FOUR + >=2 open threes).
 	int effectiveTH4Count(Piece side) const {
 		const int cnt = _st[_cntMove].cntT[TH4][side];
-		if (rule_ != Rule::Renju || side != P1 || !_st[_cntMove].cntT[Forbid][P1])
+		if (rule_ != Rule::Renju || side != P1 || !_st[_cntMove].cntMaskedTH4Cand)
 			return cnt;
 		return cnt + countRenjuMaskedTH4();
 	}
@@ -301,7 +307,7 @@ class Position {
 	bool hasAnyT4H3Candidate(Piece side) const {
 		if (_st[_cntMove].cntT[T4H3][side])
 			return true;
-		return rule_ == Rule::Renju && side == P1 && _st[_cntMove].cntT[Forbid][P1] > 0 && hasRenjuMaskedT4H3();
+		return rule_ == Rule::Renju && side == P1 && _st[_cntMove].cntMaskedT4H3Cand > 0 && hasRenjuMaskedT4H3();
 	}
 	void make_move(Square sq);
 	void undo();

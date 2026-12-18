@@ -545,17 +545,27 @@ void MovePicker::genMove() {
 	const StateInfo& st = pos.st();
 
 	auto generateFallbackCandidates = [&](bool useNnue) {
+		const bool checkForbid = RenjuRule::hasForbiddenMoves(pos) && st.cntT[Forbid][P1] > 0;
 		if (wideRange) {
-			if (useNnue)
-				forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
-					if (pos.isLegalEmpty(sq))
-						pushUnscoredMove(sq);
-				});
-			else
-				forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
-					if (pos.isLegalEmpty(sq))
+			if (useNnue) {
+				if (checkForbid)
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
+						if (pos.isLegalEmpty(sq))
+							pushUnscoredMove(sq);
+					});
+				else
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) { pushUnscoredMove(sq); });
+			} else {
+				if (checkForbid)
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
+						if (pos.isLegalEmpty(sq))
+							pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+					});
+				else
+					forEachWideCandidateSquare(pos, ttMove, false, [&](Square sq) {
 						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
-				});
+					});
+			}
 			// On a crowded Renju board where every neighborhood candidate is forbidden
 			// for Black, fall back to a full-board scan for any legal non-forbidden move.
 			if (endIdx == curIdx && ttMove == Square::NONE) {
@@ -571,17 +581,25 @@ void MovePicker::genMove() {
 		} else {
 			usedCompactCandidates = true;
 			if (useNnue) {
-				// Hoist `useNnue` outside the candidate loop; `extraScore()` assigns
-				// `moveVals` for every generated square before `popBestMove()` reads it.
-				forEachCandidateSquare(pos, ttMove, [&](Square sq) {
-					if (pos.isLegalEmpty(sq))
-						pushUnscoredMove(sq);
-				});
+				// Hoist `useNnue` and `checkForbid` outside the candidate loop; `extraScore()`
+				// assigns `moveVals` for every generated square before `popBestMove()` reads it.
+				if (checkForbid)
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) {
+						if (pos.isLegalEmpty(sq))
+							pushUnscoredMove(sq);
+					});
+				else
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) { pushUnscoredMove(sq); });
 			} else {
-				forEachCandidateSquare(pos, ttMove, [&](Square sq) {
-					if (pos.isLegalEmpty(sq))
+				if (checkForbid)
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) {
+						if (pos.isLegalEmpty(sq))
+							pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
+					});
+				else
+					forEachCandidateSquare(pos, ttMove, [&](Square sq) {
 						pushMove(sq, clampMoveScore(scorePolicy(pos, us, sq, params)));
-				});
+					});
 			}
 		}
 	};

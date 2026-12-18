@@ -113,6 +113,19 @@ inline void replaceThreats(StateInfo& st, FType oldP1, FType oldP2, FType newP1,
 	}
 }
 
+inline void updateRenjuMaskedCand(StateInfo& st, uint8_t oldKind, uint8_t newKind) noexcept {
+	if (newKind != oldKind) {
+		if (oldKind == 1)
+			st.cntMaskedTH4Cand--;
+		else if (oldKind == 2)
+			st.cntMaskedT4H3Cand--;
+		if (newKind == 1)
+			st.cntMaskedTH4Cand++;
+		else if (newKind == 2)
+			st.cntMaskedT4H3Cand++;
+	}
+}
+
 constexpr uint8_t packTypes(FType p1, FType p2) {
 	return static_cast<uint8_t>(p1 | (p2 << 4));
 }
@@ -540,6 +553,10 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 	if constexpr (MaintainClassicalEval)
 		next.valueP1 = previous.valueP1;
 	next.T5Square = previous.T5Square;
+	if constexpr (R == Rule::Renju) {
+		next.cntMaskedTH4Cand = previous.cntMaskedTH4Cand;
+		next.cntMaskedT4H3Cand = previous.cntMaskedT4H3Cand;
+	}
 	next.key = previous.key ^ Zobrist[_side_to_move][sq];
 	updateRange(next.range, previous.range, sq, _gameSize);
 
@@ -577,8 +594,13 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 		st.valueP1 -= Eval::emptyPointWeight(placedPair[P1].index());
 		st.valueP1 += Eval::emptyPointWeight(placedPair[P2].index());
 	}
-	st.cntT[type(P1, sq)][P1]--;
+	const FType placedP1Type = type(P1, sq);
+	st.cntT[placedP1Type][P1]--;
 	st.cntT[type(P2, sq)][P2]--;
+	if constexpr (R == Rule::Renju) {
+		[[unlikely]] if (placedP1Type == Forbid)
+			updateRenjuMaskedCand(st, RenjuRule::maskedCandKind(units[sq]), 0);
+	}
 
 	int x = sq.abx(), y = sq.aby();
 	uint64_t code[4] = {(y - 2 * d) < 0 ? codeLR[x] << 2 * (2 * d - y) : codeLR[x] >> 2 * (y - 2 * d),
@@ -630,6 +652,9 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 
 				// Only journal neighbors whose line pattern actually changed, shrinking undo().
 				restore[restoreIndex++] = v;
+				const uint8_t oldMaskedKind = (R == Rule::Renju && static_cast<FType>(v.typePair & 0xF) == Forbid)
+												  ? RenjuRule::maskedCandKind(v)
+												  : 0;
 				v.line[Dir] = newLine;
 
 				// COMB_TABLE is direction-order independent: keep the changed direction last
@@ -655,6 +680,11 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 								   newP1.type(), newP2.type());
 					v.typePair = newTypePair;
 				}
+				if constexpr (R == Rule::Renju) {
+					const uint8_t newMaskedKind = (newP1.type() == Forbid) ? RenjuRule::maskedCandKind(v) : 0;
+					[[unlikely]] if (newMaskedKind != oldMaskedKind)
+						updateRenjuMaskedCand(st, oldMaskedKind, newMaskedKind);
+				}
 				if ((_side_to_move == P1 ? newP1.type() : newP2.type()) == T5)
 					st.T5Square = npos;
 			} else {
@@ -679,6 +709,15 @@ template <Rule R, bool MaintainClassicalEval> void Position::make_move_impl(Squa
 				if (newTypePair != oldTypePair)
 					replaceThreats(st, static_cast<FType>(oldTypePair & 0xF), static_cast<FType>(oldTypePair >> 4),
 								   newP1Type, newP2Type);
+				if constexpr (R == Rule::Renju) {
+					const FType oldP1Type = static_cast<FType>(oldTypePair & 0xF);
+					[[unlikely]] if (oldP1Type == Forbid || newP1Type == Forbid) {
+						const uint8_t oldMaskedKind =
+							(oldP1Type == Forbid) ? RenjuRule::maskedCandKind(static_cast<uint32_t>(unit.raw)) : 0;
+						const uint8_t newMaskedKind = (newP1Type == Forbid) ? RenjuRule::maskedCandKind(newLines) : 0;
+						updateRenjuMaskedCand(st, oldMaskedKind, newMaskedKind);
+					}
+				}
 
 				unit.withUpdated(newLines, newTypePair).store(v);
 				if ((_side_to_move == P1 ? newP1Type : newP2Type) == T5)

@@ -152,6 +152,23 @@ template <typename Emit> void collectB3CounterDefences(const Position& pos, Piec
 	}
 }
 
+template <typename Callback> inline void forEachCandColSquare(const Position& pos, Callback&& callback) {
+	const StateInfo& st = pos.st();
+	if (st.range.x1 > st.range.x2 || st.range.y1 > st.range.y2)
+		return;
+	const uint16_t* const cols = pos.candCols();
+	const uint32_t yMask = ((1U << (st.range.y2 - st.range.y1 + 1)) - 1U) << st.range.y1;
+	for (int x = st.range.x1; x <= st.range.x2; ++x) {
+		uint32_t bits = static_cast<uint32_t>(cols[x]) & yMask;
+		while (bits) {
+			const int y = std::countr_zero(bits);
+			bits &= bits - 1;
+			if (!callback(Square(x, y)))
+				return;
+		}
+	}
+}
+
 } // namespace
 
 // Stack-local RAII probe that places a temporary stone (`P1` or `P2`) under
@@ -282,50 +299,33 @@ bool RenjuRule::isForbidden(const Position& pos, Square sq) {
 }
 
 int RenjuRule::countMaskedTH4(const Position& pos) {
+	if (!pos.st().cntMaskedTH4Cand)
+		return 0;
 	int masked = 0;
-	for (int x = 0; x < pos._gameSize; ++x) {
-		for (int y = 0; y < pos._gameSize; ++y) {
-			Square sq(x, y);
-			if (pos.content[sq] != Empty || pos.type(P1, sq) != Forbid)
-				continue;
-			bool hasOpenFour = false;
-			for (int d = 0; d < 4; ++d) {
-				if (pos.units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
-					hasOpenFour = true;
-					break;
-				}
-			}
-			if (hasOpenFour && !isForbidden(pos, sq))
-				++masked;
-		}
-	}
+	forEachCandColSquare(pos, [&](Square sq) {
+		if (pos.type(P1, sq) != Forbid)
+			return true;
+		if (maskedCandKind(pos.units[sq]) == 1 && !isForbidden(pos, sq))
+			++masked;
+		return true;
+	});
 	return masked;
 }
 
 bool RenjuRule::hasMaskedT4H3(const Position& pos) {
-	for (int x = 0; x < pos._gameSize; ++x) {
-		for (int y = 0; y < pos._gameSize; ++y) {
-			Square sq(x, y);
-			if (pos.content[sq] != Empty || pos.type(P1, sq) != Forbid)
-				continue;
-			int b4 = 0, f3 = 0;
-			bool hardForbid = false;
-			for (int d = 0; d < 4; ++d) {
-				const Eval::LinePattern lp = pos.units[sq].line[d].p1;
-				if (lp == Eval::L_OVERLINE || lp == Eval::L_DOUBLE_FOUR || lp == Eval::L_OPEN_FOUR) {
-					hardForbid = true;
-					break;
-				}
-				if (lp == Eval::L_BLOCK_FOUR)
-					++b4;
-				else if (Eval::lineThreat(lp) == TH3)
-					++f3;
-			}
-			if (!hardForbid && b4 == 1 && f3 >= 2 && !isForbidden(pos, sq))
-				return true;
+	if (!pos.st().cntMaskedT4H3Cand)
+		return false;
+	bool found = false;
+	forEachCandColSquare(pos, [&](Square sq) {
+		if (pos.type(P1, sq) != Forbid)
+			return true;
+		if (maskedCandKind(pos.units[sq]) == 2 && !isForbidden(pos, sq)) {
+			found = true;
+			return false;
 		}
-	}
-	return false;
+		return true;
+	});
+	return found;
 }
 
 bool RenjuRule::hasNoBlackLegalMove(const Position& pos) {
@@ -550,31 +550,27 @@ bool RenjuRule::isWhiteMaskedTH4DefenceImpl(const Position& pos, Square move) {
 	if (pos.notin(move) || pos.content[move] != Empty)
 		return false;
 	const StateInfo& st = pos.st();
-	if (st.cntT[TH4][P1] > 0 || st.cntT[Forbid][P1] == 0)
+	if (st.cntT[TH4][P1] > 0 || !st.cntMaskedTH4Cand)
 		return false;
 
 	Square masked[16]{};
 	int maskedCount = 0;
-	for (int x = 0; x < pos._gameSize; ++x) {
-		for (int y = 0; y < pos._gameSize; ++y) {
-			Square sq(x, y);
-			if (pos.content[sq] != Empty || pos.type(P1, sq) != Forbid)
-				continue;
-			bool hasOpenFour = false;
-			for (int d = 0; d < 4; ++d) {
-				if (pos.units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
-					hasOpenFour = true;
-					break;
-				}
-			}
-			if (hasOpenFour && !isForbidden(pos, sq)) {
-				if (maskedCount < 16)
-					masked[maskedCount++] = sq;
-				else
-					return true;
+	bool overflow = false;
+	forEachCandColSquare(pos, [&](Square sq) {
+		if (pos.type(P1, sq) != Forbid)
+			return true;
+		if (maskedCandKind(pos.units[sq]) == 1 && !isForbidden(pos, sq)) {
+			if (maskedCount < 16)
+				masked[maskedCount++] = sq;
+			else {
+				overflow = true;
+				return false;
 			}
 		}
-	}
+		return true;
+	});
+	if (overflow)
+		return true;
 	if (maskedCount == 0)
 		return false;
 
@@ -588,32 +584,23 @@ bool RenjuRule::isWhiteMaskedTH4DefenceImpl(const Position& pos, Square move) {
 
 int RenjuRule::collectWhiteMaskedTH4DefencesImpl(const Position& pos, Square out[MAX_MOVE]) {
 	const StateInfo& st = pos.st();
-	if (st.cntT[TH4][P1] > 0 || st.cntT[Forbid][P1] == 0)
+	if (st.cntT[TH4][P1] > 0 || !st.cntMaskedTH4Cand)
 		return 0;
 
 	Square masked[16]{};
 	int maskedCount = 0;
 	bool overflow = false;
-	for (int x = 0; x < pos._gameSize; ++x) {
-		for (int y = 0; y < pos._gameSize; ++y) {
-			Square sq(x, y);
-			if (pos.content[sq] != Empty || pos.type(P1, sq) != Forbid)
-				continue;
-			bool hasOpenFour = false;
-			for (int d = 0; d < 4; ++d) {
-				if (pos.units[sq].line[d].p1 == Eval::L_OPEN_FOUR) {
-					hasOpenFour = true;
-					break;
-				}
-			}
-			if (hasOpenFour && !isForbidden(pos, sq)) {
-				if (maskedCount < 16)
-					masked[maskedCount++] = sq;
-				else
-					overflow = true;
-			}
+	forEachCandColSquare(pos, [&](Square sq) {
+		if (pos.type(P1, sq) != Forbid)
+			return true;
+		if (maskedCandKind(pos.units[sq]) == 1 && !isForbidden(pos, sq)) {
+			if (maskedCount < 16)
+				masked[maskedCount++] = sq;
+			else
+				overflow = true;
 		}
-	}
+		return true;
+	});
 	if (maskedCount == 0 && !overflow)
 		return 0;
 
@@ -715,6 +702,13 @@ bool RenjuRule::counterFourNeutralizesT4H3(const Position& pos, Piece attacker, 
 	if (pos.rule_ != Rule::Renju || pos.notin(attack) || pos.content[attack] != Empty || b4Square == Square::NONE ||
 		b4Square == attack || pos.notin(b4Square) || pos.content[b4Square] != Empty)
 		return false;
+	// Placing an attacker stone at `attack` can never upgrade the defender's
+	// threat at `b4Square` from < T4 (non-Forbid) to >= T4, so short-circuit
+	// before constructing StoneProbe.
+	const Piece defender = ~attacker;
+	const FType defType = pos.type(defender, b4Square);
+	if (defType < T4 && !(defender == P1 && defType == Forbid))
+		return false;
 	StoneProbe attackProbe(pos, attack, attacker);
 	Square unusedWinSq = Square::NONE;
 	return counterFourActiveAfterAttack(pos, attacker, b4Square, unusedWinSq);
@@ -750,130 +744,126 @@ int RenjuRule::collectT4H3Defence(const Position& pos, Square out[MAX_MOVE]) {
 		}
 	};
 
-	for (int x = state.range.x1; x <= state.range.x2; ++x) {
-		for (int y = state.range.y1; y <= state.range.y2; ++y) {
-			const Square attack(x, y);
-			if (pos[attack] != Empty)
-				continue;
-			const FType atkType = pos.type(opponent, attack);
-			const bool isMaskedBlack = opponent == P1 && atkType == Forbid;
-			if (atkType != T4H3 && !isMaskedBlack)
-				continue;
+	forEachCandColSquare(pos, [&](Square attack) {
+		const FType atkType = pos.type(opponent, attack);
+		const bool isMaskedBlack = opponent == P1 && state.cntMaskedT4H3Cand > 0 && atkType == Forbid;
+		if (atkType != T4H3 && !isMaskedBlack)
+			return true;
 
-			std::array<Eval::LinePattern, 4> patterns{};
-			int b4Dir = -1;
-			int f3Dirs[4]{};
-			int f3Count = 0;
-			int b4DirsCount = 0;
-			bool hardForbid = false;
-			Square b4Squares[8]{};
-			int b4Count = 0;
-			for (int direction = 0; direction < 4; ++direction) {
-				patterns[direction] = pos.linePattern(opponent, attack, direction);
-				if (isMaskedBlack &&
-					(patterns[direction] == Eval::L_OVERLINE || patterns[direction] == Eval::L_DOUBLE_FOUR ||
-					 patterns[direction] == Eval::L_OPEN_FOUR)) {
-					hardForbid = true;
-					break;
-				}
-				const FType lt = Eval::lineThreat(patterns[direction]);
-				if (lt == T4) {
-					++b4DirsCount;
-					b4Dir = direction;
-					b4Count = findRenjuB4CompletionSquares(pos, opponent, attack, direction, b4Squares);
-				} else if (lt == TH3) {
-					f3Dirs[f3Count++] = direction;
-				}
+		std::array<Eval::LinePattern, 4> patterns{};
+		int b4Dir = -1;
+		int f3Dirs[4]{};
+		int f3Count = 0;
+		int b4DirsCount = 0;
+		bool hardForbid = false;
+		Square b4Squares[8]{};
+		int b4Count = 0;
+		for (int direction = 0; direction < 4; ++direction) {
+			patterns[direction] = pos.linePattern(opponent, attack, direction);
+			if (isMaskedBlack &&
+				(patterns[direction] == Eval::L_OVERLINE || patterns[direction] == Eval::L_DOUBLE_FOUR ||
+				 patterns[direction] == Eval::L_OPEN_FOUR)) {
+				hardForbid = true;
+				break;
 			}
-			if (isMaskedBlack && (hardForbid || b4DirsCount != 1 || f3Count < 2 || isForbidden(pos, attack)))
-				continue;
-
-			Square renjuExtraDefences[12]{};
-			int renjuExtraCount = 0;
-			int validF3Dirs[4]{};
-			int validF3Count = 0;
-			bool anyUsedMaskedFlex4 = false;
-			const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
-			if (opponent == P1) {
-				if (f3Count == 0)
-					continue;
-				bool attackNeutralized = false;
-				for (int fi = 0; fi < f3Count; ++fi) {
-					const int f3Dir = f3Dirs[fi];
-					const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
-					Square extraTmp[3]{};
-					int extraTmpCount = 0;
-					bool neutralizedByCounterFour = false;
-					bool usedMaskedFlex4 = false;
-					const bool valid = validateBlackT4H3(pos, attack, b4Square, f3Dir, f3Mask, extraTmp, extraTmpCount,
-														 neutralizedByCounterFour, &usedMaskedFlex4);
-					if (neutralizedByCounterFour) {
-						attackNeutralized = true;
-						break;
-					}
-					if (valid) {
-						validF3Dirs[validF3Count++] = f3Dir;
-						anyUsedMaskedFlex4 = anyUsedMaskedFlex4 || usedMaskedFlex4;
-						for (int ei = 0; ei < extraTmpCount && renjuExtraCount < 12; ++ei)
-							renjuExtraDefences[renjuExtraCount++] = extraTmp[ei];
-					} else {
-						patterns[f3Dir] = Eval::L_NONE;
-					}
-				}
-				if (attackNeutralized || validF3Count == 0)
-					continue;
-			} else if (b4Square != Square::NONE && counterFourNeutralizesT4H3(pos, P2, attack, b4Square)) {
-				continue;
-			}
-
-			hasUnneutralizedT4H3 = true;
-
-			append(attack);
-			for (int i = 0; i < renjuExtraCount; ++i)
-				append(renjuExtraDefences[i]);
-			if (opponent == P1 && (isMaskedBlack || anyUsedMaskedFlex4)) {
-				Square recDefs[MAX_MOVE]{};
-				const int recCnt = collectWhiteRecursiveT4H3Defences(pos, attack, b4Square, validF3Dirs, validF3Count,
-																	 isMaskedBlack, anyUsedMaskedFlex4, recDefs);
-				for (int i = 0; i < recCnt; ++i)
-					append(recDefs[i]);
-			}
-			if (b4Count == 1 &&
-				(pos.hasFourOrHigherThreat(us, b4Square) || (us == P1 && pos.type(P1, b4Square) == Forbid))) {
-				Square recDefs[MAX_MOVE]{};
-				const int recCnt = collectCounterActivationDefences(pos, opponent, attack, b4Square, recDefs);
-				for (int i = 0; i < recCnt; ++i)
-					append(recDefs[i]);
-			}
-
-			if (b4Count == 1)
-				collectB3CounterDefences(pos, us, b4Squares[0], append);
-
-			for (int direction = 0; direction < 4; ++direction) {
-				const FType lineType = Eval::lineThreat(patterns[direction]);
-				if (lineType != TH3 && lineType != T4)
-					continue;
-
-				auto reduced = patterns;
-				reduced[direction] = Eval::L_NONE;
-				const FType reducedType =
-					opponent == P1 ? Eval::combineRenjuBlack(reduced[0], reduced[1], reduced[2], reduced[3]).type()
-								   : Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type();
-				if (remainsCombinedWin(reducedType))
-					continue;
-
-				const uint8_t mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, direction), opponent);
-				for (int bit = 0; bit < 8; ++bit) {
-					if (mask & (1U << bit))
-						append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));
-				}
-				if (direction == b4Dir) {
-					for (int i = 0; i < b4Count; ++i)
-						append(b4Squares[i]);
-				}
+			const FType lt = Eval::lineThreat(patterns[direction]);
+			if (lt == T4) {
+				++b4DirsCount;
+				b4Dir = direction;
+				b4Count = findRenjuB4CompletionSquares(pos, opponent, attack, direction, b4Squares);
+			} else if (lt == TH3) {
+				f3Dirs[f3Count++] = direction;
 			}
 		}
-	}
+		if (isMaskedBlack && (hardForbid || b4DirsCount != 1 || f3Count < 2 || isForbidden(pos, attack)))
+			return true;
+
+		Square renjuExtraDefences[12]{};
+		int renjuExtraCount = 0;
+		int validF3Dirs[4]{};
+		int validF3Count = 0;
+		bool anyUsedMaskedFlex4 = false;
+		const Square b4Square = b4Count == 1 ? b4Squares[0] : Square::NONE;
+		if (opponent == P1) {
+			if (f3Count == 0)
+				return true;
+			bool attackNeutralized = false;
+			for (int fi = 0; fi < f3Count; ++fi) {
+				const int f3Dir = f3Dirs[fi];
+				const uint8_t f3Mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, f3Dir), opponent);
+				Square extraTmp[3]{};
+				int extraTmpCount = 0;
+				bool neutralizedByCounterFour = false;
+				bool usedMaskedFlex4 = false;
+				const bool valid = validateBlackT4H3(pos, attack, b4Square, f3Dir, f3Mask, extraTmp, extraTmpCount,
+													 neutralizedByCounterFour, &usedMaskedFlex4);
+				if (neutralizedByCounterFour) {
+					attackNeutralized = true;
+					break;
+				}
+				if (valid) {
+					validF3Dirs[validF3Count++] = f3Dir;
+					anyUsedMaskedFlex4 = anyUsedMaskedFlex4 || usedMaskedFlex4;
+					for (int ei = 0; ei < extraTmpCount && renjuExtraCount < 12; ++ei)
+						renjuExtraDefences[renjuExtraCount++] = extraTmp[ei];
+				} else {
+					patterns[f3Dir] = Eval::L_NONE;
+				}
+			}
+			if (attackNeutralized || validF3Count == 0)
+				return true;
+		} else if (b4Square != Square::NONE && counterFourNeutralizesT4H3(pos, P2, attack, b4Square)) {
+			return true;
+		}
+
+		hasUnneutralizedT4H3 = true;
+
+		append(attack);
+		for (int i = 0; i < renjuExtraCount; ++i)
+			append(renjuExtraDefences[i]);
+		if (opponent == P1 && (isMaskedBlack || anyUsedMaskedFlex4)) {
+			Square recDefs[MAX_MOVE]{};
+			const int recCnt = collectWhiteRecursiveT4H3Defences(pos, attack, b4Square, validF3Dirs, validF3Count,
+																 isMaskedBlack, anyUsedMaskedFlex4, recDefs);
+			for (int i = 0; i < recCnt; ++i)
+				append(recDefs[i]);
+		}
+		if (b4Count == 1 &&
+			(pos.hasFourOrHigherThreat(us, b4Square) || (us == P1 && pos.type(P1, b4Square) == Forbid))) {
+			Square recDefs[MAX_MOVE]{};
+			const int recCnt = collectCounterActivationDefences(pos, opponent, attack, b4Square, recDefs);
+			for (int i = 0; i < recCnt; ++i)
+				append(recDefs[i]);
+		}
+
+		if (b4Count == 1)
+			collectB3CounterDefences(pos, us, b4Squares[0], append);
+
+		for (int direction = 0; direction < 4; ++direction) {
+			const FType lineType = Eval::lineThreat(patterns[direction]);
+			if (lineType != TH3 && lineType != T4)
+				continue;
+
+			auto reduced = patterns;
+			reduced[direction] = Eval::L_NONE;
+			const FType reducedType =
+				opponent == P1 ? Eval::combineRenjuBlack(reduced[0], reduced[1], reduced[2], reduced[3]).type()
+							   : Eval::combine(reduced[0], reduced[1], reduced[2], reduced[3]).type();
+			if (remainsCombinedWin(reducedType))
+				continue;
+
+			const uint8_t mask = Eval::lineDefenceMaskRenju(pos.lineCode11(attack, direction), opponent);
+			for (int bit = 0; bit < 8; ++bit) {
+				if (mask & (1U << bit))
+					append(Square(attack._sq + LINE_DEFENCE_OFFSETS[bit] * Direction4[direction]));
+			}
+			if (direction == b4Dir) {
+				for (int i = 0; i < b4Count; ++i)
+					append(b4Squares[i]);
+			}
+		}
+		return true;
+	});
 
 	if (!hasUnneutralizedT4H3)
 		return -1;
@@ -881,13 +871,11 @@ int RenjuRule::collectT4H3Defence(const Position& pos, Square out[MAX_MOVE]) {
 	const bool hasOwnForcing = state.cntT[T4][us] || state.cntT[T4H3][us] || state.cntT[TH4][us] ||
 							   state.cntT[T5][us] || (us == P1 && state.cntT[Forbid][P1]);
 	if (hasOwnForcing) {
-		for (int x = state.range.x1; x <= state.range.x2; ++x) {
-			for (int y = state.range.y1; y <= state.range.y2; ++y) {
-				const Square square(x, y);
-				if (pos[square] == Empty && pos.hasLegalFourOrHigherThreat(us, square))
-					append(square);
-			}
-		}
+		forEachCandColSquare(pos, [&](Square square) {
+			if (pos.hasLegalFourOrHigherThreat(us, square))
+				append(square);
+			return true;
+		});
 	}
 	return emittedCount;
 }
@@ -953,27 +941,63 @@ Square RenjuRule::findWhiteForbiddenPointWinImpl(const Position& pos) {
 	if (!st.cntT[T4][P2] && !st.cntT[T4H3][P2] && !st.cntT[TH4][P2])
 		return Square::NONE;
 
-	for (int x = st.range.x1; x <= st.range.x2; ++x) {
-		for (int y = st.range.y1; y <= st.range.y2; ++y) {
-			Square sq(x, y);
-			if (pos.content[sq] != Empty || !pos.hasFourOrHigherThreat(P2, sq))
-				continue;
-			bool nearForbid = false;
-			for (int d = 0; d < 4 && !nearForbid; ++d) {
+	Square found = Square::NONE;
+	forEachCandColSquare(pos, [&](Square sq) {
+		const FType wt = pos.type(P2, sq);
+		if (wt < T4)
+			return true;
+
+		if (wt == TH4) {
+			// A White TH4 creates >=2 White T5 squares, so isWhiteForbiddenPointKillImpl
+			// is guaranteed true whenever any Black Forbid square lies within +-4.
+			for (int d = 0; d < 4; ++d) {
 				const int step = Direction4[d];
 				for (int k = -4; k <= 4; ++k) {
 					if (k == 0)
 						continue;
 					Square q{sq._sq + k * step};
 					if (!pos.notin(q) && pos.content[q] == Empty && pos.type(P1, q) == Forbid) {
-						nearForbid = true;
-						break;
+						found = sq;
+						return false;
 					}
 				}
 			}
-			if (nearForbid && isWhiteForbiddenPointKillImpl(pos, sq))
-				return sq;
+			return true;
 		}
-	}
-	return Square::NONE;
+
+		// For White T4 / T4H3 (exactly one L_BLOCK_FOUR direction), find the unique
+		// White T5 completion square directly via the 9-cell bitmask before probing.
+		// Placing White at `sq` can never turn a non-Forbid square into a Black Forbid
+		// square, so `pos.type(P1, f5) == Forbid` is an exact pre-filter that skips
+		// >99% of StoneProbe constructions.
+		int b4Dir = -1;
+		for (int d = 0; d < 4; ++d) {
+			if (pos.units[sq].line[d].p2 == Eval::L_BLOCK_FOUR) {
+				b4Dir = d;
+				break;
+			}
+		}
+		if (b4Dir < 0)
+			return true;
+
+		Square f5s[8]{};
+		const int f5Count = findRenjuB4CompletionSquares(pos, P2, sq, b4Dir, f5s);
+		if (f5Count == 1) {
+			const Square f5 = f5s[0];
+			if (pos.type(P1, f5) != Forbid)
+				return true;
+			StoneProbe probe(pos, sq, P2);
+			if (isForbidden(pos, f5)) {
+				found = sq;
+				return false;
+			}
+			return true;
+		}
+		if (f5Count >= 2) {
+			found = sq;
+			return false;
+		}
+		return true;
+	});
+	return found;
 }
