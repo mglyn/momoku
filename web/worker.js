@@ -78,10 +78,18 @@ function detectThreads() {
   }
 }
 
+const VALID_RULES = new Set(["freestyle", "standard", "renju"]);
+
+function normalizeRule(rule) {
+  const r = String(rule || "").toLowerCase();
+  return VALID_RULES.has(r) ? r : "freestyle";
+}
+
 let mod = null;
 let hasPthreads = false;
 let engineIsa = "";
 let activeVariant = "";
+let activeRule = "freestyle";
 let maxThreads = 1;
 let activeThreads = 1;
 let activeHashMb = 32;
@@ -306,10 +314,10 @@ function selectTargetHashPlan(threads) {
   const ua = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
   const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
 
-  // Reserve linear memory inside MAXIMUM_MEMORY=1 GiB for Mix9SVQ Weight (~18 MiB),
-  // transient load buffer + static/heap overhead (~46 MiB), per-thread stacks + dual-side
-  // NNUE Evaluators (~9 MiB/thread + 12 MiB), and allocator headroom (~128 MiB).
-  const wasmReservedMb = 64 + threads * 9 + 12 + 128;
+  // Reserve linear memory inside MAXIMUM_MEMORY=1 GiB for Mix9SVQ Weights (~18 MiB single,
+  // ~36 MiB dual for Renju Black+White), transient load buffer + static/heap overhead (~48 MiB),
+  // per-thread stacks + dual-side NNUE Evaluators (~9 MiB/thread + 12 MiB), and allocator headroom (~128 MiB).
+  const wasmReservedMb = 84 + threads * 9 + 12 + 128;
   const wasmBudgetMb = Math.max(16, WASM_MAX_MEMORY_MB - wasmReservedMb);
 
   let capMb = 128;
@@ -381,6 +389,15 @@ async function applyHashWithFallback(requestedMb) {
 async function applyOptions(opts, seq = 0) {
   if (!opts) return;
   let hashResult = null;
+  let ruleChanged = false;
+  if (opts.rule != null) {
+    const nextRule = normalizeRule(opts.rule);
+    if (nextRule !== activeRule) {
+      activeRule = nextRule;
+      ruleChanged = true;
+      sendCmd(`setoption name Rule value ${nextRule}`);
+    }
+  }
   if (opts.threads != null && hasPthreads) {
     const clamped = Math.max(1, Math.min(maxThreads, Number(opts.threads) || 1));
     activeThreads = clamped;
@@ -393,15 +410,19 @@ async function applyOptions(opts, seq = 0) {
   } else {
     await waitForReady();
   }
-  if (hashResult) {
-    self.postMessage({
+  if (hashResult || ruleChanged) {
+    const reply = {
       type: "optionsApplied",
       seq,
-      hash: hashResult.actualMb,
-      requestedHash: hashResult.requestedMb,
-      hashFallback: hashResult.fallback,
+      rule: activeRule,
       threads: activeThreads,
-    });
+    };
+    if (hashResult) {
+      reply.hash = hashResult.actualMb;
+      reply.requestedHash = hashResult.requestedMb;
+      reply.hashFallback = hashResult.fallback;
+    }
+    self.postMessage(reply);
   }
 }
 
@@ -467,7 +488,13 @@ function runSingleThreadAnalyzeSlice() {
 async function executeTask(task) {
   if (!mod) return;
 
-  if (task.kind === "options" || task.kind === "newGame" || task.kind === "loadWeight" || task.kind === "unloadWeight") {
+  if (
+    task.kind === "options" ||
+    task.kind === "newGame" ||
+    task.kind === "loadWeight" ||
+    task.kind === "loadWeightPair" ||
+    task.kind === "unloadWeight"
+  ) {
     busyControl = true;
     try {
       if (task.kind === "options") {
@@ -476,28 +503,141 @@ async function executeTask(task) {
         sendCmd("ucinewgame");
         await waitForReady();
       } else if (task.kind === "loadWeight") {
-        lastInfoString = null;
-        try {
-          const u8 = new Uint8Array(task.buffer);
-          mod.FS.writeFile("/weights.bin.lz4", u8);
-          sendCmd("setoption name NNUEFile value /weights.bin.lz4");
-          await waitForReady();
-          if (lastInfoString) {
-            self.postMessage({ type: "weightLoaded", ok: false, name: task.name, error: lastInfoString });
-          } else {
-            self.postMessage({ type: "weightLoaded", ok: true, name: task.name, bytes: u8.byteLength });
-          }
-        } catch (err) {
-          self.postMessage({ type: "weightLoaded", ok: false, name: task.name, error: String(err) });
-        } finally {
+        const expectedRule = task.rule ? normalizeRule(task.rule) : activeRule;
+        if (expectedRule !== activeRule) {
+          self.postMessage({
+            type: "weightLoaded",
+            ok: false,
+            stale: true,
+            rule: expectedRule,
+            dual: false,
+            name: task.name,
+          });
+        } else {
+          lastInfoString = null;
           try {
-            mod.FS.unlink("/weights.bin.lz4");
-          } catch {}
+            const u8 = new Uint8Array(task.buffer);
+            mod.FS.writeFile("/weights.bin.lz4", u8);
+            sendCmd("setoption name NNUEFile value /weights.bin.lz4");
+            await waitForReady();
+            if (lastInfoString) {
+              self.postMessage({
+                type: "weightLoaded",
+                ok: false,
+                rule: activeRule,
+                dual: false,
+                name: task.name,
+                error: lastInfoString,
+              });
+            } else {
+              self.postMessage({
+                type: "weightLoaded",
+                ok: true,
+                rule: activeRule,
+                dual: false,
+                name: task.name,
+                bytes: u8.byteLength,
+              });
+            }
+          } catch (err) {
+            self.postMessage({
+              type: "weightLoaded",
+              ok: false,
+              rule: activeRule,
+              dual: false,
+              name: task.name,
+              error: String(err),
+            });
+          } finally {
+            try {
+              mod.FS.unlink("/weights.bin.lz4");
+            } catch {}
+          }
+        }
+      } else if (task.kind === "loadWeightPair") {
+        const expectedRule = task.rule ? normalizeRule(task.rule) : activeRule;
+        const pairName = task.name || `${task.blackName || "black"} + ${task.whiteName || "white"}`;
+        if (expectedRule !== activeRule) {
+          self.postMessage({
+            type: "weightLoaded",
+            ok: false,
+            stale: true,
+            rule: expectedRule,
+            dual: true,
+            name: pairName,
+            blackName: task.blackName,
+            whiteName: task.whiteName,
+          });
+        } else {
+          lastInfoString = null;
+          let errMsg = null;
+          let totalBytes = 0;
+          try {
+            const blackU8 = new Uint8Array(task.blackBuffer);
+            totalBytes += blackU8.byteLength;
+            mod.FS.writeFile("/weights_black.bin.lz4", blackU8);
+            try {
+              sendCmd("setoption name NNUEBlackFile value /weights_black.bin.lz4");
+              await waitForReady();
+            } finally {
+              try {
+                mod.FS.unlink("/weights_black.bin.lz4");
+              } catch {}
+            }
+            if (lastInfoString) {
+              errMsg = `黑方权重错误：${lastInfoString}`;
+            } else {
+              const whiteU8 = new Uint8Array(task.whiteBuffer);
+              totalBytes += whiteU8.byteLength;
+              mod.FS.writeFile("/weights_white.bin.lz4", whiteU8);
+              try {
+                sendCmd("setoption name NNUEWhiteFile value /weights_white.bin.lz4");
+                await waitForReady();
+              } finally {
+                try {
+                  mod.FS.unlink("/weights_white.bin.lz4");
+                } catch {}
+              }
+              if (lastInfoString) {
+                errMsg = `白方权重错误：${lastInfoString}`;
+              }
+            }
+          } catch (err) {
+            errMsg = String(err);
+          }
+
+          if (errMsg) {
+            try {
+              sendCmd("setoption name NNUEFile value <internal>");
+              await waitForReady();
+            } catch {}
+            self.postMessage({
+              type: "weightLoaded",
+              ok: false,
+              rule: activeRule,
+              dual: true,
+              name: pairName,
+              blackName: task.blackName,
+              whiteName: task.whiteName,
+              error: errMsg,
+            });
+          } else {
+            self.postMessage({
+              type: "weightLoaded",
+              ok: true,
+              rule: activeRule,
+              dual: true,
+              name: pairName,
+              blackName: task.blackName,
+              whiteName: task.whiteName,
+              bytes: totalBytes,
+            });
+          }
         }
       } else if (task.kind === "unloadWeight") {
         sendCmd("setoption name NNUEFile value <internal>");
         await waitForReady();
-        self.postMessage({ type: "weightUnloaded" });
+        self.postMessage({ type: "weightUnloaded", rule: activeRule });
       }
     } finally {
       busyControl = false;
@@ -609,6 +749,7 @@ function scheduleTask(task) {
     task.kind === "options" ||
     task.kind === "newGame" ||
     task.kind === "loadWeight" ||
+    task.kind === "loadWeightPair" ||
     task.kind === "unloadWeight";
 
   if (isControl) {
@@ -689,6 +830,10 @@ async function initEngine(msg) {
       activeThreads = maxThreads;
 
       sendCmd("uci");
+      activeRule = normalizeRule(msg.rule);
+      if (activeRule !== "freestyle") {
+        sendCmd(`setoption name Rule value ${activeRule}`);
+      }
       if (hasPthreads && maxThreads > 1) {
         sendCmd(`setoption name Threads value ${maxThreads}`);
       }
@@ -704,6 +849,7 @@ async function initEngine(msg) {
         type: "ready",
         variant: activeVariant,
         isa: engineIsa,
+        rule: activeRule,
         hasPthreads,
         simd,
         crossOriginIsolated: Boolean(self.crossOriginIsolated),
@@ -750,6 +896,7 @@ self.onmessage = (event) => {
     case "options":
     case "newGame":
     case "loadWeight":
+    case "loadWeightPair":
     case "unloadWeight":
       scheduleTask({ kind: msg.type, ...msg });
       break;
