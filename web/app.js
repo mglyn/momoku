@@ -1021,6 +1021,7 @@
   let latestWeightLoadId = 0;
   let activeWeightDownloadCtrl = null;
   let weightLoadEpoch = 0;
+  const renjuSlotEpoch = { black: 0, white: 0 };
 
   function setNnueBadge(cls, text) {
     const el = $("badge-nnue");
@@ -3343,29 +3344,32 @@
       return null;
     };
 
-    const handleRenjuSlotFile = async (file, slot, startRule, myEpoch) => {
+    const handleRenjuSlotFile = async (file, slot, startRule, myEpoch, mySlotEpoch) => {
       if (!file) return;
       const meta = getRuleMeta("renju");
       const [bSpec, wSpec] = meta.weights;
       const buf = await file.arrayBuffer();
-      if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
+      if (myEpoch !== weightLoadEpoch || mySlotEpoch !== renjuSlotEpoch[slot] || startRule !== state.rule) return;
 
-      state.renjuStaged[slot] = { name: file.name, buffer: buf };
+      const selfEntry = { name: file.name, buffer: buf };
+      state.renjuStaged[slot] = selfEntry;
 
       const otherSlot = slot === "black" ? "white" : "black";
       let other = state.renjuStaged[otherSlot] || state.renjuLastBuffers[otherSlot];
       if (!other) {
         const cachedOther = await idbGet(otherSlot === "black" ? bSpec.idbKey : wSpec.idbKey);
-        if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
-        if (cachedOther?.buffer?.byteLength > 100000) {
+        if (myEpoch !== weightLoadEpoch || mySlotEpoch !== renjuSlotEpoch[slot] || startRule !== state.rule) return;
+        // Re-check live staged/last buffers first in case the opposite slot finished reading while awaiting IDB.
+        other = state.renjuStaged[otherSlot] || state.renjuLastBuffers[otherSlot];
+        if (!other && cachedOther?.buffer?.byteLength > 100000) {
           other = { name: cachedOther.name || (otherSlot === "black" ? bSpec.name : wSpec.name), buffer: cachedOther.buffer.slice(0) };
         }
       }
       updateRenjuSlotButtons();
 
       if (other) {
-        const black = slot === "black" ? state.renjuStaged.black : other;
-        const white = slot === "white" ? state.renjuStaged.white : other;
+        const black = slot === "black" ? selfEntry : other;
+        const white = slot === "white" ? selfEntry : other;
         state.renjuStaged = { black: null, white: null };
         await sendWeightPairBuffers(black.buffer.slice(0), black.name, white.buffer.slice(0), white.name, startRule, true);
       } else {
@@ -3384,10 +3388,10 @@
       }
       const startRule = state.rule;
       abortActiveWeightDownload();
-      const myEpoch = ++weightLoadEpoch;
       $("weight-prog-wrap").classList.add("hidden");
 
       if (startRule !== "renju") {
+        const myEpoch = ++weightLoadEpoch;
         const file = files[0];
         const buf = await file.arrayBuffer();
         if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
@@ -3396,11 +3400,16 @@
       }
 
       if (forcedSlot === "black" || forcedSlot === "white") {
-        await handleRenjuSlotFile(files[0], forcedSlot, startRule, myEpoch);
+        // Keep independent per-slot read epochs so selecting Black then White before
+        // the first file finishes reading never cancels the opposite slot.
+        const myEpoch = weightLoadEpoch;
+        const mySlotEpoch = ++renjuSlotEpoch[forcedSlot];
+        await handleRenjuSlotFile(files[0], forcedSlot, startRule, myEpoch, mySlotEpoch);
         return;
       }
 
       if (files.length >= 2) {
+        const myEpoch = ++weightLoadEpoch;
         let blackFile = null;
         let whiteFile = null;
         for (const f of files) {
@@ -3422,7 +3431,9 @@
       const single = files[0];
       const guessed = inferRenjuSlot(single.name);
       if (guessed) {
-        await handleRenjuSlotFile(single, guessed, startRule, myEpoch);
+        const myEpoch = weightLoadEpoch;
+        const mySlotEpoch = ++renjuSlotEpoch[guessed];
+        await handleRenjuSlotFile(single, guessed, startRule, myEpoch, mySlotEpoch);
       } else {
         showToast("有禁手需黑/白两份权重，请一次选择两份或分别点击「黑方权重」「白方权重」导入");
       }

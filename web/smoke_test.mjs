@@ -187,9 +187,9 @@ async function main() {
     assert(newErrs.length === 0, `unexpected Standard rule/NNUE errors: ${newErrs.join("; ")}`);
 
     // Black has 5 stones with one gap (2,7)-(4,7) & (6,7)-(7,7) where (5,7) makes a 6-in-a-row
-    // overline (NOT a win under Standard), while White threatens immediate exact-5 at (5,0).
-    // Under Standard, Black must block (5,0) instead of playing the non-winning overline (5,7).
-    send("position startpos moves 2,7 1,0 3,7 2,0 4,7 3,0 6,7 4,0 7,7 10,10");
+    // overline (NOT a win under Standard), while White threatens a single immediate exact-5 at (4,0).
+    // Under Standard, Black must block the sole threat (4,0) instead of playing the non-winning overline (5,7).
+    send("position startpos moves 2,7 0,0 3,7 1,0 4,7 2,0 6,7 3,0 7,7 10,10");
     const evalStdP = waitFor((l) => l.startsWith("info eval "), "standard eval");
     send("eval");
     const evalStd = await evalStdP;
@@ -200,8 +200,8 @@ async function main() {
     send("go depth 4");
     const bmStd = await bmStdP;
     assert(
-      !bmStd.endsWith("none") && bmStd.trim() !== "bestmove 5,7",
-      `Standard must not play non-winning overline 5,7 while White threatens 5,0: ${bmStd}`
+      bmStd.trim() === "bestmove 4,0",
+      `Standard must block White's sole exact-5 threat at 4,0 instead of overline 5,7: ${bmStd}`
     );
     console.log(`Standard rule OK: ${bmStd}`);
   }
