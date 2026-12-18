@@ -1143,22 +1143,40 @@ class ClusterUnitTests(unittest.TestCase):
                 "nnue_sha256": nnue_sha,
             }
         )["job_id"]
-        # Simulate pre-upgrade state: remove reference_nps and lease task 0 to a legacy worker.
+        # Simulate pre-upgrade state: remove reference_nps, lease task 0 (epoch 1) to old-wA, expire it,
+        # and reassign task 0 (epoch 2) to old-wB so task_leases has BOTH expired epoch 1 AND open epoch 2.
         with st1._tx():
             row = st1.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (ljid,)).fetchone()
             cfg = json.loads(row["config_json"])
             cfg.pop("reference_nps", None)
             st1.conn.execute("UPDATE jobs SET config_json=? WHERE job_id=?", (json.dumps(cfg), ljid))
-        cl_pre = st1.claim_tasks(
-            "old-w",
+        cl_pre_a = st1.claim_tasks(
+            "old-wA",
             max_tasks=1,
             max_threads=1,
             has_nnue=True,
             nnue_sha256=nnue_sha,
             worker_capabilities=["standard_rule", "renju_rule"],
         )
-        self.assertIsNotNone(cl_pre["job"])
-        pre_t0 = cl_pre["tasks"][0]
+        self.assertIsNotNone(cl_pre_a["job"])
+        pre_t0_e1 = cl_pre_a["tasks"][0]
+        with st1._tx():
+            st1.conn.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND task_idx=?",
+                (mc.utc_now() - 10.0, ljid, pre_t0_e1["task_idx"]),
+            )
+        cl_pre_b = st1.claim_tasks(
+            "old-wB",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256=nnue_sha,
+            worker_capabilities=["standard_rule", "renju_rule"],
+        )
+        self.assertIsNotNone(cl_pre_b["job"])
+        pre_t0_e2 = cl_pre_b["tasks"][0]
+        self.assertEqual(pre_t0_e2["task_idx"], pre_t0_e1["task_idx"])
+        self.assertEqual(pre_t0_e2["lease_epoch"], 2)
         st1.close()
 
         st2 = mc.ClusterStore(legacy_db)
@@ -1167,24 +1185,44 @@ class ClusterUnitTests(unittest.TestCase):
             self.assertEqual(detail["config"]["reference_nps"], mc.LEGACY_REFERENCE_NPS["nnue"])
             self.assertEqual(
                 detail["config"].get("legacy_in_flight_leases"),
-                {str(pre_t0["task_idx"]): int(pre_t0["lease_epoch"])},
+                {str(pre_t0_e1["task_idx"]): [1, 2]},
             )
-            # In-flight legacy worker submits result WITHOUT reference_nps -> accepted cleanly (never INVALID).
-            legacy_res = make_git_result(
-                pre_t0["task_idx"],
-                pre_t0["lease_epoch"],
+            # In-flight legacy worker B (epoch 2) submits WITHOUT reference_nps -> accepted cleanly.
+            legacy_res_b = make_git_result(
+                pre_t0_e2["task_idx"],
+                pre_t0_e2["lease_epoch"],
                 base_nnue_mode="nnue",
                 base_nnue_sha256=nnue_sha,
                 cand_nnue_mode="nnue",
                 cand_nnue_sha256=nnue_sha,
             )
-            legacy_res.update(
+            legacy_res_b.update(
                 worker_nps=436000,
                 tc_scale=round(mc.LEGACY_REFERENCE_NPS["nnue"] / 436000, 4),
             )
-            sub_legacy = st2.submit_results("old-w", ljid, [legacy_res])
-            self.assertEqual(sub_legacy["accepted"], 1)
-            self.assertEqual(sub_legacy["job_status"], "running")
+            sub_legacy_b = st2.submit_results("old-wB", ljid, [legacy_res_b])
+            self.assertEqual(sub_legacy_b["accepted"], 1)
+            self.assertEqual(sub_legacy_b["job_status"], "running")
+
+            # Reconnected legacy worker A submits late expired epoch 1 WITHOUT reference_nps -> reconciles expired lease!
+            legacy_res_a = make_git_result(
+                pre_t0_e1["task_idx"],
+                pre_t0_e1["lease_epoch"],
+                base_nnue_mode="nnue",
+                base_nnue_sha256=nnue_sha,
+                cand_nnue_mode="nnue",
+                cand_nnue_sha256=nnue_sha,
+            )
+            legacy_res_a.update(
+                worker_nps=436000,
+                tc_scale=round(mc.LEGACY_REFERENCE_NPS["nnue"] / 436000, 4),
+            )
+            st2.submit_results("old-wA", ljid, [legacy_res_a])
+            lrow_e1 = st2.conn.execute(
+                "SELECT state FROM task_leases WHERE job_id=? AND task_idx=? AND lease_epoch=1",
+                (ljid, pre_t0_e1["task_idx"]),
+            ).fetchone()
+            self.assertEqual(lrow_e1["state"], "settled")
 
             # New worker claims next task after upgrade -> pinned to LEGACY_REFERENCE_NPS and MUST report it.
             cl = st2.claim_tasks(

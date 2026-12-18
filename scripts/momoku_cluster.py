@@ -1852,14 +1852,22 @@ class ClusterStore:
                     bcfg["reference_nps"] = int(
                         LEGACY_REFERENCE_NPS["nnue" if bcfg.get("use_nnue", True) else "classical"]
                     )
-                    in_flight_rows = self.conn.execute(
+                    legacy_epochs: dict[str, set[int]] = {}
+                    for r in self.conn.execute(
+                        "SELECT task_idx, lease_epoch FROM task_leases "
+                        "WHERE job_id=? AND state IN ('open', 'expired') AND lease_epoch > 0",
+                        (brow["job_id"],),
+                    ).fetchall():
+                        legacy_epochs.setdefault(str(int(r["task_idx"])), set()).add(int(r["lease_epoch"]))
+                    for r in self.conn.execute(
                         "SELECT task_idx, lease_epoch FROM tasks "
                         "WHERE job_id=? AND state IN ('leased', 'pending') AND lease_epoch > 0",
                         (brow["job_id"],),
-                    ).fetchall()
-                    if in_flight_rows:
+                    ).fetchall():
+                        legacy_epochs.setdefault(str(int(r["task_idx"])), set()).add(int(r["lease_epoch"]))
+                    if legacy_epochs:
                         bcfg["legacy_in_flight_leases"] = {
-                            str(int(r["task_idx"])): int(r["lease_epoch"]) for r in in_flight_rows
+                            k: sorted(v) for k, v in legacy_epochs.items()
                         }
                     self.conn.execute(
                         "UPDATE jobs SET config_json=? WHERE job_id=?",
@@ -3104,10 +3112,13 @@ class ClusterStore:
                     got_ref_nps = res.get("reference_nps")
                     rep_epoch = int(res["lease_epoch"])
                     legacy_leases = cfg.get("legacy_in_flight_leases")
+                    legacy_val = legacy_leases.get(str(tidx)) if isinstance(legacy_leases, dict) else None
                     is_legacy_lease = (
                         got_ref_nps is None
-                        and isinstance(legacy_leases, dict)
-                        and legacy_leases.get(str(tidx)) == rep_epoch
+                        and (
+                            legacy_val == rep_epoch
+                            or (isinstance(legacy_val, list) and rep_epoch in legacy_val)
+                        )
                     )
                     if not is_legacy_lease:
                         if not is_exact_int(got_ref_nps) or int(got_ref_nps) != exp_ref_nps:
