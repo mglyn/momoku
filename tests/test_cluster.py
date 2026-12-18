@@ -990,9 +990,13 @@ class ClusterUnitTests(unittest.TestCase):
                 "no_nnue": True,
             }
         )
-        c_small = self.store.claim_tasks("small-2t", max_tasks=4, max_threads=2)
+        c_small = self.store.claim_tasks(
+            "small-2t", max_tasks=4, max_threads=2, worker_capabilities=mc.WORKER_CAPABILITIES
+        )
         self.assertIsNone(c_small["job"])
-        c_big = self.store.claim_tasks("big-8t", max_tasks=10, max_threads=8)
+        c_big = self.store.claim_tasks(
+            "big-8t", max_tasks=10, max_threads=8, worker_capabilities=mc.WORKER_CAPABILITIES
+        )
         self.assertIsNotNone(c_big["job"])
         self.assertEqual(len(c_big["tasks"]), 4)
 
@@ -1017,8 +1021,12 @@ class ClusterUnitTests(unittest.TestCase):
         jid = created["job_id"]
         self.assertEqual(created["total_tasks"], 6)
 
-        claim = self.store.claim_tasks("w-4t", max_tasks=10, max_threads=8)
-        claim2 = self.store.claim_tasks("w-4t", max_tasks=10, max_threads=8)
+        claim = self.store.claim_tasks(
+            "w-4t", max_tasks=10, max_threads=8, worker_capabilities=mc.WORKER_CAPABILITIES
+        )
+        claim2 = self.store.claim_tasks(
+            "w-4t", max_tasks=10, max_threads=8, worker_capabilities=mc.WORKER_CAPABILITIES
+        )
         all_tasks = claim["tasks"] + claim2["tasks"]
         self.assertEqual(len(all_tasks), 6)
 
@@ -1030,21 +1038,19 @@ class ClusterUnitTests(unittest.TestCase):
             mid = t["matchup_id"]
             b_commit, c_commit = matchup_commits[mid]
             if mid in (0, 1):
-                results.append(
-                    make_git_result(
-                        t["task_idx"], t["lease_epoch"],
-                        pair_bin=0, wins=0, draws=0, losses=2,
-                        base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
-                    )
+                rec = make_git_result(
+                    t["task_idx"], t["lease_epoch"],
+                    pair_bin=0, wins=0, draws=0, losses=2,
+                    base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
                 )
             else:
-                results.append(
-                    make_git_result(
-                        t["task_idx"], t["lease_epoch"],
-                        pair_bin=1, wins=0, draws=1, losses=1,
-                        base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
-                    )
+                rec = make_git_result(
+                    t["task_idx"], t["lease_epoch"],
+                    pair_bin=1, wins=0, draws=1, losses=1,
+                    base_commit=b_commit, cand_commit=c_commit, matchup_id=mid,
                 )
+            rec["reference_nps"] = mt.REFERENCE_NPS["classical"]
+            results.append(rec)
 
         resp = self.store.submit_results("w-4t", jid, results)
         self.assertEqual(resp["job_status"], "COMPLETED")
@@ -1054,6 +1060,120 @@ class ClusterUnitTests(unittest.TestCase):
         self.assertEqual(rankings[2]["elo"], 0.0)
         self.assertGreater(rankings[0]["elo"], rankings[1]["elo"])
         self.assertGreater(rankings[1]["elo"], rankings[2]["elo"])
+
+    def test_pinned_reference_nps_upgrade_compatibility(self) -> None:
+        # 1. Clock-mode scaled SPRT pins reference_nps and blocks legacy workers lacking 'pinned_reference_nps'.
+        nnue_sha = "1" * 64
+        created = self.store.create_sprt_job(
+            {
+                "name": "ref-nps-pin",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "clock",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "min_pairs": 4,
+                "nnue_sha256": nnue_sha,
+            }
+        )
+        jid = created["job_id"]
+        self.assertEqual(created["tc"], mt.PRESETS["stc"]["tc"])
+        self.assertEqual(created["elo1"], mt.PRESETS["stc"]["elo1"])
+        self.assertEqual(created["reference_nps"], mt.REFERENCE_NPS["nnue"])
+
+        old_claim = self.store.claim_tasks(
+            "old-w",
+            max_tasks=2,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256=nnue_sha,
+            worker_capabilities=["draw_grace", "standard_rule", "renju_rule"],
+        )
+        self.assertIsNone(old_claim["job"])
+
+        new_claim = self.store.claim_tasks(
+            "new-w",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256=nnue_sha,
+            worker_capabilities=mc.WORKER_CAPABILITIES,
+        )
+        self.assertIsNotNone(new_claim["job"])
+        self.assertEqual(new_claim["job"]["config"]["reference_nps"], mt.REFERENCE_NPS["nnue"])
+        t0 = new_claim["tasks"][0]
+
+        # Submitting wrong reference_nps or inconsistent tc_scale must be rejected.
+        bad_ref = make_git_result(
+            t0["task_idx"], t0["lease_epoch"],
+            base_nnue_mode="nnue", base_nnue_sha256=nnue_sha,
+            cand_nnue_mode="nnue", cand_nnue_sha256=nnue_sha,
+        )
+        bad_ref.update(reference_nps=mc.LEGACY_REFERENCE_NPS["nnue"], worker_nps=450000, tc_scale=0.4844)
+        with self.assertRaises(ValueError):
+            self.store.submit_results("new-w", jid, [bad_ref])
+
+        bad_scale = dict(bad_ref)
+        bad_scale.update(reference_nps=mt.REFERENCE_NPS["nnue"], worker_nps=450000, tc_scale=0.4844)
+        with self.assertRaises(ValueError):
+            self.store.submit_results("new-w", jid, [bad_scale])
+
+        good_res = dict(bad_ref)
+        good_res.update(reference_nps=mt.REFERENCE_NPS["nnue"], worker_nps=450000, tc_scale=1.0)
+        sub = self.store.submit_results("new-w", jid, [good_res])
+        self.assertEqual(sub["accepted"], 1)
+
+        # 2. Legacy pre-upgrade DB (clock job missing reference_nps) backfills LEGACY_REFERENCE_NPS cleanly.
+        legacy_db = self.tmp_path / "legacy_ref_nps.db"
+        st1 = mc.ClusterStore(legacy_db)
+        ljid = st1.create_sprt_job(
+            {
+                "name": "legacy-inflight",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "clock",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "min_pairs": 2,
+                "nnue_sha256": nnue_sha,
+            }
+        )["job_id"]
+        with st1._tx():
+            row = st1.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (ljid,)).fetchone()
+            cfg = json.loads(row["config_json"])
+            cfg.pop("reference_nps", None)
+            st1.conn.execute("UPDATE jobs SET config_json=? WHERE job_id=?", (json.dumps(cfg), ljid))
+        st1.close()
+
+        st2 = mc.ClusterStore(legacy_db)
+        try:
+            detail = st2.get_job_detail(ljid)
+            self.assertEqual(detail["config"]["reference_nps"], mc.LEGACY_REFERENCE_NPS["nnue"])
+            cl = st2.claim_tasks(
+                "new-w",
+                max_tasks=1,
+                max_threads=1,
+                has_nnue=True,
+                nnue_sha256=nnue_sha,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+            )
+            self.assertEqual(cl["job"]["config"]["reference_nps"], mc.LEGACY_REFERENCE_NPS["nnue"])
+        finally:
+            st2.close()
+
+        # 3. New submitter fails fast against an old Coordinator lacking 'pinned_reference_nps'.
+        with unittest.mock.patch.object(
+            mc,
+            "http_json",
+            return_value={"ok": True, "protocol_version": 2, "capabilities": ["standard_rule", "renju_rule"]},
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                mc.ensure_coordinator_supports_rule(
+                    "http://127.0.0.1:8765", "freestyle", None, extra_caps=("pinned_reference_nps",)
+                )
+            self.assertIn("pinned_reference_nps", str(ctx.exception))
 
 
 class ClusterHTTPAndEndToEndTests(unittest.TestCase):
@@ -3167,7 +3287,9 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.store.upsert_worker_heartbeat({"worker_id": "w-fast", "name": "epyc-fast"})
         self.store.upsert_worker_heartbeat({"worker_id": "w-slow", "name": "win-throttled"})
         for wid, avg_nps in (("w-fast", 400000), ("w-slow", 100000)):
-            cl = self.store.claim_tasks(wid, max_tasks=30, max_threads=1)
+            cl = self.store.claim_tasks(
+                wid, max_tasks=30, max_threads=1, worker_capabilities=mc.WORKER_CAPABILITIES
+            )
             batch = []
             for t in cl["tasks"]:
                 # cand wins every Black game (a: odd 55 plies) & loses every White game (b: odd 55 plies)
@@ -3178,7 +3300,13 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
                 else:
                     rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1)
                     rec.update(end_a="five", plies_a=55, end_b="five", plies_b=55)
-                rec.update(worker_id=wid, tc_scale=0.5, avg_nps_a=avg_nps, avg_nps_b=avg_nps)
+                rec.update(
+                    worker_id=wid,
+                    reference_nps=mt.REFERENCE_NPS["classical"],
+                    tc_scale=0.5,
+                    avg_nps_a=avg_nps,
+                    avg_nps_b=avg_nps,
+                )
                 batch.append(rec)
             self.store.submit_results(wid, s_jid, batch)
 

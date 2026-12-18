@@ -5948,7 +5948,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="clock",
         help="clock = fishtest-style BASE+INC game clock (default); nodes = fixed nodes/move (deterministic); movetime = fixed ms/move",
     )
-    pm.add_argument("--tc", default=None, help="Game clock BASE+INC in seconds (default: preset, e.g. stc 10+0.1, ltc 60+0.6)")
+    pm.add_argument("--tc", default=None, help="Game clock BASE+INC in seconds (default: preset, e.g. stc 20+0.2, ltc 60+0.6, vltc 180+1.8)")
     pm.add_argument("--no-tc-scaling", action="store_true", help="Use the nominal TC without NPS-based scaling")
     pm.add_argument("--nodes", type=int, default=None)
     pm.add_argument("--movetime", type=int, default=None)

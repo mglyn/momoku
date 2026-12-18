@@ -107,11 +107,12 @@ only report once every required SPRT has **reached a bound**.
 | +4 Elo | 3500-5500 | 2600-4200 |
 | +8 Elo | 1200-2000 | 900-1500 |
 
-Calibration point, `feat/auditable-match-report` vs `master` (2026-12-02, NNUE, `simplify`, movetime
-250 ms, 48 workers): `H1_ACCEPTED` after **472 pairs / 944 games in 201 s**, Elo +7.4 ± 17.2,
-pentanomial `[61, 22, 293, 28, 68]` (62% WL/DD). Wall-time budget with 48 workers: about 45 s per 100
-pairs at movetime 250 ms, about 1.5 min per 100 pairs at STC 10+0.1, and about 9 min per 100 pairs at
-LTC 60+0.6, so a typical STC+LTC evaluation finishes within 1-3 hours.
+Historical calibration point (legacy 2026-12-02 `simplify`, movetime 250 ms, 48 workers): `H1_ACCEPTED`
+after **472 pairs / 944 games in 201 s**, Elo +7.4 ± 17.2, pentanomial `[61, 22, 293, 28, 68]`. Under the
+calibrated `REFERENCE_NPS = 450,000` budget on a 32-core AVX512VNNI host (`tc_scale ≈ 1.0`), STC `20+0.2`
+averages ~`200k` median nodes/move (~6 min / 100 pairs on 32 workers, ~2 min / 100 pairs across 3×32
+cluster workers) and LTC `60+0.6` averages ~`600k` median nodes/move (~18 min / 100 pairs on 32 workers,
+~6 min / 100 pairs across 3×32 cluster workers).
 
 ## Hard Rules (Anti-Gaming Guardrails)
 

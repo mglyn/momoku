@@ -66,8 +66,9 @@ DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
 COORDINATOR_PROTOCOL_VERSION = 2
-COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule")
-WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule")
+LEGACY_REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
+COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule", "pinned_reference_nps")
+WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule", "pinned_reference_nps")
 
 
 def required_capability_for_rule(rule: str) -> str | None:
@@ -1834,6 +1835,27 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
+            # Backfill legacy pre-upgrade clock jobs missing `reference_nps` with
+            # LEGACY_REFERENCE_NPS so upgrading the Coordinator/Workers never changes
+            # an in-flight job's effective node budget mid-run.
+            for brow in self.conn.execute("SELECT job_id, config_json FROM jobs").fetchall():
+                try:
+                    bcfg = json.loads(brow["config_json"])
+                except Exception:
+                    continue
+                if (
+                    isinstance(bcfg, dict)
+                    and bcfg.get("mode") == "clock"
+                    and not bcfg.get("no_tc_scaling", False)
+                    and bcfg.get("reference_nps") is None
+                ):
+                    bcfg["reference_nps"] = int(
+                        LEGACY_REFERENCE_NPS["nnue" if bcfg.get("use_nnue", True) else "classical"]
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET config_json=? WHERE job_id=?",
+                        (json.dumps(bcfg), brow["job_id"]),
+                    )
             # Backfill or refresh anomaly_summary once for pre-upgrade jobs whose cached
             # classification predates ANOMALY_SUMMARY_VERSION so /api/overview stays in
             # sync with get_job_detail() without re-scanning tasks on subsequent restarts.
@@ -2143,6 +2165,11 @@ class ClusterStore:
             "nodes": nodes,
             "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
+            **(
+                {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
+                if mode == "clock" and not bool(spec.get("no_tc_scaling", False))
+                else {}
+            ),
             "threads": threads,
             "hash_mb": hash_mb,
             "use_nnue": use_nnue,
@@ -2198,7 +2225,13 @@ class ClusterStore:
             "job_id": job_id,
             "name": name,
             "kind": "sprt",
+            "preset": preset,
             "rule": rule,
+            "tc": cfg["tc"],
+            "elo0": elo0,
+            "elo1": elo1,
+            "max_pairs": max_pairs,
+            "reference_nps": cfg.get("reference_nps"),
             "total_tasks": max_pairs,
             "base_kind": base_kind,
             "base_commit": base_commit,
@@ -2311,6 +2344,11 @@ class ClusterStore:
             "nodes": nodes,
             "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
+            **(
+                {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
+                if mode == "clock" and not bool(spec.get("no_tc_scaling", False))
+                else {}
+            ),
             "hash_mb": hash_mb,
             "use_nnue": use_nnue,
             "nnue_sha256": nnue_sha256,
@@ -2511,6 +2549,12 @@ class ClusterStore:
             req_caps.append(rule_cap)
         if has_dual_nnue and "renju_rule" not in req_caps:
             req_caps.append("renju_rule")
+        if (
+            cfg.get("mode") == "clock"
+            and not cfg.get("no_tc_scaling", False)
+            and cfg.get("reference_nps") is not None
+        ):
+            req_caps.append("pinned_reference_nps")
         if req_caps:
             if not worker_capabilities or any(cap not in worker_capabilities for cap in req_caps):
                 return False
@@ -3042,6 +3086,26 @@ class ClusterStore:
                     reported_rule=res.get("rule"),
                     context=f"task {tidx} rule",
                 )
+                if (
+                    cfg.get("mode") == "clock"
+                    and not cfg.get("no_tc_scaling", False)
+                    and cfg.get("reference_nps") is not None
+                ):
+                    exp_ref_nps = int(cfg["reference_nps"])
+                    got_ref_nps = res.get("reference_nps")
+                    if not is_exact_int(got_ref_nps) or int(got_ref_nps) != exp_ref_nps:
+                        raise ValueError(
+                            f"task {tidx}: reported reference_nps={got_ref_nps!r} != job reference_nps={exp_ref_nps}"
+                        )
+                    rep_wnps = res.get("worker_nps")
+                    rep_scale = res.get("tc_scale")
+                    if is_exact_int(rep_wnps) and int(rep_wnps) > 0 and isinstance(rep_scale, (int, float)) and not isinstance(rep_scale, bool):
+                        exp_scale = exp_ref_nps / int(rep_wnps)
+                        if not math.isclose(float(rep_scale), exp_scale, rel_tol=1e-3, abs_tol=2e-4):
+                            raise ValueError(
+                                f"task {tidx}: reported tc_scale={rep_scale!r} inconsistent with "
+                                f"reference_nps={exp_ref_nps}/worker_nps={rep_wnps} ({exp_scale:.4f})"
+                            )
 
             to_apply: list[tuple[dict[str, Any], int, int]] = []
             reconciled_expired: list[tuple[int, int]] = []
@@ -4609,6 +4673,7 @@ class ClusterWorker:
         tc_ms: tuple[float, float] | None,
         tc_scale: float,
         worker_nps: int,
+        reference_nps: int | None = None,
         staged_nnue_path: Path | None = None,
         staged_nnue_black_path: Path | None = None,
         staged_nnue_white_path: Path | None = None,
@@ -4706,6 +4771,7 @@ class ClusterWorker:
                 "duration_s": round(time.monotonic() - t0, 3),
                 "tc_scale": round(tc_scale, 4),
                 "worker_nps": worker_nps,
+                **({"reference_nps": int(reference_nps)} if reference_nps is not None else {}),
                 "base_sha256": sha_a,
                 "cand_sha256": sha_b,
                 "base_source": src_a,
@@ -5008,6 +5074,7 @@ class ClusterWorker:
             tc_ms: tuple[float, float] | None = None
             tc_scale = 1.0
             worker_nps = 0
+            eff_reference_nps: int | None = None
             if cfg["mode"] == "clock":
                 base_ms, inc_ms = mt.parse_tc(cfg["tc"])
                 if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
@@ -5025,7 +5092,12 @@ class ClusterWorker:
                         nnue_white_sha256=eff_nnue_white_sha,
                         rule=job_rule,
                     )
-                    ref_nps = mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
+                    ref_nps = (
+                        int(cfg["reference_nps"])
+                        if cfg.get("reference_nps") is not None
+                        else mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
+                    )
+                    eff_reference_nps = ref_nps
                     tc_scale = ref_nps / max(1, worker_nps)
                 tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
 
@@ -5053,6 +5125,7 @@ class ClusterWorker:
                             ba, sa, srca, nnma, nnsa,
                             bb, sb, srcb, nnmb, nnsb,
                             oa, ob, tc_ms, tc_scale, worker_nps,
+                            eff_reference_nps,
                             run_nnue_path if use_nnue else None,
                             run_nnue_black_path if use_nnue else None,
                             run_nnue_white_path if use_nnue else None,
@@ -5325,8 +5398,9 @@ def ensure_coordinator_supports_rule(
     token: str | None,
     *,
     dual_nnue: bool = False,
+    extra_caps: list[str] | tuple[str, ...] = (),
 ) -> None:
-    """Fail fast before POST /api/jobs if an older Coordinator lacks rule or dual-NNUE support."""
+    """Fail fast before POST /api/jobs if an older Coordinator lacks required capabilities."""
     eff_rule = mt.normalize_rule(rule, context="--rule")
     req_caps: list[str] = []
     rule_cap = required_capability_for_rule(eff_rule)
@@ -5334,6 +5408,9 @@ def ensure_coordinator_supports_rule(
         req_caps.append(rule_cap)
     if dual_nnue and "renju_rule" not in req_caps:
         req_caps.append("renju_rule")
+    for c in extra_caps:
+        if c and c not in req_caps:
+            req_caps.append(c)
     if not req_caps:
         return
     health = http_json(server_url, "/api/health", "GET", None, token)
@@ -5371,7 +5448,11 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
     ensure_coordinator_supports_rule(
-        args.server, rule, token, dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256)
+        args.server,
+        rule,
+        token,
+        dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
+        extra_caps=("pinned_reference_nps",),
     )
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -5448,7 +5529,11 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
     ensure_coordinator_supports_rule(
-        args.server, rule, token, dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256)
+        args.server,
+        rule,
+        token,
+        dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
+        extra_caps=("pinned_reference_nps",),
     )
     participants = []
     for s in args.participant:
