@@ -1933,14 +1933,31 @@ void test_renju_patterns_and_forbidden_moves() {
 		// must surface (10,7) even when cntT[TH4][P1] == 0.
 		{
 			Position pMasked(RULE_BOARD_SIZE, true, Rule::Renju);
+			Position pMaskedNnue(RULE_BOARD_SIZE, false, Rule::Renju);
 			for (Square sq : {Square(7, 7), Square(5, 7), Square(8, 7), Square(9, 10), Square(9, 7), Square(13, 8),
 							  Square(10, 4), Square(6, 11), Square(10, 6), Square(10, 0), Square(8, 5), Square(6, 8),
 							  Square(11, 8), Square(0, 0), Square(9, 8), Square(8, 3), Square(9, 9)}) {
 				pMasked.make_move(sq);
+				pMaskedNnue.make_move(sq);
 			}
 			check(pMasked.side_to_move() == P2 && pMasked.st().cntT[TH4][P1] == 0 &&
 					  pMasked.type(P1, Square(10, 7)) == Forbid && !pMasked.isForbidden(Square(10, 7)),
 				  "P1-04 R3 fixture must have recursively legal Forbid-masked Black TH4 at (10,7)");
+			check(pMasked.st().cntMaskedTH4Cand >= 1 &&
+					  pMaskedNnue.st().cntMaskedTH4Cand == pMasked.st().cntMaskedTH4Cand &&
+					  pMaskedNnue.effectiveTH4Count(P1) == 1,
+				  "P1-04 R3: classical and NNUE must both track non-zero cntMaskedTH4Cand");
+			{
+				const uint8_t preCand = pMaskedNnue.st().cntMaskedTH4Cand;
+				Position pCopy(pMaskedNnue);
+				check(pCopy.st().cntMaskedTH4Cand == preCand, "P1-04 R3: copy must preserve cntMaskedTH4Cand");
+				pCopy.make_move(Square(10, 7));
+				check(pCopy.st().cntMaskedTH4Cand == preCand - 1 && pCopy.effectiveTH4Count(P1) == 0,
+					  "P1-04 R3: occupying masked TH4 square must decrement cntMaskedTH4Cand");
+				pCopy.undo();
+				check(pCopy.st().cntMaskedTH4Cand == preCand && pCopy.effectiveTH4Count(P1) == 1,
+					  "P1-04 R3: undo must restore cntMaskedTH4Cand");
+			}
 			check(pMasked.hasEffectiveTH4(P1, Square(10, 7)) && pMasked.effectiveTH4Count(P1) == 1 &&
 					  pMasked.hasLegalFourOrHigherThreat(P1, Square(10, 7)),
 				  "P1-04 R3: effectiveTH4 helpers must detect legal Forbid-masked Black TH4 at (10,7)");
@@ -2035,16 +2052,33 @@ void test_renju_patterns_and_forbidden_moves() {
 		// effectiveTH4Count(P1) == 0, isolating hasRenjuMaskedT4H3() across all defence entry points.
 		{
 			Position pMT4H3(RULE_BOARD_SIZE, true, Rule::Renju);
+			Position pMT4H3Nnue(RULE_BOARD_SIZE, false, Rule::Renju);
 			for (Square sq : {Square(7, 7),	 Square(6, 7),	 Square(8, 7),	Square(9, 10), Square(9, 7), Square(13, 8),
 							  Square(10, 4), Square(2, 0),	 Square(10, 6), Square(10, 0), Square(8, 5), Square(6, 8),
 							  Square(11, 8), Square(0, 0),	 Square(9, 8),	Square(8, 3),  Square(9, 9), Square(8, 4),
 							  Square(9, 4),	 Square(14, 14), Square(9, 5)}) {
 				pMT4H3.make_move(sq);
+				pMT4H3Nnue.make_move(sq);
 			}
 			check(pMT4H3.side_to_move() == P2 && pMT4H3.st().cntT[T4H3][P1] == 0 && pMT4H3.effectiveTH4Count(P1) == 0 &&
 					  pMT4H3.type(P1, Square(10, 7)) == Forbid && !pMT4H3.isForbidden(Square(10, 7)) &&
 					  pMT4H3.hasAnyT4H3Candidate(P1),
 				  "T-03a R5: masked T4H3 fixture must isolate hasRenjuMaskedT4H3() with cntT[T4H3][P1]==0");
+			check(pMT4H3.st().cntMaskedT4H3Cand >= 1 &&
+					  pMT4H3Nnue.st().cntMaskedT4H3Cand == pMT4H3.st().cntMaskedT4H3Cand &&
+					  pMT4H3Nnue.hasAnyT4H3Candidate(P1),
+				  "T-03a R5: classical and NNUE must both track non-zero cntMaskedT4H3Cand");
+			{
+				const uint8_t preCand = pMT4H3Nnue.st().cntMaskedT4H3Cand;
+				Position pCopy(pMT4H3Nnue);
+				check(pCopy.st().cntMaskedT4H3Cand == preCand, "T-03a R5: copy must preserve cntMaskedT4H3Cand");
+				pCopy.make_move(Square(10, 7));
+				check(pCopy.st().cntMaskedT4H3Cand == preCand - 1,
+					  "T-03a R5: occupying masked T4H3 square must decrement cntMaskedT4H3Cand");
+				pCopy.undo();
+				check(pCopy.st().cntMaskedT4H3Cand == preCand && pCopy.hasAnyT4H3Candidate(P1),
+					  "T-03a R5: undo must restore cntMaskedT4H3Cand");
+			}
 			const std::vector<Square> t4Defs = genT4H3Defence(pMT4H3);
 			const std::vector<Square> rootDefs = genRootMove(pMT4H3);
 			MovePicker mp(P_main, pMT4H3, nullptr, nullptr, Square::NONE);
@@ -2226,18 +2260,19 @@ void test_renju_patterns_and_forbidden_moves() {
 		const PositionSnapshot emptyNnueSnap = PositionTestAccess::snapshot(pNnue);
 		validate_renju_position(pClass, refBoard, "renju_empty");
 
+		uint8_t maxSeenMaskedTH4Cand = 0;
+		uint8_t maxSeenMaskedT4H3Cand = 0;
 		for (size_t i = 0; i < order.size(); ++i) {
 			pClass.make_move(order[i]);
 			pNnue.make_move(order[i]);
 			refBoard.play(order[i]);
-			if (i < 16 || i % 25 == 0 || i + 1 == order.size()) {
-				validate_renju_position(pClass, refBoard, "renju_fwd_" + std::to_string(i));
-				for (int t = 0; t < FTYPE_NUM; ++t)
-					for (int s = 0; s < SIDE_NUM; ++s)
-						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s], "Renju NNUE vs Classical cntT mismatch");
-				check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
-						  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
-					  "Renju NNUE vs Classical masked candidate count mismatch");
+			check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
+					  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
+				  "Renju NNUE vs Classical masked candidate count mismatch");
+			maxSeenMaskedTH4Cand = std::max(maxSeenMaskedTH4Cand, pClass.st().cntMaskedTH4Cand);
+			maxSeenMaskedT4H3Cand = std::max(maxSeenMaskedT4H3Cand, pClass.st().cntMaskedT4H3Cand);
+			if (i < 16 || i % 25 == 0 || i + 1 == order.size() || pClass.st().cntMaskedTH4Cand > 0 ||
+				pClass.st().cntMaskedT4H3Cand > 0) {
 				int expectedMaskedTH4Cand = 0;
 				int expectedMaskedT4H3Cand = 0;
 				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
@@ -2254,6 +2289,12 @@ void test_renju_patterns_and_forbidden_moves() {
 				check(pClass.st().cntMaskedTH4Cand == expectedMaskedTH4Cand &&
 						  pClass.st().cntMaskedT4H3Cand == expectedMaskedT4H3Cand,
 					  "Renju incremental masked candidate count mismatch vs brute force");
+			}
+			if (i < 16 || i % 25 == 0 || i + 1 == order.size()) {
+				validate_renju_position(pClass, refBoard, "renju_fwd_" + std::to_string(i));
+				for (int t = 0; t < FTYPE_NUM; ++t)
+					for (int s = 0; s < SIDE_NUM; ++s)
+						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s], "Renju NNUE vs Classical cntT mismatch");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical key mismatch");
 				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
 					for (int y = 0; y < RULE_BOARD_SIZE; ++y)
@@ -2262,6 +2303,8 @@ void test_renju_patterns_and_forbidden_moves() {
 							  "Renju NNUE vs Classical unit cache mismatch");
 			}
 		}
+		check(maxSeenMaskedTH4Cand > 0 && maxSeenMaskedT4H3Cand > 0,
+			  "Renju 225-move stress sequence must exercise non-zero masked TH4 and T4H3 candidate counts");
 
 		Position copied(pClass);
 		validate_renju_position(copied, refBoard, "renju_copy_ctor");
@@ -2273,15 +2316,15 @@ void test_renju_patterns_and_forbidden_moves() {
 			pClass.undo();
 			pNnue.undo();
 			refBoard.undo();
+			check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
+					  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
+				  "Renju NNUE vs Classical undo masked candidate count mismatch");
 			if (i % 25 == 0 || i == 0) {
 				validate_renju_position(pClass, refBoard, "renju_undo_" + std::to_string(i));
 				for (int t = 0; t < FTYPE_NUM; ++t)
 					for (int s = 0; s < SIDE_NUM; ++s)
 						check(pNnue.st().cntT[t][s] == pClass.st().cntT[t][s],
 							  "Renju NNUE vs Classical undo cntT mismatch");
-				check(pNnue.st().cntMaskedTH4Cand == pClass.st().cntMaskedTH4Cand &&
-						  pNnue.st().cntMaskedT4H3Cand == pClass.st().cntMaskedT4H3Cand,
-					  "Renju NNUE vs Classical undo masked candidate count mismatch");
 				check(pNnue.key() == pClass.key(), "Renju NNUE vs Classical undo key mismatch");
 				for (int x = 0; x < RULE_BOARD_SIZE; ++x)
 					for (int y = 0; y < RULE_BOARD_SIZE; ++y)
