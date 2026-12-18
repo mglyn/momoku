@@ -24,6 +24,7 @@ Key capabilities:
 from __future__ import annotations
 
 import argparse
+import collections
 from contextlib import contextmanager
 import concurrent.futures
 import dataclasses
@@ -37,6 +38,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import random
 import re
 import shutil
@@ -61,14 +63,15 @@ import momoku_tune as mt  # noqa: E402
 
 DASHBOARD_TEMPLATE = SCRIPT_DIR / "cluster_dashboard_template.html"
 DEFAULT_WORKER_STALE_S = 90.0
+DEFAULT_HEARTBEAT_RECLAIM_S = 180.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
 COORDINATOR_PROTOCOL_VERSION = 2
 LEGACY_REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
-COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule", "pinned_reference_nps")
-WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule", "pinned_reference_nps")
+COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule", "pinned_reference_nps", "async_spsa", "pipelines", "only_job_id")
+WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule", "pinned_reference_nps", "async_spsa")
 
 
 def required_capability_for_rule(rule: str) -> str | None:
@@ -468,6 +471,12 @@ def find_forbidden_database_opts_in_job_cfg(job_kind: str, cfg: dict[str, Any]) 
     if job_kind == "sprt":
         sides.append(("base_opts", cfg.get("base_opts")))
         sides.append(("cand_opts", cfg.get("cand_opts")))
+    elif job_kind == "spsa":
+        sides.append(("base_opts", cfg.get("base_opts")))
+        for p in cfg.get("params") or []:
+            if isinstance(p, dict) and isinstance(p.get("name"), str):
+                if p["name"].strip().lower() in mt.DATABASE_OPTION_NAMES:
+                    found.append(f"spsa.params.{p['name']}")
     else:
         for p in cfg.get("participants") or []:
             if isinstance(p, dict):
@@ -746,6 +755,309 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
             ):
                 raise ValueError(f"task {res['task_idx']}: invalid {mv_key}")
     return res
+
+
+def validate_spsa_result_record(res: Any) -> dict[str, Any]:
+    """Strictly validate one submitted asynchronous SPSA micro-batch result."""
+    if not isinstance(res, dict):
+        raise ValueError("each submitted SPSA result must be a JSON object")
+    if not is_exact_int(res.get("task_idx")) or res["task_idx"] < 0:
+        raise ValueError(f"invalid task_idx: {res.get('task_idx')!r}")
+    if not is_exact_int(res.get("lease_epoch")) or res["lease_epoch"] < 1:
+        raise ValueError(f"task {res['task_idx']}: missing or invalid lease_epoch")
+    fault = res.get("fault")
+    if fault is not None:
+        if not isinstance(fault, str) or not fault.strip():
+            raise ValueError(f"task {res['task_idx']}: fault must be a non-empty string")
+        return res
+    for field in ("spsa_pairs", "wins", "draws", "losses"):
+        if field not in res or not is_exact_int(res[field]):
+            raise ValueError(f"task {res['task_idx']}: missing or non-integer field {field!r}")
+    pairs = int(res["spsa_pairs"])
+    wins = int(res["wins"])
+    draws = int(res["draws"])
+    losses = int(res["losses"])
+    if pairs < 1 or wins < 0 or draws < 0 or losses < 0:
+        raise ValueError(f"task {res['task_idx']}: invalid SPSA counts pairs={pairs} W/D/L={wins}/{draws}/{losses}")
+    if wins + draws + losses != 2 * pairs:
+        raise ValueError(
+            f"task {res['task_idx']}: SPSA W+D+L must equal 2*pairs ({2 * pairs}), got {wins}+{draws}+{losses}"
+        )
+    forfeit = res.get("forfeit")
+    if forfeit is not None and not isinstance(forfeit, (dict, str)):
+        raise ValueError(f"task {res['task_idx']}: invalid forfeit field")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Async SPSA Parameter Catalog & Webhook Notifier
+# ---------------------------------------------------------------------------
+
+_SEARCH_PARAM_ENTRY_RE = re.compile(
+    r'\{\s*"([A-Za-z0-9_]+)"\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*&SearchParams::([A-Za-z0-9_]+)\s*,\s*"([A-Za-z0-9_]+)"\s*\}'
+)
+_SEARCH_PARAM_ASSIGN_RE = re.compile(r"\bp\.([A-Za-z0-9_]+)\s*=\s*(-?\d+)\s*;")
+_FORBIDDEN_SPSA_PARAM_NAMES = frozenset(
+    {
+        "threads",
+        "hash",
+        "rule",
+        "nnuefile",
+        "nnueblackfile",
+        "nnuewhitefile",
+        "evalfile",
+        "policyfile",
+        *mt.DATABASE_OPTION_NAMES,
+    }
+)
+
+
+def _extract_brace_function_body(src: str, fn_name: str) -> str:
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\([^)]*\)[^{{]*\{{", src)
+    if not m:
+        return ""
+    start = m.end()
+    depth = 1
+    i = start
+    while i < len(src) and depth > 0:
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+        i += 1
+    return src[start : max(start, i - 1)]
+
+
+def load_tunable_params_from_source(repo_dir: Path, rule: str = mt.DEFAULT_RULE) -> list[dict[str, Any]]:
+    """Parse tunable SearchParams catalog directly from src/search_params.h without needing a compiled binary."""
+    eff_rule = mt.normalize_rule(rule, context="SPSA rule")
+    hdr = Path(repo_dir) / "src" / "search_params.h"
+    if not hdr.is_file():
+        raise FileNotFoundError(f"search_params.h not found under repo {repo_dir}")
+    src = hdr.read_text(encoding="utf-8", errors="replace")
+    rule_overrides: dict[str, int] = {}
+    if eff_rule == "standard":
+        body = _extract_brace_function_body(src, "makeStandardDefaultSearchParams")
+        for fm in _SEARCH_PARAM_ASSIGN_RE.finditer(body):
+            rule_overrides[fm.group(1)] = int(fm.group(2))
+    elif eff_rule == "renju":
+        body = _extract_brace_function_body(src, "makeRenjuDefaultSearchParams")
+        for fm in _SEARCH_PARAM_ASSIGN_RE.finditer(body):
+            rule_overrides[fm.group(1)] = int(fm.group(2))
+
+    params: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in _SEARCH_PARAM_ENTRY_RE.finditer(src):
+        name = m.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        default_val = int(m.group(2))
+        lo = int(m.group(3))
+        hi = int(m.group(4))
+        step = int(m.group(5))
+        field_name = m.group(6)
+        category = m.group(7)
+        if field_name in rule_overrides:
+            default_val = rule_overrides[field_name]
+        params.append(
+            {
+                "name": name,
+                "field": field_name,
+                "default": default_val,
+                "initial": default_val,
+                "min": lo,
+                "max": hi,
+                "step": max(1, step),
+                "category": category,
+            }
+        )
+    if not params:
+        raise ValueError(f"no tunable parameters parsed from {hdr}")
+    return params
+
+
+def parse_param_spec(raw: str) -> dict[str, Any]:
+    """Parse 'Name=Init:Min:Max:Step' into a validated SPSA parameter descriptor."""
+    text = str(raw or "").strip()
+    if "=" not in text:
+        raise ValueError(f"invalid --param-spec {raw!r}; expected Name=Init:Min:Max:Step")
+    name, rhs = text.split("=", 1)
+    name = name.strip()
+    parts = [p.strip() for p in rhs.split(":")]
+    if not name or len(parts) != 4:
+        raise ValueError(f"invalid --param-spec {raw!r}; expected Name=Init:Min:Max:Step")
+    init_v = float(parts[0])
+    lo = float(parts[1])
+    hi = float(parts[2])
+    step = float(parts[3])
+    return normalize_spsa_params([{"name": name, "initial": init_v, "min": lo, "max": hi, "step": step}])[0]
+
+
+def normalize_spsa_params(raw_params: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_params, list) or not raw_params:
+        raise ValueError("SPSA requires a non-empty list of parameter specs")
+    out: list[dict[str, Any]] = []
+    seen_ci: set[str] = set()
+    for idx, item in enumerate(raw_params):
+        if not isinstance(item, dict):
+            raise ValueError(f"SPSA param[{idx}] must be an object")
+        name = str(item.get("name") or "").strip()
+        if not name or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            raise ValueError(f"SPSA param[{idx}]: invalid parameter name {name!r}")
+        if name.lower() in _FORBIDDEN_SPSA_PARAM_NAMES:
+            raise ValueError(f"SPSA param {name!r} is a reserved/forbidden engine option")
+        if name.lower() in seen_ci:
+            raise ValueError(f"duplicate SPSA parameter {name!r}")
+        seen_ci.add(name.lower())
+        lo = _require_finite_float(item.get("min"), f"param {name} min")
+        hi = _require_finite_float(item.get("max"), f"param {name} max")
+        if lo >= hi:
+            raise ValueError(f"SPSA param {name!r}: min ({lo}) must be < max ({hi})")
+        init_raw = item.get("initial", item.get("default"))
+        init_v = _require_finite_float(init_raw, f"param {name} initial")
+        if not (lo <= init_v <= hi):
+            raise ValueError(f"SPSA param {name!r}: initial ({init_v}) outside [{lo}, {hi}]")
+        step = _require_finite_float(item.get("step"), f"param {name} step")
+        if step <= 0.0:
+            raise ValueError(f"SPSA param {name!r}: step ({step}) must be > 0")
+        out.append(
+            {
+                "name": name,
+                "field": str(item.get("field") or ""),
+                "initial": init_v,
+                "min": lo,
+                "max": hi,
+                "step": step,
+                "category": str(item.get("category") or "custom"),
+            }
+        )
+    return out
+
+
+def validate_spsa_openings_not_held_out(
+    openings_spec: str,
+    openings_path: Path,
+    rule: str,
+    raw_openings: list[dict[str, Any]] | None = None,
+) -> None:
+    """Anti-gaming guardrail: block held-out LTC / blind-review books by path AND D4-symmetric content."""
+    low_spec = openings_spec.strip().lower()
+    low_name = openings_path.name.lower()
+    if low_spec in ("ltc", "ltc_validate", "ltc_validate_256", "ltc_standard", "ltc_standard_256", "ltc_renju", "ltc_renju_256"):
+        raise ValueError(f"SPSA tuning must NEVER use held-out LTC book ({openings_spec!r}); use STC book instead")
+    if "ltc" in low_name or "blind_review" in low_name:
+        raise ValueError(f"SPSA tuning must NEVER use held-out/blind book ({openings_path.name!r}); use STC book instead")
+    held_out_books: list[Path] = []
+    seen_held_out: set[Path] = set()
+    for cand_book in (
+        mt.DEFAULT_LTC_OPENINGS,
+        mt.DEFAULT_STANDARD_LTC_OPENINGS,
+        mt.DEFAULT_RENJU_LTC_OPENINGS,
+        *(mt.find_private_openings(r) for r in mt.SUPPORTED_RULES),
+    ):
+        if cand_book and cand_book.is_file():
+            resolved_book = cand_book.resolve()
+            if resolved_book not in seen_held_out:
+                seen_held_out.add(resolved_book)
+                held_out_books.append(resolved_book)
+    resolved_src = openings_path.resolve()
+    for held_out in held_out_books:
+        if resolved_src == held_out:
+            raise ValueError(f"SPSA tuning must NEVER use held-out book ({held_out.name})")
+    if raw_openings is None:
+        raw_openings = mt.load_match_openings(openings_path, None, rule=rule)
+    for held_out in held_out_books:
+        mt.check_disjoint_openings(raw_openings, held_out)
+
+
+def build_spsa_cpp_snippet(rule: str, param_defs: list[dict[str, Any]], avg_int: dict[str, int]) -> str:
+    fn_hint = {
+        "freestyle": "SearchParams defaults (src/search_params.h)",
+        "standard": "makeStandardDefaultSearchParams() (src/search_params.h)",
+        "renju": "makeRenjuDefaultSearchParams() (src/search_params.h)",
+    }.get(rule, f"SearchParams ({rule})")
+    lines: list[str] = [f"// Converged Polyak-Ruppert SPSA defaults -> {fn_hint}"]
+    for p in param_defs:
+        name = p["name"]
+        init_i = int(round(float(p["initial"])))
+        cur_i = int(avg_int.get(name, init_i))
+        if cur_i == init_i:
+            continue
+        default_field = re.sub(r"^([A-Z]+)(?=[A-Z][a-z]|$)", lambda m: m.group(1).lower(), name)
+        if default_field == name:
+            default_field = name[0].lower() + name[1:]
+        field = p.get("field") or default_field
+        lines.append(f"p.{field} = {cur_i}; // was {init_i}")
+    if len(lines) == 1:
+        lines.append("// (all parameters remained at initial defaults)")
+    return "\n".join(lines)
+
+
+class ClusterNotifier:
+    """Non-blocking background webhook dispatcher for job completion & fleet-idle alerts."""
+
+    def __init__(self, webhook_url: str | None, fmt: str = "generic", timeout_s: float = 5.0):
+        self.webhook_url = (webhook_url or "").strip()
+        self.fmt = (fmt or "generic").strip().lower()
+        if self.fmt not in ("generic", "feishu", "dingtalk"):
+            raise ValueError(f"unsupported notify format {fmt!r}; expected generic, feishu, or dingtalk")
+        self.timeout_s = max(1.0, float(timeout_s))
+        self._q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
+        self._thread: threading.Thread | None = None
+        if self.webhook_url:
+            self._thread = threading.Thread(target=self._loop, name="cluster-notifier", daemon=True)
+            self._thread.start()
+
+    def emit(self, event: str, title: str, message: str, payload: dict[str, Any] | None = None) -> None:
+        if not self.webhook_url:
+            return
+        item = {
+            "event": event,
+            "title": title,
+            "message": message,
+            "time": utc_iso(),
+            "payload": payload or {},
+        }
+        try:
+            self._q.put_nowait(item)
+        except queue.Full:
+            pass
+
+    def close(self) -> None:
+        if self._thread is None:
+            return
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def _format_body(self, item: dict[str, Any]) -> dict[str, Any]:
+        text = f"[Momoku Cluster] {item['title']}\n{item['message']}"
+        if self.fmt == "feishu":
+            return {"msg_type": "text", "content": {"text": text}}
+        if self.fmt == "dingtalk":
+            return {"msgtype": "text", "text": {"content": text}}
+        return item
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            try:
+                raw = json.dumps(self._format_body(item), ensure_ascii=False).encode("utf-8")
+                req = urlrequest.Request(
+                    self.webhook_url,
+                    data=raw,
+                    method="POST",
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                )
+                with urlrequest.urlopen(req, timeout=self.timeout_s):
+                    pass
+            except Exception as exc:
+                print(f"[cluster:notify] webhook failed ({item.get('event')}): {exc}", file=sys.stderr, flush=True)
 
 
 def resolve_openings_file(spec: str, rule: str = mt.DEFAULT_RULE) -> Path:
@@ -1541,13 +1853,43 @@ CREATE TABLE IF NOT EXISTS task_leases (
     settled_at REAL,
     PRIMARY KEY (job_id, task_idx, lease_epoch)
 );
+
+CREATE TABLE IF NOT EXISTS spsa_updates (
+    job_id TEXT NOT NULL,
+    update_idx INTEGER NOT NULL,
+    task_idx INTEGER NOT NULL,
+    completed_at REAL NOT NULL,
+    pairs INTEGER NOT NULL,
+    wins INTEGER NOT NULL,
+    draws INTEGER NOT NULL,
+    losses INTEGER NOT NULL,
+    diff REAL NOT NULL,
+    theta_json TEXT NOT NULL,
+    avg_json TEXT NOT NULL,
+    PRIMARY KEY (job_id, update_idx)
+);
+
+CREATE TABLE IF NOT EXISTS cluster_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
 class ClusterStore:
-    def __init__(self, db_path: Path, repo_dir: Path | None = None):
+    def __init__(
+        self,
+        db_path: Path,
+        repo_dir: Path | None = None,
+        *,
+        notifier: ClusterNotifier | None = None,
+        heartbeat_reclaim_s: float = DEFAULT_HEARTBEAT_RECLAIM_S,
+    ):
         self.db_path = db_path
         self.repo_dir = (repo_dir or REPO_ROOT).resolve()
+        self.notifier = notifier
+        self.heartbeat_reclaim_s = max(0.0, float(heartbeat_reclaim_s))
+        self._pending_notifications: list[tuple[str, str, str, dict[str, Any]]] = []
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         # isolation_level=None puts sqlite3 in explicit transaction control so
@@ -1576,6 +1918,8 @@ class ClusterStore:
             if "lease_epoch" not in task_cols:
                 self.conn.execute("ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0")
                 self.conn.execute("UPDATE tasks SET lease_epoch = attempts WHERE lease_epoch = 0 AND attempts > 0")
+            if "payload_json" not in task_cols:
+                self.conn.execute("ALTER TABLE tasks ADD COLUMN payload_json TEXT")
             lease_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(task_leases)").fetchall()}
             if "state" not in lease_cols:
                 self.conn.execute("ALTER TABLE task_leases ADD COLUMN state TEXT NOT NULL DEFAULT 'open'")
@@ -1914,19 +2258,131 @@ class ClusterStore:
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
+        pending: list[tuple[str, str, str, dict[str, Any]]] = []
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
                 self.conn.execute("COMMIT")
+                if self._pending_notifications:
+                    pending = list(self._pending_notifications)
+                    self._pending_notifications.clear()
             except Exception:
+                self._pending_notifications.clear()
                 if self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
                 raise
+        if pending and self.notifier is not None:
+            for ev, title, msg, payload in pending:
+                self.notifier.emit(ev, title, msg, payload)
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+        if self.notifier is not None:
+            self.notifier.close()
+
+    def _queue_notification_locked(
+        self, event: str, title: str, message: str, payload: dict[str, Any] | None = None
+    ) -> None:
+        if self.notifier is not None:
+            self._pending_notifications.append((event, title, message, payload or {}))
+
+    def _flush_notifications(self) -> None:
+        with self._lock:
+            if not self._pending_notifications:
+                return
+            items = list(self._pending_notifications)
+            self._pending_notifications.clear()
+        if self.notifier is None:
+            return
+        for ev, title, msg, payload in items:
+            self.notifier.emit(ev, title, msg, payload)
+
+    def _get_meta_locked(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM cluster_meta WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+    def _set_meta_locked(self, key: str, value: str | None) -> None:
+        if value is None:
+            self.conn.execute("DELETE FROM cluster_meta WHERE key=?", (key,))
+        else:
+            self.conn.execute(
+                "INSERT INTO cluster_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def _update_fleet_idle_locked(self, now: float) -> dict[str, Any]:
+        active_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE status IN ('running', 'queued', 'draining')"
+            ).fetchone()["c"]
+        )
+        running_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE status IN ('running', 'draining')"
+            ).fetchone()["c"]
+        )
+        total_jobs = int(self.conn.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()["c"])
+        online_rows = self.conn.execute(
+            "SELECT slots, busy_slots FROM workers WHERE last_seen >= ?", (now - DEFAULT_WORKER_STALE_S,)
+        ).fetchall()
+        online_w = len(online_rows)
+        total_slots = sum(int(r["slots"]) for r in online_rows)
+        busy_slots = sum(int(r["busy_slots"]) for r in online_rows)
+        util_pct = round(100.0 * busy_slots / max(1, total_slots), 1) if total_slots > 0 else 0.0
+
+        if active_cnt > 0:
+            self._set_meta_locked("fleet_idle_since", None)
+            self._set_meta_locked("fleet_idle_notified", None)
+            state = "BUSY" if running_cnt > 0 else "QUEUED"
+            return {
+                "state": state,
+                "idle_since": None,
+                "idle_seconds": 0.0,
+                "online_workers": online_w,
+                "total_slots": total_slots,
+                "busy_slots": busy_slots,
+                "utilization_pct": util_pct,
+            }
+
+        idle_since_raw = self._get_meta_locked("fleet_idle_since")
+        if idle_since_raw is None:
+            idle_since = now
+            if total_jobs > 0:
+                self._set_meta_locked("fleet_idle_since", f"{now:.3f}")
+        else:
+            try:
+                idle_since = float(idle_since_raw)
+            except ValueError:
+                idle_since = now
+                self._set_meta_locked("fleet_idle_since", f"{now:.3f}")
+
+        idle_s = max(0.0, now - idle_since) if total_jobs > 0 else 0.0
+        if total_jobs > 0 and online_w > 0:
+            notified_raw = self._get_meta_locked("fleet_idle_notified")
+            if notified_raw != f"{idle_since:.3f}":
+                self._set_meta_locked("fleet_idle_notified", f"{idle_since:.3f}")
+                self._queue_notification_locked(
+                    "FLEET_ALL_IDLE",
+                    "全部队列任务已完成 — 算力节点已空闲",
+                    f"当前队列已清空（0 运行/排队任务），仍有 {online_w} 台在线节点（共 {total_slots} 槽位）处于空闲状态。",
+                    {
+                        "online_workers": online_w,
+                        "total_slots": total_slots,
+                        "idle_since": utc_iso(idle_since),
+                    },
+                )
+        return {
+            "state": "ALL_IDLE",
+            "idle_since": utc_iso(idle_since) if total_jobs > 0 else None,
+            "idle_seconds": round(idle_s, 1),
+            "online_workers": online_w,
+            "total_slots": total_slots,
+            "busy_slots": busy_slots,
+            "utilization_pct": util_pct,
+        }
 
     # -- Workers --
 
@@ -2076,9 +2532,77 @@ class ClusterStore:
                 "skipped_leased": skipped_leased,
             }
 
-    # -- Job Creation --
+    # -- Job Creation & Pipelines --
 
-    def create_sprt_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_follow_up_spec(
+        self, raw: Any, *, parent_kind: str, rule: str
+    ) -> dict[str, Any] | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("follow_up must be a JSON object")
+        f_kind = str(raw.get("kind") or "sprt").strip().lower()
+        if f_kind != "sprt":
+            raise ValueError(f"unsupported follow_up kind {f_kind!r}; expected 'sprt'")
+        preset = str(raw.get("preset") or ("ltc" if parent_kind == "sprt" else "stc")).strip().lower()
+        if preset not in mt.PRESETS:
+            raise ValueError(f"unsupported follow_up preset {preset!r}; expected one of {sorted(mt.PRESETS)}")
+        preset_cfg = mt.PRESETS[preset]
+        elo0 = _require_finite_float(preset_cfg["elo0"] if raw.get("elo0") is None else raw["elo0"], "follow_up.elo0")
+        elo1 = _require_finite_float(preset_cfg["elo1"] if raw.get("elo1") is None else raw["elo1"], "follow_up.elo1")
+        if elo0 >= elo1:
+            raise ValueError(f"follow_up SPRT requires elo0 < elo1, got elo0={elo0}, elo1={elo1}")
+        max_pairs = (
+            _require_positive_int(raw["max_pairs"], "follow_up.max_pairs")
+            if raw.get("max_pairs") is not None
+            else None
+        )
+        min_pairs = (
+            _require_positive_int(raw["min_pairs"], "follow_up.min_pairs")
+            if raw.get("min_pairs") is not None
+            else None
+        )
+        mode = str(raw.get("mode") or "clock").strip().lower()
+        if mode not in ("clock", "movetime", "nodes"):
+            raise ValueError(f"unsupported follow_up mode {mode!r}")
+        tc = str(raw["tc"]) if raw.get("tc") else None
+        if mode == "clock" and tc is not None:
+            mt.parse_tc(tc)
+        openings_spec = str(raw.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
+        # Fail fast if target opening book does not exist or fails rule/format validation on coordinator.
+        fu_openings_path = resolve_openings_file(openings_spec, rule=rule)
+        mt.load_match_openings(fu_openings_path, None, rule=rule)
+        priority_delta = int(raw.get("priority_delta", 1))
+        nested_raw = raw.get("follow_up")
+        nested = (
+            self._normalize_follow_up_spec(nested_raw, parent_kind="sprt", rule=rule)
+            if nested_raw is not None
+            else None
+        )
+        out: dict[str, Any] = {
+            "kind": "sprt",
+            "preset": preset,
+            "mode": mode,
+            "tc": tc,
+            "elo0": elo0,
+            "elo1": elo1,
+            "max_pairs": max_pairs,
+            "min_pairs": min_pairs,
+            "openings": openings_spec,
+            "priority_delta": priority_delta,
+            "name": str(raw["name"]).strip() if raw.get("name") else None,
+            "nodes": _require_positive_int(raw["nodes"], "follow_up.nodes") if raw.get("nodes") is not None else None,
+            "movetime": (
+                _require_positive_int(raw["movetime"], "follow_up.movetime")
+                if raw.get("movetime") is not None
+                else None
+            ),
+        }
+        if nested is not None:
+            out["follow_up"] = nested
+        return out
+
+    def _prepare_sprt_job(self, spec: dict[str, Any]) -> tuple[str, str, int, int, dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
         preset = str(spec.get("preset") or "stc")
         if preset not in mt.PRESETS:
             raise ValueError(f"unsupported preset {preset!r}; expected one of {sorted(mt.PRESETS)}")
@@ -2161,10 +2685,12 @@ class ClusterStore:
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
         max_pairs = len(scheduled)
+        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="sprt", rule=rule)
 
         job_id = str(spec.get("job_id") or make_job_id("sprt"))
         name = str(spec.get("name") or f"{cand_ref} vs {base_ref} ({preset.upper()})")
-        cfg = {
+        priority = int(spec.get("priority", 0))
+        cfg: dict[str, Any] = {
             "preset": preset,
             "rule": rule,
             "base_kind": base_kind,
@@ -2209,6 +2735,8 @@ class ClusterStore:
             "openings_name": openings_path.name,
             "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
+            **({"follow_up": follow_up} if follow_up is not None else {}),
+            **({"parent_job_id": str(spec["parent_job_id"])} if spec.get("parent_job_id") else {}),
         }
         empty_sprt = dataclasses.asdict(mt.compute_pentanomial_sprt([0, 0, 0, 0, 0], 0, 0, 0, elo0, elo1, alpha, beta))
         summary = {
@@ -2220,25 +2748,7 @@ class ClusterStore:
             "scored_draws": 0,
             "scored_losses": 0,
         }
-        now = utc_now()
-
-        with self._tx():
-            self.conn.execute(
-                """
-                INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
-                                  created_at, config_json, summary_json)
-                VALUES (?, ?, 'sprt', 'queued', ?, ?, ?, ?, ?)
-                """,
-                (job_id, name, int(spec.get("priority", 0)), threads, now, json.dumps(cfg), json.dumps(summary)),
-            )
-            self.conn.executemany(
-                """
-                INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state)
-                VALUES (?, ?, 0, ?, ?, ?, 'pending')
-                """,
-                [(job_id, idx, idx, op["id"], json.dumps(op["moves"])) for idx, op in enumerate(scheduled)],
-            )
-        return {
+        meta_resp = {
             "job_id": job_id,
             "name": name,
             "kind": "sprt",
@@ -2255,6 +2765,419 @@ class ClusterStore:
             "cand_kind": cand_kind,
             "cand_commit": cand_commit,
         }
+        return job_id, name, priority, threads, cfg, summary, scheduled, meta_resp
+
+    def _insert_sprt_job_locked(
+        self,
+        job_id: str,
+        name: str,
+        priority: int,
+        threads: int,
+        cfg: dict[str, Any],
+        summary: dict[str, Any],
+        scheduled: list[dict[str, Any]],
+        now: float,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
+                              created_at, config_json, summary_json)
+            VALUES (?, ?, 'sprt', 'queued', ?, ?, ?, ?, ?)
+            """,
+            (job_id, name, priority, threads, now, json.dumps(cfg), json.dumps(summary)),
+        )
+        self.conn.executemany(
+            """
+            INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state)
+            VALUES (?, ?, 0, ?, ?, ?, 'pending')
+            """,
+            [(job_id, idx, idx, op["id"], json.dumps(op["moves"])) for idx, op in enumerate(scheduled)],
+        )
+        self._set_meta_locked("fleet_idle_since", None)
+        self._set_meta_locked("fleet_idle_notified", None)
+
+    def create_sprt_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+        job_id, name, priority, threads, cfg, summary, scheduled, meta_resp = self._prepare_sprt_job(spec)
+        now = utc_now()
+        with self._tx():
+            self._insert_sprt_job_locked(job_id, name, priority, threads, cfg, summary, scheduled, now)
+        return meta_resp
+
+    def create_spsa_job(self, spec: dict[str, Any]) -> dict[str, Any]:
+        rule = mt.normalize_rule(spec.get("rule"), context="SPSA rule")
+        if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
+        mode = str(spec.get("mode") or "movetime").strip().lower()
+        if mode not in ("clock", "movetime", "nodes"):
+            raise ValueError(f"unsupported SPSA mode {mode!r}; expected 'clock', 'movetime', or 'nodes'")
+        tc = str(spec.get("tc") or "10+0.1")
+        if mode == "clock":
+            mt.parse_tc(tc)
+        nodes = _require_positive_int(20_000 if spec.get("nodes") is None else spec["nodes"], "nodes")
+        movetime = _require_positive_int(150 if spec.get("movetime") is None else spec["movetime"], "movetime")
+        threads = _require_positive_int(1 if spec.get("threads") is None else spec["threads"], "threads")
+        if threads != 1:
+            raise ValueError(f"SPSA requires threads=1, got {threads}")
+        hash_mb = _require_positive_int(16 if spec.get("hash_mb") is None else spec["hash_mb"], "hash_mb")
+        seed = int(spec.get("seed", 42))
+        pairs_per_batch = _require_positive_int(
+            2 if spec.get("pairs_per_batch") is None else spec["pairs_per_batch"], "pairs_per_batch"
+        )
+        if pairs_per_batch > 64:
+            raise ValueError(f"SPSA pairs_per_batch must be <= 64, got {pairs_per_batch}")
+        total_pairs_raw = spec.get("total_pairs")
+        if total_pairs_raw is not None:
+            total_pairs = _require_positive_int(total_pairs_raw, "total_pairs")
+            total_batches = max(1, math.ceil(total_pairs / pairs_per_batch))
+        else:
+            total_batches = _require_positive_int(
+                2000 if spec.get("total_batches") is None else spec["total_batches"], "total_batches"
+            )
+            total_pairs = total_batches * pairs_per_batch
+
+        lr = _require_finite_float(0.20 if spec.get("lr") is None else spec["lr"], "lr")
+        if lr <= 0.0:
+            raise ValueError(f"SPSA lr must be > 0, got {lr}")
+        alpha_exp = _require_finite_float(0.602 if spec.get("alpha_exp") is None else spec["alpha_exp"], "alpha_exp")
+        gamma_exp = _require_finite_float(0.101 if spec.get("gamma_exp") is None else spec["gamma_exp"], "gamma_exp")
+        if alpha_exp <= 0.0 or gamma_exp <= 0.0:
+            raise ValueError("SPSA alpha_exp and gamma_exp must be > 0")
+        a_const = _require_finite_float(
+            max(10.0, 0.1 * total_batches) if spec.get("A") is None else spec["A"], "A"
+        )
+        if a_const < 0.0:
+            raise ValueError(f"SPSA A must be >= 0, got {a_const}")
+        tail_frac = _require_finite_float(0.25 if spec.get("tail_frac") is None else spec["tail_frac"], "tail_frac")
+        if not (0.0 < tail_frac <= 1.0):
+            raise ValueError(f"SPSA tail_frac must be in (0, 1], got {tail_frac}")
+
+        watchdog_s = _require_finite_float(60.0 if spec.get("watchdog_s") is None else spec["watchdog_s"], "watchdog_s")
+        if watchdog_s <= 0.0:
+            raise ValueError(f"watchdog_s must be > 0, got {watchdog_s}")
+        lease_ttl_s = _require_finite_float(
+            DEFAULT_LEASE_TTL_S if spec.get("lease_ttl_s") is None else spec["lease_ttl_s"], "lease_ttl_s"
+        )
+        if lease_ttl_s < 30.0:
+            raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
+        batch_size = _require_positive_int(1 if spec.get("batch_size") is None else spec["batch_size"], "batch_size")
+
+        use_nnue = not bool(spec.get("no_nnue", False))
+        nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
+            use_nnue,
+            spec.get("nnue_sha256"),
+            spec.get("nnue_black_sha256"),
+            spec.get("nnue_white_sha256"),
+        )
+        base_opts = sanitize_and_validate_threads(
+            spec.get("base_opts"), threads, "SPSA base_opts", expected_hash_mb=hash_mb
+        )
+        reject_nnue_file_in_opts(base_opts, "SPSA base_opts")
+
+        engine_ref = str(spec.get("engine_ref") or spec.get("base_ref") or "").strip()
+        if not engine_ref:
+            raise ValueError("SPSA requires engine_ref")
+        engine_kind, engine_commit, engine_allowed_sha = normalize_engine_spec(
+            ref=engine_ref,
+            commit=spec.get("engine_commit") or spec.get("base_commit"),
+            kind=spec.get("engine_kind") or spec.get("base_kind"),
+            allowed_sha256=spec.get("engine_allowed_sha256") or spec.get("base_allowed_sha256"),
+            context="SPSA engine",
+            repo_dir=self.repo_dir,
+        )
+
+        params = normalize_spsa_params(spec.get("params"))
+        # Prevent conflicting fixed base_opts overriding a tuned SPSA parameter.
+        base_ci = {k.lower(): k for k in base_opts}
+        for p in params:
+            if p["name"].lower() in base_ci:
+                raise ValueError(
+                    f"SPSA parameter {p['name']!r} cannot also be pinned in base_opts ({base_ci[p['name'].lower()]!r})"
+                )
+
+        draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
+        openings_spec = str(spec.get("openings") or "stc")
+        openings_path = resolve_openings_file(openings_spec, rule=rule)
+        raw_openings = mt.load_match_openings(openings_path, draw_adj, rule=rule)
+        validate_spsa_openings_not_held_out(openings_spec, openings_path, rule, raw_openings=raw_openings)
+        # Always allow wrap-around for large SPSA pair budgets on STC book.
+        scheduled, openings_sha256 = load_and_schedule_openings(
+            openings_path, total_pairs, seed, "clock" if mode == "clock" else "movetime", draw_adj, rule=rule
+        )
+        if len(scheduled) < total_pairs:
+            scheduled = (scheduled * ((total_pairs // max(1, len(scheduled))) + 1))[:total_pairs]
+
+        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="spsa", rule=rule)
+        job_id = str(spec.get("job_id") or make_job_id("spsa"))
+        name = str(spec.get("name") or f"SPSA {rule} {len(params)}p ({engine_ref})")
+        priority = int(spec.get("priority", 0))
+        tail_count = max(1, min(total_batches, int(round(total_batches * tail_frac))))
+        tail_start_update = total_batches - tail_count + 1
+
+        cfg: dict[str, Any] = {
+            "rule": rule,
+            "engine_kind": engine_kind,
+            "engine_ref": engine_ref,
+            "engine_commit": engine_commit,
+            "engine_allowed_sha256": engine_allowed_sha,
+            "base_opts": base_opts,
+            "params": params,
+            "mode": mode,
+            "tc": tc if mode == "clock" else None,
+            "nodes": nodes,
+            "movetime": movetime,
+            "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
+            **(
+                {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
+                if (mode == "clock" and not bool(spec.get("no_tc_scaling", False)))
+                else {}
+            ),
+            "threads": threads,
+            "hash_mb": hash_mb,
+            "use_nnue": use_nnue,
+            "nnue_sha256": nnue_sha256,
+            **(
+                {"nnue_black_sha256": nnue_black_sha256, "nnue_white_sha256": nnue_white_sha256}
+                if nnue_black_sha256 is not None and nnue_white_sha256 is not None
+                else {}
+            ),
+            "pairs_per_batch": pairs_per_batch,
+            "total_batches": total_batches,
+            "total_pairs": total_pairs,
+            "lr": lr,
+            "alpha_exp": alpha_exp,
+            "gamma_exp": gamma_exp,
+            "A": a_const,
+            "tail_frac": tail_frac,
+            "tail_start_update": tail_start_update,
+            "seed": seed,
+            "batch_size": batch_size,
+            "watchdog_s": watchdog_s,
+            "lease_ttl_s": lease_ttl_s,
+            "openings_name": openings_path.name,
+            "openings_sha256": openings_sha256,
+            "draw_adjudication": draw_adj,
+            **({"follow_up": follow_up} if follow_up is not None else {}),
+        }
+        theta_init = {p["name"]: float(p["initial"]) for p in params}
+        theta_int = {p["name"]: int(round(float(p["initial"]))) for p in params}
+        summary: dict[str, Any] = {
+            "updates_done": 0,
+            "total_batches": total_batches,
+            "pairs_done": 0,
+            "total_pairs": total_pairs,
+            "total_wins": 0,
+            "total_draws": 0,
+            "total_losses": 0,
+            "theta": theta_init,
+            "theta_int": theta_int,
+            "avg_tail_sum": {p["name"]: 0.0 for p in params},
+            "avg_tail_sq_sum": {p["name"]: 0.0 for p in params},
+            "avg_tail_count": 0,
+            "avg_tail_int": dict(theta_int),
+            "std_tail": {p["name"]: 0.0 for p in params},
+            "cpp_snippet": build_spsa_cpp_snippet(rule, params, theta_int),
+        }
+
+        task_rows: list[tuple[str, int, int, str, str]] = []
+        for bidx in range(total_batches):
+            b_start = bidx * pairs_per_batch
+            b_end = min(total_pairs, b_start + pairs_per_batch)
+            b_ops = scheduled[b_start:b_end]
+            b_json = json.dumps([{"id": op["id"], "moves": op["moves"]} for op in b_ops])
+            task_rows.append((job_id, bidx, b_start, f"spsa-b{bidx:05d}", b_json))
+
+        now = utc_now()
+        with self._tx():
+            self.conn.execute(
+                """
+                INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
+                                  created_at, config_json, summary_json)
+                VALUES (?, ?, 'spsa', 'queued', ?, ?, ?, ?, ?)
+                """,
+                (job_id, name, priority, threads, now, json.dumps(cfg), json.dumps(summary)),
+            )
+            self.conn.executemany(
+                """
+                INSERT INTO tasks (job_id, task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, state)
+                VALUES (?, ?, 0, ?, ?, ?, 'pending')
+                """,
+                task_rows,
+            )
+            self._set_meta_locked("fleet_idle_since", None)
+            self._set_meta_locked("fleet_idle_notified", None)
+        return {
+            "job_id": job_id,
+            "name": name,
+            "kind": "spsa",
+            "rule": rule,
+            "params": len(params),
+            "total_batches": total_batches,
+            "total_pairs": total_pairs,
+            "engine_kind": engine_kind,
+            "engine_commit": engine_commit,
+        }
+
+    def _build_spsa_task_payload(
+        self, cfg: dict[str, Any], summary: dict[str, Any], task_idx: int, lease_epoch: int
+    ) -> dict[str, Any]:
+        params = cfg["params"]
+        theta = summary["theta"]
+        k = int(summary.get("updates_done", 0)) + 1
+        gamma_exp = float(cfg.get("gamma_exp", 0.101))
+        ck_scale = 1.0 / (float(k) ** gamma_exp)
+        rng = random.Random(f"{cfg.get('seed', 42)}:{task_idx}:{lease_epoch}")
+        delta: dict[str, float] = {}
+        plus_opts: dict[str, int] = {}
+        minus_opts: dict[str, int] = {}
+        for p in params:
+            name = p["name"]
+            d = rng.choice((-1.0, 1.0))
+            delta[name] = d
+            c_i = max(1.0, float(p["step"]) * ck_scale)
+            lo = float(p["min"])
+            hi = float(p["max"])
+            cur = float(theta[name])
+            v_plus = int(round(min(max(cur + c_i * d, lo), hi)))
+            v_minus = int(round(min(max(cur - c_i * d, lo), hi)))
+            if v_plus == v_minus:
+                step_dir = 1 if d > 0 else -1
+                v_plus = int(min(max(round(cur) + step_dir, lo), hi))
+                v_minus = int(min(max(round(cur) - step_dir, lo), hi))
+            plus_opts[name] = v_plus
+            minus_opts[name] = v_minus
+        return {
+            "k_claim": k,
+            "ck_scale": round(ck_scale, 6),
+            "delta": delta,
+            "plus_opts": plus_opts,
+            "minus_opts": minus_opts,
+        }
+
+    def _maybe_trigger_followup_locked(
+        self, job_id: str, kind: str, final_status: str, cfg: dict[str, Any], summary: dict[str, Any], now: float
+    ) -> str | None:
+        """Atomically spawn a follow-up SPRT job on successful completion (strictly idempotent)."""
+        if summary.get("spawned_job_id"):
+            return str(summary["spawned_job_id"])
+        fu = cfg.get("follow_up")
+        if not isinstance(fu, dict):
+            return None
+        if kind == "sprt" and final_status != "H1_ACCEPTED":
+            return None
+        if kind == "spsa" and final_status != "COMPLETED":
+            return None
+
+        jrow = self.conn.execute("SELECT name, priority FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        parent_name = str(jrow["name"]) if jrow else job_id
+        parent_prio = int(jrow["priority"]) if jrow else 0
+        child_prio = parent_prio + int(fu.get("priority_delta", 1))
+        preset = str(fu.get("preset") or ("ltc" if kind == "sprt" else "stc"))
+        child_name = fu.get("name") or f"{parent_name} -> {preset.upper()}"
+
+        if kind == "sprt":
+            child_spec: dict[str, Any] = {
+                "name": child_name,
+                "preset": preset,
+                "rule": cfg["rule"],
+                "base_kind": cfg.get("base_kind"),
+                "base_ref": cfg["base_ref"],
+                "base_commit": cfg.get("base_commit"),
+                "base_allowed_sha256": cfg.get("base_allowed_sha256"),
+                "cand_kind": cfg.get("cand_kind"),
+                "cand_ref": cfg["cand_ref"],
+                "cand_commit": cfg.get("cand_commit"),
+                "cand_allowed_sha256": cfg.get("cand_allowed_sha256"),
+                "base_opts": dict(cfg.get("base_opts") or {}),
+                "cand_opts": dict(cfg.get("cand_opts") or {}),
+                "mode": fu.get("mode") or cfg.get("mode") or "clock",
+                "tc": fu.get("tc"),
+                "nodes": fu.get("nodes"),
+                "movetime": fu.get("movetime"),
+                "no_tc_scaling": cfg.get("no_tc_scaling", False),
+                "threads": cfg.get("threads", 1),
+                "hash_mb": cfg.get("hash_mb", 32),
+                "no_nnue": not bool(cfg.get("use_nnue", True)),
+                "nnue_sha256": cfg.get("nnue_sha256"),
+                "nnue_black_sha256": cfg.get("nnue_black_sha256"),
+                "nnue_white_sha256": cfg.get("nnue_white_sha256"),
+                "elo0": fu.get("elo0"),
+                "elo1": fu.get("elo1"),
+                "min_pairs": fu.get("min_pairs"),
+                "max_pairs": fu.get("max_pairs"),
+                "openings": fu.get("openings"),
+                "seed": int(cfg.get("seed", 42)) + 1,
+                "batch_size": cfg.get("batch_size", 2),
+                "priority": child_prio,
+                "lease_ttl_s": cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S),
+                "no_draw_adjudication": cfg.get("draw_adjudication") is None,
+                "draw_adjudication": cfg.get("draw_adjudication"),
+                "follow_up": fu.get("follow_up"),
+                "parent_job_id": job_id,
+            }
+        else:
+            # SPSA -> SPRT: promote converged Polyak-Ruppert tail average into cand_opts!
+            avg_int = dict(summary.get("avg_tail_int") or summary.get("theta_int") or {})
+            base_opts = dict(cfg.get("base_opts") or {})
+            cand_opts = dict(base_opts)
+            cand_opts.update(avg_int)
+            child_spec = {
+                "name": child_name,
+                "preset": preset,
+                "rule": cfg["rule"],
+                "base_kind": cfg.get("engine_kind"),
+                "base_ref": cfg["engine_ref"],
+                "base_commit": cfg.get("engine_commit"),
+                "base_allowed_sha256": cfg.get("engine_allowed_sha256"),
+                "cand_kind": cfg.get("engine_kind"),
+                "cand_ref": cfg["engine_ref"],
+                "cand_commit": cfg.get("engine_commit"),
+                "cand_allowed_sha256": cfg.get("engine_allowed_sha256"),
+                "base_opts": base_opts,
+                "cand_opts": cand_opts,
+                "mode": fu.get("mode") or "clock",
+                "tc": fu.get("tc"),
+                "nodes": fu.get("nodes"),
+                "movetime": fu.get("movetime"),
+                "no_tc_scaling": cfg.get("no_tc_scaling", False),
+                "threads": cfg.get("threads", 1),
+                "hash_mb": max(32, int(cfg.get("hash_mb", 32))),
+                "no_nnue": not bool(cfg.get("use_nnue", True)),
+                "nnue_sha256": cfg.get("nnue_sha256"),
+                "nnue_black_sha256": cfg.get("nnue_black_sha256"),
+                "nnue_white_sha256": cfg.get("nnue_white_sha256"),
+                "elo0": fu.get("elo0"),
+                "elo1": fu.get("elo1"),
+                "min_pairs": fu.get("min_pairs"),
+                "max_pairs": fu.get("max_pairs"),
+                "openings": fu.get("openings"),
+                "seed": int(cfg.get("seed", 42)) + 1,
+                "batch_size": 2,
+                "priority": child_prio,
+                "lease_ttl_s": cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S),
+                "no_draw_adjudication": cfg.get("draw_adjudication") is None,
+                "draw_adjudication": cfg.get("draw_adjudication"),
+                "follow_up": fu.get("follow_up"),
+                "parent_job_id": job_id,
+            }
+
+        try:
+            c_jid, c_name, c_prio, c_threads, c_cfg, c_sum, c_sched, _ = self._prepare_sprt_job(child_spec)
+            self._insert_sprt_job_locked(c_jid, c_name, c_prio, c_threads, c_cfg, c_sum, c_sched, now)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            summary["follow_up_error"] = err_msg
+            self.conn.execute("UPDATE jobs SET summary_json=? WHERE job_id=?", (json.dumps(summary), job_id))
+            self._queue_notification_locked(
+                "FOLLOW_UP_FAILED",
+                f"自动晋级失败: {parent_name} ({job_id})",
+                f"父任务已正常完成，但创建下游 {preset.upper()} 任务失败: {err_msg}",
+                {"parent_job_id": job_id, "preset": preset, "error": err_msg},
+            )
+            return None
+        summary.pop("follow_up_error", None)
+        summary["spawned_job_id"] = c_jid
+        self.conn.execute("UPDATE jobs SET summary_json=? WHERE job_id=?", (json.dumps(summary), job_id))
+        return c_jid
 
     def create_tournament_job(self, spec: dict[str, Any]) -> dict[str, Any]:
         raw_participants = spec.get("participants")
@@ -2430,6 +3353,8 @@ class ClusterStore:
                 """,
                 task_rows,
             )
+            self._set_meta_locked("fleet_idle_since", None)
+            self._set_meta_locked("fleet_idle_notified", None)
         return {"job_id": job_id, "name": name, "kind": "tournament", "rule": rule, "total_tasks": len(task_rows)}
 
     # -- Lease Reclamation & Draining Finalization --
@@ -2446,7 +3371,10 @@ class ClusterStore:
         return int(leased), int(unreconciled)
 
     def _finalize_draining_if_ready_locked(self, job_id: str, now: float) -> str:
-        row = self.conn.execute("SELECT status, pending_decision FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        row = self.conn.execute(
+            "SELECT name, kind, status, pending_decision, config_json, summary_json FROM jobs WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
         if not row or row["status"] != "draining":
             return row["status"] if row else "CANCELLED"
         leased, unreconciled = self._count_unreconciled_leases_locked(job_id)
@@ -2456,22 +3384,83 @@ class ClusterStore:
                 "UPDATE jobs SET status=?, finished_at=? WHERE job_id=?",
                 (final_st, now, job_id),
             )
+            cfg = json.loads(row["config_json"])
+            sm = json.loads(row["summary_json"])
+            spawned = self._maybe_trigger_followup_locked(job_id, str(row["kind"]), final_st, cfg, sm, now)
+            self._queue_job_terminal_notification_locked(job_id, str(row["name"]), str(row["kind"]), final_st, sm, spawned)
+            self._update_fleet_idle_locked(now)
             return final_st
         return "draining"
+
+    def _queue_job_terminal_notification_locked(
+        self,
+        job_id: str,
+        name: str,
+        kind: str,
+        final_status: str,
+        summary: dict[str, Any],
+        spawned_job_id: str | None = None,
+    ) -> None:
+        if kind == "sprt":
+            sp = summary.get("sprt") or {}
+            detail = (
+                f"Elo={sp.get('elo', 0.0):+.2f}±{sp.get('elo_err95', 0.0):.2f} "
+                f"LLR={sp.get('llr', 0.0):+.3f} pairs={sp.get('pairs', 0)}"
+            )
+        elif kind == "spsa":
+            detail = (
+                f"updates={summary.get('updates_done', 0)}/{summary.get('total_batches', 0)} "
+                f"pairs={summary.get('pairs_done', 0)}/{summary.get('total_pairs', 0)}"
+            )
+        else:
+            detail = f"kind={kind}"
+        if spawned_job_id:
+            detail += f" | 已自动触发后续任务: {spawned_job_id}"
+        self._queue_notification_locked(
+            "JOB_FINISHED",
+            f"任务结束 [{final_status}] {name} ({job_id})",
+            detail,
+            {
+                "job_id": job_id,
+                "name": name,
+                "kind": kind,
+                "status": final_status,
+                "spawned_job_id": spawned_job_id,
+            },
+        )
 
     def _reclaim_expired_locked(self, now: float) -> None:
         # 1. Expired leases on running jobs go back to 'pending' for re-dispatch, AND
         #    their historical `task_leases` entries transition from 'open' -> 'expired'
         #    so H1/H0 can NEVER be finalized while an expired old lease remains unreconciled!
-        running_expired = self.conn.execute(
-            """
-            SELECT job_id, task_idx, lease_epoch
-            FROM tasks
-            WHERE state='leased' AND lease_expires_at < ?
-              AND job_id IN (SELECT job_id FROM jobs WHERE status='running')
-            """,
-            (now,),
-        ).fetchall()
+        #    Also reclaim leases belonging to dead/preempted spot workers whose heartbeat
+        #    has been silent for > heartbeat_reclaim_s (running jobs only; draining keeps strict TTL).
+        if self.heartbeat_reclaim_s > 0.0:
+            dead_cutoff = now - self.heartbeat_reclaim_s
+            running_expired = self.conn.execute(
+                """
+                SELECT t.job_id, t.task_idx, t.lease_epoch
+                FROM tasks t
+                JOIN jobs j ON j.job_id = t.job_id
+                LEFT JOIN workers w ON w.worker_id = t.lease_worker
+                WHERE t.state='leased' AND j.status='running'
+                  AND (
+                    t.lease_expires_at < ?
+                    OR (w.worker_id IS NOT NULL AND w.last_seen < ?)
+                  )
+                """,
+                (now, dead_cutoff),
+            ).fetchall()
+        else:
+            running_expired = self.conn.execute(
+                """
+                SELECT job_id, task_idx, lease_epoch
+                FROM tasks
+                WHERE state='leased' AND lease_expires_at < ?
+                  AND job_id IN (SELECT job_id FROM jobs WHERE status='running')
+                """,
+                (now,),
+            ).fetchall()
         if running_expired:
             self.conn.executemany(
                 "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
@@ -2487,10 +3476,12 @@ class ClusterStore:
         # 2. Draining jobs: fail closed if any in-flight lease expires OR if prior expired
         #    leases remain unreconciled past the draining reconciliation deadline.
         draining_jobs = self.conn.execute(
-            "SELECT job_id, config_json, draining_since FROM jobs WHERE status='draining'"
+            "SELECT job_id, name, kind, config_json, draining_since FROM jobs WHERE status='draining'"
         ).fetchall()
         for jrow in draining_jobs:
             jid = jrow["job_id"]
+            jname = str(jrow["name"])
+            jkind = str(jrow["kind"])
             cfg = json.loads(jrow["config_json"])
             lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
             draining_since = float(jrow["draining_since"]) if jrow["draining_since"] is not None else now
@@ -2518,6 +3509,8 @@ class ClusterStore:
                     "WHERE job_id=? AND state IN ('pending', 'leased')",
                     (jid,),
                 )
+                self._queue_job_terminal_notification_locked(jid, jname, jkind, "INVALID", {"fault_reason": reason})
+                self._update_fleet_idle_locked(now)
                 continue
 
             if now >= draining_since + lease_ttl:
@@ -2538,6 +3531,8 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
+                    self._queue_job_terminal_notification_locked(jid, jname, jkind, "INVALID", {"fault_reason": reason})
+                    self._update_fleet_idle_locked(now)
                     continue
 
             self._finalize_draining_if_ready_locked(jid, now)
@@ -2572,6 +3567,8 @@ class ClusterStore:
             and cfg.get("reference_nps") is not None
         ):
             req_caps.append("pinned_reference_nps")
+        if job_kind == "spsa":
+            req_caps.append("async_spsa")
         if req_caps:
             if not worker_capabilities or any(cap not in worker_capabilities for cap in req_caps):
                 return False
@@ -2615,6 +3612,8 @@ class ClusterStore:
             if job_kind == "sprt":
                 engines.append((str(cfg.get("base_kind") or "git"), "base", str(cfg.get("base_ref") or ""), cfg.get("base_allowed_sha256")))
                 engines.append((str(cfg.get("cand_kind") or "git"), "cand", str(cfg.get("cand_ref") or ""), cfg.get("cand_allowed_sha256")))
+            elif job_kind == "spsa":
+                engines.append((str(cfg.get("engine_kind") or "git"), "engine", str(cfg.get("engine_ref") or ""), cfg.get("engine_allowed_sha256")))
             else:
                 for p in cfg.get("participants") or []:
                     engines.append((str(p.get("kind") or "git"), str(p["label"]), str(p["ref"]), p.get("allowed_sha256")))
@@ -2639,22 +3638,34 @@ class ClusterStore:
         local_bin_digests: dict[str, str] | None = None,
         skip_job_ids: list[str] | None = None,
         worker_capabilities: list[str] | set[str] | None = None,
+        only_job_id: str | None = None,
+        worker_slots: int | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
         max_threads = max(1, int(max_threads))
         skip_set = {str(x) for x in (skip_job_ids or [])}
+        only_jid = str(only_job_id).strip() if only_job_id else None
 
         with self._tx():
             self._reclaim_expired_locked(now)
-            job_rows = self.conn.execute(
-                """
-                SELECT * FROM jobs
-                WHERE status IN ('running', 'queued') AND required_threads <= ?
-                ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, priority DESC, created_at ASC
-                """,
-                (max_threads,),
-            ).fetchall()
+            if only_jid:
+                job_rows = self.conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE job_id = ? AND status IN ('running', 'queued') AND required_threads <= ?
+                    """,
+                    (only_jid, max_threads),
+                ).fetchall()
+            else:
+                job_rows = self.conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE status IN ('running', 'queued') AND required_threads <= ?
+                    ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, priority DESC, created_at ASC
+                    """,
+                    (max_threads,),
+                ).fetchall()
 
             for job in job_rows:
                 jid = job["job_id"]
@@ -2691,7 +3702,11 @@ class ClusterStore:
                 lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
                 req_threads = max(1, int(job["required_threads"]))
                 batch_size = max(1, int(cfg.get("batch_size", 2)))
-                effective_limit = max(1, min(max_tasks, (max_threads // req_threads) * batch_size))
+                if job["kind"] == "spsa":
+                    slot_cap = max(1, int(worker_slots)) if worker_slots is not None else max_tasks
+                    effective_limit = max(1, min(max_tasks, slot_cap, max_threads // req_threads))
+                else:
+                    effective_limit = max(1, min(max_tasks, (max_threads // req_threads) * batch_size))
                 rows = self.conn.execute(
                     """
                     SELECT task_idx, matchup_id, pair_idx, opening_id, opening_moves_json, lease_epoch
@@ -2713,24 +3728,45 @@ class ClusterStore:
                 claimed_tasks = []
                 updates = []
                 lease_log = []
+                is_spsa = job["kind"] == "spsa"
+                cur_summary = json.loads(job["summary_json"]) if is_spsa else None
                 for r in rows:
                     next_epoch = int(r["lease_epoch"]) + 1
-                    updates.append((worker_id, next_epoch, now + lease_ttl, jid, r["task_idx"]))
-                    lease_log.append((jid, r["task_idx"], next_epoch, worker_id, now, "open"))
-                    claimed_tasks.append(
-                        {
-                            "task_idx": r["task_idx"],
-                            "lease_epoch": next_epoch,
-                            "matchup_id": r["matchup_id"],
-                            "pair_idx": r["pair_idx"],
-                            "opening_id": r["opening_id"],
-                            "opening_moves": json.loads(r["opening_moves_json"]),
-                        }
-                    )
+                    payload_str: str | None = None
+                    if is_spsa:
+                        assert cur_summary is not None
+                        spsa_payload = self._build_spsa_task_payload(cfg, cur_summary, int(r["task_idx"]), next_epoch)
+                        payload_str = json.dumps(spsa_payload)
+                        updates.append((worker_id, next_epoch, now + lease_ttl, payload_str, jid, r["task_idx"]))
+                        lease_log.append((jid, r["task_idx"], next_epoch, worker_id, now, "open"))
+                        claimed_tasks.append(
+                            {
+                                "task_idx": r["task_idx"],
+                                "lease_epoch": next_epoch,
+                                "matchup_id": r["matchup_id"],
+                                "pair_idx": r["pair_idx"],
+                                "opening_id": r["opening_id"],
+                                "spsa_openings": json.loads(r["opening_moves_json"]),
+                                "spsa_payload": spsa_payload,
+                            }
+                        )
+                    else:
+                        updates.append((worker_id, next_epoch, now + lease_ttl, None, jid, r["task_idx"]))
+                        lease_log.append((jid, r["task_idx"], next_epoch, worker_id, now, "open"))
+                        claimed_tasks.append(
+                            {
+                                "task_idx": r["task_idx"],
+                                "lease_epoch": next_epoch,
+                                "matchup_id": r["matchup_id"],
+                                "pair_idx": r["pair_idx"],
+                                "opening_id": r["opening_id"],
+                                "opening_moves": json.loads(r["opening_moves_json"]),
+                            }
+                        )
                 self.conn.executemany(
                     """
                     UPDATE tasks
-                    SET state='leased', lease_worker=?, lease_epoch=?, lease_expires_at=?, attempts=attempts+1
+                    SET state='leased', lease_worker=?, lease_epoch=?, lease_expires_at=?, payload_json=?, attempts=attempts+1
                     WHERE job_id=? AND task_idx=? AND state='pending'
                     """,
                     updates,
@@ -2829,6 +3865,7 @@ class ClusterStore:
             # Fail closed: an in-flight task released without a verified result during
             # draining cannot confirm fault-free completion, so NEVER publish H1/H0!
             for jid in affected_draining:
+                jmeta = self.conn.execute("SELECT name, kind FROM jobs WHERE job_id=?", (jid,)).fetchone()
                 reason = f"in-flight draining task released unverified by worker {worker_id}"
                 self.conn.execute(
                     "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
@@ -2839,12 +3876,18 @@ class ClusterStore:
                     "WHERE job_id=? AND state IN ('pending', 'leased')",
                     (jid,),
                 )
+                if jmeta:
+                    self._queue_job_terminal_notification_locked(
+                        jid, str(jmeta["name"]), str(jmeta["kind"]), "INVALID", {"fault_reason": reason}
+                    )
+            if affected_draining:
+                self._update_fleet_idle_locked(now)
         return count
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         now = utc_now()
         with self._tx():
-            row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = self.conn.execute("SELECT name, kind, status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 raise JobNotFoundError(f"job not found: {job_id}")
             if row["status"] in ("running", "queued", "draining"):
@@ -2857,6 +3900,10 @@ class ClusterStore:
                     "WHERE job_id=? AND state IN ('pending', 'leased')",
                     (job_id,),
                 )
+                self._queue_job_terminal_notification_locked(
+                    job_id, str(row["name"]), str(row["kind"]), "CANCELLED", {}
+                )
+                self._update_fleet_idle_locked(now)
                 return {"job_id": job_id, "status": "CANCELLED"}
             return {"job_id": job_id, "status": row["status"]}
 
@@ -2983,6 +4030,10 @@ class ClusterStore:
                     "UPDATE workers SET pairs_done = pairs_done + ?, last_seen=? WHERE worker_id=?",
                     (accepted, now, worker_id),
                 )
+                self._queue_job_terminal_notification_locked(
+                    job_id, str(job["name"]), str(job["kind"]), "INVALID", {"fault_reason": fault_msg}
+                )
+                self._update_fleet_idle_locked(now)
                 return {
                     "accepted": accepted,
                     "duplicates": duplicates,
@@ -3014,7 +4065,10 @@ class ClusterStore:
                 }
 
             # No verified fault/forfeit invalidated the job: strictly validate all remaining records atomically.
-            non_fault_items = [validate_task_result_record(r) for r in non_fault_raw]
+            if job["kind"] == "spsa":
+                non_fault_items = [validate_spsa_result_record(r) for r in non_fault_raw]
+            else:
+                non_fault_items = [validate_task_result_record(r) for r in non_fault_raw]
 
             # PASS 2 — Non-fault results: verify ALL engine, pinned NNUE, rule, and task identities BEFORE writes!
             def verify_non_fault_identities(res: dict[str, Any], tidx: int, trow: sqlite3.Row) -> None:
@@ -3058,6 +4112,32 @@ class ClusterStore:
                         worker_platform=wplat,
                         context=f"task {tidx} cand",
                     )
+                elif job["kind"] == "spsa":
+                    verify_reported_engine_identity(
+                        engine_kind=str(cfg.get("engine_kind") or "git"),
+                        pinned_commit=cfg.get("engine_commit"),
+                        allowed_sha256=cfg.get("engine_allowed_sha256"),
+                        label="engine",
+                        reported_source=res.get("base_source"),
+                        reported_sha256=res.get("base_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} spsa base",
+                    )
+                    verify_reported_engine_identity(
+                        engine_kind=str(cfg.get("engine_kind") or "git"),
+                        pinned_commit=cfg.get("engine_commit"),
+                        allowed_sha256=cfg.get("engine_allowed_sha256"),
+                        label="engine",
+                        reported_source=res.get("cand_source"),
+                        reported_sha256=res.get("cand_sha256"),
+                        worker_platform=wplat,
+                        context=f"task {tidx} spsa cand",
+                    )
+                    exp_spsa_ops = json.loads(trow["opening_moves_json"])
+                    if int(res["spsa_pairs"]) != len(exp_spsa_ops):
+                        raise ValueError(
+                            f"task {tidx}: reported spsa_pairs={res['spsa_pairs']} != scheduled batch pairs={len(exp_spsa_ops)}"
+                        )
                 elif job["kind"] == "tournament":
                     m = matchup_by_id[mid]
                     ps = cfg["participants"]
@@ -3151,7 +4231,7 @@ class ClusterStore:
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
                 trow = self.conn.execute(
-                    "SELECT state, lease_worker, lease_epoch, matchup_id, pair_idx, opening_id FROM tasks WHERE job_id=? AND task_idx=?",
+                    "SELECT state, lease_worker, lease_epoch, matchup_id, pair_idx, opening_id, opening_moves_json, payload_json FROM tasks WHERE job_id=? AND task_idx=?",
                     (job_id, tidx),
                 ).fetchone()
                 if not trow:
@@ -3191,6 +4271,7 @@ class ClusterStore:
                 verify_non_fault_identities(res, tidx, trow)
                 to_apply.append((res, tidx, epoch))
 
+            applied_spsa: list[tuple[int, dict[str, Any]]] = []
             for res, tidx, epoch in to_apply:
                 stored = dict(res)
                 stored["worker_id"] = worker_id
@@ -3204,6 +4285,8 @@ class ClusterStore:
                 )
                 if cur.rowcount == 1:
                     accepted += 1
+                    if job["kind"] == "spsa":
+                        applied_spsa.append((tidx, stored))
                     self.conn.execute(
                         "UPDATE task_leases SET state='settled', settled_at=? "
                         "WHERE job_id=? AND task_idx=? AND lease_epoch=?",
@@ -3220,9 +4303,10 @@ class ClusterStore:
                 )
 
             if accepted > 0:
+                pairs_inc = sum(int(r.get("spsa_pairs", 1)) for _, r in applied_spsa) if job["kind"] == "spsa" else accepted
                 self.conn.execute(
                     "UPDATE workers SET pairs_done = pairs_done + ?, last_seen=? WHERE worker_id=?",
-                    (accepted, now, worker_id),
+                    (pairs_inc, now, worker_id),
                 )
 
             new_status = job["status"]
@@ -3231,6 +4315,13 @@ class ClusterStore:
                     new_status = self._finalize_draining_if_ready_locked(job_id, now)
                 elif accepted > 0 and job_active:
                     new_status = self._advance_sprt_prefix_locked(job_id, cfg, json.loads(job["summary_json"]), now)
+            elif job["kind"] == "spsa":
+                if job["status"] == "draining":
+                    new_status = self._finalize_draining_if_ready_locked(job_id, now)
+                elif applied_spsa and job_active:
+                    new_status = self._apply_spsa_updates_locked(
+                        job_id, str(job["name"]), cfg, json.loads(job["summary_json"]), applied_spsa, now
+                    )
             elif job["kind"] == "tournament":
                 if job["status"] == "draining":
                     new_status = self._finalize_draining_if_ready_locked(job_id, now)
@@ -3246,7 +4337,158 @@ class ClusterStore:
                         batch_has_anom=batch_has_anom,
                     )
 
+        self._flush_notifications()
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "job_status": new_status}
+
+    def _apply_spsa_updates_locked(
+        self,
+        job_id: str,
+        job_name: str,
+        cfg: dict[str, Any],
+        summary: dict[str, Any],
+        applied_items: list[tuple[int, dict[str, Any]]],
+        now: float,
+    ) -> str:
+        params = cfg["params"]
+        theta: dict[str, float] = {p["name"]: float(summary["theta"][p["name"]]) for p in params}
+        avg_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sum", {}).get(p["name"], 0.0)) for p in params}
+        avg_sq_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sq_sum", {}).get(p["name"], 0.0)) for p in params}
+        avg_cnt = int(summary.get("avg_tail_count", 0))
+        updates_done = int(summary.get("updates_done", 0))
+        pairs_done = int(summary.get("pairs_done", 0))
+        tot_w = int(summary.get("total_wins", 0))
+        tot_d = int(summary.get("total_draws", 0))
+        tot_l = int(summary.get("total_losses", 0))
+        total_batches = int(cfg["total_batches"])
+        tail_start = int(cfg.get("tail_start_update", max(1, int(round(total_batches * 0.75)))))
+        lr = float(cfg.get("lr", 0.20))
+        alpha_exp = float(cfg.get("alpha_exp", 0.602))
+        a_const = float(cfg.get("A", max(10.0, 0.1 * total_batches)))
+
+        for tidx, res in applied_items:
+            prow = self.conn.execute(
+                "SELECT payload_json FROM tasks WHERE job_id=? AND task_idx=?", (job_id, tidx)
+            ).fetchone()
+            payload = json.loads(prow["payload_json"]) if (prow and prow["payload_json"]) else {}
+            delta = payload.get("delta") or {}
+            w = int(res["wins"])
+            d = int(res["draws"])
+            l = int(res["losses"])
+            p_cnt = int(res["spsa_pairs"])
+            tot_games = max(1, w + d + l)
+            diff = (w - l) / float(tot_games)
+
+            updates_done += 1
+            pairs_done += p_cnt
+            tot_w += w
+            tot_d += d
+            tot_l += l
+
+            ak_scale = ((a_const + 1.0) / (a_const + float(updates_done))) ** alpha_exp
+            for p in params:
+                name = p["name"]
+                d_i = float(delta.get(name, 1.0))
+                if d_i == 0.0:
+                    continue
+                step_size = lr * float(p["step"]) * ak_scale * diff / d_i
+                theta[name] = min(max(theta[name] + step_size, float(p["min"])), float(p["max"]))
+
+            if updates_done >= tail_start:
+                avg_cnt += 1
+                for p in params:
+                    name = p["name"]
+                    v = theta[name]
+                    avg_sum[name] += v
+                    avg_sq_sum[name] += v * v
+
+            theta_int = {p["name"]: int(round(theta[p["name"]])) for p in params}
+            if avg_cnt > 0:
+                avg_int = {p["name"]: int(round(avg_sum[p["name"]] / avg_cnt)) for p in params}
+            else:
+                avg_int = dict(theta_int)
+
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO spsa_updates
+                    (job_id, update_idx, task_idx, completed_at, pairs, wins, draws, losses, diff, theta_json, avg_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    updates_done,
+                    tidx,
+                    now,
+                    p_cnt,
+                    w,
+                    d,
+                    l,
+                    round(diff, 4),
+                    json.dumps({p["name"]: round(theta[p["name"]], 3) for p in params}),
+                    json.dumps(avg_int),
+                ),
+            )
+
+        theta_int = {p["name"]: int(round(theta[p["name"]])) for p in params}
+        std_tail: dict[str, float] = {}
+        if avg_cnt > 0:
+            avg_int = {}
+            for p in params:
+                name = p["name"]
+                mean = avg_sum[name] / avg_cnt
+                var = max(0.0, avg_sq_sum[name] / avg_cnt - mean * mean)
+                avg_int[name] = int(round(mean))
+                std_tail[name] = round(math.sqrt(var), 2)
+        else:
+            avg_int = dict(theta_int)
+            std_tail = {p["name"]: 0.0 for p in params}
+
+        new_summary: dict[str, Any] = {
+            **summary,
+            "updates_done": updates_done,
+            "total_batches": total_batches,
+            "pairs_done": pairs_done,
+            "total_pairs": int(cfg["total_pairs"]),
+            "total_wins": tot_w,
+            "total_draws": tot_d,
+            "total_losses": tot_l,
+            "theta": {p["name"]: round(theta[p["name"]], 4) for p in params},
+            "theta_int": theta_int,
+            "avg_tail_sum": avg_sum,
+            "avg_tail_sq_sum": avg_sq_sum,
+            "avg_tail_count": avg_cnt,
+            "avg_tail_int": avg_int,
+            "std_tail": std_tail,
+            "cpp_snippet": build_spsa_cpp_snippet(cfg["rule"], params, avg_int),
+        }
+
+        if updates_done >= total_batches:
+            self.conn.execute(
+                "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                "WHERE job_id=? AND state='pending'",
+                (job_id,),
+            )
+            in_flight, unreconciled = self._count_unreconciled_leases_locked(job_id)
+            if in_flight > 0 or unreconciled > 0:
+                self.conn.execute(
+                    "UPDATE jobs SET status='draining', pending_decision='COMPLETED', "
+                    "draining_since=COALESCE(draining_since, ?), summary_json=? WHERE job_id=?",
+                    (now, json.dumps(new_summary), job_id),
+                )
+                return "draining"
+            self.conn.execute(
+                "UPDATE jobs SET status='COMPLETED', pending_decision='COMPLETED', summary_json=?, finished_at=? WHERE job_id=?",
+                (json.dumps(new_summary), now, job_id),
+            )
+            spawned = self._maybe_trigger_followup_locked(job_id, "spsa", "COMPLETED", cfg, new_summary, now)
+            self._queue_job_terminal_notification_locked(job_id, job_name, "spsa", "COMPLETED", new_summary, spawned)
+            self._update_fleet_idle_locked(now)
+            return "COMPLETED"
+
+        self.conn.execute(
+            "UPDATE jobs SET status='running', summary_json=? WHERE job_id=?",
+            (json.dumps(new_summary), job_id),
+        )
+        return "running"
 
     def _advance_sprt_prefix_locked(
         self, job_id: str, cfg: dict[str, Any], summary: dict[str, Any], now: float
@@ -3369,6 +4611,11 @@ class ClusterStore:
                 "UPDATE jobs SET status=?, pending_decision=?, summary_json=?, finished_at=? WHERE job_id=?",
                 (decision, decision, json.dumps(new_summary), now, job_id),
             )
+            jname_row = self.conn.execute("SELECT name FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            jname = str(jname_row["name"]) if jname_row else job_id
+            spawned = self._maybe_trigger_followup_locked(job_id, "sprt", decision, cfg, new_summary, now)
+            self._queue_job_terminal_notification_locked(job_id, jname, "sprt", decision, new_summary, spawned)
+            self._update_fleet_idle_locked(now)
             return decision
 
         self.conn.execute(
@@ -3481,6 +4728,10 @@ class ClusterStore:
                 "WHERE job_id=?",
                 (json.dumps(summary), now, job_id),
             )
+            jname_row = self.conn.execute("SELECT name FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            jname = str(jname_row["name"]) if jname_row else job_id
+            self._queue_job_terminal_notification_locked(job_id, jname, "tournament", "COMPLETED", summary)
+            self._update_fleet_idle_locked(now)
             return "COMPLETED"
         self.conn.execute(
             "UPDATE jobs SET status='running', summary_json=? WHERE job_id=?",
@@ -3515,7 +4766,7 @@ class ClusterStore:
                     "dc": [],
                 },
             )
-            b["pairs"] += 1
+            b["pairs"] += int(res.get("spsa_pairs") or 1)
             b["wins"] += int(res.get("wins", 0))
             b["draws"] += int(res.get("draws", 0))
             b["losses"] += int(res.get("losses", 0))
@@ -3606,13 +4857,32 @@ class ClusterStore:
                     }
                 )
 
-            recent_pairs = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM tasks WHERE state='done' AND completed_at >= ?",
+            recent_rows = self.conn.execute(
+                "SELECT t.result_json, j.kind FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
+                "WHERE t.state='done' AND t.completed_at >= ?",
                 (now - 300.0,),
-            ).fetchone()["c"]
-            total_pairs_done = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM tasks WHERE state='done'"
-            ).fetchone()["c"]
+            ).fetchall()
+            recent_pairs = 0
+            for rr in recent_rows:
+                if rr["kind"] == "spsa" and rr["result_json"]:
+                    try:
+                        recent_pairs += int(json.loads(rr["result_json"]).get("spsa_pairs") or 1)
+                    except Exception:
+                        recent_pairs += 1
+                else:
+                    recent_pairs += 1
+            total_done_rows = self.conn.execute(
+                "SELECT t.result_json, j.kind FROM tasks t JOIN jobs j ON j.job_id=t.job_id WHERE t.state='done'"
+            ).fetchall()
+            total_pairs_done = 0
+            for rr in total_done_rows:
+                if rr["kind"] == "spsa" and rr["result_json"]:
+                    try:
+                        total_pairs_done += int(json.loads(rr["result_json"]).get("spsa_pairs") or 1)
+                    except Exception:
+                        total_pairs_done += 1
+                else:
+                    total_pairs_done += 1
 
             tc_rows = self.conn.execute(
                 "SELECT job_id, state, COUNT(*) AS c FROM tasks GROUP BY job_id, state"
@@ -3636,7 +4906,7 @@ class ClusterStore:
                     running_jobs += 1
                 elif j["status"] == "queued":
                     queued_jobs += 1
-                if j["kind"] == "sprt":
+                if j["kind"] in ("sprt", "spsa"):
                     t_label = f"{cfg.get('threads', 1)}T"
                 else:
                     ts = sorted({int(p.get("threads", 1)) for p in cfg["participants"]})
@@ -3654,18 +4924,41 @@ class ClusterStore:
                     "total_tasks": total_t,
                     "created_at": utc_iso(j["created_at"]),
                     "anomaly_summary": sm.get("anomaly_summary"),
+                    "parent_job_id": cfg.get("parent_job_id"),
+                    "spawned_job_id": sm.get("spawned_job_id"),
+                    "has_follow_up": bool(cfg.get("follow_up")),
+                    "follow_up_preset": (
+                        cfg["follow_up"].get("preset")
+                        if isinstance(cfg.get("follow_up"), dict)
+                        else None
+                    ),
                 }
                 if j["kind"] == "sprt":
                     entry["sprt"] = sm.get("sprt")
+                elif j["kind"] == "spsa":
+                    p_cnt = len(cfg.get("params") or [])
+                    entry["spsa"] = {
+                        "updates_done": int(sm.get("updates_done", 0)),
+                        "total_batches": int(sm.get("total_batches", cfg.get("total_batches", 0))),
+                        "pairs_done": int(sm.get("pairs_done", 0)),
+                        "total_pairs": int(sm.get("total_pairs", cfg.get("total_pairs", 0))),
+                        "param_count": p_cnt,
+                        "params_count": p_cnt,
+                        "avg_tail_count": int(sm.get("avg_tail_count", 0)),
+                    }
                 else:
                     rks = sm.get("rankings") or []
                     entry["leader"] = rks[0] if rks else None
                 jobs.append(entry)
 
+            fleet = self._update_fleet_idle_locked(now)
+
+        self._flush_notifications()
         return {
             "server_host": socket.gethostname(),
             "server_time": utc_iso(now),
             "python_version": platform.python_version(),
+            "fleet": fleet,
             "stats": {
                 "online_workers": online_w,
                 "total_workers": len(workers),
@@ -3715,9 +5008,12 @@ class ClusterStore:
                 for r in done_rows
                 if r["result_json"]
             ]
-            anomalies = analyze_cluster_job_anomalies(
-                str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
-            )
+            if j["kind"] == "spsa":
+                anomalies = {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []}
+            else:
+                anomalies = analyze_cluster_job_anomalies(
+                    str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
+                )
             out: dict[str, Any] = {
                 "job_id": job_id,
                 "name": j["name"],
@@ -3726,6 +5022,8 @@ class ClusterStore:
                 "status": j["status"],
                 "pending_decision": j["pending_decision"],
                 "fault_reason": j["fault_reason"],
+                "parent_job_id": cfg.get("parent_job_id"),
+                "spawned_job_id": sm.get("spawned_job_id"),
                 "budget_label": format_budget_label(cfg),
                 "draw_label": mt.format_draw_adjudication(cfg.get("draw_adjudication")),
                 "done_tasks": cs.get("done", 0),
@@ -3751,6 +5049,30 @@ class ClusterStore:
                 out["sprt"] = sm["sprt"]
                 out["prefix_pairs"] = sm.get("prefix_pairs", 0)
                 out["trajectory"] = traj
+            elif j["kind"] == "spsa":
+                urows = self.conn.execute(
+                    "SELECT update_idx, pairs, wins, draws, losses, diff, theta_json, avg_json "
+                    "FROM spsa_updates WHERE job_id=? ORDER BY update_idx ASC",
+                    (job_id,),
+                ).fetchall()
+                spsa_traj = [
+                    {
+                        "k": int(r["update_idx"]),
+                        "update": int(r["update_idx"]),
+                        "diff": float(r["diff"]),
+                        "theta": json.loads(r["theta_json"]),
+                        "avg": json.loads(r["avg_json"]),
+                    }
+                    for r in urows
+                ]
+                if len(spsa_traj) > 250:
+                    step = max(1, len(spsa_traj) // 220)
+                    sampled = spsa_traj[::step]
+                    if sampled[-1]["update"] != spsa_traj[-1]["update"]:
+                        sampled.append(spsa_traj[-1])
+                    spsa_traj = sampled
+                out["spsa"] = sm
+                out["spsa_trajectory"] = spsa_traj
             else:
                 out["tournament"] = sm
             return out
@@ -3879,6 +5201,8 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 kind = str(payload.get("kind") or "sprt")
                 if kind == "sprt":
                     out = self.server.store.create_sprt_job(payload)
+                elif kind == "spsa":
+                    out = self.server.store.create_spsa_job(payload)
                 elif kind == "tournament":
                     out = self.server.store.create_tournament_job(payload)
                 else:
@@ -3914,6 +5238,8 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     local_bin_digests=payload.get("local_bin_digests"),
                     skip_job_ids=payload.get("skip_job_ids"),
                     worker_capabilities=worker_caps,
+                    only_job_id=payload.get("only_job_id"),
+                    worker_slots=(int(payload["slots"]) if is_exact_int(payload.get("slots")) else None),
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
@@ -4351,6 +5677,10 @@ class ClusterWorker:
         # In-memory unacknowledged results/faults (survives disk-full spool failures until server ack!)
         self._unacked_results: dict[tuple[str, int, int], tuple[str, dict[str, Any]]] = {}
         self._max_loops = args.max_loops
+        self.idle_exit_s = max(0.0, float(getattr(args, "idle_exit_seconds", 0.0) or 0.0))
+        self._idle_since: float | None = None
+        self._coordinator_caps: set[str] | None = None
+        self.clean_shutdown_marker = self.work_dir / "clean_shutdown.json"
         self._handle_legacy_flat_spool(adopt=bool(getattr(args, "adopt_legacy_spool", False)))
         self._reload_spool_index()
 
@@ -4692,6 +6022,29 @@ class ClusterWorker:
         except Exception as e:
             print(f"[worker:{self.name}] heartbeat failed: {e}", file=sys.stderr, flush=True)
 
+    def _refresh_coordinator_caps(self) -> set[str]:
+        if self._coordinator_caps is not None:
+            return self._coordinator_caps
+        try:
+            health = http_json(self.server_url, "/api/health", "GET", None, self.token, timeout=10.0)
+            raw_caps = health.get("capabilities")
+            if isinstance(raw_caps, list):
+                self._coordinator_caps = {str(c) for c in raw_caps}
+                return self._coordinator_caps
+        except Exception:
+            pass
+        return set()
+
+    def _has_pending_spool_or_unacked(self) -> tuple[int, int]:
+        disk_cnt = 0
+        if self.pending_dir.is_dir():
+            for p in self.pending_dir.glob("*.json"):
+                if p.is_file():
+                    disk_cnt += 1
+        with self._state_lock:
+            mem_cnt = len(self._unacked_results)
+        return disk_cnt, mem_cnt
+
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.wait(DEFAULT_HEARTBEAT_S):
             self._send_heartbeat()
@@ -4857,6 +6210,201 @@ class ClusterWorker:
                 self._busy_slots = max(0, self._busy_slots - 1)
                 # Keep (jid, tidx, epoch) in self._active_tasks so heartbeats continue renewing
                 # the lease until /api/tasks/submit confirms receipt!
+
+    def _play_spsa_task(
+        self,
+        job: dict[str, Any],
+        task: dict[str, Any],
+        bin_a: Path,
+        sha_a: str,
+        src_a: str,
+        nnue_mode_a: str,
+        nnue_sha_a: str | None,
+        base_opts: dict[str, str | int],
+        tc_ms: tuple[float, float] | None,
+        tc_scale: float,
+        worker_nps: int,
+        reference_nps: int | None = None,
+        staged_nnue_path: Path | None = None,
+        staged_nnue_black_path: Path | None = None,
+        staged_nnue_white_path: Path | None = None,
+        nnue_black_sha_a: str | None = None,
+        nnue_white_sha_a: str | None = None,
+    ) -> dict[str, Any] | None:
+        jid = job["job_id"]
+        tidx = int(task["task_idx"])
+        epoch = int(task["lease_epoch"])
+        cfg = job["config"]
+        with self._state_lock:
+            if self._stop_event.is_set() or jid in self._cancel_jobs:
+                return None
+            self._busy_slots += 1
+        t0 = time.monotonic()
+        try:
+            spsa_openings = task.get("spsa_openings")
+            spsa_payload = task.get("spsa_payload")
+            if not isinstance(spsa_openings, list) or not spsa_openings:
+                raise RuntimeError("SPSA task missing spsa_openings")
+            if not isinstance(spsa_payload, dict):
+                raise RuntimeError("SPSA task missing spsa_payload")
+            plus_raw = spsa_payload.get("plus_opts")
+            minus_raw = spsa_payload.get("minus_opts")
+            if not isinstance(plus_raw, dict) or not isinstance(minus_raw, dict):
+                raise RuntimeError("SPSA task payload missing plus_opts/minus_opts")
+
+            plus_opts: dict[str, str | int] = dict(base_opts)
+            minus_opts: dict[str, str | int] = dict(base_opts)
+            for k, v in plus_raw.items():
+                plus_opts[str(k)] = int(v)
+            for k, v in minus_raw.items():
+                minus_opts[str(k)] = int(v)
+
+            mode = cfg["mode"]
+            job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
+            watchdog = float(cfg.get("watchdog_s", 60.0))
+            if tc_ms is not None:
+                watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+
+            self._verify_binary_digest(bin_a, sha_a, "pre-play spsa")
+            total_wins = 0
+            total_draws = 0
+            total_losses = 0
+            depths_a: list[float] = []
+            depths_b: list[float] = []
+            nps_a: list[float] = []
+            nps_b: list[float] = []
+            forfeit: Any = None
+            base_pair_idx = int(task.get("pair_idx", 0))
+
+            for offset, op in enumerate(spsa_openings):
+                with self._state_lock:
+                    if self._stop_event.is_set() or jid in self._cancel_jobs:
+                        return None
+                opening = {"id": str(op["id"]), "moves": list(op["moves"])}
+                pair = mt.play_opening_pair(
+                    pair_idx=base_pair_idx + offset,
+                    opening=opening,
+                    base_bin=bin_a,
+                    cand_bin=bin_a,
+                    base_opts=minus_opts,
+                    cand_opts=plus_opts,
+                    mode=mode,
+                    nodes_budget=int(cfg.get("nodes", 20_000)),
+                    movetime_ms=int(cfg.get("movetime", 150)),
+                    watchdog_s=watchdog,
+                    tc_ms=tc_ms,
+                    draw_adj=cfg.get("draw_adjudication"),
+                    rule=job_rule,
+                )
+                g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
+                total_wins += int(pair["cand_wins"])
+                total_draws += int(pair["draws"])
+                total_losses += int(pair["cand_losses"])
+                d1, n1 = summarize_game_telemetry(g1)
+                d2, n2 = summarize_game_telemetry(g2)
+                if d1 is not None:
+                    depths_a.append(float(d1))
+                if d2 is not None:
+                    depths_b.append(float(d2))
+                if n1 is not None:
+                    nps_a.append(float(n1))
+                if n2 is not None:
+                    nps_b.append(float(n2))
+                f_pair = g1.get("forfeit") or g2.get("forfeit")
+                if f_pair:
+                    forfeit = f_pair
+                    break
+
+            self._verify_binary_digest(bin_a, sha_a, "post-play spsa")
+            if staged_nnue_path is not None and nnue_sha_a:
+                post_sha = mt.sha256_file(staged_nnue_path).lower()
+                if post_sha != nnue_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged NNUE weight mutated during SPSA batch ({nnue_sha_a} -> {post_sha})"
+                    )
+            if staged_nnue_black_path is not None and nnue_black_sha_a:
+                post_b_sha = mt.sha256_file(staged_nnue_black_path).lower()
+                if post_b_sha != nnue_black_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged black NNUE weight mutated during SPSA batch ({nnue_black_sha_a} -> {post_b_sha})"
+                    )
+            if staged_nnue_white_path is not None and nnue_white_sha_a:
+                post_w_sha = mt.sha256_file(staged_nnue_white_path).lower()
+                if post_w_sha != nnue_white_sha_a.lower():
+                    raise RuntimeError(
+                        f"staged white NNUE weight mutated during SPSA batch ({nnue_white_sha_a} -> {post_w_sha})"
+                    )
+
+            if forfeit:
+                return {
+                    "task_idx": tidx,
+                    "lease_epoch": epoch,
+                    "pair_idx": base_pair_idx,
+                    "matchup_id": 0,
+                    "opening_id": task["opening_id"],
+                    "rule": job_rule,
+                    "spsa_pairs": len(spsa_openings),
+                    "wins": total_wins,
+                    "draws": total_draws,
+                    "losses": total_losses,
+                    "forfeit": forfeit,
+                    "duration_s": round(time.monotonic() - t0, 3),
+                }
+
+            return {
+                "task_idx": tidx,
+                "lease_epoch": epoch,
+                "pair_idx": base_pair_idx,
+                "matchup_id": 0,
+                "opening_id": task["opening_id"],
+                "rule": job_rule,
+                "spsa_pairs": len(spsa_openings),
+                "wins": total_wins,
+                "draws": total_draws,
+                "losses": total_losses,
+                "forfeit": None,
+                "avg_depth_a": round(sum(depths_a) / len(depths_a), 2) if depths_a else None,
+                "avg_depth_b": round(sum(depths_b) / len(depths_b), 2) if depths_b else None,
+                "avg_nps_a": round(sum(nps_a) / len(nps_a), 1) if nps_a else None,
+                "avg_nps_b": round(sum(nps_b) / len(nps_b), 1) if nps_b else None,
+                "duration_s": round(time.monotonic() - t0, 3),
+                "tc_scale": round(tc_scale, 4),
+                "worker_nps": worker_nps,
+                **({"reference_nps": int(reference_nps)} if reference_nps is not None else {}),
+                "base_sha256": sha_a,
+                "cand_sha256": sha_a,
+                "base_source": src_a,
+                "cand_source": src_a,
+                "base_nnue_mode": nnue_mode_a,
+                "base_nnue_sha256": nnue_sha_a,
+                "cand_nnue_mode": nnue_mode_a,
+                "cand_nnue_sha256": nnue_sha_a,
+                **(
+                    {
+                        "base_nnue_black_sha256": nnue_black_sha_a,
+                        "base_nnue_white_sha256": nnue_white_sha_a,
+                        "cand_nnue_black_sha256": nnue_black_sha_a,
+                        "cand_nnue_white_sha256": nnue_white_sha_a,
+                    }
+                    if nnue_black_sha_a is not None or nnue_white_sha_a is not None
+                    else {}
+                ),
+                "worker_platform": f"{platform.system()}/{platform.machine()}",
+            }
+        except Exception as e:
+            err_txt = str(e).strip()
+            fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
+            return {
+                "task_idx": tidx,
+                "lease_epoch": epoch,
+                "pair_idx": int(task.get("pair_idx", 0)),
+                "matchup_id": 0,
+                "fault": fault_str,
+                "duration_s": round(time.monotonic() - t0, 3),
+            }
+        finally:
+            with self._state_lock:
+                self._busy_slots = max(0, self._busy_slots - 1)
 
     def _flush_pending_submit(
         self,
@@ -5059,6 +6607,8 @@ class ClusterWorker:
             ] = {}
             probe_bin: Path | None = None
             probe_sha = ""
+            is_spsa = job["kind"] == "spsa"
+            spsa_engine_bundle: tuple[Path, str, str, str, str | None, dict[str, str | int]] | None = None
             if job["kind"] == "sprt":
                 job_threads = max(1, int(cfg.get("threads", 1)))
                 base_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
@@ -5083,6 +6633,18 @@ class ClusterWorker:
                     base_opts, cand_opts,
                 )
                 probe_bin, probe_sha = base_bin, base_sha
+            elif is_spsa:
+                job_threads = max(1, int(cfg.get("threads", 1)))
+                engine_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
+                eng_bin, eng_sha, eng_src = self.engine_mgr.resolve(
+                    cfg["engine_ref"],
+                    cfg.get("engine_commit"),
+                    "engine",
+                    engine_kind=str(cfg.get("engine_kind") or "git"),
+                    allowed_sha256=cfg.get("engine_allowed_sha256"),
+                )
+                spsa_engine_bundle = (eng_bin, eng_sha, eng_src, eff_nnue_mode, eff_nnue_sha, engine_opts)
+                probe_bin, probe_sha = eng_bin, eng_sha
             else:
                 ps = cfg["participants"]
                 job_threads = max(int(p.get("threads", 1)) for p in ps)
@@ -5145,9 +6707,90 @@ class ClusterWorker:
 
             setup_complete = True
 
-            # Bounded sliding-window dispatch: only submit a pair when a slot is actually free
-            # so cancelling mid-batch NEVER launches queued unstarted games!
-            task_iter = iter(tasks)
+            # Bounded sliding-window dispatch + continuous slot replenishment:
+            # - Only submit a task when a slot is free so cancelling mid-batch NEVER launches queued games.
+            # - On multi-slot workers (active_slots > 1), replenish freed slots directly from the same job
+            #   (`only_job_id`) whenever the local queue empties and there is no submit backpressure,
+            #   eliminating the 20-35% batch-tail idle gap on 32-core burst spot instances!
+            task_queue: collections.deque[dict[str, Any]] = collections.deque(tasks)
+            exhausted_job = False
+            coord_caps = self._refresh_coordinator_caps()
+            replenish_enabled = (
+                "only_job_id" in coord_caps
+                and active_slots > 1
+                and (self._max_loops is None or self._max_loops > 1)
+            )
+            nnue_sha_list = (
+                sorted(self.nnue_by_sha.keys())
+                if self.nnue_by_sha
+                else ([self.nnue_sha256] if self.nnue_sha256 else [])
+            )
+
+            def replenish_for_job() -> None:
+                nonlocal exhausted_job
+                if exhausted_job or not replenish_enabled or pending_submit:
+                    return
+                with self._state_lock:
+                    if self._stop_event.is_set() or jid in self._cancel_jobs:
+                        return
+                free_slots = max(0, active_slots - len(in_flight))
+                if free_slots <= 0:
+                    return
+                # For async SPSA, claim only `free_slots` micro-batches so every new perturbation
+                # reflects the Coordinator's freshest theta vector; for SPRT/tournament, prefetch up to 2x.
+                need = min(free_slots if is_spsa else free_slots * 2, 64)
+                try:
+                    more = http_json(
+                        self.server_url,
+                        "/api/tasks/claim",
+                        "POST",
+                        {
+                            "worker_id": self.worker_id,
+                            "max_tasks": max(1, need),
+                            "max_threads": self.max_threads,
+                            "slots": free_slots,
+                            "worker_platform": f"{platform.system()}/{platform.machine()}",
+                            "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
+                            "nnue_sha256": self.nnue_sha256,
+                            "nnue_sha256s": nnue_sha_list,
+                            "local_bin_digests": self.local_bin_digests,
+                            "capabilities": list(self.capabilities),
+                            "only_job_id": jid,
+                        },
+                        self.token,
+                        timeout=15.0,
+                    )
+                except Exception:
+                    return
+                more_tasks = more.get("tasks") or []
+                more_job = more.get("job")
+                got_jid = more_job.get("job_id") if isinstance(more_job, dict) else None
+                if not more_tasks or not got_jid:
+                    exhausted_job = True
+                    return
+                if got_jid != jid:
+                    # Defense-in-depth: if a legacy Coordinator ignored `only_job_id` and returned
+                    # tasks for a different job, release those unstarted leases immediately!
+                    foreign_items = [[int(t["task_idx"]), int(t["lease_epoch"])] for t in more_tasks]
+                    try:
+                        http_json(
+                            self.server_url,
+                            "/api/tasks/release",
+                            "POST",
+                            {"worker_id": self.worker_id, "job_id": got_jid, "task_indices": foreign_items},
+                            self.token,
+                            timeout=10.0,
+                        )
+                    except Exception:
+                        pass
+                    exhausted_job = True
+                    return
+                new_keys = {(jid, int(t["task_idx"]), int(t["lease_epoch"])) for t in more_tasks}
+                batch_keys.update(new_keys)
+                with self._state_lock:
+                    self._active_tasks.update(new_keys)
+                task_queue.extend(more_tasks)
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=active_slots) as pool:
                 in_flight: dict[concurrent.futures.Future[dict[str, Any] | None], int] = {}
 
@@ -5156,26 +6799,44 @@ class ClusterWorker:
                         with self._state_lock:
                             if self._stop_event.is_set() or jid in self._cancel_jobs:
                                 return
-                        t = next(task_iter, None)
-                        if t is None:
-                            return
-                        mid = int(t["matchup_id"])
-                        ba, sa, srca, nnma, nnsa, bb, sb, srcb, nnmb, nnsb, oa, ob = resolved_matchups[mid]
-                        fut = pool.submit(
-                            self._play_one_task,
-                            job, t,
-                            ba, sa, srca, nnma, nnsa,
-                            bb, sb, srcb, nnmb, nnsb,
-                            oa, ob, tc_ms, tc_scale, worker_nps,
-                            eff_reference_nps,
-                            run_nnue_path if use_nnue else None,
-                            run_nnue_black_path if use_nnue else None,
-                            run_nnue_white_path if use_nnue else None,
-                            eff_nnue_black_sha,
-                            eff_nnue_white_sha,
-                            eff_nnue_black_sha,
-                            eff_nnue_white_sha,
-                        )
+                        if not task_queue:
+                            replenish_for_job()
+                            if not task_queue:
+                                return
+                        t = task_queue.popleft()
+                        if is_spsa:
+                            assert spsa_engine_bundle is not None
+                            eb, esha, esrc, ennm, enns, eopts = spsa_engine_bundle
+                            fut = pool.submit(
+                                self._play_spsa_task,
+                                job, t,
+                                eb, esha, esrc, ennm, enns,
+                                eopts, tc_ms, tc_scale, worker_nps,
+                                eff_reference_nps,
+                                run_nnue_path if use_nnue else None,
+                                run_nnue_black_path if use_nnue else None,
+                                run_nnue_white_path if use_nnue else None,
+                                eff_nnue_black_sha,
+                                eff_nnue_white_sha,
+                            )
+                        else:
+                            mid = int(t["matchup_id"])
+                            ba, sa, srca, nnma, nnsa, bb, sb, srcb, nnmb, nnsb, oa, ob = resolved_matchups[mid]
+                            fut = pool.submit(
+                                self._play_one_task,
+                                job, t,
+                                ba, sa, srca, nnma, nnsa,
+                                bb, sb, srcb, nnmb, nnsb,
+                                oa, ob, tc_ms, tc_scale, worker_nps,
+                                eff_reference_nps,
+                                run_nnue_path if use_nnue else None,
+                                run_nnue_black_path if use_nnue else None,
+                                run_nnue_white_path if use_nnue else None,
+                                eff_nnue_black_sha,
+                                eff_nnue_white_sha,
+                                eff_nnue_black_sha,
+                                eff_nnue_white_sha,
+                            )
                         in_flight[fut] = int(t["task_idx"])
 
                 fill_slots()
@@ -5243,6 +6904,11 @@ class ClusterWorker:
                     pass
 
     def run(self) -> None:
+        try:
+            self.clean_shutdown_marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._refresh_coordinator_caps()
         self._send_heartbeat()
         hb = threading.Thread(target=self._heartbeat_loop, daemon=True)
         hb.start()
@@ -5275,8 +6941,9 @@ class ClusterWorker:
                         "POST",
                         {
                             "worker_id": self.worker_id,
-                            "max_tasks": max(1, min(self.slots * 2, 32)),
+                            "max_tasks": max(1, min(self.slots * 2, 64)),
                             "max_threads": self.max_threads,
+                            "slots": self.slots,
                             "worker_platform": f"{platform.system()}/{platform.machine()}",
                             "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
                             "nnue_sha256": self.nnue_sha256,
@@ -5296,11 +6963,22 @@ class ClusterWorker:
                 job = claim.get("job")
                 tasks = claim.get("tasks") or []
                 if not job or not tasks:
+                    if self.idle_exit_s > 0.0:
+                        if self._idle_since is None:
+                            self._idle_since = time.monotonic()
+                        elif time.monotonic() - self._idle_since >= self.idle_exit_s:
+                            print(
+                                f"[worker:{self.name}] idle for >= {self.idle_exit_s:.0f}s with no pending jobs; exiting cleanly.",
+                                flush=True,
+                            )
+                            break
                     self._stop_event.wait(self.poll_s)
                     continue
 
+                self._idle_since = None
+                unit_lbl = "batch(es)" if job.get("kind") == "spsa" else "pair(s)"
                 print(
-                    f"[worker:{self.name}] claimed {len(tasks)} pair(s) for {job['job_id']} ({job['name']})",
+                    f"[worker:{self.name}] claimed {len(tasks)} {unit_lbl} for {job['job_id']} ({job['name']})",
                     flush=True,
                 )
                 try:
@@ -5310,7 +6988,7 @@ class ClusterWorker:
                     self._stop_event.wait(self.poll_s)
         finally:
             self._stop_event.set()
-            self._drain_pending_spool(retries=0)
+            drained_ok = self._drain_pending_spool(retries=2)
             # Release ONLY truly unstarted tasks; NEVER release spooled or in-memory unconfirmed results!
             by_job_release: dict[str, list[list[int]]] = {}
             with self._state_lock:
@@ -5326,6 +7004,26 @@ class ClusterWorker:
                     )
                 except Exception:
                     pass
+            disk_pending, mem_pending = self._has_pending_spool_or_unacked()
+            if drained_ok and disk_pending == 0 and mem_pending == 0:
+                try:
+                    self.work_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_m = self.clean_shutdown_marker.with_suffix(".json.tmp")
+                    tmp_m.write_text(
+                        json.dumps(
+                            {
+                                "clean": True,
+                                "worker_id": self.worker_id,
+                                "pid": os.getpid(),
+                                "time": utc_iso(),
+                                "pending_spool": 0,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_m, self.clean_shutdown_marker)
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -5338,11 +7036,21 @@ def cmd_server(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"Refusing to listen on non-loopback host {args.host!r} without --token or MOMOKU_CLUSTER_TOKEN."
         )
-    store = ClusterStore(Path(args.db), repo_dir=Path(args.repo))
+    webhook_url = (getattr(args, "notify_webhook", None) or os.environ.get("MOMOKU_CLUSTER_WEBHOOK", "")).strip()
+    webhook_fmt = str(getattr(args, "notify_format", None) or os.environ.get("MOMOKU_CLUSTER_WEBHOOK_FORMAT", "generic")).strip().lower()
+    notifier = ClusterNotifier(webhook_url, fmt=webhook_fmt) if webhook_url else None
+    hb_reclaim_s = float(getattr(args, "heartbeat_reclaim_s", DEFAULT_HEARTBEAT_RECLAIM_S))
+    store = ClusterStore(
+        Path(args.db),
+        repo_dir=Path(args.repo),
+        notifier=notifier,
+        heartbeat_reclaim_s=hb_reclaim_s,
+    )
     srv = ClusterHTTPServer((args.host, args.port), store, token)
     print(
         f"[cluster] Coordinator listening on http://{args.host}:{args.port} "
-        f"(db={args.db}, auth={'enabled' if token else 'loopback-only'})",
+        f"(db={args.db}, auth={'enabled' if token else 'loopback-only'}, "
+        f"hb_reclaim={hb_reclaim_s:.0f}s, webhook={'on:' + webhook_fmt if notifier else 'off'})",
         flush=True,
     )
 
@@ -5358,6 +7066,8 @@ def cmd_server(args: argparse.Namespace) -> int:
         srv.serve_forever()
     finally:
         store.close()
+        if notifier is not None:
+            notifier.close()
     return 0
 
 
@@ -5484,17 +7194,81 @@ def verify_job_creation_rule(resp: dict[str, Any], rule: str) -> None:
         )
 
 
+def _resolve_spsa_cli_params(
+    repo_dir: Path,
+    rule: str,
+    *,
+    category: str | None = None,
+    params_csv: str | None = None,
+    param_specs: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    by_name_idx: dict[str, int] = {}
+
+    if params_csv or category or not param_specs:
+        catalog = load_tunable_params_from_source(repo_dir, rule=rule)
+        cat_by_ci = {p["name"].lower(): p for p in catalog}
+        if params_csv:
+            wanted = [x.strip() for x in str(params_csv).split(",") if x.strip()]
+            if not wanted:
+                raise ValueError("--params must list at least one parameter name")
+            for w in wanted:
+                entry = cat_by_ci.get(w.lower())
+                if entry is None:
+                    raise ValueError(f"unknown tunable parameter {w!r} in src/search_params.h")
+                key = entry["name"].lower()
+                if key not in by_name_idx:
+                    by_name_idx[key] = len(selected)
+                    selected.append(dict(entry))
+        elif category:
+            cat_l = str(category).strip().lower()
+            for entry in catalog:
+                if cat_l == "all" or str(entry.get("category") or "").lower() == cat_l:
+                    key = entry["name"].lower()
+                    if key not in by_name_idx:
+                        by_name_idx[key] = len(selected)
+                        selected.append(dict(entry))
+            if not selected:
+                avail = sorted({str(p.get("category") or "") for p in catalog})
+                raise ValueError(f"unknown SPSA category {category!r}; expected 'all' or one of {avail}")
+
+    for raw_spec in param_specs or []:
+        parsed = parse_param_spec(raw_spec)
+        key = parsed["name"].lower()
+        if key in by_name_idx:
+            selected[by_name_idx[key]] = parsed
+        else:
+            by_name_idx[key] = len(selected)
+            selected.append(parsed)
+
+    return normalize_spsa_params(selected)
+
+
 def cmd_submit_sprt(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+    follow_up: dict[str, Any] | None = None
+    if getattr(args, "auto_ltc", False):
+        ltc_preset = str(getattr(args, "ltc_preset", None) or "ltc")
+        follow_up = {
+            "kind": "sprt",
+            "preset": ltc_preset,
+            "mode": "clock",
+            "tc": getattr(args, "ltc_tc", None),
+            "elo0": getattr(args, "ltc_elo0", None),
+            "elo1": getattr(args, "ltc_elo1", None),
+            "max_pairs": getattr(args, "ltc_max_pairs", None),
+            "openings": getattr(args, "ltc_openings", None) or "ltc",
+            "priority_delta": 1,
+        }
     ensure_coordinator_supports_rule(
         args.server,
         rule,
         token,
         dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
-        extra_caps=("pinned_reference_nps",),
+        extra_caps=("pinned_reference_nps", "pipelines") if follow_up is not None else ("pinned_reference_nps",),
     )
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -5558,10 +7332,278 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "lease_ttl_s": args.lease_ttl,
         "no_draw_adjudication": args.no_draw_adjudication,
         "draw_adjudication": draw_adj,
+        **({"follow_up": follow_up} if follow_up is not None else {}),
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
     verify_job_creation_rule(resp, rule)
     print(json.dumps(resp, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_submit_spsa(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    repo_dir = Path(args.repo)
+    rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
+    nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+
+    ltc_fu: dict[str, Any] | None = None
+    if getattr(args, "auto_ltc", False):
+        ltc_fu = {
+            "kind": "sprt",
+            "preset": str(getattr(args, "ltc_preset", None) or "ltc"),
+            "mode": "clock",
+            "tc": getattr(args, "ltc_tc", None),
+            "elo0": getattr(args, "ltc_elo0", None),
+            "elo1": getattr(args, "ltc_elo1", None),
+            "max_pairs": getattr(args, "ltc_max_pairs", None),
+            "openings": getattr(args, "ltc_openings", None) or "ltc",
+            "priority_delta": 1,
+        }
+    follow_up: dict[str, Any] | None = None
+    if getattr(args, "auto_stc", False):
+        follow_up = {
+            "kind": "sprt",
+            "preset": str(getattr(args, "stc_preset", None) or "stc"),
+            "mode": "clock",
+            "tc": getattr(args, "stc_tc", None),
+            "elo0": getattr(args, "stc_elo0", None),
+            "elo1": getattr(args, "stc_elo1", None),
+            "max_pairs": getattr(args, "stc_max_pairs", None),
+            "openings": getattr(args, "stc_openings", None) or "stc",
+            "priority_delta": 1,
+            **({"follow_up": ltc_fu} if ltc_fu is not None else {}),
+        }
+    elif ltc_fu is not None:
+        follow_up = ltc_fu
+
+    extra_caps_list = ["async_spsa"]
+    if follow_up is not None:
+        extra_caps_list.append("pipelines")
+    if args.mode == "clock" and not args.no_tc_scaling:
+        extra_caps_list.append("pinned_reference_nps")
+    ensure_coordinator_supports_rule(
+        args.server,
+        rule,
+        token,
+        dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
+        extra_caps=tuple(extra_caps_list),
+    )
+    eng_allowed = normalize_allowed_sha256(args.engine_sha256, "--engine-sha256") if args.engine_sha256 else None
+    eng_kind, eng_commit, eng_allowed = normalize_engine_spec(
+        ref=args.engine_ref,
+        commit=None,
+        kind="external" if eng_allowed else "git",
+        allowed_sha256=eng_allowed,
+        context="--engine-ref",
+        repo_dir=repo_dir,
+    )
+    base_opts = sanitize_and_validate_threads(parse_kv_pairs(args.base_opt), 1, "--base-opt")
+    reject_nnue_file_in_opts(base_opts, "--base-opt")
+    params = _resolve_spsa_cli_params(
+        repo_dir,
+        rule,
+        category=args.category,
+        params_csv=args.params,
+        param_specs=args.param_spec,
+    )
+    draw_adj = mt.resolve_draw_adjudication(args)
+    payload = {
+        "kind": "spsa",
+        "name": args.name,
+        "rule": rule,
+        "engine_kind": eng_kind,
+        "engine_ref": args.engine_ref,
+        "engine_commit": eng_commit,
+        "engine_allowed_sha256": eng_allowed,
+        "base_opts": base_opts,
+        "params": params,
+        "mode": args.mode,
+        "tc": args.tc,
+        "nodes": args.nodes,
+        "movetime": args.movetime,
+        "no_tc_scaling": args.no_tc_scaling,
+        "threads": 1,
+        "hash_mb": args.hash_mb,
+        "no_nnue": args.no_nnue,
+        "nnue_sha256": nnue_sha256,
+        "nnue_black_sha256": nnue_black_sha256,
+        "nnue_white_sha256": nnue_white_sha256,
+        "pairs_per_batch": args.pairs_per_batch,
+        "total_batches": args.total_batches,
+        "total_pairs": args.total_pairs,
+        "lr": args.lr,
+        "alpha_exp": args.alpha_exp,
+        "gamma_exp": args.gamma_exp,
+        "A": args.A,
+        "tail_frac": args.tail_frac,
+        "seed": args.seed,
+        "batch_size": args.batch_size,
+        "priority": args.priority,
+        "openings": args.openings or "stc",
+        "lease_ttl_s": args.lease_ttl,
+        "no_draw_adjudication": args.no_draw_adjudication,
+        "draw_adjudication": draw_adj,
+        **({"follow_up": follow_up} if follow_up is not None else {}),
+    }
+    resp = http_json(args.server, "/api/jobs", "POST", payload, token)
+    verify_job_creation_rule(resp, rule)
+    print(json.dumps(resp, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_submit_batch(args: argparse.Namespace) -> int:
+    """Validate and submit a JSON manifest of SPRT / SPSA / Tournament jobs in one shot."""
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    repo_dir = Path(args.repo)
+    manifest_path = Path(args.manifest).expanduser().resolve()
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"batch manifest not found: {manifest_path}")
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        defaults: dict[str, Any] = {}
+        raw_jobs = raw
+    elif isinstance(raw, dict) and isinstance(raw.get("jobs"), list):
+        defaults = dict(raw.get("defaults") or {})
+        raw_jobs = raw["jobs"]
+    else:
+        raise ValueError("batch manifest must be a JSON list of jobs or an object with a 'jobs' list")
+    if not raw_jobs:
+        raise ValueError("batch manifest contains no jobs")
+
+    prepared: list[tuple[str, dict[str, Any], bool, tuple[str, ...]]] = []
+    for idx, entry in enumerate(raw_jobs):
+        if not isinstance(entry, dict):
+            raise ValueError(f"manifest jobs[{idx}] must be a JSON object")
+        spec = dict(defaults)
+        spec.update(entry)
+        kind = str(spec.get("kind") or "sprt").strip().lower()
+        if kind not in ("sprt", "spsa", "tournament"):
+            raise ValueError(f"manifest jobs[{idx}]: unsupported kind {kind!r}")
+        spec["kind"] = kind
+        rule = mt.normalize_rule(spec.get("rule"), context=f"manifest jobs[{idx}].rule")
+        spec["rule"] = rule
+
+        # Strictly validate & resolve NNUE pins (same rules as resolve_cli_nnue_pins:
+        # catches file/sha mismatch, dual-weight conflicts, and no_nnue conflicts).
+        nnue_ns = argparse.Namespace(
+            rule=rule,
+            no_nnue=bool(spec.get("no_nnue", False)),
+            nnue=spec.pop("nnue", None),
+            nnue_sha256=spec.get("nnue_sha256"),
+            nnue_black=spec.pop("nnue_black", None),
+            nnue_white=spec.pop("nnue_white", None),
+            nnue_black_sha256=spec.get("nnue_black_sha256"),
+            nnue_white_sha256=spec.get("nnue_white_sha256"),
+        )
+        s_sha, b_sha, w_sha = resolve_cli_nnue_pins(nnue_ns)
+        spec["nnue_sha256"] = s_sha
+        if b_sha is not None and w_sha is not None:
+            spec["nnue_black_sha256"] = b_sha
+            spec["nnue_white_sha256"] = w_sha
+        else:
+            spec.pop("nnue_black_sha256", None)
+            spec.pop("nnue_white_sha256", None)
+
+        if kind == "sprt":
+            bk, bc, ba = normalize_engine_spec(
+                ref=str(spec["base_ref"]),
+                commit=spec.get("base_commit"),
+                kind=spec.get("base_kind"),
+                allowed_sha256=spec.get("base_allowed_sha256"),
+                context=f"manifest jobs[{idx}].base",
+                repo_dir=repo_dir,
+            )
+            ck, cc, ca = normalize_engine_spec(
+                ref=str(spec["cand_ref"]),
+                commit=spec.get("cand_commit"),
+                kind=spec.get("cand_kind"),
+                allowed_sha256=spec.get("cand_allowed_sha256"),
+                context=f"manifest jobs[{idx}].cand",
+                repo_dir=repo_dir,
+            )
+            spec.update(
+                base_kind=bk,
+                base_commit=bc,
+                base_allowed_sha256=ba,
+                cand_kind=ck,
+                cand_commit=cc,
+                cand_allowed_sha256=ca,
+            )
+        elif kind == "spsa":
+            ek, ec, ea = normalize_engine_spec(
+                ref=str(spec.get("engine_ref") or spec.get("base_ref") or ""),
+                commit=spec.get("engine_commit") or spec.get("base_commit"),
+                kind=spec.get("engine_kind") or spec.get("base_kind"),
+                allowed_sha256=spec.get("engine_allowed_sha256") or spec.get("base_allowed_sha256"),
+                context=f"manifest jobs[{idx}].engine",
+                repo_dir=repo_dir,
+            )
+            spec.update(
+                engine_kind=ek,
+                engine_ref=str(spec.get("engine_ref") or spec.get("base_ref")),
+                engine_commit=ec,
+                engine_allowed_sha256=ea,
+            )
+            if isinstance(spec.get("params"), list) and spec["params"] and isinstance(spec["params"][0], dict):
+                spec["params"] = normalize_spsa_params(spec["params"])
+            else:
+                p_csv = (
+                    ",".join(str(x) for x in spec["params"])
+                    if isinstance(spec.get("params"), list)
+                    else spec.get("params")
+                )
+                spec["params"] = _resolve_spsa_cli_params(
+                    repo_dir,
+                    rule,
+                    category=spec.pop("category", None),
+                    params_csv=p_csv,
+                    param_specs=spec.pop("param_specs", None),
+                )
+        elif kind == "tournament":
+            ps_out = []
+            for p_idx, p in enumerate(spec.get("participants") or []):
+                p_copy = dict(p)
+                pk, pc, pa = normalize_engine_spec(
+                    ref=str(p_copy["ref"]),
+                    commit=p_copy.get("commit"),
+                    kind=p_copy.get("kind"),
+                    allowed_sha256=p_copy.get("allowed_sha256"),
+                    context=f"manifest jobs[{idx}].participants[{p_idx}]",
+                    repo_dir=repo_dir,
+                )
+                p_copy.update(kind=pk, commit=pc, allowed_sha256=pa)
+                ps_out.append(p_copy)
+            spec["participants"] = ps_out
+
+        dual_nnue = bool(spec.get("nnue_black_sha256") or spec.get("nnue_white_sha256"))
+        extra_caps: list[str] = []
+        if kind == "spsa":
+            extra_caps.append("async_spsa")
+        if spec.get("follow_up") is not None:
+            extra_caps.append("pipelines")
+        eff_mode = str(spec.get("mode") or ("movetime" if kind == "spsa" else "clock")).strip().lower()
+        if eff_mode == "clock" and not bool(spec.get("no_tc_scaling", False)):
+            extra_caps.append("pinned_reference_nps")
+        prepared.append((rule, spec, dual_nnue, tuple(extra_caps)))
+
+    if getattr(args, "dry_run", False):
+        print(json.dumps({"dry_run": True, "count": len(prepared), "jobs": [p[1] for p in prepared]}, ensure_ascii=False, indent=2))
+        return 0
+
+    # Verify coordinator capabilities upfront before creating any jobs.
+    checked_pairs: set[tuple[str, bool, tuple[str, ...]]] = set()
+    for rule, _, dual_nnue, extra_caps in prepared:
+        key = (rule, dual_nnue, extra_caps)
+        if key not in checked_pairs:
+            ensure_coordinator_supports_rule(args.server, rule, token, dual_nnue=dual_nnue, extra_caps=extra_caps)
+            checked_pairs.add(key)
+
+    submitted: list[dict[str, Any]] = []
+    for rule, spec, _, _ in prepared:
+        resp = http_json(args.server, "/api/jobs", "POST", spec, token)
+        verify_job_creation_rule(resp, rule)
+        submitted.append(resp)
+    print(json.dumps({"submitted": len(submitted), "jobs": submitted}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -5828,6 +7870,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--db", default=str(REPO_ROOT / "build" / "cluster" / "cluster.db"))
     p_srv.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository used to pin submitted git refs")
     p_srv.add_argument("--token", default=None, help="Bearer token for write/worker endpoints (required on non-loopback)")
+    p_srv.add_argument("--notify-webhook", default=None, help="Optional webhook URL (or MOMOKU_CLUSTER_WEBHOOK) for JOB_FINISHED / FLEET_ALL_IDLE alerts")
+    p_srv.add_argument("--notify-format", choices=("generic", "feishu", "dingtalk"), default="generic", help="Webhook payload format (default: generic)")
+    p_srv.add_argument(
+        "--heartbeat-reclaim-s",
+        type=float,
+        default=DEFAULT_HEARTBEAT_RECLAIM_S,
+        help=f"Fast-reclaim running-job leases of unresponsive workers silent for > N seconds (0 disables; default: {DEFAULT_HEARTBEAT_RECLAIM_S:.0f})",
+    )
     p_srv.set_defaults(func=cmd_server)
 
     p_sprt = sub.add_parser("submit-sprt", help="Submit a distributed Pentanomial SPRT job")
@@ -5856,7 +7906,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprt.add_argument("--beta", type=float, default=0.05)
     p_sprt.add_argument("--min-pairs", type=int, default=20)
     p_sprt.add_argument("--max-pairs", type=int, default=None)
+    p_sprt.add_argument("--auto-ltc", action="store_true", help="Automatically enqueue a Held-out LTC SPRT if this SPRT finishes H1_ACCEPTED")
+    p_sprt.add_argument("--ltc-preset", choices=tuple(mt.PRESETS.keys()), default="ltc")
+    p_sprt.add_argument("--ltc-tc", default=None)
+    p_sprt.add_argument("--ltc-elo0", type=float, default=None)
+    p_sprt.add_argument("--ltc-elo1", type=float, default=None)
+    p_sprt.add_argument("--ltc-max-pairs", type=int, default=None)
+    p_sprt.add_argument("--ltc-openings", default="ltc")
     p_sprt.set_defaults(func=cmd_submit_sprt)
+
+    p_spsa = sub.add_parser("submit-spsa", help="Submit a distributed asynchronous SPSA parameter tuning job")
+    add_common_match_args(p_spsa)
+    p_spsa.set_defaults(mode="movetime", movetime=150, hash_mb=16, batch_size=1, openings="stc")
+    p_spsa.add_argument("--engine-ref", required=True, help="Git ref/commit (or external label with --engine-sha256)")
+    p_spsa.add_argument(
+        "--engine-sha256",
+        action="append",
+        default=[],
+        help="Explicit external engine binary digest '[Platform/Arch=]SHA256'",
+    )
+    p_spsa.add_argument("--base-opt", action="append", default=[], help="Fixed UCI option KEY=VALUE applied to both +/- perturbations")
+    p_spsa.add_argument("--category", default=None, help="Parameter category from src/search_params.h (pruning, ordering, nnue, aspiration, all)")
+    p_spsa.add_argument("--params", default=None, help="Comma-separated parameter names from src/search_params.h")
+    p_spsa.add_argument("--param-spec", action="append", default=[], help="Explicit parameter spec 'Name=Init:Min:Max:Step' (repeatable)")
+    p_spsa.add_argument("--pairs-per-batch", type=int, default=2, help="Opening pairs played per async SPSA micro-batch (default: 2)")
+    p_spsa.add_argument("--total-batches", type=int, default=2000, help="Total async SPSA update micro-batches (default: 2000)")
+    p_spsa.add_argument("--total-pairs", type=int, default=None, help="Alternative to --total-batches: total opening pairs")
+    p_spsa.add_argument("--lr", type=float, default=0.20, help="Base SPSA learning rate multiplier (default: 0.20)")
+    p_spsa.add_argument("--alpha-exp", type=float, default=0.602, help="SPSA step-size decay exponent alpha (default: 0.602)")
+    p_spsa.add_argument("--gamma-exp", type=float, default=0.101, help="SPSA perturbation decay exponent gamma (default: 0.101)")
+    p_spsa.add_argument("--A", type=float, default=None, help="SPSA stability constant A (default: max(10, 0.1 * total_batches))")
+    p_spsa.add_argument("--tail-frac", type=float, default=0.25, help="Polyak-Ruppert tail averaging fraction in (0, 1] (default: 0.25)")
+    p_spsa.add_argument("--auto-stc", action="store_true", help="Automatically promote converged Polyak-Ruppert params to an STC SPRT on completion")
+    p_spsa.add_argument("--stc-preset", choices=tuple(mt.PRESETS.keys()), default="stc")
+    p_spsa.add_argument("--stc-tc", default=None)
+    p_spsa.add_argument("--stc-elo0", type=float, default=None)
+    p_spsa.add_argument("--stc-elo1", type=float, default=None)
+    p_spsa.add_argument("--stc-max-pairs", type=int, default=None)
+    p_spsa.add_argument("--stc-openings", default="stc")
+    p_spsa.add_argument("--auto-ltc", action="store_true", help="Chain Held-out LTC SPRT after STC passes (or directly after SPSA if --auto-stc omitted)")
+    p_spsa.add_argument("--ltc-preset", choices=tuple(mt.PRESETS.keys()), default="ltc")
+    p_spsa.add_argument("--ltc-tc", default=None)
+    p_spsa.add_argument("--ltc-elo0", type=float, default=None)
+    p_spsa.add_argument("--ltc-elo1", type=float, default=None)
+    p_spsa.add_argument("--ltc-max-pairs", type=int, default=None)
+    p_spsa.add_argument("--ltc-openings", default="ltc")
+    p_spsa.set_defaults(func=cmd_submit_spsa)
+
+    p_batch = sub.add_parser("submit-batch", help="Submit a queued JSON manifest of SPRT / SPSA / Tournament jobs")
+    p_batch.add_argument("--server", required=True, help="Coordinator URL")
+    p_batch.add_argument("--token", default=None, help="Bearer token (or MOMOKU_CLUSTER_TOKEN)")
+    p_batch.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository for commit pinning & SearchParams lookup")
+    p_batch.add_argument("--manifest", required=True, help="Path to JSON batch manifest file")
+    p_batch.add_argument("--dry-run", action="store_true", help="Validate and print resolved job payloads without submitting")
+    p_batch.set_defaults(func=cmd_submit_batch)
 
     p_tour = sub.add_parser("submit-tournament", help="Submit a distributed multi-version tournament")
     add_common_match_args(p_tour)
@@ -5888,6 +7991,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--build-jobs", type=int, default=None)
     p_w.add_argument("--lease-ttl", type=float, default=DEFAULT_LEASE_TTL_S)
     p_w.add_argument("--poll", type=float, default=3.0)
+    p_w.add_argument(
+        "--idle-exit-seconds",
+        type=float,
+        default=0.0,
+        help="Exit cleanly after remaining continuously idle with no claimable jobs for N seconds (0 disables)",
+    )
     p_w.add_argument("--no-tc-scaling", action="store_true")
     p_w.add_argument("--keep-builds", action="store_true")
     p_w.add_argument(

@@ -109,3 +109,47 @@ python3 scripts/momoku_cluster.py submit-tournament \
 python3 scripts/momoku_cluster.py status --server https://cluster.example.com
 python3 scripts/momoku_cluster.py cancel --server https://cluster.example.com --job-id <JOB_ID>
 ```
+
+---
+
+## 四、分布式异步 SPSA、自动晋级流水线与弹性算力支持
+
+集群支持多节点协同执行参数调优与连续验证（适用于多台本地主机或按需扩缩容的云端计算节点）：
+
+### 1. 分布式零屏障异步 SPSA（`submit-spsa`）
+- 支持多台 Worker 同时对同一组 `SearchParams` 执行无屏障（lock-free）微批次 SPSA 调参：每次领单时 Coordinator 基于最新 $\theta$ 实时生成 Rademacher 扰动，Worker 完成微批次（如 `--pairs-per-batch 2`）后即刻回传更新；
+- Coordinator 内置 **Polyak-Ruppert 尾段均化**（默认后 25% 更新），Web 看板实时展示参数归一化收敛曲线、尾段均值/标准差与一键复制的 C++ `SearchParams` 代码片段；
+- **防刷分与一致性护栏**：建单时对开局内容执行 D4 对称去重校验，严格禁止使用任何留出集 `ltc*` 或盲测开局库；收尾阶段复用 `draining` 租约对账机制，维持零崩溃/零超时契约。
+
+```bash
+# 对指定参数执行分布式异步 SPSA，完成后自动以尾段均化参数触发 STC -> 留出集 LTC 验证
+python3 scripts/momoku_cluster.py submit-spsa \
+  --server https://cluster.example.com \
+  --name "Renju 150ms SPSA" \
+  --rule renju \
+  --engine-ref origin/master \
+  --nnue-black /path/to/renju_black.bin.lz4 \
+  --nnue-white /path/to/renju_white.bin.lz4 \
+  --params NNUEValueScale,NNUERazorScale,NNUEFutilityScale,NNUEMoveCountScale,NNUEPolicyWeight,PolicyLmrBias \
+  --mode movetime --movetime 150 --hash-mb 16 \
+  --pairs-per-batch 2 --total-batches 2000 \
+  --auto-stc --auto-ltc
+```
+
+### 2. 自动晋级流水线与批量排队（`--auto-ltc` / `submit-batch`）
+- **SPRT 自动晋级**：`submit-sprt --preset stc --auto-ltc ...` 在 STC 达成 `H1_ACCEPTED` 时幂等生成留出集 LTC 任务（优先级 `+1`）；`H0_REJECTED`/`INCONCLUSIVE`/`INVALID` 绝不触发下游晋级；
+- **批量实验队列**：通过 JSON 清单一次性校验并入队多组 SPSA / SPRT / 锦标赛任务：
+  ```bash
+  python3 scripts/momoku_cluster.py submit-batch \
+    --server https://cluster.example.com \
+    --manifest campaign.json \
+    --dry-run   # 预校验提交载荷后再去掉 --dry-run 正式入队
+  ```
+
+### 3. 高核利用率、掉线快回收与队列空闲通知
+- **连续槽位补给**：多槽位 Worker（`slots > 1`）通过 `/api/health` 协商 `only_job_id` 能力后，在单槽位空闲时自动持续补领同任务，消除高核心数节点批次长尾空闲；
+- **失联节点租约快回收**：`server --heartbeat-reclaim-s 180`（默认 180 秒，设 `0` 关闭）自动回收长时间无心跳节点在 `running` 任务上的租约（`draining` 终审阶段保持严格 TTL 对账）；
+- **队列空闲提醒与自动退出**：
+  - Web 看板顶部在 `ALL_IDLE` 且仍有在线节点时展示队列清空提示条与槽位利用率；
+  - `server --notify-webhook <URL> --notify-format generic|feishu|dingtalk` 在任务终结（`JOB_FINISHED`）与全队列清空（`FLEET_ALL_IDLE`）时发送 Webhook 通知；
+  - Worker 可选 `--idle-exit-seconds N` 在队列连续空置 N 秒后刷盘并优雅退出。
