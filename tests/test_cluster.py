@@ -1124,7 +1124,10 @@ class ClusterUnitTests(unittest.TestCase):
         sub = self.store.submit_results("new-w", jid, [good_res])
         self.assertEqual(sub["accepted"], 1)
 
-        # 2. Legacy pre-upgrade DB (clock job missing reference_nps) backfills LEGACY_REFERENCE_NPS cleanly.
+        # 2. Legacy pre-upgrade DB (clock job missing reference_nps) with an ALREADY-LEASED task:
+        #    - Backfills LEGACY_REFERENCE_NPS and records the in-flight legacy lease.
+        #    - In-flight legacy worker submitting WITHOUT reference_nps (valid LEGACY tc_scale) is ACCEPTED.
+        #    - New lease claimed AFTER upgrade still strictly requires reference_nps == LEGACY_REFERENCE_NPS.
         legacy_db = self.tmp_path / "legacy_ref_nps.db"
         st1 = mc.ClusterStore(legacy_db)
         ljid = st1.create_sprt_job(
@@ -1135,22 +1138,55 @@ class ClusterUnitTests(unittest.TestCase):
                 "cand_ref": COMMIT_B,
                 "mode": "clock",
                 "openings": str(self.book),
-                "max_pairs": 2,
-                "min_pairs": 2,
+                "max_pairs": 3,
+                "min_pairs": 3,
                 "nnue_sha256": nnue_sha,
             }
         )["job_id"]
+        # Simulate pre-upgrade state: remove reference_nps and lease task 0 to a legacy worker.
         with st1._tx():
             row = st1.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (ljid,)).fetchone()
             cfg = json.loads(row["config_json"])
             cfg.pop("reference_nps", None)
             st1.conn.execute("UPDATE jobs SET config_json=? WHERE job_id=?", (json.dumps(cfg), ljid))
+        cl_pre = st1.claim_tasks(
+            "old-w",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256=nnue_sha,
+            worker_capabilities=["standard_rule", "renju_rule"],
+        )
+        self.assertIsNotNone(cl_pre["job"])
+        pre_t0 = cl_pre["tasks"][0]
         st1.close()
 
         st2 = mc.ClusterStore(legacy_db)
         try:
             detail = st2.get_job_detail(ljid)
             self.assertEqual(detail["config"]["reference_nps"], mc.LEGACY_REFERENCE_NPS["nnue"])
+            self.assertEqual(
+                detail["config"].get("legacy_in_flight_leases"),
+                {str(pre_t0["task_idx"]): int(pre_t0["lease_epoch"])},
+            )
+            # In-flight legacy worker submits result WITHOUT reference_nps -> accepted cleanly (never INVALID).
+            legacy_res = make_git_result(
+                pre_t0["task_idx"],
+                pre_t0["lease_epoch"],
+                base_nnue_mode="nnue",
+                base_nnue_sha256=nnue_sha,
+                cand_nnue_mode="nnue",
+                cand_nnue_sha256=nnue_sha,
+            )
+            legacy_res.update(
+                worker_nps=436000,
+                tc_scale=round(mc.LEGACY_REFERENCE_NPS["nnue"] / 436000, 4),
+            )
+            sub_legacy = st2.submit_results("old-w", ljid, [legacy_res])
+            self.assertEqual(sub_legacy["accepted"], 1)
+            self.assertEqual(sub_legacy["job_status"], "running")
+
+            # New worker claims next task after upgrade -> pinned to LEGACY_REFERENCE_NPS and MUST report it.
             cl = st2.claim_tasks(
                 "new-w",
                 max_tasks=1,
@@ -1160,10 +1196,49 @@ class ClusterUnitTests(unittest.TestCase):
                 worker_capabilities=mc.WORKER_CAPABILITIES,
             )
             self.assertEqual(cl["job"]["config"]["reference_nps"], mc.LEGACY_REFERENCE_NPS["nnue"])
+            t1 = cl["tasks"][0]
+            missing_ref_new = make_git_result(
+                t1["task_idx"],
+                t1["lease_epoch"],
+                base_nnue_mode="nnue",
+                base_nnue_sha256=nnue_sha,
+                cand_nnue_mode="nnue",
+                cand_nnue_sha256=nnue_sha,
+            )
+            missing_ref_new.update(
+                worker_nps=436000,
+                tc_scale=round(mc.LEGACY_REFERENCE_NPS["nnue"] / 436000, 4),
+            )
+            with self.assertRaises(ValueError):
+                st2.submit_results("new-w", ljid, [missing_ref_new])
         finally:
             st2.close()
 
-        # 3. New submitter fails fast against an old Coordinator lacking 'pinned_reference_nps'.
+        # 3. Worker started with --no-tc-scaling omits 'pinned_reference_nps' capability so it never
+        #    claims a scaled clock job (while remaining eligible for unscaled/movetime/nodes jobs).
+        w_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server",
+                "http://127.0.0.1:8765",
+                "--work-dir",
+                str(self.tmp_path / "w_notc"),
+                "--no-tc-scaling",
+            ]
+        )
+        worker_notc = mc.ClusterWorker(w_args)
+        self.assertNotIn("pinned_reference_nps", worker_notc.capabilities)
+        claim_notc = self.store.claim_tasks(
+            "notc-w",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=True,
+            nnue_sha256=nnue_sha,
+            worker_capabilities=worker_notc.capabilities,
+        )
+        self.assertIsNone(claim_notc["job"])
+
+        # 4. New submitter fails fast against an old Coordinator lacking 'pinned_reference_nps'.
         with unittest.mock.patch.object(
             mc,
             "http_json",
