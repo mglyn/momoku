@@ -3160,10 +3160,14 @@ class ClusterStore:
                 "parent_job_id": job_id,
             }
 
+        self.conn.execute("SAVEPOINT followup_spawn")
         try:
             c_jid, c_name, c_prio, c_threads, c_cfg, c_sum, c_sched, _ = self._prepare_sprt_job(child_spec)
             self._insert_sprt_job_locked(c_jid, c_name, c_prio, c_threads, c_cfg, c_sum, c_sched, now)
+            self.conn.execute("RELEASE SAVEPOINT followup_spawn")
         except Exception as exc:
+            self.conn.execute("ROLLBACK TO SAVEPOINT followup_spawn")
+            self.conn.execute("RELEASE SAVEPOINT followup_spawn")
             err_msg = f"{type(exc).__name__}: {exc}"
             summary["follow_up_error"] = err_msg
             self.conn.execute("UPDATE jobs SET summary_json=? WHERE job_id=?", (json.dumps(summary), job_id))
@@ -4857,32 +4861,32 @@ class ClusterStore:
                     }
                 )
 
-            recent_rows = self.conn.execute(
-                "SELECT t.result_json, j.kind FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
-                "WHERE t.state='done' AND t.completed_at >= ?",
-                (now - 300.0,),
-            ).fetchall()
-            recent_pairs = 0
-            for rr in recent_rows:
-                if rr["kind"] == "spsa" and rr["result_json"]:
-                    try:
-                        recent_pairs += int(json.loads(rr["result_json"]).get("spsa_pairs") or 1)
-                    except Exception:
-                        recent_pairs += 1
-                else:
-                    recent_pairs += 1
-            total_done_rows = self.conn.execute(
-                "SELECT t.result_json, j.kind FROM tasks t JOIN jobs j ON j.job_id=t.job_id WHERE t.state='done'"
-            ).fetchall()
-            total_pairs_done = 0
-            for rr in total_done_rows:
-                if rr["kind"] == "spsa" and rr["result_json"]:
-                    try:
-                        total_pairs_done += int(json.loads(rr["result_json"]).get("spsa_pairs") or 1)
-                    except Exception:
-                        total_pairs_done += 1
-                else:
-                    total_pairs_done += 1
+            recent_non_spsa = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
+                    "WHERE t.state='done' AND j.kind != 'spsa' AND t.completed_at >= ?",
+                    (now - 300.0,),
+                ).fetchone()["c"]
+            )
+            recent_spsa = int(
+                self.conn.execute(
+                    "SELECT COALESCE(SUM(pairs), 0) AS c FROM spsa_updates WHERE completed_at >= ?",
+                    (now - 300.0,),
+                ).fetchone()["c"]
+            )
+            recent_pairs = recent_non_spsa + recent_spsa
+            total_non_spsa = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
+                    "WHERE t.state='done' AND j.kind != 'spsa'"
+                ).fetchone()["c"]
+            )
+            total_spsa = int(
+                self.conn.execute(
+                    "SELECT COALESCE(SUM(pairs), 0) AS c FROM spsa_updates"
+                ).fetchone()["c"]
+            )
+            total_pairs_done = total_non_spsa + total_spsa
 
             tc_rows = self.conn.execute(
                 "SELECT job_id, state, COUNT(*) AS c FROM tasks GROUP BY job_id, state"
@@ -5883,7 +5887,7 @@ class ClusterWorker:
                 self._active_tasks.discard((jid, tidx, epoch))
         return True
 
-    def _drain_pending_spool(self, retries: int = 0) -> bool:
+    def _drain_pending_spool(self, retries: int = 0, *, allow_when_stopping: bool = False) -> bool:
         """Retransmit all durably spooled and in-memory unacknowledged results bound to this coordinator."""
         by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
         seen_keys: set[tuple[str, int, int]] = set()
@@ -5924,7 +5928,9 @@ class ClusterWorker:
             by_key.setdefault((jid, wid), []).append(res)
 
         for (jid, wid), batch in by_key.items():
-            if not self._flush_pending_submit(jid, batch, retries=retries, worker_id_override=wid):
+            if not self._flush_pending_submit(
+                jid, batch, retries=retries, worker_id_override=wid, allow_when_stopping=allow_when_stopping
+            ):
                 all_ok = False
         return all_ok
 
@@ -6412,11 +6418,12 @@ class ClusterWorker:
         pending_submit: list[dict[str, Any]],
         retries: int = 0,
         worker_id_override: str | None = None,
+        allow_when_stopping: bool = False,
     ) -> bool:
         delays = getattr(self, "_submit_retry_delays", (0.5, 1.0, 2.0, 4.0, 8.0))
         submit_wid = worker_id_override or self.worker_id
         for attempt in range(retries + 1):
-            if attempt > 0 and self._stop_event.is_set():
+            if attempt > 0 and self._stop_event.is_set() and not allow_when_stopping:
                 break
             try:
                 resp = http_json(
@@ -6494,22 +6501,28 @@ class ClusterWorker:
                         ]
                         return not pending_submit
                     break
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() and not allow_when_stopping:
                     break
                 if attempt < retries:
                     delay = delays[min(attempt, len(delays) - 1)] if delays else 0.5
-                    self._stop_event.wait(delay)
+                    if allow_when_stopping:
+                        time.sleep(min(delay, 1.0))
+                    else:
+                        self._stop_event.wait(delay)
             except Exception as e:
                 print(
                     f"[worker:{self.name}] submit failed (attempt {attempt + 1}/{retries + 1}): {e}",
                     file=sys.stderr,
                     flush=True,
                 )
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() and not allow_when_stopping:
                     break
                 if attempt < retries:
                     delay = delays[min(attempt, len(delays) - 1)] if delays else 0.5
-                    self._stop_event.wait(delay)
+                    if allow_when_stopping:
+                        time.sleep(min(delay, 1.0))
+                    else:
+                        self._stop_event.wait(delay)
         return False
 
     def _execute_batch(self, job: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
@@ -6988,7 +7001,7 @@ class ClusterWorker:
                     self._stop_event.wait(self.poll_s)
         finally:
             self._stop_event.set()
-            drained_ok = self._drain_pending_spool(retries=2)
+            drained_ok = self._drain_pending_spool(retries=2, allow_when_stopping=True)
             # Release ONLY truly unstarted tasks; NEVER release spooled or in-memory unconfirmed results!
             by_job_release: dict[str, list[list[int]]] = {}
             with self._state_lock:
