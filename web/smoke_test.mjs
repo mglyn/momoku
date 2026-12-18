@@ -167,14 +167,13 @@ async function main() {
     try { mod.FS.unlink("/weights.bin.lz4"); } catch {}
   }
 
-  // 3b. Standard rule (+ optional Standard NNUE weight)
+  // 3b. Standard rule (+ optional Standard NNUE weight + overline non-win check)
   {
     const errBase = lines.length;
     send("setoption name Rule value standard");
     const readyStd = waitFor((l) => l === "readyok", "readyok after Rule=standard");
     send("isready");
     await readyStd;
-    send("position startpos moves 7,7 8,8 6,7");
     if (standardWeightPath) {
       assert(fs.existsSync(standardWeightPath), `standard weight not found: ${standardWeightPath}`);
       mod.FS.writeFile("/weights_std.bin.lz4", fs.readFileSync(standardWeightPath));
@@ -183,17 +182,27 @@ async function main() {
       send("isready");
       await readyStdW;
       try { mod.FS.unlink("/weights_std.bin.lz4"); } catch {}
-      const newErrs = lines.slice(errBase).filter((l) => l.startsWith("info string ") && !l.includes("nnue_isa"));
-      assert(newErrs.length === 0, `unexpected Standard NNUE errors: ${newErrs.join("; ")}`);
-      const evalStdP = waitFor((l) => l.startsWith("info eval "), "standard nnue eval");
-      send("eval");
-      const evalStd = await evalStdP;
-      assert(evalStd.includes(" nnue 1"), `expected Standard NNUE eval, got: ${evalStd}`);
     }
+    const newErrs = lines.slice(errBase).filter((l) => l.startsWith("info string ") && !l.includes("nnue_isa"));
+    assert(newErrs.length === 0, `unexpected Standard rule/NNUE errors: ${newErrs.join("; ")}`);
+
+    // Black has 5 stones with one gap (2,7)-(4,7) & (6,7)-(7,7) where (5,7) makes a 6-in-a-row
+    // overline (NOT a win under Standard), while White threatens immediate exact-5 at (5,0).
+    // Under Standard, Black must block (5,0) instead of playing the non-winning overline (5,7).
+    send("position startpos moves 2,7 1,0 3,7 2,0 4,7 3,0 6,7 4,0 7,7 10,10");
+    const evalStdP = waitFor((l) => l.startsWith("info eval "), "standard eval");
+    send("eval");
+    const evalStd = await evalStdP;
+    const expectedStdNnue = standardWeightPath ? " nnue 1" : " nnue 0";
+    assert(evalStd.includes(expectedStdNnue), `expected Standard eval (${expectedStdNnue}), got: ${evalStd}`);
+
     const bmStdP = waitFor((l) => l.startsWith("bestmove "), "standard bestmove", 60000);
     send("go depth 4");
     const bmStd = await bmStdP;
-    assert(!bmStd.endsWith("none"), `unexpected Standard bestmove: ${bmStd}`);
+    assert(
+      !bmStd.endsWith("none") && bmStd.trim() !== "bestmove 5,7",
+      `Standard must not play non-winning overline 5,7 while White threatens 5,0: ${bmStd}`
+    );
     console.log(`Standard rule OK: ${bmStd}`);
   }
 
@@ -220,23 +229,27 @@ async function main() {
       send("isready");
       await readyRw;
       try { mod.FS.unlink("/weights_rw.bin.lz4"); } catch {}
-
-      const newErrs = lines.slice(errBase).filter((l) => l.startsWith("info string ") && !l.includes("nnue_isa"));
-      assert(newErrs.length === 0, `unexpected Renju NNUE errors: ${newErrs.join("; ")}`);
     }
+    const newErrs = lines.slice(errBase).filter((l) => l.startsWith("info string ") && !l.includes("nnue_isa"));
+    assert(newErrs.length === 0, `unexpected Renju rule/NNUE errors: ${newErrs.join("; ")}`);
+
     // Position where (7,7) is a Black double-four forbidden point (horizontal 4..6,7 + vertical 7,4..6)
     send("position startpos moves 4,7 0,0 5,7 1,0 6,7 0,2 7,4 1,2 7,5 0,4 7,6 1,4");
-    if (renjuBlackPath && renjuWhitePath) {
-      const evalRenjuP = waitFor((l) => l.startsWith("info eval "), "renju nnue eval");
-      send("eval");
-      const evalRenju = await evalRenjuP;
-      assert(evalRenju.includes(" nnue 1"), `expected Renju dual NNUE eval, got: ${evalRenju}`);
-      const policyRenjuP = waitFor((l) => l.startsWith("info policy "), "renju nnue policy");
-      send("policy");
-      const policyRenju = await policyRenjuP;
-      assert(policyRenju.includes("nnue 1 "), `expected Renju dual NNUE policy, got: ${policyRenju}`);
-      assert(!policyRenju.includes(" 7,7:"), `Renju policy must exclude forbidden square 7,7: ${policyRenju}`);
-    }
+    const evalRenjuP = waitFor((l) => l.startsWith("info eval "), "renju eval");
+    send("eval");
+    const evalRenju = await evalRenjuP;
+    const expectedRenjuNnue = renjuBlackPath && renjuWhitePath ? " nnue 1" : " nnue 0";
+    assert(evalRenju.includes(expectedRenjuNnue), `expected Renju eval (${expectedRenjuNnue}), got: ${evalRenju}`);
+
+    const policyRenjuP = waitFor((l) => l.startsWith("info policy "), "renju policy");
+    send("policy");
+    const policyRenju = await policyRenjuP;
+    assert(
+      policyRenju.includes(renjuBlackPath && renjuWhitePath ? "nnue 1 " : "nnue 0 "),
+      `expected Renju policy mode, got: ${policyRenju}`
+    );
+    assert(!policyRenju.includes(" 7,7:"), `Renju policy must exclude forbidden square 7,7: ${policyRenju}`);
+
     const bmRenjuP = waitFor((l) => l.startsWith("bestmove "), "renju bestmove", 60000);
     send("go depth 4");
     const bmRenju = await bmRenjuP;
@@ -245,16 +258,26 @@ async function main() {
   }
 
   // Restore Freestyle (+ Freestyle NNUE if available) before pthreads regression test
-  send("setoption name Rule value freestyle");
-  if (weightPath) {
-    mod.FS.writeFile("/weights.bin.lz4", fs.readFileSync(weightPath));
-    send("setoption name NNUEFile value /weights.bin.lz4");
+  {
+    const errBase = lines.length;
+    send("setoption name Rule value freestyle");
+    if (weightPath) {
+      mod.FS.writeFile("/weights.bin.lz4", fs.readFileSync(weightPath));
+      send("setoption name NNUEFile value /weights.bin.lz4");
+    }
+    const readyRestore = waitFor((l) => l === "readyok", "readyok after Freestyle restore", 60000);
+    send("isready");
+    await readyRestore;
+    try { mod.FS.unlink("/weights.bin.lz4"); } catch {}
+    const restoreErrs = lines.slice(errBase).filter((l) => l.startsWith("info string ") && !l.includes("nnue_isa"));
+    assert(restoreErrs.length === 0, `unexpected Freestyle restore errors: ${restoreErrs.join("; ")}`);
+    send("position startpos moves 7,7 8,8 6,7");
+    const evalRestoreP = waitFor((l) => l.startsWith("info eval "), "freestyle restore eval");
+    send("eval");
+    const evalRestore = await evalRestoreP;
+    const expectedRestoreNnue = weightPath ? " nnue 1" : " nnue 0";
+    assert(evalRestore.includes(expectedRestoreNnue), `expected restored Freestyle eval (${expectedRestoreNnue}), got: ${evalRestore}`);
   }
-  const readyRestore = waitFor((l) => l === "readyok", "readyok after Freestyle restore", 60000);
-  send("isready");
-  await readyRestore;
-  try { mod.FS.unlink("/weights.bin.lz4"); } catch {}
-  send("position startpos moves 7,7 8,8 6,7");
 
   // 4. Pthreads-specific async stop & multi-thread test
   if (hasPthreads) {

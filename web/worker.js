@@ -504,11 +504,13 @@ async function executeTask(task) {
         await waitForReady();
       } else if (task.kind === "loadWeight") {
         const expectedRule = task.rule ? normalizeRule(task.rule) : activeRule;
+        const loadId = task.loadId || 0;
         if (expectedRule !== activeRule) {
           self.postMessage({
             type: "weightLoaded",
             ok: false,
             stale: true,
+            loadId,
             rule: expectedRule,
             dual: false,
             name: task.name,
@@ -524,6 +526,7 @@ async function executeTask(task) {
               self.postMessage({
                 type: "weightLoaded",
                 ok: false,
+                loadId,
                 rule: activeRule,
                 dual: false,
                 name: task.name,
@@ -533,6 +536,7 @@ async function executeTask(task) {
               self.postMessage({
                 type: "weightLoaded",
                 ok: true,
+                loadId,
                 rule: activeRule,
                 dual: false,
                 name: task.name,
@@ -543,6 +547,7 @@ async function executeTask(task) {
             self.postMessage({
               type: "weightLoaded",
               ok: false,
+              loadId,
               rule: activeRule,
               dual: false,
               name: task.name,
@@ -556,12 +561,14 @@ async function executeTask(task) {
         }
       } else if (task.kind === "loadWeightPair") {
         const expectedRule = task.rule ? normalizeRule(task.rule) : activeRule;
+        const loadId = task.loadId || 0;
         const pairName = task.name || `${task.blackName || "black"} + ${task.whiteName || "white"}`;
         if (expectedRule !== activeRule) {
           self.postMessage({
             type: "weightLoaded",
             ok: false,
             stale: true,
+            loadId,
             rule: expectedRule,
             dual: true,
             name: pairName,
@@ -614,6 +621,8 @@ async function executeTask(task) {
             self.postMessage({
               type: "weightLoaded",
               ok: false,
+              unloaded: true,
+              loadId,
               rule: activeRule,
               dual: true,
               name: pairName,
@@ -625,6 +634,7 @@ async function executeTask(task) {
             self.postMessage({
               type: "weightLoaded",
               ok: true,
+              loadId,
               rule: activeRule,
               dual: true,
               name: pairName,
@@ -635,9 +645,14 @@ async function executeTask(task) {
           }
         }
       } else if (task.kind === "unloadWeight") {
-        sendCmd("setoption name NNUEFile value <internal>");
-        await waitForReady();
-        self.postMessage({ type: "weightUnloaded", rule: activeRule });
+        const expectedRule = task.rule ? normalizeRule(task.rule) : activeRule;
+        if (expectedRule !== activeRule) {
+          self.postMessage({ type: "weightUnloaded", stale: true, rule: expectedRule });
+        } else {
+          sendCmd("setoption name NNUEFile value <internal>");
+          await waitForReady();
+          self.postMessage({ type: "weightUnloaded", rule: activeRule });
+        }
       }
     } finally {
       busyControl = false;
