@@ -1852,6 +1852,15 @@ class ClusterStore:
                     bcfg["reference_nps"] = int(
                         LEGACY_REFERENCE_NPS["nnue" if bcfg.get("use_nnue", True) else "classical"]
                     )
+                    in_flight_rows = self.conn.execute(
+                        "SELECT task_idx, lease_epoch FROM tasks "
+                        "WHERE job_id=? AND state IN ('leased', 'pending') AND lease_epoch > 0",
+                        (brow["job_id"],),
+                    ).fetchall()
+                    if in_flight_rows:
+                        bcfg["legacy_in_flight_leases"] = {
+                            str(int(r["task_idx"])): int(r["lease_epoch"]) for r in in_flight_rows
+                        }
                     self.conn.execute(
                         "UPDATE jobs SET config_json=? WHERE job_id=?",
                         (json.dumps(bcfg), brow["job_id"]),
@@ -3093,12 +3102,29 @@ class ClusterStore:
                 ):
                     exp_ref_nps = int(cfg["reference_nps"])
                     got_ref_nps = res.get("reference_nps")
-                    if not is_exact_int(got_ref_nps) or int(got_ref_nps) != exp_ref_nps:
-                        raise ValueError(
-                            f"task {tidx}: reported reference_nps={got_ref_nps!r} != job reference_nps={exp_ref_nps}"
-                        )
+                    rep_epoch = int(res["lease_epoch"])
+                    legacy_leases = cfg.get("legacy_in_flight_leases")
+                    is_legacy_lease = (
+                        got_ref_nps is None
+                        and isinstance(legacy_leases, dict)
+                        and legacy_leases.get(str(tidx)) == rep_epoch
+                    )
+                    if not is_legacy_lease:
+                        if not is_exact_int(got_ref_nps) or int(got_ref_nps) != exp_ref_nps:
+                            raise ValueError(
+                                f"task {tidx}: reported reference_nps={got_ref_nps!r} != job reference_nps={exp_ref_nps}"
+                            )
                     rep_wnps = res.get("worker_nps")
                     rep_scale = res.get("tc_scale")
+                    if is_legacy_lease:
+                        if not is_exact_int(rep_wnps) or int(rep_wnps) <= 0:
+                            raise ValueError(
+                                f"task {tidx}: legacy in-flight scaled clock result missing positive worker_nps ({rep_wnps!r})"
+                            )
+                        if not isinstance(rep_scale, (int, float)) or isinstance(rep_scale, bool):
+                            raise ValueError(
+                                f"task {tidx}: legacy in-flight scaled clock result missing numeric tc_scale ({rep_scale!r})"
+                            )
                     if is_exact_int(rep_wnps) and int(rep_wnps) > 0 and isinstance(rep_scale, (int, float)) and not isinstance(rep_scale, bool):
                         exp_scale = exp_ref_nps / int(rep_wnps)
                         if not math.isclose(float(rep_scale), exp_scale, rel_tol=1e-3, abs_tol=2e-4):
@@ -4294,6 +4320,11 @@ class ClusterWorker:
         )
         self.isa = ""
         self.last_nps = 0
+        self.capabilities: list[str] = [
+            cap
+            for cap in WORKER_CAPABILITIES
+            if not (self.no_tc_scaling and cap == "pinned_reference_nps")
+        ]
         self._nps_cache: dict[tuple[str, str, str, int], int] = {}
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -5095,7 +5126,7 @@ class ClusterWorker:
                     ref_nps = (
                         int(cfg["reference_nps"])
                         if cfg.get("reference_nps") is not None
-                        else mt.REFERENCE_NPS["nnue" if use_nnue else "classical"]
+                        else int(LEGACY_REFERENCE_NPS["nnue" if use_nnue else "classical"])
                     )
                     eff_reference_nps = ref_nps
                     tc_scale = ref_nps / max(1, worker_nps)
@@ -5241,7 +5272,7 @@ class ClusterWorker:
                             "nnue_sha256s": sorted(self.nnue_by_sha.keys()) if self.nnue_by_sha else ([self.nnue_sha256] if self.nnue_sha256 else []),
                             "local_bin_digests": self.local_bin_digests,
                             "skip_job_ids": skip_ids,
-                            "capabilities": list(WORKER_CAPABILITIES),
+                            "capabilities": list(self.capabilities),
                         },
                         self.token,
                         timeout=20.0,
