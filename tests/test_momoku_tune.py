@@ -149,6 +149,8 @@ class TestMomokuTune(unittest.TestCase):
             ("freestyle_ltc", "ltc", mt.DEFAULT_LTC_OPENINGS, "freestyle", 1024),
             ("standard_stc", "stc", mt.DEFAULT_STANDARD_STC_OPENINGS, "standard", 2048),
             ("standard_ltc", "ltc", mt.DEFAULT_STANDARD_LTC_OPENINGS, "standard", 1024),
+            ("renju_stc", "stc", mt.DEFAULT_RENJU_STC_OPENINGS, "renju", 2048),
+            ("renju_ltc", "ltc", mt.DEFAULT_RENJU_LTC_OPENINGS, "renju", 1024),
         ]
 
         sha256_re = re.compile(r"^[0-9a-f]{64}$")
