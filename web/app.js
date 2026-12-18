@@ -143,6 +143,23 @@
     }
   }
 
+  async function idbSetMany(entries) {
+    try {
+      const db = await openCacheDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        const store = tx.objectStore(IDB_STORE);
+        for (const [key, value] of entries) {
+          store.put(value, key);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // Non-fatal: private mode / quota exceeded.
+    }
+  }
+
   async function idbDelete(key) {
     try {
       const db = await openCacheDb();
@@ -500,6 +517,7 @@
     swap1ResolvedKey: null, // 1-ply movesKey where Swap1 was already exercised (prevents re-swap loops)
     showForbidden: true,
     renjuStaged: { black: null, white: null }, // staged local Renju dual-weight buffers before pair load
+    renjuLastBuffers: { black: null, white: null }, // latest committed/in-flight Renju pair buffers for slot replacement
     showNumbers: true,
     showCand: true,
     showWinMode: false,
@@ -598,6 +616,11 @@
     state.engineReady = false;
     state.thinking = false;
     state.nnueLoaded = false;
+    state.nnueName = "";
+    state.renjuStaged = { black: null, white: null };
+    state.renjuLastBuffers = { black: null, white: null };
+    pendingWeightCaches.clear();
+    latestWeightLoadId = ++nextWeightLoadId;
     state.seq += 1;
     clearTransientAnalysis();
     $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>正在重启引擎…</span>`;
@@ -729,22 +752,24 @@
 
     if (msg.type === "weightLoaded") {
       const msgRule = msg.rule ? normalizeRule(msg.rule) : state.rule;
-      if (msg.stale || msgRule !== state.rule) {
-        if (pendingWeightCache && pendingWeightCache.rule === msgRule) {
-          pendingWeightCache = null;
-        }
+      const loadId = msg.loadId || 0;
+      const toCache = loadId ? pendingWeightCaches.get(loadId) || null : null;
+      if (loadId) pendingWeightCaches.delete(loadId);
+
+      if (msg.stale || msgRule !== state.rule || (loadId && loadId !== latestWeightLoadId)) {
         return;
       }
       $("weight-prog-wrap").classList.add("hidden");
-      const toCache = pendingWeightCache && pendingWeightCache.rule === msgRule ? pendingWeightCache : null;
-      pendingWeightCache = null;
       const meta = getRuleMeta(msgRule);
       if (msg.ok) {
         if (toCache) {
           if (toCache.dual && toCache.black && toCache.white) {
             const [bSpec, wSpec] = meta.weights;
-            idbSet(bSpec.idbKey, { name: toCache.black.name, buffer: toCache.black.buffer, savedAt: Date.now() });
-            idbSet(wSpec.idbKey, { name: toCache.white.name, buffer: toCache.white.buffer, savedAt: Date.now() });
+            const now = Date.now();
+            idbSetMany([
+              [bSpec.idbKey, { name: toCache.black.name, buffer: toCache.black.buffer, savedAt: now }],
+              [wSpec.idbKey, { name: toCache.white.name, buffer: toCache.white.buffer, savedAt: now }],
+            ]);
           } else if (!toCache.dual && toCache.buffer) {
             const spec = meta.weights[0];
             idbSet(spec.idbKey, { name: toCache.name, buffer: toCache.buffer, savedAt: Date.now() });
@@ -764,6 +789,15 @@
         showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
         triggerEngineForPosition();
       } else {
+        if (msg.unloaded) {
+          state.nnueLoaded = false;
+          state.nnueName = "";
+          if (msgRule === "renju") {
+            state.renjuStaged = { black: null, white: null };
+            state.renjuLastBuffers = { black: null, white: null };
+            updateRenjuSlotButtons();
+          }
+        }
         if (!toCache) {
           clearRuleWeightCache(msgRule);
         }
@@ -780,11 +814,12 @@
     }
 
     if (msg.type === "weightUnloaded") {
-      if (msg.rule && normalizeRule(msg.rule) !== state.rule) return;
+      if (msg.stale || (msg.rule && normalizeRule(msg.rule) !== state.rule)) return;
       state.nnueLoaded = false;
       state.nnueName = "";
       if (state.rule === "renju") {
         state.renjuStaged = { black: null, white: null };
+        state.renjuLastBuffers = { black: null, white: null };
         updateRenjuSlotButtons();
       }
       $("badge-nnue").className = "status-pill pill-warn";
@@ -981,7 +1016,9 @@
   const RANGE_MAX_RETRIES = 3;
   const RANGE_CHUNK_STALL_MS = 15000;
 
-  let pendingWeightCache = null;
+  const pendingWeightCaches = new Map();
+  let nextWeightLoadId = 0;
+  let latestWeightLoadId = 0;
   let activeWeightDownloadCtrl = null;
   let weightLoadEpoch = 0;
 
@@ -1018,8 +1055,8 @@
     const bBtn = $("btn-pick-weight-black");
     const wBtn = $("btn-pick-weight-white");
     if (!bBtn || !wBtn) return;
-    const bName = state.renjuStaged.black?.name || loadedBlackName;
-    const wName = state.renjuStaged.white?.name || loadedWhiteName;
+    const bName = state.renjuStaged.black?.name || loadedBlackName || state.renjuLastBuffers.black?.name || null;
+    const wName = state.renjuStaged.white?.name || loadedWhiteName || state.renjuLastBuffers.white?.name || null;
     bBtn.textContent = bName ? "黑方权重 ✓" : "黑方权重…";
     wBtn.textContent = wName ? "白方权重 ✓" : "白方权重…";
     bBtn.title = bName ? `黑方权重：${bName}` : "选择有禁手黑方 Mix9SVQ 权重";
@@ -1033,10 +1070,14 @@
     }
     const targetRule = normalizeRule(rule);
     if (targetRule !== state.rule) return false;
-    pendingWeightCache = saveToCache ? { rule: targetRule, dual: false, name, buffer: buffer.slice(0) } : null;
+    const loadId = ++nextWeightLoadId;
+    latestWeightLoadId = loadId;
+    if (saveToCache) {
+      pendingWeightCaches.set(loadId, { rule: targetRule, dual: false, name, buffer: buffer.slice(0) });
+    }
     setNnueBadge("pill-info", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化 ${name}…`;
-    worker.postMessage({ type: "loadWeight", rule: targetRule, name, buffer }, [buffer]);
+    worker.postMessage({ type: "loadWeight", loadId, rule: targetRule, name, buffer }, [buffer]);
     return true;
   }
 
@@ -1047,21 +1088,30 @@
     }
     const targetRule = normalizeRule(rule);
     if (targetRule !== state.rule) return false;
+    const loadId = ++nextWeightLoadId;
+    latestWeightLoadId = loadId;
     const pairName = `${blackName} + ${whiteName}`;
-    pendingWeightCache = saveToCache
-      ? {
-          rule: targetRule,
-          dual: true,
-          name: pairName,
-          black: { name: blackName, buffer: blackBuffer.slice(0) },
-          white: { name: whiteName, buffer: whiteBuffer.slice(0) },
-        }
-      : null;
+    const blackCopy = blackBuffer.slice(0);
+    const whiteCopy = whiteBuffer.slice(0);
+    state.renjuLastBuffers = {
+      black: { name: blackName, buffer: blackCopy },
+      white: { name: whiteName, buffer: whiteCopy },
+    };
+    if (saveToCache) {
+      pendingWeightCaches.set(loadId, {
+        rule: targetRule,
+        dual: true,
+        name: pairName,
+        black: { name: blackName, buffer: blackCopy },
+        white: { name: whiteName, buffer: whiteCopy },
+      });
+    }
     setNnueBadge("pill-info", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化有禁手黑/白双权重…`;
     worker.postMessage(
       {
         type: "loadWeightPair",
+        loadId,
         rule: targetRule,
         name: pairName,
         blackName,
@@ -1921,9 +1971,11 @@
     const hadMoves = activeLine().length > 0;
     state.rule = normalized;
     state.renjuStaged = { black: null, white: null };
+    state.renjuLastBuffers = { black: null, white: null };
     state.nnueLoaded = false;
     state.nnueName = "";
-    pendingWeightCache = null;
+    pendingWeightCaches.clear();
+    latestWeightLoadId = ++nextWeightLoadId;
     forbidCacheKey = "";
     forbidCacheMap = EMPTY_FORBID_MAP;
 
@@ -2948,10 +3000,15 @@
     const seen = new Set();
     const parsed = [];
     const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
+    let endedAtPly = 0;
     for (const tok of tokens) {
       // Strip optional move number prefixes like "1." or "12)"
       const cleaned = tok.replace(/^\d+[.)]/, "");
       if (!cleaned) continue;
+      if (endedAtPly > 0) {
+        showToast(`第 ${endedAtPly} 手已终局，后续着法无效`);
+        return;
+      }
       const xy = parseCoordToken(cleaned);
       if (!xy) {
         showToast(`无法识别着法：${tok}`);
@@ -2972,6 +3029,9 @@
       seen.add(k);
       grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
       parsed.push(xy);
+      if (detectOutcome(parsed, state.rule)) {
+        endedAtPly = parsed.length;
+      }
     }
     state.mainMoves = parsed;
     state.branchMoves = null;
@@ -3283,17 +3343,20 @@
       return null;
     };
 
-    const handleRenjuSlotFile = async (file, slot) => {
+    const handleRenjuSlotFile = async (file, slot, startRule, myEpoch) => {
       if (!file) return;
       const meta = getRuleMeta("renju");
       const [bSpec, wSpec] = meta.weights;
       const buf = await file.arrayBuffer();
+      if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
+
       state.renjuStaged[slot] = { name: file.name, buffer: buf };
 
       const otherSlot = slot === "black" ? "white" : "black";
-      let other = state.renjuStaged[otherSlot];
+      let other = state.renjuStaged[otherSlot] || state.renjuLastBuffers[otherSlot];
       if (!other) {
         const cachedOther = await idbGet(otherSlot === "black" ? bSpec.idbKey : wSpec.idbKey);
+        if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
         if (cachedOther?.buffer?.byteLength > 100000) {
           other = { name: cachedOther.name || (otherSlot === "black" ? bSpec.name : wSpec.name), buffer: cachedOther.buffer.slice(0) };
         }
@@ -3304,7 +3367,7 @@
         const black = slot === "black" ? state.renjuStaged.black : other;
         const white = slot === "white" ? state.renjuStaged.white : other;
         state.renjuStaged = { black: null, white: null };
-        await sendWeightPairBuffers(black.buffer.slice(0), black.name, white.buffer.slice(0), white.name, "renju", true);
+        await sendWeightPairBuffers(black.buffer.slice(0), black.name, white.buffer.slice(0), white.name, startRule, true);
       } else {
         const needText = otherSlot === "black" ? "黑方" : "白方";
         $("weight-status").innerHTML = `已选择${slot === "black" ? "黑方" : "白方"}权重 <code class="mono">${esc(file.name)}</code>，请继续选择${needText}权重`;
@@ -3319,19 +3382,21 @@
         showToast("引擎正在初始化，请稍候…");
         return;
       }
+      const startRule = state.rule;
       abortActiveWeightDownload();
-      weightLoadEpoch += 1;
+      const myEpoch = ++weightLoadEpoch;
       $("weight-prog-wrap").classList.add("hidden");
 
-      if (state.rule !== "renju") {
+      if (startRule !== "renju") {
         const file = files[0];
         const buf = await file.arrayBuffer();
-        await sendWeightBuffer(buf, file.name, state.rule, true);
+        if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
+        await sendWeightBuffer(buf, file.name, startRule, true);
         return;
       }
 
       if (forcedSlot === "black" || forcedSlot === "white") {
-        await handleRenjuSlotFile(files[0], forcedSlot);
+        await handleRenjuSlotFile(files[0], forcedSlot, startRule, myEpoch);
         return;
       }
 
@@ -3348,15 +3413,16 @@
           return;
         }
         const [bBuf, wBuf] = await Promise.all([blackFile.arrayBuffer(), whiteFile.arrayBuffer()]);
+        if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
         state.renjuStaged = { black: null, white: null };
-        await sendWeightPairBuffers(bBuf, blackFile.name, wBuf, whiteFile.name, "renju", true);
+        await sendWeightPairBuffers(bBuf, blackFile.name, wBuf, whiteFile.name, startRule, true);
         return;
       }
 
       const single = files[0];
       const guessed = inferRenjuSlot(single.name);
       if (guessed) {
-        await handleRenjuSlotFile(single, guessed);
+        await handleRenjuSlotFile(single, guessed, startRule, myEpoch);
       } else {
         showToast("有禁手需黑/白两份权重，请一次选择两份或分别点击「黑方权重」「白方权重」导入");
       }
@@ -3411,13 +3477,17 @@
         showToast("引擎正在初始化，请稍候…");
         return;
       }
+      const startRule = state.rule;
       abortActiveWeightDownload();
-      weightLoadEpoch += 1;
+      const myEpoch = ++weightLoadEpoch;
       $("weight-prog-wrap").classList.add("hidden");
-      pendingWeightCache = null;
+      pendingWeightCaches.clear();
+      latestWeightLoadId = ++nextWeightLoadId;
       state.renjuStaged = { black: null, white: null };
-      await clearRuleWeightCache(state.rule);
-      worker.postMessage({ type: "unloadWeight", seq: ++state.seq });
+      state.renjuLastBuffers = { black: null, white: null };
+      await clearRuleWeightCache(startRule);
+      if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
+      worker.postMessage({ type: "unloadWeight", rule: startRule, seq: ++state.seq });
     };
 
     // Import / Export / Share
