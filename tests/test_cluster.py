@@ -5076,6 +5076,559 @@ const runCase = async (job, moves) => {
         self.assertEqual(det["done_tasks"], 1)
         self.assertNotEqual(det["status"], "INVALID", det)
 
+    def test_async_spsa_catalog_antigaming_draining_and_full_pipeline_e2e(self) -> None:
+        """Full E2E: SearchParams catalog, D4 held-out book block, SPSA draining reconciliation, SPSA -> STC (H1) -> Held-out LTC, and only_job_id safety."""
+        # 1. Pure-Python SearchParams catalog resolves rule-specific defaults without needing a binary.
+        fs_params = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="freestyle")}
+        rj_params = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="renju")}
+        self.assertIn("NNUEValueScale", fs_params)
+        self.assertIn("PolicyLmrBias", rj_params)
+        parsed_spec = mc.parse_param_spec("PolicyLmrBias=480:300:650:12")
+        self.assertEqual(parsed_spec["initial"], 480.0)
+        self.assertEqual(parsed_spec["step"], 12.0)
+
+        # 2. Anti-gaming (P1-03): SPSA MUST refuse held-out LTC books by path AND by D4-symmetric content even when renamed!
+        ltc_book = write_tiny_openings(self.tmp_path / "ltc_validate_256.json", 4)
+        with self.assertRaises(ValueError):
+            self.store.create_spsa_job(
+                {
+                    "name": "bad-ltc-name",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(ltc_book),
+                    "params": [parsed_spec],
+                    "total_batches": 2,
+                    "pairs_per_batch": 1,
+                }
+            )
+        real_ltc_data = json.loads(mt.DEFAULT_LTC_OPENINGS.read_text(encoding="utf-8"))
+        disguised_book = self.tmp_path / "campaign_openings.json"
+        disguised_book.write_text(
+            json.dumps({"openings": real_ltc_data["openings"][:3]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError) as d4_ctx:
+            self.store.create_spsa_job(
+                {
+                    "name": "bad-ltc-content",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(disguised_book),
+                    "params": [parsed_spec],
+                    "total_batches": 2,
+                    "pairs_per_batch": 1,
+                }
+            )
+        self.assertIn("symmetries", str(d4_ctx.exception).lower())
+
+        # 3. Exact --total-pairs remainder (P3-01) and initial SPSA slot cap (P3-03).
+        stc_book = write_tiny_openings(self.tmp_path / "stc_tune_test.json", 30)
+        rem_resp = self.store.create_spsa_job(
+            {
+                "name": "rem-pairs-check",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "openings": str(stc_book),
+                "pairs_per_batch": 2,
+                "total_pairs": 3,
+                "params": [parsed_spec],
+            }
+        )
+        self.assertEqual(rem_resp["total_batches"], 2)
+        self.assertEqual(rem_resp["total_pairs"], 3)
+        rem_rows = self.store.conn.execute(
+            "SELECT opening_moves_json FROM tasks WHERE job_id=? ORDER BY task_idx ASC",
+            (rem_resp["job_id"],),
+        ).fetchall()
+        self.assertEqual([len(json.loads(r["opening_moves_json"])) for r in rem_rows], [2, 1])
+        self.store.cancel_job(rem_resp["job_id"])
+
+        # 4. Create an async SPSA job (12 batches, tail_frac=0.5 -> EXACT 6 tail samples) chained with STC -> Held-out LTC.
+        resp = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "spsa",
+                "name": "e2e-async-spsa",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "hash_mb": 16,
+                "openings": str(stc_book),
+                "pairs_per_batch": 2,
+                "total_batches": 12,
+                "lr": 0.40,
+                "A": 2.0,
+                "tail_frac": 0.5,
+                "params": [
+                    {"name": "NNUEValueScale", "initial": 100, "min": 60, "max": 140, "step": 8},
+                    {"name": "PolicyLmrBias", "initial": 480, "min": 300, "max": 650, "step": 8},
+                ],
+                "follow_up": {
+                    "kind": "sprt",
+                    "preset": "stc",
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "elo0": 0.0,
+                    "elo1": 40.0,
+                    "min_pairs": 10,
+                    "max_pairs": 30,
+                    "openings": str(stc_book),
+                    "follow_up": {
+                        "kind": "sprt",
+                        "preset": "ltc",
+                        "mode": "nodes",
+                        "nodes": 500,
+                        "elo0": 0.0,
+                        "elo1": 40.0,
+                        "min_pairs": 10,
+                        "max_pairs": 20,
+                        "openings": str(ltc_book),
+                    },
+                },
+            },
+            self.token,
+        )
+        spsa_jid = resp["job_id"]
+        self.assertEqual(resp["kind"], "spsa")
+        self.assertEqual(resp["total_batches"], 12)
+
+        # Verify overview exposes aligned params_count and follow_up_preset before completion (P2-03).
+        ov_pre = mc.http_json(self.url, "/api/overview")
+        spsa_ov = next(j for j in ov_pre["jobs"] if j["job_id"] == spsa_jid)
+        self.assertEqual(spsa_ov["spsa"]["params_count"], 2)
+        self.assertEqual(spsa_ov["follow_up_preset"], "stc")
+
+        # Verify P3-03: worker with slots=2, max_threads=8 claims at most 2 SPSA batches (not 4).
+        c_cap = self.store.claim_tasks(
+            "slot-cap-w",
+            max_tasks=4,
+            max_threads=8,
+            worker_slots=2,
+            has_nnue=False,
+            worker_capabilities=mc.WORKER_CAPABILITIES,
+        )
+        self.assertEqual(len(c_cap["tasks"]), 2)
+        self.store.release_tasks("slot-cap-w", spsa_jid)
+
+        # Verify P1-01: dead worker claims task 0 epoch 1, heartbeats go stale -> reclaimed.
+        # Until epoch 1 reconciles, SPSA MUST hold in 'draining' and MUST NOT spawn STC!
+        c_dead = self.store.claim_tasks(
+            "dead-worker",
+            max_tasks=1,
+            max_threads=1,
+            has_nnue=False,
+            worker_capabilities=mc.WORKER_CAPABILITIES,
+        )
+        dead_t0 = c_dead["tasks"][0]
+        self.assertEqual(dead_t0["lease_epoch"], 2)
+        self.store.upsert_worker_heartbeat({"worker_id": "dead-worker", "name": "dead-worker", "slots": 1})
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE workers SET last_seen=? WHERE worker_id='dead-worker'",
+                (mc.utc_now() - mc.DEFAULT_HEARTBEAT_RECLAIM_S - 30.0,),
+            )
+
+        dummy_bin = self.tmp_path / "dummy_spsa_bin"
+        dummy_bin.write_bytes(b"spsa-bin-v1")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+
+        def make_consistent_game(op_moves: list[str], winner: str) -> dict[str, Any]:
+            # Self-consistent mock game: plies == len(moves), end matches winner/draw.
+            seq = list(op_moves) + ["10,10", "11,11", "10,11"]
+            return {
+                "winner": winner,
+                "end": "draw_adjudicated_score" if winner == "draw" else "five",
+                "forfeit": None,
+                "plies": len(seq),
+                "opening_plies": len(op_moves),
+                "moves": seq,
+                "search": [{"depth": 10, "nps": 250000}],
+            }
+
+        def fake_spsa_play(**kwargs: Any) -> dict[str, Any]:
+            c_opts = kwargs["cand_opts"]
+            b_opts = kwargs["base_opts"]
+            score_c = 1.5 * (int(c_opts.get("NNUEValueScale", 100)) - 100) - (int(c_opts.get("PolicyLmrBias", 480)) - 480)
+            score_b = 1.5 * (int(b_opts.get("NNUEValueScale", 100)) - 100) - (int(b_opts.get("PolicyLmrBias", 480)) - 480)
+            op = kwargs["opening"]
+            if score_c > score_b:
+                g_cb = make_consistent_game(op["moves"], "black")
+                g_cw = make_consistent_game(op["moves"], "white")
+                cw, dr, cl, pbin = 2, 0, 0, 4
+            elif score_c < score_b:
+                g_cb = make_consistent_game(op["moves"], "white")
+                g_cw = make_consistent_game(op["moves"], "black")
+                cw, dr, cl, pbin = 0, 0, 2, 0
+            else:
+                g_cb = make_consistent_game(op["moves"], "black")
+                g_cw = make_consistent_game(op["moves"], "black")
+                cw, dr, cl, pbin = 1, 0, 1, 2
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": op["id"],
+                "opening_moves": op["moves"],
+                "game_cand_black": g_cb,
+                "game_cand_white": g_cw,
+                "cand_wins": cw,
+                "draws": dr,
+                "cand_losses": cl,
+                "pair_bin": pbin,
+            }
+
+        w_args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--name", "spsa-worker-2slot", "--worker-id", "w-spsa-2slot",
+            "--work-dir", str(self.tmp_path / "w_spsa_work"),
+            "--nnue", "<internal>",
+            "--max-threads", "2", "--slots", "2", "--poll", "0.02",
+            "--idle-exit-seconds", "0.15",
+        ])
+        worker = mc.ClusterWorker(w_args)
+        worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+        orig_play = mt.play_opening_pair
+        mt.play_opening_pair = fake_spsa_play  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # Worker wrote clean_shutdown.json after flushing all results.
+        self.assertTrue(worker.clean_shutdown_marker.is_file())
+        # SPSA MUST hold in 'draining' with NO spawned STC yet because dead-worker epoch 1 is unreconciled!
+        det_drain = mc.http_json(self.url, f"/api/jobs/{spsa_jid}")
+        self.assertEqual(det_drain["status"], "draining")
+        self.assertEqual(det_drain["pending_decision"], "COMPLETED")
+        self.assertIsNone(det_drain["spawned_job_id"])
+
+        # Now dead-worker reconnects and submits a clean late result for epoch 1 -> reconciles & completes SPSA!
+        self.store.submit_results(
+            "dead-worker",
+            spsa_jid,
+            [
+                {
+                    "task_idx": dead_t0["task_idx"],
+                    "lease_epoch": dead_t0["lease_epoch"],
+                    "pair_idx": dead_t0["pair_idx"],
+                    "matchup_id": 0,
+                    "opening_id": dead_t0["opening_id"],
+                    "rule": "freestyle",
+                    "spsa_pairs": 2,
+                    "wins": 2,
+                    "draws": 0,
+                    "losses": 2,
+                    "forfeit": None,
+                    "base_sha256": dummy_sha,
+                    "cand_sha256": dummy_sha,
+                    "base_source": f"git:{COMMIT_A}",
+                    "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical",
+                    "cand_nnue_mode": "classical",
+                }
+            ],
+        )
+
+        det = mc.http_json(self.url, f"/api/jobs/{spsa_jid}")
+        self.assertEqual(det["status"], "COMPLETED")
+        self.assertEqual(det["spsa"]["updates_done"], 12)
+        self.assertEqual(det["spsa"]["pairs_done"], 24)
+        # Exact Polyak-Ruppert tail sample count (P2-07): 12 * 0.5 == exact 6!
+        self.assertEqual(det["spsa"]["avg_tail_count"], 6)
+        self.assertGreater(det["spsa"]["avg_tail_int"]["NNUEValueScale"], 100)
+        self.assertLess(det["spsa"]["avg_tail_int"]["PolicyLmrBias"], 480)
+        self.assertIn("p.nnueValueScale =", det["spsa"]["cpp_snippet"])
+        self.assertIn("p.policyLmrBias =", det["spsa"]["cpp_snippet"])
+        # Verify finite trajectory coordinates (P2-03) and SPSA pair accounting (P3-02).
+        self.assertEqual(len(det["spsa_trajectory"]), 12)
+        for idx, pt in enumerate(det["spsa_trajectory"], start=1):
+            self.assertEqual(pt["k"], idx)
+            self.assertEqual(pt["update"], idx)
+            self.assertTrue(mc.math.isfinite(float(pt["theta"]["NNUEValueScale"])))
+        ov_post = mc.http_json(self.url, "/api/overview")
+        self.assertEqual(ov_post["stats"]["total_pairs_done"], 24)
+        self.assertEqual(det["worker_breakdown"][0]["pairs"], 24)
+
+        # Stage 2: Auto-spawned STC SPRT carries Polyak-Ruppert tail average; drive STC to real H1_ACCEPTED -> spawns Stage 3 Held-out LTC!
+        spawned_stc_id = det["spawned_job_id"]
+        self.assertTrue(spawned_stc_id)
+        stc_det = mc.http_json(self.url, f"/api/jobs/{spawned_stc_id}")
+        self.assertEqual(stc_det["kind"], "sprt")
+        self.assertEqual(stc_det["config"]["parent_job_id"], spsa_jid)
+        self.assertEqual(stc_det["config"]["cand_opts"]["NNUEValueScale"], det["spsa"]["avg_tail_int"]["NNUEValueScale"])
+        self.assertEqual(stc_det["config"]["cand_opts"]["PolicyLmrBias"], det["spsa"]["avg_tail_int"]["PolicyLmrBias"])
+
+        while True:
+            cl_stc = self.store.claim_tasks("stc-driver", max_tasks=4, max_threads=4, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+            if not cl_stc["job"] or cl_stc["job"]["job_id"] != spawned_stc_id:
+                break
+            win_batch = [
+                make_git_result(t["task_idx"], t["lease_epoch"], wins=2, draws=0, losses=0, pair_bin=4, base_commit=COMMIT_A, cand_commit=COMMIT_A)
+                for t in cl_stc["tasks"]
+            ]
+            sub_stc = self.store.submit_results("stc-driver", spawned_stc_id, win_batch)
+            if sub_stc["job_status"] == "H1_ACCEPTED":
+                break
+        stc_final = mc.http_json(self.url, f"/api/jobs/{spawned_stc_id}")
+        self.assertEqual(stc_final["status"], "H1_ACCEPTED")
+        spawned_ltc_id = stc_final["spawned_job_id"]
+        self.assertTrue(spawned_ltc_id, "STC H1_ACCEPTED must automatically spawn Stage-3 Held-out LTC job")
+        ltc_det = mc.http_json(self.url, f"/api/jobs/{spawned_ltc_id}")
+        self.assertEqual(ltc_det["config"]["parent_job_id"], spawned_stc_id)
+        self.assertEqual(ltc_det["config"]["preset"], "ltc")
+        self.assertEqual(ltc_det["config"]["cand_opts"]["NNUEValueScale"], det["spsa"]["avg_tail_int"]["NNUEValueScale"])
+
+        # 5. Legacy Coordinator only_job_id compatibility (P1-02):
+        #    When /api/health lacks 'only_job_id', worker skips replenish; and if a Coordinator ever ignores
+        #    only_job_id and returns a foreign job, worker immediately releases those leases without leaking.
+        self.store.cancel_job(spawned_ltc_id)
+        j_a = self.store.create_sprt_job({"name": "job-A", "preset": "stc", "base_ref": COMMIT_A, "cand_ref": COMMIT_B, "no_nnue": True, "mode": "nodes", "nodes": 500, "openings": str(stc_book), "max_pairs": 2})["job_id"]
+        j_b = self.store.create_sprt_job({"name": "job-B", "preset": "stc", "base_ref": COMMIT_A, "cand_ref": COMMIT_B, "no_nnue": True, "mode": "nodes", "nodes": 500, "openings": str(stc_book), "max_pairs": 2})["job_id"]
+        w_leg_args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--name", "compat-w", "--worker-id", "w-compat-2slot",
+            "--work-dir", str(self.tmp_path / "w_compat"),
+            "--nnue", "<internal>", "--max-threads", "2", "--slots", "2", "--poll", "0.02", "--max-loops", "2",
+        ])
+        w_compat = mc.ClusterWorker(w_leg_args)
+        w_compat.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+        w_compat._coordinator_caps = {"only_job_id"}
+        orig_http = mc.http_json
+        released_foreign: list[dict[str, Any]] = []
+
+        def spoof_legacy_ignore_only_job_id(url: str, path: str, method: str = "GET", payload: Any = None, tok: Any = None, timeout: float = 30.0) -> Any:
+            if path == "/api/tasks/claim" and isinstance(payload, dict) and payload.get("only_job_id") == j_a:
+                # Simulate an old Coordinator ignoring only_job_id and returning job-B instead!
+                stripped = dict(payload)
+                stripped.pop("only_job_id", None)
+                return orig_http(url, path, method, stripped, tok, timeout)
+            if path == "/api/tasks/release" and isinstance(payload, dict) and payload.get("job_id") == j_b:
+                released_foreign.append(dict(payload))
+            return orig_http(url, path, method, payload, tok, timeout)
+
+        mc.http_json = spoof_legacy_ignore_only_job_id  # type: ignore[assignment]
+        mt.play_opening_pair = fake_spsa_play  # type: ignore[assignment]
+        try:
+            cl_a = self.store.claim_tasks("w-compat-2slot", max_tasks=2, max_threads=2, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+            w_compat._execute_batch(cl_a["job"], cl_a["tasks"])
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+        self.assertTrue(released_foreign, "foreign job returned by legacy Coordinator must be released immediately")
+        b_open = self.store.conn.execute(
+            "SELECT COUNT(*) AS c FROM task_leases WHERE job_id=? AND state IN ('open', 'expired')", (j_b,)
+        ).fetchone()["c"]
+        self.assertEqual(b_open, 0, "job-B must have zero leaked open/expired leases after foreign-job release")
+
+        # Dashboard HTML exposes fleet idle banner and SPSA convergence panel markers.
+        with urlrequest.urlopen(self.url + "/", timeout=5) as hresp:
+            html = hresp.read().decode("utf-8")
+            for marker in ("fleet-idle-banner", "spsa-summary-card", "renderSpsaJob", "btn-copy-spsa-cpp"):
+                self.assertIn(marker, html)
+
+    def test_webhooks_batch_manifest_followup_errors_and_h0_no_promote(self) -> None:
+        """Verify submit-batch NNUE conflict check, real H0_REJECTED no-promotion, follow_up_error isolation, and tournament/cancel webhooks."""
+        received: list[dict[str, Any]] = []
+        ev_lock = threading.Lock()
+
+        class WebhookHandler(mc.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                with ev_lock:
+                    received.append(body)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        wh_srv = mc.ThreadingHTTPServer(("127.0.0.1", 0), WebhookHandler)
+        wh_url = f"http://127.0.0.1:{wh_srv.server_address[1]}/hook"
+        wh_thr = threading.Thread(target=wh_srv.serve_forever, daemon=True)
+        wh_thr.start()
+
+        notifier = mc.ClusterNotifier(wh_url, fmt="feishu")
+        store_wh = mc.ClusterStore(self.tmp_path / "wh.db", notifier=notifier)
+        srv_wh = mc.ClusterHTTPServer(("127.0.0.1", 0), store_wh, self.token)
+        url_wh = f"http://127.0.0.1:{srv_wh.server_address[1]}"
+        thr_wh = threading.Thread(target=srv_wh.serve_forever, daemon=True)
+        thr_wh.start()
+        try:
+            store_wh.upsert_worker_heartbeat({"worker_id": "w-hook", "name": "hook-node", "slots": 4, "max_threads": 4})
+
+            # 1. submit-batch MUST reject mismatched nnue file vs nnue_sha256 (P2-01).
+            w_file = self.tmp_path / "override.bin.lz4"
+            w_file.write_bytes(b"actual-new-weight-bytes")
+            bad_manifest = self.tmp_path / "bad_nnue.json"
+            bad_manifest.write_text(
+                json.dumps(
+                    {
+                        "defaults": {"nnue_sha256": "0" * 64, "mode": "nodes", "nodes": 500},
+                        "jobs": [{"kind": "sprt", "base_ref": COMMIT_A, "cand_ref": COMMIT_B, "nnue": str(w_file)}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_args = mc.build_parser().parse_args([
+                "submit-batch", "--server", url_wh, "--token", self.token,
+                "--manifest", str(bad_manifest), "--dry-run",
+            ])
+            with self.assertRaises(ValueError):
+                mc.cmd_submit_batch(bad_args)
+
+            # 2. Submit batch manifest with real H0-capable SPRT ([0, +40], max_pairs=30) + follow_up LTC.
+            stc_book = write_tiny_openings(self.tmp_path / "batch_stc.json", 30)
+            ltc_book = write_tiny_openings(self.tmp_path / "batch_ltc.json", 10)
+            manifest = self.tmp_path / "campaign.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "defaults": {"no_nnue": True, "mode": "nodes", "nodes": 500},
+                        "jobs": [
+                            {
+                                "kind": "sprt",
+                                "name": "batch-regressing-stc",
+                                "preset": "stc",
+                                "base_ref": COMMIT_A,
+                                "cand_ref": COMMIT_B,
+                                "elo0": 0.0,
+                                "elo1": 40.0,
+                                "min_pairs": 10,
+                                "max_pairs": 30,
+                                "openings": str(stc_book),
+                                "follow_up": {"kind": "sprt", "preset": "ltc", "openings": str(ltc_book), "max_pairs": 4},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            b_args = mc.build_parser().parse_args([
+                "submit-batch", "--server", url_wh, "--token", self.token,
+                "--manifest", str(manifest),
+            ])
+            self.assertEqual(mc.cmd_submit_batch(b_args), 0)
+
+            ov0 = store_wh.get_overview()
+            self.assertEqual(len(ov0["jobs"]), 1)
+            self.assertEqual(ov0["fleet"]["state"], "QUEUED")
+            jid = ov0["jobs"][0]["job_id"]
+
+            # Drive SPRT to ACTUAL H0_REJECTED (not INCONCLUSIVE!) -> MUST NOT spawn follow-up LTC!
+            final_st = "running"
+            while final_st == "running":
+                cl = store_wh.claim_tasks("w-hook", max_tasks=4, max_threads=4, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+                if not cl["tasks"]:
+                    break
+                res_list = [
+                    make_git_result(t["task_idx"], t["lease_epoch"], wins=0, draws=0, losses=2, pair_bin=0)
+                    for t in cl["tasks"]
+                ]
+                final_st = store_wh.submit_results("w-hook", jid, res_list)["job_status"]
+            self.assertEqual(final_st, "H0_REJECTED")
+
+            ov1 = store_wh.get_overview()
+            self.assertEqual(len(ov1["jobs"]), 1, "H0_REJECTED SPRT must NEVER spawn follow-up LTC job")
+            self.assertEqual(ov1["fleet"]["state"], "ALL_IDLE")
+
+            # 3. Tournament COMPLETED emits JOB_FINISHED + FLEET_ALL_IDLE webhooks (P2-04).
+            with ev_lock:
+                before_tour = len(received)
+            tjid = store_wh.create_tournament_job(
+                {
+                    "name": "hook-tour",
+                    "no_nnue": True,
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "pairs_per_matchup": 1,
+                    "openings": str(stc_book),
+                    "participants": [
+                        {"label": "A", "ref": COMMIT_A},
+                        {"label": "B", "ref": COMMIT_B},
+                    ],
+                }
+            )["job_id"]
+            cl_t = store_wh.claim_tasks("w-hook", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+            t0 = cl_t["tasks"][0]
+            store_wh.submit_results(
+                "w-hook",
+                tjid,
+                [make_git_result(t0["task_idx"], t0["lease_epoch"], wins=1, draws=0, losses=1, pair_bin=2, base_commit=COMMIT_B, cand_commit=COMMIT_A)],
+            )
+
+            # 4. Follow-up book disappearing mid-run MUST NOT roll back completed parent job (P2-02).
+            ephemeral_ltc = write_tiny_openings(self.tmp_path / "ephemeral_ltc.json", 4)
+            s_jid = store_wh.create_spsa_job(
+                {
+                    "name": "parent-safe-spsa",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(stc_book),
+                    "pairs_per_batch": 1,
+                    "total_batches": 1,
+                    "params": [{"name": "NNUEValueScale", "initial": 100, "min": 60, "max": 140, "step": 8}],
+                    "follow_up": {"kind": "sprt", "preset": "ltc", "openings": str(ephemeral_ltc), "max_pairs": 2},
+                }
+            )["job_id"]
+            ephemeral_ltc.unlink()
+            cl_s = store_wh.claim_tasks("w-hook", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+            st0 = cl_s["tasks"][0]
+            sub_s = store_wh.submit_results(
+                "w-hook",
+                s_jid,
+                [
+                    {
+                        "task_idx": st0["task_idx"],
+                        "lease_epoch": st0["lease_epoch"],
+                        "pair_idx": st0["pair_idx"],
+                        "matchup_id": 0,
+                        "opening_id": st0["opening_id"],
+                        "rule": "freestyle",
+                        "spsa_pairs": 1,
+                        "wins": 2,
+                        "draws": 0,
+                        "losses": 0,
+                        "forfeit": None,
+                        "base_sha256": SHA_A,
+                        "cand_sha256": SHA_A,
+                        "base_source": f"git:{COMMIT_A}",
+                        "cand_source": f"git:{COMMIT_A}",
+                        "base_nnue_mode": "classical",
+                        "cand_nnue_mode": "classical",
+                    }
+                ],
+            )
+            self.assertEqual(sub_s["job_status"], "COMPLETED")
+            s_det = store_wh.get_job_detail(s_jid)
+            self.assertEqual(s_det["status"], "COMPLETED")
+            self.assertIn("follow_up_error", s_det["spsa"])
+
+            # Wait for async webhook delivery of all events (H0 + idle + tour + idle + follow_up_failed + spsa + idle).
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with ev_lock:
+                    if len(received) >= 7:
+                        break
+                time.sleep(0.05)
+            with ev_lock:
+                all_text = "\n".join(json.dumps(x, ensure_ascii=False) for x in received)
+                self.assertGreaterEqual(len(received), 4)
+                self.assertEqual(received[0].get("msg_type"), "text")
+            self.assertIn("H0_REJECTED", all_text)
+            self.assertIn("hook-tour", all_text)
+            self.assertIn("全部队列任务已完成", all_text)
+            self.assertIn("自动晋级失败", all_text)
+        finally:
+            srv_wh.shutdown()
+            srv_wh.server_close()
+            store_wh.close()
+            notifier.close()
+            wh_srv.shutdown()
+            wh_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
