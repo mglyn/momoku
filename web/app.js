@@ -782,6 +782,12 @@
     setAiPlaying(false);
     state.nnueLoaded = false;
     state.nnueName = "";
+    abortActiveWeightDownload();
+    clearPendingReadyWeight();
+    activeWeightAutoLoadRule = null;
+    activeWeightAutoLoadEpoch = 0;
+    weightAutoLoadAttemptedRule = null;
+    weightLoadEpoch += 1;
     restoreNnueBadge();
     state.renjuStaged = { black: null, white: null };
     state.renjuLastBuffers = { black: null, white: null };
@@ -795,6 +801,7 @@
     showToast(`引擎异常，正在自动重启 (${workerRestartCount}/${MAX_WORKER_RESTARTS})…`);
     createWorker();
     worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
+    initWeightAutoLoad(state.rule);
     return true;
   }
 
@@ -901,7 +908,7 @@
         `Engine ready: ${msg.variant} (${msg.isa}), rule=${state.rule}, pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}`
       );
       maybeShowPerfHint(msg);
-      initWeightAutoLoad(state.rule);
+      flushOrStartWeightAutoLoad();
       return;
     }
 
@@ -1205,8 +1212,17 @@
   let nextWeightLoadId = 0;
   let latestWeightLoadId = 0;
   let activeWeightDownloadCtrl = null;
+  let activeWeightDownloadRule = null;
+  let activeWeightAutoLoadRule = null;
+  let activeWeightAutoLoadEpoch = 0;
+  let weightAutoLoadAttemptedRule = null;
+  let pendingReadyWeight = null;
   let weightLoadEpoch = 0;
   const renjuSlotEpoch = { black: 0, white: 0 };
+
+  function clearPendingReadyWeight() {
+    pendingReadyWeight = null;
+  }
 
   const ICON_WARN_EXCL =
     '<svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="7.5" x2="12" y2="13"/><circle cx="12" cy="16.5" r="0.9" fill="currentColor" stroke="none"/></svg>';
@@ -1230,6 +1246,7 @@
       activeWeightDownloadCtrl.abort();
       activeWeightDownloadCtrl = null;
     }
+    activeWeightDownloadRule = null;
   }
 
   async function clearRuleWeightCache(rule = state.rule) {
@@ -1253,12 +1270,16 @@
   }
 
   async function sendWeightBuffer(buffer, name, rule = state.rule, saveToCache = true) {
-    if (!state.engineReady) {
-      showToast("引擎正在初始化，请稍候…");
-      return false;
-    }
     const targetRule = normalizeRule(rule);
     if (targetRule !== state.rule) return false;
+    if (!state.engineReady) {
+      pendingReadyWeight = { rule: targetRule, dual: false, name, buffer, saveToCache };
+      $("weight-prog-wrap").classList.add("hidden");
+      setNnueBadge("pill-info", "NNUE 待载入");
+      $("weight-status").textContent = `${name} 已就绪，等待引擎启动完成后自动载入…`;
+      return true;
+    }
+    clearPendingReadyWeight();
     const loadId = ++nextWeightLoadId;
     latestWeightLoadId = loadId;
     if (saveToCache) {
@@ -1271,12 +1292,24 @@
   }
 
   async function sendWeightPairBuffers(blackBuffer, blackName, whiteBuffer, whiteName, rule = state.rule, saveToCache = true) {
-    if (!state.engineReady) {
-      showToast("引擎正在初始化，请稍候…");
-      return false;
-    }
     const targetRule = normalizeRule(rule);
     if (targetRule !== state.rule) return false;
+    if (!state.engineReady) {
+      pendingReadyWeight = {
+        rule: targetRule,
+        dual: true,
+        blackName,
+        blackBuffer,
+        whiteName,
+        whiteBuffer,
+        saveToCache,
+      };
+      $("weight-prog-wrap").classList.add("hidden");
+      setNnueBadge("pill-info", "NNUE 待载入");
+      $("weight-status").textContent = `有禁手黑/白双权重已就绪，等待引擎启动完成后自动载入…`;
+      return true;
+    }
+    clearPendingReadyWeight();
     const loadId = ++nextWeightLoadId;
     latestWeightLoadId = loadId;
     const pairName = `${blackName} + ${whiteName}`;
@@ -1607,61 +1640,81 @@
   }
 
   async function fetchRemoteWeight(targetRule = state.rule) {
-    if (!state.engineReady) {
-      showToast("引擎正在初始化，请稍候…");
-      return false;
-    }
     const rule = normalizeRule(targetRule);
     const meta = getRuleMeta(rule);
     abortActiveWeightDownload();
+    clearPendingReadyWeight();
     const myEpoch = ++weightLoadEpoch;
     const ctrl = new AbortController();
     activeWeightDownloadCtrl = ctrl;
+    activeWeightDownloadRule = rule;
 
     const specs = meta.weights;
     const totalCount = specs.length;
     const approxTotalMb = specs.reduce((s, w) => s + Number(w.approxMb || 9.6), 0).toFixed(1);
 
     $("weight-status").textContent = meta.dualWeight
-      ? `正在连接并下载${meta.label}双权重 (~${approxTotalMb} MB)…`
+      ? `正在并行下载${meta.label}双权重 (~${approxTotalMb} MB)…`
       : `正在连接并下载${meta.label} Mix9SVQ 权重 (~${approxTotalMb} MB)…`;
     $("weight-prog-wrap").classList.remove("hidden");
     $("weight-prog").style.width = "0%";
     setNnueBadge("pill-info", "NNUE 0%");
 
     try {
-      const downloaded = [];
-      for (let i = 0; i < totalCount; i++) {
-        const spec = specs[i];
-        const partLabel = spec.slot === "black" ? "黑方权重 (1/2)" : spec.slot === "white" ? "白方权重 (2/2)" : `${meta.label}权重`;
-        let lastUiUpdate = 0;
-        const onProgress = (loaded, total) => {
-          if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return;
-          const now = performance.now();
-          const finished = total > 0 && loaded >= total;
-          if (!finished && now - lastUiUpdate < 75) return;
-          lastUiUpdate = now;
+      const loadedPerFile = new Array(totalCount).fill(0);
+      const totalPerFile = specs.map((s) => Math.round(Number(s.approxMb || 9.6) * 1048576));
+      const knownTotal = new Array(totalCount).fill(false);
+      let lastUiUpdate = 0;
 
-          if (total > 0) {
-            const fileFrac = Math.min(1, loaded / total);
-            const overallPct = Math.min(100, ((i + fileFrac) / totalCount) * 100);
-            const pctInt = Math.floor(overallPct);
-            $("weight-prog").style.width = `${overallPct.toFixed(1)}%`;
-            $("weight-status").textContent = `正在下载${partLabel}… ${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB (${pctInt}%)`;
-            setNnueBadge("pill-info", `NNUE ${pctInt}%`);
-          } else {
-            const mb = (loaded / 1048576).toFixed(1);
-            $("weight-status").textContent = `正在下载${partLabel}… ${mb} MB`;
-            setNnueBadge("pill-info", `NNUE ${mb}M`);
-          }
-        };
-        const buf = await fetchOneSpec(spec, ctrl.signal, onProgress);
-        if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
-        downloaded.push({ spec, buffer: buf });
+      const updateCombinedProgress = (force = false) => {
+        if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return;
+        const now = performance.now();
+        if (!force && now - lastUiUpdate < 75) return;
+        lastUiUpdate = now;
+
+        const sumLoaded = loadedPerFile.reduce((a, b) => a + b, 0);
+        const sumTotal = totalPerFile.reduce((a, b) => a + b, 0);
+        const allKnown = knownTotal.every(Boolean);
+        const label = meta.dualWeight ? `${meta.label}双权重` : `${meta.label}权重`;
+
+        if (sumTotal > 0 && (allKnown || totalCount > 1)) {
+          const overallPct = Math.min(100, (sumLoaded / sumTotal) * 100);
+          const pctInt = Math.floor(overallPct);
+          $("weight-prog").style.width = `${overallPct.toFixed(1)}%`;
+          $("weight-status").textContent = `正在下载${label}… ${(sumLoaded / 1048576).toFixed(1)} / ${(sumTotal / 1048576).toFixed(1)} MB (${pctInt}%)`;
+          setNnueBadge("pill-info", `NNUE ${pctInt}%`);
+        } else {
+          const mb = (sumLoaded / 1048576).toFixed(1);
+          $("weight-status").textContent = `正在下载${label}… ${mb} MB`;
+          setNnueBadge("pill-info", `NNUE ${mb}M`);
+        }
+      };
+
+      const downloaded = await Promise.all(
+        specs.map(async (spec, i) => {
+          const buf = await fetchOneSpec(spec, ctrl.signal, (loaded, total) => {
+            loadedPerFile[i] = loaded;
+            if (total > 0) {
+              totalPerFile[i] = total;
+              knownTotal[i] = true;
+            }
+            const finished = total > 0 && loaded >= total;
+            updateCombinedProgress(finished);
+          });
+          loadedPerFile[i] = buf.byteLength;
+          totalPerFile[i] = buf.byteLength;
+          knownTotal[i] = true;
+          updateCombinedProgress(true);
+          return { spec, buffer: buf };
+        })
+      );
+
+      if (activeWeightDownloadCtrl === ctrl) {
+        activeWeightDownloadCtrl = null;
+        activeWeightDownloadRule = null;
       }
-
-      if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
-      if (myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+      if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+      weightAutoLoadAttemptedRule = rule;
 
       if (meta.dualWeight) {
         state.renjuStaged = { black: null, white: null };
@@ -1676,8 +1729,14 @@
       }
       return await sendWeightBuffer(downloaded[0].buffer, downloaded[0].spec.name, rule, true);
     } catch (err) {
-      if (activeWeightDownloadCtrl === ctrl) activeWeightDownloadCtrl = null;
-      if (ctrl.signal.aborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+      const wasAborted = ctrl.signal.aborted;
+      if (!wasAborted) ctrl.abort();
+      if (activeWeightDownloadCtrl === ctrl) {
+        activeWeightDownloadCtrl = null;
+        activeWeightDownloadRule = null;
+      }
+      if (wasAborted || myEpoch !== weightLoadEpoch || rule !== state.rule) return false;
+      weightAutoLoadAttemptedRule = rule;
       $("weight-prog-wrap").classList.add("hidden");
       restoreNnueBadge();
       $("weight-status").textContent = state.nnueLoaded
@@ -1690,51 +1749,99 @@
     }
   }
 
+  function flushOrStartWeightAutoLoad() {
+    if (!state.engineReady) return;
+    if (pendingReadyWeight && pendingReadyWeight.rule === state.rule) {
+      const staged = pendingReadyWeight;
+      pendingReadyWeight = null;
+      if (staged.dual) {
+        sendWeightPairBuffers(
+          staged.blackBuffer,
+          staged.blackName,
+          staged.whiteBuffer,
+          staged.whiteName,
+          staged.rule,
+          staged.saveToCache
+        );
+      } else {
+        sendWeightBuffer(staged.buffer, staged.name, staged.rule, staged.saveToCache);
+      }
+      return;
+    }
+    if (activeWeightDownloadCtrl && activeWeightDownloadRule === state.rule) {
+      // Weight download already started in parallel at boot; start classical search until it completes.
+      triggerEngineForPosition();
+      return;
+    }
+    if (activeWeightAutoLoadRule === state.rule) {
+      // IndexedDB lookup already in flight and will dispatch directly once resolved.
+      return;
+    }
+    if (weightAutoLoadAttemptedRule === state.rule) {
+      triggerEngineForPosition();
+      return;
+    }
+    clearPendingReadyWeight();
+    initWeightAutoLoad(state.rule);
+  }
+
   async function initWeightAutoLoad(targetRule = state.rule) {
     const rule = normalizeRule(targetRule);
     const meta = getRuleMeta(rule);
+    clearPendingReadyWeight();
+    weightAutoLoadAttemptedRule = null;
     const myEpoch = ++weightLoadEpoch;
+    activeWeightAutoLoadRule = rule;
+    activeWeightAutoLoadEpoch = myEpoch;
 
-    if (meta.dualWeight) {
-      const [bSpec, wSpec] = meta.weights;
-      const [cachedB, cachedW] = await Promise.all([idbGet(bSpec.idbKey), idbGet(wSpec.idbKey)]);
-      if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
-      if (cachedB?.buffer?.byteLength > 100000 && cachedW?.buffer?.byteLength > 100000) {
-        $("weight-status").textContent = `从本地缓存加载有禁手双权重…`;
-        const dispatched = await sendWeightPairBuffers(
-          cachedB.buffer.slice(0),
-          cachedB.name || bSpec.name,
-          cachedW.buffer.slice(0),
-          cachedW.name || wSpec.name,
-          rule,
-          false
-        );
-        if (!dispatched) triggerEngineForPosition();
+    try {
+      if (meta.dualWeight) {
+        const [bSpec, wSpec] = meta.weights;
+        const [cachedB, cachedW] = await Promise.all([idbGet(bSpec.idbKey), idbGet(wSpec.idbKey)]);
+        if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
+        if (cachedB?.buffer?.byteLength > 100000 && cachedW?.buffer?.byteLength > 100000) {
+          weightAutoLoadAttemptedRule = rule;
+          $("weight-status").textContent = `从本地缓存加载有禁手双权重…`;
+          const dispatched = await sendWeightPairBuffers(
+            cachedB.buffer.slice(0),
+            cachedB.name || bSpec.name,
+            cachedW.buffer.slice(0),
+            cachedW.name || wSpec.name,
+            rule,
+            false
+          );
+          if (!dispatched && state.engineReady) triggerEngineForPosition();
+          return;
+        }
+        if (state.engineReady) triggerEngineForPosition();
+        fetchRemoteWeight(rule);
         return;
       }
-      triggerEngineForPosition();
-      fetchRemoteWeight(rule);
-      return;
-    }
 
-    const spec = meta.weights[0];
-    let cached = await idbGet(spec.idbKey);
-    if (!cached && spec.legacyIdbKey) {
-      cached = await idbGet(spec.legacyIdbKey);
+      const spec = meta.weights[0];
+      let cached = await idbGet(spec.idbKey);
+      if (!cached && spec.legacyIdbKey) {
+        cached = await idbGet(spec.legacyIdbKey);
+        if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
+          idbSet(spec.idbKey, cached);
+        }
+      }
+      if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
       if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
-        idbSet(spec.idbKey, cached);
+        weightAutoLoadAttemptedRule = rule;
+        $("weight-status").textContent = `从本地缓存加载 ${cached.name || spec.name}…`;
+        const dispatched = await sendWeightBuffer(cached.buffer.slice(0), cached.name || spec.name, rule, false);
+        if (!dispatched && state.engineReady) triggerEngineForPosition();
+        return;
+      }
+      // Download NNUE in parallel with WASM init (or classical analysis once engine is ready).
+      if (state.engineReady) triggerEngineForPosition();
+      fetchRemoteWeight(rule);
+    } finally {
+      if (activeWeightAutoLoadEpoch === myEpoch) {
+        activeWeightAutoLoadRule = null;
       }
     }
-    if (myEpoch !== weightLoadEpoch || rule !== state.rule) return;
-    if (cached && cached.buffer && cached.buffer.byteLength > 100000) {
-      $("weight-status").textContent = `从本地缓存加载 ${cached.name || spec.name}…`;
-      const dispatched = await sendWeightBuffer(cached.buffer.slice(0), cached.name || spec.name, rule, false);
-      if (!dispatched) triggerEngineForPosition();
-      return;
-    }
-    // Start classical analysis immediately while downloading NNUE in parallel in the background.
-    triggerEngineForPosition();
-    fetchRemoteWeight(rule);
   }
 
   function updateWasmBadge() {
@@ -2192,6 +2299,10 @@
     stopAutoPlay();
     clearTimeout(state.aiNextTimer);
     abortActiveWeightDownload();
+    clearPendingReadyWeight();
+    activeWeightAutoLoadRule = null;
+    activeWeightAutoLoadEpoch = 0;
+    weightAutoLoadAttemptedRule = null;
     weightLoadEpoch += 1;
 
     const hadMoves = activeLine().length > 0;
@@ -2239,6 +2350,7 @@
     } else {
       clearTransientAnalysis();
       renderAll();
+      initWeightAutoLoad(normalized);
     }
   }
 
@@ -3971,12 +4083,12 @@
     const handleWeightFiles = async (fileList, forcedSlot = null) => {
       const files = Array.from(fileList || []).filter(Boolean);
       if (!files.length) return;
-      if (!state.engineReady) {
-        showToast("引擎正在初始化，请稍候…");
-        return;
-      }
       const startRule = state.rule;
       abortActiveWeightDownload();
+      clearPendingReadyWeight();
+      activeWeightAutoLoadRule = null;
+      activeWeightAutoLoadEpoch = 0;
+      weightAutoLoadAttemptedRule = startRule;
       $("weight-prog-wrap").classList.add("hidden");
 
       if (startRule !== "renju") {
@@ -4029,10 +4141,6 @@
     };
 
     $("btn-pick-weight").onclick = () => {
-      if (!state.engineReady) {
-        showToast("引擎正在初始化，请稍候…");
-        return;
-      }
       $("weight-file").click();
     };
     $("weight-file").onchange = (e) => {
@@ -4045,7 +4153,6 @@
     const fileWhite = $("weight-file-white");
     if (btnPickBlack && fileBlack) {
       btnPickBlack.onclick = () => {
-        if (!state.engineReady) { showToast("引擎正在初始化，请稍候…"); return; }
         fileBlack.click();
       };
       fileBlack.onchange = (e) => {
@@ -4055,7 +4162,6 @@
     }
     if (btnPickWhite && fileWhite) {
       btnPickWhite.onclick = () => {
-        if (!state.engineReady) { showToast("引擎正在初始化，请稍候…"); return; }
         fileWhite.click();
       };
       fileWhite.onchange = (e) => {
@@ -4073,12 +4179,12 @@
     });
     $("btn-reload-remote").onclick = () => fetchRemoteWeight(state.rule);
     $("btn-clear-weight").onclick = async () => {
-      if (!state.engineReady) {
-        showToast("引擎正在初始化，请稍候…");
-        return;
-      }
       const startRule = state.rule;
       abortActiveWeightDownload();
+      clearPendingReadyWeight();
+      activeWeightAutoLoadRule = null;
+      activeWeightAutoLoadEpoch = 0;
+      weightAutoLoadAttemptedRule = startRule;
       const myEpoch = ++weightLoadEpoch;
       $("weight-prog-wrap").classList.add("hidden");
       pendingWeightCaches.clear();
@@ -4087,7 +4193,15 @@
       state.renjuLastBuffers = { black: null, white: null };
       await clearRuleWeightCache(startRule);
       if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
-      worker.postMessage({ type: "unloadWeight", rule: startRule, seq: ++state.seq });
+      if (state.engineReady) {
+        worker.postMessage({ type: "unloadWeight", rule: startRule, seq: ++state.seq });
+      } else {
+        state.nnueLoaded = false;
+        state.nnueName = "";
+        restoreNnueBadge();
+        $("weight-status").textContent = "已清除缓存权重（等待引擎启动）";
+        showToast("已清除本地权重缓存");
+      }
     };
 
     // Import / Export / Share
@@ -4268,4 +4382,6 @@
 
   createWorker();
   worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
+  // Prefetch / load NNUE weights from IndexedDB or network in parallel with WASM engine startup.
+  initWeightAutoLoad(state.rule);
 })();
