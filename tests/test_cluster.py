@@ -6224,6 +6224,219 @@ const runCase = async (job, moves) => {
         self.assertIn("/api/jobs/${encodeURIComponent(jid)}", html)
         self.assertIn("ev.target.closest('button')", html)
 
+    def test_delete_job_tombstone_exact_id_heartbeat_and_pipeline_links(self) -> None:
+        # P1-01: Deleted job_id is tombstoned persistently and cannot be reused by SPRT / SPSA / Tournament
+        fixed_id = "fixed-nightly-exp-01"
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-tomb",
+                "name": "epyc-tomb",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "cpu_count": 8,
+                "max_threads": 4,
+                "slots": 4,
+            }
+        )
+        self.store.create_sprt_job(
+            {
+                "job_id": fixed_id,
+                "name": "fixed-id-sprt",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 1,
+                "no_nnue": True,
+            }
+        )
+        c = self.store.claim_tasks("w-tomb", max_tasks=1, max_threads=1)
+        t0 = c["tasks"][0]
+        self.store.cancel_job(fixed_id)
+        del_res = mc.http_json(self.url, f"/api/jobs/{fixed_id}", "DELETE", None, token=self.token)
+        self.assertTrue(del_res["deleted"])
+
+        # Reusing the deleted job_id MUST fail with 409 Conflict across all 3 job kinds
+        for reuse_payload in (
+            {
+                "kind": "sprt",
+                "job_id": fixed_id,
+                "name": "reuse-sprt",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 2,
+                "no_nnue": True,
+            },
+            {
+                "kind": "spsa",
+                "job_id": fixed_id,
+                "name": "reuse-spsa",
+                "engine_ref": COMMIT_A,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(self.book),
+                "no_nnue": True,
+                "pairs_per_batch": 1,
+                "total_batches": 1,
+                "params": [{"name": "RazorBase", "initial": 150, "min": 50, "max": 300, "step": 10}],
+            },
+            {
+                "kind": "tournament",
+                "job_id": fixed_id,
+                "name": "reuse-tour",
+                "format": "round-robin",
+                "mode": "movetime",
+                "openings": str(self.book),
+                "pairs_per_matchup": 1,
+                "no_nnue": True,
+                "participants": [
+                    {"label": "A", "ref": COMMIT_A},
+                    {"label": "B", "ref": COMMIT_B},
+                ],
+            },
+        ):
+            with self.assertRaises(mc.HTTPClientError) as ctx_reuse:
+                mc.http_json(self.url, "/api/jobs", "POST", reuse_payload, token=self.token)
+            self.assertEqual(ctx_reuse.exception.status_code, 409)
+            self.assertIn("previously deleted", ctx_reuse.exception.body)
+
+        # DB-level trigger also blocks raw INSERT INTO jobs with a tombstoned ID
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.store._tx():
+                self.store.conn.execute(
+                    "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, "
+                    "created_at, config_json, summary_json) VALUES (?, 'raw', 'sprt', 'queued', 0, 1, 0, '{}', '{}')",
+                    (fixed_id,),
+                )
+
+        # Late submit for the deleted job returns 404 (cannot pollute any new job)
+        with self.assertRaises(mc.HTTPClientError) as ctx_late:
+            mc.http_json(
+                self.url,
+                "/api/tasks/submit",
+                "POST",
+                {
+                    "worker_id": "w-tomb",
+                    "job_id": fixed_id,
+                    "results": [make_git_result(t0["task_idx"], t0["lease_epoch"])],
+                },
+                token=self.token,
+            )
+        self.assertEqual(ctx_late.exception.status_code, 404)
+
+        # P3-01: Late heartbeat still sends cancel_jobs=[fixed_id] without re-persisting deleted current_job_id
+        hb_resp = mc.http_json(
+            self.url,
+            "/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "w-tomb",
+                "name": "epyc-tomb",
+                "current_job_id": fixed_id,
+                "busy_slots": 1,
+                "slots": 4,
+            },
+            token=self.token,
+        )
+        self.assertIn(fixed_id, hb_resp["cancel_jobs"])
+        w_cur = self.store.conn.execute(
+            "SELECT current_job_id FROM workers WHERE worker_id='w-tomb'"
+        ).fetchone()["current_job_id"]
+        self.assertIsNone(w_cur)
+        ov_hb = mc.http_json(self.url, "/api/overview")
+        w_ov = next(w for w in ov_hb["workers"] if w["worker_id"] == "w-tomb")
+        self.assertIsNone(w_ov["current_job_id"])
+
+        # P2-01: Exact job_id matching (trailing space does NOT strip and delete sibling 'nightly')
+        for jid_ws in ("nightly", "nightly "):
+            self.store.create_sprt_job(
+                {
+                    "job_id": jid_ws,
+                    "name": f"job-{repr(jid_ws)}",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "max_pairs": 2,
+                    "no_nnue": True,
+                }
+            )
+            self.store.cancel_job(jid_ws)
+        del_ws = mc.http_json(self.url, "/api/jobs/nightly%20", "DELETE", None, token=self.token)
+        self.assertEqual(del_ws["job_id"], "nightly ")
+        self.assertEqual(self.store.get_job_detail("nightly")["job_id"], "nightly")
+        with self.assertRaises(mc.JobNotFoundError):
+            self.store.get_job_detail("nightly ")
+
+        # P3-02: Deleting pipeline parent/child marks parent_job_exists/spawned_job_exists as False
+        spsa_parent = self.store.create_spsa_job(
+            {
+                "name": "spsa-parent-del",
+                "engine_ref": COMMIT_A,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(self.book),
+                "no_nnue": True,
+                "pairs_per_batch": 1,
+                "total_batches": 1,
+                "params": [{"name": "RazorBase", "initial": 150, "min": 50, "max": 300, "step": 10}],
+                "follow_up": {
+                    "kind": "sprt",
+                    "preset": "stc",
+                    "mode": "movetime",
+                    "movetime": 50,
+                    "openings": str(self.book),
+                    "max_pairs": 2,
+                },
+            }
+        )["job_id"]
+        cs = self.store.claim_tasks(
+            "w-tomb", max_tasks=1, max_threads=1, worker_capabilities=["async_spsa"]
+        )
+        st0 = cs["tasks"][0]
+        self.store.submit_results(
+            "w-tomb",
+            spsa_parent,
+            [
+                {
+                    "task_idx": st0["task_idx"],
+                    "lease_epoch": st0["lease_epoch"],
+                    "pair_idx": st0["pair_idx"],
+                    "matchup_id": 0,
+                    "opening_id": st0["opening_id"],
+                    "rule": "freestyle",
+                    "spsa_pairs": 1,
+                    "wins": 2,
+                    "draws": 0,
+                    "losses": 0,
+                    "forfeit": None,
+                    "base_sha256": SHA_A,
+                    "cand_sha256": SHA_A,
+                    "base_source": f"git:{COMMIT_A}",
+                    "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical",
+                    "cand_nnue_mode": "classical",
+                }
+            ],
+        )
+        parent_det = self.store.get_job_detail(spsa_parent)
+        child_id = parent_det["spawned_job_id"]
+        self.assertIsNotNone(child_id)
+        self.assertTrue(parent_det["spawned_job_exists"])
+        self.assertTrue(self.store.get_job_detail(child_id)["parent_job_exists"])
+
+        # Delete parent -> child retains provenance parent_job_id with parent_job_exists=False
+        mc.http_json(self.url, f"/api/jobs/{spsa_parent}", "DELETE", None, token=self.token)
+        child_det_after = self.store.get_job_detail(child_id)
+        self.assertEqual(child_det_after["parent_job_id"], spsa_parent)
+        self.assertFalse(child_det_after["parent_job_exists"])
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("parent_job_exists === false", html)
+        self.assertIn("spawned_job_exists === false", html)
+
 
 if __name__ == "__main__":
     unittest.main()

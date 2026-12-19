@@ -1938,6 +1938,11 @@ CREATE TABLE IF NOT EXISTS cluster_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS deleted_jobs (
+    job_id TEXT PRIMARY KEY,
+    deleted_at REAL NOT NULL
+);
 """
 
 
@@ -2120,6 +2125,16 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
+            self.conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_jobs_reject_deleted_job_id
+                BEFORE INSERT ON jobs
+                WHEN EXISTS (SELECT 1 FROM deleted_jobs d WHERE d.job_id = NEW.job_id)
+                BEGIN
+                    SELECT RAISE(ABORT, 'job_id was previously deleted and cannot be reused');
+                END
+                """
+            )
             # DB-level rollback guard (R2-P1-6 / R3-P2-2 / R3-P2-3): even if an older Coordinator binary
             # opens this DB, SQLite itself aborts committing any rule-less/mismatched scored result to
             # a non-freestyle job, while still allowing verified fault/forfeit records to invalidate jobs.
@@ -2595,6 +2610,14 @@ class ClusterStore:
         status = "busy" if busy_slots > 0 else "online"
 
         with self._tx():
+            persisted_job_id: str | None = None
+            cur_job_status: str | None = None
+            if current_job_id is not None and str(current_job_id) != "":
+                cur_jid_str = str(current_job_id)
+                cur_row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (cur_jid_str,)).fetchone()
+                if cur_row is not None:
+                    persisted_job_id = cur_jid_str
+                    cur_job_status = str(cur_row["status"])
             self.conn.execute(
                 """
                 INSERT INTO workers (worker_id, name, platform, arch, isa, cpu_count, max_threads,
@@ -2615,7 +2638,7 @@ class ClusterStore:
                     status=excluded.status
                 """,
                 (wid, name, plat, arch, isa, cpu_count, max_threads, slots, busy_slots,
-                 current_job_id, last_nps, now, status),
+                 persisted_job_id, last_nps, now, status),
             )
             cancel_jobs: set[str] = set()
             checked_jobs: dict[str, tuple[str, float]] = {}
@@ -2653,8 +2676,7 @@ class ClusterStore:
                 else:
                     cancel_jobs.add(jid)
             if current_job_id and str(current_job_id) not in checked_jobs:
-                row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (str(current_job_id),)).fetchone()
-                if not row or row["status"] not in ("running", "draining"):
+                if cur_job_status not in ("running", "draining"):
                     cancel_jobs.add(str(current_job_id))
         return {"ok": True, "server_time": now, "cancel_jobs": sorted(cancel_jobs)}
 
@@ -2960,6 +2982,10 @@ class ClusterStore:
         }
         return job_id, name, priority, threads, cfg, summary, scheduled, meta_resp
 
+    def _ensure_job_id_not_deleted_locked(self, job_id: str) -> None:
+        if self.conn.execute("SELECT 1 FROM deleted_jobs WHERE job_id=?", (job_id,)).fetchone():
+            raise sqlite3.IntegrityError(f"job_id {job_id!r} was previously deleted and cannot be reused")
+
     def _insert_sprt_job_locked(
         self,
         job_id: str,
@@ -2971,6 +2997,7 @@ class ClusterStore:
         scheduled: list[dict[str, Any]],
         now: float,
     ) -> None:
+        self._ensure_job_id_not_deleted_locked(job_id)
         self.conn.execute(
             """
             INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -3185,6 +3212,7 @@ class ClusterStore:
 
         now = utc_now()
         with self._tx():
+            self._ensure_job_id_not_deleted_locked(job_id)
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -3547,6 +3575,7 @@ class ClusterStore:
         now = utc_now()
 
         with self._tx():
+            self._ensure_job_id_not_deleted_locked(job_id)
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -4119,9 +4148,9 @@ class ClusterStore:
             return {"job_id": job_id, "status": row["status"]}
 
     def delete_job(self, job_id: str) -> dict[str, Any]:
-        jid = str(job_id or "").strip()
-        if not jid:
+        if not isinstance(job_id, str) or not job_id or not job_id.strip():
             raise ValueError("job_id is required")
+        jid = job_id
         now = utc_now()
         with self._tx():
             self._reclaim_expired_locked(now)
@@ -4148,6 +4177,10 @@ class ClusterStore:
                     f"job {jid!r} still has {leased} active leased task(s); "
                     "wait for lease expiration before deleting"
                 )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO deleted_jobs (job_id, deleted_at) VALUES (?, ?)",
+                (jid, now),
+            )
             self.conn.execute("DELETE FROM tasks WHERE job_id=?", (jid,))
             self.conn.execute("DELETE FROM job_trajectory WHERE job_id=?", (jid,))
             self.conn.execute("DELETE FROM task_leases WHERE job_id=?", (jid,))
@@ -5296,6 +5329,18 @@ class ClusterStore:
                 anomalies = analyze_cluster_job_anomalies(
                     str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
                 )
+            parent_jid = cfg.get("parent_job_id")
+            spawned_jid = sm.get("spawned_job_id")
+            parent_job_exists = (
+                self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (str(parent_jid),)).fetchone() is not None
+                if parent_jid
+                else None
+            )
+            spawned_job_exists = (
+                self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (str(spawned_jid),)).fetchone() is not None
+                if spawned_jid
+                else None
+            )
             out: dict[str, Any] = {
                 "job_id": job_id,
                 "name": j["name"],
@@ -5304,8 +5349,10 @@ class ClusterStore:
                 "status": j["status"],
                 "pending_decision": j["pending_decision"],
                 "fault_reason": j["fault_reason"],
-                "parent_job_id": cfg.get("parent_job_id"),
-                "spawned_job_id": sm.get("spawned_job_id"),
+                "parent_job_id": parent_jid,
+                "parent_job_exists": parent_job_exists,
+                "spawned_job_id": spawned_jid,
+                "spawned_job_exists": spawned_job_exists,
                 "budget_label": format_budget_label(cfg),
                 "draw_label": mt.format_draw_adjudication(cfg.get("draw_adjudication")),
                 "win_label": mt.format_win_adjudication(cfg.get("win_adjudication")),

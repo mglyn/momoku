@@ -706,9 +706,12 @@ function renderSpsaJob(job) {
   else { $('spsa-fault').classList.add('hidden'); }
 
   const spawned = sp.spawned_job_id || job.spawned_job_id;
+  const spawnedAlive = Boolean(spawned) && job.spawned_job_exists !== false;
   const fuPreset = cfg.follow_up && cfg.follow_up.preset ? String(cfg.follow_up.preset).toUpperCase() : null;
   const pipeVal = spawned
-    ? `<button class="pipe-link" type="button" data-jump-job="${esc(spawned)}">${esc(spawned)}</button>`
+    ? (spawnedAlive
+      ? `<button class="pipe-link" type="button" data-jump-job="${esc(spawned)}">${esc(spawned)}</button>`
+      : `<code>${esc(spawned)}</code> <small>(已删除)</small>`)
     : (fuPreset ? `自动晋级 → ${esc(fuPreset)}` : '无');
 
   $('spsa-tiles').innerHTML = renderStrip([
@@ -716,7 +719,7 @@ function renderSpsaJob(job) {
     ['累计对局', `${(sp.pairs_done || 0) * 2} 局`, 'neutral', `<small>${sp.pairs_done || 0} / ${sp.total_pairs || cfg.total_pairs || 0} 对 · +W/D/-W ${sp.total_wins || 0}/${sp.total_draws || 0}/${sp.total_losses || 0}</small>`],
     ['优化参数', `${params.length} 项`, 'neutral', `<small>尾段均化样本 ${sp.avg_tail_count || 0}</small>`],
     ['参与节点', `${(job.worker_breakdown || []).length}`, 'neutral', `<small>无屏障零等待</small>`],
-    ['自动验证流水线', pipeVal, spawned ? '' : 'neutral', spawned ? '<small>点击跳转下游验证</small>' : ''],
+    ['自动验证流水线', pipeVal, spawnedAlive ? '' : 'neutral', spawnedAlive ? '<small>点击跳转下游验证</small>' : ''],
   ]);
   $('spsa-tiles').querySelectorAll('button[data-jump-job]').forEach(btn => {
     btn.onclick = () => selectJob(btn.dataset.jumpJob);
@@ -944,8 +947,20 @@ function renderSprtJob(job) {
   const parentJid = cfg.parent_job_id || job.parent_job_id;
   const spawnedJid = job.spawned_job_id;
   const pipeParts = [];
-  if (parentJid) pipeParts.push(`上游：<button class="pipe-link" type="button" data-jump-job="${esc(parentJid)}">${esc(parentJid)}</button>`);
-  if (spawnedJid) pipeParts.push(`下游：<button class="pipe-link" type="button" data-jump-job="${esc(spawnedJid)}">${esc(spawnedJid)}</button>`);
+  if (parentJid) {
+    pipeParts.push(
+      job.parent_job_exists === false
+        ? `上游：<code>${esc(parentJid)}</code> <small>(已删除)</small>`
+        : `上游：<button class="pipe-link" type="button" data-jump-job="${esc(parentJid)}">${esc(parentJid)}</button>`
+    );
+  }
+  if (spawnedJid) {
+    pipeParts.push(
+      job.spawned_job_exists === false
+        ? `下游：<code>${esc(spawnedJid)}</code> <small>(已删除)</small>`
+        : `下游：<button class="pipe-link" type="button" data-jump-job="${esc(spawnedJid)}">${esc(spawnedJid)}</button>`
+    );
+  }
   else if (cfg.follow_up && cfg.follow_up.preset) pipeParts.push(`H1 自动晋级：<code>${esc(String(cfg.follow_up.preset).toUpperCase())}</code>`);
   let html = `<table><tr><th>规则</th><td><code>${esc(jobRule)}</code></td></tr>
     <tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
