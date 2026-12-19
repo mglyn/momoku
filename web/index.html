@@ -68,13 +68,20 @@
   <!-- LEVEL 1: Primary Stage (Eval + 15x15 Board + Big iOS Action Tiles + Mode) -->
   <section class="stage-col">
     <div class="panel board-panel">
-      <!-- Board Top Strip: Clickable Rule Indicator + Turn Status -->
+      <!-- Board Top Strip: Clickable Rule & Swap1 Indicators + AI Thinking Hint + Turn Status -->
       <div class="board-head">
-        <button id="btn-rule-chip" class="rule-chip" type="button" title="点击打开设置切换对局规则">
-          <span class="rule-chip-label">规则</span>
-          <span id="rule-chip-value" class="rule-chip-value">无禁手</span>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-        </button>
+        <div class="board-head-left">
+          <button id="btn-rule-chip" class="rule-chip" type="button" title="点击打开设置切换对局规则">
+            <span class="rule-chip-label">规则</span>
+            <span id="rule-chip-value" class="rule-chip-value">无禁手</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button id="btn-swap1-chip" class="swap1-chip hidden" type="button" title="已开启 Swap1 一手交换规则 · 点击打开设置">Swap1</button>
+          <span id="ai-thinking-chip" class="thinking-chip hidden" role="status" aria-live="polite">
+            <i class="thinking-dot" aria-hidden="true"></i>
+            <span id="ai-thinking-text">AI 思考中…</span>
+          </span>
+        </div>
         <span id="turn-hint" class="turn-chip">黑走 · #1</span>
       </div>
 
@@ -299,6 +306,11 @@
         </div>
       </div>
 
+      <div class="setting-row row-inline">
+        <span class="setting-label">Swap1 一手交换规则</span>
+        <button id="opt-swap1" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="启用 Swap1 一手交换"></button>
+      </div>
+
       <div class="setting-row">
         <span class="setting-label">候选数量 (Multi-PV)</span>
         <div class="pill-group" data-opt="multipv">
@@ -351,11 +363,6 @@
           <button type="button" data-val="128" class="on">128M</button>
           <button type="button" data-val="256">256M</button>
         </div>
-      </div>
-
-      <div class="setting-row row-inline">
-        <span class="setting-label">Swap1 一手交换规则</span>
-        <button id="opt-swap1" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="启用 Swap1 一手交换"></button>
       </div>
 
       <div class="setting-row row-inline">

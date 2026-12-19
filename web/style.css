@@ -88,6 +88,9 @@
 :root[data-theme="light"] .mini-stone.w { background: #ffffff; border-color: #9ca3af; }
 :root[data-theme="light"] .wdl-d { background: #8c929c; }
 :root[data-theme="light"] .wdl-w { background: #f8f9fb; }
+:root[data-theme="light"] .swap1-chip { background: rgba(56, 140, 232, 0.1); border-color: rgba(56, 140, 232, 0.3); color: #2472cc; }
+:root[data-theme="light"] .thinking-chip { background: rgba(42, 108, 82, 0.09); border-color: rgba(42, 108, 82, 0.26); color: #1f5c44; }
+:root[data-theme="light"] .thinking-dot { background: #2a6c52; }
 :root[data-theme="light"] .banner-win { background: rgba(22, 128, 60, 0.1); border-color: rgba(22, 128, 60, 0.28); color: #146330; }
 :root[data-theme="light"] .banner-branch { background: rgba(161, 98, 7, 0.1); border-color: rgba(161, 98, 7, 0.28); color: #854d0e; }
 :root[data-theme="light"] .banner-info { background: rgba(75, 156, 245, 0.1); border-color: rgba(75, 156, 245, 0.26); color: #1e5ea8; }
@@ -105,6 +108,7 @@
   :root[data-theme="light"] .ios-tile.tile-active:hover:not(:disabled) { background: rgba(75, 156, 245, 0.2); }
   :root[data-theme="light"] .ios-tile.tile-danger:hover:not(:disabled) { background: rgba(209, 36, 47, 0.1); border-color: rgba(209, 36, 47, 0.34); color: #a31520; }
   :root[data-theme="light"] .pv-table tbody tr.pv-selected:hover { background: rgba(75, 156, 245, 0.18); }
+  :root[data-theme="light"] .swap1-chip:hover { background: rgba(56, 140, 232, 0.17); border-color: rgba(56, 140, 232, 0.45); }
 }
 :root[data-theme="light"] .ios-toggle.active { background: rgba(75, 156, 245, 0.13); border-color: rgba(75, 156, 245, 0.44); color: #2472cc; }
 :root[data-theme="light"] .chart .axis { stroke: #b8bcc6; }
@@ -380,6 +384,12 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   gap: 8px;
   margin-bottom: 8px;
 }
+.board-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .rule-chip {
   display: inline-flex;
   align-items: center;
@@ -395,6 +405,54 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   font-weight: 550;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+.swap1-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(55, 148, 255, 0.34);
+  background: rgba(0, 122, 204, 0.15);
+  color: #7cc4ff;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+.thinking-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(78, 201, 176, 0.28);
+  background: rgba(78, 201, 176, 0.11);
+  color: var(--teal);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.thinking-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--teal);
+  flex-shrink: 0;
+  animation: momoku-think-pulse 1.15s ease-in-out infinite;
+}
+@keyframes momoku-think-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.32; transform: scale(0.76); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dot { animation: none; }
 }
 .rule-chip-label {
   color: var(--muted);
@@ -417,10 +475,17 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
     background: var(--tile-hover);
     border-color: var(--border-strong);
   }
+  .swap1-chip:hover {
+    background: rgba(0, 122, 204, 0.24);
+    border-color: rgba(55, 148, 255, 0.5);
+  }
+}
+.rule-chip:active,
+.swap1-chip:active {
+  transform: scale(0.97);
 }
 .rule-chip:active {
   background: var(--tile-hover);
-  transform: scale(0.97);
 }
 
 .eval-bar-wrap {
@@ -532,12 +597,12 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   touch-action: manipulation;
 }
 
-/* Multi-PV Rank Tier Colors (muted editorial palette synced with canvas badges) */
-.cand-tier-best { background: rgba(60, 130, 102, 0.90); }
-.cand-tier-good { background: rgba(74, 124, 134, 0.88); }
-.cand-tier-ok   { background: rgba(88, 118, 150, 0.88); }
-.cand-tier-warn { background: rgba(152, 117, 66, 0.90); }
-.cand-tier-bad  { background: rgba(162, 92, 92, 0.86); }
+/* Multi-PV Rank Tier Colors (calm green -> slate blue -> cool gray, >= 4.8:1 WCAG AA contrast) */
+.cand-tier-best { background: #2a6c52; }
+.cand-tier-good { background: #3d5e7a; }
+.cand-tier-ok   { background: #546476; }
+.cand-tier-warn { background: #62676f; }
+.cand-tier-bad  { background: #4b4f57; }
 
 /* ---------- Contextual Banners ---------- */
 .banner {
@@ -1326,8 +1391,11 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .ios-tile svg { width: 18px; height: 18px; }
   .ios-seg button { font-size: 0.74rem; padding: 4px 3px; }
 
-  .board-head { margin-bottom: 6px; }
-  .rule-chip { height: 22px; padding: 0 8px; font-size: 0.7rem; }
+  .board-head { margin-bottom: 6px; gap: 4px; }
+  .board-head-left { gap: 4px; }
+  .rule-chip { height: 22px; padding: 0 7px; font-size: 0.69rem; white-space: nowrap; flex-shrink: 0; }
+  .swap1-chip { height: 22px; padding: 0 6px; font-size: 0.67rem; }
+  .thinking-chip { height: 22px; padding: 0 6px; gap: 4px; font-size: 0.67rem; }
   .eval-meta { gap: 4px; font-size: 0.74rem; }
   .eval-center { gap: 4px; }
   .eval-score { font-size: 0.84rem; }
