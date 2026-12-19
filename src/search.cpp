@@ -118,6 +118,13 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, D
 	return static_cast<int64_t>(moveScore) * 32 < rhs;
 }
 
+Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
+							   Square lastOppMove, Square move) {
+	if (!applyPolicyLmr || blockReductionAndLmp || !opT || oppMoveThreat >= T4 || lastOppMove == Square::NONE)
+		return 0;
+	return Square::distance(lastOppMove, move) > 4 ? 2 : 0;
+}
+
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
@@ -1474,9 +1481,12 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
+													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
+			// (distance > 4 from opponent's last move) by 1 full ply (+2 half-plies).
+			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
+												  st.move, move);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
