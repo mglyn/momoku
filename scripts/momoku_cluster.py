@@ -2256,6 +2256,14 @@ class ClusterStore:
             win_adj_audit_jobs = self.conn.execute(
                 "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
             ).fetchall()
+            cfg_by_jid: dict[str, dict[str, Any]] = {}
+            for row_all in self.conn.execute("SELECT job_id, config_json FROM jobs").fetchall():
+                try:
+                    parsed_cfg = json.loads(row_all["config_json"])
+                    if isinstance(parsed_cfg, dict):
+                        cfg_by_jid[row_all["job_id"]] = parsed_cfg
+                except Exception:
+                    continue
             for wrow in win_adj_audit_jobs:
                 jid = wrow["job_id"]
                 try:
@@ -2263,6 +2271,27 @@ class ClusterStore:
                     jwin_adj = mt.normalize_win_adjudication(wcfg.get("win_adjudication"))
                 except Exception:
                     continue
+                parent_jid = wcfg.get("parent_job_id")
+                if isinstance(parent_jid, str) and parent_jid in cfg_by_jid:
+                    try:
+                        pwin_adj = mt.normalize_win_adjudication(cfg_by_jid[parent_jid].get("win_adjudication"))
+                    except Exception:
+                        pwin_adj = None
+                    if pwin_adj is not None and jwin_adj != pwin_adj:
+                        reason = (
+                            f"follow-up job win_adjudication ({jwin_adj!r}) != parent {parent_jid} "
+                            f"win_adjudication ({pwin_adj!r}; possible Coordinator rollback)"
+                        )
+                        self.conn.execute(
+                            "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                            (reason, now, jid),
+                        )
+                        self.conn.execute(
+                            "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                            "WHERE job_id=? AND state IN ('pending', 'leased')",
+                            (jid,),
+                        )
+                        continue
                 if jwin_adj is None:
                     continue
                 done_win_rows = self.conn.execute(
