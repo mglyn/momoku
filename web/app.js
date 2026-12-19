@@ -653,6 +653,7 @@
     mode: "analyze",     // 'analyze' | 'play-black' | 'play-white' | 'ai-vs-ai'
     analyzing: false,
     thinking: false,
+    aiPlaying: false,    // true specifically while AI is computing a move/swap to play on the board
     multiPV: 4,
     movetime: 2000,
     maxDepth: 0,
@@ -743,6 +744,15 @@
   let workerRestartCount = 0;
   let worker = null;
 
+  function setAiPlaying(active, label = "AI 思考中…") {
+    state.aiPlaying = Boolean(active);
+    const chip = $("ai-thinking-chip");
+    if (!chip) return;
+    const textEl = $("ai-thinking-text");
+    if (textEl && label) textEl.textContent = label;
+    chip.classList.toggle("hidden", !state.aiPlaying);
+  }
+
   function appendLog(line) {
     state.logs.push(line);
     if (state.logs.length > 200) state.logs.shift();
@@ -767,6 +777,7 @@
     }
     state.engineReady = false;
     state.thinking = false;
+    setAiPlaying(false);
     state.nnueLoaded = false;
     state.nnueName = "";
     state.renjuStaged = { black: null, white: null };
@@ -789,6 +800,7 @@
     appendLog("[WORKER ERROR] " + msg);
     if (state.engineReady && restartWorker(msg)) return;
     state.thinking = false;
+    setAiPlaying(false);
     $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
     $("search-state").textContent = "引擎异常";
     showToast(`引擎异常：${msg}`);
@@ -796,6 +808,7 @@
 
   function handleWorkerMessageError() {
     state.thinking = false;
+    setAiPlaying(false);
     $("search-state").textContent = "通信异常";
     appendLog("[WORKER MESSAGE ERROR]");
     showToast("引擎消息解析失败");
@@ -819,6 +832,7 @@
       appendLog("[ERROR] " + msg.error);
       if (msg.fatal && state.engineReady && restartWorker(msg.error)) return;
       state.thinking = false;
+      setAiPlaying(false);
       $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
       $("search-state").textContent = "引擎错误";
       showToast(msg.error);
@@ -1020,6 +1034,7 @@
     if (msg.type === "aiMove") {
       if (msg.seq !== state.seq) return;
       state.thinking = false;
+      setAiPlaying(false);
       $("search-state").textContent = "落子完成";
       cancelAnalysisRender();
       if (msg.move === "swap") {
@@ -1030,6 +1045,7 @@
         if (state.mode === "ai-vs-ai") {
           showToast("白方选择交换先后手 (Swap1)，由原黑方执白继续落子！");
           $("search-state").textContent = "已换手，白方思考中…";
+          setAiPlaying(true, "AI 思考中…");
           state.seq += 1;
           clearTransientAnalysis();
           renderAll();
@@ -1930,6 +1946,7 @@
   function triggerEngineForPosition(forceAiPlay = false, { suppressAi = false } = {}) {
     clearTimeout(state.aiNextTimer);
     if (!state.engineReady) {
+      setAiPlaying(false);
       clearTransientAnalysis();
       renderAll();
       return;
@@ -1946,6 +1963,7 @@
 
     if (outcome) {
       state.thinking = false;
+      setAiPlaying(false);
       worker.postMessage({ type: "stop", seq: state.seq });
       $("search-state").textContent =
         outcome.winner === "draw"
@@ -1959,8 +1977,10 @@
 
     if (forceAiPlay || (!suppressAi && !state.playTimer && isAiTurn(moves))) {
       state.thinking = true;
-      $("search-state").textContent = "AI 思考中…";
       const swapable = isSwap1Available(moves);
+      const thinkLabel = swapable ? "AI 评估换手…" : "AI 思考中…";
+      setAiPlaying(true, thinkLabel);
+      $("search-state").textContent = thinkLabel;
       worker.postMessage({
         type: "play",
         seq: state.seq,
@@ -1973,6 +1993,7 @@
       return;
     }
 
+    setAiPlaying(false);
     if (state.mode === "analyze" && state.analyzing) {
       state.thinking = true;
       $("search-state").textContent = "实时分析中…";
@@ -2043,6 +2064,7 @@
       // Advance seq immediately so no stray message from the finished search can land during the 120ms gap,
       // and drop the previous ply's PV/ghosts before rendering the new ply while holding state.lastAiEval.
       state.seq += 1;
+      setAiPlaying(true, "AI 思考中…");
       clearTransientAnalysis();
       renderAll();
       state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);
@@ -2077,9 +2099,12 @@
       return;
     }
     stopAutoPlay();
-    // In Human vs AI mode, undo 2 plies when it's human's turn so the human re-plays cleanly.
+    // In Human vs AI mode, undo 2 plies when the AI made the last move (even if terminal)
+    // and 1 ply when the human made the last move, so undo always returns cleanly to the human's turn.
     const isHumanVsAi = state.mode === "play-black" || state.mode === "play-white";
-    const step = isHumanVsAi && !isAiTurn(currentMoves()) && state.ply >= 2 ? 2 : 1;
+    const humanIsBlack = state.mode === "play-black";
+    const lastMoverWasHuman = (state.ply - 1) % 2 === (humanIsBlack ? 0 : 1);
+    const step = isHumanVsAi && !lastMoverWasHuman && state.ply >= 2 ? 2 : 1;
     const nextPly = Math.max(0, state.ply - step);
     // Undo truncates the active line and promotes it to main line so subsequent moves never fork.
     state.mainMoves = activeLine().slice(0, nextPly);
@@ -2112,6 +2137,13 @@
 
   const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   const ICON_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+
+  function updateSwap1Controls() {
+    const sw = $("opt-swap1");
+    if (sw) sw.setAttribute("aria-checked", String(state.swap1));
+    const chip = $("btn-swap1-chip");
+    if (chip) chip.classList.toggle("hidden", !state.swap1);
+  }
 
   function updateRuleControls() {
     const meta = getRuleMeta(state.rule);
@@ -2170,6 +2202,7 @@
     forbidCacheMap = EMPTY_FORBID_MAP;
 
     state.lastAiEval = null;
+    setAiPlaying(false);
     if (hadMoves) {
       state.mainMoves = [];
       state.branchMoves = null;
@@ -2282,13 +2315,13 @@
   }
 
   /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
-  // Muted editorial jewel palette harmonized with warm wood and dark/light UI surfaces.
+  // Calm green -> slate blue -> cool gray editorial palette (zero brown/red clash with wood, >= 4.8:1 contrast).
   const CAND_TIER_COLORS = {
-    "cand-tier-best": "rgba(60, 130, 102, 0.90)",
-    "cand-tier-good": "rgba(74, 124, 134, 0.88)",
-    "cand-tier-ok": "rgba(88, 118, 150, 0.88)",
-    "cand-tier-warn": "rgba(152, 117, 66, 0.90)",
-    "cand-tier-bad": "rgba(162, 92, 92, 0.86)",
+    "cand-tier-best": "rgba(42, 108, 82, 0.94)",
+    "cand-tier-good": "rgba(61, 94, 122, 0.94)",
+    "cand-tier-ok": "rgba(84, 100, 118, 0.93)",
+    "cand-tier-warn": "rgba(98, 103, 111, 0.92)",
+    "cand-tier-bad": "rgba(75, 79, 87, 0.92)",
   };
   let cachedBoardFont = null;
   function getBoardFont() {
@@ -2382,6 +2415,8 @@
         maxX - minX + 1 >= GLYPH_MEASURE_W - 4 ||
         maxY - minY + 1 >= GLYPH_MEASURE_H - 4
       ) {
+        if (GLYPH_OFFSET_CACHE.size >= 512) GLYPH_OFFSET_CACHE.clear();
+        GLYPH_OFFSET_CACHE.set(key, null);
         return null;
       }
       const boxCx = (minX + maxX + 1) / 2;
@@ -2396,6 +2431,8 @@
       GLYPH_OFFSET_CACHE.set(key, res);
       return res;
     } catch {
+      // Permanently disable pixel readback if blocked by browser canvas fingerprint protection.
+      glyphMeasureCtx = false;
       return null;
     }
   }
@@ -2473,17 +2510,26 @@
   function buildBoardChrome() {
     const canvas = $("board-canvas");
     if (!canvas) return;
+    let lastNonMousePointerAt = 0;
+    canvas.addEventListener("pointerdown", (e) => {
+      if (e.pointerType && e.pointerType !== "mouse") {
+        lastNonMousePointerAt = Date.now();
+      }
+    });
     canvas.addEventListener("click", (e) => {
       if (e.button !== 0) return;
       handleBoardTapAt(e.clientX, e.clientY);
     });
     // Desktop mouse right-click on the board undoes the previous move without opening browser context menu.
+    // Guard against keyboard context-menu keys (button === 0) and touch/pen long-presses on hybrid laptops.
     canvas.addEventListener("contextmenu", (e) => {
-      const isDesktopMouse =
-        typeof e.pointerType === "string" && e.pointerType
-          ? e.pointerType === "mouse"
-          : !window.matchMedia || window.matchMedia("(hover: hover) and (pointer: fine)").matches;
-      if (!isDesktopMouse) return;
+      const hasPointerType = typeof e.pointerType === "string" && e.pointerType.length > 0;
+      const isMouseRightClick = hasPointerType
+        ? e.pointerType === "mouse"
+        : e.button === 2 &&
+          Date.now() - lastNonMousePointerAt > 1000 &&
+          Boolean(window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+      if (!isMouseRightClick) return;
       e.preventDefault();
       if (state.mode === "ai-vs-ai") return;
       undoMove();
@@ -2639,6 +2685,36 @@
         drawCenteredText(ctx, xTxt, cxOf(i), cssSize - pad * 0.5);
       }
 
+      // 4b. Subtle under-stone outward-radiating warm crimson halo for the latest move.
+      // Drawn immediately after the grid/coords (strictly beneath policy markers, candidates,
+      // PV ghosts, and all stones) so it emanates naturally from under the latest stone without
+      // tinting adjacent overlays or stones.
+      const stoneR = cell * 0.43;
+      const lastIdx = moves.length - 1;
+      if (lastIdx >= 0) {
+        const [lx, ly] = moves[lastIdx];
+        if (!winSet.has(`${lx},${ly}`)) {
+          const lcx = cxOf(lx);
+          const lcy = cyOf(ly);
+          const glowGrad = ctx.createRadialGradient(lcx, lcy, stoneR * 0.85, lcx, lcy, stoneR * 1.62);
+          if (isLightBoard) {
+            glowGrad.addColorStop(0, "rgba(210, 74, 68, 0.56)");
+            glowGrad.addColorStop(0.42, "rgba(210, 74, 68, 0.28)");
+            glowGrad.addColorStop(0.74, "rgba(210, 74, 68, 0.09)");
+            glowGrad.addColorStop(1, "rgba(210, 74, 68, 0)");
+          } else {
+            glowGrad.addColorStop(0, "rgba(224, 80, 74, 0.62)");
+            glowGrad.addColorStop(0.42, "rgba(224, 80, 74, 0.32)");
+            glowGrad.addColorStop(0.74, "rgba(224, 80, 74, 0.10)");
+            glowGrad.addColorStop(1, "rgba(224, 80, 74, 0)");
+          }
+          ctx.beginPath();
+          ctx.arc(lcx, lcy, stoneR * 1.62, 0, Math.PI * 2);
+          ctx.fillStyle = glowGrad;
+          ctx.fill();
+        }
+      }
+
       // 5. Policy heatmap circles
       if (policyMap.size > 0) {
         for (const [k, pm] of policyMap.entries()) {
@@ -2771,13 +2847,13 @@
           if (cand.rank === 1) {
             ctx.beginPath();
             ctx.arc(cx, cy, badgeR + 1.4, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(60, 130, 102, 0.28)";
+            ctx.strokeStyle = "rgba(42, 108, 82, 0.28)";
             ctx.lineWidth = 1.6;
             ctx.stroke();
 
             ctx.beginPath();
             ctx.arc(cx, cy, badgeR - 0.6, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(248, 241, 222, 0.68)";
+            ctx.strokeStyle = "rgba(248, 241, 222, 0.72)";
             ctx.lineWidth = 1.3;
             ctx.stroke();
           }
@@ -2788,7 +2864,7 @@
             const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
             ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
             drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
-            ctx.globalAlpha = 0.9;
+            ctx.globalAlpha = 0.95;
             ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
             drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
             ctx.globalAlpha = 1;
@@ -2844,36 +2920,6 @@
       }
 
       // 9. Placed stones (Black & White) — exact CSS radial-gradient(farthest-corner) matte dome
-      const stoneR = cell * 0.43;
-      const lastIdx = moves.length - 1;
-
-      // 9a. Subtle under-stone outward-radiating warm crimson halo for the latest move.
-      // Drawn strictly beneath all stones so it emanates naturally from under the latest stone
-      // without clipping/misaligning on dark rims or tinting adjacent stones.
-      if (lastIdx >= 0) {
-        const [lx, ly] = moves[lastIdx];
-        if (!winSet.has(`${lx},${ly}`)) {
-          const lcx = cxOf(lx);
-          const lcy = cyOf(ly);
-          const glowGrad = ctx.createRadialGradient(lcx, lcy, stoneR * 0.85, lcx, lcy, stoneR * 1.62);
-          if (isLightBoard) {
-            glowGrad.addColorStop(0, "rgba(210, 74, 68, 0.56)");
-            glowGrad.addColorStop(0.42, "rgba(210, 74, 68, 0.28)");
-            glowGrad.addColorStop(0.74, "rgba(210, 74, 68, 0.09)");
-            glowGrad.addColorStop(1, "rgba(210, 74, 68, 0)");
-          } else {
-            glowGrad.addColorStop(0, "rgba(224, 80, 74, 0.62)");
-            glowGrad.addColorStop(0.42, "rgba(224, 80, 74, 0.32)");
-            glowGrad.addColorStop(0.74, "rgba(224, 80, 74, 0.10)");
-            glowGrad.addColorStop(1, "rgba(224, 80, 74, 0)");
-          }
-          ctx.beginPath();
-          ctx.arc(lcx, lcy, stoneR * 1.62, 0, Math.PI * 2);
-          ctx.fillStyle = glowGrad;
-          ctx.fill();
-        }
-      }
-
       for (let i = 0; i < moves.length; i++) {
         const [x, y] = moves[i];
         const key = `${x},${y}`;
@@ -3491,7 +3537,7 @@
         triggerEngineForPosition(true);
       }
     };
-    $("btn-do-swap").onclick = () => triggerEngineForPosition(true);
+    $("btn-do-swap").onclick = () => { stopAutoPlay(); triggerEngineForPosition(true); };
 
     $("btn-branch-back").onclick = () => {
       state.branchMoves = null;
@@ -3629,8 +3675,16 @@
       };
     });
 
-    // Level 3 Settings Sheet / Drawer
-    const openSheet = (expandImport = false) => {
+    // Level 3 Settings Sheet / Drawer (WAI-ARIA modal focus management)
+    let lastSheetOpener = null;
+    const isSheetOpen = () => !$("settings-sheet").classList.contains("hidden");
+    const getSheetFocusables = () =>
+      [...$("settings-sheet").querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+      )].filter((el) => !el.closest(".hidden") && el.offsetParent !== null);
+
+    const openSheet = (expandImport = false, focusTarget = null) => {
+      lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       $("sheet-backdrop").classList.remove("hidden");
       $("settings-sheet").classList.remove("hidden");
       const body = $("settings-sheet")?.querySelector(".sheet-body");
@@ -3638,19 +3692,36 @@
         const sec = $("sec-import");
         sec.open = true;
         setTimeout(() => $("moves-input").focus(), 40);
-      } else if (body) {
-        body.scrollTop = 0;
+      } else {
+        if (body) body.scrollTop = 0;
+        const target =
+          (focusTarget && typeof focusTarget.focus === "function" && focusTarget) ||
+          $("btn-close-settings");
+        setTimeout(() => {
+          if (isSheetOpen() && target && typeof target.focus === "function") target.focus();
+        }, 0);
       }
     };
     const closeSheet = () => {
+      if (!isSheetOpen()) return;
       $("sheet-backdrop").classList.add("hidden");
       $("settings-sheet").classList.add("hidden");
+      const opener = lastSheetOpener;
+      lastSheetOpener = null;
+      if (opener && opener.isConnected && typeof opener.focus === "function") {
+        opener.focus();
+      }
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
     $("badge-nnue").onclick = () => openSheet(false);
     const ruleChipBtn = $("btn-rule-chip");
-    if (ruleChipBtn) ruleChipBtn.onclick = () => openSheet(false);
+    if (ruleChipBtn) {
+      ruleChipBtn.onclick = () =>
+        openSheet(false, $("opt-rule-group")?.querySelector("button.on") || $("opt-rule-group")?.querySelector("button"));
+    }
+    const swap1ChipBtn = $("btn-swap1-chip");
+    if (swap1ChipBtn) swap1ChipBtn.onclick = () => openSheet(false, $("opt-swap1"));
     $("btn-open-import").onclick = () => openSheet(true);
     $("btn-close-settings").onclick = closeSheet;
     $("sheet-backdrop").onclick = closeSheet;
@@ -3740,7 +3811,7 @@
     $("opt-swap1").onclick = () => {
       state.swap1 = !state.swap1;
       state.swap1ResolvedKey = null;
-      $("opt-swap1").setAttribute("aria-checked", String(state.swap1));
+      updateSwap1Controls();
       renderBoard();
       if (state.engineReady) {
         worker.postMessage({ type: "options", seq: ++state.seq, options: { swap1: state.swap1 } });
@@ -4037,14 +4108,43 @@
       { passive: false }
     );
 
-    // Keyboard navigation
+    // Keyboard navigation & modal dialog focus containment
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        closeSheet();
+        if (isSheetOpen()) {
+          e.preventDefault();
+          closeSheet();
+        }
         return;
       }
-      const tag = e.target?.tagName;
-      if (tag === "TEXTAREA" || (tag === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "range")) return;
+      if (isSheetOpen()) {
+        if (e.key === "Tab") {
+          const focusables = getSheetFocusables();
+          if (!focusables.length) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const sheetEl = $("settings-sheet");
+          if (e.shiftKey) {
+            if (document.activeElement === first || !sheetEl.contains(document.activeElement)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else if (document.activeElement === last || !sheetEl.contains(document.activeElement)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const tag = targetEl?.tagName;
+      if (tag === "TEXTAREA" || tag === "SELECT" || (tag === "INPUT" && targetEl.type !== "checkbox" && targetEl.type !== "range")) {
+        return;
+      }
+      // Do not hijack Space on interactive buttons/links/switches/tabs (preserves native keyboard activation).
+      if (e.key === " " && targetEl?.closest('button, a, summary, input, [role="button"], [role="switch"], [role="tab"]')) {
+        return;
+      }
       const map = {
         ArrowLeft: () => navigateToPly(state.ply - 1),
         ArrowRight: () => navigateToPly(state.ply + 1),
@@ -4068,6 +4168,7 @@
   loadFromUrlHash();
   bindEvents();
   updateRuleControls();
+  updateSwap1Controls();
   renderMovetimeControls();
   updateAnalyzeButton();
   renderAll();
