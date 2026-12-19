@@ -217,16 +217,152 @@
     return null;
   }
 
-  /* ---------- Score & WDL helpers ---------- */
-  // Momoku Mix9SVQ maps winrate to cp via 200 * ln(r / (1 - r)), so inverse is logistic(cp / 200).
-  function cpToWinPct(cp) {
+  /* ---------- Score & Calibrated 3-Rule WDL helpers ---------- */
+  // Stockfish-style ply-polynomial WDL models fitted on official Mix9SVQ self-play games
+  // (Freestyle: 4,300 games / 441k pos; Standard: 3,027 games / 263k pos;
+  //  Renju: 2,044 full-board games / 276k pos, Black/White asymmetric for forbidden moves).
+  // m = clamp(ply, plyLo, plyHi) / plyDiv
+  // a(m) = c[0]*m^2 + c[1]*m + c[2] (50%-win cp threshold), b(m) = max(bMin, ...) (spread).
+  const WDL_MODELS = {
+    freestyle: {
+      asym: false,
+      plyLo: 8,
+      plyHi: 120,
+      plyDiv: 64,
+      bMin: 45,
+      a: [50.585, 41.149, 125.361],
+      b: [-17.005, -26.082, 168.033],
+    },
+    standard: {
+      asym: false,
+      plyLo: 8,
+      plyHi: 120,
+      plyDiv: 64,
+      bMin: 45,
+      a: [36.601, 27.043, 165.03],
+      b: [2.782, -21.873, 76.232],
+    },
+    renju: {
+      asym: true,
+      plyLo: 8,
+      plyHi: 120,
+      plyDiv: 64,
+      bMin: 45,
+      aBlack: [36.139, 26.997, 156.575],
+      bBlack: [-2.835, -21.565, 95.401],
+      aWhite: [34.446, 33.278, 112.055],
+      bWhite: [9.014, -23.314, 92.651],
+    },
+  };
+
+  function evalPoly2(c, m) {
+    return (c[0] * m + c[1]) * m + c[2];
+  }
+
+  function wdlSigmoid(x) {
+    const z = Math.max(-40, Math.min(40, x));
+    return 1 / (1 + Math.exp(-z));
+  }
+
+  // Legacy inverse of Mix9SVQ 200 * ln(r / (1 - r)), used as classical-eval fallback.
+  function cpToLegacyWinPct(cp) {
     if (cp == null) return 50;
     if (cp >= MATE_THRESHOLD) return 100;
     if (cp <= -MATE_THRESHOLD) return 0;
-    return (100 / (1 + Math.exp(-cp / 200)));
+    return 100 * wdlSigmoid(cp / 200);
   }
 
-  function formatScoreShort(cp, winMode = false) {
+  // Computes calibrated (Black Win, Draw, White Win) percentages in [0, 100] from Black-perspective cp.
+  function computeWdlFromBlackCp(blackCp, ply = state.ply, rule = state.rule, useCalibrated = state.nnueLoaded) {
+    if (blackCp == null) {
+      return { b: 50, d: 0, w: 50, expB: 50, expW: 50 };
+    }
+    if (blackCp >= MATE_THRESHOLD) {
+      return { b: 100, d: 0, w: 0, expB: 100, expW: 0 };
+    }
+    if (blackCp <= -MATE_THRESHOLD) {
+      return { b: 0, d: 0, w: 100, expB: 0, expW: 100 };
+    }
+    if (!useCalibrated) {
+      const b = cpToLegacyWinPct(blackCp);
+      const w = 100 - b;
+      return { b, d: 0, w, expB: b, expW: w };
+    }
+    const model = WDL_MODELS[normalizeRule(rule)] || WDL_MODELS.freestyle;
+    const clampedPly = Math.min(model.plyHi, Math.max(model.plyLo, Math.max(0, Number(ply) || 0)));
+    const m = clampedPly / model.plyDiv;
+    const aB = Math.max(20, evalPoly2(model.asym ? model.aBlack : model.a, m));
+    const bB = Math.max(model.bMin, evalPoly2(model.asym ? model.bBlack : model.b, m));
+    const aW = Math.max(20, evalPoly2(model.asym ? model.aWhite : model.a, m));
+    const bW = Math.max(model.bMin, evalPoly2(model.asym ? model.bWhite : model.b, m));
+    let pB = wdlSigmoid((blackCp - aB) / bB);
+    let pW = wdlSigmoid((-blackCp - aW) / bW);
+    const s = pB + pW;
+    if (s > 1) {
+      pB /= s;
+      pW /= s;
+    }
+    const pD = Math.max(0, 1 - pB - pW);
+    return {
+      b: pB * 100,
+      d: pD * 100,
+      w: pW * 100,
+      expB: (pB + 0.5 * pD) * 100,
+      expW: (pW + 0.5 * pD) * 100,
+    };
+  }
+
+  // Computes side-to-move WDL percentages from side-to-move cp.
+  function computeStmWdl(stmCp, stmIsBlack, ply = state.ply, rule = state.rule, useCalibrated = state.nnueLoaded) {
+    const blackCp = stmCp == null ? null : stmIsBlack ? stmCp : -stmCp;
+    const r = computeWdlFromBlackCp(blackCp, ply, rule, useCalibrated);
+    return {
+      win: stmIsBlack ? r.b : r.w,
+      draw: r.d,
+      loss: stmIsBlack ? r.w : r.b,
+      exp: stmIsBlack ? r.expB : r.expW,
+      b: r.b,
+      d: r.d,
+      w: r.w,
+    };
+  }
+
+  // Largest-remainder quantization so displayed percentages strictly sum to 100.0% (scale=10) or 100% (scale=1).
+  function quantizeWdlTriplet(a, b, c, totalUnits = 1000) {
+    const raw = [Math.max(0, a), Math.max(0, b), Math.max(0, c)];
+    const sum = raw[0] + raw[1] + raw[2];
+    if (sum <= 0) {
+      const half = Math.floor(totalUnits / 2);
+      return [half, 0, totalUnits - half];
+    }
+    const scaled = raw.map((v) => (v * totalUnits) / sum);
+    const fl = scaled.map(Math.floor);
+    const rem = totalUnits - (fl[0] + fl[1] + fl[2]);
+    const order = [0, 1, 2].sort((i, j) => scaled[j] - fl[j] - (scaled[i] - fl[i]));
+    for (let k = 0; k < rem; k++) fl[order[k]] += 1;
+    return fl;
+  }
+
+  function formatWdlBrief(score, stmWdl, useCalibrated = true) {
+    if (score == null || !stmWdl) return "";
+    if (score >= MATE_THRESHOLD) return "100%";
+    if (score <= -MATE_THRESHOLD) return "0.0%";
+    if (!useCalibrated) return `${stmWdl.win.toFixed(1)}%`;
+    const [wInt, dInt] = quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 100);
+    if (dInt >= 1) return `胜${wInt}% 和${dInt}%`;
+    return `胜${stmWdl.win.toFixed(1)}%`;
+  }
+
+  function formatWdlTooltip(score, stmWdl, useCalibrated = true) {
+    if (score == null || !stmWdl) return "";
+    if (score >= MATE_THRESHOLD) return "必胜";
+    if (score <= -MATE_THRESHOLD) return "必败";
+    if (!useCalibrated) return `胜率 ${stmWdl.win.toFixed(1)}%`;
+    const [w10, d10, l10] = quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 1000);
+    return `胜 ${(w10 / 10).toFixed(1)}% · 和 ${(d10 / 10).toFixed(1)}% · 负 ${(l10 / 10).toFixed(1)}%`;
+  }
+
+  function formatScoreShort(cp, winMode = false, stmWdl = null) {
     if (cp == null) return "—";
     if (cp >= MATE_THRESHOLD) {
       const m = Math.max(1, VALUE_MATE - cp);
@@ -236,7 +372,12 @@
       const m = Math.max(1, VALUE_MATE + cp);
       return `L${m}`;
     }
-    if (winMode) return `${Math.round(cpToWinPct(cp))}%`;
+    if (winMode) {
+      const pct = stmWdl
+        ? quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 100)[0]
+        : Math.round(cpToLegacyWinPct(cp));
+      return `${pct}%`;
+    }
     return `${cp > 0 ? "+" : ""}${cp}`;
   }
 
@@ -530,7 +671,7 @@
     // Live analysis output for current seq
     seq: 0,
     searchStmIsBlack: true, // side-to-move captured when current search seq started
-    lastAiEval: null,       // { blackCp, dPct } held across 120ms inter-move gap in ai-vs-ai
+    lastAiEval: null,       // { blackCp, ply, rule, nnueLoaded } held across 120ms inter-move gap in ai-vs-ai
     pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack }
     hoverPvMove: null,     // temporary hover preview ("x,y") on pointer devices
     pinnedPvMove: null,    // click-toggled PV continuation preview ("x,y") on board
@@ -992,7 +1133,24 @@
         }
       }
       const stmIsBlack = typeof msgStmIsBlack === "boolean" ? msgStmIsBlack : state.searchStmIsBlack;
-      state.pvMap.set(multipv, { rank: multipv, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack });
+      const evalPly = state.ply;
+      const evalRule = state.rule;
+      const evalNnue = state.nnueLoaded;
+      state.pvMap.set(multipv, {
+        rank: multipv,
+        depth,
+        seldepth,
+        score,
+        bound,
+        nodes,
+        nps,
+        time,
+        pv,
+        stmIsBlack,
+        ply: evalPly,
+        rule: evalRule,
+        nnueLoaded: evalNnue,
+      });
       if (multipv === 1) {
         for (const r of state.pvMap.keys()) {
           if (r > state.multiPV) state.pvMap.delete(r);
@@ -1000,11 +1158,7 @@
         const blackCp = stmIsBlack ? score : -score;
         state.scoresByKey.set(movesKey(currentMoves()), blackCp);
         if (state.mode === "ai-vs-ai") {
-          const dPct =
-            state.evalInfo && Math.abs(score) < MATE_THRESHOLD && state.evalInfo.d > 0
-              ? Math.min(35, state.evalInfo.d / 10)
-              : 0;
-          state.lastAiEval = { blackCp, dPct };
+          state.lastAiEval = { blackCp, ply: evalPly, rule: evalRule, nnueLoaded: evalNnue };
         }
       }
     }
@@ -2404,9 +2558,19 @@
           canvas.style.cursor = "not-allowed";
         } else {
           const hCand = candMap.get(hk);
-          hoverTitle = hCand
-            ? `${label} · 候选 #${hCand.rank} · 评分 ${hCand.score} (${cpToWinPct(hCand.score).toFixed(1)}%)`
-            : label;
+          if (hCand) {
+            const hUseCal = hCand.nnueLoaded ?? state.nnueLoaded;
+            const hWdl = computeStmWdl(
+              hCand.score,
+              hCand.stmIsBlack ?? isBlackTurn(),
+              hCand.ply ?? state.ply,
+              hCand.rule ?? state.rule,
+              hUseCal
+            );
+            hoverTitle = `${label} · 候选 #${hCand.rank} · 评分 ${formatScoreShort(hCand.score, false)} (${formatWdlTooltip(hCand.score, hWdl, hUseCal)})`;
+          } else {
+            hoverTitle = label;
+          }
           canvas.style.cursor = canPlayNow ? "pointer" : "default";
           if (canPlayNow && !candMap.has(hk) && !ghostMap.has(hk)) {
             const cx = cxOf(hx);
@@ -2435,8 +2599,23 @@
           const cx = cxOf(x);
           const cy = cyOf(y);
           const tier = tierClass(cand.score, bestScore);
-          const valTxt = formatScoreShort(cand.score, state.showWinMode);
-          const subTxt = state.showWinMode ? formatScoreShort(cand.score, false) : `#${cand.rank}`;
+          const candUseCal = cand.nnueLoaded ?? state.nnueLoaded;
+          const candWdl = state.showWinMode
+            ? computeStmWdl(
+                cand.score,
+                cand.stmIsBlack ?? isBlackTurn(),
+                cand.ply ?? state.ply,
+                cand.rule ?? state.rule,
+                candUseCal
+              )
+            : null;
+          const valTxt = formatScoreShort(cand.score, state.showWinMode, candWdl);
+          let subTxt = `#${cand.rank}`;
+          if (state.showWinMode) {
+            const isMate = Math.abs(cand.score) >= MATE_THRESHOLD;
+            const [, candDrawInt] = candWdl ? quantizeWdlTriplet(candWdl.win, candWdl.draw, candWdl.loss, 100) : [0, 0];
+            subTxt = !isMate && candUseCal && candDrawInt >= 1 ? `和${candDrawInt}` : formatScoreShort(cand.score, false);
+          }
 
           ctx.save();
           ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
@@ -2640,45 +2819,65 @@
     if (!showEval) {
       $("wdl-black").textContent = "—";
       $("wdl-white").textContent = "—";
+      const drawEl = $("wdl-draw");
+      if (drawEl) {
+        drawEl.textContent = "和 —";
+        drawEl.classList.add("hidden");
+      }
+      const barEl = $("wdl-bar");
+      if (barEl) barEl.title = "黑胜 / 和棋 / 白胜 概率估计";
       const scoreEl = $("eval-score");
       scoreEl.textContent = "—";
       scoreEl.className = "eval-score";
       return;
     }
 
-    let bPct = 50;
-    let dPct = 0;
-    let wPct = 50;
+    let b10 = 500;
+    let d10 = 0;
+    let w10 = 500;
     let blackCp = null;
+    let evalPly = state.ply;
+    let evalRule = state.rule;
+    let evalUseCal = state.nnueLoaded;
 
     if (hasSearchScore) {
       const stmIsBlack = pv1.stmIsBlack ?? isBlackTurn();
       blackCp = stmIsBlack ? pv1.score : -pv1.score;
-      const bWinRaw = cpToWinPct(blackCp);
-      if (state.evalInfo && Math.abs(pv1.score) < MATE_THRESHOLD && state.evalInfo.d > 0) {
-        // Blend static draw estimate with search score smoothly.
-        dPct = Math.min(35, state.evalInfo.d / 10);
-        const rem = 100 - dPct;
-        bPct = bWinRaw * (rem / 100);
-        wPct = Math.max(0, rem - bPct);
-      } else {
-        bPct = bWinRaw;
-        wPct = 100 - bPct;
-      }
+      evalPly = pv1.ply ?? state.ply;
+      evalRule = pv1.rule ?? state.rule;
+      evalUseCal = pv1.nnueLoaded ?? state.nnueLoaded;
     } else if (fallbackEval) {
       blackCp = fallbackEval.blackCp;
-      dPct = fallbackEval.dPct || 0;
-      const bWinRaw = cpToWinPct(blackCp);
-      const rem = 100 - dPct;
-      bPct = bWinRaw * (rem / 100);
-      wPct = Math.max(0, rem - bPct);
+      evalPly = fallbackEval.ply ?? state.ply;
+      evalRule = fallbackEval.rule ?? state.rule;
+      evalUseCal = fallbackEval.nnueLoaded ?? state.nnueLoaded;
     }
 
-    $("bar-b").style.width = `${bPct.toFixed(1)}%`;
-    $("bar-d").style.width = `${dPct.toFixed(1)}%`;
-    $("bar-w").style.width = `${wPct.toFixed(1)}%`;
-    $("wdl-black").textContent = hasEval ? `${(bPct + dPct / 2).toFixed(1)}%` : "—";
-    $("wdl-white").textContent = hasEval ? `${(wPct + dPct / 2).toFixed(1)}%` : "—";
+    if (hasEval && blackCp != null) {
+      const wdl = computeWdlFromBlackCp(blackCp, evalPly, evalRule, evalUseCal);
+      [b10, d10, w10] = quantizeWdlTriplet(wdl.b, wdl.d, wdl.w, 1000);
+    }
+
+    const bStr = (b10 / 10).toFixed(1);
+    const dStr = (d10 / 10).toFixed(1);
+    const wStr = (w10 / 10).toFixed(1);
+    $("bar-b").style.width = `${bStr}%`;
+    $("bar-d").style.width = `${dStr}%`;
+    $("bar-w").style.width = `${wStr}%`;
+    $("wdl-black").textContent = hasEval ? `${bStr}%` : "—";
+    $("wdl-white").textContent = hasEval ? `${wStr}%` : "—";
+    const drawEl = $("wdl-draw");
+    if (drawEl) {
+      const showDraw = hasEval && d10 >= 5;
+      drawEl.textContent = showDraw ? `和 ${dStr}%` : "和 —";
+      drawEl.classList.toggle("hidden", !showDraw);
+    }
+    const barEl = $("wdl-bar");
+    if (barEl) {
+      barEl.title = hasEval
+        ? `黑胜 ${bStr}% · 和棋 ${dStr}% · 白胜 ${wStr}%`
+        : "黑胜 / 和棋 / 白胜 概率估计";
+    }
 
     const scoreEl = $("eval-score");
     scoreEl.textContent = blackCp == null ? "—" : formatScoreLong(blackCp, true);
@@ -2693,7 +2892,7 @@
     tr.innerHTML =
       '<td><span class="pv-rank"></span></td>' +
       "<td><b></b></td>" +
-      "<td><b></b> <small></small></td>" +
+      '<td class="pv-score-cell"><b></b><small class="pv-wdl"></small></td>' +
       '<td class="mono"></td>' +
       '<td class="pv-line"><div class="pv-line-text"></div></td>';
     return tr;
@@ -2723,13 +2922,21 @@
     const tier = tierClass(row.score, bestScore);
     const moveTxt = fmtCoord(row.pv[0][0], row.pv[0][1]);
     const boundTag = row.bound === "lowerbound" ? " ≥" : row.bound === "upperbound" ? " ≤" : "";
-    const winPct = cpToWinPct(row.score).toFixed(1);
+    const rowUseCal = row.nnueLoaded ?? state.nnueLoaded;
+    const rowWdl = computeStmWdl(
+      row.score,
+      row.stmIsBlack ?? isBlackTurn(),
+      row.ply ?? state.ply,
+      row.rule ?? state.rule,
+      rowUseCal
+    );
+    const wdlText = formatWdlTooltip(row.score, rowWdl, rowUseCal);
     const fullSeq = row.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
     el.innerHTML =
       `<div class="pv-detail-head">` +
       `<span class="pv-rank ${tier}">#${row.rank}</span>` +
       `<span>${esc(moveTxt)}</span>` +
-      `<span class="pv-detail-meta">${esc(formatScoreShort(row.score, false))}${boundTag} (${winPct}%) · 共 ${row.pv.length} 手</span>` +
+      `<span class="pv-detail-meta">${esc(formatScoreShort(row.score, false))}${boundTag} (${esc(wdlText)}) · 共 ${row.pv.length} 手</span>` +
       `</div>` +
       `<div class="pv-detail-seq">${esc(fullSeq)}</div>`;
     el.classList.remove("hidden");
@@ -2783,7 +2990,14 @@
       const first = r.pv[0];
       const moveKey = first ? `${first[0]},${first[1]}` : "";
       const moveTxt = first ? fmtCoord(first[0], first[1]) : "—";
-      const winPct = cpToWinPct(r.score).toFixed(1);
+      const rowUseCal = r.nnueLoaded ?? state.nnueLoaded;
+      const rowWdl = computeStmWdl(
+        r.score,
+        r.stmIsBlack ?? isBlackTurn(),
+        r.ply ?? state.ply,
+        r.rule ?? state.rule,
+        rowUseCal
+      );
       const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
       const pvText = r.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
       const tier = tierClass(r.score, bestScore);
@@ -2800,7 +3014,8 @@
       cells[1].firstElementChild.textContent = moveTxt;
 
       cells[2].children[0].textContent = `${formatScoreShort(r.score, false)}${boundTag}`;
-      cells[2].children[1].textContent = `(${winPct}%)`;
+      cells[2].children[1].textContent = formatWdlBrief(r.score, rowWdl, rowUseCal);
+      cells[2].title = formatWdlTooltip(r.score, rowWdl, rowUseCal);
 
       cells[3].textContent = r.depth != null ? String(r.depth) : "—";
 
