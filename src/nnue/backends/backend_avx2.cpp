@@ -35,6 +35,14 @@ namespace {
 #define NNUE_FORCE_INLINE __forceinline
 #endif
 
+#if defined(__clang__)
+#define NNUE_UNROLL _Pragma("clang loop unroll(full)")
+#elif defined(__GNUC__)
+#define NNUE_UNROLL _Pragma("GCC unroll 16")
+#else
+#define NNUE_UNROLL
+#endif
+
 #if defined(USE_VNNI)
 constexpr bool HasVnni = true;
 #else
@@ -64,6 +72,9 @@ struct AccOp {
 	}
 	static NNUE_FORCE_INLINE __m256i toI32(R v) {
 		return reinterpret_cast<__m256i>(v);
+	}
+	static NNUE_FORCE_INLINE void addI32(R& acc, __m256i v) {
+		acc += reinterpret_cast<R>(v);
 	}
 	static NNUE_FORCE_INLINE void dot4_u7i8(R& acc, __m256i a, __m256i b) {
 #if defined(USE_VNNI)
@@ -109,6 +120,9 @@ struct AccOp {
 	}
 	static NNUE_FORCE_INLINE __m256i toI32(R v) {
 		return v;
+	}
+	static NNUE_FORCE_INLINE void addI32(R& acc, __m256i v) {
+		acc = _mm256_add_epi32(acc, v);
 	}
 	static NNUE_FORCE_INLINE void dot4_u7i8(R& acc, __m256i a, __m256i b) {
 #if defined(USE_VNNI)
@@ -221,6 +235,56 @@ template <int OutSize, int InSize, int ChunkSize> void transposeChunks(int8_t we
 	std::memcpy(weight, scrambled, sizeof(scrambled));
 }
 
+template <int OutSize, int InSize, int TileOut, int ChunkSize> void transposeTiles(int8_t weight[OutSize * InSize]) {
+	static_assert(OutSize % TileOut == 0 && InSize % ChunkSize == 0);
+	int8_t scrambled[OutSize * InSize];
+	constexpr int NumTiles = OutSize / TileOut;
+	constexpr int NumChunks = InSize / ChunkSize;
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		for (int chunk = 0; chunk < NumChunks; ++chunk) {
+			for (int to = 0; to < TileOut; ++to) {
+				const int o = tile * TileOut + to;
+				const int dst = ((tile * NumChunks + chunk) * TileOut + to) * ChunkSize;
+				const int src = o * InSize + chunk * ChunkSize;
+				std::memcpy(scrambled + dst, weight + src, ChunkSize);
+			}
+		}
+	}
+	std::memcpy(weight, scrambled, sizeof(scrambled));
+}
+
+// Reorder policy L2 [528][64] into 8 full tiles of 64 outputs (8 YMMs) + 1 tail tile of 16 outputs (2 YMMs).
+template <int InSize>
+void transposePolicyL2Tiles(int8_t weight[(PolicyPWConvDim * PolicyDim + PolicyPWConvDim) * InSize]) {
+	constexpr int OutSize = PolicyPWConvDim * PolicyDim + PolicyPWConvDim; // 528
+	constexpr int MainOut = PolicyPWConvDim * PolicyDim;				   // 512 = 8 * 64
+	constexpr int TailOut = PolicyPWConvDim;							   // 16
+	constexpr int TileOut = 64;
+	constexpr int ChunkSize = 4;
+	constexpr int NumChunks = InSize / ChunkSize;
+	int8_t scrambled[OutSize * InSize];
+	for (int tile = 0; tile < MainOut / TileOut; ++tile) {
+		for (int chunk = 0; chunk < NumChunks; ++chunk) {
+			for (int to = 0; to < TileOut; ++to) {
+				const int o = tile * TileOut + to;
+				const int dst = ((tile * NumChunks + chunk) * TileOut + to) * ChunkSize;
+				const int src = o * InSize + chunk * ChunkSize;
+				std::memcpy(scrambled + dst, weight + src, ChunkSize);
+			}
+		}
+	}
+	constexpr int TailBase = MainOut * InSize;
+	for (int chunk = 0; chunk < NumChunks; ++chunk) {
+		for (int to = 0; to < TailOut; ++to) {
+			const int o = MainOut + to;
+			const int dst = TailBase + (chunk * TailOut + to) * ChunkSize;
+			const int src = o * InSize + chunk * ChunkSize;
+			std::memcpy(scrambled + dst, weight + src, ChunkSize);
+		}
+	}
+	std::memcpy(weight, scrambled, sizeof(scrambled));
+}
+
 template <int DynOut, int DynIn, int ChunkSize, int HyperIn>
 void transposeDynamicWeightRows(int8_t* weight, int32_t* bias) {
 	using Row = std::array<int8_t, HyperIn>;
@@ -241,14 +305,17 @@ void transposeDynamicWeightRows(int8_t* weight, int32_t* bias) {
 	}
 }
 
+constexpr bool UsePrebiased64 = !HasVnni;
+
 template <int OutSize, int InSize>
 void foldSignedPrebias(const int8_t weight[OutSize * InSize], int32_t bias[OutSize]) {
-	if constexpr (UsePrebiasedSigned) {
+	if constexpr (UsePrebiasedSigned || UsePrebiased64) {
+		constexpr uint32_t Shift = UsePrebiasedSigned ? 128u : 64u;
 		for (int o = 0; o < OutSize; ++o) {
 			uint32_t rowSum = 0;
 			for (int k = 0; k < InSize; ++k)
 				rowSum += static_cast<uint32_t>(static_cast<int32_t>(weight[o * InSize + k]));
-			bias[o] = static_cast<int32_t>(static_cast<uint32_t>(bias[o]) - rowSum * 128u);
+			bias[o] = static_cast<int32_t>(static_cast<uint32_t>(bias[o]) - rowSum * Shift);
 		}
 	}
 }
@@ -275,127 +342,144 @@ NNUE_FORCE_INLINE void creluI32ToI8NoPerm(int8_t out[Size], const int32_t in[Siz
 	}
 }
 
-template <int OutSize>
-NNUE_FORCE_INLINE void dot2U7I8NoPerm(int8_t out[OutSize], const int8_t u7[OutSize * 2], const int8_t i8[OutSize * 2]) {
-	static_assert(OutSize % 32 == 0);
-	for (int i = 0; i < OutSize; i += 32) {
-		__m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(u7 + 2 * i + 0));
-		__m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(u7 + 2 * i + 32));
-		__m256i b0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(i8 + 2 * i + 0));
-		__m256i b1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(i8 + 2 * i + 32));
-		__m256i d0 = _mm256_srai_epi16(_mm256_maddubs_epi16(a0, b0), 7);
-		__m256i d1 = _mm256_srai_epi16(_mm256_maddubs_epi16(a1, b1), 7);
-		_mm256_store_si256(reinterpret_cast<__m256i*>(out + i), _mm256_packs_epi16(d0, d1));
-	}
+NNUE_FORCE_INLINE __m256i pack4I32ToI8NoPerm(__m256i v0, __m256i v1, __m256i v2, __m256i v3, bool doRelu) {
+	__m256i p01 = _mm256_srai_epi16(_mm256_packs_epi32(v0, v1), 7);
+	__m256i p23 = _mm256_srai_epi16(_mm256_packs_epi32(v2, v3), 7);
+	__m256i res = _mm256_packs_epi16(p01, p23);
+	if (doRelu)
+		res = _mm256_max_epi8(res, _mm256_setzero_si256());
+	return res;
 }
 
-template <int OutSize, int InSize, bool SignedInput>
-void linearI8(int32_t out[OutSize], const int8_t in[InSize], const int8_t weight[OutSize * InSize],
-			  const int32_t bias[OutSize]) {
-	static_assert(OutSize % 8 == 0 && InSize % 4 == 0);
-	constexpr int NumChunks = InSize / 4;
-	constexpr int OutBatches = OutSize / 8;
-	constexpr int MaxAccRegs = 8;
-	[[maybe_unused]] const __m256i signFlip = _mm256_set1_epi8(static_cast<char>(0x80));
+#if !defined(USE_VNNI)
+NNUE_FORCE_INLINE int checkM2M4Safe64(const int8_t* in) {
+	const __m256i ones = _mm256_set1_epi8(1);
+	const __m256i maskHi = _mm256_set1_epi16(static_cast<short>(0xff00));
+	const __m256i s0 = _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(in + 0)), ones);
+	const __m256i s1 = _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(in + 32)), ones);
+	const __m256i p0 = _mm256_add_epi16(s0, _mm256_srli_epi64(s0, 32));
+	const __m256i p1 = _mm256_add_epi16(s1, _mm256_srli_epi64(s1, 32));
+	if (!_mm256_testz_si256(_mm256_or_si256(p0, p1), maskHi))
+		return 0;
+	const __m256i q0 = _mm256_add_epi16(p0, _mm256_srli_si256(p0, 8));
+	const __m256i q1 = _mm256_add_epi16(p1, _mm256_srli_si256(p1, 8));
+	return _mm256_testz_si256(_mm256_or_si256(q0, q1), maskHi) ? 2 : 1;
+}
 
-	auto runTile = [&](int j0, auto tileTag) {
-		constexpr int TileN = decltype(tileTag)::value;
-		AccOp::R acc[TileN];
-		for (int t = 0; t < TileN; ++t)
-			acc[t] = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(bias + (j0 + t) * 8)));
-
-		for (int i = 0; i < NumChunks; ++i) {
-			int32_t packed;
-			std::memcpy(&packed, in + i * 4, sizeof(packed));
-			__m256i in0 = _mm256_set1_epi32(packed);
-			if constexpr (SignedInput && UsePrebiasedSigned)
-				in0 = _mm256_xor_si256(in0, signFlip);
-			const int8_t* wBase = weight + i * OutSize * 4;
-			for (int t = 0; t < TileN; ++t) {
-				const __m256i wt = _mm256_load_si256(reinterpret_cast<const __m256i*>(wBase + (j0 + t) * 32));
-				if constexpr (SignedInput && !UsePrebiasedSigned)
-					AccOp::dot4_i8i8(acc[t], in0, wt);
-				else
-					AccOp::dot4_u7i8(acc[t], in0, wt);
-			}
-		}
-
-		for (int t = 0; t < TileN; ++t)
-			_mm256_store_si256(reinterpret_cast<__m256i*>(out + (j0 + t) * 8), AccOp::toI32(acc[t]));
+NNUE_FORCE_INLINE bool isM2Safe4x64(const int8_t* in0, const int8_t* in1, const int8_t* in2, const int8_t* in3) {
+	const __m256i ones = _mm256_set1_epi8(1);
+	const __m256i maskHi = _mm256_set1_epi16(static_cast<short>(0xff00));
+	auto pairOr = [&](const int8_t* p) {
+		const __m256i s0 = _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(p + 0)), ones);
+		const __m256i s1 = _mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(p + 32)), ones);
+		return _mm256_or_si256(_mm256_add_epi16(s0, _mm256_srli_epi64(s0, 32)),
+							   _mm256_add_epi16(s1, _mm256_srli_epi64(s1, 32)));
 	};
+	const __m256i orAll =
+		_mm256_or_si256(_mm256_or_si256(pairOr(in0), pairOr(in1)), _mm256_or_si256(pairOr(in2), pairOr(in3)));
+	return _mm256_testz_si256(orAll, maskHi) != 0;
+}
 
-	if constexpr (OutBatches <= MaxAccRegs) {
-		runTile(0, std::integral_constant<int, OutBatches>{});
-	} else {
-		constexpr int FullTiles = OutBatches / MaxAccRegs;
-		constexpr int Tail = OutBatches % MaxAccRegs;
-		for (int tile = 0; tile < FullTiles; ++tile)
-			runTile(tile * MaxAccRegs, std::integral_constant<int, MaxAccRegs>{});
-		if constexpr (Tail > 0)
-			runTile(FullTiles * MaxAccRegs, std::integral_constant<int, Tail>{});
+NNUE_FORCE_INLINE void accum64Block_M4(AccOp::R acc[8], const int8_t* in, const int8_t* wp) {
+	const __m256i one16 = _mm256_set1_epi16(1);
+	for (int i = 0; i < 4; ++i) {
+		int32_t p0, p1, p2, p3;
+		std::memcpy(&p0, in + i * 16 + 0, 4);
+		std::memcpy(&p1, in + i * 16 + 4, 4);
+		std::memcpy(&p2, in + i * 16 + 8, 4);
+		std::memcpy(&p3, in + i * 16 + 12, 4);
+		const __m256i v0 = _mm256_set1_epi32(p0), v1 = _mm256_set1_epi32(p1);
+		const __m256i v2 = _mm256_set1_epi32(p2), v3 = _mm256_set1_epi32(p3);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t) {
+			__m256i s = _mm256_add_epi16(
+				_mm256_maddubs_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0 + t * 32))),
+				_mm256_maddubs_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 256 + t * 32))));
+			s = _mm256_add_epi16(
+				s, _mm256_maddubs_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 512 + t * 32))));
+			s = _mm256_add_epi16(
+				s, _mm256_maddubs_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 768 + t * 32))));
+			AccOp::addI32(acc[t], _mm256_madd_epi16(s, one16));
+		}
+		wp += 1024;
 	}
 }
 
-template <int BatchN, int OutSize, int InSize, bool SignedInput>
-void linearI8Batch(int32_t* const (&outputs)[BatchN], const int8_t* const (&inputs)[BatchN],
-				   const int8_t weight[OutSize * InSize], const int32_t bias[OutSize]) {
-	static_assert(OutSize % 8 == 0 && InSize % 4 == 0);
+NNUE_FORCE_INLINE void accum64Block_M2(AccOp::R acc[8], const int8_t* in, const int8_t* wp) {
+	const __m256i one16 = _mm256_set1_epi16(1);
+	for (int i = 0; i < 8; ++i) {
+		int32_t pa, pb;
+		std::memcpy(&pa, in + i * 8 + 0, 4);
+		std::memcpy(&pb, in + i * 8 + 4, 4);
+		const __m256i va = _mm256_set1_epi32(pa), vb = _mm256_set1_epi32(pb);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t) {
+			const __m256i s = _mm256_add_epi16(
+				_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0 + t * 32))),
+				_mm256_maddubs_epi16(vb, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 256 + t * 32))));
+			AccOp::addI32(acc[t], _mm256_madd_epi16(s, one16));
+		}
+		wp += 512;
+	}
+}
+
+NNUE_FORCE_INLINE void accum64Block_M1(AccOp::R acc[8], const int8_t* in, const int8_t* wp) {
+	for (int i = 0; i < 16; ++i) {
+		int32_t packed;
+		std::memcpy(&packed, in + i * 4, 4);
+		const __m256i in0 = _mm256_set1_epi32(packed);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			AccOp::dot4_u7i8(acc[t], in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + t * 32)));
+		wp += 256;
+	}
+}
+#endif
+
+template <int InSize, int Shift, bool NoReLU>
+NNUE_FORCE_INLINE void linearI8Crelu64(int8_t out[64], const int8_t in[InSize], const int8_t weight[64 * InSize],
+									   const int32_t bias[64]) {
+	static_assert(InSize % 64 == 0 && Shift == 7);
+	AccOp::R acc[8];
+	NNUE_UNROLL
+	for (int t = 0; t < 8; ++t)
+		acc[t] = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(bias + t * 8)));
+
+#if !defined(USE_VNNI)
+	for (int blk = 0; blk < InSize; blk += 64) {
+		const int8_t* inBlk = in + blk;
+		const int8_t* wp = weight + blk * 64;
+		const int mode = checkM2M4Safe64(inBlk);
+		if (mode == 2) {
+			accum64Block_M4(acc, inBlk, wp);
+		} else if (mode == 1) {
+			accum64Block_M2(acc, inBlk, wp);
+		} else {
+			accum64Block_M1(acc, inBlk, wp);
+		}
+	}
+#else
 	constexpr int NumChunks = InSize / 4;
-	constexpr int OutBatches = OutSize / 8;
-	constexpr int MaxAccRegs = 8;
-	constexpr int TileJ = (MaxAccRegs / BatchN) > 0 ? (MaxAccRegs / BatchN) : 1;
-	[[maybe_unused]] const __m256i signFlip = _mm256_set1_epi8(static_cast<char>(0x80));
-
-	auto runTile = [&](int j0, auto tileTag) {
-		constexpr int TileN = decltype(tileTag)::value;
-		AccOp::R acc[BatchN][TileN];
-		for (int t = 0; t < TileN; ++t) {
-			const AccOp::R b0 =
-				AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(bias + (j0 + t) * 8)));
-			for (int k = 0; k < BatchN; ++k)
-				acc[k][t] = b0;
-		}
-
-		for (int i = 0; i < NumChunks; ++i) {
-			__m256i inVec[BatchN];
-			for (int k = 0; k < BatchN; ++k) {
-				int32_t packed;
-				std::memcpy(&packed, inputs[k] + i * 4, sizeof(packed));
-				__m256i v = _mm256_set1_epi32(packed);
-				if constexpr (SignedInput && UsePrebiasedSigned)
-					v = _mm256_xor_si256(v, signFlip);
-				inVec[k] = v;
-			}
-			const int8_t* wBase = weight + i * OutSize * 4;
-			for (int t = 0; t < TileN; ++t) {
-				const __m256i wj = _mm256_load_si256(reinterpret_cast<const __m256i*>(wBase + (j0 + t) * 32));
-				for (int k = 0; k < BatchN; ++k) {
-					if constexpr (SignedInput && !UsePrebiasedSigned)
-						AccOp::dot4_i8i8(acc[k][t], inVec[k], wj);
-					else
-						AccOp::dot4_u7i8(acc[k][t], inVec[k], wj);
-				}
-			}
-		}
-
-		for (int k = 0; k < BatchN; ++k)
-			for (int t = 0; t < TileN; ++t)
-				_mm256_store_si256(reinterpret_cast<__m256i*>(outputs[k] + (j0 + t) * 8), AccOp::toI32(acc[k][t]));
-	};
-
-	if constexpr (OutBatches <= TileJ) {
-		runTile(0, std::integral_constant<int, OutBatches>{});
-	} else {
-		constexpr int FullTiles = OutBatches / TileJ;
-		constexpr int Tail = OutBatches % TileJ;
-		for (int tile = 0; tile < FullTiles; ++tile)
-			runTile(tile * TileJ, std::integral_constant<int, TileJ>{});
-		if constexpr (Tail > 0)
-			runTile(FullTiles * TileJ, std::integral_constant<int, Tail>{});
+	const int8_t* wp = weight;
+	for (int i = 0; i < NumChunks; ++i) {
+		int32_t packed;
+		std::memcpy(&packed, in + i * 4, 4);
+		const __m256i in0 = _mm256_set1_epi32(packed);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			AccOp::dot4_u7i8(acc[t], in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + t * 32)));
+		wp += 256;
 	}
+#endif
+
+	_mm256_store_si256(reinterpret_cast<__m256i*>(out + 0),
+					   pack4I32ToI8NoPerm(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]), AccOp::toI32(acc[2]),
+										  AccOp::toI32(acc[3]), !NoReLU));
+	_mm256_store_si256(reinterpret_cast<__m256i*>(out + 32),
+					   pack4I32ToI8NoPerm(AccOp::toI32(acc[4]), AccOp::toI32(acc[5]), AccOp::toI32(acc[6]),
+										  AccOp::toI32(acc[7]), !NoReLU));
 }
 
-// 4-output final value layer (value_l3: OutSize=4, InSize=64, unsigned u7 inputs, row-major weights).
 inline void linearI8Out4(int32_t out[4], const int8_t in[ValueDim], const int8_t weight[4 * ValueDim],
 						 const int32_t bias[4]) {
 	AccOp::R s0 = AccOp::fromI32(_mm256_setzero_si256());
@@ -415,92 +499,409 @@ inline void linearI8Out4(int32_t out[4], const int8_t in[ValueDim], const int8_t
 	_mm_store_si128(reinterpret_cast<__m128i*>(out), res);
 }
 
-template <int OutSize, int InSize>
-void starBlock(int8_t out[OutSize], const int8_t in[InSize], const StarBlockWeight<OutSize, InSize>& w) {
-	alignas(32) int32_t upi32[OutSize * 2];
-	alignas(32) int8_t up1[OutSize * 2];
-	alignas(32) int8_t up2[OutSize * 2];
-
-	linearI8<OutSize * 2, InSize, false>(upi32, in, w.value_corner_up1.weight, w.value_corner_up1.bias);
-	creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1, upi32);
-
-	linearI8<OutSize * 2, InSize, false>(upi32, in, w.value_corner_up2.weight, w.value_corner_up2.bias);
-	creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2, upi32);
-
-	alignas(32) int8_t dotsum[OutSize];
-	dot2U7I8NoPerm<OutSize>(dotsum, up1, up2);
-
-	alignas(32) int32_t downi32[OutSize];
-	linearI8<OutSize, OutSize, true>(downi32, dotsum, w.value_corner_down.weight, w.value_corner_down.bias);
-	creluI32ToI8NoPerm<OutSize, 7, false>(out, downi32);
+#if !defined(USE_VNNI)
+template <int ScaleVal>
+NNUE_FORCE_INLINE void applySparseCorr_1x64(AccOp::R acc[8], const int8_t cPos[64], const int8_t cNeg[64],
+											uint32_t chunkMask, const int8_t* weight) {
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i scaleV = _mm256_set1_epi16(ScaleVal);
+	__m256i corr[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+	while (chunkMask) {
+		const int ci = std::countr_zero(chunkMask);
+		chunkMask &= chunkMask - 1;
+		int32_t p32, n32;
+		std::memcpy(&p32, cPos + ci * 4, 4);
+		std::memcpy(&n32, cNeg + ci * 4, 4);
+		const __m256i vp = _mm256_set1_epi32(p32), vn = _mm256_set1_epi32(n32);
+		const int8_t* wp = weight + ci * 256;
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t) {
+			const __m256i wt = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + t * 32));
+			corr[t] =
+				_mm256_add_epi16(corr[t], _mm256_sub_epi16(_mm256_maddubs_epi16(vp, wt), _mm256_maddubs_epi16(vn, wt)));
+		}
+	}
+	NNUE_UNROLL
+	for (int t = 0; t < 8; ++t)
+		AccOp::addI32(acc[t], _mm256_madd_epi16(corr[t], scaleV));
 }
 
-template <int OutSize, int InSize>
-void starBlock4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int8_t* in0, const int8_t* in1,
-				const int8_t* in2, const int8_t* in3, const StarBlockWeight<OutSize, InSize>& w) {
-	if constexpr (HasVnni) {
-		alignas(32) int32_t upi32[4][OutSize * 2];
-		alignas(32) int8_t up1[4][OutSize * 2];
-		alignas(32) int8_t up2[4][OutSize * 2];
-		int32_t* const upOut[4] = {upi32[0], upi32[1], upi32[2], upi32[3]};
-		const int8_t* const inAll[4] = {in0, in1, in2, in3};
+template <int ScaleVal>
+NNUE_FORCE_INLINE void applySparseCorr_4x16(AccOp::R acc[4][2], const int8_t cPos[4][64], const int8_t cNeg[4][64],
+											const uint32_t chunkMask[4], const int8_t* wTile) {
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i scaleV = _mm256_set1_epi16(ScaleVal);
+	NNUE_UNROLL
+	for (int k = 0; k < 4; ++k) {
+		uint32_t m = chunkMask[k];
+		if (!m)
+			continue;
+		__m256i c0 = zero, c1 = zero;
+		while (m) {
+			const int ci = std::countr_zero(m);
+			m &= m - 1;
+			int32_t p32, n32;
+			std::memcpy(&p32, cPos[k] + ci * 4, 4);
+			std::memcpy(&n32, cNeg[k] + ci * 4, 4);
+			const __m256i vp = _mm256_set1_epi32(p32), vn = _mm256_set1_epi32(n32);
+			const int8_t* wp = wTile + ci * 64;
+			const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0));
+			const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32));
+			c0 = _mm256_add_epi16(c0, _mm256_sub_epi16(_mm256_maddubs_epi16(vp, w0), _mm256_maddubs_epi16(vn, w0)));
+			c1 = _mm256_add_epi16(c1, _mm256_sub_epi16(_mm256_maddubs_epi16(vp, w1), _mm256_maddubs_epi16(vn, w1)));
+		}
+		AccOp::addI32(acc[k][0], _mm256_madd_epi16(c0, scaleV));
+		AccOp::addI32(acc[k][1], _mm256_madd_epi16(c1, scaleV));
+	}
+}
 
-		linearI8Batch<4, OutSize * 2, InSize, false>(upOut, inAll, w.value_corner_up1.weight, w.value_corner_up1.bias);
-		for (int k = 0; k < 4; ++k)
-			creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1[k], upi32[k]);
+template <int InSize>
+NNUE_FORCE_INLINE void accumTile4x16_M2(AccOp::R acc[4][2], const int8_t* in0, const int8_t* in1, const int8_t* in2,
+										const int8_t* in3, const int8_t* wTile, const int32_t* biasTile) {
+	static_assert(InSize % 8 == 0);
+	constexpr int NumPairs = InSize / 8;
+	const __m256i one16 = _mm256_set1_epi16(1);
+	const AccOp::R b0 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(biasTile + 0)));
+	const AccOp::R b1 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(biasTile + 8)));
+	acc[0][0] = b0;
+	acc[0][1] = b1;
+	acc[1][0] = b0;
+	acc[1][1] = b1;
+	acc[2][0] = b0;
+	acc[2][1] = b1;
+	acc[3][0] = b0;
+	acc[3][1] = b1;
+	const int8_t* wp = wTile;
+	for (int i = 0; i < NumPairs; ++i) {
+		int32_t p0a, p1a, p2a, p3a, p0b, p1b, p2b, p3b;
+		std::memcpy(&p0a, in0 + i * 8 + 0, 4);
+		std::memcpy(&p0b, in0 + i * 8 + 4, 4);
+		std::memcpy(&p1a, in1 + i * 8 + 0, 4);
+		std::memcpy(&p1b, in1 + i * 8 + 4, 4);
+		std::memcpy(&p2a, in2 + i * 8 + 0, 4);
+		std::memcpy(&p2b, in2 + i * 8 + 4, 4);
+		std::memcpy(&p3a, in3 + i * 8 + 0, 4);
+		std::memcpy(&p3b, in3 + i * 8 + 4, 4);
+		const __m256i w0a = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0));
+		const __m256i w1a = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32));
+		const __m256i w0b = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 64));
+		const __m256i w1b = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 96));
+		wp += 128;
+		auto stepSample = [&](int k, int32_t pa, int32_t pb) {
+			const __m256i va = _mm256_set1_epi32(pa), vb = _mm256_set1_epi32(pb);
+			const __m256i s0 = _mm256_add_epi16(_mm256_maddubs_epi16(va, w0a), _mm256_maddubs_epi16(vb, w0b));
+			const __m256i s1 = _mm256_add_epi16(_mm256_maddubs_epi16(va, w1a), _mm256_maddubs_epi16(vb, w1b));
+			AccOp::addI32(acc[k][0], _mm256_madd_epi16(s0, one16));
+			AccOp::addI32(acc[k][1], _mm256_madd_epi16(s1, one16));
+		};
+		stepSample(0, p0a, p0b);
+		stepSample(1, p1a, p1b);
+		stepSample(2, p2a, p2b);
+		stepSample(3, p3a, p3b);
+	}
+}
+#endif
 
-		linearI8Batch<4, OutSize * 2, InSize, false>(upOut, inAll, w.value_corner_up2.weight, w.value_corner_up2.bias);
-		for (int k = 0; k < 4; ++k)
-			creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2[k], upi32[k]);
+void starBlockFused(int8_t out[ValueDim], const int8_t in[FeatureDim], const StarBlockWeight<ValueDim, FeatureDim>& w) {
+	constexpr int TileBytes64 = 64 * FeatureDim;
+	alignas(32) int8_t up1[128];
+	linearI8Crelu64<FeatureDim, 7, false>(up1 + 0, in, w.value_corner_up1.weight + 0 * TileBytes64,
+										  w.value_corner_up1.bias + 0);
+	linearI8Crelu64<FeatureDim, 7, false>(up1 + 64, in, w.value_corner_up1.weight + 1 * TileBytes64,
+										  w.value_corner_up1.bias + 64);
 
-		alignas(32) int8_t dotsum[4][OutSize];
-		for (int k = 0; k < 4; ++k)
-			dot2U7I8NoPerm<OutSize>(dotsum[k], up1[k], up2[k]);
+	alignas(32) int8_t dotsum[ValueDim];
+#if !defined(USE_VNNI)
+	alignas(32) int8_t cPos[ValueDim];
+	alignas(32) int8_t cNeg[ValueDim];
+	uint32_t chunkMask = 0;
+	const __m256i zero = _mm256_setzero_si256();
+	const __m256i bias64 = _mm256_set1_epi8(64);
+	const __m256i mask7f = _mm256_set1_epi8(0x7f);
+	const __m256i mask80 = _mm256_set1_epi8(static_cast<char>(0x80));
+	const __m256i one8 = _mm256_set1_epi8(1);
+#endif
+	[[maybe_unused]] const __m256i signFlip = _mm256_set1_epi8(static_cast<char>(0x80));
+	for (int half = 0; half < 2; ++half) {
+		alignas(32) int8_t u2[64];
+		linearI8Crelu64<FeatureDim, 7, true>(u2, in, w.value_corner_up2.weight + half * TileBytes64,
+											 w.value_corner_up2.bias + half * 64);
+		const __m256i d0 = _mm256_srai_epi16(
+			_mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(up1 + half * 64 + 0)),
+								 _mm256_load_si256(reinterpret_cast<const __m256i*>(u2 + 0))),
+			7);
+		const __m256i d1 = _mm256_srai_epi16(
+			_mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(up1 + half * 64 + 32)),
+								 _mm256_load_si256(reinterpret_cast<const __m256i*>(u2 + 32))),
+			7);
+		__m256i ds = _mm256_packs_epi16(d0, d1);
+		if constexpr (UsePrebiasedSigned) {
+			ds = _mm256_xor_si256(ds, signFlip);
+			_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum + half * 32), ds);
+		} else if constexpr (UsePrebiased64) {
+#if !defined(USE_VNNI)
+			const __m256i sh = _mm256_add_epi8(ds, bias64);
+			_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum + half * 32), _mm256_and_si256(sh, mask7f));
+			const __m256i bad = _mm256_and_si256(sh, mask80);
+			const uint32_t m8 =
+				static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(bad, zero)))) & 0xffu;
+			if (m8 != 0) [[unlikely]] {
+				chunkMask |= (m8 << (half * 8));
+				const __m256i bad1 = _mm256_and_si256(_mm256_srli_epi16(bad, 7), one8);
+				const __m256i dsNeg = _mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(ds, mask80), 7), one8);
+				const __m256i cn = _mm256_and_si256(bad1, dsNeg);
+				const __m256i cp = _mm256_andnot_si256(dsNeg, bad1);
+				_mm256_store_si256(reinterpret_cast<__m256i*>(cPos + half * 32), cp);
+				_mm256_store_si256(reinterpret_cast<__m256i*>(cNeg + half * 32), cn);
+			}
+#endif
+		} else {
+			_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum + half * 32), ds);
+		}
+	}
 
-		alignas(32) int32_t downi32[4][OutSize];
-		int32_t* const downOut[4] = {downi32[0], downi32[1], downi32[2], downi32[3]};
-		const int8_t* const downIn[4] = {dotsum[0], dotsum[1], dotsum[2], dotsum[3]};
-		linearI8Batch<4, OutSize, OutSize, true>(downOut, downIn, w.value_corner_down.weight, w.value_corner_down.bias);
-
-		creluI32ToI8NoPerm<OutSize, 7, false>(out0, downi32[0]);
-		creluI32ToI8NoPerm<OutSize, 7, false>(out1, downi32[1]);
-		creluI32ToI8NoPerm<OutSize, 7, false>(out2, downi32[2]);
-		creluI32ToI8NoPerm<OutSize, 7, false>(out3, downi32[3]);
+	if constexpr (UsePrebiasedSigned) {
+		linearI8Crelu64<ValueDim, 7, false>(out, dotsum, w.value_corner_down.weight, w.value_corner_down.bias);
+	} else if constexpr (HasVnniInt8) {
+		AccOp::R acc[8];
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			acc[t] =
+				AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(w.value_corner_down.bias + t * 8)));
+		const int8_t* wp = w.value_corner_down.weight;
+		for (int i = 0; i < ValueDim / 4; ++i) {
+			int32_t packed;
+			std::memcpy(&packed, dotsum + i * 4, 4);
+			const __m256i in0 = _mm256_set1_epi32(packed);
+			NNUE_UNROLL
+			for (int t = 0; t < 8; ++t)
+				AccOp::dot4_i8i8(acc[t], in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + t * 32)));
+			wp += 256;
+		}
+		_mm256_store_si256(reinterpret_cast<__m256i*>(out + 0),
+						   pack4I32ToI8NoPerm(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]), AccOp::toI32(acc[2]),
+											  AccOp::toI32(acc[3]), true));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(out + 32),
+						   pack4I32ToI8NoPerm(AccOp::toI32(acc[4]), AccOp::toI32(acc[5]), AccOp::toI32(acc[6]),
+											  AccOp::toI32(acc[7]), true));
 	} else {
-		alignas(32) int32_t upi32[2][OutSize * 2];
-		alignas(32) int8_t up1[4][OutSize * 2];
-		alignas(32) int8_t up2[4][OutSize * 2];
-		int32_t* const upOut[2] = {upi32[0], upi32[1]};
-		const int8_t* const inA[2] = {in0, in1};
-		const int8_t* const inB[2] = {in2, in3};
+#if !defined(USE_VNNI)
+		AccOp::R acc[8];
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			acc[t] =
+				AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(w.value_corner_down.bias + t * 8)));
+		accum64Block_M1(acc, dotsum, w.value_corner_down.weight);
+		if (chunkMask != 0) [[unlikely]]
+			applySparseCorr_1x64<128>(acc, cPos, cNeg, chunkMask, w.value_corner_down.weight);
+		_mm256_store_si256(reinterpret_cast<__m256i*>(out + 0),
+						   pack4I32ToI8NoPerm(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]), AccOp::toI32(acc[2]),
+											  AccOp::toI32(acc[3]), true));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(out + 32),
+						   pack4I32ToI8NoPerm(AccOp::toI32(acc[4]), AccOp::toI32(acc[5]), AccOp::toI32(acc[6]),
+											  AccOp::toI32(acc[7]), true));
+#endif
+	}
+}
 
-		linearI8Batch<2, OutSize * 2, InSize, false>(upOut, inA, w.value_corner_up1.weight, w.value_corner_up1.bias);
-		creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1[0], upi32[0]);
-		creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1[1], upi32[1]);
-		linearI8Batch<2, OutSize * 2, InSize, false>(upOut, inB, w.value_corner_up1.weight, w.value_corner_up1.bias);
-		creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1[2], upi32[0]);
-		creluI32ToI8NoPerm<OutSize * 2, 7, false>(up1[3], upi32[1]);
-
-		linearI8Batch<2, OutSize * 2, InSize, false>(upOut, inA, w.value_corner_up2.weight, w.value_corner_up2.bias);
-		creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2[0], upi32[0]);
-		creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2[1], upi32[1]);
-		linearI8Batch<2, OutSize * 2, InSize, false>(upOut, inB, w.value_corner_up2.weight, w.value_corner_up2.bias);
-		creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2[2], upi32[0]);
-		creluI32ToI8NoPerm<OutSize * 2, 7, true>(up2[3], upi32[1]);
-
-		int8_t* const outs[4] = {out0, out1, out2, out3};
-		for (int k = 0; k < 4; ++k) {
-			alignas(32) int8_t dotsum[OutSize];
-			alignas(32) int32_t downi32[OutSize];
-			dot2U7I8NoPerm<OutSize>(dotsum, up1[k], up2[k]);
-			linearI8<OutSize, OutSize, true>(downi32, dotsum, w.value_corner_down.weight, w.value_corner_down.bias);
-			creluI32ToI8NoPerm<OutSize, 7, false>(outs[k], downi32);
+template <int InSize, bool SignedInput = false>
+NNUE_FORCE_INLINE void accumTile4x16(AccOp::R acc[4][2], const int8_t* in0, const int8_t* in1, const int8_t* in2,
+									 const int8_t* in3, const int8_t* wTile, const int32_t* biasTile) {
+	constexpr int NumChunks = InSize / 4;
+	const AccOp::R b0 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(biasTile + 0)));
+	const AccOp::R b1 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(biasTile + 8)));
+	acc[0][0] = b0;
+	acc[0][1] = b1;
+	acc[1][0] = b0;
+	acc[1][1] = b1;
+	acc[2][0] = b0;
+	acc[2][1] = b1;
+	acc[3][0] = b0;
+	acc[3][1] = b1;
+	const int8_t* wp = wTile;
+	for (int i = 0; i < NumChunks; ++i) {
+		int32_t p0, p1, p2, p3;
+		std::memcpy(&p0, in0 + i * 4, 4);
+		std::memcpy(&p1, in1 + i * 4, 4);
+		std::memcpy(&p2, in2 + i * 4, 4);
+		std::memcpy(&p3, in3 + i * 4, 4);
+		const __m256i v0 = _mm256_set1_epi32(p0), v1 = _mm256_set1_epi32(p1);
+		const __m256i v2 = _mm256_set1_epi32(p2), v3 = _mm256_set1_epi32(p3);
+		const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0));
+		const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32));
+		wp += 64;
+		if constexpr (SignedInput && HasVnniInt8) {
+			AccOp::dot4_i8i8(acc[0][0], v0, w0);
+			AccOp::dot4_i8i8(acc[1][0], v1, w0);
+			AccOp::dot4_i8i8(acc[2][0], v2, w0);
+			AccOp::dot4_i8i8(acc[3][0], v3, w0);
+			AccOp::dot4_i8i8(acc[0][1], v0, w1);
+			AccOp::dot4_i8i8(acc[1][1], v1, w1);
+			AccOp::dot4_i8i8(acc[2][1], v2, w1);
+			AccOp::dot4_i8i8(acc[3][1], v3, w1);
+		} else {
+			AccOp::dot4_u7i8(acc[0][0], v0, w0);
+			AccOp::dot4_u7i8(acc[1][0], v1, w0);
+			AccOp::dot4_u7i8(acc[2][0], v2, w0);
+			AccOp::dot4_u7i8(acc[3][0], v3, w0);
+			AccOp::dot4_u7i8(acc[0][1], v0, w1);
+			AccOp::dot4_u7i8(acc[1][1], v1, w1);
+			AccOp::dot4_u7i8(acc[2][1], v2, w1);
+			AccOp::dot4_u7i8(acc[3][1], v3, w1);
 		}
 	}
 }
 
-inline void sumValueGroups(int32_t global[FeatureDim], const ValueSumType& valueSum) {
-	for (int off = 0; off < FeatureDim; off += 8) {
+template <int OutSize, int InSize, bool AllowM2 = false>
+void starBlock4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int8_t* in0, const int8_t* in1,
+				const int8_t* in2, const int8_t* in3, const StarBlockWeight<OutSize, InSize>& w) {
+	static_assert(OutSize == 64 && InSize == 64);
+	const __m256i zero = _mm256_setzero_si256();
+	[[maybe_unused]] const __m256i signFlip = _mm256_set1_epi8(static_cast<char>(0x80));
+	constexpr int TileBytes16 = 16 * InSize;
+	alignas(32) int8_t up1[4][128];
+	alignas(32) int8_t dotsum[4][64];
+
+#if !defined(USE_VNNI)
+	const bool useM2 = AllowM2 && isM2Safe4x64(in0, in1, in2, in3);
+#endif
+	auto runUpTile = [&](AccOp::R a[4][2], const int8_t* wTile, const int32_t* bTile) {
+#if !defined(USE_VNNI)
+		if constexpr (AllowM2) {
+			if (useM2) [[likely]] {
+				accumTile4x16_M2<InSize>(a, in0, in1, in2, in3, wTile, bTile);
+				return;
+			}
+		}
+#endif
+		accumTile4x16<InSize>(a, in0, in1, in2, in3, wTile, bTile);
+	};
+
+	for (int pair = 0; pair < 4; ++pair) {
+		const int t0 = pair * 2, t1 = pair * 2 + 1;
+		AccOp::R a[4][2];
+		__m256i p01[4];
+		runUpTile(a, w.value_corner_up1.weight + t0 * TileBytes16, w.value_corner_up1.bias + t0 * 16);
+		NNUE_UNROLL
+		for (int k = 0; k < 4; ++k)
+			p01[k] = _mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+		runUpTile(a, w.value_corner_up1.weight + t1 * TileBytes16, w.value_corner_up1.bias + t1 * 16);
+		NNUE_UNROLL
+		for (int k = 0; k < 4; ++k) {
+			const __m256i p23 = _mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+			_mm256_store_si256(reinterpret_cast<__m256i*>(up1[k] + pair * 32),
+							   _mm256_max_epi8(_mm256_packs_epi16(p01[k], p23), zero));
+		}
+	}
+
+#if !defined(USE_VNNI)
+	alignas(32) int8_t cPos[4][64];
+	alignas(32) int8_t cNeg[4][64];
+	uint32_t chunkMask[4] = {0, 0, 0, 0};
+	const __m256i bias64 = _mm256_set1_epi8(64);
+	const __m256i mask7f = _mm256_set1_epi8(0x7f);
+	const __m256i mask80 = _mm256_set1_epi8(static_cast<char>(0x80));
+	const __m256i one8 = _mm256_set1_epi8(1);
+#endif
+
+	for (int half = 0; half < 2; ++half) {
+		__m256i d0[4];
+		for (int sub = 0; sub < 2; ++sub) {
+			const int pair = half * 2 + sub;
+			const int t0 = pair * 2, t1 = pair * 2 + 1;
+			AccOp::R a[4][2];
+			__m256i p01[4];
+			runUpTile(a, w.value_corner_up2.weight + t0 * TileBytes16, w.value_corner_up2.bias + t0 * 16);
+			NNUE_UNROLL
+			for (int k = 0; k < 4; ++k)
+				p01[k] = _mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+			runUpTile(a, w.value_corner_up2.weight + t1 * TileBytes16, w.value_corner_up2.bias + t1 * 16);
+			NNUE_UNROLL
+			for (int k = 0; k < 4; ++k) {
+				const __m256i p23 =
+					_mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+				const __m256i u2 = _mm256_packs_epi16(p01[k], p23);
+				const __m256i d = _mm256_srai_epi16(
+					_mm256_maddubs_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(up1[k] + pair * 32)), u2),
+					7);
+				if (sub == 0) {
+					d0[k] = d;
+				} else {
+					__m256i ds = _mm256_packs_epi16(d0[k], d);
+					if constexpr (UsePrebiasedSigned) {
+						ds = _mm256_xor_si256(ds, signFlip);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum[k] + half * 32), ds);
+					} else if constexpr (UsePrebiased64) {
+#if !defined(USE_VNNI)
+						const __m256i sh = _mm256_add_epi8(ds, bias64);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum[k] + half * 32),
+										   _mm256_and_si256(sh, mask7f));
+						const __m256i bad = _mm256_and_si256(sh, mask80);
+						const uint32_t m8 = static_cast<uint32_t>(~_mm256_movemask_ps(
+												_mm256_castsi256_ps(_mm256_cmpeq_epi32(bad, zero)))) &
+											0xffu;
+						if (m8 != 0) [[unlikely]] {
+							chunkMask[k] |= (m8 << (half * 8));
+							const __m256i bad1 = _mm256_and_si256(_mm256_srli_epi16(bad, 7), one8);
+							const __m256i dsNeg =
+								_mm256_and_si256(_mm256_srli_epi16(_mm256_and_si256(ds, mask80), 7), one8);
+							const __m256i cn = _mm256_and_si256(bad1, dsNeg);
+							const __m256i cp = _mm256_andnot_si256(dsNeg, bad1);
+							_mm256_store_si256(reinterpret_cast<__m256i*>(cPos[k] + half * 32), cp);
+							_mm256_store_si256(reinterpret_cast<__m256i*>(cNeg[k] + half * 32), cn);
+						}
+#endif
+					} else {
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dotsum[k] + half * 32), ds);
+					}
+				}
+			}
+		}
+	}
+
+	int8_t* const outs[4] = {out0, out1, out2, out3};
+#if !defined(USE_VNNI)
+	const uint32_t anyCorr = chunkMask[0] | chunkMask[1] | chunkMask[2] | chunkMask[3];
+#endif
+	for (int pair = 0; pair < 2; ++pair) {
+		const int t0 = pair * 2, t1 = pair * 2 + 1;
+		AccOp::R a[4][2];
+		__m256i p01[4];
+#if !defined(USE_VNNI)
+		accumTile4x16<OutSize>(a, dotsum[0], dotsum[1], dotsum[2], dotsum[3],
+							   w.value_corner_down.weight + t0 * TileBytes16, w.value_corner_down.bias + t0 * 16);
+		if (anyCorr != 0) [[unlikely]]
+			applySparseCorr_4x16<128>(a, cPos, cNeg, chunkMask, w.value_corner_down.weight + t0 * TileBytes16);
+#else
+		accumTile4x16<OutSize, true>(a, dotsum[0], dotsum[1], dotsum[2], dotsum[3],
+									 w.value_corner_down.weight + t0 * TileBytes16, w.value_corner_down.bias + t0 * 16);
+#endif
+		NNUE_UNROLL
+		for (int k = 0; k < 4; ++k)
+			p01[k] = _mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+#if !defined(USE_VNNI)
+		accumTile4x16<OutSize>(a, dotsum[0], dotsum[1], dotsum[2], dotsum[3],
+							   w.value_corner_down.weight + t1 * TileBytes16, w.value_corner_down.bias + t1 * 16);
+		if (anyCorr != 0) [[unlikely]]
+			applySparseCorr_4x16<128>(a, cPos, cNeg, chunkMask, w.value_corner_down.weight + t1 * TileBytes16);
+#else
+		accumTile4x16<OutSize, true>(a, dotsum[0], dotsum[1], dotsum[2], dotsum[3],
+									 w.value_corner_down.weight + t1 * TileBytes16, w.value_corner_down.bias + t1 * 16);
+#endif
+		NNUE_UNROLL
+		for (int k = 0; k < 4; ++k) {
+			const __m256i p23 = _mm256_srai_epi16(_mm256_packs_epi32(AccOp::toI32(a[k][0]), AccOp::toI32(a[k][1])), 7);
+			_mm256_store_si256(reinterpret_cast<__m256i*>(outs[k] + pair * 32),
+							   _mm256_max_epi8(_mm256_packs_epi16(p01[k], p23), zero));
+		}
+	}
+}
+
+NNUE_FORCE_INLINE void sumValueGroupsCrelu8(int8_t out[FeatureDim], const ValueSumType& valueSum) {
+	__m256i g[8];
+	NNUE_UNROLL
+	for (int t = 0; t < 8; ++t) {
+		const int off = t * 8;
 		__m256i acc = _mm256_load_si256(reinterpret_cast<const __m256i*>(valueSum.group[0][0].data() + off));
 		acc = _mm256_add_epi32(acc,
 							   _mm256_load_si256(reinterpret_cast<const __m256i*>(valueSum.group[0][1].data() + off)));
@@ -518,8 +919,14 @@ inline void sumValueGroups(int32_t global[FeatureDim], const ValueSumType& value
 							   _mm256_load_si256(reinterpret_cast<const __m256i*>(valueSum.group[2][1].data() + off)));
 		acc = _mm256_add_epi32(acc,
 							   _mm256_load_si256(reinterpret_cast<const __m256i*>(valueSum.group[2][2].data() + off)));
-		_mm256_store_si256(reinterpret_cast<__m256i*>(global + off), acc);
+		g[t] = acc;
 	}
+	_mm256_store_si256(reinterpret_cast<__m256i*>(out + 0),
+					   _mm256_packs_epi16(_mm256_srai_epi16(_mm256_packs_epi32(g[0], g[1]), 8),
+										  _mm256_srai_epi16(_mm256_packs_epi32(g[2], g[3]), 8)));
+	_mm256_store_si256(reinterpret_cast<__m256i*>(out + 32),
+					   _mm256_packs_epi16(_mm256_srai_epi16(_mm256_packs_epi32(g[4], g[5]), 8),
+										  _mm256_srai_epi16(_mm256_packs_epi32(g[6], g[7]), 8)));
 }
 
 // 4-candidate transposed IEEE-754 policy scorer matching scalar/SSE/AVX512 bit-for-bit:
@@ -600,24 +1007,31 @@ void preprocessWeights(Weight& w) {
 																				 b.policy_pwconv_layer_l2.bias);
 		preprocessDynamicPack32<PolicyPWConvDim * PolicyDim, PolicyDim * 2>(b.policy_pwconv_layer_l2.weight,
 																			b.policy_pwconv_layer_l2.bias);
-		transposeChunks<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2, 4>(
-			b.policy_pwconv_layer_l2.weight);
+		transposePolicyL2Tiles<PolicyDim * 2>(b.policy_pwconv_layer_l2.weight);
 
-		auto prepStar = [](auto& sb) {
+		constexpr int Star4UpTile = HasVnni ? 16 : 16;
+		constexpr int Star4DownTile = 16;
+		constexpr int CenterDownTile = 64;
+		auto prepStar = [](auto& sb, auto upTileTag, auto downTileTag) {
+			constexpr int UpTile = decltype(upTileTag)::value;
+			constexpr int DownTile = decltype(downTileTag)::value;
 			constexpr int Out = ValueDim;
 			constexpr int In = sizeof(sb.value_corner_up1.weight) / (Out * 2);
 			preprocessCreluInputCols<Out * 2, In>(sb.value_corner_up1.weight);
 			preprocessCreluInputCols<Out * 2, In>(sb.value_corner_up2.weight);
 			preprocessDot2InputCols<Out, Out>(sb.value_corner_down.weight);
-			transposeChunks<Out * 2, In, 4>(sb.value_corner_up1.weight);
-			transposeChunks<Out * 2, In, 4>(sb.value_corner_up2.weight);
+			transposeTiles<Out * 2, In, UpTile, 4>(sb.value_corner_up1.weight);
+			transposeTiles<Out * 2, In, UpTile, 4>(sb.value_corner_up2.weight);
 			foldSignedPrebias<Out, Out>(sb.value_corner_down.weight, sb.value_corner_down.bias);
-			transposeChunks<Out, Out, 4>(sb.value_corner_down.weight);
+			transposeTiles<Out, Out, DownTile, 4>(sb.value_corner_down.weight);
 		};
-		prepStar(b.value_corner);
-		prepStar(b.value_edge);
-		prepStar(b.value_center);
-		prepStar(b.value_quad);
+		prepStar(b.value_corner, std::integral_constant<int, Star4UpTile>{},
+				 std::integral_constant<int, Star4DownTile>{});
+		prepStar(b.value_edge, std::integral_constant<int, Star4UpTile>{},
+				 std::integral_constant<int, Star4DownTile>{});
+		prepStar(b.value_center, std::integral_constant<int, 64>{}, std::integral_constant<int, CenterDownTile>{});
+		prepStar(b.value_quad, std::integral_constant<int, Star4UpTile>{},
+				 std::integral_constant<int, Star4DownTile>{});
 
 		preprocessCreluInputCols<ValueDim, FeatureDim + ValueDim * 4>(b.value_l1.weight);
 		preprocessCreluInputCols<ValueDim, ValueDim>(b.value_l2.weight);
@@ -844,11 +1258,8 @@ int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* pre
 }
 
 std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket) {
-	alignas(32) int32_t globalSum[FeatureDim];
-	sumValueGroups(globalSum, valueSum);
-
 	alignas(32) int8_t layer0[FeatureDim + ValueDim * 4];
-	creluI32ToI8NoPerm<FeatureDim, 8, true>(layer0, globalSum);
+	sumValueGroupsCrelu8(layer0, valueSum);
 
 	alignas(32) int8_t group0[ValueGroupGrid][ValueGroupGrid][FeatureDim];
 	for (int i = 0; i < ValueGroupGrid; ++i)
@@ -856,11 +1267,11 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 			creluI32ToI8NoPerm<FeatureDim, 5, true>(group0[i][j], valueSum.group[i][j].data());
 
 	alignas(32) int8_t group1[ValueGroupGrid][ValueGroupGrid][ValueDim];
-	starBlock4<ValueDim, FeatureDim>(group1[0][0], group1[0][2], group1[2][0], group1[2][2], group0[0][0], group0[0][2],
-									 group0[2][0], group0[2][2], bucket.value_corner);
-	starBlock4<ValueDim, FeatureDim>(group1[0][1], group1[1][0], group1[1][2], group1[2][1], group0[0][1], group0[1][0],
-									 group0[1][2], group0[2][1], bucket.value_edge);
-	starBlock<ValueDim, FeatureDim>(group1[1][1], group0[1][1], bucket.value_center);
+	starBlock4<ValueDim, FeatureDim, !HasVnni>(group1[0][0], group1[0][2], group1[2][0], group1[2][2], group0[0][0],
+											   group0[0][2], group0[2][0], group0[2][2], bucket.value_corner);
+	starBlock4<ValueDim, FeatureDim, !HasVnni>(group1[0][1], group1[1][0], group1[1][2], group1[2][1], group0[0][1],
+											   group0[1][0], group0[1][2], group0[2][1], bucket.value_edge);
+	starBlockFused(group1[1][1], group0[1][1], bucket.value_center);
 
 	alignas(32) int8_t group2[2][2][ValueDim];
 	for (int off = 0; off < ValueDim; off += 32) {
@@ -885,21 +1296,15 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 		_mm256_store_si256(reinterpret_cast<__m256i*>(group2[1][1] + off),
 						   _mm256_avg_epu8(b11, _mm256_avg_epu8(v21, v22)));
 	}
+	starBlock4<ValueDim, ValueDim, !HasVnni>(layer0 + FeatureDim + 0 * ValueDim, layer0 + FeatureDim + 1 * ValueDim,
+											 layer0 + FeatureDim + 2 * ValueDim, layer0 + FeatureDim + 3 * ValueDim,
+											 group2[0][0], group2[0][1], group2[1][0], group2[1][1], bucket.value_quad);
 
-	starBlock4<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim, layer0 + FeatureDim + 1 * ValueDim,
-								   layer0 + FeatureDim + 2 * ValueDim, layer0 + FeatureDim + 3 * ValueDim, group2[0][0],
-								   group2[0][1], group2[1][0], group2[1][1], bucket.value_quad);
-
-	alignas(32) int32_t layer1i32[ValueDim];
 	alignas(32) int8_t layer1[ValueDim];
-	linearI8<ValueDim, FeatureDim + ValueDim * 4, false>(layer1i32, layer0, bucket.value_l1.weight,
-														 bucket.value_l1.bias);
-	creluI32ToI8NoPerm<ValueDim, 7, false>(layer1, layer1i32);
+	linearI8Crelu64<FeatureDim + ValueDim * 4, 7, false>(layer1, layer0, bucket.value_l1.weight, bucket.value_l1.bias);
 
-	alignas(32) int32_t layer2i32[ValueDim];
 	alignas(32) int8_t layer2[ValueDim];
-	linearI8<ValueDim, ValueDim, false>(layer2i32, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
-	creluI32ToI8NoPerm<ValueDim, 7, false>(layer2, layer2i32);
+	linearI8Crelu64<ValueDim, 7, false>(layer2, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
 
 	alignas(16) int32_t layer3i32[4];
 	linearI8Out4(layer3i32, layer2, bucket.value_l3.weight, bucket.value_l3.bias);
@@ -911,34 +1316,70 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 					const int* candidates, int count, float* scores) {
-	alignas(32) int32_t globalSum[FeatureDim];
-	sumValueGroups(globalSum, valueSum);
-
 	alignas(32) int8_t layer0[FeatureDim];
-	creluI32ToI8NoPerm<FeatureDim, 8, true>(layer0, globalSum);
+	sumValueGroupsCrelu8(layer0, valueSum);
 
-	alignas(32) int32_t layer1i32[PolicyDim * 2];
 	alignas(32) int8_t layer1[PolicyDim * 2];
-	linearI8<PolicyDim * 2, FeatureDim, false>(layer1i32, layer0, bucket.policy_pwconv_layer_l1.weight,
-											   bucket.policy_pwconv_layer_l1.bias);
-	creluI32ToI8NoPerm<PolicyDim * 2, 7, false>(layer1, layer1i32);
+	linearI8Crelu64<FeatureDim, 7, false>(layer1, layer0, bucket.policy_pwconv_layer_l1.weight,
+										  bucket.policy_pwconv_layer_l1.bias);
 
-	constexpr int DynWSize = PolicyPWConvDim * PolicyDim;
-	alignas(32) int32_t layer2i32[DynWSize + PolicyPWConvDim];
+	// Fused tile-major L2 hyper-layer: 8 contiguous 64-output tiles packed directly to int16 pwconvW,
+	// plus 16-output tail tile directly into bLo/bHi (zero 2.1 KB layer2i32 stack buffer).
+	constexpr int DynWSize = PolicyPWConvDim * PolicyDim; // 512
+	constexpr int NumChunks = (PolicyDim * 2) / 4;		  // 16
 	alignas(32) int16_t pwconvW[DynWSize];
-	linearI8<DynWSize + PolicyPWConvDim, PolicyDim * 2, false>(layer2i32, layer1, bucket.policy_pwconv_layer_l2.weight,
-															   bucket.policy_pwconv_layer_l2.bias);
-	// Unpermuted packs_epi32 matches preprocessDynamicPack32 row order.
-	for (int i = 0; i < DynWSize; i += 16) {
-		__m256i lo = _mm256_load_si256(reinterpret_cast<const __m256i*>(layer2i32 + i + 0));
-		__m256i hi = _mm256_load_si256(reinterpret_cast<const __m256i*>(layer2i32 + i + 8));
-		_mm256_store_si256(reinterpret_cast<__m256i*>(pwconvW + i), _mm256_packs_epi32(lo, hi));
+	const int8_t* l2W = bucket.policy_pwconv_layer_l2.weight;
+	const int32_t* l2B = bucket.policy_pwconv_layer_l2.bias;
+
+#if !defined(USE_VNNI)
+	const int polL2Mode = checkM2M4Safe64(layer1);
+#endif
+	for (int tile = 0; tile < DynWSize / 64; ++tile) {
+		AccOp::R acc[8];
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			acc[t] = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(l2B + tile * 64 + t * 8)));
+		const int8_t* wp = l2W + tile * 64 * (PolicyDim * 2);
+#if !defined(USE_VNNI)
+		if (polL2Mode == 2) {
+			accum64Block_M4(acc, layer1, wp);
+		} else if (polL2Mode == 1) {
+			accum64Block_M2(acc, layer1, wp);
+		} else {
+			accum64Block_M1(acc, layer1, wp);
+		}
+#else
+		for (int i = 0; i < NumChunks; ++i) {
+			int32_t packed;
+			std::memcpy(&packed, layer1 + i * 4, 4);
+			const __m256i in0 = _mm256_set1_epi32(packed);
+			NNUE_UNROLL
+			for (int t = 0; t < 8; ++t)
+				AccOp::dot4_u7i8(acc[t], in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + t * 32)));
+			wp += 256;
+		}
+#endif
+		NNUE_UNROLL
+		for (int t = 0; t < 4; ++t)
+			_mm256_store_si256(reinterpret_cast<__m256i*>(pwconvW + tile * 64 + t * 16),
+							   _mm256_packs_epi32(AccOp::toI32(acc[2 * t]), AccOp::toI32(acc[2 * t + 1])));
 	}
 
-	const AccOp::R bLo = AccOp::fromI32(
-		_mm256_slli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(layer2i32 + DynWSize + 0)), 7));
-	const AccOp::R bHi = AccOp::fromI32(
-		_mm256_slli_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(layer2i32 + DynWSize + 8)), 7));
+	AccOp::R bAcc0 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(l2B + DynWSize + 0)));
+	AccOp::R bAcc1 = AccOp::fromI32(_mm256_load_si256(reinterpret_cast<const __m256i*>(l2B + DynWSize + 8)));
+	{
+		const int8_t* wp = l2W + DynWSize * (PolicyDim * 2);
+		for (int i = 0; i < NumChunks; ++i) {
+			int32_t packed;
+			std::memcpy(&packed, layer1 + i * 4, 4);
+			const __m256i in0 = _mm256_set1_epi32(packed);
+			AccOp::dot4_u7i8(bAcc0, in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0)));
+			AccOp::dot4_u7i8(bAcc1, in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32)));
+			wp += 64;
+		}
+	}
+	const AccOp::R bLo = AccOp::fromI32(_mm256_slli_epi32(AccOp::toI32(bAcc0), 7));
+	const AccOp::R bHi = AccOp::fromI32(_mm256_slli_epi32(AccOp::toI32(bAcc1), 7));
 
 	const __m256 outWLo = _mm256_loadu_ps(bucket.policy_output_weight + 0);
 	const __m256 outWHi = _mm256_loadu_ps(bucket.policy_output_weight + 8);
@@ -952,6 +1393,12 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 		const int16_t* p1 = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 1 ? 1 : 0)]]]].data();
 		const int16_t* p2 = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 2 ? 2 : 0)]]]].data();
 		const int16_t* p3 = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 3 ? 3 : 0)]]]].data();
+		if (i + 8 <= count) {
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 4]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 5]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 6]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 7]]]].data());
+		}
 
 		AccOp::R a0lo = bLo, a0hi = bHi;
 		AccOp::R a1lo = bLo, a1hi = bHi;
@@ -999,5 +1446,6 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 }
 
 #undef NNUE_FORCE_INLINE
+#undef NNUE_UNROLL
 
 } // namespace Momoku::NNUE::backend
