@@ -1458,6 +1458,40 @@ void test_policy_pruning_contracts() {
 		  "shallow policy pruning threshold must decrease monotonically with depth");
 }
 
+void test_useless_defend_lmr_contracts() {
+	const Square lastOpp(7, 7);
+	const Square nearSq(7, 11); // Chebyshev distance == 4 (boundary: must not reduce)
+	const Square farSq(7, 12);	// Chebyshev distance == 5 (> 4: must reduce by 2 half-plies)
+	const Square diagNear(11, 11);
+	const Square diagFar(12, 12);
+
+	// Distance boundary: > 4 triggers +2 half-plies (1 full ply), <= 4 returns 0.
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, lastOpp, nearSq) == 0,
+		  "distance == 4 must not add useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, lastOpp, diagNear) == 0,
+		  "diagonal distance == 4 must not add useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, lastOpp, farSq) == 2,
+		  "distance > 4 under opT with non-blocking move must add +2 half-plies");
+	check(useless_defend_lmr_bonus(true, false, 1, TNone, lastOpp, diagFar) == 2,
+		  "diagonal distance > 4 under opT with TNone must add +2 half-plies");
+
+	// Guards: policy LMR disabled, rule guard active, no opT, blocking threat >= T4, or missing lastOppMove.
+	check(useless_defend_lmr_bonus(false, false, 1, TNone, lastOpp, farSq) == 0,
+		  "applyPolicyLmr=false must disable useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, true, 1, TNone, lastOpp, farSq) == 0,
+		  "blockReductionAndLmp=true must disable useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 0, TNone, lastOpp, farSq) == 0,
+		  "opT=0 must disable useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, T4, lastOpp, farSq) == 0,
+		  "blocking opponent T4 must not add useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, TH4, lastOpp, farSq) == 0,
+		  "blocking opponent TH4 must not add useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, T5, lastOpp, farSq) == 0,
+		  "blocking opponent T5 must not add useless-defend LMR");
+	check(useless_defend_lmr_bonus(true, false, 1, TNone, Square::NONE, farSq) == 0,
+		  "Square::NONE lastOppMove must not add useless-defend LMR");
+}
+
 void test_policy_lmr_contracts() {
 	// Pin explicit Policy LMR fixture parameters for exact anchor-point arithmetic checks.
 	SearchParams params;
@@ -3495,6 +3529,7 @@ int main(int argc, char** argv) {
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("policy_pruning_contracts", test_policy_pruning_contracts);
+		run_test("useless_defend_lmr_contracts", test_useless_defend_lmr_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);

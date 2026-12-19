@@ -309,6 +309,9 @@ bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth d
 bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, Depth depth, int moveScore,
 						 const SearchParams& params);
 
+Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
+							   Square lastOppMove, Square move);
+
 Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
 
 struct SingularDecision {
