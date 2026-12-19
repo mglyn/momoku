@@ -372,20 +372,64 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   white-space: nowrap;
 }
 
-/* ---------- Eval Bar ---------- */
+/* ---------- Board Header & Eval Bar ---------- */
+.board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--tile);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+}
+.rule-chip-label {
+  color: var(--muted);
+  font-weight: 500;
+}
+.rule-chip-value {
+  color: var(--text-strong);
+  font-weight: 650;
+}
+.rule-chip svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 2;
+  flex-shrink: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .rule-chip:hover {
+    background: var(--tile-hover);
+    border-color: var(--border-strong);
+  }
+}
+.rule-chip:active {
+  background: var(--tile-hover);
+  transform: scale(0.97);
+}
+
 .eval-bar-wrap {
   display: grid;
   gap: 6px;
   margin-bottom: 10px;
 }
-.eval-bar-wrap.eval-off .side-label,
-.eval-bar-wrap.eval-off .eval-score,
-.eval-bar-wrap.eval-off .draw-chip,
-.eval-bar-wrap.eval-off .wdl-bar {
+.eval-bar-wrap.eval-off {
   display: none;
-}
-.eval-bar-wrap.eval-off .eval-meta {
-  justify-content: center;
 }
 .eval-meta {
   display: flex;
@@ -488,12 +532,12 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   touch-action: manipulation;
 }
 
-/* Multi-PV Rank Tier Colors (used by PV table badges & detail strip) */
-.cand-tier-best { background: rgba(22, 163, 74, 0.9); }
-.cand-tier-good { background: rgba(13, 148, 136, 0.86); }
-.cand-tier-ok   { background: rgba(0, 122, 204, 0.86); }
-.cand-tier-warn { background: rgba(202, 138, 4, 0.86); }
-.cand-tier-bad  { background: rgba(220, 38, 38, 0.84); }
+/* Multi-PV Rank Tier Colors (muted editorial palette synced with canvas badges) */
+.cand-tier-best { background: rgba(60, 130, 102, 0.90); }
+.cand-tier-good { background: rgba(74, 124, 134, 0.88); }
+.cand-tier-ok   { background: rgba(88, 118, 150, 0.88); }
+.cand-tier-warn { background: rgba(152, 117, 66, 0.90); }
+.cand-tier-bad  { background: rgba(162, 92, 92, 0.86); }
 
 /* ---------- Contextual Banners ---------- */
 .banner {
@@ -644,10 +688,6 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .mode-seg {
   margin-top: 10px;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-.rule-seg {
-  margin-top: 7px;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .sub-tabs {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1286,6 +1326,8 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .ios-tile svg { width: 18px; height: 18px; }
   .ios-seg button { font-size: 0.74rem; padding: 4px 3px; }
 
+  .board-head { margin-bottom: 6px; }
+  .rule-chip { height: 22px; padding: 0 8px; font-size: 0.7rem; }
   .eval-meta { gap: 4px; font-size: 0.74rem; }
   .eval-center { gap: 4px; }
   .eval-score { font-size: 0.84rem; }
