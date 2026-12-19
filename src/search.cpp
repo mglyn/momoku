@@ -1458,9 +1458,11 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
+													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			// Rapfi-style Renju false-forbidden / forbidden-point LMR relief (-1.0 ply).
+			if (applyPolicyLmr && pos.rule() == Rule::Renju && ss->moveFT[P1] == Forbid)
+				reduction = std::max<Depth>(0, reduction - 2);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
