@@ -1295,6 +1295,12 @@
     const targetRule = normalizeRule(rule);
     if (targetRule !== state.rule) return false;
     if (!state.engineReady) {
+      // Preserve reusable copies in renjuLastBuffers so sequential single-slot picks before
+      // engine ready retain the newly chosen opposite slot instead of falling back to IDB.
+      state.renjuLastBuffers = {
+        black: { name: blackName, buffer: blackBuffer.slice(0) },
+        white: { name: whiteName, buffer: whiteBuffer.slice(0) },
+      };
       pendingReadyWeight = {
         rule: targetRule,
         dual: true,
@@ -1304,6 +1310,7 @@
         whiteBuffer,
         saveToCache,
       };
+      updateRenjuSlotButtons();
       $("weight-prog-wrap").classList.add("hidden");
       setNnueBadge("pill-info", "NNUE 待载入");
       $("weight-status").textContent = `有禁手黑/白双权重已就绪，等待引擎启动完成后自动载入…`;
