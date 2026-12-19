@@ -5,7 +5,7 @@
 
 (() => {
   const BOARD_SIZE = 15;
-  const MATE_THRESHOLD = 30000;
+  const MATE_THRESHOLD = 31750; // VALUE_MATE_IN_MAX_PLY (VALUE_MATE - MAX_PLY = 32000 - 250 in src/common.h)
   const VALUE_MATE = 32000;
   const VALID_RULES = new Set(["freestyle", "standard", "renju"]);
   const RULE_META = {
@@ -266,7 +266,7 @@
 
   // Legacy inverse of Mix9SVQ 200 * ln(r / (1 - r)), used as classical-eval fallback.
   function cpToLegacyWinPct(cp) {
-    if (cp == null) return 50;
+    if (!Number.isFinite(cp)) return 50;
     if (cp >= MATE_THRESHOLD) return 100;
     if (cp <= -MATE_THRESHOLD) return 0;
     return 100 * wdlSigmoid(cp / 200);
@@ -274,7 +274,7 @@
 
   // Computes calibrated (Black Win, Draw, White Win) percentages in [0, 100] from Black-perspective cp.
   function computeWdlFromBlackCp(blackCp, ply = state.ply, rule = state.rule, useCalibrated = state.nnueLoaded) {
-    if (blackCp == null) {
+    if (!Number.isFinite(blackCp)) {
       return { b: 50, d: 0, w: 50, expB: 50, expW: 50 };
     }
     if (blackCp >= MATE_THRESHOLD) {
@@ -289,7 +289,9 @@
       return { b, d: 0, w, expB: b, expW: w };
     }
     const model = WDL_MODELS[normalizeRule(rule)] || WDL_MODELS.freestyle;
-    const clampedPly = Math.min(model.plyHi, Math.max(model.plyLo, Math.max(0, Number(ply) || 0)));
+    const rawPly = Number(ply);
+    const safePly = Number.isFinite(rawPly) ? Math.max(0, rawPly) : 0;
+    const clampedPly = Math.min(model.plyHi, Math.max(model.plyLo, safePly));
     const m = clampedPly / model.plyDiv;
     const aB = Math.max(20, evalPoly2(model.asym ? model.aBlack : model.a, m));
     const bB = Math.max(model.bMin, evalPoly2(model.asym ? model.bBlack : model.b, m));
@@ -314,9 +316,10 @@
 
   // Computes side-to-move WDL percentages from side-to-move cp.
   function computeStmWdl(stmCp, stmIsBlack, ply = state.ply, rule = state.rule, useCalibrated = state.nnueLoaded) {
-    const blackCp = stmCp == null ? null : stmIsBlack ? stmCp : -stmCp;
+    const blackCp = !Number.isFinite(stmCp) ? null : stmIsBlack ? stmCp : -stmCp;
     const r = computeWdlFromBlackCp(blackCp, ply, rule, useCalibrated);
     return {
+      stmIsBlack: Boolean(stmIsBlack),
       win: stmIsBlack ? r.b : r.w,
       draw: r.d,
       loss: stmIsBlack ? r.w : r.b,
@@ -327,9 +330,10 @@
     };
   }
 
-  // Largest-remainder quantization so displayed percentages strictly sum to 100.0% (scale=10) or 100% (scale=1).
+  // Largest-remainder quantization so displayed percentages strictly sum to 100.0% (totalUnits=1000) or 100% (100).
   function quantizeWdlTriplet(a, b, c, totalUnits = 1000) {
-    const raw = [Math.max(0, a), Math.max(0, b), Math.max(0, c)];
+    const safe = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+    const raw = [safe(a), safe(b), safe(c)];
     const sum = raw[0] + raw[1] + raw[2];
     if (sum <= 0) {
       const half = Math.floor(totalUnits / 2);
@@ -343,27 +347,34 @@
     return fl;
   }
 
+  // Always quantize in canonical (Black, Draw, White) order so eval bar & PV displays never disagree on ties.
+  function quantizeStmWdl(stmWdl, totalUnits = 1000) {
+    const [bQ, dQ, wQ] = quantizeWdlTriplet(stmWdl.b, stmWdl.d, stmWdl.w, totalUnits);
+    return stmWdl.stmIsBlack ? [bQ, dQ, wQ] : [wQ, dQ, bQ];
+  }
+
   function formatWdlBrief(score, stmWdl, useCalibrated = true) {
-    if (score == null || !stmWdl) return "";
+    if (!Number.isFinite(score) || !stmWdl) return "";
     if (score >= MATE_THRESHOLD) return "100%";
     if (score <= -MATE_THRESHOLD) return "0.0%";
-    if (!useCalibrated) return `${stmWdl.win.toFixed(1)}%`;
-    const [wInt, dInt] = quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 100);
+    const [w10] = quantizeStmWdl(stmWdl, 1000);
+    if (!useCalibrated) return `${(w10 / 10).toFixed(1)}%`;
+    const [wInt, dInt] = quantizeStmWdl(stmWdl, 100);
     if (dInt >= 1) return `胜${wInt}% 和${dInt}%`;
-    return `胜${stmWdl.win.toFixed(1)}%`;
+    return `胜${(w10 / 10).toFixed(1)}%`;
   }
 
   function formatWdlTooltip(score, stmWdl, useCalibrated = true) {
-    if (score == null || !stmWdl) return "";
+    if (!Number.isFinite(score) || !stmWdl) return "";
     if (score >= MATE_THRESHOLD) return "必胜";
     if (score <= -MATE_THRESHOLD) return "必败";
-    if (!useCalibrated) return `胜率 ${stmWdl.win.toFixed(1)}%`;
-    const [w10, d10, l10] = quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 1000);
+    const [w10, d10, l10] = quantizeStmWdl(stmWdl, 1000);
+    if (!useCalibrated) return `胜率 ${(w10 / 10).toFixed(1)}%`;
     return `胜 ${(w10 / 10).toFixed(1)}% · 和 ${(d10 / 10).toFixed(1)}% · 负 ${(l10 / 10).toFixed(1)}%`;
   }
 
   function formatScoreShort(cp, winMode = false, stmWdl = null) {
-    if (cp == null) return "—";
+    if (!Number.isFinite(cp)) return "—";
     if (cp >= MATE_THRESHOLD) {
       const m = Math.max(1, VALUE_MATE - cp);
       return `W${m}`;
@@ -373,9 +384,7 @@
       return `L${m}`;
     }
     if (winMode) {
-      const pct = stmWdl
-        ? quantizeWdlTriplet(stmWdl.win, stmWdl.draw, stmWdl.loss, 100)[0]
-        : Math.round(cpToLegacyWinPct(cp));
+      const pct = stmWdl ? quantizeStmWdl(stmWdl, 100)[0] : Math.round(cpToLegacyWinPct(cp));
       return `${pct}%`;
     }
     return `${cp > 0 ? "+" : ""}${cp}`;
@@ -661,7 +670,7 @@
     renjuLastBuffers: { black: null, white: null }, // latest committed/in-flight Renju pair buffers for slot replacement
     showNumbers: true,
     showCand: true,
-    showWinMode: false,
+    showWinMode: true,
     showPolicy: false,
     showTopPv: false,
     useRawCoords: false,
@@ -671,6 +680,8 @@
     // Live analysis output for current seq
     seq: 0,
     searchStmIsBlack: true, // side-to-move captured when current search seq started
+    searchPly: 0,           // ply captured when current search seq started
+    searchRule: "freestyle",// rule captured when current search seq started
     lastAiEval: null,       // { blackCp, ply, rule, nnueLoaded } held across 120ms inter-move gap in ai-vs-ai
     pvMap: new Map(),      // multipv(1..K) -> { rank, depth, seldepth, score, bound, nodes, nps, time, pv, stmIsBlack }
     hoverPvMove: null,     // temporary hover preview ("x,y") on pointer devices
@@ -918,6 +929,7 @@
         }
         state.nnueLoaded = true;
         state.nnueName = msg.name;
+        state.lastAiEval = null;
         if (msg.dual) {
           updateRenjuSlotButtons(msg.blackName, msg.whiteName);
         }
@@ -933,6 +945,7 @@
         if (msg.unloaded) {
           state.nnueLoaded = false;
           state.nnueName = "";
+          state.lastAiEval = null;
           if (msgRule === "renju") {
             state.renjuStaged = { black: null, white: null };
             state.renjuLastBuffers = { black: null, white: null };
@@ -958,6 +971,7 @@
       if (msg.stale || (msg.rule && normalizeRule(msg.rule) !== state.rule)) return;
       state.nnueLoaded = false;
       state.nnueName = "";
+      state.lastAiEval = null;
       if (state.rule === "renju") {
         state.renjuStaged = { black: null, white: null };
         state.renjuLastBuffers = { black: null, white: null };
@@ -1124,7 +1138,7 @@
     if (nps != null) state.latestStats.nps = nps;
     if (time != null) state.latestStats.time = time;
 
-    if (pv.length > 0 && score != null) {
+    if (pv.length > 0 && Number.isFinite(score)) {
       // Remove stale lower-depth entry if the same root move changed rank on a deeper iteration.
       const [fx, fy] = pv[0];
       for (const [r, prev] of state.pvMap.entries()) {
@@ -1133,9 +1147,9 @@
         }
       }
       const stmIsBlack = typeof msgStmIsBlack === "boolean" ? msgStmIsBlack : state.searchStmIsBlack;
-      const evalPly = state.ply;
-      const evalRule = state.rule;
-      const evalNnue = state.nnueLoaded;
+      const evalPly = state.searchPly;
+      const evalRule = state.searchRule;
+      const evalNnue = typeof state.evalInfo?.nnue === "boolean" ? state.evalInfo.nnue : state.nnueLoaded;
       state.pvMap.set(multipv, {
         rank: multipv,
         depth,
@@ -1923,6 +1937,8 @@
 
     state.seq += 1;
     state.searchStmIsBlack = isBlackTurn();
+    state.searchPly = state.ply;
+    state.searchRule = state.rule;
     clearTransientAnalysis();
     const moves = currentMoves();
     const rawMoves = moves.map(([x, y]) => toRawCoord(x, y));
@@ -2017,7 +2033,8 @@
     }
 
     syncUrlHash();
-    if (fromAi && state.mode === "ai-vs-ai" && !detectOutcome(currentMoves())) {
+    const postMoveOutcome = detectOutcome(currentMoves());
+    if (fromAi && state.mode === "ai-vs-ai" && !postMoveOutcome) {
       // Advance seq immediately so no stray message from the finished search can land during the 120ms gap,
       // and drop the previous ply's PV/ghosts before rendering the new ply while holding state.lastAiEval.
       state.seq += 1;
@@ -2025,7 +2042,7 @@
       renderAll();
       state.aiNextTimer = setTimeout(() => triggerEngineForPosition(), 120);
     } else {
-      if (!fromAi) state.lastAiEval = null;
+      if (!fromAi || postMoveOutcome) state.lastAiEval = null;
       triggerEngineForPosition();
     }
   }
@@ -2134,6 +2151,7 @@
     forbidCacheKey = "";
     forbidCacheMap = EMPTY_FORBID_MAP;
 
+    state.lastAiEval = null;
     if (hadMoves) {
       state.mainMoves = [];
       state.branchMoves = null;
@@ -2141,7 +2159,6 @@
       state.ply = 0;
       state.swap1ResolvedKey = null;
       state.scoresByKey.clear();
-      state.lastAiEval = null;
     }
 
     $("weight-prog-wrap").classList.add("hidden");
@@ -2610,12 +2627,7 @@
               )
             : null;
           const valTxt = formatScoreShort(cand.score, state.showWinMode, candWdl);
-          let subTxt = `#${cand.rank}`;
-          if (state.showWinMode) {
-            const isMate = Math.abs(cand.score) >= MATE_THRESHOLD;
-            const [, candDrawInt] = candWdl ? quantizeWdlTriplet(candWdl.win, candWdl.draw, candWdl.loss, 100) : [0, 0];
-            subTxt = !isMate && candUseCal && candDrawInt >= 1 ? `和${candDrawInt}` : formatScoreShort(cand.score, false);
-          }
+          const subTxt = state.showWinMode ? "" : `#${cand.rank}`;
 
           ctx.save();
           ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
@@ -2642,14 +2654,20 @@
           }
 
           ctx.fillStyle = "#ffffff";
-          const valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
-          const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
-          ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
-          drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
-          ctx.globalAlpha = 0.9;
-          ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
-          drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
-          ctx.globalAlpha = 1;
+          if (subTxt) {
+            const valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
+            const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
+            ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
+            drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
+            ctx.globalAlpha = 0.9;
+            ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
+            drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
+            ctx.globalAlpha = 1;
+          } else {
+            const singleSize = Math.max(8.2, Math.min(12.2, cell * (valTxt.length >= 4 ? 0.28 : 0.34)));
+            ctx.font = `700 ${singleSize.toFixed(1)}px ${fontFamily}`;
+            drawCenteredText(ctx, valTxt, cx, cy);
+          }
         }
       }
 
@@ -2807,10 +2825,11 @@
   }
 
   function renderEvalBar() {
+    const outcome = detectOutcome(currentMoves());
     const pv1 = state.pvMap.get(1);
-    const hasSearchScore = Boolean(pv1 && pv1.score != null);
-    const fallbackEval = !hasSearchScore && state.mode === "ai-vs-ai" ? state.lastAiEval : null;
-    const hasEval = hasSearchScore || Boolean(fallbackEval);
+    const hasSearchScore = Boolean(!outcome && pv1 && Number.isFinite(pv1.score));
+    const fallbackEval = !outcome && !hasSearchScore && state.mode === "ai-vs-ai" ? state.lastAiEval : null;
+    const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval);
     const showEval = (state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai";
     const wrap = $("eval-bar-wrap");
     if (wrap) {
@@ -2840,22 +2859,38 @@
     let evalRule = state.rule;
     let evalUseCal = state.nnueLoaded;
 
-    if (hasSearchScore) {
-      const stmIsBlack = pv1.stmIsBlack ?? isBlackTurn();
-      blackCp = stmIsBlack ? pv1.score : -pv1.score;
-      evalPly = pv1.ply ?? state.ply;
-      evalRule = pv1.rule ?? state.rule;
-      evalUseCal = pv1.nnueLoaded ?? state.nnueLoaded;
-    } else if (fallbackEval) {
-      blackCp = fallbackEval.blackCp;
-      evalPly = fallbackEval.ply ?? state.ply;
-      evalRule = fallbackEval.rule ?? state.rule;
-      evalUseCal = fallbackEval.nnueLoaded ?? state.nnueLoaded;
-    }
+    if (outcome) {
+      if (outcome.winner === "black") {
+        b10 = 1000;
+        d10 = 0;
+        w10 = 0;
+      } else if (outcome.winner === "white") {
+        b10 = 0;
+        d10 = 0;
+        w10 = 1000;
+      } else {
+        b10 = 0;
+        d10 = 1000;
+        w10 = 0;
+      }
+    } else {
+      if (hasSearchScore) {
+        const stmIsBlack = pv1.stmIsBlack ?? isBlackTurn();
+        blackCp = stmIsBlack ? pv1.score : -pv1.score;
+        evalPly = pv1.ply ?? state.ply;
+        evalRule = pv1.rule ?? state.rule;
+        evalUseCal = pv1.nnueLoaded ?? state.nnueLoaded;
+      } else if (fallbackEval) {
+        blackCp = fallbackEval.blackCp;
+        evalPly = fallbackEval.ply ?? state.ply;
+        evalRule = fallbackEval.rule ?? state.rule;
+        evalUseCal = fallbackEval.nnueLoaded ?? state.nnueLoaded;
+      }
 
-    if (hasEval && blackCp != null) {
-      const wdl = computeWdlFromBlackCp(blackCp, evalPly, evalRule, evalUseCal);
-      [b10, d10, w10] = quantizeWdlTriplet(wdl.b, wdl.d, wdl.w, 1000);
+      if (hasEval && Number.isFinite(blackCp)) {
+        const wdl = computeWdlFromBlackCp(blackCp, evalPly, evalRule, evalUseCal);
+        [b10, d10, w10] = quantizeWdlTriplet(wdl.b, wdl.d, wdl.w, 1000);
+      }
     }
 
     const bStr = (b10 / 10).toFixed(1);
@@ -2880,11 +2915,17 @@
     }
 
     const scoreEl = $("eval-score");
-    scoreEl.textContent = blackCp == null ? "—" : formatScoreLong(blackCp, true);
-    const clsCp = blackCp == null ? 0 : blackCp;
-    scoreEl.className =
-      "eval-score" +
-      (clsCp >= MATE_THRESHOLD ? " win" : clsCp <= -MATE_THRESHOLD ? " loss" : clsCp < -20 ? " neg" : "");
+    if (outcome) {
+      scoreEl.textContent = outcome.winner === "black" ? "黑胜" : outcome.winner === "white" ? "白胜" : "和棋";
+      scoreEl.className =
+        "eval-score" + (outcome.winner === "black" ? " win" : outcome.winner === "white" ? " loss" : "");
+    } else {
+      scoreEl.textContent = !Number.isFinite(blackCp) ? "—" : formatScoreLong(blackCp, true);
+      const clsCp = Number.isFinite(blackCp) ? blackCp : 0;
+      scoreEl.className =
+        "eval-score" +
+        (clsCp >= MATE_THRESHOLD ? " win" : clsCp <= -MATE_THRESHOLD ? " loss" : clsCp < -20 ? " neg" : "");
+    }
   }
 
   function createPvRowElement() {
@@ -3151,7 +3192,7 @@
     if (state.playTimer) return stopAutoPlay();
     const len = activeLine().length;
     if (len === 0) return;
-    if (state.ply >= len) state.ply = 0;
+    if (state.ply >= len) goToPly(0);
     $("b-play").innerHTML = ICON_PAUSE;
     state.playTimer = setInterval(() => {
       if (state.ply >= activeLine().length) return stopAutoPlay();

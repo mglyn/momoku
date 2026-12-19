@@ -97,6 +97,8 @@
 :root[data-theme="light"] .ios-tile.tile-danger:active:not(:disabled) { background: rgba(209, 36, 47, 0.1); border-color: rgba(209, 36, 47, 0.34); color: #a31520; }
 :root[data-theme="light"] .ios-seg button.on { background: #ffffff; color: var(--text-strong); box-shadow: 0 1px 3px rgba(17, 19, 23, 0.12); }
 :root[data-theme="light"] .pv-table tbody tr.pv-selected { background: rgba(75, 156, 245, 0.12); }
+:root[data-theme="light"] .pv-wdl { color: var(--muted); }
+:root[data-theme="light"] .pv-table tbody tr.pv-selected .pv-wdl { color: #374151; }
 :root[data-theme="light"] .pv-detail { background: rgba(75, 156, 245, 0.08); border-color: rgba(75, 156, 245, 0.24); }
 @media (hover: hover) and (pointer: fine) {
   :root[data-theme="light"] .perf-close:hover { background: rgba(17, 19, 23, 0.07); }
@@ -773,8 +775,11 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .pv-wdl {
   display: block;
   font-size: 0.69rem;
-  color: var(--muted);
+  color: #b4b8c2;
   font-weight: 500;
+}
+.pv-table tbody tr.pv-selected .pv-wdl {
+  color: #d6e4f5;
 }
 .pv-line {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
