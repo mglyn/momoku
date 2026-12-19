@@ -30,13 +30,21 @@ if (typeof window === "undefined") {
     const retained = new Set(recentCacheNames);
     return caches
       .keys()
-      .then((names) =>
-        Promise.all(
-          names
-            .filter((name) => name.startsWith(ASSET_CACHE_PREFIX) && !retained.has(name))
+      .then((names) => {
+        const assetNames = names.filter((name) => name.startsWith(ASSET_CACHE_PREFIX));
+        // Only prune once more than MAX_RETAINED_ASSET_CACHES versions exist so an idle-restarted
+        // SW serving an older tab never deletes a coexisting newer tab's cache.
+        if (assetNames.length <= MAX_RETAINED_ASSET_CACHES) return;
+        for (const name of assetNames) {
+          if (retained.size >= MAX_RETAINED_ASSET_CACHES) break;
+          retained.add(name);
+        }
+        return Promise.all(
+          assetNames
+            .filter((name) => !retained.has(name))
             .map((name) => caches.delete(name))
-        )
-      )
+        );
+      })
       .catch(() => {});
   }
 
@@ -49,23 +57,40 @@ if (typeof window === "undefined") {
     });
   }
 
+  function withTimeout(promise, timeoutMs, fallbackValue) {
+    let timer = null;
+    return Promise.race([
+      Promise.resolve(promise).catch(() => fallbackValue),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  }
+
+  function matchCacheWithTimeout(cacheName, cacheKey, timeoutMs = 400) {
+    if (typeof caches === "undefined") return Promise.resolve(null);
+    return withTimeout(
+      caches.open(cacheName).then((cache) => cache.match(cacheKey)),
+      timeoutMs,
+      null
+    );
+  }
+
   // Immutable versioned (?v=<sha>) same-origin assets (app.js, worker.js, wasm/*.js, wasm/*.wasm):
   // - Serve immediately from Cache Storage across visits and across all Emscripten pthread sub-workers.
   // - Deduplicate concurrent cold-load fetches so 16-32+ pthread workers share a single network request.
+  // - Guard Cache Storage reads with a short timeout so Safari Private Browsing never hangs on ephemeral storage.
   async function serveVersionedAsset(event, req, url, assetVer) {
     const cacheName = ASSET_CACHE_PREFIX + assetVer;
     const cacheKey = url.href;
 
-    if (typeof caches !== "undefined") {
-      try {
-        const cache = await caches.open(cacheName);
-        const hit = await cache.match(cacheKey);
-        if (hit) {
-          const pruneTask = recordAndPruneAssetCaches(cacheName);
-          if (typeof event.waitUntil === "function") event.waitUntil(pruneTask);
-          return hit;
-        }
-      } catch {}
+    const hit = await matchCacheWithTimeout(cacheName, cacheKey, 400);
+    if (hit) {
+      const pruneTask = recordAndPruneAssetCaches(cacheName);
+      if (typeof event.waitUntil === "function") event.waitUntil(pruneTask);
+      return hit;
     }
 
     let loadPromise = inFlightVersioned.get(cacheKey);
@@ -87,11 +112,14 @@ if (typeof window === "undefined") {
           body,
         };
         if (response.ok && response.status === 200 && typeof caches !== "undefined") {
-          cacheWriteDone = caches
-            .open(cacheName)
-            .then((cache) => cache.put(cacheKey, buildResponseFromEntry(entry)))
-            .then(() => recordAndPruneAssetCaches(cacheName))
-            .catch(() => {});
+          cacheWriteDone = withTimeout(
+            caches
+              .open(cacheName)
+              .then((cache) => cache.put(cacheKey, buildResponseFromEntry(entry)))
+              .then(() => recordAndPruneAssetCaches(cacheName)),
+            1500,
+            undefined
+          );
           if (typeof event.waitUntil === "function") {
             event.waitUntil(cacheWriteDone);
           }
@@ -149,12 +177,13 @@ if (typeof window === "undefined") {
       return;
     }
 
-    // Always revalidate HTML navigations (ETag / 304) so mobile Safari never stays pinned
-    // to a stale index.html referencing an older cache-busted app.js after a Pages deploy.
-    const fetchPromise =
-      req.mode === "navigate"
-        ? fetch(req.url, { cache: "no-cache", credentials: "same-origin" }).catch(() => fetch(req))
-        : fetch(req);
+    // Always revalidate HTML navigations (ETag / 304) and SW script updates so mobile Safari
+    // never stays pinned to a stale index.html or legacy uncached coi-serviceworker.js.
+    const mustRevalidate =
+      req.mode === "navigate" || url.pathname.endsWith("/coi-serviceworker.js");
+    const fetchPromise = mustRevalidate
+      ? fetch(req.url, { cache: "no-cache", credentials: "same-origin" }).catch(() => fetch(req))
+      : fetch(req);
 
     event.respondWith(
       fetchPromise
@@ -174,21 +203,30 @@ if (typeof window === "undefined") {
   });
 } else {
   (function registerCoiServiceWorker() {
-    if (window.crossOriginIsolated) return;
     if (!("serviceWorker" in navigator)) return;
     if (!window.isSecureContext) return;
     // Allow opting out via ?coi=0 for debugging single-thread fallback.
     if (new URLSearchParams(window.location.search).get("coi") === "0") return;
+    // On hosts with native HTTP COOP/COEP (e.g. Cloudflare Pages), crossOriginIsolated is
+    // already true without any Service Worker controller — skip registration completely.
+    // On static hosts where coi-serviceworker IS controlling the page, still call register()
+    // with updateViaCache: "none" so existing devices upgrade immediately to newer SW builds.
+    if (window.crossOriginIsolated && !navigator.serviceWorker.controller) return;
 
     const RELOAD_KEY = "momoku-coi-reloaded";
     navigator.serviceWorker
-      .register("./coi-serviceworker.js")
+      .register("./coi-serviceworker.js", { updateViaCache: "none" })
       .then((reg) => {
+        if (navigator.serviceWorker.controller) {
+          reg.update().catch(() => {});
+        }
         const triggerReload = () => {
-          if (!window.crossOriginIsolated && sessionStorage.getItem(RELOAD_KEY) !== "1") {
-            sessionStorage.setItem(RELOAD_KEY, "1");
-            window.location.reload();
-          }
+          try {
+            if (!window.crossOriginIsolated && sessionStorage.getItem(RELOAD_KEY) !== "1") {
+              sessionStorage.setItem(RELOAD_KEY, "1");
+              window.location.reload();
+            }
+          } catch {}
         };
         if (reg.active && !navigator.serviceWorker.controller) {
           triggerReload();
