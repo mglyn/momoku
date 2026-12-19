@@ -2115,9 +2115,10 @@
 
   function updateRuleControls() {
     const meta = getRuleMeta(state.rule);
-    document.querySelectorAll("#rule-seg button[data-rule]").forEach((btn) => {
-      btn.classList.toggle("on", btn.dataset.rule === state.rule);
-    });
+    const chipVal = $("rule-chip-value");
+    if (chipVal) chipVal.textContent = meta.label;
+    const chipBtn = $("btn-rule-chip");
+    if (chipBtn) chipBtn.title = `当前规则：${meta.label}（${meta.desc}）· 点击打开设置切换`;
     const optGroup = $("opt-rule-group");
     if (optGroup) {
       optGroup.querySelectorAll("button[data-val]").forEach((btn) => {
@@ -2281,12 +2282,13 @@
   }
 
   /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
+  // Muted editorial jewel palette harmonized with warm wood and dark/light UI surfaces.
   const CAND_TIER_COLORS = {
-    "cand-tier-best": "rgba(22, 163, 74, 0.92)",
-    "cand-tier-good": "rgba(13, 148, 136, 0.88)",
-    "cand-tier-ok": "rgba(0, 122, 204, 0.88)",
-    "cand-tier-warn": "rgba(202, 138, 4, 0.88)",
-    "cand-tier-bad": "rgba(220, 38, 38, 0.86)",
+    "cand-tier-best": "rgba(60, 130, 102, 0.90)",
+    "cand-tier-good": "rgba(74, 124, 134, 0.88)",
+    "cand-tier-ok": "rgba(88, 118, 150, 0.88)",
+    "cand-tier-warn": "rgba(152, 117, 66, 0.90)",
+    "cand-tier-bad": "rgba(162, 92, 92, 0.86)",
   };
   let cachedBoardFont = null;
   function getBoardFont() {
@@ -2308,10 +2310,108 @@
     return cachedBoardFont;
   }
 
+  // Pixel-exact optical glyph centering: renders each (font, text) once onto a tiny 3x oversampled
+  // offscreen canvas and measures the actual rendered ink bounds + optical X balance so digits and
+  // percentages sit dead-center inside stones and candidate badges across every OS/browser font.
+  const GLYPH_MEASURE_W = 168;
+  const GLYPH_MEASURE_H = 96;
+  const GLYPH_OVERSAMPLE = 3;
+  const GLYPH_OFFSET_CACHE = new Map();
+  let glyphMeasureCtx = null;
+
+  function getGlyphMeasureCtx() {
+    if (glyphMeasureCtx !== null) return glyphMeasureCtx;
+    try {
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        glyphMeasureCtx = false;
+        return false;
+      }
+      const c = document.createElement("canvas");
+      c.width = GLYPH_MEASURE_W;
+      c.height = GLYPH_MEASURE_H;
+      const g = c.getContext && c.getContext("2d", { willReadFrequently: true });
+      glyphMeasureCtx = g && typeof g.getImageData === "function" ? g : false;
+    } catch {
+      glyphMeasureCtx = false;
+    }
+    return glyphMeasureCtx;
+  }
+
+  function measureGlyphInkOffset(font, text) {
+    const key = `${font}|${text}`;
+    if (GLYPH_OFFSET_CACHE.has(key)) return GLYPH_OFFSET_CACHE.get(key);
+    const g = getGlyphMeasureCtx();
+    if (!g) return null;
+    try {
+      const S = GLYPH_OVERSAMPLE;
+      const anchorPxX = GLYPH_MEASURE_W / 2;
+      const anchorPxY = GLYPH_MEASURE_H / 2;
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, GLYPH_MEASURE_W, GLYPH_MEASURE_H);
+      g.setTransform(S, 0, 0, S, 0, 0);
+      g.font = font;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillStyle = "#ffffff";
+      g.fillText(text, anchorPxX / S, anchorPxY / S);
+      const data = g.getImageData(0, 0, GLYPH_MEASURE_W, GLYPH_MEASURE_H).data;
+      let minX = GLYPH_MEASURE_W;
+      let maxX = -1;
+      let minY = GLYPH_MEASURE_H;
+      let maxY = -1;
+      let sumAX = 0;
+      let sumA = 0;
+      for (let y = 0; y < GLYPH_MEASURE_H; y++) {
+        const rowOff = y * GLYPH_MEASURE_W * 4;
+        for (let x = 0; x < GLYPH_MEASURE_W; x++) {
+          const a = data[rowOff + x * 4 + 3];
+          if (a >= 24) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            sumAX += a * (x + 0.5);
+            sumA += a;
+          }
+        }
+      }
+      if (
+        maxX < minX ||
+        maxY < minY ||
+        sumA <= 0 ||
+        maxX - minX + 1 >= GLYPH_MEASURE_W - 4 ||
+        maxY - minY + 1 >= GLYPH_MEASURE_H - 4
+      ) {
+        return null;
+      }
+      const boxCx = (minX + maxX + 1) / 2;
+      const massCx = sumAX / sumA;
+      // Blend geometric ink-box center with subtle optical mass balance for asymmetric digits like "1"/"7".
+      const opticalCx = boxCx * 0.75 + massCx * 0.25;
+      const boxCy = (minY + maxY + 1) / 2;
+      const ox = Math.max(-6, Math.min(6, (anchorPxX - opticalCx) / S));
+      const oy = Math.max(-6, Math.min(6, (anchorPxY - boxCy) / S));
+      const res = { ox, oy };
+      if (GLYPH_OFFSET_CACHE.size >= 512) GLYPH_OFFSET_CACHE.clear();
+      GLYPH_OFFSET_CACHE.set(key, res);
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
   function drawCenteredText(ctx, text, cx, cy) {
+    const str = String(text ?? "");
+    const ink = measureGlyphInkOffset(ctx.font, str);
+    if (ink) {
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(str, cx + ink.ox, cy + ink.oy);
+      return;
+    }
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
-    const m = ctx.measureText(text);
+    const m = ctx.measureText(str);
     const ascent = m.actualBoundingBoxAscent;
     const descent = m.actualBoundingBoxDescent;
     if (Number.isFinite(ascent) && Number.isFinite(descent) && ascent > 0) {
@@ -2319,10 +2419,10 @@
         Number.isFinite(m.actualBoundingBoxLeft) && Number.isFinite(m.actualBoundingBoxRight)
           ? (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2
           : 0;
-      ctx.fillText(text, cx + dx, cy + (ascent - descent) / 2);
+      ctx.fillText(str, cx + dx, cy + (ascent - descent) / 2);
     } else {
       ctx.textBaseline = "middle";
-      ctx.fillText(text, cx, cy);
+      ctx.fillText(str, cx, cy);
     }
   }
   let boardGeom = { cssSize: 390, pad: 11, inner: 368, cell: 368 / BOARD_SIZE };
@@ -2374,7 +2474,19 @@
     const canvas = $("board-canvas");
     if (!canvas) return;
     canvas.addEventListener("click", (e) => {
+      if (e.button !== 0) return;
       handleBoardTapAt(e.clientX, e.clientY);
+    });
+    // Desktop mouse right-click on the board undoes the previous move without opening browser context menu.
+    canvas.addEventListener("contextmenu", (e) => {
+      const isDesktopMouse =
+        typeof e.pointerType === "string" && e.pointerType
+          ? e.pointerType === "mouse"
+          : !window.matchMedia || window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+      if (!isDesktopMouse) return;
+      e.preventDefault();
+      if (state.mode === "ai-vs-ai") return;
+      undoMove();
     });
     canvas.addEventListener("pointermove", (e) => {
       if (e.pointerType !== "mouse") return;
@@ -2658,15 +2770,15 @@
 
           if (cand.rank === 1) {
             ctx.beginPath();
-            ctx.arc(cx, cy, badgeR + 1.5, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(34, 197, 94, 0.45)";
-            ctx.lineWidth = 2;
+            ctx.arc(cx, cy, badgeR + 1.4, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(60, 130, 102, 0.28)";
+            ctx.lineWidth = 1.6;
             ctx.stroke();
 
             ctx.beginPath();
-            ctx.arc(cx, cy, badgeR - 0.5, 0, Math.PI * 2);
-            ctx.strokeStyle = "#fef08a";
-            ctx.lineWidth = 1.8;
+            ctx.arc(cx, cy, badgeR - 0.6, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(248, 241, 222, 0.68)";
+            ctx.lineWidth = 1.3;
             ctx.stroke();
           }
 
@@ -2734,6 +2846,34 @@
       // 9. Placed stones (Black & White) — exact CSS radial-gradient(farthest-corner) matte dome
       const stoneR = cell * 0.43;
       const lastIdx = moves.length - 1;
+
+      // 9a. Subtle under-stone outward-radiating warm crimson halo for the latest move.
+      // Drawn strictly beneath all stones so it emanates naturally from under the latest stone
+      // without clipping/misaligning on dark rims or tinting adjacent stones.
+      if (lastIdx >= 0) {
+        const [lx, ly] = moves[lastIdx];
+        if (!winSet.has(`${lx},${ly}`)) {
+          const lcx = cxOf(lx);
+          const lcy = cyOf(ly);
+          const glowGrad = ctx.createRadialGradient(lcx, lcy, stoneR * 0.85, lcx, lcy, stoneR * 1.62);
+          if (isLightBoard) {
+            glowGrad.addColorStop(0, "rgba(210, 74, 68, 0.56)");
+            glowGrad.addColorStop(0.42, "rgba(210, 74, 68, 0.28)");
+            glowGrad.addColorStop(0.74, "rgba(210, 74, 68, 0.09)");
+            glowGrad.addColorStop(1, "rgba(210, 74, 68, 0)");
+          } else {
+            glowGrad.addColorStop(0, "rgba(224, 80, 74, 0.62)");
+            glowGrad.addColorStop(0.42, "rgba(224, 80, 74, 0.32)");
+            glowGrad.addColorStop(0.74, "rgba(224, 80, 74, 0.10)");
+            glowGrad.addColorStop(1, "rgba(224, 80, 74, 0)");
+          }
+          ctx.beginPath();
+          ctx.arc(lcx, lcy, stoneR * 1.62, 0, Math.PI * 2);
+          ctx.fillStyle = glowGrad;
+          ctx.fill();
+        }
+      }
+
       for (let i = 0; i < moves.length; i++) {
         const [x, y] = moves[i];
         const key = `${x},${y}`;
@@ -2747,6 +2887,11 @@
         if (isWin) {
           ctx.shadowColor = "rgba(250, 204, 21, 0.72)";
           ctx.shadowBlur = 10;
+        } else if (isLast) {
+          ctx.shadowColor = isB ? "rgba(0, 0, 0, 0.44)" : "rgba(0, 0, 0, 0.32)";
+          ctx.shadowBlur = 2.8;
+          ctx.shadowOffsetX = 0.4;
+          ctx.shadowOffsetY = 1.0;
         } else {
           ctx.shadowColor = isB ? "rgba(0, 0, 0, 0.55)" : "rgba(0, 0, 0, 0.4)";
           ctx.shadowBlur = 3.5;
@@ -2788,12 +2933,6 @@
           ctx.arc(cx, cy, stoneR + 1.2, 0, Math.PI * 2);
           ctx.strokeStyle = "#facc15";
           ctx.lineWidth = Math.max(2.2, cell * 0.075);
-          ctx.stroke();
-        } else if (isLast) {
-          ctx.beginPath();
-          ctx.arc(cx, cy, stoneR + 0.9, 0, Math.PI * 2);
-          ctx.strokeStyle = "#f14c4c";
-          ctx.lineWidth = Math.max(2, cell * 0.068);
           ctx.stroke();
         }
 
@@ -3494,10 +3633,13 @@
     const openSheet = (expandImport = false) => {
       $("sheet-backdrop").classList.remove("hidden");
       $("settings-sheet").classList.remove("hidden");
+      const body = $("settings-sheet")?.querySelector(".sheet-body");
       if (expandImport) {
         const sec = $("sec-import");
         sec.open = true;
         setTimeout(() => $("moves-input").focus(), 40);
+      } else if (body) {
+        body.scrollTop = 0;
       }
     };
     const closeSheet = () => {
@@ -3507,16 +3649,14 @@
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
     $("badge-nnue").onclick = () => openSheet(false);
+    const ruleChipBtn = $("btn-rule-chip");
+    if (ruleChipBtn) ruleChipBtn.onclick = () => openSheet(false);
     $("btn-open-import").onclick = () => openSheet(true);
     $("btn-close-settings").onclick = closeSheet;
     $("sheet-backdrop").onclick = closeSheet;
 
     document.querySelectorAll("#mode-seg button").forEach((btn) => {
       btn.onclick = () => setMode(btn.dataset.mode);
-    });
-
-    document.querySelectorAll("#rule-seg button[data-rule]").forEach((btn) => {
-      btn.onclick = () => setRule(btn.dataset.rule);
     });
 
     $("btn-toggle-analyze").onclick = () => {

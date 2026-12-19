@@ -68,6 +68,16 @@
   <!-- LEVEL 1: Primary Stage (Eval + 15x15 Board + Big iOS Action Tiles + Mode) -->
   <section class="stage-col">
     <div class="panel board-panel">
+      <!-- Board Top Strip: Clickable Rule Indicator + Turn Status -->
+      <div class="board-head">
+        <button id="btn-rule-chip" class="rule-chip" type="button" title="点击打开设置切换对局规则">
+          <span class="rule-chip-label">规则</span>
+          <span id="rule-chip-value" class="rule-chip-value">无禁手</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <span id="turn-hint" class="turn-chip">黑走 · #1</span>
+      </div>
+
       <!-- Compact Evaluation Bar -->
       <div id="eval-bar-wrap" class="eval-bar-wrap eval-off">
         <div class="eval-meta">
@@ -75,7 +85,6 @@
           <span class="eval-center">
             <span id="eval-score" class="eval-score">—</span>
             <span id="wdl-draw" class="draw-chip hidden" title="和棋概率">和 —</span>
-            <span id="turn-hint" class="turn-chip">黑走 · #1</span>
           </span>
           <span class="side-label" title="白方胜率"><span id="wdl-white">—</span><i class="mini-stone w"></i></span>
         </div>
@@ -152,13 +161,6 @@
         <button type="button" data-mode="play-black">执黑对弈</button>
         <button type="button" data-mode="play-white">执白对弈</button>
         <button type="button" data-mode="ai-vs-ai">AI 互搏</button>
-      </div>
-
-      <!-- Rule Segmented Control -->
-      <div class="ios-seg rule-seg" id="rule-seg" role="tablist" aria-label="对局规则">
-        <button type="button" class="on" data-rule="freestyle" title="无禁手 (Freestyle)：黑白五连及以上即胜">无禁手</button>
-        <button type="button" data-rule="standard" title="长连不胜 (Standard)：黑白恰好五连胜，长连不胜">长连不胜</button>
-        <button type="button" data-rule="renju" title="有禁手 (Renju)：黑有长连/四四/三三禁手，白五连及以上胜">有禁手</button>
       </div>
     </div>
   </section>
