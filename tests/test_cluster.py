@@ -5985,6 +5985,245 @@ const runCase = async (job, moves) => {
         mc.validate_spsa_openings_not_held_out("stc_uho", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle")
         mc.validate_spsa_openings_not_held_out("stc_uho", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, "renju")
 
+    def test_delete_job_api_safety_cleanup_cli_and_dashboard(self) -> None:
+        # 1. Create an SPRT job (starts queued), claim 1 pair (running + 1 done + 1 leased), and a second queued SPRT job
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-del-job",
+                "name": "epyc-del-job",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "cpu_count": 16,
+                "max_threads": 8,
+                "slots": 8,
+            }
+        )
+        jid_sprt = self.store.create_sprt_job(
+            {
+                "name": "sprt-to-delete",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 6,
+                "batch_size": 2,
+                "no_nnue": True,
+                "lease_ttl_s": 600.0,
+            }
+        )["job_id"]
+        jid_queued = self.store.create_sprt_job(
+            {
+                "name": "sprt-still-queued",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "max_pairs": 4,
+                "batch_size": 1,
+                "no_nnue": True,
+                "priority": -1,
+            }
+        )["job_id"]
+
+        # Auth required for DELETE /api/jobs/<id> and POST /api/jobs/<id>/delete
+        with self.assertRaises(mc.HTTPClientError) as ctx_401_d:
+            mc.http_json(self.url, f"/api/jobs/{jid_queued}", "DELETE", None, token="wrong")
+        self.assertEqual(ctx_401_d.exception.status_code, 401)
+        with self.assertRaises(mc.HTTPClientError) as ctx_401_p:
+            mc.http_json(self.url, f"/api/jobs/{jid_queued}/delete", "POST", {}, token="wrong")
+        self.assertEqual(ctx_401_p.exception.status_code, 401)
+
+        # Queued job cannot be deleted (409 Conflict)
+        with self.assertRaises(mc.HTTPClientError) as ctx_q:
+            mc.http_json(self.url, f"/api/jobs/{jid_queued}", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_q.exception.status_code, 409)
+
+        # Claim 2 tasks on jid_sprt, submit 1 result (creates job_trajectory + task_leases + done task)
+        c = self.store.claim_tasks("w-del-job", max_tasks=2, max_threads=1)
+        self.assertEqual(c["job"]["job_id"], jid_sprt)
+        self.assertEqual(len(c["tasks"]), 2)
+        t0 = c["tasks"][0]
+        self.store.submit_results(
+            "w-del-job", jid_sprt, [make_git_result(t0["task_idx"], t0["lease_epoch"])]
+        )
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-del-job",
+                "name": "epyc-del-job",
+                "current_job_id": jid_sprt,
+                "busy_slots": 1,
+                "slots": 8,
+            }
+        )
+
+        ov = mc.http_json(self.url, "/api/overview")
+        jobs_by_id = {j["job_id"]: j for j in ov["jobs"]}
+        self.assertFalse(jobs_by_id[jid_sprt]["deletable"])
+        self.assertFalse(jobs_by_id[jid_queued]["deletable"])
+        self.assertEqual(ov["stats"]["total_pairs_done"], 1)
+
+        # Running job cannot be deleted via DELETE or POST /delete (409 Conflict)
+        with self.assertRaises(mc.HTTPClientError) as ctx_run:
+            mc.http_json(self.url, f"/api/jobs/{jid_sprt}", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_run.exception.status_code, 409)
+        with self.assertRaises(mc.HTTPClientError) as ctx_run_p:
+            mc.http_json(self.url, f"/api/jobs/{jid_sprt}/delete", "POST", {}, token=self.token)
+        self.assertEqual(ctx_run_p.exception.status_code, 409)
+
+        # Draining job cannot be deleted (409 Conflict)
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE jobs SET status='draining', draining_since=? WHERE job_id=?",
+                (time.time(), jid_sprt),
+            )
+        with self.assertRaises(mc.HTTPClientError) as ctx_drain:
+            mc.http_json(self.url, f"/api/jobs/{jid_sprt}", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_drain.exception.status_code, 409)
+
+        # Unknown job and malformed nested paths return 404
+        with self.assertRaises(mc.HTTPClientError) as ctx_404:
+            mc.http_json(self.url, "/api/jobs/no-such-job", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_404.exception.status_code, 404)
+        with self.assertRaises(mc.HTTPClientError) as ctx_404_nested:
+            mc.http_json(self.url, "/api/jobs/bad/nested", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_404_nested.exception.status_code, 404)
+
+        # Cancel jid_sprt -> becomes deletable, then verify defensive active-lease guard
+        self.store.cancel_job(jid_sprt)
+        self.assertTrue(self.store.get_job_detail(jid_sprt)["deletable"])
+        now = time.time()
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET state='leased', lease_worker='w-del-job', lease_expires_at=? "
+                "WHERE job_id=? AND task_idx=1",
+                (now + 600.0, jid_sprt),
+            )
+        self.assertFalse(self.store.get_job_detail(jid_sprt)["deletable"])
+        with self.assertRaises(mc.HTTPClientError) as ctx_leased:
+            mc.http_json(self.url, f"/api/jobs/{jid_sprt}", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_leased.exception.status_code, 409)
+        # Once the stale lease expires, delete_job reclaims it and deletes cleanly
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND task_idx=1",
+                (now - 10.0, jid_sprt),
+            )
+
+        res_del = mc.http_json(self.url, f"/api/jobs/{jid_sprt}", "DELETE", None, token=self.token)
+        self.assertTrue(res_del["deleted"])
+        self.assertEqual(res_del["job_id"], jid_sprt)
+        self.assertEqual(res_del["status"], "CANCELLED")
+
+        # Verify all dependent tables and worker.current_job_id were cleaned up
+        for tbl in ("jobs", "tasks", "job_trajectory", "task_leases", "spsa_updates"):
+            cnt = int(
+                self.store.conn.execute(
+                    f"SELECT COUNT(*) AS c FROM {tbl} WHERE job_id=?", (jid_sprt,)
+                ).fetchone()["c"]
+            )
+            self.assertEqual(cnt, 0, f"table {tbl} still contains rows for deleted job")
+        w_cur = self.store.conn.execute(
+            "SELECT current_job_id FROM workers WHERE worker_id='w-del-job'"
+        ).fetchone()["current_job_id"]
+        self.assertIsNone(w_cur)
+
+        # Repeating DELETE returns 404
+        with self.assertRaises(mc.HTTPClientError) as ctx_404_again:
+            mc.http_json(self.url, f"/api/jobs/{jid_sprt}", "DELETE", None, token=self.token)
+        self.assertEqual(ctx_404_again.exception.status_code, 404)
+
+        # 2. Complete an SPSA job (populates spsa_updates), cancel remaining queued job, delete both
+        self.store.cancel_job(jid_queued)
+        jid_spsa = self.store.create_spsa_job(
+            {
+                "name": "spsa-to-delete",
+                "engine_ref": COMMIT_A,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(self.book),
+                "no_nnue": True,
+                "pairs_per_batch": 1,
+                "total_batches": 1,
+                "params": [{"name": "RazorBase", "initial": 150, "min": 50, "max": 300, "step": 10}],
+            }
+        )["job_id"]
+        cs = self.store.claim_tasks(
+            "w-del-job", max_tasks=1, max_threads=1, worker_capabilities=["async_spsa"]
+        )
+        st0 = cs["tasks"][0]
+        self.store.submit_results(
+            "w-del-job",
+            jid_spsa,
+            [
+                {
+                    "task_idx": st0["task_idx"],
+                    "lease_epoch": st0["lease_epoch"],
+                    "pair_idx": st0["pair_idx"],
+                    "matchup_id": 0,
+                    "opening_id": st0["opening_id"],
+                    "rule": "freestyle",
+                    "spsa_pairs": 1,
+                    "wins": 1,
+                    "draws": 1,
+                    "losses": 0,
+                    "forfeit": None,
+                    "base_sha256": SHA_A,
+                    "cand_sha256": SHA_A,
+                    "base_source": f"git:{COMMIT_A}",
+                    "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical",
+                    "cand_nnue_mode": "classical",
+                }
+            ],
+        )
+        self.assertEqual(self.store.get_job_detail(jid_spsa)["status"], "COMPLETED")
+        self.assertGreater(
+            int(
+                self.store.conn.execute(
+                    "SELECT COUNT(*) AS c FROM spsa_updates WHERE job_id=?", (jid_spsa,)
+                ).fetchone()["c"]
+            ),
+            0,
+        )
+
+        # Delete SPSA job via POST /api/jobs/<id>/delete
+        res_spsa_del = mc.http_json(
+            self.url, f"/api/jobs/{jid_spsa}/delete", "POST", {}, token=self.token
+        )
+        self.assertTrue(res_spsa_del["deleted"])
+        self.assertEqual(
+            int(
+                self.store.conn.execute(
+                    "SELECT COUNT(*) AS c FROM spsa_updates WHERE job_id=?", (jid_spsa,)
+                ).fetchone()["c"]
+            ),
+            0,
+        )
+
+        # Delete last remaining job via CLI `delete-job` -> fleet_idle_since cleared & overview empty
+        p = mc.build_parser()
+        args_del = p.parse_args(
+            ["delete-job", "--server", self.url, "--token", self.token, "--job-id", jid_queued]
+        )
+        self.assertEqual(args_del.job_id, jid_queued)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = args_del.func(args_del)
+        self.assertEqual(rc, 0)
+        cli_out = json.loads(buf.getvalue())
+        self.assertTrue(cli_out["deleted"])
+        self.assertEqual(cli_out["job_id"], jid_queued)
+
+        ov_empty = mc.http_json(self.url, "/api/overview")
+        self.assertEqual(ov_empty["jobs"], [])
+        self.assertEqual(ov_empty["stats"]["total_pairs_done"], 0)
+        self.assertIsNone(ov_empty["fleet"]["idle_since"])
+
+        # Dashboard HTML exposes delete-job button and safe row click filtering
+        html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("data-del-job", html)
+        self.assertIn("/api/jobs/${encodeURIComponent(jid)}", html)
+        self.assertIn("ev.target.closest('button')", html)
+
 
 if __name__ == "__main__":
     unittest.main()
