@@ -1927,7 +1927,7 @@
     state.latestStats = { depth: null, seldepth: null, nodes: null, nps: null, time: null };
   }
 
-  function triggerEngineForPosition(forceAiPlay = false) {
+  function triggerEngineForPosition(forceAiPlay = false, { suppressAi = false } = {}) {
     clearTimeout(state.aiNextTimer);
     if (!state.engineReady) {
       clearTransientAnalysis();
@@ -1957,7 +1957,7 @@
       return;
     }
 
-    if (forceAiPlay || isAiTurn(moves)) {
+    if (forceAiPlay || (!suppressAi && !state.playTimer && isAiTurn(moves))) {
       state.thinking = true;
       $("search-state").textContent = "AI 思考中…";
       const swapable = isSwap1Available(moves);
@@ -1985,7 +1985,12 @@
       });
     } else {
       state.thinking = false;
-      $("search-state").textContent = state.mode === "analyze" ? "未开启分析" : "等待你的落子";
+      $("search-state").textContent =
+        suppressAi || state.playTimer
+          ? "自动回放中"
+          : state.mode === "analyze"
+          ? "未开启分析"
+          : "等待你的落子";
       worker.postMessage({ type: "stop", seq: state.seq });
     }
     renderAll();
@@ -2047,14 +2052,14 @@
     }
   }
 
-  function goToPly(target) {
+  function goToPly(target, opts = undefined) {
     const line = activeLine();
     const nextPly = Math.max(0, Math.min(line.length, target));
     if (nextPly === state.ply) return;
     state.ply = nextPly;
     state.lastAiEval = null;
     syncUrlHash();
-    triggerEngineForPosition();
+    triggerEngineForPosition(false, opts);
   }
 
   function undoMove() {
@@ -2664,8 +2669,14 @@
             drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
             ctx.globalAlpha = 1;
           } else {
-            const singleSize = Math.max(8.2, Math.min(12.2, cell * (valTxt.length >= 4 ? 0.28 : 0.34)));
+            let singleSize = Math.max(7.2, Math.min(12.2, cell * (valTxt.length >= 4 ? 0.27 : 0.34)));
             ctx.font = `700 ${singleSize.toFixed(1)}px ${fontFamily}`;
+            const maxInnerW = Math.max(8, (badgeR - (cand.rank === 1 ? 1.4 : 0.4)) * 1.72);
+            const measuredW = ctx.measureText(valTxt).width;
+            if (Number.isFinite(measuredW) && measuredW > maxInnerW) {
+              singleSize = Math.max(5.8, singleSize * (maxInnerW / measuredW));
+              ctx.font = `700 ${singleSize.toFixed(1)}px ${fontFamily}`;
+            }
             drawCenteredText(ctx, valTxt, cx, cy);
           }
         }
@@ -3192,11 +3203,11 @@
     if (state.playTimer) return stopAutoPlay();
     const len = activeLine().length;
     if (len === 0) return;
-    if (state.ply >= len) goToPly(0);
+    if (state.ply >= len) goToPly(0, { suppressAi: true });
     $("b-play").innerHTML = ICON_PAUSE;
     state.playTimer = setInterval(() => {
       if (state.ply >= activeLine().length) return stopAutoPlay();
-      goToPly(state.ply + 1);
+      goToPly(state.ply + 1, { suppressAi: true });
     }, 450);
   }
 
