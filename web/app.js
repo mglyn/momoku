@@ -748,6 +748,7 @@
   let workerBootReceivedMsg = false;
   let workerFirstMsgTimer = null;
   let workerReadyTimer = null;
+  let workerBootStartedAtMs = 0;
   let worker = null;
 
   function buildWorkerUrl(variant = activeVariantOverride, retryIdx = 0) {
@@ -783,6 +784,7 @@
   function failWorkerBoot(message) {
     clearWorkerBootTimers();
     terminateActiveWorker();
+    state.engineReady = false;
     state.thinking = false;
     setAiPlaying(false);
     $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>启动超时</span>`;
@@ -793,6 +795,9 @@
 
   function startWorkerBoot(variant = activeVariantOverride, { isRetry = false, statusText = null } = {}) {
     clearWorkerBootTimers();
+    if (!isRetry || !workerBootStartedAtMs) {
+      workerBootStartedAtMs = performance.now();
+    }
     activeVariantOverride = variant;
     workerBootReceivedMsg = false;
     terminateActiveWorker();
@@ -907,6 +912,7 @@
     }
     clearWorkerBootTimers();
     terminateActiveWorker();
+    state.engineReady = false;
     state.thinking = false;
     setAiPlaying(false);
     $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
@@ -1014,9 +1020,12 @@
         });
       }
 
+      const e2eMs = workerBootStartedAtMs ? Math.round(performance.now() - workerBootStartedAtMs) : null;
       const timingText = msg.timings
-        ? `, startup=${msg.timings.totalMs}ms (fetch=${msg.timings.fetchMs}ms, compile=${msg.timings.compileMs}ms, pool=${msg.timings.poolMs}ms, setup=${msg.timings.setupMs}ms)`
-        : "";
+        ? `, startup=${msg.timings.totalMs}ms${e2eMs !== null ? ` (e2e=${e2eMs}ms, ` : " ("}fetch=${msg.timings.fetchMs}ms, compile=${msg.timings.compileMs}ms, pool=${msg.timings.poolMs}ms, setup=${msg.timings.setupMs}ms)`
+        : e2eMs !== null
+          ? `, startup e2e=${e2eMs}ms`
+          : "";
       appendLog(
         `Engine ready: ${msg.variant} (${msg.isa}), rule=${state.rule}, pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}${timingText}`
       );
