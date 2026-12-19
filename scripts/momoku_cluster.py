@@ -70,8 +70,23 @@ TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 3
 COORDINATOR_PROTOCOL_VERSION = 2
 LEGACY_REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
-COORDINATOR_CAPABILITIES = ("standard_rule", "renju_rule", "pinned_reference_nps", "async_spsa", "pipelines", "only_job_id")
-WORKER_CAPABILITIES = ("draw_grace", "standard_rule", "renju_rule", "pinned_reference_nps", "async_spsa")
+COORDINATOR_CAPABILITIES = (
+    "standard_rule",
+    "renju_rule",
+    "pinned_reference_nps",
+    "async_spsa",
+    "pipelines",
+    "only_job_id",
+    "win_adjudication",
+)
+WORKER_CAPABILITIES = (
+    "draw_grace",
+    "standard_rule",
+    "renju_rule",
+    "pinned_reference_nps",
+    "async_spsa",
+    "win_adjudication",
+)
 
 
 def required_capability_for_rule(rule: str) -> str | None:
@@ -1396,6 +1411,14 @@ def analyze_cluster_job_anomalies(
                     cand_b_pts = 1.0 if cand_won else 0.0
                 else:
                     cand_w_pts = 1.0 if cand_won else 0.0
+            elif end in mt.WIN_ADJUDICATION_ENDS:
+                win_col = res.get("winner_a" if g_tag == "a" else "winner_b")
+                if win_col in ("black", "white"):
+                    cand_won = (win_col == "black") if g_tag == "a" else (win_col == "white")
+                    if g_tag == "a":
+                        cand_b_pts = 1.0 if cand_won else 0.0
+                    else:
+                        cand_w_pts = 1.0 if cand_won else 0.0
             elif end in ("draw_adjudicated_score", "draw_adjudicated_ply", "board_full"):
                 if g_tag == "a":
                     cand_b_pts = 0.5
@@ -2681,6 +2704,7 @@ class ClusterStore:
         )
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
+        win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
@@ -2735,6 +2759,7 @@ class ClusterStore:
             "openings_name": openings_path.name,
             "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
+            "win_adjudication": win_adj,
             **({"follow_up": follow_up} if follow_up is not None else {}),
             **({"parent_job_id": str(spec["parent_job_id"])} if spec.get("parent_job_id") else {}),
         }
@@ -2895,6 +2920,7 @@ class ClusterStore:
                 )
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
+        win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         raw_openings = mt.load_match_openings(openings_path, draw_adj, rule=rule)
@@ -2956,6 +2982,7 @@ class ClusterStore:
             "openings_name": openings_path.name,
             "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
+            "win_adjudication": win_adj,
             **({"follow_up": follow_up} if follow_up is not None else {}),
         }
         theta_init = {p["name"]: float(p["initial"]) for p in params}
@@ -3111,6 +3138,8 @@ class ClusterStore:
                 "lease_ttl_s": cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S),
                 "no_draw_adjudication": cfg.get("draw_adjudication") is None,
                 "draw_adjudication": cfg.get("draw_adjudication"),
+                "no_win_adjudication": cfg.get("win_adjudication") is None,
+                "win_adjudication": cfg.get("win_adjudication"),
                 "follow_up": fu.get("follow_up"),
                 "parent_job_id": job_id,
             }
@@ -3156,6 +3185,8 @@ class ClusterStore:
                 "lease_ttl_s": cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S),
                 "no_draw_adjudication": cfg.get("draw_adjudication") is None,
                 "draw_adjudication": cfg.get("draw_adjudication"),
+                "no_win_adjudication": cfg.get("win_adjudication") is None,
+                "win_adjudication": cfg.get("win_adjudication"),
                 "follow_up": fu.get("follow_up"),
                 "parent_job_id": job_id,
             }
@@ -3260,6 +3291,7 @@ class ClusterStore:
         if lease_ttl_s < 30.0:
             raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
+        win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
@@ -3308,6 +3340,7 @@ class ClusterStore:
             "openings_name": openings_path.name,
             "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
+            "win_adjudication": win_adj,
         }
 
         task_rows = []
@@ -3573,6 +3606,8 @@ class ClusterStore:
             req_caps.append("pinned_reference_nps")
         if job_kind == "spsa":
             req_caps.append("async_spsa")
+        if cfg.get("win_adjudication") is not None:
+            req_caps.append("win_adjudication")
         if req_caps:
             if not worker_capabilities or any(cap not in worker_capabilities for cap in req_caps):
                 return False
@@ -5030,6 +5065,7 @@ class ClusterStore:
                 "spawned_job_id": sm.get("spawned_job_id"),
                 "budget_label": format_budget_label(cfg),
                 "draw_label": mt.format_draw_adjudication(cfg.get("draw_adjudication")),
+                "win_label": mt.format_win_adjudication(cfg.get("win_adjudication")),
                 "done_tasks": cs.get("done", 0),
                 "leased_tasks": cs.get("leased", 0),
                 "total_tasks": sum(cs.values()),
@@ -6116,6 +6152,7 @@ class ClusterWorker:
                 tc_ms=tc_ms,
                 draw_adj=cfg.get("draw_adjudication"),
                 rule=job_rule,
+                win_adj=cfg.get("win_adjudication"),
             )
             self._verify_binary_digest(bin_a, sha_a, "post-play base")
             if bin_b != bin_a or sha_b != sha_a:
@@ -6164,6 +6201,8 @@ class ClusterWorker:
                 "plies_b": int(g2["plies"]),
                 "end_a": g1["end"],
                 "end_b": g2["end"],
+                "winner_a": g1.get("winner"),
+                "winner_b": g2.get("winner"),
                 "forfeit": forfeit,
                 "avg_depth_a": d1,
                 "avg_depth_b": d2,
@@ -6301,6 +6340,7 @@ class ClusterWorker:
                     tc_ms=tc_ms,
                     draw_adj=cfg.get("draw_adjudication"),
                     rule=job_rule,
+                    win_adj=cfg.get("win_adjudication"),
                 )
                 g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
                 total_wins += int(pair["cand_wins"])
@@ -7276,12 +7316,18 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
             "openings": getattr(args, "ltc_openings", None) or "ltc",
             "priority_delta": 1,
         }
+    win_adj = mt.resolve_win_adjudication(args)
+    sprt_caps = ["pinned_reference_nps"]
+    if follow_up is not None:
+        sprt_caps.append("pipelines")
+    if win_adj is not None:
+        sprt_caps.append("win_adjudication")
     ensure_coordinator_supports_rule(
         args.server,
         rule,
         token,
         dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
-        extra_caps=("pinned_reference_nps", "pipelines") if follow_up is not None else ("pinned_reference_nps",),
+        extra_caps=tuple(sprt_caps),
     )
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -7345,6 +7391,8 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "lease_ttl_s": args.lease_ttl,
         "no_draw_adjudication": args.no_draw_adjudication,
         "draw_adjudication": draw_adj,
+        "no_win_adjudication": args.no_win_adjudication,
+        "win_adjudication": win_adj,
         **({"follow_up": follow_up} if follow_up is not None else {}),
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
@@ -7389,11 +7437,14 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
     elif ltc_fu is not None:
         follow_up = ltc_fu
 
+    win_adj = mt.resolve_win_adjudication(args)
     extra_caps_list = ["async_spsa"]
     if follow_up is not None:
         extra_caps_list.append("pipelines")
     if args.mode == "clock" and not args.no_tc_scaling:
         extra_caps_list.append("pinned_reference_nps")
+    if win_adj is not None:
+        extra_caps_list.append("win_adjudication")
     ensure_coordinator_supports_rule(
         args.server,
         rule,
@@ -7456,6 +7507,8 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "lease_ttl_s": args.lease_ttl,
         "no_draw_adjudication": args.no_draw_adjudication,
         "draw_adjudication": draw_adj,
+        "no_win_adjudication": args.no_win_adjudication,
+        "win_adjudication": win_adj,
         **({"follow_up": follow_up} if follow_up is not None else {}),
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
@@ -7597,6 +7650,9 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         eff_mode = str(spec.get("mode") or ("movetime" if kind == "spsa" else "clock")).strip().lower()
         if eff_mode == "clock" and not bool(spec.get("no_tc_scaling", False)):
             extra_caps.append("pinned_reference_nps")
+        if not bool(spec.get("no_win_adjudication", False)) and spec.get("win_adjudication") is not None:
+            mt.normalize_win_adjudication(spec.get("win_adjudication"))
+            extra_caps.append("win_adjudication")
         prepared.append((rule, spec, dual_nnue, tuple(extra_caps)))
 
     if getattr(args, "dry_run", False):
@@ -7625,12 +7681,16 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+    win_adj = mt.resolve_win_adjudication(args)
+    tour_caps = ["pinned_reference_nps"]
+    if win_adj is not None:
+        tour_caps.append("win_adjudication")
     ensure_coordinator_supports_rule(
         args.server,
         rule,
         token,
         dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
-        extra_caps=("pinned_reference_nps",),
+        extra_caps=tuple(tour_caps),
     )
     participants = []
     for s in args.participant:
@@ -7673,6 +7733,8 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         "lease_ttl_s": args.lease_ttl,
         "no_draw_adjudication": args.no_draw_adjudication,
         "draw_adjudication": draw_adj,
+        "no_win_adjudication": args.no_win_adjudication,
+        "win_adjudication": win_adj,
     }
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
     verify_job_creation_rule(resp, rule)
@@ -7870,6 +7932,15 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
             f"(default: min(225, max({mt.DEFAULT_DRAW_ADJUDICATION['grace_max_ply']}, --draw-max-ply + 40)); "
             "set equal to --draw-max-ply to disable all ply-cap grace)"
         ),
+    )
+    p.add_argument("--no-win-adjudication", action="store_true")
+    p.add_argument("--win-min-ply", type=int, default=mt.DEFAULT_WIN_ADJUDICATION["min_ply"])
+    p.add_argument("--win-consec-plies", type=int, default=mt.DEFAULT_WIN_ADJUDICATION["consec_plies"])
+    p.add_argument("--win-min-cp", type=int, default=mt.DEFAULT_WIN_ADJUDICATION["min_cp"])
+    p.add_argument(
+        "--win-mate-consec-plies",
+        type=int,
+        default=mt.DEFAULT_WIN_ADJUDICATION["mate_consec_plies"],
     )
 
 
