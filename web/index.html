@@ -71,14 +71,15 @@
       <!-- Compact Evaluation Bar -->
       <div id="eval-bar-wrap" class="eval-bar-wrap eval-off">
         <div class="eval-meta">
-          <span class="side-label"><i class="mini-stone b"></i><span id="wdl-black">—</span></span>
+          <span class="side-label" title="黑方胜率"><i class="mini-stone b"></i><span id="wdl-black">—</span></span>
           <span class="eval-center">
             <span id="eval-score" class="eval-score">—</span>
+            <span id="wdl-draw" class="draw-chip hidden" title="和棋概率">和 —</span>
             <span id="turn-hint" class="turn-chip">黑走 · #1</span>
           </span>
-          <span class="side-label"><span id="wdl-white">—</span><i class="mini-stone w"></i></span>
+          <span class="side-label" title="白方胜率"><span id="wdl-white">—</span><i class="mini-stone w"></i></span>
         </div>
-        <div class="wdl-bar" title="黑胜 / 和棋 / 白胜 概率估计">
+        <div id="wdl-bar" class="wdl-bar" title="黑胜 / 和棋 / 白胜 概率估计">
           <div id="bar-b" class="wdl-b" style="width:50%"></div>
           <div id="bar-d" class="wdl-d" style="width:0%"></div>
           <div id="bar-w" class="wdl-w" style="width:50%"></div>
@@ -190,7 +191,7 @@
           <tr>
             <th style="width:34px">#</th>
             <th style="width:42px">招法</th>
-            <th style="width:98px">评分 / 胜率</th>
+            <th style="width:106px">评分 / 胜和</th>
             <th style="width:30px">深</th>
             <th>变化 (点击预览)</th>
           </tr>

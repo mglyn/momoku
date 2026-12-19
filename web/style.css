@@ -86,6 +86,7 @@
 :root[data-theme="light"] .perf-close:active { background: rgba(17, 19, 23, 0.07); }
 :root[data-theme="light"] .board-shell { border-color: rgba(148, 108, 56, 0.24); box-shadow: 0 4px 16px rgba(17, 19, 23, 0.1); }
 :root[data-theme="light"] .mini-stone.w { background: #ffffff; border-color: #9ca3af; }
+:root[data-theme="light"] .wdl-d { background: #8c929c; }
 :root[data-theme="light"] .wdl-w { background: #f8f9fb; }
 :root[data-theme="light"] .banner-win { background: rgba(22, 128, 60, 0.1); border-color: rgba(22, 128, 60, 0.28); color: #146330; }
 :root[data-theme="light"] .banner-branch { background: rgba(161, 98, 7, 0.1); border-color: rgba(161, 98, 7, 0.28); color: #854d0e; }
@@ -377,6 +378,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 }
 .eval-bar-wrap.eval-off .side-label,
 .eval-bar-wrap.eval-off .eval-score,
+.eval-bar-wrap.eval-off .draw-chip,
 .eval-bar-wrap.eval-off .wdl-bar {
   display: none;
 }
@@ -428,13 +430,18 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .eval-score.win { color: var(--green); }
 .eval-score.loss { color: var(--red); }
 
-.turn-chip {
+.turn-chip,
+.draw-chip {
   font-size: 0.72rem;
   color: var(--muted);
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--track);
   border: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.draw-chip {
+  color: var(--text);
 }
 
 .wdl-bar {
@@ -759,6 +766,15 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   font-weight: 700;
   font-size: 0.72rem;
   color: #ffffff;
+}
+.pv-score-cell {
+  line-height: 1.25;
+}
+.pv-wdl {
+  display: block;
+  font-size: 0.69rem;
+  color: var(--muted);
+  font-weight: 500;
 }
 .pv-line {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -1265,8 +1281,14 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   .ios-tile svg { width: 18px; height: 18px; }
   .ios-seg button { font-size: 0.74rem; padding: 4px 3px; }
 
+  .eval-meta { gap: 4px; font-size: 0.74rem; }
+  .eval-center { gap: 4px; }
+  .eval-score { font-size: 0.84rem; }
+  .turn-chip, .draw-chip { font-size: 0.68rem; padding: 1px 5px; }
+
   .pv-table { font-size: 0.76rem; }
-  .pv-table tbody tr { height: 34px; }
+  .pv-table tbody tr { height: 40px; }
+  .pv-wdl { font-size: 0.65rem; }
   .pv-line-text {
     display: block;
     -webkit-line-clamp: unset;
