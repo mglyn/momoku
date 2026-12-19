@@ -2352,7 +2352,7 @@
 
   function handleBoardTapAt(clientX, clientY) {
     if (state.mode === "ai-vs-ai") return;
-    if (isAiTurn(currentMoves()) && state.thinking) return;
+    if (isAiTurn(currentMoves()) && (state.thinking || state.playTimer)) return;
     const xy = boardHitTest(clientX, clientY);
     if (!xy) return;
     playMove(xy[0], xy[1], false);
@@ -2564,7 +2564,7 @@
       }
 
       // 6. Desktop hover preview stone
-      const canPlayNow = !outcome && state.mode !== "ai-vs-ai" && !(isAiTurn(moves) && state.thinking);
+      const canPlayNow = !outcome && state.mode !== "ai-vs-ai" && !(isAiTurn(moves) && (state.thinking || state.playTimer));
       let hoverTitle = "15x15 五子棋棋盘";
       if (state.hoverCell) {
         const [hx, hy] = state.hoverCell;
@@ -3192,23 +3192,30 @@
   }
 
   /* ---------- Autoplay ---------- */
-  function stopAutoPlay() {
+  function stopAutoPlay({ resumeEngine = false } = {}) {
     if (state.playTimer) {
       clearInterval(state.playTimer);
       state.playTimer = null;
       $("b-play").innerHTML = ICON_PLAY;
+      if (resumeEngine) {
+        triggerEngineForPosition();
+      }
     }
   }
   function toggleAutoPlay() {
-    if (state.playTimer) return stopAutoPlay();
+    if (state.playTimer) return stopAutoPlay({ resumeEngine: true });
     const len = activeLine().length;
     if (len === 0) return;
-    if (state.ply >= len) goToPly(0, { suppressAi: true });
     $("b-play").innerHTML = ICON_PAUSE;
     state.playTimer = setInterval(() => {
-      if (state.ply >= activeLine().length) return stopAutoPlay();
+      if (state.ply >= activeLine().length) return stopAutoPlay({ resumeEngine: true });
       goToPly(state.ply + 1, { suppressAi: true });
     }, 450);
+    if (state.ply >= len) {
+      goToPly(0, { suppressAi: true });
+    } else {
+      triggerEngineForPosition(false, { suppressAi: true });
+    }
   }
 
   /* ---------- URL hash & import/export ---------- */
