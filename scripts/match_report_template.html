@@ -351,7 +351,7 @@ function draw() {
   else if (ply <= g.op) $('move-info').innerHTML = `<b>第 ${ply} 手</b> · ${g.mv[ply - 1].join(',')} · <i>开局库落子</i>（双方引擎不参与，以消除开局偏差）`;
   else {
     const mv = moverOf(g, ply - 1), s = cur;
-    $('move-info').innerHTML = `<b>第 ${ply} 手</b> · ${mv.color === 'black' ? '黑' : '白'}（<b style="color:${mv.who === 'cand' ? '#81dfb0' : '#fbbf24'}">${mv.who === 'cand' ? 'Cand' : 'Base'}</b>）落 <code>${esc(g.mv[ply - 1].join(','))}</code>${ply === n && g.w ? (g.e === 'no_legal_moves' ? ' · <b class="res-w">黑方无合法着法！</b>' : ' · <b class="res-w">五连！</b>') : ''}<br>` +
+    $('move-info').innerHTML = `<b>第 ${ply} 手</b> · ${mv.color === 'black' ? '黑' : '白'}（<b style="color:${mv.who === 'cand' ? '#81dfb0' : '#fbbf24'}">${mv.who === 'cand' ? 'Cand' : 'Base'}</b>）落 <code>${esc(g.mv[ply - 1].join(','))}</code>${ply === n && g.w ? (g.e === 'no_legal_moves' ? ' · <b class="res-w">黑方无合法着法！</b>' : (g.e === 'win_adjudicated_mate' || g.e === 'win_adjudicated_score') ? ` · <b class="res-w">${esc(endTxt(g))}！</b>` : (!g.e || g.e === 'five') ? ' · <b class="res-w">五连！</b>' : '') : ''}<br>` +
       (s ? `评分（行棋方）<b>${esc(scoreTxt(s[2]))}</b>${s[3] ? ` <small>${s[3] === 'l' ? '下界' : '上界'}</small>` : ''} · 深度 ${esc(s[0] ?? '—')}/${esc(s[1] ?? '—')} · ${esc(typeof s[4] === 'number' && Number.isFinite(s[4]) ? s[4].toLocaleString() : s[4] ?? '—')} 节点 · ${esc(fmt(s[5], 1))} ms${s[7] != null ? ` · 剩余 <b>${esc(clockTxt(s[7]))}</b>` : ''}<br><small>PV：<code>${esc(s[6] || '—')}</code></small>` : '<span class="hint">无搜索遥测</span>') +
       (ply === n && g.e === 'time_forfeit' ? `<br><b class="res-l">之后 ${g.ff.side === 'black' ? '黑' : '白'}方用时 ${esc(fmt(g.ff.ms, 0))} ms，超过剩余 ${esc(fmt(g.ff.clock_before, 0))} ms，超时判负</b>` : '');
   }

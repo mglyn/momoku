@@ -2626,3 +2626,85 @@ console.log('REPORT_TPL_OK');
             expected_rule="freestyle",
         )
         self.assertTrue(any("non-standard win adjudication" in e for e in errs_custom), errs_custom)
+
+        # 5. R1-P1-01: Determinism replay MUST reject identical moves + identical win_adjudicated_* end
+        #    when the replayed winner is opposite (for both score and mate win adjudication).
+        for end_kind, sb_seq, logged_winner, replayed_winner in (
+            (
+                "win_adjudicated_score",
+                [(10, None), (-10, None), (1100, None), (-1100, None), (1200, None), (-1200, None)],
+                "black",
+                "white",
+            ),
+            (
+                "win_adjudicated_mate",
+                [(0, None), (0, None), (-31989, None), (31990, None)],
+                "white",
+                "black",
+            ),
+        ):
+            with self.subTest(replay_end=end_kind):
+                mvs = moves10[: len(sb_seq)]
+                rec_game = {
+                    "winner": logged_winner,
+                    "end": end_kind,
+                    "forfeit": None,
+                    "plies": len(mvs),
+                    "opening_plies": 0,
+                    "moves": mvs,
+                    "search": [
+                        {"depth": 4, "seldepth": 6, "score": sc, "bound": bd, "nodes": 50, "ms": 1.0, "pv": [mv], "clock": None}
+                        for mv, (sc, bd) in zip(mvs, sb_seq)
+                    ],
+                }
+                def fake_pair(idx, op, *a, _g=rec_game, **kw):
+                    p1 = mt.cand_points(_g, "black")
+                    p2 = mt.cand_points(_g, "white")
+                    return {
+                        "pair_idx": idx,
+                        "opening_id": op["id"],
+                        "opening_moves": op["moves"],
+                        "pair_bin": p1 + p2,
+                        "cand_wins": int(p1 == 2) + int(p2 == 2),
+                        "draws": int(p1 == 1) + int(p2 == 1),
+                        "cand_losses": int(p1 == 0) + int(p2 == 0),
+                        "game_cand_black": dict(_g),
+                        "game_cand_white": dict(_g),
+                    }
+
+                book_empty = self.root / f"win_replay_book_{end_kind}.json"
+                book_empty.write_text(json.dumps({"openings": [{"id": "op0", "moves": []}]}), encoding="utf-8")
+                out_dir = self.root / f"win_replay_{end_kind}"
+                m_args = self.parser.parse_args([
+                    "match", "--base", str(self.book), "--cand", str(self.book),
+                    "--openings", str(book_empty), "--mode", "nodes", "--nodes", "100",
+                    "--no-nnue", "--max-pairs", "1", "--min-pairs", "1", "--workers", "1",
+                    "--no-draw-adjudication", "--win-min-ply", "6", "--win-consec-plies", "4",
+                    "--win-min-cp", "1000", "--win-mate-consec-plies", "2",
+                    "--output", str(out_dir),
+                ])
+                with patch.object(mt, "play_opening_pair", side_effect=fake_pair), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(mt.cmd_match(m_args), 0)
+                with patch.object(mt, "_replay_one", return_value=(mvs, end_kind, replayed_winner)):
+                    aud_flip = mt.audit_match_dir(out_dir, replay=2, replay_workers=1)
+                self.assertEqual(aud_flip["status"], "FAIL")
+                rep_chk = next(c for c in aud_flip["checks"] if c["name"] == "determinism_replay")
+                self.assertEqual(rep_chk["status"], "fail")
+                self.assertIn(f"logged winner {logged_winner!r}, replayed {replayed_winner!r}", rep_chk["detail"])
+
+                # R1-P2-02: Invalid win_adjudication config skips determinism_replay without invoking _replay_one.
+                bad_dir = self.root / f"win_bad_cfg_{end_kind}"
+                bad_dir.mkdir(exist_ok=True)
+                for fn in ("match_meta.json", "report.json", "games.jsonl"):
+                    data = (out_dir / fn).read_text(encoding="utf-8")
+                    if fn.endswith(".json"):
+                        obj = json.loads(data)
+                        obj["win_adjudication"] = {**win_adj, "min_cp": True}
+                        data = json.dumps(obj)
+                    (bad_dir / fn).write_text(data, encoding="utf-8")
+                with patch.object(mt, "_replay_one", side_effect=AssertionError("must not replay invalid win config")):
+                    aud_bad = mt.audit_match_dir(bad_dir, replay=2, replay_workers=1)
+                self.assertEqual(aud_bad["status"], "FAIL")
+                rep_skip = next(c for c in aud_bad["checks"] if c["name"] == "determinism_replay")
+                self.assertEqual(rep_skip["status"], "skip")
+                self.assertIn("invalid win_adjudication config", rep_skip["detail"])

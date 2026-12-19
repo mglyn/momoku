@@ -3853,7 +3853,7 @@ def _replay_one(
     draw_adj: dict[str, int] | None,
     rule: str = DEFAULT_RULE,
     win_adj: dict[str, int] | None = None,
-) -> tuple[list[str], str]:
+) -> tuple[list[str], str, str | None]:
     base_bin, cand_bin = Path(meta["base"]), Path(meta["cand"])
     opening = [tuple(map(int, m.split(","))) for m in game["moves"][: game["opening_plies"]]]
     black_bin, white_bin = (cand_bin, base_bin) if cand_black else (base_bin, cand_bin)
@@ -3864,7 +3864,7 @@ def _replay_one(
         opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog,
         draw_adj=draw_adj, rule=rule, win_adj=win_adj,
     )
-    return fresh["moves"], fresh["end"]
+    return fresh["moves"], fresh["end"], fresh["winner"]
 
 
 def audit_match_dir(
@@ -4442,8 +4442,8 @@ def audit_match_dir(
         )
         if not nodes_mode:
             add("determinism_replay", "skip", "only fixed-node matches are deterministic")
-        elif draw_config_error:
-            add("determinism_replay", "skip", draw_config_error)
+        elif draw_config_error or win_config_error:
+            add("determinism_replay", "skip", draw_config_error or win_config_error)
         elif not artifacts_ok:
             add("determinism_replay", "skip", "binaries / weights / book not all present with verified sha256")
         else:
@@ -4496,7 +4496,10 @@ def audit_match_dir(
                             label = f"pair {pr['pair_idx']} cand-{'black' if cb else 'white'}"
                             games_attempted += 1
                             try:
-                                moves, end = fut.result()
+                                replay_res = fut.result()
+                                moves, end = replay_res[0], replay_res[1]
+                                has_replay_winner = len(replay_res) >= 3
+                                replay_winner = replay_res[2] if has_replay_winner else None
                             except Exception as exc:
                                 game_mismatches.append(f"{label}: replay failed: {exc}")
                                 continue
@@ -4506,6 +4509,10 @@ def audit_match_dir(
                                 game_mismatches.append(f"{label} diverges at ply {div + 1}")
                             elif (ordered or draw_adj is not None or win_adj is not None or "end" in g) and end != g.get("end"):
                                 game_mismatches.append(f"{label}: logged end {g.get('end')!r}, replayed {end!r}")
+                            elif has_replay_winner and (ordered or win_adj is not None or "winner" in g) and replay_winner != g.get("winner"):
+                                game_mismatches.append(
+                                    f"{label}: logged winner {g.get('winner')!r}, replayed {replay_winner!r}"
+                                )
                             else:
                                 games_matched += 1
                     asset_errors.extend(_verify_staged_database_copies(staged_replay_dbs, phase="replay"))

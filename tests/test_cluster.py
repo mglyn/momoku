@@ -5671,44 +5671,199 @@ const runCase = async (job, moves) => {
         self.assertEqual(claimed["job"]["job_id"], jid)
         t0 = claimed["tasks"][0]
 
-        # 2. Submitting win_adjudicated_mate / win_adjudicated_score with winner_a/winner_b
-        #    updates anomaly color tracking properly and propagates win_adjudication to follow-up child.
+        # 2. R1-P1-02: Submitting without matching win_adjudication is rejected by submit_results
+        #    AND blocked at the SQLite trigger level (protecting against Coordinator rollback!).
+        base_res = {
+            "task_idx": t0["task_idx"],
+            "lease_epoch": t0["lease_epoch"],
+            "pair_idx": t0["pair_idx"],
+            "matchup_id": 0,
+            "opening_id": t0["opening_id"],
+            "rule": "freestyle",
+            "pair_bin": 4,
+            "wins": 2,
+            "draws": 0,
+            "losses": 0,
+            "plies_a": 42,  # even ply where Black wins via win_adjudicated_mate
+            "plies_b": 51,  # odd ply where White wins via win_adjudicated_score
+            "end_a": "win_adjudicated_mate",
+            "end_b": "win_adjudicated_score",
+            "winner_a": "black",
+            "winner_b": "white",
+            "forfeit": None,
+            "base_sha256": SHA_A,
+            "cand_sha256": SHA_B,
+            "base_source": f"git:{COMMIT_A}",
+            "cand_source": f"git:{COMMIT_B}",
+            "base_nnue_mode": "classical",
+            "cand_nnue_mode": "classical",
+        }
+        with self.assertRaisesRegex(ValueError, "win_adjudication"):
+            self.store.submit_results("w-modern", jid, [dict(base_res)])
+        with self.assertRaisesRegex(ValueError, "win_adjudication"):
+            self.store.submit_results(
+                "w-modern",
+                jid,
+                [{**base_res, "win_adjudication": {**mt.DEFAULT_WIN_ADJUDICATION, "min_cp": 800}}],
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=?",
+                (json.dumps(base_res), jid, t0["task_idx"]),
+            )
+
         sub = self.store.submit_results(
             "w-modern",
             jid,
-            [
-                {
-                    "task_idx": t0["task_idx"],
-                    "lease_epoch": t0["lease_epoch"],
-                    "pair_idx": t0["pair_idx"],
-                    "matchup_id": 0,
-                    "opening_id": t0["opening_id"],
-                    "rule": "freestyle",
-                    "pair_bin": 4,
-                    "wins": 2,
-                    "draws": 0,
-                    "losses": 0,
-                    "plies_a": 42,  # even ply where Black wins via win_adjudicated_mate
-                    "plies_b": 51,  # odd ply where White wins via win_adjudicated_score
-                    "end_a": "win_adjudicated_mate",
-                    "end_b": "win_adjudicated_score",
-                    "winner_a": "black",
-                    "winner_b": "white",
-                    "forfeit": None,
-                    "base_sha256": SHA_A,
-                    "cand_sha256": SHA_B,
-                    "base_source": f"git:{COMMIT_A}",
-                    "cand_source": f"git:{COMMIT_B}",
-                    "base_nnue_mode": "classical",
-                    "cand_nnue_mode": "classical",
-                }
-            ],
+            [{**base_res, "win_adjudication": dict(mt.DEFAULT_WIN_ADJUDICATION)}],
         )
         self.assertEqual(sub["accepted"], 1)
-        det_after = self.store.get_job_detail(jid)
-        self.assertEqual(det_after["anomalies"]["high_count"], 0)
 
-        # 3. SPSA job with win_adjudication -> auto-STC propagates win_adjudication to spawned child.
+        # 3. R1-P3-01: 50-pair color_asymmetry anomaly detection uses winner_a/winner_b for win_adjudicated_* ends
+        #    (even when Black wins on even ply & White loses on odd ply!), AND SPRT -> LTC propagates custom win_adj.
+        custom_win_adj = {**mt.DEFAULT_WIN_ADJUDICATION, "min_cp": 1690}
+        book50 = write_tiny_openings(self.tmp_path / "win_adj_50.json", 50)
+        jid50 = self.store.create_sprt_job(
+            {
+                "name": "win-adj-asym-and-followup",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "nodes",
+                "nodes": 100,
+                "no_nnue": True,
+                "max_pairs": 50,
+                "min_pairs": 50,
+                "elo0": 0.0,
+                "elo1": 40.0,
+                "openings": str(book50),
+                "win_adjudication": dict(custom_win_adj),
+                "follow_up": {
+                    "kind": "sprt",
+                    "preset": "ltc",
+                    "mode": "nodes",
+                    "nodes": 200,
+                    "max_pairs": 4,
+                    "openings": str(self.book),
+                },
+            }
+        )["job_id"]
+        # Submit 50 pairs where Black wins BOTH games (pair_bin=2 WL, cand wins 100% as Black & 0% as White).
+        done50 = 0
+        while done50 < 50:
+            cl50 = self.store.claim_tasks(
+                "w-modern", max_tasks=10, max_threads=1, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES
+            )
+            if not cl50["tasks"] or cl50["job"]["job_id"] != jid50:
+                break
+            batch = []
+            for tk in cl50["tasks"]:
+                batch.append(
+                    {
+                        "task_idx": tk["task_idx"],
+                        "lease_epoch": tk["lease_epoch"],
+                        "pair_idx": tk["pair_idx"],
+                        "matchup_id": 0,
+                        "opening_id": tk["opening_id"],
+                        "rule": "freestyle",
+                        "pair_bin": 2,
+                        "wins": 1,
+                        "draws": 0,
+                        "losses": 1,
+                        "plies_a": 42,  # even ply, Black wins via win_adjudicated_mate
+                        "plies_b": 44,  # even ply, Black wins via win_adjudicated_score
+                        "end_a": "win_adjudicated_mate",
+                        "end_b": "win_adjudicated_score",
+                        "winner_a": "black",
+                        "winner_b": "black",
+                        "win_adjudication": dict(custom_win_adj),
+                        "forfeit": None,
+                        "base_sha256": SHA_A,
+                        "cand_sha256": SHA_B,
+                        "base_source": f"git:{COMMIT_A}",
+                        "cand_source": f"git:{COMMIT_B}",
+                        "base_nnue_mode": "classical",
+                        "cand_nnue_mode": "classical",
+                    }
+                )
+            self.store.submit_results("w-modern", jid50, batch)
+            done50 += len(batch)
+        det50 = self.store.get_job_detail(jid50)
+        warn_codes = {w["code"] for w in det50["anomalies"]["warnings"]}
+        self.assertIn("color_asymmetry", warn_codes, det50["anomalies"])
+
+        # Drive a small SPRT to H1_ACCEPTED with custom win_adjudication -> auto-spawned LTC inherits exact custom config.
+        jid_h1 = self.store.create_sprt_job(
+            {
+                "name": "win-adj-sprt-to-ltc",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "nodes",
+                "nodes": 100,
+                "no_nnue": True,
+                "max_pairs": 40,
+                "min_pairs": 4,
+                "elo0": 0.0,
+                "elo1": 80.0,
+                "openings": str(book50),
+                "win_adjudication": dict(custom_win_adj),
+                "follow_up": {
+                    "kind": "sprt",
+                    "preset": "ltc",
+                    "mode": "nodes",
+                    "nodes": 200,
+                    "max_pairs": 4,
+                    "openings": str(self.book),
+                },
+            }
+        )["job_id"]
+        st_h1 = "running"
+        while st_h1 == "running":
+            cl_h = self.store.claim_tasks(
+                "w-modern", max_tasks=4, max_threads=1, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES
+            )
+            if not cl_h["tasks"] or cl_h["job"]["job_id"] != jid_h1:
+                break
+            st_h1 = self.store.submit_results(
+                "w-modern",
+                jid_h1,
+                [
+                    {
+                        "task_idx": tk["task_idx"],
+                        "lease_epoch": tk["lease_epoch"],
+                        "pair_idx": tk["pair_idx"],
+                        "matchup_id": 0,
+                        "opening_id": tk["opening_id"],
+                        "rule": "freestyle",
+                        "pair_bin": 4,
+                        "wins": 2,
+                        "draws": 0,
+                        "losses": 0,
+                        "plies_a": 42,
+                        "plies_b": 43,
+                        "end_a": "win_adjudicated_mate",
+                        "end_b": "win_adjudicated_score",
+                        "winner_a": "black",
+                        "winner_b": "white",
+                        "win_adjudication": dict(custom_win_adj),
+                        "forfeit": None,
+                        "base_sha256": SHA_A,
+                        "cand_sha256": SHA_B,
+                        "base_source": f"git:{COMMIT_A}",
+                        "cand_source": f"git:{COMMIT_B}",
+                        "base_nnue_mode": "classical",
+                        "cand_nnue_mode": "classical",
+                    }
+                    for tk in cl_h["tasks"]
+                ],
+            )["job_status"]
+        self.assertEqual(st_h1, "H1_ACCEPTED")
+        ltc_child_id = self.store.get_job_detail(jid_h1)["spawned_job_id"]
+        self.assertIsNotNone(ltc_child_id)
+        self.assertEqual(self.store.get_job_detail(ltc_child_id)["config"]["win_adjudication"], custom_win_adj)
+
+        # 4. SPSA job with win_adjudication -> auto-STC propagates win_adjudication to spawned child.
         s_jid = self.store.create_spsa_job(
             {
                 "name": "spsa-win-adj",
@@ -5731,6 +5886,8 @@ const runCase = async (job, moves) => {
                 },
             }
         )["job_id"]
+        # Cancel ltc_child_id so w-modern claims s_jid next.
+        self.store.cancel_job(ltc_child_id)
         cl_s = self.store.claim_tasks(
             "w-modern", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES
         )
@@ -5751,6 +5908,7 @@ const runCase = async (job, moves) => {
                     "wins": 2,
                     "draws": 0,
                     "losses": 0,
+                    "win_adjudication": dict(mt.DEFAULT_WIN_ADJUDICATION),
                     "forfeit": None,
                     "base_sha256": SHA_A,
                     "cand_sha256": SHA_A,
