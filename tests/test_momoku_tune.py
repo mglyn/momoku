@@ -1976,7 +1976,7 @@ class TestMomokuTune(unittest.TestCase):
                 self.assertEqual(staged_rp.read_bytes(), replay_orig_bytes)
                 # Mutating the live original file during replay must not affect the staged snapshot!
                 clean_db.write_bytes(b"live-update-during-replay")
-                return {"moves": list(valid_moves), "end": "five"}
+                return {"moves": list(valid_moves), "end": "five", "winner": "black"}
 
             with patch.object(mt, "play_single_game", side_effect=fake_replay_single_game):
                 replay_audit = mt.audit_match_dir(clean_out, replay=2, replay_workers=1)
@@ -2009,7 +2009,7 @@ class TestMomokuTune(unittest.TestCase):
                 db_opt = b_opts.get("DatabaseFile") or w_opts.get("DatabaseFile")
                 self.assertIsNotNone(db_opt)
                 Path(str(db_opt)).write_bytes(b"tampered-staged-copy")
-                return {"moves": list(valid_moves), "end": "five"}
+                return {"moves": list(valid_moves), "end": "five", "winner": "black"}
 
             with patch.object(mt, "play_single_game", side_effect=tamper_staged_during_replay):
                 tampered_replay_audit = mt.audit_match_dir(clean_out, replay=2, replay_workers=1)
