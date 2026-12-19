@@ -1436,6 +1436,12 @@ moves_loop:
 				if (decision.extension != 0)
 					newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
 			}
+		} else if (useNnue && !rootNode && !opT5 && move == ttData.move && ss->ply < thisThread->rootDepth * 2 &&
+				   pos.isThreatType(us, ss->moveFT[us]) && ss->moveFT[us] >= T4) {
+			// Rapfi-style near-B4 ttMove extension when singular extension did not run.
+			const int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 99;
+			if (disus <= 4)
+				newDepth = std::min<Depth>(newDepth + 1, MAX_PLY - 1);
 		}
 
 		// Step 15. Make the move
