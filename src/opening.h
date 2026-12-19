@@ -25,9 +25,11 @@
 #include <vector>
 
 // Opening rule & border-candidate helpers modeled on Rapfi's Opening module:
-//   - ply 0 (Swap1): play the canonical 15x15 Freestyle equilibrium square (c, 1) = (7, 1).
+//   - ply 0 (Swap1): play the canonical 15x15 equilibrium square:
+//       * Freestyle / Standard: (c, 1) = (7, 1)
+//       * Renju: (c, 2) = (7, 2) (Black forbidden moves shift equilibrium one ring inward)
 //   - ply 1+ (all modes): expand border/corner root candidates so White can refute edge openings
-//             (e.g. (0, 0) or (7, 1)) instead of being trapped inside CAND_RANGE = 2, and mix the
+//             (e.g. (0, 0), (7, 1), or (7, 2)) instead of being trapped inside CAND_RANGE = 2, and mix the
 //             canonical expanded-area hash into the root Zobrist key to isolate TT entries.
 //   - ply 1 (when swapable): swap only if at least one full iteration completed with score < 0.
 namespace Opening {
@@ -39,10 +41,10 @@ constexpr bool isNearBorder(int boardSize, Square sq, int dist) {
 	return x <= dist || y <= dist || x >= hi || y >= hi;
 }
 
-inline Square swap1BalanceMove(int boardSize) {
+inline Square swap1BalanceMove(int boardSize, Rule rule = Rule::Freestyle) {
 	const int c = boardSize / 2;
 	if (boardSize >= 13)
-		return Square(c, 1);
+		return Square(c, rule == Rule::Renju ? 2 : 1);
 	return Square(c, c);
 }
 
