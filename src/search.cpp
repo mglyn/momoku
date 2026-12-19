@@ -1458,9 +1458,17 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
+													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			// Rapfi-style useless-defend LMR: under opTH4, reduce distant non-blocking moves.
+			if (applyPolicyLmr && !ruleGuards.blockReductionAndLmp && opT && ss->moveFT[op] < T4) {
+				const int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
+				const int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
+				if (disop > 4)
+					reduction += 1;
+				if (disus > 4)
+					reduction += 1;
+			}
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
