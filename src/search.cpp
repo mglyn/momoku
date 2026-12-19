@@ -1276,7 +1276,8 @@ moves_loop:
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
-	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
+	const Depth originalDepth = depth;
+	float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
 	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
 	[[maybe_unused]] std::conditional_t<UseDb, DbSearch::RootMoveCursor, DbSearch::EmptyState> dbCursor{};
 	if constexpr (UseDb) {
@@ -1578,6 +1579,12 @@ moves_loop:
 					break;
 				} else {
 					alpha = value; // Update alpha! Always alpha < beta
+					// Rapfi/Stockfish alpha-improvement reduction on NNUE non-root PV nodes.
+					if (useNnue && !rootNode && !ruleGuards.blockReductionAndLmp && depth == originalDepth &&
+						depth > 4 && depth < 24 && std::abs(value) < 2000) {
+						depth -= 2;
+						lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
+					}
 				}
 			}
 		}
@@ -1678,7 +1685,7 @@ moves_loop:
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && !skipTtForBlock) {
 		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttEval,
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, originalDepth, bestMove, ttEval,
 					   tt.generation());
 	}
 
