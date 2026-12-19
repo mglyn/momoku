@@ -612,7 +612,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   touch-action: manipulation;
 }
 
-/* Multi-PV Rank Tier Colors (top 33% emerald-jade -> mid 33% vivid cobalt blue -> bottom 33% cool gray, >= 4.5:1 WCAG AA) */
+/* Multi-PV Win-Rate Band Colors (>=67% emerald-jade, 34%-66% vivid cobalt blue, <=33% cool gray; >= 4.5:1 WCAG AA) */
 .cand-tier-green { background: #148654; }
 .cand-tier-blue  { background: #1872d2; }
 .cand-tier-gray  { background: #6a707a; }
