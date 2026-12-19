@@ -1458,9 +1458,11 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			const Depth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
+													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			// Rapfi-style continuous-attack relief: reduce less when extending a consecutive threat chain.
+			if (applyPolicyLmr && !opT && givesThreat && ss->ply >= 2 && pos.isThreatType(us, (ss - 2)->moveFT[us]))
+				reduction = std::max<Depth>(baseReduction, reduction - 1);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
