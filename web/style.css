@@ -613,11 +613,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 }
 
 /* Multi-PV Rank Tier Colors (unified emerald-jade -> slate blue -> cool gray, >= 4.8:1 WCAG AA) */
-.cand-tier-best { background: #1d7850; }
-.cand-tier-good { background: #3d5e7a; }
-.cand-tier-ok   { background: #546476; }
-.cand-tier-warn { background: #62676f; }
-.cand-tier-bad  { background: #4b4f57; }
+.cand-tier-green { background: #148654; }
+.cand-tier-blue  { background: #1872d2; }
+.cand-tier-gray  { background: #6a707a; }
 
 /* ---------- Contextual Banners ---------- */
 .banner {

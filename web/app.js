@@ -2320,13 +2320,21 @@
   }
 
   /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
-  // Unified emerald-jade (154°) -> slate blue -> cool gray palette (aligned with UI --green, >= 4.6:1 WCAG AA).
-  const CAND_TIER_COLORS = {
-    "cand-tier-best": "rgba(29, 120, 80, 0.96)",
-    "cand-tier-good": "rgba(61, 94, 122, 0.94)",
-    "cand-tier-ok": "rgba(84, 100, 118, 0.93)",
-    "cand-tier-warn": "rgba(98, 103, 111, 0.92)",
-    "cand-tier-bad": "rgba(75, 79, 87, 0.92)",
+  // Multi-PV rank percentile palette: top 33% emerald-jade green, middle 33% vivid cobalt blue,
+  // bottom 33% cool slate gray, interpolated by intra-band rank shade (all >= 4.6:1 WCAG AA vs #fff).
+  const CAND_BAND_RAMPS = {
+    green: [
+      [20, 134, 84], // #148654 (vivid emerald-jade, 4.60:1)
+      [26, 98, 68], // #1a6244 (deep emerald-jade, 7.43:1)
+    ],
+    blue: [
+      [24, 114, 210], // #1872d2 (crisp cobalt-azure, 4.80:1)
+      [30, 82, 154], // #1e529a (deep cobalt blue, 7.88:1)
+    ],
+    gray: [
+      [106, 112, 122], // #6a707a (cool slate gray, 4.95:1)
+      [66, 71, 79], // #42474f (charcoal gray, 9.35:1)
+    ],
   };
   let cachedBoardFont = null;
   function getBoardFont() {
@@ -2594,15 +2602,42 @@
   }
 
   /* ---------- Rendering Board, Overlays, Eval Bar, Multi-PV, Chart, Moves ---------- */
-  function tierClass(score, bestScore) {
-    if (score >= MATE_THRESHOLD) return "cand-tier-best";
-    if (score <= -MATE_THRESHOLD) return "cand-tier-bad";
-    const diff = (bestScore ?? score) - score;
-    if (diff <= 12) return "cand-tier-best";
-    if (diff <= 45) return "cand-tier-good";
-    if (diff <= 110) return "cand-tier-ok";
-    if (diff <= 240) return "cand-tier-warn";
-    return "cand-tier-bad";
+  function candRankStyle(index, total) {
+    const n = Math.max(1, total | 0);
+    const idx = Math.max(0, Math.min(n - 1, index | 0));
+    const greenEnd = Math.ceil(n / 3);
+    const blueEnd = Math.ceil((n * 2) / 3);
+    let band;
+    let bandIdx;
+    let bandCount;
+    let alpha;
+    if (idx < greenEnd) {
+      band = "green";
+      bandIdx = idx;
+      bandCount = greenEnd;
+      alpha = 0.96;
+    } else if (idx < blueEnd) {
+      band = "blue";
+      bandIdx = idx - greenEnd;
+      bandCount = Math.max(1, blueEnd - greenEnd);
+      alpha = 0.95;
+    } else {
+      band = "gray";
+      bandIdx = idx - blueEnd;
+      bandCount = Math.max(1, n - blueEnd);
+      alpha = 0.93;
+    }
+    const t = bandCount > 1 ? bandIdx / (bandCount - 1) : 0;
+    const [c0, c1] = CAND_BAND_RAMPS[band];
+    const r = Math.round(c0[0] + (c1[0] - c0[0]) * t);
+    const g = Math.round(c0[1] + (c1[1] - c0[1]) * t);
+    const b = Math.round(c0[2] + (c1[2] - c0[2]) * t);
+    return {
+      band,
+      tierClass: `cand-tier-${band}`,
+      css: `rgb(${r}, ${g}, ${b})`,
+      canvas: `rgba(${r}, ${g}, ${b}, ${alpha})`,
+    };
   }
 
   function renderBoard() {
@@ -2624,19 +2659,19 @@
       }
     }
 
-    // Multi-PV candidate lookup (sorted by score desc, tie-break by rank)
+    // Multi-PV candidate lookup (ordered by engine rank)
     const candMap = new Map();
     const pvRows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
-    const bestScore = pvRows.length ? pvRows[0].score : null;
+    const pvTotal = pvRows.length;
     if (state.showCand && !outcome && !hideEval && state.mode === "analyze") {
-      for (const row of pvRows) {
-        if (!row.pv.length) continue;
+      pvRows.forEach((row, idx) => {
+        if (!row.pv.length) return;
         const [cx, cy] = row.pv[0];
         const k = `${cx},${cy}`;
         if (!stoneAt.has(k) && !candMap.has(k)) {
-          candMap.set(k, row);
+          candMap.set(k, { row, idx });
         }
-      }
+      });
     }
 
     // PV ghost stones: hover > click-pinned PV move > "show #1 PV" toggle
@@ -2842,12 +2877,13 @@
       // 7. Multi-PV candidate badges (skipped where PV ghost occupies the cell)
       if (candMap.size > 0) {
         const badgeR = cell * (cssSize <= 480 ? 0.44 : 0.4);
-        for (const [k, cand] of candMap.entries()) {
+        for (const [k, entry] of candMap.entries()) {
           if (ghostMap.has(k)) continue;
+          const cand = entry.row;
           const [x, y] = k.split(",").map(Number);
           const cx = cxOf(x);
           const cy = cyOf(y);
-          const tier = tierClass(cand.score, bestScore);
+          const rankStyle = candRankStyle(entry.idx, pvTotal);
           const candUseCal = cand.nnueLoaded ?? state.nnueLoaded;
           const candWdl = state.showWinMode
             ? computeStmWdl(
@@ -2867,14 +2903,14 @@
           ctx.shadowOffsetY = 1.5;
           ctx.beginPath();
           ctx.arc(cx, cy, badgeR, 0, Math.PI * 2);
-          ctx.fillStyle = CAND_TIER_COLORS[tier] || CAND_TIER_COLORS["cand-tier-ok"];
+          ctx.fillStyle = rankStyle.canvas;
           ctx.fill();
           ctx.restore();
 
           if (cand.rank === 1) {
             ctx.beginPath();
             ctx.arc(cx, cy, badgeR + 1.4, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(29, 120, 80, 0.30)";
+            ctx.strokeStyle = "rgba(20, 134, 84, 0.32)";
             ctx.lineWidth = 1.6;
             ctx.stroke();
 
@@ -3190,8 +3226,8 @@
       return;
     }
     const rows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
-    const bestScore = rows.length ? rows[0].score : row.score;
-    const tier = tierClass(row.score, bestScore);
+    const rowIdx = Math.max(0, rows.indexOf(row));
+    const rankStyle = candRankStyle(rowIdx, rows.length);
     const moveTxt = fmtCoord(row.pv[0][0], row.pv[0][1]);
     const boundTag = row.bound === "lowerbound" ? " ≥" : row.bound === "upperbound" ? " ≤" : "";
     const rowUseCal = row.nnueLoaded ?? state.nnueLoaded;
@@ -3206,7 +3242,7 @@
     const fullSeq = row.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
     el.innerHTML =
       `<div class="pv-detail-head">` +
-      `<span class="pv-rank ${tier}">#${row.rank}</span>` +
+      `<span class="pv-rank ${rankStyle.tierClass}" style="background-color:${rankStyle.css}">#${row.rank}</span>` +
       `<span>${esc(moveTxt)}</span>` +
       `<span class="pv-detail-meta">${esc(formatScoreShort(row.score, false))}${boundTag} (${esc(wdlText)}) · 共 ${row.pv.length} 手</span>` +
       `</div>` +
@@ -3263,8 +3299,8 @@
       tbody.lastElementChild.remove();
     }
 
-    const bestScore = rows[0].score;
-    for (let i = 0; i < rows.length; i++) {
+    const rowTotal = rows.length;
+    for (let i = 0; i < rowTotal; i++) {
       const r = rows[i];
       const tr = tbody.children[i];
       const first = r.pv[0];
@@ -3280,7 +3316,7 @@
       );
       const boundTag = r.bound === "lowerbound" ? " ≥" : r.bound === "upperbound" ? " ≤" : "";
       const pvText = r.pv.map(([x, y]) => fmtCoord(x, y)).join(" → ");
-      const tier = tierClass(r.score, bestScore);
+      const rankStyle = candRankStyle(i, rowTotal);
 
       tr.dataset.move = moveKey;
       tr.dataset.rank = String(r.rank);
@@ -3288,7 +3324,8 @@
 
       const cells = tr.children;
       const rankBadge = cells[0].firstElementChild;
-      rankBadge.className = `pv-rank ${tier}`;
+      rankBadge.className = `pv-rank ${rankStyle.tierClass}`;
+      rankBadge.style.backgroundColor = rankStyle.css;
       rankBadge.textContent = `#${r.rank}`;
 
       cells[1].firstElementChild.textContent = moveTxt;
