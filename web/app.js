@@ -738,13 +738,103 @@
 
   /* ---------- Worker communication ---------- */
   const variantOverride = new URLSearchParams(location.search).get("variant") || "auto";
-  const workerParams = new URLSearchParams();
-  if (variantOverride && variantOverride !== "auto") workerParams.set("variant", variantOverride);
-  if (ASSET_VERSION) workerParams.set("v", ASSET_VERSION);
-  const workerUrl = workerParams.toString() ? `./worker.js?${workerParams}` : "./worker.js";
+  let activeVariantOverride = variantOverride;
   const MAX_WORKER_RESTARTS = 2;
+  const MAX_BOOT_RETRIES = 2;
+  const BOOT_FIRST_MSG_TIMEOUT_MS = 10000;
+  const BOOT_READY_TIMEOUT_MS = 38000;
   let workerRestartCount = 0;
+  let workerBootRetryCount = 0;
+  let workerBootReceivedMsg = false;
+  let workerFirstMsgTimer = null;
+  let workerReadyTimer = null;
   let worker = null;
+
+  function buildWorkerUrl(variant = activeVariantOverride, retryIdx = 0) {
+    const params = new URLSearchParams();
+    if (variant && variant !== "auto") params.set("variant", variant);
+    if (ASSET_VERSION) params.set("v", ASSET_VERSION);
+    if (retryIdx > 0) params.set("retry", String(retryIdx));
+    return params.toString() ? `./worker.js?${params}` : "./worker.js";
+  }
+
+  function clearWorkerBootTimers() {
+    if (workerFirstMsgTimer !== null) {
+      clearTimeout(workerFirstMsgTimer);
+      workerFirstMsgTimer = null;
+    }
+    if (workerReadyTimer !== null) {
+      clearTimeout(workerReadyTimer);
+      workerReadyTimer = null;
+    }
+  }
+
+  function terminateActiveWorker() {
+    if (!worker) return;
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.onmessageerror = null;
+    try {
+      worker.terminate();
+    } catch {}
+    worker = null;
+  }
+
+  function failWorkerBoot(message) {
+    clearWorkerBootTimers();
+    terminateActiveWorker();
+    state.thinking = false;
+    setAiPlaying(false);
+    $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>启动超时</span>`;
+    $("search-state").textContent = "启动超时";
+    appendLog("[BOOT TIMEOUT] " + message);
+    showToast(message);
+  }
+
+  function startWorkerBoot(variant = activeVariantOverride, { isRetry = false, statusText = null } = {}) {
+    clearWorkerBootTimers();
+    activeVariantOverride = variant;
+    workerBootReceivedMsg = false;
+    terminateActiveWorker();
+    if (statusText) {
+      $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>${esc(statusText)}</span>`;
+    }
+    createWorker(buildWorkerUrl(variant, isRetry ? workerBootRetryCount : 0));
+    worker.postMessage({ type: "init", variant, wasmBaseUrl: "./wasm", rule: state.rule });
+
+    // Safari Private Browsing can occasionally stall a newly spawned Worker or nested pthread
+    // behind its ephemeral Service Worker; watch both first-message and ready deadlines so the
+    // UI automatically terminates the wedged Worker and recovers (falling back to single-thread
+    // SIMD if nested pthreads stall) instead of hanging forever.
+    workerFirstMsgTimer = setTimeout(() => {
+      if (state.engineReady || workerBootReceivedMsg) return;
+      if (workerBootRetryCount < MAX_BOOT_RETRIES) {
+        workerBootRetryCount += 1;
+        const nextVariant =
+          workerBootRetryCount >= MAX_BOOT_RETRIES && activeVariantOverride === "auto"
+            ? "single-auto"
+            : activeVariantOverride;
+        appendLog(`[BOOT RETRY ${workerBootRetryCount}/${MAX_BOOT_RETRIES}] Worker unresponsive after ${BOOT_FIRST_MSG_TIMEOUT_MS}ms; retrying (${nextVariant})`);
+        startWorkerBoot(nextVariant, {
+          isRetry: true,
+          statusText: nextVariant === "single-auto" ? "切换单核引擎重试…" : "引擎启动超时，正在重试…",
+        });
+      } else {
+        failWorkerBoot("引擎启动超时（无响应），请刷新重试或退出无痕模式");
+      }
+    }, BOOT_FIRST_MSG_TIMEOUT_MS);
+
+    workerReadyTimer = setTimeout(() => {
+      if (state.engineReady) return;
+      if (activeVariantOverride === "auto" && workerBootRetryCount < MAX_BOOT_RETRIES) {
+        workerBootRetryCount += 1;
+        appendLog(`[BOOT FALLBACK] Engine did not reach ready within ${BOOT_READY_TIMEOUT_MS}ms; terminating worker and retrying single-auto`);
+        startWorkerBoot("single-auto", { isRetry: true, statusText: "多线程启动超时，切换单核…" });
+      } else {
+        failWorkerBoot("WASM 引擎加载超时，请刷新重试");
+      }
+    }, BOOT_READY_TIMEOUT_MS);
+  }
 
   function setAiPlaying(active, label = "AI 思考中…") {
     state.aiPlaying = Boolean(active);
@@ -769,14 +859,8 @@
     if (workerRestartCount >= MAX_WORKER_RESTARTS) return false;
     workerRestartCount += 1;
     clearTimeout(state.aiNextTimer);
-    if (worker) {
-      worker.onmessage = null;
-      worker.onerror = null;
-      worker.onmessageerror = null;
-      try {
-        worker.terminate();
-      } catch {}
-    }
+    clearWorkerBootTimers();
+    workerBootRetryCount = 0;
     state.engineReady = false;
     state.thinking = false;
     setAiPlaying(false);
@@ -799,8 +883,7 @@
     $("search-state").textContent = "正在重启引擎…";
     appendLog(`[RESTART ${workerRestartCount}/${MAX_WORKER_RESTARTS}] ${reason}`);
     showToast(`引擎异常，正在自动重启 (${workerRestartCount}/${MAX_WORKER_RESTARTS})…`);
-    createWorker();
-    worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
+    startWorkerBoot(activeVariantOverride);
     initWeightAutoLoad(state.rule);
     return true;
   }
@@ -809,6 +892,21 @@
     const msg = event?.message || "引擎工作线程异常中断";
     appendLog("[WORKER ERROR] " + msg);
     if (state.engineReady && restartWorker(msg)) return;
+    if (!state.engineReady && workerBootRetryCount < MAX_BOOT_RETRIES) {
+      workerBootRetryCount += 1;
+      const nextVariant =
+        workerBootRetryCount >= MAX_BOOT_RETRIES && activeVariantOverride === "auto"
+          ? "single-auto"
+          : activeVariantOverride;
+      appendLog(`[BOOT ERROR RETRY ${workerBootRetryCount}/${MAX_BOOT_RETRIES}] Retrying worker (${nextVariant})`);
+      startWorkerBoot(nextVariant, {
+        isRetry: true,
+        statusText: nextVariant === "single-auto" ? "切换单核引擎重试…" : "引擎加载出错，正在重试…",
+      });
+      return;
+    }
+    clearWorkerBootTimers();
+    terminateActiveWorker();
     state.thinking = false;
     setAiPlaying(false);
     $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
@@ -817,6 +915,7 @@
   }
 
   function handleWorkerMessageError() {
+    clearWorkerBootTimers();
     state.thinking = false;
     setAiPlaying(false);
     $("search-state").textContent = "通信异常";
@@ -827,6 +926,15 @@
   function handleWorkerMessage(event) {
     const msg = event.data;
     if (!msg) return;
+    workerBootReceivedMsg = true;
+
+    if (msg.type === "mtFallback") {
+      if (state.engineReady || activeVariantOverride === "single-auto") return;
+      appendLog(`[MT FALLBACK] ${msg.variant || "multi"} stalled (${msg.reason || "timeout"}); terminating worker and retrying single-auto`);
+      workerBootRetryCount = Math.min(workerBootRetryCount + 1, MAX_BOOT_RETRIES);
+      startWorkerBoot("single-auto", { isRetry: true, statusText: "多线程受限，切换单核引擎…" });
+      return;
+    }
 
     if (msg.type === "status") {
       $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>${esc(msg.text)}</span>`;
@@ -841,6 +949,7 @@
     if (msg.type === "error") {
       appendLog("[ERROR] " + msg.error);
       if (msg.fatal && state.engineReady && restartWorker(msg.error)) return;
+      clearWorkerBootTimers();
       state.thinking = false;
       setAiPlaying(false);
       $("badge-wasm").innerHTML = `<span class="dot dot-err"></span><span>引擎错误</span>`;
@@ -850,6 +959,7 @@
     }
 
     if (msg.type === "ready") {
+      clearWorkerBootTimers();
       state.engineReady = true;
       state.hasPthreads = msg.hasPthreads;
       state.variant = msg.variant;
@@ -904,8 +1014,11 @@
         });
       }
 
+      const timingText = msg.timings
+        ? `, startup=${msg.timings.totalMs}ms (fetch=${msg.timings.fetchMs}ms, compile=${msg.timings.compileMs}ms, pool=${msg.timings.poolMs}ms, setup=${msg.timings.setupMs}ms)`
+        : "";
       appendLog(
-        `Engine ready: ${msg.variant} (${msg.isa}), rule=${state.rule}, pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}`
+        `Engine ready: ${msg.variant} (${msg.isa}), rule=${state.rule}, pthreads=${msg.hasPthreads}, threads=${state.threads}/${state.maxThreads}, hash=${actualHash}MB${msg.hashFallback ? ` (fallback: ${msg.hashReason || "low memory"})` : ""}${timingText}`
       );
       maybeShowPerfHint(msg);
       flushOrStartWeightAutoLoad();
@@ -1086,8 +1199,8 @@
     }
   }
 
-  function createWorker() {
-    worker = new Worker(workerUrl);
+  function createWorker(url = buildWorkerUrl()) {
+    worker = new Worker(url);
     worker.onerror = handleWorkerError;
     worker.onmessageerror = handleWorkerMessageError;
     worker.onmessage = handleWorkerMessage;
@@ -4387,8 +4500,7 @@
   updateAnalyzeButton();
   renderAll();
 
-  createWorker();
-  worker.postMessage({ type: "init", variant: variantOverride, wasmBaseUrl: "./wasm", rule: state.rule });
+  startWorkerBoot(activeVariantOverride);
   // Prefetch / load NNUE weights from IndexedDB or network in parallel with WASM engine startup.
   initWeightAutoLoad(state.rule);
 })();

@@ -781,6 +781,25 @@ function scheduleTask(task) {
   }
 }
 
+async function fetchWithTimeout(url, asArrayBuffer, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} fetching ${url}`);
+    }
+    return asArrayBuffer ? await resp.arrayBuffer() : await resp.text();
+  } catch (err) {
+    if (ctrl.signal.aborted) {
+      throw new Error(`Timed out after ${timeoutMs}ms fetching ${url}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function initEngine(msg) {
   const base = (msg.wasmBaseUrl || "./wasm").replace(/\/$/, "");
   const simd = detectSimd128();
@@ -788,7 +807,13 @@ async function initEngine(msg) {
   const threads = detectThreads();
 
   let order;
-  if (msg.variant && msg.variant !== "auto") {
+  if (msg.variant === "single-auto") {
+    order = relaxed
+      ? ["single-relaxed-simd128", "single-simd128", "single"]
+      : simd
+      ? ["single-simd128", "single"]
+      : ["single"];
+  } else if (msg.variant && msg.variant !== "auto") {
     order = [msg.variant];
   } else if (relaxed && threads) {
     order = ["multi-relaxed-simd128", "multi-simd128", "single-relaxed-simd128", "single-simd128", "single"];
@@ -804,15 +829,36 @@ async function initEngine(msg) {
 
   let lastErr = null;
   for (const variant of order) {
+    const isMultiVariant = variant.startsWith("multi-");
     const scriptName = `momoku-${variant}.js`;
+    const wasmName = `momoku-${variant}.wasm`;
     const scriptUrl = withAssetVersion(`${base}/${scriptName}`);
+    const wasmUrl = withAssetVersion(`${base}/${wasmName}`);
     try {
+      const tStart = performance.now();
       self.postMessage({ type: "status", text: `正在加载 WASM 引擎 (${variant})…` });
       self.MomokuModule = undefined;
-      importScripts(scriptUrl);
+
+      // Download JS glue + WASM binary in parallel with abortable timeouts so Safari Private
+      // Browsing can never block indefinitely inside synchronous network importScripts().
+      const [scriptText, wasmBuf] = await Promise.all([
+        fetchWithTimeout(scriptUrl, false, 15000),
+        fetchWithTimeout(wasmUrl, true, 20000),
+      ]);
+      const tFetch = performance.now();
+
+      const blobUrl = URL.createObjectURL(new Blob([scriptText], { type: "application/javascript" }));
+      try {
+        importScripts(blobUrl);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
       if (typeof self.MomokuModule !== "function") {
         throw new Error(`MomokuModule factory missing from ${scriptUrl}`);
       }
+      const compiledModule = await WebAssembly.compile(wasmBuf);
+      const tCompile = performance.now();
+
       const hw = typeof navigator !== "undefined" && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
       // Keep the pre-warmed pool and thread cap <= 32 so peak WASM memory (~9 MiB/thread
       // with Mix9SVQ NNUE + up to 512 MiB Hash) stays comfortably inside MAXIMUM_MEMORY=1 GiB
@@ -820,11 +866,23 @@ async function initEngine(msg) {
       // Momoku joins old search threads before spawning new ones, so +1 spare worker suffices.
       const WASM_MAX_THREADS = 32;
       const targetMaxThreads = Math.min(WASM_MAX_THREADS, Math.max(1, hw));
+
+      let rejectInstantiate = null;
+      const instantiateErrPromise = new Promise((_, reject) => {
+        rejectInstantiate = reject;
+      });
       const initPromise = self.MomokuModule({
-        mainScriptUrlOrBlob: scriptUrl,
         pthreadPoolSize: targetMaxThreads + 1,
         locateFile(file) {
           return withAssetVersion(`${base}/${file}`);
+        },
+        instantiateWasm(imports, successCallback) {
+          WebAssembly.instantiate(compiledModule, imports)
+            .then((instance) => successCallback(instance, compiledModule))
+            .catch((err) => {
+              if (rejectInstantiate) rejectInstantiate(err);
+            });
+          return {};
         },
         onLine(line) {
           handleEngineLine(line);
@@ -834,10 +892,26 @@ async function initEngine(msg) {
           self.postMessage({ type: "log", line: `[wasm stderr] ${text}` });
         },
       });
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`WASM init timed out for ${variant}`)), 20000)
-      );
-      mod = await Promise.race([initPromise, timeoutPromise]);
+      // Prevent late rejections on losing Promise.race branches from firing global unhandledrejection.
+      initPromise.catch(() => {});
+      instantiateErrPromise.catch(() => {});
+      // Since JS & WASM are already downloaded and compiled in memory, MomokuModule only needs
+      // to instantiate and warm up the pthread pool. Bound tightly (15s) so Safari Private
+      // Browsing nested-worker stalls fail fast and trigger a clean worker.terminate() fallback.
+      let timeoutId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          const err = new Error(`WASM init timed out for ${variant}`);
+          err.isPthreadTimeout = isMultiVariant;
+          reject(err);
+        }, 15000);
+      });
+      try {
+        mod = await Promise.race([initPromise, instantiateErrPromise, timeoutPromise]);
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      }
+      const tWasm = performance.now();
       mod.ccall("momoku_init", null, [], []);
       hasPthreads = mod.ccall("momoku_has_pthreads", "number", [], []) === 1;
       engineIsa = mod.ccall("momoku_isa", "string", [], []);
@@ -864,6 +938,7 @@ async function initEngine(msg) {
       sendCmd("setoption name MultiPV value 4");
 
       const hashRes = await applyHashWithFallback(hashPlan.targetMb);
+      const tReady = performance.now();
       const hashFallback = hashRes.actualMb < 128;
       const hashReason = hashRes.actualMb < hashPlan.targetMb ? "内存分配不足" : hashPlan.reason;
 
@@ -883,11 +958,24 @@ async function initEngine(msg) {
         hashReason,
         deviceMemory: hashPlan.deviceMemGb,
         hardwareConcurrency: hw,
+        timings: {
+          fetchMs: Math.round(tFetch - tStart),
+          compileMs: Math.round(tCompile - tFetch),
+          poolMs: Math.round(tWasm - tCompile),
+          setupMs: Math.round(tReady - tWasm),
+          totalMs: Math.round(tReady - tStart),
+        },
       });
       return;
     } catch (err) {
       lastErr = err;
       self.postMessage({ type: "log", line: `Fallback from ${variant}: ${err}` });
+      if (err && err.isPthreadTimeout && (!msg.variant || msg.variant === "auto")) {
+        // Ask main thread to terminate this Worker (killing any leaked nested pthread sub-workers
+        // and freeing Safari's socket pool) and restart cleanly with single-threaded SIMD WASM.
+        self.postMessage({ type: "mtFallback", variant, reason: String(err) });
+        return;
+      }
     }
   }
 
