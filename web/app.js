@@ -947,8 +947,7 @@
         if (msg.dual) {
           updateRenjuSlotButtons(msg.blackName, msg.whiteName);
         }
-        $("badge-nnue").className = "status-pill pill-ok";
-        $("badge-nnue").innerHTML = `<span class="dot"></span><span>NNUE</span>`;
+        setNnueBadge("pill-ok", "NNUE");
         const mb = (msg.bytes / (1024 * 1024)).toFixed(2);
         $("weight-status").innerHTML = msg.dual
           ? `已加载有禁手双权重：<code class="mono">${esc(msg.blackName || "black")}</code> + <code class="mono">${esc(msg.whiteName || "white")}</code>（共 ${mb} MB，已缓存）`
@@ -970,7 +969,7 @@
           clearRuleWeightCache(msgRule);
         }
         if (!state.nnueLoaded) {
-          setNnueBadge("pill-err", "权重失败");
+          setNnueBadge("pill-err", "权重未加载", true);
         } else {
           restoreNnueBadge();
         }
@@ -991,8 +990,7 @@
         state.renjuLastBuffers = { black: null, white: null };
         updateRenjuSlotButtons();
       }
-      $("badge-nnue").className = "status-pill pill-warn";
-      $("badge-nnue").innerHTML = `<span class="dot"></span><span>经典</span>`;
+      setNnueBadge("pill-warn", "权重未加载", true);
       const meta = getRuleMeta(state.rule);
       $("weight-status").textContent = meta.dualWeight
         ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
@@ -1207,17 +1205,20 @@
   let weightLoadEpoch = 0;
   const renjuSlotEpoch = { black: 0, white: 0 };
 
-  function setNnueBadge(cls, text) {
+  const ICON_WARN_EXCL =
+    '<svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="7.5" x2="12" y2="13"/><circle cx="12" cy="16.5" r="0.9" fill="currentColor" stroke="none"/></svg>';
+
+  function setNnueBadge(cls, text, warnIcon = false) {
     const el = $("badge-nnue");
     el.className = `status-pill ${cls}`;
-    el.innerHTML = `<span class="dot"></span><span>${esc(text)}</span>`;
+    el.innerHTML = `${warnIcon ? ICON_WARN_EXCL : '<span class="dot"></span>'}<span>${esc(text)}</span>`;
   }
 
   function restoreNnueBadge() {
     if (state.nnueLoaded) {
       setNnueBadge("pill-ok", "NNUE");
     } else {
-      setNnueBadge("pill-warn", "经典");
+      setNnueBadge("pill-warn", "权重未加载", true);
     }
   }
 
@@ -2315,9 +2316,9 @@
   }
 
   /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
-  // Calm green -> slate blue -> cool gray editorial palette (zero brown/red clash with wood, >= 4.8:1 contrast).
+  // Unified emerald-jade (154°) -> slate blue -> cool gray palette (aligned with UI --green, >= 4.6:1 WCAG AA).
   const CAND_TIER_COLORS = {
-    "cand-tier-best": "rgba(42, 108, 82, 0.94)",
+    "cand-tier-best": "rgba(29, 120, 80, 0.96)",
     "cand-tier-good": "rgba(61, 94, 122, 0.94)",
     "cand-tier-ok": "rgba(84, 100, 118, 0.93)",
     "cand-tier-warn": "rgba(98, 103, 111, 0.92)",
@@ -2510,23 +2511,33 @@
   function buildBoardChrome() {
     const canvas = $("board-canvas");
     if (!canvas) return;
+    const activeNonMousePointers = new Set();
     let lastNonMousePointerAt = 0;
     canvas.addEventListener("pointerdown", (e) => {
       if (e.pointerType && e.pointerType !== "mouse") {
+        activeNonMousePointers.add(e.pointerId);
         lastNonMousePointerAt = Date.now();
       }
     });
+    const releaseNonMousePointer = (e) => {
+      if (activeNonMousePointers.delete(e.pointerId) || (e.pointerType && e.pointerType !== "mouse")) {
+        lastNonMousePointerAt = Date.now();
+      }
+    };
+    canvas.addEventListener("pointerup", releaseNonMousePointer);
+    canvas.addEventListener("pointercancel", releaseNonMousePointer);
     canvas.addEventListener("click", (e) => {
       if (e.button !== 0) return;
       handleBoardTapAt(e.clientX, e.clientY);
     });
     // Desktop mouse right-click on the board undoes the previous move without opening browser context menu.
-    // Guard against keyboard context-menu keys (button === 0) and touch/pen long-presses on hybrid laptops.
+    // Guard against keyboard context-menu keys (button === 0) and active/recent touch/pen holds on hybrid laptops.
     canvas.addEventListener("contextmenu", (e) => {
       const hasPointerType = typeof e.pointerType === "string" && e.pointerType.length > 0;
       const isMouseRightClick = hasPointerType
         ? e.pointerType === "mouse"
         : e.button === 2 &&
+          activeNonMousePointers.size === 0 &&
           Date.now() - lastNonMousePointerAt > 1000 &&
           Boolean(window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches);
       if (!isMouseRightClick) return;
@@ -2698,15 +2709,15 @@
           const lcy = cyOf(ly);
           const glowGrad = ctx.createRadialGradient(lcx, lcy, stoneR * 0.85, lcx, lcy, stoneR * 1.62);
           if (isLightBoard) {
-            glowGrad.addColorStop(0, "rgba(210, 74, 68, 0.56)");
-            glowGrad.addColorStop(0.42, "rgba(210, 74, 68, 0.28)");
-            glowGrad.addColorStop(0.74, "rgba(210, 74, 68, 0.09)");
-            glowGrad.addColorStop(1, "rgba(210, 74, 68, 0)");
+            glowGrad.addColorStop(0, "rgba(201, 56, 62, 0.52)");
+            glowGrad.addColorStop(0.42, "rgba(201, 56, 62, 0.26)");
+            glowGrad.addColorStop(0.74, "rgba(201, 56, 62, 0.08)");
+            glowGrad.addColorStop(1, "rgba(201, 56, 62, 0)");
           } else {
-            glowGrad.addColorStop(0, "rgba(224, 80, 74, 0.62)");
-            glowGrad.addColorStop(0.42, "rgba(224, 80, 74, 0.32)");
-            glowGrad.addColorStop(0.74, "rgba(224, 80, 74, 0.10)");
-            glowGrad.addColorStop(1, "rgba(224, 80, 74, 0)");
+            glowGrad.addColorStop(0, "rgba(229, 83, 88, 0.58)");
+            glowGrad.addColorStop(0.42, "rgba(229, 83, 88, 0.30)");
+            glowGrad.addColorStop(0.74, "rgba(229, 83, 88, 0.09)");
+            glowGrad.addColorStop(1, "rgba(229, 83, 88, 0)");
           }
           ctx.beginPath();
           ctx.arc(lcx, lcy, stoneR * 1.62, 0, Math.PI * 2);
@@ -2749,14 +2760,14 @@
           const cy = cyOf(fy);
           ctx.beginPath();
           ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-          ctx.fillStyle = isLightBoard ? "rgba(220, 38, 38, 0.14)" : "rgba(239, 68, 68, 0.18)";
+          ctx.fillStyle = isLightBoard ? "rgba(201, 56, 62, 0.13)" : "rgba(229, 83, 88, 0.16)";
           ctx.fill();
           ctx.beginPath();
           ctx.moveTo(cx - arm, cy - arm);
           ctx.lineTo(cx + arm, cy + arm);
           ctx.moveTo(cx + arm, cy - arm);
           ctx.lineTo(cx - arm, cy + arm);
-          ctx.strokeStyle = isLightBoard ? "#dc2626" : "#ef4444";
+          ctx.strokeStyle = isLightBoard ? "#c9383e" : "#e55358";
           ctx.lineWidth = lw;
           ctx.lineCap = "round";
           ctx.stroke();
@@ -2847,13 +2858,13 @@
           if (cand.rank === 1) {
             ctx.beginPath();
             ctx.arc(cx, cy, badgeR + 1.4, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(42, 108, 82, 0.28)";
+            ctx.strokeStyle = "rgba(29, 120, 80, 0.30)";
             ctx.lineWidth = 1.6;
             ctx.stroke();
 
             ctx.beginPath();
             ctx.arc(cx, cy, badgeR - 0.6, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(248, 241, 222, 0.72)";
+            ctx.strokeStyle = "rgba(248, 241, 222, 0.74)";
             ctx.lineWidth = 1.3;
             ctx.stroke();
           }
@@ -3302,7 +3313,7 @@
       if (state.scoresByKey.has(key)) {
         const cp = state.scoresByKey.get(key);
         const y = cp / (Math.abs(cp) + 600);
-        pts.push([p, y, p % 2 === 1 ? (isLight ? "#0f7b6c" : "#4ec9b0") : (isLight ? "#388ce8" : "#9cdcfe")]);
+        pts.push([p, y, p % 2 === 1 ? (isLight ? "#1d7850" : "#3ec488") : (isLight ? "#388ce8" : "#9cdcfe")]);
       }
     }
 
@@ -3342,7 +3353,7 @@
     for (const p of pts) {
       s += `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="2.8" fill="${p[2]}"/>`;
     }
-    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="${isLight ? "#d1242f" : "#f14c4c"}" stroke-width="1.6"/>`;
+    s += `<line x1="${X(state.ply)}" x2="${X(state.ply)}" y1="${T}" y2="${H - B}" stroke="${isLight ? "#c9383e" : "#e55358"}" stroke-width="1.6"/>`;
     s += "</svg>";
     el.innerHTML = s;
     el.style.cursor = "pointer";
@@ -3708,8 +3719,17 @@
       $("settings-sheet").classList.add("hidden");
       const opener = lastSheetOpener;
       lastSheetOpener = null;
-      if (opener && opener.isConnected && typeof opener.focus === "function") {
+      const canRestore =
+        opener &&
+        opener.isConnected &&
+        typeof opener.focus === "function" &&
+        !opener.closest(".hidden") &&
+        opener.offsetParent !== null;
+      if (canRestore) {
         opener.focus();
+      } else {
+        const fallback = $("btn-rule-chip") || $("btn-open-settings");
+        if (fallback && typeof fallback.focus === "function") fallback.focus();
       }
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
