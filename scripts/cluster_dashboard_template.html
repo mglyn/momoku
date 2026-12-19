@@ -449,7 +449,7 @@ function formatWriteError(err) {
 }
 $('btn-token').onclick = () => {
   const cur = getToken();
-  const next = prompt('输入调度中心 Bearer Token（取消任务、删除节点等写操作需要，留空清除）：', cur);
+  const next = prompt('输入调度中心 Bearer Token（取消/删除任务、删除节点等写操作需要，留空清除）：', cur);
   if (next !== null) localStorage.setItem('momoku-cluster-token', next.trim());
 };
 $('btn-live').onclick = () => {
@@ -544,6 +544,15 @@ function renderOverview(ov) {
     jtb.innerHTML = ov.jobs.map(j => {
       const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
       const canCancel = j.status === 'running' || j.status === 'queued' || j.status === 'draining';
+      const canDelete = j.deletable === true || (!canCancel && !j.leased_tasks);
+      let actHtml = '—';
+      if (canCancel) {
+        actHtml = `<button class="danger sm" type="button" data-cancel="${esc(j.job_id)}">取消</button>`;
+      } else if (canDelete) {
+        actHtml = `<button class="danger sm" type="button" data-del-job="${esc(j.job_id)}" data-del-name="${esc(j.name)}">删除</button>`;
+      } else if (j.leased_tasks > 0) {
+        actHtml = `<small title="仍有未过期在途租约，租约过期后可删除">在途 ${j.leased_tasks}</small>`;
+      }
       let summaryText = '等待结果';
       if (j.kind === 'sprt') {
         summaryText = j.sprt ? `Elo ${fmt(j.sprt.elo,1,true)}±${fmt(j.sprt.elo_err95,1)} · LLR ${fmt(j.sprt.llr,2,true)}` : '等待结果';
@@ -575,12 +584,12 @@ function renderOverview(ov) {
         <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
         <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span>${anomBadge}</td>
-        <td>${canCancel ? `<button class="danger sm" data-cancel="${esc(j.job_id)}">取消</button>` : '—'}</td>
+        <td>${actHtml}</td>
       </tr>`;
     }).join('');
     jtb.querySelectorAll('tr.clickable').forEach(tr => {
       tr.onclick = ev => {
-        if (ev.target.dataset.cancel) return;
+        if (ev.target.closest('button')) return;
         selectedJobId = tr.dataset.id;
         sessionStorage.setItem('momoku-cluster-job', selectedJobId);
         refreshAll();
@@ -595,6 +604,22 @@ function renderOverview(ov) {
           await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/cancel`, {method:'POST'});
           refreshAll();
         } catch (e) { alert(`取消失败：${formatWriteError(e)}`); }
+      };
+    });
+    jtb.querySelectorAll('button[data-del-job]').forEach(btn => {
+      btn.onclick = async ev => {
+        ev.stopPropagation();
+        const jid = btn.dataset.delJob;
+        const jname = btn.dataset.delName || jid;
+        if (!confirm(`确定永久删除任务记录「${jname}」(${jid})？该任务的所有对局与曲线记录将被清除，且无法恢复。`)) return;
+        try {
+          await apiFetch(`/api/jobs/${encodeURIComponent(jid)}`, {method:'DELETE'});
+          if (selectedJobId === jid) {
+            selectedJobId = null;
+            sessionStorage.removeItem('momoku-cluster-job');
+          }
+          refreshAll();
+        } catch (e) { alert(`删除失败：${formatWriteError(e)}`); }
       };
     });
   }
