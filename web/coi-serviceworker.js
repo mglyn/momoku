@@ -35,9 +35,11 @@ if (typeof window === "undefined") {
         // Only prune once more than MAX_RETAINED_ASSET_CACHES versions exist so an idle-restarted
         // SW serving an older tab never deletes a coexisting newer tab's cache.
         if (assetNames.length <= MAX_RETAINED_ASSET_CACHES) return;
-        for (const name of assetNames) {
+        // CacheStorage.keys() returns caches in creation order; fill retained slots from
+        // newest to oldest so an idle-restarted SW evicts the oldest version first.
+        for (let i = assetNames.length - 1; i >= 0; --i) {
           if (retained.size >= MAX_RETAINED_ASSET_CACHES) break;
-          retained.add(name);
+          retained.add(assetNames[i]);
         }
         return Promise.all(
           assetNames
