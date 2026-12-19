@@ -81,7 +81,7 @@
 :root[data-theme="light"] .status-pill.pill-ok { color: #1d7850; border-color: rgba(29, 120, 80, 0.28); background: rgba(29, 120, 80, 0.1); }
 :root[data-theme="light"] .status-pill.pill-info { color: #2b79d4; border-color: rgba(75, 156, 245, 0.32); background: rgba(75, 156, 245, 0.11); }
 :root[data-theme="light"] .status-pill.pill-warn { color: #9a5b04; border-color: rgba(161, 98, 7, 0.28); background: rgba(245, 158, 11, 0.12); }
-:root[data-theme="light"] .status-pill.pill-err { color: #c9383e; border-color: rgba(201, 56, 62, 0.3); background: rgba(201, 56, 62, 0.1); }
+:root[data-theme="light"] .status-pill.pill-err { color: #a92b30; border-color: rgba(201, 56, 62, 0.3); background: rgba(201, 56, 62, 0.1); }
 :root[data-theme="light"] .perf-hint { background: rgba(75, 156, 245, 0.1); border-color: rgba(75, 156, 245, 0.26); color: #1e5ea8; }
 :root[data-theme="light"] .perf-close:active { background: rgba(17, 19, 23, 0.07); }
 :root[data-theme="light"] .board-shell { border-color: rgba(148, 108, 56, 0.24); box-shadow: 0 4px 16px rgba(17, 19, 23, 0.1); }
@@ -196,6 +196,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   color: var(--text-strong);
   letter-spacing: -0.01em;
   line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .status-sub {
   display: inline-flex;
@@ -258,7 +261,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .status-pill.pill-ok { color: var(--green); border-color: rgba(62, 196, 136, 0.32); background: rgba(62, 196, 136, 0.1); }
 .status-pill.pill-info { color: #7cc4ff; border-color: rgba(55, 148, 255, 0.38); background: rgba(0, 122, 204, 0.16); }
 .status-pill.pill-warn { color: var(--amber); border-color: rgba(220, 220, 170, 0.25); background: rgba(220, 220, 170, 0.08); }
-.status-pill.pill-err { color: var(--red); border-color: rgba(229, 83, 88, 0.35); background: rgba(229, 83, 88, 0.12); }
+.status-pill.pill-err { color: #f0767a; border-color: rgba(229, 83, 88, 0.36); background: rgba(229, 83, 88, 0.13); }
 
 .icon-btn {
   width: 36px;
@@ -734,19 +737,19 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .ios-tile.tile-active:active:not(:disabled) { background: rgba(0, 122, 204, 0.28); }
 
 .ios-tile.tile-danger {
-  color: var(--red);
+  color: #f0767a;
 }
 @media (hover: hover) and (pointer: fine) {
   .ios-tile.tile-danger:hover:not(:disabled) {
     background: rgba(229, 83, 88, 0.15);
     border-color: rgba(229, 83, 88, 0.4);
-    color: #f0767a;
+    color: #f69699;
   }
 }
 .ios-tile.tile-danger:active:not(:disabled) {
   background: rgba(229, 83, 88, 0.15);
   border-color: rgba(229, 83, 88, 0.4);
-  color: #f0767a;
+  color: #f69699;
 }
 .ios-tile.tile-compact {
   min-height: 48px;
@@ -824,9 +827,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .ios-pill.pill-accent:active { background: var(--accent-hi); }
 .ios-pill.pill-ok { background: #1d7850; border-color: #268c5f; color: #ffffff; }
 @media (hover: hover) and (pointer: fine) {
-  .ios-pill.pill-ok:hover { background: #238b5d; }
+  .ios-pill.pill-ok:hover { background: #218357; }
 }
-.ios-pill.pill-ok:active { background: #238b5d; }
+.ios-pill.pill-ok:active { background: #218357; }
 
 /* ---------- Live Telemetry & Multi-PV ---------- */
 .telemetry-bar {
@@ -1368,13 +1371,16 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 @media (max-width: 560px) {
   .topbar {
     height: 48px;
-    padding: 0 10px;
+    padding: 0 8px;
+    gap: 6px;
   }
-  .brand-logo { width: 28px; height: 28px; border-radius: 7px; }
-  .brand-text h1 { font-size: 0.92rem; }
-  .status-sub { font-size: 0.68rem; max-width: 145px; }
-  .status-pill { height: 32px; padding: 0 9px; font-size: 0.73rem; }
-  .icon-btn { width: 34px; height: 34px; }
+  .brand { gap: 7px; }
+  .brand-logo { width: 26px; height: 26px; border-radius: 7px; }
+  .brand-text h1 { font-size: 0.9rem; }
+  .status-sub { font-size: 0.67rem; max-width: 130px; }
+  .topbar-actions { gap: 5px; }
+  .status-pill { height: 30px; padding: 0 7px; gap: 4px; font-size: 0.71rem; }
+  .icon-btn { width: 32px; height: 32px; }
 
   .workspace { padding: 6px 0 10px; gap: 10px; }
   .perf-hint { margin: 6px 0 0; padding: 7px 10px; border-left: 0; border-right: 0; border-radius: 12px; font-size: 0.74rem; }
@@ -1448,4 +1454,13 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   }
   .sheet-head { padding: 8px 16px 12px; }
   .sheet-body { padding: 12px 14px max(22px, env(safe-area-inset-bottom)); }
+}
+
+@media (max-width: 400px) {
+  .brand-logo { display: none; }
+  .topbar-actions { gap: 4px; }
+  .status-pill { height: 28px; padding: 0 6px; gap: 3px; font-size: 0.68rem; }
+  .status-pill .pill-icon { width: 12px; height: 12px; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 8px; }
+  .icon-btn svg { width: 15px; height: 15px; }
 }

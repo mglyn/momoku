@@ -86,6 +86,7 @@
   const IDB_NAME = "momoku-calculator-cache";
   const IDB_STORE = "weights";
   const SHOW_FORBID_KEY = "momoku-show-forbidden";
+  const SHOW_EVAL_KEY = "momoku-show-eval";
   const COLS = "ABCDEFGHIJKLMNO";
 
   function normalizeRule(rule) {
@@ -667,6 +668,7 @@
     swap1: false,
     swap1ResolvedKey: null, // 1-ply movesKey where Swap1 was already exercised (prevents re-swap loops)
     showForbidden: true,
+    showEval: true,      // user-controlled visibility for eval bar, PV info, and score curve across all modes
     renjuStaged: { black: null, white: null }, // staged local Renju dual-weight buffers before pair load
     renjuLastBuffers: { black: null, white: null }, // latest committed/in-flight Renju pair buffers for slot replacement
     showNumbers: true,
@@ -780,6 +782,7 @@
     setAiPlaying(false);
     state.nnueLoaded = false;
     state.nnueName = "";
+    restoreNnueBadge();
     state.renjuStaged = { black: null, white: null };
     state.renjuLastBuffers = { black: null, white: null };
     pendingWeightCaches.clear();
@@ -1185,7 +1188,7 @@
         }
         const blackCp = stmIsBlack ? score : -score;
         state.scoresByKey.set(movesKey(currentMoves()), blackCp);
-        if (state.mode === "ai-vs-ai") {
+        if (state.mode === "ai-vs-ai" || isHumanVsAiMode()) {
           state.lastAiEval = { blackCp, ply: evalPly, rule: evalRule, nnueLoaded: evalNnue };
         }
       }
@@ -2197,6 +2200,7 @@
     state.renjuLastBuffers = { black: null, white: null };
     state.nnueLoaded = false;
     state.nnueName = "";
+    restoreNnueBadge();
     pendingWeightCaches.clear();
     latestWeightLoadId = ++nextWeightLoadId;
     forbidCacheKey = "";
@@ -2239,8 +2243,8 @@
   }
 
   function setMode(mode, startAnalyzing = false) {
+    if (mode !== state.mode) state.lastAiEval = null;
     state.mode = mode;
-    if (mode !== "ai-vs-ai") state.lastAiEval = null;
     if (mode === "analyze" && startAnalyzing) {
       state.analyzing = true;
     }
@@ -2598,11 +2602,11 @@
 
     const winSet = new Set((outcome?.line || []).map(([x, y]) => `${x},${y}`));
 
-    const hideSpoilers = isHumanVsAiMode();
+    const hideEval = !state.showEval;
 
     // Policy heatmap lookup
     const policyMap = new Map();
-    if (state.showPolicy && !outcome && !hideSpoilers) {
+    if (state.showPolicy && !outcome && !hideEval) {
       for (const p of state.policyList) {
         if (p.pm >= 5) policyMap.set(`${p.x},${p.y}`, p.pm);
       }
@@ -2612,7 +2616,7 @@
     const candMap = new Map();
     const pvRows = [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
     const bestScore = pvRows.length ? pvRows[0].score : null;
-    if (state.showCand && !outcome && state.mode === "analyze") {
+    if (state.showCand && !outcome && !hideEval && state.mode === "analyze") {
       for (const row of pvRows) {
         if (!row.pv.length) continue;
         const [cx, cy] = row.pv[0];
@@ -2625,7 +2629,7 @@
 
     // PV ghost stones: hover > click-pinned PV move > "show #1 PV" toggle
     const ghostMap = new Map();
-    const previewRow = hideSpoilers
+    const previewRow = hideEval
       ? null
       : findPvRowByMoveKey(state.hoverPvMove) ||
         findPvRowByMoveKey(state.pinnedPvMove) ||
@@ -2843,7 +2847,7 @@
               )
             : null;
           const valTxt = formatScoreShort(cand.score, state.showWinMode, candWdl);
-          const subTxt = state.showWinMode ? "" : `#${cand.rank}`;
+          const subTxt = `#${cand.rank}`;
 
           ctx.save();
           ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
@@ -2870,26 +2874,20 @@
           }
 
           ctx.fillStyle = "#ffffff";
-          if (subTxt) {
-            const valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
-            const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
+          let valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
+          const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
+          ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
+          const maxInnerW = Math.max(8, (badgeR - (cand.rank === 1 ? 1.4 : 0.4)) * 1.66);
+          const measuredW = ctx.measureText(valTxt).width;
+          if (Number.isFinite(measuredW) && measuredW > maxInnerW) {
+            valSize = Math.max(5.8, valSize * (maxInnerW / measuredW));
             ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
-            drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
-            ctx.globalAlpha = 0.95;
-            ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
-            drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
-            ctx.globalAlpha = 1;
-          } else {
-            let singleSize = Math.max(7.2, Math.min(12.2, cell * (valTxt.length >= 4 ? 0.27 : 0.34)));
-            ctx.font = `700 ${singleSize.toFixed(1)}px ${fontFamily}`;
-            const maxInnerW = Math.max(8, (badgeR - (cand.rank === 1 ? 1.4 : 0.4)) * 1.72);
-            const measuredW = ctx.measureText(valTxt).width;
-            if (Number.isFinite(measuredW) && measuredW > maxInnerW) {
-              singleSize = Math.max(5.8, singleSize * (maxInnerW / measuredW));
-              ctx.font = `700 ${singleSize.toFixed(1)}px ${fontFamily}`;
-            }
-            drawCenteredText(ctx, valTxt, cx, cy);
           }
+          drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
+          ctx.globalAlpha = 0.95;
+          ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
+          drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
+          ctx.globalAlpha = 1;
         }
       }
 
@@ -3047,9 +3045,12 @@
     const outcome = detectOutcome(currentMoves());
     const pv1 = state.pvMap.get(1);
     const hasSearchScore = Boolean(!outcome && pv1 && Number.isFinite(pv1.score));
-    const fallbackEval = !outcome && !hasSearchScore && state.mode === "ai-vs-ai" ? state.lastAiEval : null;
+    const fallbackEval =
+      !outcome && !hasSearchScore && (state.mode === "ai-vs-ai" || isHumanVsAiMode()) ? state.lastAiEval : null;
     const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval);
-    const showEval = (state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai";
+    const showEval =
+      state.showEval &&
+      ((state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai" || (isHumanVsAiMode() && hasEval));
     const wrap = $("eval-bar-wrap");
     if (wrap) {
       wrap.classList.toggle("eval-off", !showEval);
@@ -3168,7 +3169,7 @@
   function renderPvDetail() {
     const el = $("pv-detail");
     if (!el) return;
-    if (isHumanVsAiMode() || !state.pinnedPvMove) {
+    if (!state.showEval || !state.pinnedPvMove) {
       el.classList.add("hidden");
       return;
     }
@@ -3204,16 +3205,18 @@
 
   function renderPvTable(forceUpdate = false) {
     const tbody = $("pv-tbody");
-    const hideSpoilers = isHumanVsAiMode();
-    const rows = hideSpoilers ? [] : [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
+    const hideEval = !state.showEval;
+    const rows = hideEval ? [] : [...state.pvMap.values()].sort((a, b) => a.rank - b.rank);
     const hasLiveRows = Boolean(tbody.querySelector("tr[data-move]"));
 
     if (!rows.length) {
       state.pvDirtyWhileFrozen = false;
-      const emptyMsg = hideSpoilers
-        ? "对弈模式已隐藏评分与推荐（点击「转分析」可复盘）"
+      const emptyMsg = hideEval
+        ? "已在设置中隐藏评估与推荐"
         : state.mode === "analyze" && !state.analyzing
         ? "点击「开始分析」后实时展示候选变化"
+        : isHumanVsAiMode() && !state.thinking
+        ? "轮到你落子 · AI 思考时将展示最新评估"
         : "等待引擎搜索结果…";
       if (hasLiveRows || tbody.children.length !== 1 || !tbody.firstElementChild.querySelector(".empty-cell")) {
         tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">${emptyMsg}</td></tr>`;
@@ -3288,12 +3291,12 @@
   function renderAnalysisViews() {
     renderEvalBar();
 
-    const hideSpoilers = isHumanVsAiMode();
+    const hideEval = !state.showEval;
     const st = state.latestStats;
-    $("st-depth").textContent = !hideSpoilers && st.depth != null ? `${st.depth}${st.seldepth ? ` / ${st.seldepth}` : ""}` : "—";
-    $("st-nodes").textContent = !hideSpoilers && st.nodes != null ? st.nodes.toLocaleString() : "—";
-    $("st-nps").textContent = !hideSpoilers && st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
-    $("st-time").textContent = !hideSpoilers && st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
+    $("st-depth").textContent = !hideEval && st.depth != null ? `${st.depth}${st.seldepth ? ` / ${st.seldepth}` : ""}` : "—";
+    $("st-nodes").textContent = !hideEval && st.nodes != null ? st.nodes.toLocaleString() : "—";
+    $("st-nps").textContent = !hideEval && st.nps != null ? `${Math.round(st.nps / 1000).toLocaleString()}k` : "—";
+    $("st-time").textContent = !hideEval && st.time != null ? (st.time >= 1000 ? `${(st.time / 1000).toFixed(2)}s` : `${st.time}ms`) : "—";
 
     renderPvTable();
     renderScoreChart();
@@ -3301,8 +3304,8 @@
 
   function renderScoreChart() {
     const el = $("score-chart");
-    if (isHumanVsAiMode()) {
-      el.innerHTML = '<div class="empty-cell">对弈模式已隐藏评分走势，点击「转分析」可复盘</div>';
+    if (!state.showEval) {
+      el.innerHTML = '<div class="empty-cell">已在设置中隐藏胜率走势曲线（可在设置中重新开启）</div>';
       return;
     }
     const isLight = state.theme === "light";
@@ -3851,6 +3854,19 @@
       };
     }
 
+    const optShowEval = $("opt-show-eval");
+    if (optShowEval) {
+      optShowEval.setAttribute("aria-checked", String(state.showEval));
+      optShowEval.onclick = () => {
+        state.showEval = !state.showEval;
+        optShowEval.setAttribute("aria-checked", String(state.showEval));
+        try {
+          localStorage.setItem(SHOW_EVAL_KEY, state.showEval ? "1" : "0");
+        } catch {}
+        renderAll();
+      };
+    }
+
     // Weight file picker & drag-drop (supports single weight & Renju Black/White dual weights)
     const inferRenjuSlot = (name) => {
       const lower = String(name || "").toLowerCase();
@@ -4182,6 +4198,7 @@
   /* ---------- Bootstrap ---------- */
   try {
     if (localStorage.getItem(SHOW_FORBID_KEY) === "0") state.showForbidden = false;
+    if (localStorage.getItem(SHOW_EVAL_KEY) === "0") state.showEval = false;
   } catch {}
   initTheme();
   buildBoardChrome();
