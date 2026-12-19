@@ -3363,6 +3363,93 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(sum(1 for v in ev2 if v > 0), len(ev2) // 2)
             self.assertEqual(sum(1 for v in ev2 if v < 0), len(ev2) // 2)
 
+        # Exact 2:1 proportional stratification across 3 ply bands (no round-robin aliasing, Astra R1 P2-01).
+        strat_cands = []
+        seen_strat_keys: set[tuple] = set()
+        s_idx = 0
+        # Build distinct D4-unique legal 3-ply (short), 6-ply (mid), and 9-ply (deep) openings per sign.
+        bases_by_sign = {
+            1: (
+                ("short", [(7, 7), (7, 6)]),
+                ("mid", [(7, 7), (7, 6), (8, 7), (8, 6), (6, 8)]),
+                ("deep", [(7, 7), (7, 6), (8, 7), (8, 6), (6, 8), (6, 7), (9, 8), (9, 7)]),
+            ),
+            -1: (
+                ("short", [(7, 7), (8, 6)]),
+                ("mid", [(7, 7), (8, 6), (6, 7), (8, 8), (5, 7)]),
+                ("deep", [(7, 7), (8, 6), (6, 7), (8, 8), (5, 7), (9, 5), (5, 8), (10, 6)]),
+            ),
+        }
+        for sign in (1, -1):
+            for band_name, base in bases_by_sign[sign]:
+                taken = 0
+                used_base = set(base)
+                for x in range(15):
+                    for y in range(15):
+                        if (x, y) in used_base:
+                            continue
+                        mv = base + [(x, y)]
+                        key = bb.canonical(mv)
+                        if key in seen_strat_keys or not bb.valid(mv, rule="freestyle"):
+                            continue
+                        seen_strat_keys.add(key)
+                        strat_cands.append({
+                            "moves": mv,
+                            "category": "uho_natural",
+                            "source": f"strat-{band_name}#{s_idx}",
+                            "eval": [sign * 90, sign * 95],
+                        })
+                        s_idx += 1
+                        taken += 1
+                        if taken == 30:
+                            break
+                    if taken == 30:
+                        break
+                self.assertEqual(taken, 30)
+        strat_books = bub.assemble_uho(strat_cands, {"stc": 120, "ltc": 60}, seed=101, forbidden=set())
+        for bname, exp_per_band in (("stc", 40), ("ltc", 20)):
+            counts = {b: sum(bb._ply_band(c["moves"]) == b for c in strat_books[bname]) for b in ("short", "mid", "deep")}
+            self.assertEqual(counts, {"short": exp_per_band, "mid": exp_per_band, "deep": exp_per_band}, bname)
+
+        # Historical STC/LTC membership lock: changing seed, expanding, or single-split rebuild
+        # must NEVER migrate openings between STC and LTC (Astra R1 P1-01).
+        orig_stc_keys = {bb.canonical(c["moves"]) for c in strat_books["stc"]}
+        orig_ltc_keys = {bb.canonical(c["moves"]) for c in strat_books["ltc"]}
+        preserved = {"stc": list(strat_books["stc"]), "ltc": list(strat_books["ltc"])}
+        locked = {"stc": set(orig_stc_keys), "ltc": set(orig_ltc_keys)}
+        rebuilt = bub.assemble_uho(
+            strat_cands, {"stc": 120, "ltc": 60}, seed=102, forbidden=set(), preserved=preserved, locked_keys=locked
+        )
+        new_stc_keys = {bb.canonical(c["moves"]) for c in rebuilt["stc"]}
+        new_ltc_keys = {bb.canonical(c["moves"]) for c in rebuilt["ltc"]}
+        self.assertEqual(new_stc_keys, orig_stc_keys)
+        self.assertEqual(new_ltc_keys, orig_ltc_keys)
+        self.assertFalse(orig_stc_keys & new_ltc_keys)
+        self.assertFalse(orig_ltc_keys & new_stc_keys)
+
+        # Single-split rebuild (--ltc 0): LTC keys in forbidden cannot enter STC.
+        stc_only = bub.assemble_uho(
+            strat_cands, {"stc": 120, "ltc": 0}, seed=103, forbidden=set(orig_ltc_keys),
+            preserved={"stc": list(strat_books["stc"]), "ltc": []}, locked_keys={"stc": set(orig_stc_keys), "ltc": set()},
+        )
+        self.assertEqual({bb.canonical(c["moves"]) for c in stc_only["stc"]}, orig_stc_keys)
+        self.assertFalse({bb.canonical(c["moves"]) for c in stc_only["stc"]} & orig_ltc_keys)
+
+        # Verifier identity mutation guard before checkpoint publish (Astra R1 P2-02).
+        v_orig = {"executable_sha256": "a" * 64, "config_sha256": "b" * 64, "model_sha256": ["c" * 64]}
+        v_mut = {"executable_sha256": "d" * 64, "config_sha256": "b" * 64, "model_sha256": ["c" * 64]}
+        with patch.object(bub.bb, "verifier_identity", return_value=v_orig):
+            bub._assert_verifier_unchanged(Path("rapfi"), Path("."), v_orig)
+        with patch.object(bub.bb, "verifier_identity", return_value=v_mut):
+            with self.assertRaises(RuntimeError):
+                bub._assert_verifier_unchanged(Path("rapfi"), Path("."), v_orig)
+
+        # load_all_existing_book_keys scans both official repo dir and custom out_dir (Astra R1 P1-01).
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            keys_loaded = bub.load_all_existing_book_keys([mt.OPENINGS_DIR, tdir], set())
+            self.assertGreaterEqual(len(keys_loaded), 12000)
+
     def test_frozen_uho_opening_books_valid_and_d4_disjoint(self):
         uho_specs = [
             ("uho_freestyle_stc", "stc", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle", 2048, 60, 140, 50),
@@ -3467,6 +3554,26 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(pos_n, expected_count // 2, f"{label}: must be 50/50 Black/White balanced")
             self.assertEqual(neg_n, expected_count // 2, f"{label}: must be 50/50 Black/White balanced")
             keys_by_book[label] = keys
+
+        # Verify STC and LTC UHO books have matching ply-band distributions (within 2.0pp, Astra R1 P2-01).
+        for rule_name, stc_p, ltc_p in (
+            ("freestyle", mt.DEFAULT_UHO_STC_OPENINGS, mt.DEFAULT_UHO_LTC_OPENINGS),
+            ("renju", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, mt.DEFAULT_UHO_RENJU_LTC_OPENINGS),
+        ):
+            stc_ops = json.loads(stc_p.read_text(encoding="utf-8"))["openings"]
+            ltc_ops = json.loads(ltc_p.read_text(encoding="utf-8"))["openings"]
+            for band in ("short", "mid", "deep"):
+                stc_pct = 100.0 * sum(
+                    bb._ply_band([tuple(map(int, m.split(","))) for m in it["moves"]]) == band for it in stc_ops
+                ) / len(stc_ops)
+                ltc_pct = 100.0 * sum(
+                    bb._ply_band([tuple(map(int, m.split(","))) for m in it["moves"]]) == band for it in ltc_ops
+                ) / len(ltc_ops)
+                self.assertLessEqual(
+                    abs(stc_pct - ltc_pct),
+                    2.0,
+                    f"{rule_name} UHO {band} ply band mismatch: STC={stc_pct:.1f}% vs LTC={ltc_pct:.1f}%",
+                )
 
         # Every UHO book must be pairwise D4-disjoint from every other UHO and balanced book.
         uho_labels = [spec[0] for spec in uho_specs]

@@ -240,20 +240,117 @@ def verify_uho(
     return pool.run(check, cands, "verify-uho")
 
 
+def _assert_verifier_unchanged(
+    rapfi: Path,
+    rapfi_dir: Path,
+    expected_verifier: dict[str, Any] | None,
+) -> None:
+    """Fail closed before publishing caches if Rapfi binary/config/weights changed mid-run."""
+    if expected_verifier is not None and bb.verifier_identity(rapfi, rapfi_dir) != expected_verifier:
+        raise RuntimeError("Rapfi executable, configuration or model files changed during verification")
+
+
+def _apportion_counts(total: int, weights: dict[Any, int], caps: dict[Any, int] | None = None) -> dict[Any, int]:
+    """Apportion `total` integers across keys proportionally to `weights` using Hamilton largest-remainder."""
+    keys = list(weights.keys())
+    alloc = {k: 0 for k in keys}
+    if total <= 0 or not keys:
+        return alloc
+    eff_caps = {k: (total if caps is None else max(0, caps[k])) for k in keys}
+    remaining = min(total, sum(eff_caps.values()))
+    while remaining > 0:
+        elig = [k for k in keys if eff_caps[k] > alloc[k] and weights[k] > 0]
+        if not elig:
+            elig = [k for k in keys if eff_caps[k] > alloc[k]]
+            if not elig:
+                break
+            w_sum = len(elig)
+            raw = {k: remaining / w_sum for k in elig}
+        else:
+            w_sum = sum(weights[k] for k in elig)
+            raw = {k: remaining * (weights[k] / w_sum) for k in elig}
+        added = 0
+        rem_frac: list[tuple[float, int, Any]] = []
+        for idx, k in enumerate(elig):
+            room = eff_caps[k] - alloc[k]
+            whole = min(room, int(raw[k]))
+            alloc[k] += whole
+            added += whole
+            if alloc[k] < eff_caps[k]:
+                rem_frac.append((raw[k] - int(raw[k]), -idx, k))
+        remaining -= added
+        if remaining <= 0:
+            break
+        if added == 0:
+            rem_frac.sort(reverse=True)
+            for _, _, k in rem_frac:
+                if remaining <= 0:
+                    break
+                if alloc[k] < eff_caps[k]:
+                    alloc[k] += 1
+                    remaining -= 1
+    return alloc
+
+
 def assemble_uho(
     verified: list[dict[str, Any]],
     sizes: dict[str, int],
     seed: int,
     forbidden: set[tuple],
+    preserved: dict[str, list[dict[str, Any]]] | None = None,
+    locked_keys: dict[str, set[tuple]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Assemble strictly disjoint, exact 50/50 Black/White sign-balanced UHO books."""
+    """Assemble strictly disjoint, exact 50/50 Black/White sign-balanced UHO books.
+
+    When `preserved` / `locked_keys` are supplied, historical STC/LTC memberships are
+    preserved in place and strictly prevented from migrating across splits. Fresh
+    candidates are apportioned proportionally inside every `(sign, category, ply_band)`
+    stratum so STC and LTC receive matching ply/category distributions without aliasing.
+    """
     rng = random.Random(seed)
     active = [name for name, sz in sizes.items() if sz > 0]
     books: dict[str, list[dict[str, Any]]] = {name: [] for name in sizes}
 
+    by_key: dict[tuple, dict[str, Any]] = {}
+    for c in verified:
+        key = bb.canonical(c["moves"])
+        if key not in by_key:
+            by_key[key] = c
+
+    used: set[tuple] = set(forbidden)
+    if locked_keys:
+        for ks in locked_keys.values():
+            used.update(ks)
+
+    # 1. Seed each active split with its historically preserved verified openings (never cross-migrating).
+    preserved_counts: dict[tuple[str, bool], int] = {(n, s): 0 for n in active for s in (True, False)}
+    if preserved:
+        for name in active:
+            pos_lim = (sizes[name] + 1) // 2
+            neg_lim = sizes[name] // 2
+            for item in preserved.get(name, []):
+                key = bb.canonical(item["moves"])
+                if key in forbidden:
+                    continue
+                if locked_keys:
+                    # Reject any item locked to a different split.
+                    if any(key in ks for other, ks in locked_keys.items() if other != name):
+                        continue
+                cand = by_key.get(key)
+                if cand is None:
+                    continue
+                ev2 = cand["eval"][1]
+                is_pos = ev2 > 0
+                lim = pos_lim if is_pos else neg_lim
+                if preserved_counts[(name, is_pos)] >= lim:
+                    continue
+                books[name].append(cand)
+                preserved_counts[(name, is_pos)] += 1
+                used.add(key)
+
+    # 2. Collect fresh un-locked candidates partitioned by sign.
     pos_pool: list[dict[str, Any]] = []
     neg_pool: list[dict[str, Any]] = []
-    used: set[tuple] = set(forbidden)
     for c in verified:
         key = bb.canonical(c["moves"])
         if key in used:
@@ -264,57 +361,67 @@ def assemble_uho(
         elif c["eval"][1] < 0:
             neg_pool.append(c)
 
-    # Stratify each sign pool by (category, ply_band) so STC and LTC get identical distributions.
-    def interleave_strata(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        by_s: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for c in items:
-            by_s.setdefault((c["category"], bb._ply_band(c["moves"])), []).append(c)
-        for lst in by_s.values():
-            rng.shuffle(lst)
-        queues = [by_s[k] for k in sorted(by_s)]
-        merged: list[dict[str, Any]] = []
-        while any(queues):
-            for q in queues:
-                if q:
-                    merged.append(q.pop())
-        return merged
-
-    pos_q = interleave_strata(pos_pool)
-    neg_q = interleave_strata(neg_pool)
-
-    # Deal exact 50% positive / 50% negative into each requested book.
-    for sign_q, is_pos in ((pos_q, True), (neg_q, False)):
-        targets = {
-            name: (sizes[name] + (1 if is_pos else 0)) // 2
+    # 3. Proportionally apportion each `(sign, category, ply_band)` stratum across active books.
+    for pool_items, is_pos in ((pos_pool, True), (neg_pool, False)):
+        rem_targets = {
+            name: max(0, ((sizes[name] + (1 if is_pos else 0)) // 2) - preserved_counts[(name, is_pos)])
             for name in active
         }
-        counts = {name: 0 for name in active}
-        for c in sign_q:
-            elig = [n for n in active if counts[n] < targets[n]]
-            if not elig:
-                break
-            chosen = min(elig, key=lambda n: (counts[n] / max(1, targets[n]), active.index(n)))
-            books[chosen].append(c)
-            counts[chosen] += 1
+        total_need = sum(rem_targets.values())
+        if total_need <= 0 or not pool_items:
+            continue
+
+        by_s: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for c in pool_items:
+            by_s.setdefault((c["category"], bb._ply_band(c["moves"])), []).append(c)
+        strata_keys = sorted(by_s.keys())
+        for k in strata_keys:
+            rng.shuffle(by_s[k])
+
+        # First decide how many items to take from each stratum proportionally to stratum size.
+        strata_sizes = {k: len(by_s[k]) for k in strata_keys}
+        strata_take = _apportion_counts(total_need, strata_sizes, caps=strata_sizes)
+
+        # Split each stratum across active books proportionally to remaining book targets.
+        rem_book = dict(rem_targets)
+        for k in strata_keys:
+            take = strata_take[k]
+            if take <= 0:
+                continue
+            per_book = _apportion_counts(take, rem_book, caps=rem_book)
+            lst = by_s[k]
+            cursor = 0
+            for name in active:
+                n_take = per_book.get(name, 0)
+                if n_take > 0:
+                    books[name].extend(lst[cursor : cursor + n_take])
+                    cursor += n_take
+                    rem_book[name] -= n_take
 
     for name in active:
         rng.shuffle(books[name])
     return books
 
 
-def load_all_existing_book_keys(out_dir: Path, exclude_paths: set[Path]) -> set[tuple]:
-    """Load D4-canonical keys from all existing JSON books in bench/openings/ except target outputs."""
+def load_all_existing_book_keys(dirs: list[Path], exclude_paths: set[Path]) -> set[tuple]:
+    """Load D4-canonical keys from all existing JSON books in given directories except excluded paths."""
     keys: set[tuple] = set()
-    for p in sorted(out_dir.glob("*.json")):
-        if p.resolve() in exclude_paths:
+    seen_files: set[Path] = set()
+    for directory in dirs:
+        if not directory.is_dir():
             continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        for item in data.get("openings", []):
-            mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
-            keys.add(bb.canonical(mv))
+        for p in sorted(directory.glob("*.json")):
+            rp = p.resolve()
+            if rp in exclude_paths or rp in seen_files:
+                continue
+            seen_files.add(rp)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for item in data.get("openings", []):
+                mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                keys.add(bb.canonical(mv))
     return keys
 
 
@@ -342,6 +449,12 @@ def main() -> int:
     ap.add_argument("--ltc", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--out-dir", type=Path, default=REPO / "bench" / "openings")
+    ap.add_argument(
+        "--preserve-existing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Lock existing UHO STC/LTC book memberships so historical openings never migrate across splits",
+    )
     args = ap.parse_args()
 
     rule = bb.normalize_rule(args.rule)
@@ -362,10 +475,19 @@ def main() -> int:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    repo_openings_dir = (REPO / "bench" / "openings").resolve()
     stc_path = out_dir / f"stc_uho_{rule}.json"
     ltc_path = out_dir / f"ltc_uho_{rule}.json"
-    forbidden = load_all_existing_book_keys(out_dir, {stc_path.resolve(), ltc_path.resolve()})
-    print(f"[uho:{rule}] window=[{min_cp}, {max_cp}] drift<={args.drift} excluding {len(forbidden)} existing D4 keys", flush=True)
+    # Only exclude a target split from the generic forbidden scan when it is being rebuilt.
+    # Unrebuilt splits (size == 0) remain fully excluded, and all official repo books are always scanned.
+    rebuild_targets: set[Path] = set()
+    if args.stc > 0:
+        rebuild_targets.add(stc_path.resolve())
+        rebuild_targets.add((repo_openings_dir / f"stc_uho_{rule}.json").resolve())
+    if args.ltc > 0:
+        rebuild_targets.add(ltc_path.resolve())
+        rebuild_targets.add((repo_openings_dir / f"ltc_uho_{rule}.json").resolve())
+    forbidden = load_all_existing_book_keys([repo_openings_dir, out_dir], rebuild_targets)
 
     verifier = bb.verifier_identity(args.rapfi, args.rapfi_dir)
     expected_nodes = [args.nodes1, args.nodes2]
@@ -381,16 +503,80 @@ def main() -> int:
                 cache[bb.canonical(mv)] = prev["eval"]
             print(f"[uho:{rule}] loaded {len(cache)} cached verifications", flush=True)
 
+    # Lock existing STC/LTC memberships so historical STC/LTC openings can NEVER cross-migrate.
+    preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": []}
+    locked_keys: dict[str, set[tuple]] = {"stc": set(), "ltc": set()}
+    if args.preserve_existing:
+        for bname, fname in (("stc", f"stc_uho_{rule}.json"), ("ltc", f"ltc_uho_{rule}.json")):
+            cand_paths: list[Path] = []
+            for d in (out_dir, repo_openings_dir):
+                p = (d / fname).resolve()
+                if p.is_file() and p not in cand_paths:
+                    cand_paths.append(p)
+            seen_split_keys: set[tuple] = set()
+            for existing_path in cand_paths:
+                existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                raw_existing_rule = existing.get("rule")
+                if raw_existing_rule is not None and bb.normalize_rule(str(raw_existing_rule)) != rule:
+                    raise ValueError(
+                        f"existing {existing_path.name} declares rule={raw_existing_rule!r}, expected {rule!r}"
+                    )
+                reuse_eval = bb.verification_matches(existing.get("verification"), verifier, expected_nodes, rule=rule)
+                for item in existing.get("openings", []):
+                    mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                    if not bb.valid(mv, rule=rule):
+                        continue
+                    key = bb.canonical(mv)
+                    if key in forbidden or key in seen_split_keys:
+                        continue
+                    seen_split_keys.add(key)
+                    locked_keys[bname].add(key)
+                    if (bname == "stc" and args.stc > 0) or (bname == "ltc" and args.ltc > 0):
+                        preserved[bname].append(
+                            {
+                                "moves": mv,
+                                "category": item.get("category", "uho_natural"),
+                                "source": item.get("source", f"preserved-{bname}"),
+                            }
+                        )
+                        if reuse_eval and key not in cache:
+                            ev = item.get("rapfi_eval")
+                            if isinstance(ev, list) and len(ev) == 2 and all(type(x) is int for x in ev):
+                                cache[key] = list(ev)
+                    else:
+                        forbidden.add(key)
+        if locked_keys["stc"] or locked_keys["ltc"]:
+            print(
+                f"[uho:{rule}] locked existing memberships: stc={len(locked_keys['stc'])}, ltc={len(locked_keys['ltc'])}",
+                flush=True,
+            )
+
+    print(f"[uho:{rule}] window=[{min_cp}, {max_cp}] drift<={args.drift} excluding {len(forbidden)} existing D4 keys", flush=True)
+
+    nat_meta = {
+        "rule": rule,
+        "verifier": verifier,
+        "rollouts": args.rollouts,
+        "rollout_nodes": args.rollout_nodes,
+        "branch_nodes": args.branch_nodes,
+        "min_cp": min_cp,
+        "max_cp": max_cp,
+        "drift": args.drift,
+        "seed": args.seed,
+    }
     nat_cache = args.work / f"uho_nat_{rule}_r{args.rollouts}_{min_cp}_{max_cp}_s{args.seed}.json"
+    nat_cands: list[dict[str, Any]] | None = None
     if nat_cache.exists():
-        nat_cands = []
-        for c in json.loads(nat_cache.read_text(encoding="utf-8")):
-            mv = [tuple(m) for m in c["moves"]]
-            if bb.valid(mv, rule=rule):
-                c["moves"] = mv
-                nat_cands.append(c)
-        print(f"[uho:{rule}] loaded {len(nat_cands)} cached natural rollout candidates", flush=True)
-    else:
+        raw_nat = json.loads(nat_cache.read_text(encoding="utf-8"))
+        if isinstance(raw_nat, dict) and raw_nat.get("meta") == nat_meta and isinstance(raw_nat.get("candidates"), list):
+            nat_cands = []
+            for c in raw_nat["candidates"]:
+                mv = [tuple(m) for m in c["moves"]]
+                if bb.valid(mv, rule=rule):
+                    c["moves"] = mv
+                    nat_cands.append(c)
+            print(f"[uho:{rule}] loaded {len(nat_cands)} cached natural rollout candidates", flush=True)
+    if nat_cands is None:
         roots = build_natural_roots(rule)
         print(f"[uho:{rule}] running {args.rollouts} natural YXNBEST rollouts from {len(roots)} roots ({args.workers} workers)...", flush=True)
         pool = bb.RapfiPool(args.rapfi, args.rapfi_dir, args.workers, rule=rule)
@@ -401,19 +587,31 @@ def main() -> int:
             )
         finally:
             pool.close()
-        nat_cache.write_text(json.dumps(nat_cands), encoding="utf-8")
+        _assert_verifier_unchanged(args.rapfi, args.rapfi_dir, verifier)
+        nat_cache.write_text(json.dumps({"meta": nat_meta, "candidates": nat_cands}), encoding="utf-8")
 
     og_cands: list[dict[str, Any]] = []
     if args.opengen > 0:
+        og_meta = {
+            "rule": rule,
+            "verifier": verifier,
+            "opengen": args.opengen,
+            "gen_nodes": args.gen_nodes,
+            "balance_window": max_cp,
+        }
         og_cache = args.work / f"uho_og_{rule}_{args.opengen}_w{max_cp}.json"
+        loaded_og = False
         if og_cache.exists():
-            for c in json.loads(og_cache.read_text(encoding="utf-8")):
-                mv = [tuple(m) for m in c["moves"]]
-                if bb.valid(mv, rule=rule):
-                    c["moves"] = mv
-                    og_cands.append(c)
-            print(f"[uho:{rule}] loaded {len(og_cands)} cached opengen candidates", flush=True)
-        else:
+            raw_og_cache = json.loads(og_cache.read_text(encoding="utf-8"))
+            if isinstance(raw_og_cache, dict) and raw_og_cache.get("meta") == og_meta and isinstance(raw_og_cache.get("candidates"), list):
+                for c in raw_og_cache["candidates"]:
+                    mv = [tuple(m) for m in c["moves"]]
+                    if bb.valid(mv, rule=rule):
+                        c["moves"] = mv
+                        og_cands.append(c)
+                loaded_og = True
+                print(f"[uho:{rule}] loaded {len(og_cands)} cached opengen candidates", flush=True)
+        if not loaded_og:
             print(f"[uho:{rule}] running Rapfi opengen x{args.opengen} (window={max_cp})...", flush=True)
             raw_og = bb.opengen_candidates(
                 args.rapfi, args.rapfi_dir, args.opengen, args.workers, args.gen_nodes,
@@ -422,11 +620,11 @@ def main() -> int:
             for c in raw_og:
                 c["category"] = "uho_opengen"
             og_cands = raw_og
-            og_cache.write_text(json.dumps(og_cands), encoding="utf-8")
+            _assert_verifier_unchanged(args.rapfi, args.rapfi_dir, verifier)
+            og_cache.write_text(json.dumps({"meta": og_meta, "candidates": og_cands}), encoding="utf-8")
 
-    # Deduplicate (natural rollouts take priority over opengen) and drop any existing-book collisions.
-    # Also preserve any already-verified cached positions from prior passes so incremental runs accumulate.
-    all_cands = nat_cands + og_cands
+    # Deduplicate (preserved historical openings first, then natural rollouts, then opengen) and drop collisions.
+    all_cands = preserved["stc"] + preserved["ltc"] + nat_cands + og_cands
     seen: set[tuple] = set(forbidden)
     unique: list[dict[str, Any]] = []
     for c in all_cands:
@@ -479,6 +677,7 @@ def main() -> int:
                 pool.close()
             for c, e0 in zip(to_screen, e0_vals):
                 screen_cache[bb.canonical(c["moves"])] = e0
+            _assert_verifier_unchanged(args.rapfi, args.rapfi_dir, verifier)
             screen_cache_path.write_text(
                 json.dumps(
                     {
@@ -543,9 +742,10 @@ def main() -> int:
             for start in range(0, len(need_verify), chunk_sz):
                 chunk = need_verify[start : start + chunk_sz]
                 fresh = verify_uho(pool, chunk, args.nodes1, args.nodes2, min_cp, max_cp, args.drift)
+                _assert_verifier_unchanged(args.rapfi, args.rapfi_dir, verifier)
                 for r in fresh:
                     cache[bb.canonical(r["moves"])] = r["eval"]
-                # Persist incremental checkpoint after every chunk for spot-preemption resilience.
+                # Persist incremental checkpoint after every verified chunk for spot-preemption resilience.
                 ckpt_results = []
                 for c in unique:
                     k = bb.canonical(c["moves"])
@@ -579,8 +779,7 @@ def main() -> int:
             continue
         ev = cache[key]
         results.append({**c, "eval": ev, "ok": uho_eval_passes(ev, min_cp, max_cp, args.drift)})
-    if verifier is not None and bb.verifier_identity(args.rapfi, args.rapfi_dir) != verifier:
-        raise RuntimeError("Rapfi executable, configuration or model files changed during verification")
+    _assert_verifier_unchanged(args.rapfi, args.rapfi_dir, verifier)
     ver_cache_path.write_text(json.dumps({"verification": ver_meta, "results": results}), encoding="utf-8")
 
     ok = [r for r in results if r["ok"]]
@@ -589,7 +788,14 @@ def main() -> int:
     print(f"[uho:{rule}] verified ok={len(ok)}/{len(results)} (black_adv={pos_ok}, white_adv={neg_ok})", flush=True)
 
     sizes = {"stc": args.stc, "ltc": args.ltc}
-    books = assemble_uho(ok, sizes, args.seed, forbidden)
+    books = assemble_uho(
+        ok,
+        sizes,
+        args.seed,
+        forbidden,
+        preserved=preserved if args.preserve_existing else None,
+        locked_keys=locked_keys if args.preserve_existing else None,
+    )
     for name, need in sizes.items():
         if need > 0 and len(books[name]) < need:
             raise SystemExit(

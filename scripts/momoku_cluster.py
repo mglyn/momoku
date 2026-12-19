@@ -8179,7 +8179,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprt.add_argument("--ltc-elo0", type=float, default=None)
     p_sprt.add_argument("--ltc-elo1", type=float, default=None)
     p_sprt.add_argument("--ltc-max-pairs", type=int, default=None)
-    p_sprt.add_argument("--ltc-openings", default="ltc")
+    p_sprt.add_argument(
+        "--ltc-openings",
+        default="ltc",
+        help="Opening book for auto-promoted LTC SPRT (independent of --openings; e.g. pass 'ltc_uho' for UHO pipelines)",
+    )
     p_sprt.set_defaults(func=cmd_submit_sprt)
 
     p_spsa = sub.add_parser("submit-spsa", help="Submit a distributed asynchronous SPSA parameter tuning job")
@@ -8210,14 +8214,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument("--stc-elo0", type=float, default=None)
     p_spsa.add_argument("--stc-elo1", type=float, default=None)
     p_spsa.add_argument("--stc-max-pairs", type=int, default=None)
-    p_spsa.add_argument("--stc-openings", default="stc")
+    p_spsa.add_argument(
+        "--stc-openings",
+        default="stc",
+        help="Opening book for auto-promoted STC SPRT (independent of --openings; e.g. pass 'stc_uho' for UHO pipelines)",
+    )
     p_spsa.add_argument("--auto-ltc", action="store_true", help="Chain Held-out LTC SPRT after STC passes (or directly after SPSA if --auto-stc omitted)")
     p_spsa.add_argument("--ltc-preset", choices=tuple(mt.PRESETS.keys()), default="ltc")
     p_spsa.add_argument("--ltc-tc", default=None)
     p_spsa.add_argument("--ltc-elo0", type=float, default=None)
     p_spsa.add_argument("--ltc-elo1", type=float, default=None)
     p_spsa.add_argument("--ltc-max-pairs", type=int, default=None)
-    p_spsa.add_argument("--ltc-openings", default="ltc")
+    p_spsa.add_argument(
+        "--ltc-openings",
+        default="ltc",
+        help="Opening book for auto-promoted LTC SPRT (independent of --openings; e.g. pass 'ltc_uho' for UHO pipelines)",
+    )
     p_spsa.set_defaults(func=cmd_submit_spsa)
 
     p_batch = sub.add_parser("submit-batch", help="Submit a queued JSON manifest of SPRT / SPSA / Tournament jobs")
