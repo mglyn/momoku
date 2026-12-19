@@ -5,8 +5,9 @@
 
 if (typeof window === "undefined") {
   const ASSET_CACHE_PREFIX = "momoku-assets-";
+  const MAX_RETAINED_ASSET_CACHES = 2;
   const inFlightVersioned = new Map();
-  let lastPrunedCacheName = null;
+  const recentCacheNames = [];
 
   function withIsolationHeaders(rawHeaders) {
     const headers = new Headers(rawHeaders);
@@ -16,15 +17,23 @@ if (typeof window === "undefined") {
     return headers;
   }
 
-  function pruneOldAssetCaches(keepName) {
-    if (typeof caches === "undefined" || lastPrunedCacheName === keepName) return;
-    lastPrunedCacheName = keepName;
-    caches
+  function recordAndPruneAssetCaches(keepName) {
+    const existingIdx = recentCacheNames.indexOf(keepName);
+    if (existingIdx >= 0) {
+      recentCacheNames.splice(existingIdx, 1);
+    }
+    recentCacheNames.push(keepName);
+    while (recentCacheNames.length > MAX_RETAINED_ASSET_CACHES) {
+      recentCacheNames.shift();
+    }
+    if (typeof caches === "undefined") return Promise.resolve();
+    const retained = new Set(recentCacheNames);
+    return caches
       .keys()
       .then((names) =>
         Promise.all(
           names
-            .filter((name) => name.startsWith(ASSET_CACHE_PREFIX) && name !== keepName)
+            .filter((name) => name.startsWith(ASSET_CACHE_PREFIX) && !retained.has(name))
             .map((name) => caches.delete(name))
         )
       )
@@ -43,7 +52,7 @@ if (typeof window === "undefined") {
   // Immutable versioned (?v=<sha>) same-origin assets (app.js, worker.js, wasm/*.js, wasm/*.wasm):
   // - Serve immediately from Cache Storage across visits and across all Emscripten pthread sub-workers.
   // - Deduplicate concurrent cold-load fetches so 16-32+ pthread workers share a single network request.
-  async function serveVersionedAsset(req, url, assetVer) {
+  async function serveVersionedAsset(event, req, url, assetVer) {
     const cacheName = ASSET_CACHE_PREFIX + assetVer;
     const cacheKey = url.href;
 
@@ -52,7 +61,8 @@ if (typeof window === "undefined") {
         const cache = await caches.open(cacheName);
         const hit = await cache.match(cacheKey);
         if (hit) {
-          pruneOldAssetCaches(cacheName);
+          const pruneTask = recordAndPruneAssetCaches(cacheName);
+          if (typeof event.waitUntil === "function") event.waitUntil(pruneTask);
           return hit;
         }
       } catch {}
@@ -60,6 +70,7 @@ if (typeof window === "undefined") {
 
     let loadPromise = inFlightVersioned.get(cacheKey);
     if (!loadPromise) {
+      let cacheWriteDone = Promise.resolve();
       loadPromise = (async () => {
         const response = await fetch(req);
         if (response.status === 0) {
@@ -76,20 +87,27 @@ if (typeof window === "undefined") {
           body,
         };
         if (response.ok && response.status === 200 && typeof caches !== "undefined") {
-          caches
+          cacheWriteDone = caches
             .open(cacheName)
             .then((cache) => cache.put(cacheKey, buildResponseFromEntry(entry)))
-            .then(() => pruneOldAssetCaches(cacheName))
+            .then(() => recordAndPruneAssetCaches(cacheName))
             .catch(() => {});
+          if (typeof event.waitUntil === "function") {
+            event.waitUntil(cacheWriteDone);
+          }
         }
         return entry;
       })();
       inFlightVersioned.set(cacheKey, loadPromise);
-      loadPromise.finally(() => {
+      const cleanup = () => {
         if (inFlightVersioned.get(cacheKey) === loadPromise) {
           inFlightVersioned.delete(cacheKey);
         }
-      });
+      };
+      // Keep dedup entry alive until background cache.put settles so staggered sub-workers
+      // never miss Cache Storage and issue a duplicate network fetch; swallow rejections here
+      // because callers await loadPromise directly (prevents extra unhandledrejection events).
+      loadPromise.then(() => cacheWriteDone.then(cleanup, cleanup), cleanup);
     }
 
     const entry = await loadPromise;
@@ -123,7 +141,7 @@ if (typeof window === "undefined") {
 
     if (isImmutableAsset) {
       event.respondWith(
-        serveVersionedAsset(req, url, assetVer).catch((err) => {
+        serveVersionedAsset(event, req, url, assetVer).catch((err) => {
           console.error("[coi-sw] versioned fetch error:", err);
           return Response.error();
         })
