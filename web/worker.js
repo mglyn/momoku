@@ -817,11 +817,12 @@ async function initEngine(msg) {
       // Keep the pre-warmed pool and thread cap <= 32 so peak WASM memory (~9 MiB/thread
       // with Mix9SVQ NNUE + up to 512 MiB Hash) stays comfortably inside MAXIMUM_MEMORY=1 GiB
       // and avoids excessive worker startup on 64/128-core workstations.
+      // Momoku joins old search threads before spawning new ones, so +1 spare worker suffices.
       const WASM_MAX_THREADS = 32;
       const targetMaxThreads = Math.min(WASM_MAX_THREADS, Math.max(1, hw));
       const initPromise = self.MomokuModule({
         mainScriptUrlOrBlob: scriptUrl,
-        pthreadPoolSize: targetMaxThreads + 2,
+        pthreadPoolSize: targetMaxThreads + 1,
         locateFile(file) {
           return withAssetVersion(`${base}/${file}`);
         },
@@ -844,6 +845,14 @@ async function initEngine(msg) {
       maxThreads = hasPthreads ? targetMaxThreads : 1;
       activeThreads = maxThreads;
 
+      const hashPlan = selectTargetHashPlan(maxThreads);
+      self.postMessage({
+        type: "status",
+        text: hasPthreads && maxThreads > 1
+          ? `初始化 ${maxThreads} 线程与 ${hashPlan.targetMb}M 缓存…`
+          : `初始化引擎与 ${hashPlan.targetMb}M 缓存…`,
+      });
+
       sendCmd("uci");
       activeRule = normalizeRule(msg.rule);
       if (activeRule !== "freestyle") {
@@ -853,9 +862,7 @@ async function initEngine(msg) {
         sendCmd(`setoption name Threads value ${maxThreads}`);
       }
       sendCmd("setoption name MultiPV value 4");
-      await waitForReady();
 
-      const hashPlan = selectTargetHashPlan(maxThreads);
       const hashRes = await applyHashWithFallback(hashPlan.targetMb);
       const hashFallback = hashRes.actualMb < 128;
       const hashReason = hashRes.actualMb < hashPlan.targetMb ? "内存分配不足" : hashPlan.reason;
