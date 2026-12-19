@@ -161,6 +161,10 @@ class WorkerActiveError(RuntimeError):
     """Raised when refusing to delete an online worker or one with active leased tasks."""
 
 
+class JobActiveError(RuntimeError):
+    """Raised when refusing to delete an active job or one with active leased tasks."""
+
+
 def _coerce_uci_value(v: str) -> str | int:
     if re.fullmatch(r"-?\d+", v):
         return int(v)
@@ -1934,6 +1938,11 @@ CREATE TABLE IF NOT EXISTS cluster_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS deleted_jobs (
+    job_id TEXT PRIMARY KEY,
+    deleted_at REAL NOT NULL
+);
 """
 
 
@@ -2116,6 +2125,16 @@ class ClusterStore:
                         "WHERE job_id=? AND state IN ('pending', 'leased')",
                         (jid,),
                     )
+            self.conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_jobs_reject_deleted_job_id
+                BEFORE INSERT ON jobs
+                WHEN EXISTS (SELECT 1 FROM deleted_jobs d WHERE d.job_id = NEW.job_id)
+                BEGIN
+                    SELECT RAISE(ABORT, 'job_id was previously deleted and cannot be reused');
+                END
+                """
+            )
             # DB-level rollback guard (R2-P1-6 / R3-P2-2 / R3-P2-3): even if an older Coordinator binary
             # opens this DB, SQLite itself aborts committing any rule-less/mismatched scored result to
             # a non-freestyle job, while still allowing verified fault/forfeit records to invalidate jobs.
@@ -2591,6 +2610,14 @@ class ClusterStore:
         status = "busy" if busy_slots > 0 else "online"
 
         with self._tx():
+            persisted_job_id: str | None = None
+            cur_job_status: str | None = None
+            if current_job_id is not None and str(current_job_id) != "":
+                cur_jid_str = str(current_job_id)
+                cur_row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (cur_jid_str,)).fetchone()
+                if cur_row is not None:
+                    persisted_job_id = cur_jid_str
+                    cur_job_status = str(cur_row["status"])
             self.conn.execute(
                 """
                 INSERT INTO workers (worker_id, name, platform, arch, isa, cpu_count, max_threads,
@@ -2611,7 +2638,7 @@ class ClusterStore:
                     status=excluded.status
                 """,
                 (wid, name, plat, arch, isa, cpu_count, max_threads, slots, busy_slots,
-                 current_job_id, last_nps, now, status),
+                 persisted_job_id, last_nps, now, status),
             )
             cancel_jobs: set[str] = set()
             checked_jobs: dict[str, tuple[str, float]] = {}
@@ -2649,8 +2676,7 @@ class ClusterStore:
                 else:
                     cancel_jobs.add(jid)
             if current_job_id and str(current_job_id) not in checked_jobs:
-                row = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (str(current_job_id),)).fetchone()
-                if not row or row["status"] not in ("running", "draining"):
+                if cur_job_status not in ("running", "draining"):
                     cancel_jobs.add(str(current_job_id))
         return {"ok": True, "server_time": now, "cancel_jobs": sorted(cancel_jobs)}
 
@@ -2956,6 +2982,10 @@ class ClusterStore:
         }
         return job_id, name, priority, threads, cfg, summary, scheduled, meta_resp
 
+    def _ensure_job_id_not_deleted_locked(self, job_id: str) -> None:
+        if self.conn.execute("SELECT 1 FROM deleted_jobs WHERE job_id=?", (job_id,)).fetchone():
+            raise sqlite3.IntegrityError(f"job_id {job_id!r} was previously deleted and cannot be reused")
+
     def _insert_sprt_job_locked(
         self,
         job_id: str,
@@ -2967,6 +2997,7 @@ class ClusterStore:
         scheduled: list[dict[str, Any]],
         now: float,
     ) -> None:
+        self._ensure_job_id_not_deleted_locked(job_id)
         self.conn.execute(
             """
             INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -3181,6 +3212,7 @@ class ClusterStore:
 
         now = utc_now()
         with self._tx():
+            self._ensure_job_id_not_deleted_locked(job_id)
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -3543,6 +3575,7 @@ class ClusterStore:
         now = utc_now()
 
         with self._tx():
+            self._ensure_job_id_not_deleted_locked(job_id)
             self.conn.execute(
                 """
                 INSERT INTO jobs (job_id, name, kind, status, priority, required_threads,
@@ -4113,6 +4146,58 @@ class ClusterStore:
                 self._update_fleet_idle_locked(now)
                 return {"job_id": job_id, "status": "CANCELLED"}
             return {"job_id": job_id, "status": row["status"]}
+
+    def delete_job(self, job_id: str) -> dict[str, Any]:
+        if not isinstance(job_id, str) or not job_id or not job_id.strip():
+            raise ValueError("job_id is required")
+        jid = job_id
+        now = utc_now()
+        with self._tx():
+            self._reclaim_expired_locked(now)
+            row = self.conn.execute(
+                "SELECT job_id, name, kind, status FROM jobs WHERE job_id=?", (jid,)
+            ).fetchone()
+            if not row:
+                raise JobNotFoundError(f"job not found: {jid}")
+            status = str(row["status"])
+            if status in ("running", "queued", "draining"):
+                raise JobActiveError(
+                    f"job {jid!r} is still active (status={status}); "
+                    "cancel it before deleting"
+                )
+            leased = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks WHERE job_id=? AND state='leased' "
+                    "AND (lease_expires_at IS NULL OR lease_expires_at >= ?)",
+                    (jid, now),
+                ).fetchone()["c"]
+            )
+            if leased > 0:
+                raise JobActiveError(
+                    f"job {jid!r} still has {leased} active leased task(s); "
+                    "wait for lease expiration before deleting"
+                )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO deleted_jobs (job_id, deleted_at) VALUES (?, ?)",
+                (jid, now),
+            )
+            self.conn.execute("DELETE FROM tasks WHERE job_id=?", (jid,))
+            self.conn.execute("DELETE FROM job_trajectory WHERE job_id=?", (jid,))
+            self.conn.execute("DELETE FROM task_leases WHERE job_id=?", (jid,))
+            self.conn.execute("DELETE FROM spsa_updates WHERE job_id=?", (jid,))
+            self.conn.execute("DELETE FROM jobs WHERE job_id=?", (jid,))
+            self.conn.execute("UPDATE workers SET current_job_id=NULL WHERE current_job_id=?", (jid,))
+            remaining_jobs = int(self.conn.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()["c"])
+            if remaining_jobs == 0:
+                self._set_meta_locked("fleet_idle_since", None)
+                self._set_meta_locked("fleet_idle_notified", None)
+            return {
+                "deleted": True,
+                "job_id": jid,
+                "name": row["name"],
+                "kind": row["kind"],
+                "status": status,
+            }
 
     def submit_results(self, worker_id: str, job_id: str, results: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(results, list):
@@ -5102,6 +5187,15 @@ class ClusterStore:
             tcounts: dict[str, dict[str, int]] = {}
             for r in tc_rows:
                 tcounts.setdefault(r["job_id"], {})[r["state"]] = int(r["c"])
+            active_leased_by_job = {
+                str(r["job_id"]): int(r["c"])
+                for r in self.conn.execute(
+                    "SELECT job_id, COUNT(*) AS c FROM tasks "
+                    "WHERE state='leased' AND (lease_expires_at IS NULL OR lease_expires_at >= ?) "
+                    "GROUP BY job_id",
+                    (now,),
+                ).fetchall()
+            }
 
             j_rows = self.conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 50").fetchall()
             jobs = []
@@ -5134,6 +5228,8 @@ class ClusterStore:
                     "done_tasks": done_t,
                     "leased_tasks": leased_t,
                     "total_tasks": total_t,
+                    "deletable": j["status"] not in ("running", "queued", "draining")
+                    and active_leased_by_job.get(jid, 0) == 0,
                     "created_at": utc_iso(j["created_at"]),
                     "anomaly_summary": sm.get("anomaly_summary"),
                     "parent_job_id": cfg.get("parent_job_id"),
@@ -5199,6 +5295,13 @@ class ClusterStore:
                 "SELECT state, COUNT(*) AS c FROM tasks WHERE job_id=? GROUP BY state", (job_id,)
             ).fetchall()
             cs = {r["state"]: int(r["c"]) for r in cs_rows}
+            active_leased = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks WHERE job_id=? AND state='leased' "
+                    "AND (lease_expires_at IS NULL OR lease_expires_at >= ?)",
+                    (job_id, now),
+                ).fetchone()["c"]
+            )
             w_names = {
                 r["worker_id"]: r["name"]
                 for r in self.conn.execute("SELECT worker_id, name FROM workers").fetchall()
@@ -5226,6 +5329,18 @@ class ClusterStore:
                 anomalies = analyze_cluster_job_anomalies(
                     str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
                 )
+            parent_jid = cfg.get("parent_job_id")
+            spawned_jid = sm.get("spawned_job_id")
+            parent_job_exists = (
+                self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (str(parent_jid),)).fetchone() is not None
+                if parent_jid
+                else None
+            )
+            spawned_job_exists = (
+                self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (str(spawned_jid),)).fetchone() is not None
+                if spawned_jid
+                else None
+            )
             out: dict[str, Any] = {
                 "job_id": job_id,
                 "name": j["name"],
@@ -5234,14 +5349,17 @@ class ClusterStore:
                 "status": j["status"],
                 "pending_decision": j["pending_decision"],
                 "fault_reason": j["fault_reason"],
-                "parent_job_id": cfg.get("parent_job_id"),
-                "spawned_job_id": sm.get("spawned_job_id"),
+                "parent_job_id": parent_jid,
+                "parent_job_exists": parent_job_exists,
+                "spawned_job_id": spawned_jid,
+                "spawned_job_exists": spawned_job_exists,
                 "budget_label": format_budget_label(cfg),
                 "draw_label": mt.format_draw_adjudication(cfg.get("draw_adjudication")),
                 "win_label": mt.format_win_adjudication(cfg.get("win_adjudication")),
                 "done_tasks": cs.get("done", 0),
                 "leased_tasks": cs.get("leased", 0),
                 "total_tasks": sum(cs.values()),
+                "deletable": j["status"] not in ("running", "queued", "draining") and active_leased == 0,
                 "created_at": utc_iso(j["created_at"]),
                 "started_at": utc_iso(j["started_at"]) if j["started_at"] else None,
                 "finished_at": utc_iso(j["finished_at"]) if j["finished_at"] else None,
@@ -5424,6 +5542,13 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 jid = urlparse.unquote(path[len("/api/jobs/"):-len("/cancel")]).strip("/")
                 self._send_json(HTTPStatus.OK, self.server.store.cancel_job(jid))
+            elif path.startswith("/api/jobs/") and path.endswith("/delete"):
+                raw_jid = path[len("/api/jobs/"):-len("/delete")]
+                if not raw_jid or "/" in raw_jid:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    jid = urlparse.unquote(raw_jid)
+                    self._send_json(HTTPStatus.OK, self.server.store.delete_job(jid))
             elif path == "/api/workers/heartbeat":
                 self._send_json(HTTPStatus.OK, self.server.store.upsert_worker_heartbeat(payload))
             elif path == "/api/workers/prune":
@@ -5478,7 +5603,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
         except (ValueError, KeyError, TypeError, FileNotFoundError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-        except (sqlite3.IntegrityError, WorkerActiveError) as e:
+        except (sqlite3.IntegrityError, WorkerActiveError, JobActiveError) as e:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
         except Exception as e:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
@@ -5496,13 +5621,20 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     return
                 wid = urlparse.unquote(raw_wid)
                 self._send_json(HTTPStatus.OK, self.server.store.delete_worker(wid))
+            elif path.startswith("/api/jobs/"):
+                raw_jid = path[len("/api/jobs/"):]
+                if not raw_jid or "/" in raw_jid:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                jid = urlparse.unquote(raw_jid)
+                self._send_json(HTTPStatus.OK, self.server.store.delete_job(jid))
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-        except WorkerNotFoundError as e:
+        except (WorkerNotFoundError, JobNotFoundError) as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
         except ValueError as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-        except WorkerActiveError as e:
+        except (WorkerActiveError, JobActiveError) as e:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
         except Exception as e:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(e)})
@@ -7948,6 +8080,14 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_delete_job(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    jid_q = urlparse.quote(args.job_id, safe="")
+    data = http_json(args.server, f"/api/jobs/{jid_q}", "DELETE", None, token)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_remove_worker(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
     if args.offline:
@@ -8296,6 +8436,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_can.add_argument("--token", default=None)
     p_can.add_argument("--job-id", required=True)
     p_can.set_defaults(func=cmd_cancel)
+
+    p_delj = sub.add_parser("delete-job", help="Delete a finished or cancelled job record")
+    p_delj.add_argument("--server", required=True)
+    p_delj.add_argument("--token", default=None)
+    p_delj.add_argument("--job-id", required=True, help="Terminal job_id to delete")
+    p_delj.set_defaults(func=cmd_delete_job)
 
     p_rmw = sub.add_parser("remove-worker", help="Delete an offline/stale worker record (or prune all offline workers)")
     p_rmw.add_argument("--server", required=True)

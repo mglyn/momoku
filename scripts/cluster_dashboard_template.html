@@ -449,7 +449,7 @@ function formatWriteError(err) {
 }
 $('btn-token').onclick = () => {
   const cur = getToken();
-  const next = prompt('输入调度中心 Bearer Token（取消任务、删除节点等写操作需要，留空清除）：', cur);
+  const next = prompt('输入调度中心 Bearer Token（取消/删除任务、删除节点等写操作需要，留空清除）：', cur);
   if (next !== null) localStorage.setItem('momoku-cluster-token', next.trim());
 };
 $('btn-live').onclick = () => {
@@ -544,6 +544,15 @@ function renderOverview(ov) {
     jtb.innerHTML = ov.jobs.map(j => {
       const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
       const canCancel = j.status === 'running' || j.status === 'queued' || j.status === 'draining';
+      const canDelete = j.deletable === true || (!canCancel && !j.leased_tasks);
+      let actHtml = '—';
+      if (canCancel) {
+        actHtml = `<button class="danger sm" type="button" data-cancel="${esc(j.job_id)}">取消</button>`;
+      } else if (canDelete) {
+        actHtml = `<button class="danger sm" type="button" data-del-job="${esc(j.job_id)}" data-del-name="${esc(j.name)}">删除</button>`;
+      } else if (j.leased_tasks > 0) {
+        actHtml = `<small title="仍有未过期在途租约，租约过期后可删除">在途 ${j.leased_tasks}</small>`;
+      }
       let summaryText = '等待结果';
       if (j.kind === 'sprt') {
         summaryText = j.sprt ? `Elo ${fmt(j.sprt.elo,1,true)}±${fmt(j.sprt.elo_err95,1)} · LLR ${fmt(j.sprt.llr,2,true)}` : '等待结果';
@@ -575,12 +584,12 @@ function renderOverview(ov) {
         <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
         <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span>${anomBadge}</td>
-        <td>${canCancel ? `<button class="danger sm" data-cancel="${esc(j.job_id)}">取消</button>` : '—'}</td>
+        <td>${actHtml}</td>
       </tr>`;
     }).join('');
     jtb.querySelectorAll('tr.clickable').forEach(tr => {
       tr.onclick = ev => {
-        if (ev.target.dataset.cancel) return;
+        if (ev.target.closest('button')) return;
         selectedJobId = tr.dataset.id;
         sessionStorage.setItem('momoku-cluster-job', selectedJobId);
         refreshAll();
@@ -595,6 +604,22 @@ function renderOverview(ov) {
           await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/cancel`, {method:'POST'});
           refreshAll();
         } catch (e) { alert(`取消失败：${formatWriteError(e)}`); }
+      };
+    });
+    jtb.querySelectorAll('button[data-del-job]').forEach(btn => {
+      btn.onclick = async ev => {
+        ev.stopPropagation();
+        const jid = btn.dataset.delJob;
+        const jname = btn.dataset.delName || jid;
+        if (!confirm(`确定永久删除任务记录「${jname}」(${jid})？该任务的所有对局与曲线记录将被清除，且无法恢复。`)) return;
+        try {
+          await apiFetch(`/api/jobs/${encodeURIComponent(jid)}`, {method:'DELETE'});
+          if (selectedJobId === jid) {
+            selectedJobId = null;
+            sessionStorage.removeItem('momoku-cluster-job');
+          }
+          refreshAll();
+        } catch (e) { alert(`删除失败：${formatWriteError(e)}`); }
       };
     });
   }
@@ -681,9 +706,12 @@ function renderSpsaJob(job) {
   else { $('spsa-fault').classList.add('hidden'); }
 
   const spawned = sp.spawned_job_id || job.spawned_job_id;
+  const spawnedAlive = Boolean(spawned) && job.spawned_job_exists !== false;
   const fuPreset = cfg.follow_up && cfg.follow_up.preset ? String(cfg.follow_up.preset).toUpperCase() : null;
   const pipeVal = spawned
-    ? `<button class="pipe-link" type="button" data-jump-job="${esc(spawned)}">${esc(spawned)}</button>`
+    ? (spawnedAlive
+      ? `<button class="pipe-link" type="button" data-jump-job="${esc(spawned)}">${esc(spawned)}</button>`
+      : `<code>${esc(spawned)}</code> <small>(已删除)</small>`)
     : (fuPreset ? `自动晋级 → ${esc(fuPreset)}` : '无');
 
   $('spsa-tiles').innerHTML = renderStrip([
@@ -691,7 +719,7 @@ function renderSpsaJob(job) {
     ['累计对局', `${(sp.pairs_done || 0) * 2} 局`, 'neutral', `<small>${sp.pairs_done || 0} / ${sp.total_pairs || cfg.total_pairs || 0} 对 · +W/D/-W ${sp.total_wins || 0}/${sp.total_draws || 0}/${sp.total_losses || 0}</small>`],
     ['优化参数', `${params.length} 项`, 'neutral', `<small>尾段均化样本 ${sp.avg_tail_count || 0}</small>`],
     ['参与节点', `${(job.worker_breakdown || []).length}`, 'neutral', `<small>无屏障零等待</small>`],
-    ['自动验证流水线', pipeVal, spawned ? '' : 'neutral', spawned ? '<small>点击跳转下游验证</small>' : ''],
+    ['自动验证流水线', pipeVal, spawnedAlive ? '' : 'neutral', spawnedAlive ? '<small>点击跳转下游验证</small>' : ''],
   ]);
   $('spsa-tiles').querySelectorAll('button[data-jump-job]').forEach(btn => {
     btn.onclick = () => selectJob(btn.dataset.jumpJob);
@@ -919,8 +947,20 @@ function renderSprtJob(job) {
   const parentJid = cfg.parent_job_id || job.parent_job_id;
   const spawnedJid = job.spawned_job_id;
   const pipeParts = [];
-  if (parentJid) pipeParts.push(`上游：<button class="pipe-link" type="button" data-jump-job="${esc(parentJid)}">${esc(parentJid)}</button>`);
-  if (spawnedJid) pipeParts.push(`下游：<button class="pipe-link" type="button" data-jump-job="${esc(spawnedJid)}">${esc(spawnedJid)}</button>`);
+  if (parentJid) {
+    pipeParts.push(
+      job.parent_job_exists === false
+        ? `上游：<code>${esc(parentJid)}</code> <small>(已删除)</small>`
+        : `上游：<button class="pipe-link" type="button" data-jump-job="${esc(parentJid)}">${esc(parentJid)}</button>`
+    );
+  }
+  if (spawnedJid) {
+    pipeParts.push(
+      job.spawned_job_exists === false
+        ? `下游：<code>${esc(spawnedJid)}</code> <small>(已删除)</small>`
+        : `下游：<button class="pipe-link" type="button" data-jump-job="${esc(spawnedJid)}">${esc(spawnedJid)}</button>`
+    );
+  }
   else if (cfg.follow_up && cfg.follow_up.preset) pipeParts.push(`H1 自动晋级：<code>${esc(String(cfg.follow_up.preset).toUpperCase())}</code>`);
   let html = `<table><tr><th>规则</th><td><code>${esc(jobRule)}</code></td></tr>
     <tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
