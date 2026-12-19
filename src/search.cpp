@@ -494,7 +494,7 @@ void Worker::start_searching() {
 	};
 
 	if (rootPos.cntMove() == 0 && limits.swap1) {
-		const Square openingMove = Opening::swap1BalanceMove(rootPos.gameSize());
+		const Square openingMove = Opening::swap1BalanceMove(rootPos.gameSize(), rootPos.rule());
 		rootMoves.assign(1, RootMove(openingMove));
 		RootMove& opening = rootMoves.front();
 		opening.score = opening.previousScore = opening.averageScore = opening.uciScore = VALUE_ZERO;

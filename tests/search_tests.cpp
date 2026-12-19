@@ -1490,8 +1490,14 @@ void test_policy_lmr_contracts() {
 void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwapEval) {
 	// 1. Balance opening point and border candidate expansion contracts.
 	check(Opening::swap1BalanceMove(RULE_BOARD_SIZE) == Square(7, 1),
-		  "Swap1 opening on 15x15 must return balance point (7, 1)");
+		  "Swap1 opening on 15x15 Freestyle must return balance point (7, 1)");
+	check(Opening::swap1BalanceMove(RULE_BOARD_SIZE, Rule::Standard) == Square(7, 1),
+		  "Swap1 opening on 15x15 Standard must return balance point (7, 1)");
+	check(Opening::swap1BalanceMove(RULE_BOARD_SIZE, Rule::Renju) == Square(7, 2),
+		  "Swap1 opening on 15x15 Renju must return balance point (7, 2)");
 	check(Opening::swap1BalanceMove(11) == Square(5, 5), "small boards must fall back to center");
+	check(Opening::swap1BalanceMove(11, Rule::Renju) == Square(5, 5),
+		  "small boards under Renju must fall back to center");
 
 	{
 		Position pos(RULE_BOARD_SIZE);
@@ -1612,11 +1618,34 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 	check(freeOpen.gotBestmove && !freeOpen.swap && freeOpen.bestMove == Square(7, 7),
 		  "default opening with Swap1 disabled must stay (7, 7)");
 
-	// 3. Swap1 opening (Swap1=1) plays balance point (7, 1) immediately.
+	// 3. Swap1 opening (Swap1=1) plays rule-specific balance point immediately:
+	//    Freestyle / Standard -> (7, 1); Renju -> (7, 2).
 	harness.configure("swap1", 1);
 	const SearchResult swapOpen = harness.run({}, 100, true);
 	check(swapOpen.gotBestmove && !swapOpen.swap && swapOpen.bestMove == Square(7, 1),
-		  "Swap1 opening on empty board must play (7, 1)");
+		  "Swap1 opening on empty Freestyle board must play (7, 1)");
+
+	if (!expectNnueSwapEval) {
+		// Only switch rules in classical mode so NNUE suite retains its Freestyle fixture weight.
+		Engine& engine = harness.raw_engine();
+		struct RuleResetGuard {
+			Engine& eng;
+			~RuleResetGuard() {
+				std::string err;
+				eng.set_rule(Rule::Freestyle, err);
+			}
+		} resetGuard{engine};
+		for (const auto& [rule, expectedSq, label] : std::array<std::tuple<Rule, Square, const char*>, 2>{
+				 {std::make_tuple(Rule::Standard, Square(7, 1), "Standard"),
+				  std::make_tuple(Rule::Renju, Square(7, 2), "Renju")}}) {
+			std::string ruleErr;
+			check(engine.set_rule(rule, ruleErr) && ruleErr.empty(),
+				  std::string("set_rule failed for ") + label + ": " + ruleErr);
+			const SearchResult ruleSwapOpen = harness.run({}, 100, true);
+			check(ruleSwapOpen.gotBestmove && !ruleSwapOpen.swap && ruleSwapOpen.bestMove == expectedSq,
+				  std::string("Swap1 opening on empty ") + label + " board must play its rule balance point");
+		}
+	}
 
 	// 4. ply == 1 with swapable=0 (e.g. Black Turn 2 after opponent swapped) must NEVER swap.
 	harness.configure("swapable", 0);
