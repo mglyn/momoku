@@ -2442,13 +2442,17 @@
     }
   }
 
-  function drawCenteredText(ctx, text, cx, cy) {
+  function drawCenteredText(ctx, text, cx, cy, maxWidth = undefined) {
     const str = String(text ?? "");
     const ink = measureGlyphInkOffset(ctx.font, str);
     if (ink) {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(str, cx + ink.ox, cy + ink.oy);
+      if (Number.isFinite(maxWidth) && maxWidth > 0) {
+        ctx.fillText(str, cx + ink.ox, cy + ink.oy, maxWidth);
+      } else {
+        ctx.fillText(str, cx + ink.ox, cy + ink.oy);
+      }
       return;
     }
     ctx.textAlign = "center";
@@ -2461,10 +2465,18 @@
         Number.isFinite(m.actualBoundingBoxLeft) && Number.isFinite(m.actualBoundingBoxRight)
           ? (m.actualBoundingBoxLeft - m.actualBoundingBoxRight) / 2
           : 0;
-      ctx.fillText(str, cx + dx, cy + (ascent - descent) / 2);
+      if (Number.isFinite(maxWidth) && maxWidth > 0) {
+        ctx.fillText(str, cx + dx, cy + (ascent - descent) / 2, maxWidth);
+      } else {
+        ctx.fillText(str, cx + dx, cy + (ascent - descent) / 2);
+      }
     } else {
       ctx.textBaseline = "middle";
-      ctx.fillText(str, cx, cy);
+      if (Number.isFinite(maxWidth) && maxWidth > 0) {
+        ctx.fillText(str, cx, cy, maxWidth);
+      } else {
+        ctx.fillText(str, cx, cy);
+      }
     }
   }
   let boardGeom = { cssSize: 390, pad: 11, inner: 368, cell: 368 / BOARD_SIZE };
@@ -2883,7 +2895,7 @@
             valSize = Math.max(5.8, valSize * (maxInnerW / measuredW));
             ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
           }
-          drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24);
+          drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24, maxInnerW);
           ctx.globalAlpha = 0.95;
           ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
           drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
@@ -3049,8 +3061,7 @@
       !outcome && !hasSearchScore && (state.mode === "ai-vs-ai" || isHumanVsAiMode()) ? state.lastAiEval : null;
     const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval);
     const showEval =
-      state.showEval &&
-      ((state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai" || (isHumanVsAiMode() && hasEval));
+      state.showEval && ((state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai" || isHumanVsAiMode());
     const wrap = $("eval-bar-wrap");
     if (wrap) {
       wrap.classList.toggle("eval-off", !showEval);
@@ -3211,11 +3222,17 @@
 
     if (!rows.length) {
       state.pvDirtyWhileFrozen = false;
+      const curMoves = currentMoves();
+      const outcome = detectOutcome(curMoves);
       const emptyMsg = hideEval
         ? "已在设置中隐藏评估与推荐"
+        : outcome
+        ? "对局已结束"
+        : state.playTimer
+        ? "自动回放中…"
         : state.mode === "analyze" && !state.analyzing
         ? "点击「开始分析」后实时展示候选变化"
-        : isHumanVsAiMode() && !state.thinking
+        : isHumanVsAiMode() && state.engineReady && !state.thinking && !isAiTurn(curMoves)
         ? "轮到你落子 · AI 思考时将展示最新评估"
         : "等待引擎搜索结果…";
       if (hasLiveRows || tbody.children.length !== 1 || !tbody.firstElementChild.querySelector(".empty-cell")) {
