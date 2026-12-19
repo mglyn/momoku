@@ -1998,7 +1998,6 @@
 
   /* ---------- Board mutations & branching ---------- */
   function playMove(x, y, fromAi = false) {
-    stopAutoPlay();
     const cur = currentMoves();
     if (detectOutcome(cur)) return;
     if (cur.some(([mx, my]) => mx === x && my === y)) return;
@@ -2011,6 +2010,7 @@
         return;
       }
     }
+    stopAutoPlay();
     if (cur.length === 0) {
       state.swap1ResolvedKey = null;
     }
@@ -2062,9 +2062,21 @@
     triggerEngineForPosition(false, opts);
   }
 
+  function navigateToPly(target) {
+    const wasPlaying = stopAutoPlay();
+    const prevPly = state.ply;
+    goToPly(target);
+    if (wasPlaying && state.ply === prevPly) {
+      triggerEngineForPosition();
+    }
+  }
+
   function undoMove() {
+    if (state.ply === 0) {
+      stopAutoPlay({ resumeEngine: true });
+      return;
+    }
     stopAutoPlay();
-    if (state.ply === 0) return;
     // In Human vs AI mode, undo 2 plies when it's human's turn so the human re-plays cleanly.
     const isHumanVsAi = state.mode === "play-black" || state.mode === "play-white";
     const step = isHumanVsAi && !isAiTurn(currentMoves()) && state.ply >= 2 ? 2 : 1;
@@ -3153,7 +3165,7 @@
       const r = el.firstChild.getBoundingClientRect();
       const px = ((ev.clientX - r.left) / r.width) * W;
       const ply = Math.round(((px - L) / (W - L - R)) * xMax);
-      goToPly(ply);
+      navigateToPly(ply);
     };
   }
 
@@ -3171,7 +3183,7 @@
       })
       .join("");
     el.querySelectorAll("button[data-k]").forEach((btn) => {
-      btn.onclick = () => goToPly(Number(btn.dataset.k));
+      btn.onclick = () => navigateToPly(Number(btn.dataset.k));
     });
     const curBtn = el.querySelector(".cur");
     if (curBtn) {
@@ -3193,14 +3205,14 @@
 
   /* ---------- Autoplay ---------- */
   function stopAutoPlay({ resumeEngine = false } = {}) {
-    if (state.playTimer) {
-      clearInterval(state.playTimer);
-      state.playTimer = null;
-      $("b-play").innerHTML = ICON_PLAY;
-      if (resumeEngine) {
-        triggerEngineForPosition();
-      }
+    if (!state.playTimer) return false;
+    clearInterval(state.playTimer);
+    state.playTimer = null;
+    $("b-play").innerHTML = ICON_PLAY;
+    if (resumeEngine) {
+      triggerEngineForPosition();
     }
+    return true;
   }
   function toggleAutoPlay() {
     if (state.playTimer) return stopAutoPlay({ resumeEngine: true });
@@ -3322,16 +3334,16 @@
 
   /* ---------- Event Wiring ---------- */
   function bindEvents() {
-    $("b-first").onclick = () => { stopAutoPlay(); goToPly(0); };
-    $("b-prev").onclick = () => { stopAutoPlay(); goToPly(state.ply - 1); };
-    $("b-next").onclick = () => { stopAutoPlay(); goToPly(state.ply + 1); };
-    $("b-last").onclick = () => { stopAutoPlay(); goToPly(activeLine().length); };
+    $("b-first").onclick = () => navigateToPly(0);
+    $("b-prev").onclick = () => navigateToPly(state.ply - 1);
+    $("b-next").onclick = () => navigateToPly(state.ply + 1);
+    $("b-last").onclick = () => navigateToPly(activeLine().length);
     $("b-play").onclick = toggleAutoPlay;
-    $("b-range").oninput = (e) => { stopAutoPlay(); goToPly(Number(e.target.value)); };
+    $("b-range").oninput = (e) => navigateToPly(Number(e.target.value));
 
     $("btn-undo").onclick = undoMove;
     $("btn-new").onclick = resetGame;
-    $("btn-ai-now").onclick = () => triggerEngineForPosition(true);
+    $("btn-ai-now").onclick = () => { stopAutoPlay(); triggerEngineForPosition(true); };
     $("btn-best-play").onclick = () => {
       const top = state.pvMap.get(1);
       if (top && top.pv.length) {
@@ -3894,10 +3906,10 @@
       const tag = e.target?.tagName;
       if (tag === "TEXTAREA" || (tag === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "range")) return;
       const map = {
-        ArrowLeft: () => { stopAutoPlay(); goToPly(state.ply - 1); },
-        ArrowRight: () => { stopAutoPlay(); goToPly(state.ply + 1); },
-        Home: () => { stopAutoPlay(); goToPly(0); },
-        End: () => { stopAutoPlay(); goToPly(activeLine().length); },
+        ArrowLeft: () => navigateToPly(state.ply - 1),
+        ArrowRight: () => navigateToPly(state.ply + 1),
+        Home: () => navigateToPly(0),
+        End: () => navigateToPly(activeLine().length),
         " ": toggleAutoPlay,
       };
       if (map[e.key]) {
