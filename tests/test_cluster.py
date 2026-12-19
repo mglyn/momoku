@@ -5395,6 +5395,13 @@ const runCase = async (job, moves) => {
         w_compat.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
         w_compat._coordinator_caps = {"only_job_id"}
         orig_http = mc.http_json
+        cl_a = self.store.claim_tasks("w-compat-2slot", max_tasks=2, max_threads=2, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
+        self.assertEqual(cl_a["job"]["job_id"], j_a)
+        self.assertEqual(len(cl_a["tasks"]), 2)
+        held_pair_idx = int(cl_a["tasks"][1]["pair_idx"])
+        self.assertNotEqual(int(cl_a["tasks"][0]["pair_idx"]), held_pair_idx)
+        replenish_done = threading.Event()
+        spoofed_claims: list[dict[str, Any]] = []
         released_foreign: list[dict[str, Any]] = []
 
         def spoof_legacy_ignore_only_job_id(url: str, path: str, method: str = "GET", payload: Any = None, tok: Any = None, timeout: float = 30.0) -> Any:
@@ -5402,19 +5409,33 @@ const runCase = async (job, moves) => {
                 # Simulate an old Coordinator ignoring only_job_id and returning job-B instead!
                 stripped = dict(payload)
                 stripped.pop("only_job_id", None)
+                spoofed_claims.append(dict(payload))
                 return orig_http(url, path, method, stripped, tok, timeout)
             if path == "/api/tasks/release" and isinstance(payload, dict) and payload.get("job_id") == j_b:
                 released_foreign.append(dict(payload))
+                try:
+                    return orig_http(url, path, method, payload, tok, timeout)
+                finally:
+                    replenish_done.set()
             return orig_http(url, path, method, payload, tok, timeout)
 
+        def staggered_compat_play(**kwargs: Any) -> dict[str, Any]:
+            if int(kwargs["pair_idx"]) == held_pair_idx:
+                # Keep slot 2 occupied until slot 1 finishes and triggers mid-batch replenish;
+                # otherwise both instant mock tasks can land in the same FIRST_COMPLETED batch
+                # and complete job-A before fill_slots() ever runs replenish_for_job().
+                replenish_done.wait(timeout=5.0)
+            return fake_spsa_play(**kwargs)
+
         mc.http_json = spoof_legacy_ignore_only_job_id  # type: ignore[assignment]
-        mt.play_opening_pair = fake_spsa_play  # type: ignore[assignment]
+        mt.play_opening_pair = staggered_compat_play  # type: ignore[assignment]
         try:
-            cl_a = self.store.claim_tasks("w-compat-2slot", max_tasks=2, max_threads=2, has_nnue=False, worker_capabilities=mc.WORKER_CAPABILITIES)
             w_compat._execute_batch(cl_a["job"], cl_a["tasks"])
         finally:
+            replenish_done.set()
             mc.http_json = orig_http  # type: ignore[assignment]
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
+        self.assertTrue(spoofed_claims, "mid-batch replenish must issue an only_job_id claim for job-A")
         self.assertTrue(released_foreign, "foreign job returned by legacy Coordinator must be released immediately")
         b_open = self.store.conn.execute(
             "SELECT COUNT(*) AS c FROM task_leases WHERE job_id=? AND state IN ('open', 'expired')", (j_b,)
