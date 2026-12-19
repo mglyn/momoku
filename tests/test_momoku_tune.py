@@ -26,6 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import momoku_tune as mt  # noqa: E402
 from openings import build_books as bb  # noqa: E402
+from openings import build_uho_books as bub  # noqa: E402
 
 
 def d4_canonical(moves: list[tuple[int, int]], n: int = 15):
@@ -3316,6 +3317,169 @@ class TestMomokuTune(unittest.TestCase):
             inst.close()
         self.assertEqual(popen_kwargs.get("encoding"), "utf-8")
         self.assertEqual(popen_kwargs.get("errors"), "replace")
+
+    def test_uho_eval_passes_and_assemble_invariants(self):
+        self.assertTrue(bub.uho_eval_passes([80, 95], 60, 140, 50))
+        self.assertTrue(bub.uho_eval_passes([-110, -70], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([59, 80], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([80, 141], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([65, -65], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([65, 120], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([30000, 30000], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([True, 80], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes([80, None], 60, 140, 50))
+        self.assertFalse(bub.uho_eval_passes(None, 60, 140, 50))
+
+        # Assemble exact 50/50 Black/White sign balance, disjoint splits, and forbidden-key exclusion.
+        cands = []
+        idx = 0
+        for sign in (1, -1):
+            for x in range(1, 14):
+                for y in range(1, 14):
+                    if (x, y) in ((7, 7), (7, 6)):
+                        continue
+                    moves = [(7, 7), (7, 6), (x, y)]
+                    cands.append({
+                        "moves": moves,
+                        "category": "uho_natural",
+                        "source": f"syn#{idx}",
+                        "eval": [sign * 85, sign * 90],
+                    })
+                    idx += 1
+                    if idx >= 40 and sign == 1:
+                        break
+                if idx >= 40 and sign == 1:
+                    break
+        forbidden = {bb.canonical(cands[0]["moves"])}
+        books = bub.assemble_uho(cands, {"stc": 8, "ltc": 4}, seed=42, forbidden=forbidden)
+        self.assertEqual(len(books["stc"]), 8)
+        self.assertEqual(len(books["ltc"]), 4)
+        stc_keys = {bb.canonical(c["moves"]) for c in books["stc"]}
+        ltc_keys = {bb.canonical(c["moves"]) for c in books["ltc"]}
+        self.assertFalse(stc_keys & ltc_keys)
+        self.assertFalse((stc_keys | ltc_keys) & forbidden)
+        for name in ("stc", "ltc"):
+            ev2 = [c["eval"][1] for c in books[name]]
+            self.assertEqual(sum(1 for v in ev2 if v > 0), len(ev2) // 2)
+            self.assertEqual(sum(1 for v in ev2 if v < 0), len(ev2) // 2)
+
+    def test_frozen_uho_opening_books_valid_and_d4_disjoint(self):
+        uho_specs = [
+            ("uho_freestyle_stc", "stc", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle", 2048, 60, 140, 50),
+            ("uho_freestyle_ltc", "ltc", mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle", 1024, 60, 140, 50),
+            ("uho_renju_stc", "stc", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, "renju", 2048, 50, 125, 50),
+            ("uho_renju_ltc", "ltc", mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju", 1024, 50, 125, 50),
+        ]
+        sha256_re = re.compile(r"^[0-9a-f]{64}$")
+
+        # Verify book_style routing and unsupported standard UHO error.
+        with self.assertRaises(FileNotFoundError):
+            mt.default_openings_for_rule("stc", "standard", book_style="uho")
+        with self.assertRaises(ValueError):
+            mt.normalize_book_style("unknown")
+
+        keys_by_book: dict[str, set] = {}
+        # Load all 6 frozen balanced books to verify strict cross-style D4 disjointness.
+        for path in (
+            mt.DEFAULT_STC_OPENINGS,
+            mt.DEFAULT_LTC_OPENINGS,
+            mt.DEFAULT_STANDARD_STC_OPENINGS,
+            mt.DEFAULT_STANDARD_LTC_OPENINGS,
+            mt.DEFAULT_RENJU_STC_OPENINGS,
+            mt.DEFAULT_RENJU_LTC_OPENINGS,
+        ):
+            bdata = json.loads(path.read_text(encoding="utf-8"))
+            keys_by_book[path.name] = {
+                d4_canonical([tuple(map(int, m.split(","))) for m in item["moves"]])
+                for item in bdata["openings"]
+            }
+
+        for label, preset_name, path, rule, expected_count, min_cp, max_cp, drift in uho_specs:
+            self.assertTrue(path.is_file(), f"Missing frozen UHO opening book: {path}")
+            self.assertEqual(mt.default_openings_for_rule(preset_name, rule, book_style="uho"), path, label)
+            self.assertEqual(
+                mt.resolve_gate_book_style({"openings_sha256": mt.sha256_file(path)}, preset_name, rule),
+                "uho",
+                label,
+            )
+            self.assertEqual(
+                mt.resolve_gate_book_style(
+                    {"openings_sha256": mt.sha256_file(mt.default_openings_for_rule(preset_name, rule))},
+                    preset_name,
+                    rule,
+                ),
+                "balanced",
+                label,
+            )
+            book = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(book.get("schema"), "momoku-opening-book-v2", label)
+            self.assertEqual(book.get("board_size"), 15, label)
+            self.assertEqual(book.get("coordinate_system"), "gomocup-zero-based", label)
+            self.assertEqual(book.get("rule"), rule, label)
+            self.assertEqual(book["count"], expected_count, label)
+            self.assertEqual(book["count"], len(book["openings"]), label)
+            self.assertEqual(
+                dict(Counter(item["category"] for item in book["openings"])),
+                book.get("composition"),
+                label,
+            )
+            ver = book.get("verification", {})
+            self.assertEqual(ver.get("book_style"), "uho", label)
+            self.assertEqual(ver.get("nodes"), [1_000_000, 4_000_000], label)
+            self.assertEqual(ver.get("min_cp"), min_cp, label)
+            self.assertEqual(ver.get("max_cp"), max_cp, label)
+            self.assertEqual(ver.get("drift"), drift, label)
+            self.assertEqual(ver.get("rapfi_eval_perspective"), "black", label)
+            self.assertEqual(ver.get("rule"), rule, label)
+            verifier = ver.get("verifier") or {}
+            self.assertRegex(str(verifier.get("executable_sha256", "")), sha256_re, label)
+            self.assertRegex(str(verifier.get("config_sha256", "")), sha256_re, label)
+            models = verifier.get("model_sha256")
+            self.assertIsInstance(models, list, label)
+            self.assertGreater(len(models), 0, label)
+            for mhash in models:
+                self.assertRegex(str(mhash), sha256_re, label)
+
+            loaded = mt.load_match_openings(path, None, rule=rule, require_explicit_non_freestyle=True)
+            self.assertEqual(len(loaded), expected_count, label)
+
+            keys: set = set()
+            ids: set[str] = set()
+            pos_n = 0
+            neg_n = 0
+            for item in book["openings"]:
+                self.assertNotIn(item["id"], ids, label)
+                ids.add(item["id"])
+                coords = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                self.assertTrue(bb.valid(coords, rule=rule), f"Invalid/terminal UHO {rule} opening: {item['id']}")
+                ev = item["rapfi_eval"]
+                self.assertTrue(
+                    bub.uho_eval_passes(ev, min_cp, max_cp, drift),
+                    f"UHO eval out of band for {label}/{item['id']}: {ev}",
+                )
+                if ev[1] > 0:
+                    pos_n += 1
+                else:
+                    neg_n += 1
+                key = d4_canonical(coords)
+                self.assertNotIn(key, keys, f"Duplicate D4 opening in {label}: {item['id']}")
+                keys.add(key)
+            self.assertEqual(pos_n, expected_count // 2, f"{label}: must be 50/50 Black/White balanced")
+            self.assertEqual(neg_n, expected_count // 2, f"{label}: must be 50/50 Black/White balanced")
+            keys_by_book[label] = keys
+
+        # Every UHO book must be pairwise D4-disjoint from every other UHO and balanced book.
+        uho_labels = [spec[0] for spec in uho_specs]
+        all_labels = list(keys_by_book.keys())
+        for u_lbl in uho_labels:
+            for other in all_labels:
+                if other == u_lbl:
+                    continue
+                overlap = keys_by_book[u_lbl] & keys_by_book[other]
+                self.assertFalse(
+                    overlap,
+                    f"UHO book {u_lbl} overlaps with {other} on {len(overlap)} D4-equivalent openings!",
+                )
 
 
 if __name__ == "__main__":
