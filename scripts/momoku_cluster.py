@@ -653,6 +653,23 @@ def verify_reported_rule_identity(
         raise ValueError(f"{context}: reported rule {rep!r} != job rule {exp!r}")
 
 
+def verify_reported_win_adjudication_identity(
+    *,
+    expected_win_adj: dict[str, int] | None,
+    reported_win_adj: Any,
+    context: str,
+) -> None:
+    """Verify a submitted task result's win_adjudication matches the job's immutable config."""
+    exp = mt.normalize_win_adjudication(expected_win_adj)
+    if exp is None:
+        return  # Backward compatibility with historical / disabled win_adjudication jobs.
+    if reported_win_adj is None:
+        raise ValueError(f"{context}: win-adjudicated job requires reported win_adjudication={exp!r}, got None")
+    rep = mt.normalize_win_adjudication(reported_win_adj)
+    if rep != exp:
+        raise ValueError(f"{context}: reported win_adjudication {rep!r} != job win_adjudication {exp!r}")
+
+
 def _require_positive_int(val: Any, name: str) -> int:
     if isinstance(val, bool):
         raise ValueError(f"{name} must be a positive integer, got {val!r}")
@@ -2082,6 +2099,7 @@ class ClusterStore:
             # opens this DB, SQLite itself aborts committing any rule-less/mismatched scored result to
             # a non-freestyle job, while still allowing verified fault/forfeit records to invalidate jobs.
             self._has_non_freestyle_trigger = False
+            self._has_win_adjudication_trigger = False
             try:
                 self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
                 self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
@@ -2107,8 +2125,40 @@ class ClusterStore:
                     """
                 )
                 self._has_non_freestyle_trigger = True
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_win_adjudication_result")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_tasks_require_win_adjudication_result
+                    BEFORE UPDATE OF state, result_json ON tasks
+                    WHEN NEW.state = 'done'
+                     AND NEW.result_json IS NOT NULL
+                     AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs j
+                         WHERE j.job_id = NEW.job_id
+                           AND json_extract(j.config_json, '$.win_adjudication') IS NOT NULL
+                           AND (
+                               json_type(NEW.result_json, '$.win_adjudication') IS NOT 'object'
+                               OR json_extract(NEW.result_json, '$.win_adjudication.min_ply')
+                                  IS NOT json_extract(j.config_json, '$.win_adjudication.min_ply')
+                               OR json_extract(NEW.result_json, '$.win_adjudication.consec_plies')
+                                  IS NOT json_extract(j.config_json, '$.win_adjudication.consec_plies')
+                               OR json_extract(NEW.result_json, '$.win_adjudication.min_cp')
+                                  IS NOT json_extract(j.config_json, '$.win_adjudication.min_cp')
+                               OR json_extract(NEW.result_json, '$.win_adjudication.mate_consec_plies')
+                                  IS NOT json_extract(j.config_json, '$.win_adjudication.mate_consec_plies')
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'win-adjudicated task result missing or mismatched win_adjudication (upgrade Coordinator)');
+                    END
+                    """
+                )
+                self._has_win_adjudication_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
+                self._has_win_adjudication_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
@@ -2192,6 +2242,68 @@ class ClusterStore:
                     reason = (
                         f"non-freestyle ({jrule}) job contains completed task(s) without verified rule identity "
                         f"(tasks {bad_tasks}; possible Coordinator rollback)"
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+
+            win_adj_audit_jobs = self.conn.execute(
+                "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
+            ).fetchall()
+            for wrow in win_adj_audit_jobs:
+                jid = wrow["job_id"]
+                try:
+                    wcfg = json.loads(wrow["config_json"])
+                    jwin_adj = mt.normalize_win_adjudication(wcfg.get("win_adjudication"))
+                except Exception:
+                    continue
+                if jwin_adj is None:
+                    continue
+                done_win_rows = self.conn.execute(
+                    "SELECT task_idx, result_json FROM tasks WHERE job_id=? AND state='done'",
+                    (jid,),
+                ).fetchall()
+                bad_win_tasks: list[int] = []
+                for dr in done_win_rows:
+                    if dr["result_json"] is None:
+                        bad_win_tasks.append(int(dr["task_idx"]))
+                        if len(bad_win_tasks) >= 5:
+                            break
+                        continue
+                    try:
+                        rj = json.loads(dr["result_json"])
+                    except Exception:
+                        bad_win_tasks.append(int(dr["task_idx"]))
+                        if len(bad_win_tasks) >= 5:
+                            break
+                        continue
+                    if not isinstance(rj, dict):
+                        bad_win_tasks.append(int(dr["task_idx"]))
+                        if len(bad_win_tasks) >= 5:
+                            break
+                        continue
+                    if rj.get("fault") or rj.get("forfeit"):
+                        continue
+                    try:
+                        verify_reported_win_adjudication_identity(
+                            expected_win_adj=jwin_adj,
+                            reported_win_adj=rj.get("win_adjudication"),
+                            context=f"task {dr['task_idx']}",
+                        )
+                    except ValueError:
+                        bad_win_tasks.append(int(dr["task_idx"]))
+                        if len(bad_win_tasks) >= 5:
+                            break
+                if bad_win_tasks:
+                    reason = (
+                        f"win-adjudicated job contains completed task(s) without verified win_adjudication identity "
+                        f"(tasks {bad_win_tasks}; possible Coordinator rollback)"
                     )
                     self.conn.execute(
                         "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
@@ -2705,6 +2817,8 @@ class ClusterStore:
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
+        if win_adj is not None and not getattr(self, "_has_win_adjudication_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create win-adjudicated jobs")
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
@@ -2921,6 +3035,8 @@ class ClusterStore:
 
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
+        if win_adj is not None and not getattr(self, "_has_win_adjudication_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create win-adjudicated jobs")
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         raw_openings = mt.load_match_openings(openings_path, draw_adj, rule=rule)
@@ -3292,6 +3408,8 @@ class ClusterStore:
             raise ValueError(f"lease_ttl_s must be >= 30.0, got {lease_ttl_s}")
         draw_adj = None if spec.get("no_draw_adjudication") else mt.normalize_draw_adjudication(spec.get("draw_adjudication"))
         win_adj = None if spec.get("no_win_adjudication") else mt.normalize_win_adjudication(spec.get("win_adjudication"))
+        if win_adj is not None and not getattr(self, "_has_win_adjudication_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create win-adjudicated jobs")
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
         scheduled, openings_sha256 = load_and_schedule_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
@@ -4221,6 +4339,11 @@ class ClusterStore:
                     expected_rule=job_rule,
                     reported_rule=res.get("rule"),
                     context=f"task {tidx} rule",
+                )
+                verify_reported_win_adjudication_identity(
+                    expected_win_adj=cfg.get("win_adjudication"),
+                    reported_win_adj=res.get("win_adjudication"),
+                    context=f"task {tidx} win_adjudication",
                 )
                 if (
                     cfg.get("mode") == "clock"
@@ -6203,6 +6326,7 @@ class ClusterWorker:
                 "end_b": g2["end"],
                 "winner_a": g1.get("winner"),
                 "winner_b": g2.get("winner"),
+                **({"win_adjudication": cfg.get("win_adjudication")} if cfg.get("win_adjudication") is not None else {}),
                 "forfeit": forfeit,
                 "avg_depth_a": d1,
                 "avg_depth_b": d2,
@@ -6408,6 +6532,7 @@ class ClusterWorker:
                 "wins": total_wins,
                 "draws": total_draws,
                 "losses": total_losses,
+                **({"win_adjudication": cfg.get("win_adjudication")} if cfg.get("win_adjudication") is not None else {}),
                 "forfeit": None,
                 "avg_depth_a": round(sum(depths_a) / len(depths_a), 2) if depths_a else None,
                 "avg_depth_b": round(sum(depths_b) / len(depths_b), 2) if depths_b else None,
