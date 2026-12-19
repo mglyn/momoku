@@ -115,7 +115,7 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	const auto& logTbl = lmr_log_table();
 	const float logD = std::max(0.0f, logTbl[std::clamp<int>(depth, 1, 255)] - 0.69314718f);
 	const float logM = logTbl[std::clamp(moveCount, 1, 255)];
-	const float r2d = 0.45f * logD * logM;
+	const float r2d = (static_cast<float>(params.policyLmr2DScale) / 100.0f) * logD * logM;
 
 	const float scaledScore =
 		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
