@@ -5925,6 +5925,45 @@ const runCase = async (job, moves) => {
         child_det = self.store.get_job_detail(child_id)
         self.assertEqual(child_det["config"]["win_adjudication"], mt.DEFAULT_WIN_ADJUDICATION)
 
+    def test_uho_openings_resolution_and_spsa_held_out_blocking(self) -> None:
+        self.assertEqual(mc.resolve_openings_file("stc_uho", "freestyle"), mt.DEFAULT_UHO_STC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("ltc_uho", "freestyle"), mt.DEFAULT_UHO_LTC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("stc_uho_freestyle", "freestyle"), mt.DEFAULT_UHO_STC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("ltc_uho_freestyle", "freestyle"), mt.DEFAULT_UHO_LTC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("stc_uho", "renju"), mt.DEFAULT_UHO_RENJU_STC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("ltc_uho", "renju"), mt.DEFAULT_UHO_RENJU_LTC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("stc_uho_renju", "renju"), mt.DEFAULT_UHO_RENJU_STC_OPENINGS)
+        self.assertEqual(mc.resolve_openings_file("ltc_uho_renju", "renju"), mt.DEFAULT_UHO_RENJU_LTC_OPENINGS)
+
+        # Held-out UHO LTC aliases and paths must be rejected for SPSA.
+        for spec, path, rule in (
+            ("ltc_uho", mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle"),
+            ("ltc_uho_freestyle", mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle"),
+            ("ltc_uho", mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju"),
+            ("ltc_uho_renju", mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju"),
+        ):
+            with self.assertRaises(ValueError):
+                mc.validate_spsa_openings_not_held_out(spec, path, rule)
+
+        # Renamed file containing a D4-rotated opening from held-out UHO LTC must also be blocked.
+        for held_book, rule in (
+            (mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle"),
+            (mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju"),
+        ):
+            first_moves = json.loads(held_book.read_text(encoding="utf-8"))["openings"][0]["moves"]
+            rotated = [f"{14 - int(m.split(',')[1])},{int(m.split(',')[0])}" for m in first_moves]
+            smuggled = self.tmp_path / f"smuggled_{rule}.json"
+            smuggled.write_text(
+                json.dumps({"rule": rule, "openings": [{"id": "s1", "moves": rotated}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                mc.validate_spsa_openings_not_held_out(str(smuggled), smuggled, rule)
+
+        # Official STC UHO books must be accepted for SPSA.
+        mc.validate_spsa_openings_not_held_out("stc_uho", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle")
+        mc.validate_spsa_openings_not_held_out("stc_uho", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, "renju")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,12 @@ DEFAULT_STANDARD_STC_OPENINGS = OPENINGS_DIR / "stc_standard_256.json"
 DEFAULT_STANDARD_LTC_OPENINGS = OPENINGS_DIR / "ltc_standard_256.json"
 DEFAULT_RENJU_STC_OPENINGS = OPENINGS_DIR / "stc_renju_256.json"
 DEFAULT_RENJU_LTC_OPENINGS = OPENINGS_DIR / "ltc_renju_256.json"
+DEFAULT_UHO_STC_OPENINGS = OPENINGS_DIR / "stc_uho_freestyle.json"
+DEFAULT_UHO_LTC_OPENINGS = OPENINGS_DIR / "ltc_uho_freestyle.json"
+DEFAULT_UHO_RENJU_STC_OPENINGS = OPENINGS_DIR / "stc_uho_renju.json"
+DEFAULT_UHO_RENJU_LTC_OPENINGS = OPENINGS_DIR / "ltc_uho_renju.json"
+SUPPORTED_BOOK_STYLES = ("balanced", "uho")
+DEFAULT_BOOK_STYLE = "balanced"
 DEFAULT_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_256.json"
 DEFAULT_STANDARD_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_standard_256.json"
 DEFAULT_RENJU_PRIVATE_OPENINGS = REPO_ROOT.parent / "data" / "momoku-private" / "blind_review_renju_256.json"
@@ -188,9 +194,42 @@ def normalize_rule(raw: Any, *, context: str = "rule") -> str:
     return val
 
 
-def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
+def normalize_book_style(raw: Any, *, context: str = "book_style") -> str:
+    if raw is None:
+        return DEFAULT_BOOK_STYLE
+    val = str(raw).strip().lower()
+    if val not in SUPPORTED_BOOK_STYLES:
+        raise ValueError(
+            f"{context}: unsupported book style {raw!r}; expected one of: {', '.join(SUPPORTED_BOOK_STYLES)}"
+        )
+    return val
+
+
+def default_openings_for_rule(
+    preset: str,
+    rule: str = DEFAULT_RULE,
+    *,
+    book_style: str = DEFAULT_BOOK_STYLE,
+) -> Path:
     eff_rule = normalize_rule(rule, context="openings rule")
+    eff_style = normalize_book_style(book_style, context="openings book_style")
     is_ltc = preset in ("ltc", "vltc", "simplify")
+    if eff_style == "uho":
+        if eff_rule == "freestyle":
+            path = DEFAULT_UHO_LTC_OPENINGS if is_ltc else DEFAULT_UHO_STC_OPENINGS
+        elif eff_rule == "renju":
+            path = DEFAULT_UHO_RENJU_LTC_OPENINGS if is_ltc else DEFAULT_UHO_RENJU_STC_OPENINGS
+        else:
+            raise FileNotFoundError(
+                f"no official UHO opening book for rule {eff_rule!r}; "
+                f"pass --openings PATH or generate it with scripts/openings/build_uho_books.py --rule {eff_rule}"
+            )
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"default {eff_rule} UHO opening book not found: {path}; "
+                f"pass --openings PATH or generate it with scripts/openings/build_uho_books.py --rule {eff_rule}"
+            )
+        return path
     if eff_rule == "freestyle":
         return DEFAULT_LTC_OPENINGS if is_ltc else DEFAULT_STC_OPENINGS
     if eff_rule == "standard":
@@ -205,6 +244,16 @@ def default_openings_for_rule(preset: str, rule: str = DEFAULT_RULE) -> Path:
     return path
 
 
+def _all_held_out_ltc_books() -> tuple[Path, ...]:
+    return (
+        DEFAULT_LTC_OPENINGS,
+        DEFAULT_STANDARD_LTC_OPENINGS,
+        DEFAULT_RENJU_LTC_OPENINGS,
+        DEFAULT_UHO_LTC_OPENINGS,
+        DEFAULT_UHO_RENJU_LTC_OPENINGS,
+    )
+
+
 def _all_public_opening_books() -> tuple[Path, ...]:
     return (
         DEFAULT_STC_OPENINGS,
@@ -213,7 +262,24 @@ def _all_public_opening_books() -> tuple[Path, ...]:
         DEFAULT_STANDARD_LTC_OPENINGS,
         DEFAULT_RENJU_STC_OPENINGS,
         DEFAULT_RENJU_LTC_OPENINGS,
+        DEFAULT_UHO_STC_OPENINGS,
+        DEFAULT_UHO_LTC_OPENINGS,
+        DEFAULT_UHO_RENJU_STC_OPENINGS,
+        DEFAULT_UHO_RENJU_LTC_OPENINGS,
     )
+
+
+def resolve_gate_book_style(report: dict[str, Any], preset: str, rule: str) -> str:
+    """Detect whether a gate report used the official UHO or balanced book for (preset, rule)."""
+    digest = report.get("openings_sha256")
+    if _is_valid_sha256(digest):
+        try:
+            uho_book = default_openings_for_rule(preset, rule, book_style="uho")
+            if uho_book.is_file() and sha256_file(uho_book) == digest:
+                return "uho"
+        except (FileNotFoundError, OSError):
+            pass
+    return DEFAULT_BOOK_STYLE
 
 
 def find_default_nnue_pair(rule: str = DEFAULT_RULE, *, env_only: bool = False) -> tuple[Path, Path] | None:
@@ -3215,7 +3281,12 @@ def cmd_match(args: argparse.Namespace) -> int:
     rule = normalize_rule(getattr(args, "rule", DEFAULT_RULE), context="--rule")
     base_bin = Path(args.base).resolve()
     cand_bin = Path(args.cand).resolve() if args.cand else base_bin
-    openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule(args.preset, rule)
+    book_style = normalize_book_style(getattr(args, "book_style", DEFAULT_BOOK_STYLE), context="--book-style")
+    openings_path = (
+        Path(args.openings).resolve()
+        if args.openings
+        else default_openings_for_rule(args.preset, rule, book_style=book_style)
+    )
     nnue, nnue_black, nnue_white = resolve_nnue_args(
         rule,
         nnue=getattr(args, "nnue", None),
@@ -4717,7 +4788,12 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         auto_default=True,
     )
     use_nnue = (nnue is not None or (nnue_black is not None and nnue_white is not None)) and not args.no_nnue
-    openings_path = Path(args.openings).resolve() if args.openings else default_openings_for_rule("stc", rule)
+    book_style = normalize_book_style(getattr(args, "book_style", DEFAULT_BOOK_STYLE), context="--book-style")
+    openings_path = (
+        Path(args.openings).resolve()
+        if args.openings
+        else default_openings_for_rule("stc", rule, book_style=book_style)
+    )
     draw_adj = resolve_draw_adjudication(args)
     win_adj = resolve_win_adjudication(args)
     openings = load_match_openings(openings_path, draw_adj, rule=rule)
@@ -4725,9 +4801,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     held_out_books: list[Path] = []
     seen_held_out: set[Path] = set()
     for cand_book in (
-        DEFAULT_LTC_OPENINGS,
-        DEFAULT_STANDARD_LTC_OPENINGS,
-        DEFAULT_RENJU_LTC_OPENINGS,
+        *_all_held_out_ltc_books(),
         *(find_private_openings(r) for r in SUPPORTED_RULES),
     ):
         if cand_book and cand_book.is_file():
@@ -5969,6 +6043,7 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             sections.append("")
 
     stage_reports = []
+    gate_book_styles: dict[str, str] = {}
     for label, path in (("STC", args.stc_report), ("LTC", args.ltc_report)):
         if path:
             report_path = Path(path)
@@ -6008,7 +6083,9 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                         context=f"{label} verify",
                     )
                     violations.extend(vr_match_hard + vr_match_incomplete)
-                expected_book = default_openings_for_rule(preset, mr_rule)
+                gate_book_style = resolve_gate_book_style(mr, preset, mr_rule)
+                gate_book_styles[label] = gate_book_style
+                expected_book = default_openings_for_rule(preset, mr_rule, book_style=gate_book_style)
                 issues = gate_configuration(mr, preset, expected_book, args.legacy_clock_base, expected_rule=mr_rule)
                 # Official match gates ALWAYS require maintainer-frozen opening books from base_ref;
                 # --allow-openings only permits opening-book maintenance PRs to edit bench/openings/.
@@ -6019,7 +6096,7 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 )
                 other_preset = "ltc" if preset == "stc" else "stc"
                 try:
-                    paired_book = default_openings_for_rule(other_preset, mr_rule)
+                    paired_book = default_openings_for_rule(other_preset, mr_rule, book_style=gate_book_style)
                 except FileNotFoundError:
                     paired_book = None
                 if paired_book is not None and paired_book.is_file():
@@ -6092,6 +6169,10 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 violations.append(f"STC and LTC disagree on {key}")
         if str(stage_reports[0].get("rule") or DEFAULT_RULE).strip().lower() != str(stage_reports[1].get("rule") or DEFAULT_RULE).strip().lower():
             violations.append("STC and LTC disagree on rule")
+        if len(gate_book_styles) == 2 and len(set(gate_book_styles.values())) > 1:
+            violations.append(
+                f"STC and LTC disagree on opening book style ({gate_book_styles})"
+            )
 
     body = "\n".join(sections) + "\n"
     if args.output:
@@ -6181,6 +6262,12 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--max-pairs", type=int, default=None)
     pm.add_argument("--min-pairs", type=int, default=12, help="Minimum pairs before SPRT early stopping")
     pm.add_argument("--openings", default=None)
+    pm.add_argument(
+        "--book-style",
+        choices=SUPPORTED_BOOK_STYLES,
+        default=DEFAULT_BOOK_STYLE,
+        help="Default opening book style when --openings is omitted (balanced or uho)",
+    )
     pm.add_argument("--nnue", default=None)
     pm.add_argument("--nnue-black", default=None, help="Black-perspective NNUE weight path (paired with --nnue-white)")
     pm.add_argument("--nnue-white", default=None, help="White-perspective NNUE weight path (paired with --nnue-black)")
@@ -6305,6 +6392,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--nnue-white", default=None)
     ps.add_argument("--no-nnue", action="store_true")
     ps.add_argument("--openings", default=None)
+    ps.add_argument(
+        "--book-style",
+        choices=SUPPORTED_BOOK_STYLES,
+        default=DEFAULT_BOOK_STYLE,
+        help="Default STC opening book style when --openings is omitted (balanced or uho)",
+    )
     ps.add_argument("--params", default=None, help="Comma-separated parameter names to tune")
     ps.add_argument("--category", default=None, help="Comma-separated categories: nnue,pruning,ordering,aspiration")
     ps.add_argument("--fixed-opt", action="append", help="Fixed UCI options (KEY=VALUE)")

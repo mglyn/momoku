@@ -976,16 +976,25 @@ def validate_spsa_openings_not_held_out(
     """Anti-gaming guardrail: block held-out LTC / blind-review books by path AND D4-symmetric content."""
     low_spec = openings_spec.strip().lower()
     low_name = openings_path.name.lower()
-    if low_spec in ("ltc", "ltc_validate", "ltc_validate_256", "ltc_standard", "ltc_standard_256", "ltc_renju", "ltc_renju_256"):
+    if low_spec in (
+        "ltc",
+        "ltc_validate",
+        "ltc_validate_256",
+        "ltc_standard",
+        "ltc_standard_256",
+        "ltc_renju",
+        "ltc_renju_256",
+        "ltc_uho",
+        "ltc_uho_freestyle",
+        "ltc_uho_renju",
+    ):
         raise ValueError(f"SPSA tuning must NEVER use held-out LTC book ({openings_spec!r}); use STC book instead")
     if "ltc" in low_name or "blind_review" in low_name:
         raise ValueError(f"SPSA tuning must NEVER use held-out/blind book ({openings_path.name!r}); use STC book instead")
     held_out_books: list[Path] = []
     seen_held_out: set[Path] = set()
     for cand_book in (
-        mt.DEFAULT_LTC_OPENINGS,
-        mt.DEFAULT_STANDARD_LTC_OPENINGS,
-        mt.DEFAULT_RENJU_LTC_OPENINGS,
+        *mt._all_held_out_ltc_books(),
         *(mt.find_private_openings(r) for r in mt.SUPPORTED_RULES),
     ):
         if cand_book and cand_book.is_file():
@@ -1107,6 +1116,18 @@ def resolve_openings_file(spec: str, rule: str = mt.DEFAULT_RULE) -> Path:
         return mt.default_openings_for_rule("stc", "renju")
     if low in ("ltc_renju", "ltc_renju_256"):
         return mt.default_openings_for_rule("ltc", "renju")
+    if low == "stc_uho":
+        return mt.default_openings_for_rule("stc", eff_rule, book_style="uho")
+    if low == "ltc_uho":
+        return mt.default_openings_for_rule("ltc", eff_rule, book_style="uho")
+    if low == "stc_uho_freestyle":
+        return mt.default_openings_for_rule("stc", "freestyle", book_style="uho")
+    if low == "ltc_uho_freestyle":
+        return mt.default_openings_for_rule("ltc", "freestyle", book_style="uho")
+    if low == "stc_uho_renju":
+        return mt.default_openings_for_rule("stc", "renju", book_style="uho")
+    if low == "ltc_uho_renju":
+        return mt.default_openings_for_rule("ltc", "renju", book_style="uho")
     p = Path(spec).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"openings file not found: {p}")
@@ -8058,7 +8079,15 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--nnue-white", default=None, help="Path to White Mix9SVQ weight file (for Renju dual-weight jobs)")
     p.add_argument("--nnue-black-sha256", default=None, help="Required Black NNUE weight SHA-256 (paired with --nnue-white-sha256)")
     p.add_argument("--nnue-white-sha256", default=None, help="Required White NNUE weight SHA-256 (paired with --nnue-black-sha256)")
-    p.add_argument("--openings", default=None, help="'stc', 'ltc', 'stc_standard', 'ltc_standard', 'stc_renju', 'ltc_renju', or path on coordinator")
+    p.add_argument(
+        "--openings",
+        default=None,
+        help=(
+            "'stc', 'ltc', 'stc_standard', 'ltc_standard', 'stc_renju', 'ltc_renju', "
+            "'stc_uho', 'ltc_uho', 'stc_uho_freestyle', 'ltc_uho_freestyle', "
+            "'stc_uho_renju', 'ltc_uho_renju', or path on coordinator"
+        ),
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--priority", type=int, default=0)
