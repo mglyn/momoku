@@ -2321,19 +2321,19 @@
 
   /* ---------- Full-Board HiDPI Canvas (immune to OEM Force-Dark inversion) ---------- */
   // Multi-PV rank percentile palette: top 33% emerald-jade green, middle 33% vivid cobalt blue,
-  // bottom 33% cool slate gray, interpolated by intra-band rank shade (all >= 4.6:1 WCAG AA vs #fff).
+  // bottom 33% cool slate gray, interpolated by intra-band rank shade (all >= 4.5:1 WCAG AA vs #fff).
   const CAND_BAND_RAMPS = {
     green: [
-      [20, 134, 84], // #148654 (vivid emerald-jade, 4.60:1)
-      [26, 98, 68], // #1a6244 (deep emerald-jade, 7.43:1)
+      [20, 134, 84], // #148654 (vivid emerald-jade)
+      [26, 98, 68], // #1a6244 (deep emerald-jade)
     ],
     blue: [
-      [24, 114, 210], // #1872d2 (crisp cobalt-azure, 4.80:1)
-      [30, 82, 154], // #1e529a (deep cobalt blue, 7.88:1)
+      [24, 114, 210], // #1872d2 (crisp cobalt-azure)
+      [30, 82, 154], // #1e529a (deep cobalt blue)
     ],
     gray: [
-      [106, 112, 122], // #6a707a (cool slate gray, 4.95:1)
-      [66, 71, 79], // #42474f (charcoal gray, 9.35:1)
+      [106, 112, 122], // #6a707a (cool slate gray)
+      [66, 71, 79], // #42474f (charcoal gray)
     ],
   };
   let cachedBoardFont = null;
@@ -2610,22 +2610,18 @@
     let band;
     let bandIdx;
     let bandCount;
-    let alpha;
     if (idx < greenEnd) {
       band = "green";
       bandIdx = idx;
       bandCount = greenEnd;
-      alpha = 0.96;
     } else if (idx < blueEnd) {
       band = "blue";
       bandIdx = idx - greenEnd;
       bandCount = Math.max(1, blueEnd - greenEnd);
-      alpha = 0.95;
     } else {
       band = "gray";
       bandIdx = idx - blueEnd;
       bandCount = Math.max(1, n - blueEnd);
-      alpha = 0.93;
     }
     const t = bandCount > 1 ? bandIdx / (bandCount - 1) : 0;
     const [c0, c1] = CAND_BAND_RAMPS[band];
@@ -2633,10 +2629,8 @@
     const g = Math.round(c0[1] + (c1[1] - c0[1]) * t);
     const b = Math.round(c0[2] + (c1[2] - c0[2]) * t);
     return {
-      band,
       tierClass: `cand-tier-${band}`,
       css: `rgb(${r}, ${g}, ${b})`,
-      canvas: `rgba(${r}, ${g}, ${b}, ${alpha})`,
     };
   }
 
@@ -2841,7 +2835,7 @@
           hoverTitle = `${label} · ${reason}（黑方不可落子）`;
           canvas.style.cursor = "not-allowed";
         } else {
-          const hCand = candMap.get(hk);
+          const hCand = candMap.get(hk)?.row;
           if (hCand) {
             const hUseCal = hCand.nnueLoaded ?? state.nnueLoaded;
             const hWdl = computeStmWdl(
@@ -2903,7 +2897,7 @@
           ctx.shadowOffsetY = 1.5;
           ctx.beginPath();
           ctx.arc(cx, cy, badgeR, 0, Math.PI * 2);
-          ctx.fillStyle = rankStyle.canvas;
+          ctx.fillStyle = rankStyle.css;
           ctx.fill();
           ctx.restore();
 
@@ -2932,10 +2926,8 @@
             ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
           }
           drawCenteredText(ctx, valTxt, cx, cy - badgeR * 0.24, maxInnerW);
-          ctx.globalAlpha = 0.95;
           ctx.font = `600 ${subSize.toFixed(1)}px ${fontFamily}`;
           drawCenteredText(ctx, subTxt, cx, cy + badgeR * 0.34);
-          ctx.globalAlpha = 1;
         }
       }
 
