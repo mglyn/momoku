@@ -634,15 +634,19 @@ class MatchIntegrityTests(unittest.TestCase):
 
         def write_old_header(meta, stream, **kwargs):
             header = dict(meta)
-            del header["draw_adjudication"]
+            header.pop("draw_adjudication", None)
+            header.pop("win_adjudication", None)
             dump(header, stream, **kwargs)
 
         with patch.object(mt.json, "dump", side_effect=write_old_header):
-            rc, out = self.match("legacy-header", winning_pair, "--max-pairs", "1", "--no-draw-adjudication")
+            rc, out = self.match(
+                "legacy-header", winning_pair, "--max-pairs", "1", "--no-draw-adjudication", "--no-win-adjudication"
+            )
         self.assertEqual(rc, 0)
         meta, pairs, final = mt.load_match_dir(out)
         legacy = dict(meta)
-        del legacy["draw_adjudication"]
+        legacy.pop("draw_adjudication", None)
+        legacy.pop("win_adjudication", None)
         changed = dict(meta, draw_adjudication=dict(mt.DEFAULT_DRAW_ADJUDICATION, min_ply=1, max_ply=1))
         for report, status in ((legacy, "PASS"), (meta, "PASS"), (changed, "FAIL")):
             with self.subTest(rule=report.get("draw_adjudication"), field_present="draw_adjudication" in report):
@@ -1108,7 +1112,9 @@ class MatchIntegrityTests(unittest.TestCase):
         seen_spsa_rules: list[str] = []
         seen_spsa_opts: list[dict] = []
 
-        def fake_spsa_pair(idx, op, b_bin, c_bin, b_opts, c_opts, mode, nodes, mt_ms, wd, tc, dadj, rule="freestyle"):
+        def fake_spsa_pair(
+            idx, op, b_bin, c_bin, b_opts, c_opts, mode, nodes, mt_ms, wd, tc, dadj, rule="freestyle", win_adj=None
+        ):
             seen_spsa_rules.append(rule)
             seen_spsa_opts.extend([dict(b_opts), dict(c_opts)])
             return winning_pair(idx, op)
@@ -2474,3 +2480,149 @@ console.log('REPORT_TPL_OK');
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(pr_err):
             self.assertEqual(mt.cmd_pr_check(pr_args), 1)
         self.assertTrue(pr_err.getvalue().strip())
+
+    def test_win_adjudication_step_rejudge_audit_and_gate(self):
+        # 1. Normalization & CLI resolution validation
+        self.assertIsNone(mt.normalize_win_adjudication(None))
+        self.assertEqual(mt.normalize_win_adjudication(dict(mt.DEFAULT_WIN_ADJUDICATION)), mt.DEFAULT_WIN_ADJUDICATION)
+        for bad in (
+            "invalid",
+            {**mt.DEFAULT_WIN_ADJUDICATION, "extra": 1},
+            {"min_ply": 20, "consec_plies": 6, "min_cp": 1000},  # missing mate_consec_plies
+            {**mt.DEFAULT_WIN_ADJUDICATION, "min_ply": 0},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "min_ply": 225},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "min_ply": True},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "consec_plies": 0},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "min_cp": 99},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "min_cp": mt.MATE_SCORE_THRESHOLD},
+            {**mt.DEFAULT_WIN_ADJUDICATION, "mate_consec_plies": -1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mt.normalize_win_adjudication(bad)
+
+        args_def = self.parser.parse_args(["match", "--base", sys.executable])
+        self.assertEqual(mt.resolve_win_adjudication(args_def), mt.DEFAULT_WIN_ADJUDICATION)
+        args_off = self.parser.parse_args(["match", "--base", sys.executable, "--no-win-adjudication"])
+        self.assertIsNone(mt.resolve_win_adjudication(args_off))
+        self.assertIn("disabled", mt.format_win_adjudication(None))
+        self.assertIn("proven mate", mt.format_win_adjudication(mt.DEFAULT_WIN_ADJUDICATION))
+
+        # 2. Step logic: two-sided confirmation, bound safety, winner flip, mate shortcut, ply-225 guard
+        win_adj = {"min_ply": 6, "consec_plies": 4, "min_cp": 1000, "mate_consec_plies": 2}
+        # Unconfirmed bounds (+1200 upperbound, -1200 lowerbound) must NOT advance streak.
+        ws, sr, mr, end = mt.step_win_adjudication(10, "black", 1200, "u", "black", 3, 0, win_adj)
+        self.assertEqual((ws, sr, mr, end), (None, 0, 0, None))
+        ws, sr, mr, end = mt.step_win_adjudication(10, "white", -1200, "l", "black", 3, 0, win_adj)
+        self.assertEqual((ws, sr, mr, end), (None, 0, 0, None))
+        # Confirmed bounds (+1200 lowerbound, -1200 upperbound) DO advance streak.
+        ws, sr, mr, end = mt.step_win_adjudication(10, "black", 1200, "l", "black", 2, 0, win_adj)
+        self.assertEqual((ws, sr, mr, end), ("black", 3, 0, None))
+        ws, sr, mr, end = mt.step_win_adjudication(11, "white", -1200, "u", ws, sr, mr, win_adj)
+        self.assertEqual((ws, sr, mr, end), ("black", 4, 0, "win_adjudicated_score"))
+        # Single-sided mate hallucination followed by non-mate resets streak cleanly.
+        ws, sr, mr, end = mt.step_win_adjudication(4, "black", 31990, None, None, 0, 0, win_adj)
+        self.assertEqual((ws, sr, mr, end), ("black", 1, 1, None))
+        ws, sr, mr, end = mt.step_win_adjudication(5, "white", 50, None, ws, sr, mr, win_adj)
+        self.assertEqual((ws, sr, mr, end), (None, 0, 0, None))
+        # Full board (ply 225) never adjudicates a win.
+        self.assertEqual(
+            mt.step_win_adjudication(225, "black", 31999, None, "black", 5, 1, win_adj),
+            (None, 0, 0, None),
+        )
+
+        # 3. rejudge_game simulation: valid score win, valid mate win, priority over draw cap, forgery rejection
+        moves10 = ["0,0", "14,14", "0,2", "14,12", "0,4", "14,10", "0,6", "14,8", "0,8", "14,6"]
+
+        def mk_search(mvs, scores_bounds):
+            return [{"score": sc, "bound": bd, "pv": [mv]} for mv, (sc, bd) in zip(mvs, scores_bounds)]
+
+        # Black wins on even ply 6 via 4 consecutive plies (plies 3..6: B+1100, W-1100, B+1200 l, W-1300 u)
+        sb_score = [(10, None), (-10, None), (1100, None), (-1100, None), (1200, "l"), (-1300, "u")]
+        g_score = {
+            "end": "win_adjudicated_score",
+            "winner": "black",
+            "opening_plies": 0,
+            "plies": 6,
+            "moves": moves10[:6],
+            "search": mk_search(moves10[:6], sb_score),
+        }
+        self.assertEqual(mt.rejudge_game(g_score, [], draw_adj=None, win_adj=win_adj), ("black", []))
+
+        # Priority over draw_adjudicated_ply on the exact same ply (max_ply=6 without grace)
+        draw_cap6 = {"min_ply": 2, "consec_plies": 8, "max_cp": 20, "max_ply": 6}
+        self.assertEqual(mt.rejudge_game(g_score, [], draw_adj=draw_cap6, win_adj=win_adj), ("black", []))
+
+        # White wins via 2-ply proven mate even before min_ply (plies 3..4: B-31989, W+31990)
+        sb_mate = [(0, None), (0, None), (-31989, None), (31990, None)]
+        g_mate = {
+            "end": "win_adjudicated_mate",
+            "winner": "white",
+            "opening_plies": 0,
+            "plies": 4,
+            "moves": moves10[:4],
+            "search": mk_search(moves10[:4], sb_mate),
+        }
+        self.assertEqual(mt.rejudge_game(g_mate, [], draw_adj=None, win_adj=win_adj), ("white", []))
+
+        # Reject forged winner, disabled win_adj, or game continuing past trigger
+        _, probs_wrong_w = mt.rejudge_game({**g_mate, "winner": "black"}, [], draw_adj=None, win_adj=win_adj)
+        self.assertTrue(any("logged winner" in p for p in probs_wrong_w), probs_wrong_w)
+
+        _, probs_disabled = mt.rejudge_game(g_mate, [], draw_adj=None, win_adj=None)
+        self.assertTrue(any("win adjudication is disabled" in p for p in probs_disabled), probs_disabled)
+
+        g_cont = {
+            "end": "win_adjudicated_score",
+            "winner": "white",
+            "opening_plies": 0,
+            "plies": 6,
+            "moves": moves10[:6],
+            "search": mk_search(moves10[:6], sb_mate + [(-31991, None), (31992, None)]),
+        }
+        _, probs_cont = mt.rejudge_game(g_cont, [], draw_adj=None, win_adj=win_adj)
+        self.assertTrue(any("win adjudication (win_adjudicated_mate) triggered" in p for p in probs_cont), probs_cont)
+
+        # 4. gate_configuration accepts None / DEFAULT_WIN_ADJUDICATION and rejects custom win_adjudication
+        base_rep = {
+            "schema": "momoku-sprt-match-v3",
+            "preset": "stc",
+            "rule": "freestyle",
+            "mode": "clock",
+            "tc": mt.PRESETS["stc"]["tc"],
+            "elo0": mt.PRESETS["stc"]["elo0"],
+            "elo1": mt.PRESETS["stc"]["elo1"],
+            "alpha": mt.PRESETS["stc"]["alpha"],
+            "beta": mt.PRESETS["stc"]["beta"],
+            "min_pairs": 1,
+            "planned_pairs": 100,
+            "workers": 1,
+            "hash_mb": 32,
+            "base_sha256": "a" * 64,
+            "cand_sha256": "b" * 64,
+            "openings_sha256": mt.sha256_file(mt.DEFAULT_STC_OPENINGS),
+            "nnue": None,
+            "nnue_sha256": None,
+            "base_options": {"Threads": 1, "Hash": 32},
+            "cand_options": {"Threads": 1, "Hash": 32},
+            "draw_adjudication": mt.DEFAULT_DRAW_ADJUDICATION,
+            "win_adjudication": mt.DEFAULT_WIN_ADJUDICATION,
+            "nps_probe": {"median_nps": 100000, "concurrency": 1, "depth": 10},
+            "reference_nps": mt.REFERENCE_NPS["classical"],
+            "tc_scale": 1.0,
+            "time_forfeits": 0,
+            "run_errors": [],
+            "sprt": {"status": "H1_ACCEPTED", "pairs": 100},
+        }
+        errs_std = mt.gate_configuration(base_rep, "stc", mt.DEFAULT_STC_OPENINGS, expected_rule="freestyle")
+        self.assertFalse(any("win adjudication" in e for e in errs_std), errs_std)
+        errs_none = mt.gate_configuration(
+            {**base_rep, "win_adjudication": None}, "stc", mt.DEFAULT_STC_OPENINGS, expected_rule="freestyle"
+        )
+        self.assertFalse(any("win adjudication" in e for e in errs_none), errs_none)
+        errs_custom = mt.gate_configuration(
+            {**base_rep, "win_adjudication": {**mt.DEFAULT_WIN_ADJUDICATION, "min_cp": 500}},
+            "stc",
+            mt.DEFAULT_STC_OPENINGS,
+            expected_rule="freestyle",
+        )
+        self.assertTrue(any("non-standard win adjudication" in e for e in errs_custom), errs_custom)

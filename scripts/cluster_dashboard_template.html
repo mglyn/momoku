@@ -926,6 +926,7 @@ function renderSprtJob(job) {
     <tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
     <tr><th>选项</th><td><code>B: ${esc(JSON.stringify(cfg.base_opts || {}))}</code> · <code>C: ${esc(JSON.stringify(cfg.cand_opts || {}))}</code></td></tr>
     <tr><th>判和 / 种子</th><td><code>${esc(job.draw_label)}</code> · seed <code>${cfg.seed}</code></td></tr>
+    <tr><th>判胜</th><td><code>${esc(job.win_label || 'disabled')}</code></td></tr>
     ${pipeParts.length ? `<tr><th>流水线</th><td>${pipeParts.join(' · ')}</td></tr>` : ''}</table>`;
   if (wb.length) {
     html += `<h3>节点贡献</h3><table><thead><tr><th>节点</th><th>对数</th><th>W/D/L</th><th>NPS</th><th>缩放</th><th>均深(B/C)</th></tr></thead><tbody>` +
