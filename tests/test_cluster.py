@@ -6454,7 +6454,10 @@ const runCase = async (job, moves) => {
         rj_by_name = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="renju")}
         self.assertEqual(std_by_name["NNUEValueScale"]["default"], 95)
         self.assertEqual(std_by_name["PolicyPruneMaxDepth"]["default"], 16)
-        self.assertEqual(rj_by_name["NNUEValueScale"]["default"], 100)
+        self.assertEqual(rj_by_name["NNUEValueScale"]["default"], 94)
+        self.assertEqual(rj_by_name["FutilityTtSlope"]["default"], 45)
+        self.assertEqual(rj_by_name["LMPDepthCoeff"]["default"], 12)
+        self.assertEqual(rj_by_name["PolicyPruneBias"]["default"], 351)
         self.assertEqual(rj_by_name["PolicyPruneMaxDepth"]["default"], 16)
 
         # Orthogonal groups resolve to exact expected sets.

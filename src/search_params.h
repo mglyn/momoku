@@ -234,22 +234,25 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	return p;
 }
 
-// Renju (Black forbidden moves, dual Black/White NNUE weights) default search parameters.
-// Currently pins the verified baseline values explicitly (not yet independently tuned on
-// stc_uho_renju) so future Freestyle SPSA updates to SearchParams{} never silently drift Renju.
+// Renju (Black forbidden moves, dual Black/White NNUE weights) NNUE-tuned default search parameters.
+// Core 12-parameter pruning/ordering/LMR fields were tuned via Fishtest SPSA (10,000 pairs @ 20+0.2,
+// r_end=0.0025, Polyak-Ruppert tail 25%) strictly on bench/openings/stc_uho_renju.json and validated
+// on STC (+6.85 ± 5.01 Elo, H1_ACCEPTED) and held-out LTC (+4.92 ± 3.89 Elo, H1_ACCEPTED).
+// All tunable search/clock parameters are pinned explicitly here so future Freestyle
+// tuning updates to SearchParams{} never silently drift Renju.
 constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	SearchParams p{};
-	p.nnueValueScale = 100;
+	p.nnueValueScale = 94;
 	p.razorMaxDepth = 14;
-	p.razorBase = 43;
+	p.razorBase = 44;
 	p.razorQuad = 12;
 	p.futilityMaxDepth = 24;
-	p.futilityBase = 35;
-	p.futilitySlope = 34;
-	p.futilityTtSlope = 42;
+	p.futilityBase = 34;
+	p.futilitySlope = 33;
+	p.futilityTtSlope = 45;
 	p.iirCutDepth = 7;
 	p.iirReduction = 2;
-	p.lmpDepthCoeff = 11;
+	p.lmpDepthCoeff = 12;
 	p.lmpBase = 1;
 	p.trivialPruneDepth = 3;
 	p.dispersedPruneDepth = 3;
@@ -266,13 +269,13 @@ constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	p.historyBonusQuad = 24;
 	p.historyBonusLin = 73;
 	p.historyBonusBias = 107;
-	p.nnuePolicyWeight = 52;
-	p.policyLmrBias = 486;
-	p.policyLmrScale = 252;
+	p.nnuePolicyWeight = 53;
+	p.policyLmrBias = 482;
+	p.policyLmrScale = 256;
 	p.policyLmrMax = 500;
 	p.policyPruneMaxDepth = 16;
-	p.policyPruneBias = 372;
-	p.policyPruneSlope = 24;
+	p.policyPruneBias = 351;
+	p.policyPruneSlope = 25;
 	p.timeMovesToGo = 20;
 	p.timeOptimumPct = 100;
 	p.timeMaximumPct = 400;
