@@ -1025,6 +1025,54 @@ def validate_spsa_openings_not_held_out(
         mt.check_disjoint_openings(raw_openings, held_out)
 
 
+def normalize_spsa_schedule(
+    spec: dict[str, Any], *, context: str = "SPSA"
+) -> tuple[str, float, float | None, float | None]:
+    """Validate and resolve (schedule, c_mult, r_end, lr) identically across CLI, batch, and Coordinator."""
+    raw_schedule = spec.get("schedule")
+    raw_cm = spec.get("c_mult")
+    raw_r_end = spec.get("r_end")
+    raw_lr = spec.get("lr")
+    if raw_schedule is None:
+        # Preserve legacy behavior when explicit `lr` is supplied without `schedule`/`r_end`/`c_mult`.
+        if raw_lr is not None and raw_r_end is None and raw_cm is None:
+            schedule = "legacy"
+        else:
+            schedule = "fishtest"
+    else:
+        schedule = str(raw_schedule).strip().lower()
+    if schedule not in ("fishtest", "legacy"):
+        raise ValueError(f"{context}: unsupported SPSA schedule {schedule!r}; expected 'fishtest' or 'legacy'")
+
+    c_mult = _require_finite_float(1.0 if raw_cm is None else raw_cm, f"{context} c_mult")
+    if c_mult <= 0.0:
+        raise ValueError(f"{context}: c_mult must be > 0, got {c_mult}")
+
+    if schedule == "fishtest":
+        if raw_lr is not None:
+            raise ValueError(f"{context}: fishtest schedule uses r_end (not lr); pass r_end or schedule='legacy'")
+        r_end: float | None = _require_finite_float(0.005 if raw_r_end is None else raw_r_end, f"{context} r_end")
+        if r_end <= 0.0:
+            raise ValueError(f"{context}: r_end must be > 0, got {r_end}")
+        lr: float | None = None
+    else:
+        if raw_r_end is not None:
+            raise ValueError(f"{context}: legacy schedule uses lr (not r_end); pass lr or schedule='fishtest'")
+        lr = _require_finite_float(0.20 if raw_lr is None else raw_lr, f"{context} lr")
+        if lr <= 0.0:
+            raise ValueError(f"{context}: lr must be > 0, got {lr}")
+        r_end = None
+    return schedule, c_mult, r_end, lr
+
+
+_SHUTDOWN_ENGINE_ABORT_RE = re.compile(r"^engine terminated with code (?:-15|-2|143|130):")
+
+
+def _is_shutdown_engine_abort(exc: BaseException) -> bool:
+    """Return True ONLY for clean child-engine SIGTERM/SIGINT aborts (never real crashes/illegal moves/forfeits)."""
+    return isinstance(exc, RuntimeError) and bool(_SHUTDOWN_ENGINE_ABORT_RE.match(str(exc).strip()))
+
+
 def build_spsa_cpp_snippet(
     rule: str,
     param_defs: list[dict[str, Any]],
@@ -2161,6 +2209,7 @@ class ClusterStore:
             # a non-freestyle job, while still allowing verified fault/forfeit records to invalidate jobs.
             self._has_non_freestyle_trigger = False
             self._has_win_adjudication_trigger = False
+            self._has_spsa_fishtest_trigger = False
             try:
                 self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
                 self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
@@ -2217,9 +2266,60 @@ class ClusterStore:
                     """
                 )
                 self._has_win_adjudication_trigger = True
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_spsa_fishtest_payload")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_tasks_require_spsa_fishtest_payload
+                    BEFORE UPDATE OF payload_json ON tasks
+                    WHEN NEW.payload_json IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs j
+                         WHERE j.job_id = NEW.job_id
+                           AND j.kind = 'spsa'
+                           AND (
+                               lower(trim(COALESCE(CAST(json_extract(j.config_json, '$.schedule') AS TEXT), 'legacy'))) = 'fishtest'
+                               OR COALESCE(CAST(json_extract(j.config_json, '$.c_mult') AS REAL), 1.0) != 1.0
+                           )
+                           AND (
+                               lower(trim(COALESCE(CAST(json_extract(NEW.payload_json, '$.schedule') AS TEXT), '')))
+                                   != lower(trim(COALESCE(CAST(json_extract(j.config_json, '$.schedule') AS TEXT), 'legacy')))
+                               OR json_extract(NEW.payload_json, '$.c_mult') IS NULL
+                               OR ABS(CAST(json_extract(NEW.payload_json, '$.c_mult') AS REAL)
+                                      - COALESCE(CAST(json_extract(j.config_json, '$.c_mult') AS REAL), 1.0)) > 1e-9
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'SPSA fishtest/c_mult task payload requires upgraded Coordinator');
+                    END
+                    """
+                )
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_jobs_require_spsa_fishtest_summary")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_jobs_require_spsa_fishtest_summary
+                    BEFORE UPDATE OF summary_json ON jobs
+                    WHEN NEW.kind = 'spsa'
+                     AND (
+                         lower(trim(COALESCE(CAST(json_extract(NEW.config_json, '$.schedule') AS TEXT), 'legacy'))) = 'fishtest'
+                         OR COALESCE(CAST(json_extract(NEW.config_json, '$.c_mult') AS REAL), 1.0) != 1.0
+                     )
+                     AND COALESCE(CAST(json_extract(NEW.summary_json, '$.updates_done') AS INTEGER), 0)
+                         > COALESCE(CAST(json_extract(OLD.summary_json, '$.updates_done') AS INTEGER), 0)
+                     AND (
+                         json_extract(NEW.summary_json, '$.spsa_schedule_applied_update') IS NULL
+                         OR CAST(json_extract(NEW.summary_json, '$.spsa_schedule_applied_update') AS INTEGER)
+                            != CAST(json_extract(NEW.summary_json, '$.updates_done') AS INTEGER)
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'SPSA fishtest/c_mult summary update requires upgraded Coordinator');
+                    END
+                    """
+                )
+                self._has_spsa_fishtest_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
                 self._has_win_adjudication_trigger = False
+                self._has_spsa_fishtest_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
@@ -3076,36 +3176,9 @@ class ClusterStore:
             )
             total_pairs = total_batches * pairs_per_batch
 
-        raw_schedule = spec.get("schedule")
-        if raw_schedule is None:
-            # Preserve legacy behavior for callers sending explicit `lr` without `schedule`/`r_end`/`c_mult`.
-            if spec.get("lr") is not None and spec.get("r_end") is None and spec.get("c_mult") is None:
-                schedule = "legacy"
-            else:
-                schedule = "fishtest"
-        else:
-            schedule = str(raw_schedule).strip().lower()
-        if schedule not in ("fishtest", "legacy"):
-            raise ValueError(f"unsupported SPSA schedule {schedule!r}; expected 'fishtest' or 'legacy'")
-
-        c_mult = _require_finite_float(1.0 if spec.get("c_mult") is None else spec["c_mult"], "c_mult")
-        if c_mult <= 0.0:
-            raise ValueError(f"SPSA c_mult must be > 0, got {c_mult}")
-
-        if schedule == "fishtest":
-            if spec.get("lr") is not None:
-                raise ValueError("SPSA fishtest schedule uses r_end (not lr); pass r_end or schedule='legacy'")
-            r_end: float | None = _require_finite_float(0.005 if spec.get("r_end") is None else spec["r_end"], "r_end")
-            if r_end <= 0.0:
-                raise ValueError(f"SPSA r_end must be > 0, got {r_end}")
-            lr: float | None = None
-        else:
-            if spec.get("r_end") is not None:
-                raise ValueError("SPSA legacy schedule uses lr (not r_end); pass lr or schedule='fishtest'")
-            lr = _require_finite_float(0.20 if spec.get("lr") is None else spec["lr"], "lr")
-            if lr <= 0.0:
-                raise ValueError(f"SPSA lr must be > 0, got {lr}")
-            r_end = None
+        schedule, c_mult, r_end, lr = normalize_spsa_schedule(spec, context="SPSA")
+        if (schedule == "fishtest" or c_mult != 1.0) and not getattr(self, "_has_spsa_fishtest_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create fishtest/c_mult SPSA jobs")
         alpha_exp = _require_finite_float(0.602 if spec.get("alpha_exp") is None else spec["alpha_exp"], "alpha_exp")
         gamma_exp = _require_finite_float(0.101 if spec.get("gamma_exp") is None else spec["gamma_exp"], "gamma_exp")
         if alpha_exp <= 0.0 or gamma_exp <= 0.0:
@@ -3338,6 +3411,8 @@ class ClusterStore:
             plus_opts[name] = v_plus
             minus_opts[name] = v_minus
         return {
+            "schedule": schedule,
+            "c_mult": c_mult,
             "k_claim": k,
             "ck_scale": round(ck_scale, 6),
             "delta": delta,
@@ -4717,9 +4792,6 @@ class ClusterStore:
         theta: dict[str, float] = {p["name"]: float(summary["theta"][p["name"]]) for p in params}
         avg_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sum", {}).get(p["name"], 0.0)) for p in params}
         avg_sq_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sq_sum", {}).get(p["name"], 0.0)) for p in params}
-        sig_sum: dict[str, float] = {p["name"]: float(summary.get("sig_sum", {}).get(p["name"], 0.0)) for p in params}
-        sig_sq_sum: dict[str, float] = {p["name"]: float(summary.get("sig_sq_sum", {}).get(p["name"], 0.0)) for p in params}
-        noise_var_sum: dict[str, float] = {p["name"]: float(summary.get("noise_var_sum", {}).get(p["name"], 0.0)) for p in params}
         avg_cnt = int(summary.get("avg_tail_count", 0))
         updates_done = int(summary.get("updates_done", 0))
         pairs_done = int(summary.get("pairs_done", 0))
@@ -4735,6 +4807,65 @@ class ClusterStore:
         alpha_exp = float(cfg.get("alpha_exp", 0.602))
         gamma_exp = float(cfg.get("gamma_exp", 0.101))
         a_const = float(cfg.get("A", max(10.0, 0.1 * total_batches)))
+
+        has_snr_accum = (
+            isinstance(summary.get("sig_sum"), dict)
+            and isinstance(summary.get("sig_sq_sum"), dict)
+            and isinstance(summary.get("noise_var_sum"), dict)
+        )
+        if has_snr_accum:
+            sig_sum: dict[str, float] = {p["name"]: float(summary["sig_sum"].get(p["name"], 0.0)) for p in params}
+            sig_sq_sum: dict[str, float] = {p["name"]: float(summary["sig_sq_sum"].get(p["name"], 0.0)) for p in params}
+            noise_var_sum: dict[str, float] = {p["name"]: float(summary["noise_var_sum"].get(p["name"], 0.0)) for p in params}
+        else:
+            sig_sum = {p["name"]: 0.0 for p in params}
+            sig_sq_sum = {p["name"]: 0.0 for p in params}
+            noise_var_sum = {p["name"]: 0.0 for p in params}
+            # Backfill exact SNR accumulators when resuming a pre-upgrade SQLite job mid-run (P2-01).
+            if updates_done > 0:
+                hist_rows = self.conn.execute(
+                    """
+                    SELECT u.update_idx, u.wins, u.draws, u.losses, t.payload_json
+                    FROM spsa_updates u
+                    LEFT JOIN tasks t ON t.job_id = u.job_id AND t.task_idx = u.task_idx
+                    WHERE u.job_id = ?
+                    ORDER BY u.update_idx ASC
+                    """,
+                    (job_id,),
+                ).fetchall()
+                for hr in hist_rows:
+                    h_upd = int(hr["update_idx"])
+                    h_pl = json.loads(hr["payload_json"]) if hr["payload_json"] else {}
+                    h_delta = h_pl.get("delta") or {}
+                    h_w, h_d, h_l = int(hr["wins"]), int(hr["draws"]), int(hr["losses"])
+                    h_net = float(h_w - h_l)
+                    h_diff = h_net / float(max(1, h_w + h_d + h_l))
+                    if schedule == "fishtest":
+                        h_k = min(max(1, int(h_pl.get("k_claim") or h_upd)), total_batches)
+                        h_ak = ((a_const + float(total_batches)) / (a_const + float(h_k))) ** alpha_exp
+                        h_ck = max(1e-6, float(h_pl.get("ck_scale") or ((float(total_batches) / float(h_k)) ** gamma_exp)))
+                        for p in params:
+                            nm = p["name"]
+                            d_i = float(h_delta.get(nm, 1.0))
+                            if d_i == 0.0:
+                                continue
+                            sv = h_diff * d_i
+                            sig_sum[nm] += sv
+                            sig_sq_sum[nm] += sv * sv
+                            g_i = r_end * (float(p["step"]) * c_mult) * (h_ak / h_ck)
+                            noise_var_sum[nm] += (g_i * h_net) ** 2
+                    else:
+                        h_ak = ((a_const + 1.0) / (a_const + float(h_upd))) ** alpha_exp
+                        for p in params:
+                            nm = p["name"]
+                            d_i = float(h_delta.get(nm, 1.0))
+                            if d_i == 0.0:
+                                continue
+                            sv = h_diff * d_i
+                            sig_sum[nm] += sv
+                            sig_sq_sum[nm] += sv * sv
+                            g_i = lr * float(p["step"]) * c_mult * h_ak
+                            noise_var_sum[nm] += (g_i * h_diff) ** 2
 
         for tidx, res in applied_items:
             prow = self.conn.execute(
@@ -4757,8 +4888,10 @@ class ClusterStore:
             tot_l += l
 
             if schedule == "fishtest":
-                ak_scale = ((a_const + float(total_batches)) / (a_const + float(updates_done))) ** alpha_exp
-                k_eff = min(max(1, updates_done), total_batches)
+                # Use the claim-time iteration index k_claim for both c_k and a_k (matching Stockfish Fishtest).
+                k_claim = int(payload.get("k_claim") or updates_done)
+                k_eff = min(max(1, k_claim), total_batches)
+                ak_scale = ((a_const + float(total_batches)) / (a_const + float(k_eff))) ** alpha_exp
                 ck_denom = float(payload.get("ck_scale") or ((float(total_batches) / float(k_eff)) ** gamma_exp))
                 ck_denom = max(1e-6, ck_denom)
                 for p in params:
@@ -4897,6 +5030,7 @@ class ClusterStore:
             "sig_sq_sum": sig_sq_sum,
             "noise_var_sum": noise_var_sum,
             "param_stats": param_stats,
+            "spsa_schedule_applied_update": updates_done,
             "cpp_snippet": build_spsa_cpp_snippet(cfg["rule"], params, avg_int, param_stats),
         }
 
@@ -6689,8 +6823,9 @@ class ClusterWorker:
             return result_rec
         except Exception as e:
             with self._state_lock:
-                if self._stop_event.is_set() or jid in self._cancel_jobs:
-                    return None
+                stopping_or_cancelled = self._stop_event.is_set() or jid in self._cancel_jobs
+            if stopping_or_cancelled and _is_shutdown_engine_abort(e):
+                return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
             return {
@@ -6891,8 +7026,9 @@ class ClusterWorker:
             }
         except Exception as e:
             with self._state_lock:
-                if self._stop_event.is_set() or jid in self._cancel_jobs:
-                    return None
+                stopping_or_cancelled = self._stop_event.is_set() or jid in self._cancel_jobs
+            if stopping_or_cancelled and _is_shutdown_engine_abort(e):
+                return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
             return {
@@ -8018,10 +8154,15 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         follow_up = ltc_fu
 
     win_adj = mt.resolve_win_adjudication(args)
-    schedule = str(getattr(args, "schedule", "fishtest") or "fishtest").strip().lower()
-    c_mult = float(getattr(args, "c_mult", 1.0))
+    sched_input = {
+        "schedule": getattr(args, "schedule", None),
+        "c_mult": getattr(args, "c_mult", None),
+        "r_end": getattr(args, "r_end", None),
+        "lr": getattr(args, "lr", None),
+    }
+    schedule, c_mult, r_end, lr = normalize_spsa_schedule(sched_input, context="submit-spsa")
     extra_caps_list = ["async_spsa"]
-    if schedule == "fishtest" or c_mult != 1.0 or getattr(args, "r_end", None) is not None:
+    if schedule == "fishtest" or c_mult != 1.0 or r_end is not None:
         extra_caps_list.append("spsa_fishtest")
     if follow_up is not None:
         extra_caps_list.append("pipelines")
@@ -8083,10 +8224,10 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "pairs_per_batch": args.pairs_per_batch,
         "total_batches": args.total_batches,
         "total_pairs": args.total_pairs,
-        "schedule": schedule,
-        "c_mult": c_mult,
-        **({"r_end": args.r_end} if getattr(args, "r_end", None) is not None else {}),
-        **({"lr": args.lr} if getattr(args, "lr", None) is not None else {}),
+        **({"schedule": schedule} if (schedule == "fishtest" or c_mult != 1.0 or getattr(args, "schedule", None) is not None) else {}),
+        **({"c_mult": c_mult} if c_mult != 1.0 or schedule == "fishtest" else {}),
+        **({"r_end": r_end} if r_end is not None else {}),
+        **({"lr": lr} if lr is not None else {}),
         "alpha_exp": args.alpha_exp,
         "gamma_exp": args.gamma_exp,
         "A": args.A,
@@ -8240,15 +8381,8 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         extra_caps: list[str] = []
         if kind == "spsa":
             extra_caps.append("async_spsa")
-            raw_sched = spec.get("schedule")
-            raw_cm = spec.get("c_mult")
-            eff_cm = 1.0 if raw_cm is None else _require_finite_float(raw_cm, f"manifest jobs[{idx}].c_mult")
-            eff_sched = (
-                "legacy"
-                if (raw_sched is None and spec.get("lr") is not None and spec.get("r_end") is None and raw_cm is None)
-                else str(raw_sched or "fishtest").strip().lower()
-            )
-            if eff_sched == "fishtest" or spec.get("r_end") is not None or eff_cm != 1.0:
+            eff_sched, eff_cm, eff_r_end, _ = normalize_spsa_schedule(spec, context=f"manifest jobs[{idx}]")
+            if eff_sched == "fishtest" or eff_r_end is not None or eff_cm != 1.0:
                 extra_caps.append("spsa_fishtest")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
@@ -8649,10 +8783,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument(
         "--schedule",
         choices=("fishtest", "legacy"),
-        default="fishtest",
-        help="SPSA perturbation/step schedule: 'fishtest' (c_end=step*c_mult at k=N, r_end on W-L; default) or 'legacy' (c_start=step, lr on diff)",
+        default=None,
+        help="SPSA schedule: 'fishtest' (default when --lr omitted: c_end=step*c_mult at k=N, r_end on W-L) or 'legacy' (auto-inferred when only --lr is given)",
     )
-    p_spsa.add_argument("--c-mult", type=float, default=1.0, help="Multiplier applied to each parameter's step/c_end (default: 1.0)")
+    p_spsa.add_argument("--c-mult", type=float, default=None, help="Multiplier applied to each parameter's step/c_end (default: 1.0)")
     p_spsa.add_argument("--r-end", type=float, default=None, help="Fishtest SPSA r_end learning rate on net wins (W-L) (default: 0.005 in fishtest schedule)")
     p_spsa.add_argument("--lr", type=float, default=None, help="Legacy SPSA learning rate multiplier on diff (legacy schedule only; default: 0.20)")
     p_spsa.add_argument("--alpha-exp", type=float, default=0.602, help="SPSA step-size decay exponent alpha (default: 0.602)")

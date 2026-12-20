@@ -701,7 +701,12 @@ function renderSpsaJob(job) {
   $('spsa-title').textContent = `SPSA 调参 · ${job.name} (${job.job_id})`;
   $('spsa-badge').textContent = STATUS_CN[job.status] || job.status;
   $('spsa-badge').className = `badge st-${job.status}`;
-  $('spsa-sub').textContent = `${cfg.engine_ref} · 规则 ${jobRule} · ${job.budget_label} · Hash=${cfg.hash_mb}M · ${cfg.pairs_per_batch || 2} 对/批 · lr=${cfg.lr} · ${cfg.openings_name} · 尾段均化起自 k=${cfg.tail_start_update}`;
+  const sched = cfg.schedule || 'legacy';
+  const cMult = cfg.c_mult != null && Number(cfg.c_mult) !== 1 ? ` · c×${cfg.c_mult}` : '';
+  const rateLbl = sched === 'fishtest'
+    ? `fishtest (r_end=${cfg.r_end ?? 0.005}${cMult})`
+    : `legacy (lr=${cfg.lr ?? 0.2}${cMult})`;
+  $('spsa-sub').textContent = `${cfg.engine_ref} · 规则 ${jobRule} · ${job.budget_label} · Hash=${cfg.hash_mb}M · ${cfg.pairs_per_batch || 2} 对/批 · ${rateLbl} · ${cfg.openings_name} · 尾段均化起自 k=${cfg.tail_start_update}`;
   if (job.fault_reason) { $('spsa-fault').textContent = `故障终止：${job.fault_reason}`; $('spsa-fault').classList.remove('hidden'); }
   else { $('spsa-fault').classList.add('hidden'); }
 
