@@ -4840,7 +4840,7 @@
       )].filter((node) => !node.closest(".hidden") && node.offsetParent !== null);
     };
 
-    const openSheet = (expandImport = false, focusTarget = null) => {
+    const openSheet = (expandImport = false, focusTarget = null, scrollTarget = null) => {
       if (!activeSheetId) {
         lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       }
@@ -4855,7 +4855,11 @@
         sec.open = true;
         setTimeout(() => $("moves-input").focus(), 40);
       } else {
-        if (body) body.scrollTop = 0;
+        if (scrollTarget && typeof scrollTarget.scrollIntoView === "function") {
+          scrollTarget.scrollIntoView({ block: "center", behavior: "auto" });
+        } else if (body) {
+          body.scrollTop = 0;
+        }
         const target =
           (focusTarget && typeof focusTarget.focus === "function" && focusTarget) ||
           $("btn-close-settings");
@@ -4919,7 +4923,12 @@
     $("btn-settings-open-lab").onclick = () => openLabSheet({ onlyModified: false });
     const labChipBtn = $("btn-lab-chip");
     if (labChipBtn) labChipBtn.onclick = () => openLabSheet({ onlyModified: true });
-    $("badge-nnue").onclick = () => openSheet(false);
+    $("badge-nnue").onclick = () =>
+      openSheet(
+        false,
+        $("btn-reload-remote") || $("btn-pick-weight"),
+        $("weight-dropzone")?.closest(".sheet-group") || $("weight-dropzone")
+      );
     const ruleChipBtn = $("btn-rule-chip");
     if (ruleChipBtn) {
       ruleChipBtn.onclick = () =>
