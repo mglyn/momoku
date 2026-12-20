@@ -39,9 +39,6 @@
     </div>
   </div>
   <div class="topbar-actions">
-    <button id="badge-nnue" class="status-pill pill-warn" type="button" title="查看或加载 NNUE 权重">
-      <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="7.5" x2="12" y2="13"/><circle cx="12" cy="16.5" r="0.9" fill="currentColor" stroke="none"/></svg><span>权重未加载</span>
-    </button>
     <button id="btn-theme" class="icon-btn" type="button" title="切换浅色主题" aria-label="切换浅色主题">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
     </button>
@@ -79,6 +76,9 @@
             <span class="rule-chip-label">规则</span>
             <span id="rule-chip-value" class="rule-chip-value">无禁手</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button id="badge-nnue" class="status-pill board-nnue-pill pill-err" type="button" title="查看或加载 NNUE 权重">
+            <svg class="pill-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="7.5" x2="12" y2="13"/><circle cx="12" cy="16.5" r="0.9" fill="currentColor" stroke="none"/></svg><span>权重未加载</span>
           </button>
           <button id="btn-swap1-chip" class="swap1-chip hidden" type="button" title="已开启 Swap1 一手交换规则 · 点击打开设置">Swap1</button>
           <button id="btn-lab-chip" class="lab-chip hidden" type="button" title="已自定义引擎搜索参数 · 点击打开搜索实验室">调参 0</button>
