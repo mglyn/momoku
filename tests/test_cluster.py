@@ -6437,6 +6437,88 @@ const runCase = async (job, moves) => {
         self.assertIn("parent_job_exists === false", html)
         self.assertIn("spawned_job_exists === false", html)
 
+    def test_spsa_orthogonal_groups_and_scope_guards(self) -> None:
+        """SearchParams catalog exposes orthogonal tuneGroup/tuneScope and blocks fixed/inactive SPSA picks."""
+        catalog = mc.load_tunable_params_from_source(REPO_ROOT, rule="freestyle")
+        self.assertEqual(len(catalog), 44)
+        by_name = {p["name"]: p for p in catalog}
+        self.assertEqual(by_name["MoveOverhead"]["scope"], "fixed")
+        self.assertEqual(by_name["NNUEPruning"]["scope"], "fixed")
+        self.assertEqual(by_name["NNUERazorScale"]["scope"], "fixed")
+        self.assertEqual(by_name["PolicySelfWeight"]["scope"], "classical")
+        self.assertEqual(by_name["PolicyPruneBias"]["group"], "policy_lmr")
+        self.assertEqual(by_name["PolicyPruneBias"]["scope"], "nnue")
+
+        # Per-rule defaults load explicitly for Standard and Renju without cross-rule leakage.
+        std_by_name = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="standard")}
+        rj_by_name = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="renju")}
+        self.assertEqual(std_by_name["NNUEValueScale"]["default"], 95)
+        self.assertEqual(std_by_name["PolicyPruneMaxDepth"]["default"], 16)
+        self.assertEqual(rj_by_name["NNUEValueScale"]["default"], 100)
+        self.assertEqual(rj_by_name["PolicyPruneMaxDepth"]["default"], 16)
+
+        # Orthogonal groups resolve to exact expected sets.
+        g_policy = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="policy_lmr")
+        self.assertEqual(
+            {p["name"] for p in g_policy},
+            {
+                "PolicyLmrBias",
+                "PolicyLmrScale",
+                "PolicyLmrMax",
+                "PolicyPruneMaxDepth",
+                "PolicyPruneBias",
+                "PolicyPruneSlope",
+            },
+        )
+        g_fwd = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="forward_pruning")
+        self.assertEqual(len(g_fwd), 8)
+        g_ord = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="ordering")
+        self.assertEqual(len(g_ord), 7)
+        self.assertNotIn("PolicySelfWeight", {p["name"] for p in g_ord})
+        self.assertNotIn("NNUEPolicyMinDepth", {p["name"] for p in g_ord})
+        g_time = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="time")
+        self.assertEqual(len(g_time), 4)
+        self.assertNotIn("MoveOverhead", {p["name"] for p in g_time})
+
+        # Legacy --category all automatically excludes fixed and classical-only params under NNUE.
+        cat_all = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False)
+        cat_all_names = {p["name"] for p in cat_all}
+        self.assertEqual(len(cat_all_names), 36)
+        for excluded in (
+            "MoveOverhead",
+            "NNUEPruning",
+            "NNUERazorScale",
+            "NNUEFutilityScale",
+            "NNUEMoveCountScale",
+            "NNUEPolicyMinDepth",
+            "PolicySelfWeight",
+            "PolicyOppWeight",
+        ):
+            self.assertNotIn(excluded, cat_all_names)
+
+        # Explicit fixed / wrong-mode selections fail fast; manual --param-spec remains an explicit escape hatch.
+        for bad_kwargs in (
+            {"params_csv": "MoveOverhead"},
+            {"params_csv": "NNUEPruning"},
+            {"params_csv": "PolicySelfWeight", "no_nnue": False},
+            {"group": "fixed"},
+            {"group": "classical", "no_nnue": False},
+            {"group": "policy_lmr", "no_nnue": True},
+            {"group": "policy_lmr", "category": "pruning"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", **bad_kwargs)
+
+        # Classical-only group works when --no-nnue is enabled.
+        g_cls = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="classical", no_nnue=True)
+        self.assertEqual({p["name"] for p in g_cls}, {"PolicySelfWeight", "PolicyOppWeight"})
+
+        # Explicit --param-spec escape hatch still allows deliberate ablation specs.
+        ablation = mc._resolve_spsa_cli_params(
+            REPO_ROOT, "freestyle", param_specs=["PolicySelfWeight=83:0:400:10"]
+        )
+        self.assertEqual([p["name"] for p in ablation], ["PolicySelfWeight"])
+
 
 if __name__ == "__main__":
     unittest.main()

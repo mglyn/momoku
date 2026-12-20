@@ -2708,3 +2708,45 @@ console.log('REPORT_TPL_OK');
                 rep_skip = next(c for c in aud_bad["checks"] if c["name"] == "determinism_replay")
                 self.assertEqual(rep_skip["status"], "skip")
                 self.assertIn("invalid win_adjudication config", rep_skip["detail"])
+
+    def test_spsa_group_selection_and_scope_guards(self) -> None:
+        """Local cmd_spsa supports --group and refuses fixed or wrong-mode scoped parameters."""
+        book = self.root / "spsa_group_openings.json"
+        book.write_text(json.dumps({"openings": [{"id": "g0", "moves": ["7,7", "7,8"]}]}), encoding="utf-8")
+        fake_catalog = [
+            {"name": "PolicyPruneBias", "default": 372, "min": 0, "max": 600, "step": 20, "category": "pruning", "group": "policy_lmr", "scope": "nnue"},
+            {"name": "PolicySelfWeight", "default": 83, "min": 0, "max": 400, "step": 10, "category": "ordering", "group": "classical", "scope": "classical"},
+            {"name": "MoveOverhead", "default": 10, "min": 0, "max": 500, "step": 5, "category": "time", "group": "fixed", "scope": "fixed"},
+            {"name": "RazorBase", "default": 43, "min": 0, "max": 500, "step": 12, "category": "pruning", "group": "forward_pruning", "scope": "shared"},
+        ]
+        # Fixed param rejected by --params.
+        args_fixed = self.parser.parse_args([
+            "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
+            "--params", "MoveOverhead", "--iterations", "1", "--pairs-per-iter", "1",
+            "--workers", "1", "--output", str(self.root / "spsa_fixed_err"),
+        ])
+        with patch.object(mt, "query_tuneparams", return_value=fake_catalog), self.assertRaises(ValueError):
+            mt.cmd_spsa(args_fixed)
+
+        # NNUE-only group rejected under --no-nnue.
+        args_nnue_only = self.parser.parse_args([
+            "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
+            "--group", "policy_lmr", "--iterations", "1", "--pairs-per-iter", "1",
+            "--workers", "1", "--output", str(self.root / "spsa_nnue_err"),
+        ])
+        with patch.object(mt, "query_tuneparams", return_value=fake_catalog), self.assertRaises(ValueError):
+            mt.cmd_spsa(args_nnue_only)
+
+        # Eligible shared group runs cleanly under --no-nnue and tunes only that group.
+        out_ok = self.root / "spsa_group_ok"
+        args_ok = self.parser.parse_args([
+            "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
+            "--group", "forward_pruning", "--iterations", "1", "--pairs-per-iter", "1",
+            "--workers", "1", "--output", str(out_ok),
+        ])
+        with patch.object(mt, "query_tuneparams", return_value=fake_catalog), \
+             patch.object(mt, "play_opening_pair", side_effect=winning_pair), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mt.cmd_spsa(args_ok), 0)
+        summary = json.loads((out_ok / "best_params.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(summary["best_params"].keys()), ["RazorBase"])

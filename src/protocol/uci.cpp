@@ -557,7 +557,8 @@ void UciSession::print_tune_params_json() const {
 		first = false;
 		out << "{\"name\":\"" << desc.name << "\",\"default\":" << defaults.*(desc.field)
 			<< ",\"min\":" << desc.minValue << ",\"max\":" << desc.maxValue << ",\"step\":" << desc.step
-			<< ",\"category\":\"" << desc.category << "\",\"value\":" << options[desc.name] << "}";
+			<< ",\"category\":\"" << desc.category << "\",\"group\":\"" << desc.tuneGroup << "\",\"scope\":\""
+			<< desc.tuneScope << "\",\"value\":" << options[desc.name] << "}";
 	});
 	out << "]";
 	emit(out.str());

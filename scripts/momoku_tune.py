@@ -4826,19 +4826,61 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     all_params = query_tuneparams(engine_bin, rule=rule)
     by_name = {p["name"]: p for p in all_params}
 
+    def _scope_ok(entry: dict[str, Any]) -> bool:
+        scope = str(entry.get("scope") or "shared").strip().lower()
+        if scope == "fixed":
+            return False
+        if scope == "classical" and use_nnue:
+            return False
+        if scope == "nnue" and not use_nnue:
+            return False
+        return True
+
+    def _assert_scope_ok(entry: dict[str, Any]) -> None:
+        if _scope_ok(entry):
+            return
+        scope = str(entry.get("scope") or "shared").strip().lower()
+        raise ValueError(
+            f"Parameter {entry['name']!r} has scope={scope!r} and is not eligible for "
+            f"{'NNUE' if use_nnue else 'classical'} SPSA"
+        )
+
+    selectors_used = sum(bool(x) for x in (args.params, getattr(args, "group", None), args.category))
+    if selectors_used > 1:
+        raise ValueError("Specify at most one of --params, --group, or --category")
+
     if args.params:
         selected_names = [x.strip() for x in args.params.split(",") if x.strip()]
         for name in selected_names:
             if name not in by_name:
                 raise ValueError(f"Unknown tunable parameter '{name}'. Available: {sorted(by_name)}")
+            _assert_scope_ok(by_name[name])
         tuned_defs = [by_name[n] for n in selected_names]
+    elif getattr(args, "group", None):
+        groups = [g.strip().lower() for g in args.group.split(",") if g.strip()]
+        known_groups = {str(p.get("group") or p["category"]).lower() for p in all_params}
+        tuned_defs = []
+        seen_names: set[str] = set()
+        for g in groups:
+            if g not in known_groups:
+                raise ValueError(f"Unknown tune group {g!r}. Available: {sorted(x for x in known_groups if x != 'fixed')}")
+            matched = [p for p in all_params if str(p.get("group") or p["category"]).lower() == g]
+            eligible = [p for p in matched if _scope_ok(p)]
+            if not eligible:
+                _assert_scope_ok(matched[0])
+            for p in eligible:
+                if p["name"] not in seen_names:
+                    seen_names.add(p["name"])
+                    tuned_defs.append(p)
     elif args.category:
-        cats = {c.strip() for c in args.category.split(",") if c.strip()}
-        tuned_defs = [p for p in all_params if p["category"] in cats]
+        cats = {c.strip().lower() for c in args.category.split(",") if c.strip()}
+        tuned_defs = [
+            p for p in all_params if _scope_ok(p) and ("all" in cats or str(p["category"]).lower() in cats)
+        ]
         if not tuned_defs:
-            raise ValueError(f"No tunable params matched categories {cats}")
+            raise ValueError(f"No eligible tunable params matched categories {cats}")
     else:
-        tuned_defs = [p for p in all_params if p["category"] in ("pruning", "ordering")]
+        tuned_defs = [p for p in all_params if _scope_ok(p) and p["category"] in ("pruning", "ordering")]
 
     common_opts: dict[str, str | int] = {"Threads": 1, "Hash": args.hash_mb}
     if rule != "freestyle":
@@ -6399,7 +6441,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default STC opening book style when --openings is omitted (balanced or uho)",
     )
     ps.add_argument("--params", default=None, help="Comma-separated parameter names to tune")
-    ps.add_argument("--category", default=None, help="Comma-separated categories: nnue,pruning,ordering,aspiration")
+    ps.add_argument(
+        "--group",
+        default=None,
+        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,ordering,time,aspiration,scale,discrete,classical",
+    )
+    ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,time,all")
     ps.add_argument("--fixed-opt", action="append", help="Fixed UCI options (KEY=VALUE)")
     ps.add_argument("--mode", choices=("nodes", "movetime"), default="nodes")
     ps.add_argument("--nodes", type=int, default=8_000)
