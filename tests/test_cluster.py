@@ -6545,6 +6545,227 @@ const runCase = async (job, moves) => {
         )
         self.assertEqual([p["name"] for p in ablation], ["PolicySelfWeight"])
 
+    def test_spsa_fishtest_schedule_snr_stats_and_validation(self) -> None:
+        """Verify Fishtest SPSA c_end/r_end math, narrow-range capping, param_stats SNR, legacy compat, and validation."""
+        stc_book = write_tiny_openings(self.tmp_path / "stc_fishtest_spsa.json", 40)
+        self.assertIn("spsa_fishtest", mc.COORDINATOR_CAPABILITIES)
+
+        # Validation: reject invalid schedules, non-positive c_mult/r_end, and lr/r_end mixing.
+        base_spec = {
+            "name": "spsa-val",
+            "engine_ref": COMMIT_A,
+            "no_nnue": True,
+            "openings": str(stc_book),
+            "pairs_per_batch": 2,
+            "total_batches": 20,
+            "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 0, "max": 600, "step": 20}],
+        }
+        for bad_overrides in (
+            {"schedule": "bogus"},
+            {"schedule": "fishtest", "lr": 0.1},
+            {"schedule": "legacy", "r_end": 0.005},
+            {"schedule": "fishtest", "r_end": 0.0},
+            {"schedule": "fishtest", "c_mult": 0.0},
+            {"schedule": "fishtest", "c_mult": -1.0},
+        ):
+            with self.subTest(bad_overrides=bad_overrides), self.assertRaises(ValueError):
+                self.store.create_spsa_job({**base_spec, **bad_overrides})
+
+        # Default schedule is 'fishtest' with c_k = step * c_mult * (N / k)^gamma_exp and 0.45*(hi-lo) cap.
+        N = 1000
+        job_resp = self.store.create_spsa_job(
+            {
+                "name": "fishtest-math-check",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "openings": str(stc_book),
+                "pairs_per_batch": 2,
+                "total_batches": N,
+                "c_mult": 1.5,
+                "r_end": 0.004,
+                "A": 100.0,
+                "gamma_exp": 0.101,
+                "alpha_exp": 0.602,
+                "params": [
+                    {"name": "PolicyLmrBias", "initial": 400, "min": 0, "max": 600, "step": 20},
+                    {"name": "NarrowKnob", "initial": 5, "min": 0, "max": 10, "step": 4},
+                ],
+            }
+        )
+        jid = job_resp["job_id"]
+        row = self.store.conn.execute("SELECT config_json, summary_json FROM jobs WHERE job_id=?", (jid,)).fetchone()
+        cfg = json.loads(row["config_json"])
+        summary = json.loads(row["summary_json"])
+        self.assertEqual(cfg["schedule"], "fishtest")
+        self.assertEqual(cfg["c_mult"], 1.5)
+        self.assertEqual(cfg["r_end"], 0.004)
+        self.assertNotIn("lr", cfg)
+
+        # At k=1, ck_scale == N^gamma_exp (~2.009) -> PolicyLmrBias c_i = 20 * 1.5 * 2.009 ≈ 60.3 (NOT 20!).
+        p_start = self.store._build_spsa_task_payload(cfg, summary, task_idx=0, lease_epoch=1)
+        expected_ck_1 = float(N) ** 0.101
+        self.assertAlmostEqual(p_start["ck_scale"], round(expected_ck_1, 6), places=5)
+        span_bias_start = abs(p_start["plus_opts"]["PolicyLmrBias"] - p_start["minus_opts"]["PolicyLmrBias"])
+        self.assertAlmostEqual(span_bias_start, round(2.0 * 20.0 * 1.5 * expected_ck_1), delta=2)
+        # NarrowKnob range=10 -> capped at 0.45*10 = 4.5 around 5 (stays strictly inside [0, 10] without pinning both ends).
+        self.assertLessEqual(abs(p_start["plus_opts"]["NarrowKnob"] - 5), 5)
+        self.assertNotEqual(p_start["plus_opts"]["NarrowKnob"], p_start["minus_opts"]["NarrowKnob"])
+
+        # At k=N (updates_done = N - 1), ck_scale == 1.0 -> c_i == step * c_mult == 30.
+        summary_end = {**summary, "updates_done": N - 1}
+        p_end = self.store._build_spsa_task_payload(cfg, summary_end, task_idx=N - 1, lease_epoch=1)
+        self.assertAlmostEqual(p_end["ck_scale"], 1.0, places=6)
+        span_bias_end = abs(p_end["plus_opts"]["PolicyLmrBias"] - p_end["minus_opts"]["PolicyLmrBias"])
+        self.assertEqual(span_bias_end, 60)
+        self.store.cancel_job(jid)
+
+        # Verify exact Fishtest update step + param_stats SNR (strong signal vs pure zero-gradient noise).
+        snr_resp = self.store.create_spsa_job(
+            {
+                "name": "fishtest-snr-e2e",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "openings": str(stc_book),
+                "pairs_per_batch": 2,
+                "total_batches": 40,
+                "r_end": 0.01,
+                "A": 4.0,
+                "tail_frac": 0.25,
+                "params": [
+                    {"name": "StrongSignal", "initial": 100, "min": 0, "max": 300, "step": 10},
+                    {"name": "ZeroNoise", "initial": 100, "min": 0, "max": 300, "step": 10},
+                ],
+            }
+        )
+        sjid = snr_resp["job_id"]
+        dummy_sha = "a" * 64
+        for step_idx in range(40):
+            cl = self.store.claim_tasks(
+                "w-fishtest",
+                max_tasks=1,
+                max_threads=1,
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+                only_job_id=sjid,
+            )
+            t = cl["tasks"][0]
+            delta_s = float(t["spsa_payload"]["delta"]["StrongSignal"])
+            # StrongSignal has a genuine positive gradient with realistic game variance; ZeroNoise is orthogonal.
+            if step_idx % 4 == 0:
+                wins, draws, losses = (4, 0, 0) if delta_s > 0 else (0, 0, 4)
+            elif step_idx % 4 == 3:
+                wins, draws, losses = (2, 1, 1) if delta_s > 0 else (1, 1, 2)
+            else:
+                wins, draws, losses = (3, 0, 1) if delta_s > 0 else (1, 0, 3)
+            self.store.submit_results(
+                "w-fishtest",
+                sjid,
+                [
+                    {
+                        "task_idx": t["task_idx"],
+                        "lease_epoch": t["lease_epoch"],
+                        "pair_idx": t["pair_idx"],
+                        "matchup_id": 0,
+                        "opening_id": t["opening_id"],
+                        "rule": "freestyle",
+                        "spsa_pairs": 2,
+                        "wins": wins,
+                        "draws": draws,
+                        "losses": losses,
+                        "forfeit": None,
+                        "base_sha256": dummy_sha,
+                        "cand_sha256": dummy_sha,
+                        "base_source": f"git:{COMMIT_A}",
+                        "cand_source": f"git:{COMMIT_A}",
+                        "base_nnue_mode": "classical",
+                        "cand_nnue_mode": "classical",
+                    }
+                ],
+            )
+        det = mc.http_json(self.url, f"/api/jobs/{sjid}")
+        self.assertEqual(det["status"], "COMPLETED")
+        pstats = det["spsa"]["param_stats"]
+        self.assertGreater(det["spsa"]["avg_tail_int"]["StrongSignal"], 105)
+        self.assertTrue(pstats["StrongSignal"]["significant"])
+        self.assertGreater(pstats["StrongSignal"]["t_stat"], 3.0)
+        self.assertGreater(pstats["StrongSignal"]["elo_signal"], 100.0)
+        self.assertGreater(pstats["StrongSignal"]["drift_z"], 2.0)
+        self.assertIn("p.strongSignal =", det["spsa"]["cpp_snippet"])
+        self.assertIn("t=", det["spsa"]["cpp_snippet"])
+
+        # Backward compatibility: historic SQLite job without `schedule` in config_json uses legacy math cleanly.
+        leg_resp = self.store.create_spsa_job(
+            {
+                "name": "legacy-compat",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "openings": str(stc_book),
+                "pairs_per_batch": 1,
+                "total_batches": 100,
+                "lr": 0.15,
+                "params": [{"name": "PolicyLmrBias", "initial": 400, "min": 0, "max": 600, "step": 20}],
+            }
+        )
+        ljid = leg_resp["job_id"]
+        lcfg = json.loads(self.store.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (ljid,)).fetchone()["config_json"])
+        self.assertEqual(lcfg["schedule"], "legacy")
+        self.assertEqual(lcfg["lr"], 0.15)
+        self.store.cancel_job(ljid)
+
+    def test_worker_shutdown_suppresses_spurious_fault_on_running_job(self) -> None:
+        """Graceful SIGTERM/_stop_event interruption releases in-flight tasks cleanly instead of marking a running job INVALID."""
+        stc_book = write_tiny_openings(self.tmp_path / "stc_sigterm.json", 10)
+        job_resp = self.store.create_spsa_job(
+            {
+                "name": "sigterm-spsa-resilience",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(stc_book),
+                "pairs_per_batch": 1,
+                "total_batches": 4,
+                "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 300, "max": 600, "step": 20}],
+            }
+        )
+        jid = job_resp["job_id"]
+        dummy_bin = self.tmp_path / "dummy_sigterm_bin"
+        dummy_bin.write_bytes(b"sigterm-bin")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+
+        w_args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--name", "sigterm-worker", "--worker-id", "w-sigterm",
+            "--work-dir", str(self.tmp_path / "w_sigterm_work"),
+            "--nnue", "<internal>",
+            "--max-threads", "1", "--slots", "1", "--poll", "0.02",
+            "--idle-exit-seconds", "0.1",
+        ])
+        worker = mc.ClusterWorker(w_args)
+        worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+
+        def simulate_sigterm_interrupt(**kwargs: Any) -> dict[str, Any]:
+            # Simulate systemd SIGTERM hitting worker + child engine simultaneously.
+            worker._stop_event.set()
+            raise RuntimeError("engine terminated with code -15: []")
+
+        orig_play = mt.play_opening_pair
+        mt.play_opening_pair = simulate_sigterm_interrupt  # type: ignore[assignment]
+        try:
+            worker.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        # Job MUST NOT be marked INVALID; interrupted task must be released back to pending!
+        det = mc.http_json(self.url, f"/api/jobs/{jid}")
+        self.assertNotEqual(det["status"], "INVALID")
+        self.assertIsNone(det["fault_reason"])
+        pending_cnt = self.store.conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE job_id=? AND state='pending'", (jid,)
+        ).fetchone()[0]
+        self.assertEqual(pending_cnt, 4)
+        self.store.cancel_job(jid)
+
 
 if __name__ == "__main__":
     unittest.main()

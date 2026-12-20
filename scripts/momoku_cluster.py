@@ -78,6 +78,7 @@ COORDINATOR_CAPABILITIES = (
     "pipelines",
     "only_job_id",
     "win_adjudication",
+    "spsa_fishtest",
 )
 WORKER_CAPABILITIES = (
     "draw_grace",
@@ -1024,7 +1025,12 @@ def validate_spsa_openings_not_held_out(
         mt.check_disjoint_openings(raw_openings, held_out)
 
 
-def build_spsa_cpp_snippet(rule: str, param_defs: list[dict[str, Any]], avg_int: dict[str, int]) -> str:
+def build_spsa_cpp_snippet(
+    rule: str,
+    param_defs: list[dict[str, Any]],
+    avg_int: dict[str, int],
+    param_stats: dict[str, dict[str, Any]] | None = None,
+) -> str:
     fn_hint = {
         "freestyle": "SearchParams defaults (src/search_params.h)",
         "standard": "makeStandardDefaultSearchParams() (src/search_params.h)",
@@ -1041,7 +1047,14 @@ def build_spsa_cpp_snippet(rule: str, param_defs: list[dict[str, Any]], avg_int:
         if default_field == name:
             default_field = name[0].lower() + name[1:]
         field = p.get("field") or default_field
-        lines.append(f"p.{field} = {cur_i}; // was {init_i}")
+        st = param_stats.get(name) if isinstance(param_stats, dict) else None
+        if isinstance(st, dict):
+            t_v = float(st.get("t_stat", 0.0))
+            z_v = float(st.get("drift_z", 0.0))
+            tag = "" if st.get("significant") else " [low-SNR]"
+            lines.append(f"p.{field} = {cur_i}; // was {init_i} (t={t_v:+.2f}, z={z_v:+.2f}sigma){tag}")
+        else:
+            lines.append(f"p.{field} = {cur_i}; // was {init_i}")
     if len(lines) == 1:
         lines.append("// (all parameters remained at initial defaults)")
     return "\n".join(lines)
@@ -3063,9 +3076,36 @@ class ClusterStore:
             )
             total_pairs = total_batches * pairs_per_batch
 
-        lr = _require_finite_float(0.20 if spec.get("lr") is None else spec["lr"], "lr")
-        if lr <= 0.0:
-            raise ValueError(f"SPSA lr must be > 0, got {lr}")
+        raw_schedule = spec.get("schedule")
+        if raw_schedule is None:
+            # Preserve legacy behavior for callers sending explicit `lr` without `schedule`/`r_end`/`c_mult`.
+            if spec.get("lr") is not None and spec.get("r_end") is None and spec.get("c_mult") is None:
+                schedule = "legacy"
+            else:
+                schedule = "fishtest"
+        else:
+            schedule = str(raw_schedule).strip().lower()
+        if schedule not in ("fishtest", "legacy"):
+            raise ValueError(f"unsupported SPSA schedule {schedule!r}; expected 'fishtest' or 'legacy'")
+
+        c_mult = _require_finite_float(1.0 if spec.get("c_mult") is None else spec["c_mult"], "c_mult")
+        if c_mult <= 0.0:
+            raise ValueError(f"SPSA c_mult must be > 0, got {c_mult}")
+
+        if schedule == "fishtest":
+            if spec.get("lr") is not None:
+                raise ValueError("SPSA fishtest schedule uses r_end (not lr); pass r_end or schedule='legacy'")
+            r_end: float | None = _require_finite_float(0.005 if spec.get("r_end") is None else spec["r_end"], "r_end")
+            if r_end <= 0.0:
+                raise ValueError(f"SPSA r_end must be > 0, got {r_end}")
+            lr: float | None = None
+        else:
+            if spec.get("r_end") is not None:
+                raise ValueError("SPSA legacy schedule uses lr (not r_end); pass lr or schedule='fishtest'")
+            lr = _require_finite_float(0.20 if spec.get("lr") is None else spec["lr"], "lr")
+            if lr <= 0.0:
+                raise ValueError(f"SPSA lr must be > 0, got {lr}")
+            r_end = None
         alpha_exp = _require_finite_float(0.602 if spec.get("alpha_exp") is None else spec["alpha_exp"], "alpha_exp")
         gamma_exp = _require_finite_float(0.101 if spec.get("gamma_exp") is None else spec["gamma_exp"], "gamma_exp")
         if alpha_exp <= 0.0 or gamma_exp <= 0.0:
@@ -3174,7 +3214,10 @@ class ClusterStore:
             "pairs_per_batch": pairs_per_batch,
             "total_batches": total_batches,
             "total_pairs": total_pairs,
-            "lr": lr,
+            "schedule": schedule,
+            "c_mult": c_mult,
+            **({"r_end": r_end} if r_end is not None else {}),
+            **({"lr": lr} if lr is not None else {}),
             "alpha_exp": alpha_exp,
             "gamma_exp": gamma_exp,
             "A": a_const,
@@ -3207,6 +3250,10 @@ class ClusterStore:
             "avg_tail_count": 0,
             "avg_tail_int": dict(theta_int),
             "std_tail": {p["name"]: 0.0 for p in params},
+            "sig_sum": {p["name"]: 0.0 for p in params},
+            "sig_sq_sum": {p["name"]: 0.0 for p in params},
+            "noise_var_sum": {p["name"]: 0.0 for p in params},
+            "param_stats": {},
             "cpp_snippet": build_spsa_cpp_snippet(rule, params, theta_int),
         }
 
@@ -3256,8 +3303,15 @@ class ClusterStore:
         params = cfg["params"]
         theta = summary["theta"]
         k = int(summary.get("updates_done", 0)) + 1
+        total_batches = max(1, int(cfg.get("total_batches", 1)))
+        schedule = str(cfg.get("schedule") or "legacy").strip().lower()
+        c_mult = float(cfg.get("c_mult", 1.0))
         gamma_exp = float(cfg.get("gamma_exp", 0.101))
-        ck_scale = 1.0 / (float(k) ** gamma_exp)
+        if schedule == "fishtest":
+            k_eff = min(max(1, k), total_batches)
+            ck_scale = (float(total_batches) / float(k_eff)) ** gamma_exp
+        else:
+            ck_scale = 1.0 / (float(k) ** gamma_exp)
         rng = random.Random(f"{cfg.get('seed', 42)}:{task_idx}:{lease_epoch}")
         delta: dict[str, float] = {}
         plus_opts: dict[str, int] = {}
@@ -3266,9 +3320,14 @@ class ClusterStore:
             name = p["name"]
             d = rng.choice((-1.0, 1.0))
             delta[name] = d
-            c_i = max(1.0, float(p["step"]) * ck_scale)
             lo = float(p["min"])
             hi = float(p["max"])
+            raw_c = float(p["step"]) * c_mult * ck_scale
+            if schedule == "fishtest":
+                max_c = max(1.0, 0.45 * (hi - lo))
+                c_i = min(max_c, max(1.0, raw_c))
+            else:
+                c_i = max(1.0, raw_c)
             cur = float(theta[name])
             v_plus = int(round(min(max(cur + c_i * d, lo), hi)))
             v_minus = int(round(min(max(cur - c_i * d, lo), hi)))
@@ -4658,16 +4717,23 @@ class ClusterStore:
         theta: dict[str, float] = {p["name"]: float(summary["theta"][p["name"]]) for p in params}
         avg_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sum", {}).get(p["name"], 0.0)) for p in params}
         avg_sq_sum: dict[str, float] = {p["name"]: float(summary.get("avg_tail_sq_sum", {}).get(p["name"], 0.0)) for p in params}
+        sig_sum: dict[str, float] = {p["name"]: float(summary.get("sig_sum", {}).get(p["name"], 0.0)) for p in params}
+        sig_sq_sum: dict[str, float] = {p["name"]: float(summary.get("sig_sq_sum", {}).get(p["name"], 0.0)) for p in params}
+        noise_var_sum: dict[str, float] = {p["name"]: float(summary.get("noise_var_sum", {}).get(p["name"], 0.0)) for p in params}
         avg_cnt = int(summary.get("avg_tail_count", 0))
         updates_done = int(summary.get("updates_done", 0))
         pairs_done = int(summary.get("pairs_done", 0))
         tot_w = int(summary.get("total_wins", 0))
         tot_d = int(summary.get("total_draws", 0))
         tot_l = int(summary.get("total_losses", 0))
-        total_batches = int(cfg["total_batches"])
+        total_batches = max(1, int(cfg["total_batches"]))
         tail_start = int(cfg.get("tail_start_update", max(1, int(round(total_batches * 0.75)))))
+        schedule = str(cfg.get("schedule") or "legacy").strip().lower()
+        c_mult = float(cfg.get("c_mult", 1.0))
         lr = float(cfg.get("lr", 0.20))
+        r_end = float(cfg.get("r_end", 0.005))
         alpha_exp = float(cfg.get("alpha_exp", 0.602))
+        gamma_exp = float(cfg.get("gamma_exp", 0.101))
         a_const = float(cfg.get("A", max(10.0, 0.1 * total_batches)))
 
         for tidx, res in applied_items:
@@ -4681,7 +4747,8 @@ class ClusterStore:
             l = int(res["losses"])
             p_cnt = int(res["spsa_pairs"])
             tot_games = max(1, w + d + l)
-            diff = (w - l) / float(tot_games)
+            net_wins = float(w - l)
+            diff = net_wins / float(tot_games)
 
             updates_done += 1
             pairs_done += p_cnt
@@ -4689,14 +4756,38 @@ class ClusterStore:
             tot_d += d
             tot_l += l
 
-            ak_scale = ((a_const + 1.0) / (a_const + float(updates_done))) ** alpha_exp
-            for p in params:
-                name = p["name"]
-                d_i = float(delta.get(name, 1.0))
-                if d_i == 0.0:
-                    continue
-                step_size = lr * float(p["step"]) * ak_scale * diff / d_i
-                theta[name] = min(max(theta[name] + step_size, float(p["min"])), float(p["max"]))
+            if schedule == "fishtest":
+                ak_scale = ((a_const + float(total_batches)) / (a_const + float(updates_done))) ** alpha_exp
+                k_eff = min(max(1, updates_done), total_batches)
+                ck_denom = float(payload.get("ck_scale") or ((float(total_batches) / float(k_eff)) ** gamma_exp))
+                ck_denom = max(1e-6, ck_denom)
+                for p in params:
+                    name = p["name"]
+                    d_i = float(delta.get(name, 1.0))
+                    if d_i == 0.0:
+                        continue
+                    c_end_i = float(p["step"]) * c_mult
+                    gain_i = r_end * c_end_i * (ak_scale / ck_denom)
+                    step_size = gain_i * net_wins / d_i
+                    theta[name] = min(max(theta[name] + step_size, float(p["min"])), float(p["max"]))
+                    sig_val = diff * d_i
+                    sig_sum[name] += sig_val
+                    sig_sq_sum[name] += sig_val * sig_val
+                    noise_var_sum[name] += (gain_i * net_wins) ** 2
+            else:
+                ak_scale = ((a_const + 1.0) / (a_const + float(updates_done))) ** alpha_exp
+                for p in params:
+                    name = p["name"]
+                    d_i = float(delta.get(name, 1.0))
+                    if d_i == 0.0:
+                        continue
+                    gain_i = lr * float(p["step"]) * c_mult * ak_scale
+                    step_size = gain_i * diff / d_i
+                    theta[name] = min(max(theta[name] + step_size, float(p["min"])), float(p["max"]))
+                    sig_val = diff * d_i
+                    sig_sum[name] += sig_val
+                    sig_sq_sum[name] += sig_val * sig_val
+                    noise_var_sum[name] += (gain_i * diff) ** 2
 
             if updates_done >= tail_start:
                 avg_cnt += 1
@@ -4735,17 +4826,56 @@ class ClusterStore:
 
         theta_int = {p["name"]: int(round(theta[p["name"]])) for p in params}
         std_tail: dict[str, float] = {}
+        avg_mean: dict[str, float] = {}
         if avg_cnt > 0:
             avg_int = {}
             for p in params:
                 name = p["name"]
                 mean = avg_sum[name] / avg_cnt
                 var = max(0.0, avg_sq_sum[name] / avg_cnt - mean * mean)
+                avg_mean[name] = mean
                 avg_int[name] = int(round(mean))
                 std_tail[name] = round(math.sqrt(var), 2)
         else:
             avg_int = dict(theta_int)
+            avg_mean = {p["name"]: theta[p["name"]] for p in params}
             std_tail = {p["name"]: 0.0 for p in params}
+
+        param_stats: dict[str, dict[str, Any]] = {}
+        elo_per_diff = 800.0 / math.log(10.0)  # ≈ 347.44 Elo per unit of (W-L)/N around 50%
+        for p in params:
+            name = p["name"]
+            init_f = float(p["initial"])
+            init_i = int(round(init_f))
+            if updates_done >= 2:
+                mean_sig = sig_sum[name] / float(updates_done)
+                var_sig = max(0.0, (sig_sq_sum[name] - float(updates_done) * mean_sig * mean_sig) / float(updates_done - 1))
+                se_sig = math.sqrt(var_sig / float(updates_done))
+                if se_sig > 1e-12:
+                    t_stat = mean_sig / se_sig
+                elif abs(mean_sig) > 1e-12:
+                    t_stat = math.copysign(99.99, mean_sig)
+                else:
+                    t_stat = 0.0
+            elif updates_done == 1:
+                mean_sig = sig_sum[name]
+                se_sig = 0.0
+                t_stat = 0.0
+            else:
+                mean_sig = 0.0
+                se_sig = 0.0
+                t_stat = 0.0
+            rw_sigma = math.sqrt(max(0.0, noise_var_sum[name]))
+            drift_z = ((avg_mean[name] - init_f) / rw_sigma) if rw_sigma > 0.0 else 0.0
+            param_stats[name] = {
+                "delta": int(avg_int[name] - init_i),
+                "elo_signal": round(elo_per_diff * mean_sig, 2),
+                "elo_err95": round(1.96 * elo_per_diff * se_sig, 2),
+                "t_stat": round(t_stat, 2),
+                "rw_sigma": round(rw_sigma, 2),
+                "drift_z": round(drift_z, 2),
+                "significant": bool(abs(t_stat) >= 1.5 or abs(drift_z) >= 1.5),
+            }
 
         new_summary: dict[str, Any] = {
             **summary,
@@ -4763,7 +4893,11 @@ class ClusterStore:
             "avg_tail_count": avg_cnt,
             "avg_tail_int": avg_int,
             "std_tail": std_tail,
-            "cpp_snippet": build_spsa_cpp_snippet(cfg["rule"], params, avg_int),
+            "sig_sum": sig_sum,
+            "sig_sq_sum": sig_sq_sum,
+            "noise_var_sum": noise_var_sum,
+            "param_stats": param_stats,
+            "cpp_snippet": build_spsa_cpp_snippet(cfg["rule"], params, avg_int, param_stats),
         }
 
         if updates_done >= total_batches:
@@ -6554,6 +6688,9 @@ class ClusterWorker:
                     result_rec["anomaly_moves_b"] = list(g2["moves"])
             return result_rec
         except Exception as e:
+            with self._state_lock:
+                if self._stop_event.is_set() or jid in self._cancel_jobs:
+                    return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
             return {
@@ -6753,6 +6890,9 @@ class ClusterWorker:
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
         except Exception as e:
+            with self._state_lock:
+                if self._stop_event.is_set() or jid in self._cancel_jobs:
+                    return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
             return {
@@ -7878,7 +8018,11 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         follow_up = ltc_fu
 
     win_adj = mt.resolve_win_adjudication(args)
+    schedule = str(getattr(args, "schedule", "fishtest") or "fishtest").strip().lower()
+    c_mult = float(getattr(args, "c_mult", 1.0))
     extra_caps_list = ["async_spsa"]
+    if schedule == "fishtest" or c_mult != 1.0 or getattr(args, "r_end", None) is not None:
+        extra_caps_list.append("spsa_fishtest")
     if follow_up is not None:
         extra_caps_list.append("pipelines")
     if args.mode == "clock" and not args.no_tc_scaling:
@@ -7939,7 +8083,10 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "pairs_per_batch": args.pairs_per_batch,
         "total_batches": args.total_batches,
         "total_pairs": args.total_pairs,
-        "lr": args.lr,
+        "schedule": schedule,
+        "c_mult": c_mult,
+        **({"r_end": args.r_end} if getattr(args, "r_end", None) is not None else {}),
+        **({"lr": args.lr} if getattr(args, "lr", None) is not None else {}),
         "alpha_exp": args.alpha_exp,
         "gamma_exp": args.gamma_exp,
         "A": args.A,
@@ -8093,6 +8240,16 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         extra_caps: list[str] = []
         if kind == "spsa":
             extra_caps.append("async_spsa")
+            raw_sched = spec.get("schedule")
+            raw_cm = spec.get("c_mult")
+            eff_cm = 1.0 if raw_cm is None else _require_finite_float(raw_cm, f"manifest jobs[{idx}].c_mult")
+            eff_sched = (
+                "legacy"
+                if (raw_sched is None and spec.get("lr") is not None and spec.get("r_end") is None and raw_cm is None)
+                else str(raw_sched or "fishtest").strip().lower()
+            )
+            if eff_sched == "fishtest" or spec.get("r_end") is not None or eff_cm != 1.0:
+                extra_caps.append("spsa_fishtest")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
         eff_mode = str(spec.get("mode") or ("movetime" if kind == "spsa" else "clock")).strip().lower()
@@ -8489,7 +8646,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument("--pairs-per-batch", type=int, default=2, help="Opening pairs played per async SPSA micro-batch (default: 2)")
     p_spsa.add_argument("--total-batches", type=int, default=2000, help="Total async SPSA update micro-batches (default: 2000)")
     p_spsa.add_argument("--total-pairs", type=int, default=None, help="Alternative to --total-batches: total opening pairs")
-    p_spsa.add_argument("--lr", type=float, default=0.20, help="Base SPSA learning rate multiplier (default: 0.20)")
+    p_spsa.add_argument(
+        "--schedule",
+        choices=("fishtest", "legacy"),
+        default="fishtest",
+        help="SPSA perturbation/step schedule: 'fishtest' (c_end=step*c_mult at k=N, r_end on W-L; default) or 'legacy' (c_start=step, lr on diff)",
+    )
+    p_spsa.add_argument("--c-mult", type=float, default=1.0, help="Multiplier applied to each parameter's step/c_end (default: 1.0)")
+    p_spsa.add_argument("--r-end", type=float, default=None, help="Fishtest SPSA r_end learning rate on net wins (W-L) (default: 0.005 in fishtest schedule)")
+    p_spsa.add_argument("--lr", type=float, default=None, help="Legacy SPSA learning rate multiplier on diff (legacy schedule only; default: 0.20)")
     p_spsa.add_argument("--alpha-exp", type=float, default=0.602, help="SPSA step-size decay exponent alpha (default: 0.602)")
     p_spsa.add_argument("--gamma-exp", type=float, default=0.101, help="SPSA perturbation decay exponent gamma (default: 0.101)")
     p_spsa.add_argument("--A", type=float, default=None, help="SPSA stability constant A (default: max(10, 0.1 * total_batches))")
