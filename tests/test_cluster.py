@@ -6476,14 +6476,16 @@ const runCase = async (job, moves) => {
         self.assertEqual(len(g_ord), 7)
         self.assertNotIn("PolicySelfWeight", {p["name"] for p in g_ord})
         self.assertNotIn("NNUEPolicyMinDepth", {p["name"] for p in g_ord})
-        g_time = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="time")
+        g_time = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="time", mode="clock")
         self.assertEqual(len(g_time), 4)
         self.assertNotIn("MoveOverhead", {p["name"] for p in g_time})
 
-        # Legacy --category all automatically excludes fixed and classical-only params under NNUE.
-        cat_all = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False)
-        cat_all_names = {p["name"] for p in cat_all}
-        self.assertEqual(len(cat_all_names), 36)
+        # Legacy --category all excludes fixed, classical-only (under NNUE), and clock-only (under movetime/nodes).
+        cat_all_clock = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False, mode="clock")
+        self.assertEqual(len(cat_all_clock), 36)
+        cat_all_mt = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False, mode="movetime")
+        cat_all_names = {p["name"] for p in cat_all_mt}
+        self.assertEqual(len(cat_all_names), 32)
         for excluded in (
             "MoveOverhead",
             "NNUEPruning",
@@ -6493,21 +6495,45 @@ const runCase = async (job, moves) => {
             "NNUEPolicyMinDepth",
             "PolicySelfWeight",
             "PolicyOppWeight",
+            "TimeMovesToGo",
+            "TimeOptimumPct",
+            "TimeMaximumPct",
+            "TimeIterStopPct",
         ):
             self.assertNotIn(excluded, cat_all_names)
 
-        # Explicit fixed / wrong-mode selections fail fast; manual --param-spec remains an explicit escape hatch.
+        # Explicit fixed / wrong-mode / non-clock / NNUEPolicyWeight=0 selections fail fast.
         for bad_kwargs in (
             {"params_csv": "MoveOverhead"},
             {"params_csv": "NNUEPruning"},
             {"params_csv": "PolicySelfWeight", "no_nnue": False},
+            {"params_csv": "TimeMovesToGo", "mode": "movetime"},
             {"group": "fixed"},
+            {"group": "time", "mode": "movetime"},
+            {"group": "time", "mode": "nodes"},
+            {"category": "time", "mode": "movetime"},
             {"group": "classical", "no_nnue": False},
             {"group": "policy_lmr", "no_nnue": True},
+            {"group": "policy_lmr", "base_opts": {"NNUEPolicyWeight": 0}},
             {"group": "policy_lmr", "category": "pruning"},
         ):
             with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
                 mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", **bad_kwargs)
+
+        # Legacy 7-field search_params.h keeps --category working but rejects --group cleanly (P2-01).
+        legacy_repo = self.tmp_path / "legacy_repo"
+        (legacy_repo / "src").mkdir(parents=True, exist_ok=True)
+        (legacy_repo / "src" / "search_params.h").write_text(
+            'inline constexpr std::array<TuneParamDesc, 2> TUNE_PARAM_DESCS{{\n'
+            '  {"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},\n'
+            '  {"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time"},\n'
+            '}};\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(len(mc._resolve_spsa_cli_params(legacy_repo, "freestyle", category="time", mode="clock")), 2)
+        with self.assertRaises(ValueError) as leg_ctx:
+            mc._resolve_spsa_cli_params(legacy_repo, "freestyle", group="time", mode="clock")
+        self.assertIn("tuneGroup/tuneScope", str(leg_ctx.exception))
 
         # Classical-only group works when --no-nnue is enabled.
         g_cls = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="classical", no_nnue=True)

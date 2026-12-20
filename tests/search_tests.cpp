@@ -1310,19 +1310,23 @@ void test_search_params_metadata_and_rule_isolation() {
 	check(groupCounts["scale"] == 1, "scale group must hold NNUEValueScale");
 	check(groupCounts["classical"] == 2, "classical group must hold PolicySelfWeight and PolicyOppWeight");
 	check(groupCounts["fixed"] == 6, "fixed group must hold 6 non-tunable control/collinear/OS params");
-	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["nnue"] == 8 &&
-			  scopeCounts["shared"] == 28,
-		  "tuneScope breakdown must be 6 fixed + 2 classical + 8 nnue + 28 shared");
+	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 4 &&
+			  scopeCounts["nnue"] == 8 && scopeCounts["shared"] == 24,
+		  "tuneScope breakdown must be 6 fixed + 2 classical + 4 clock + 8 nnue + 24 shared");
 
 	const auto* overhead = findTuneParam("MoveOverhead");
 	const auto* nnuePrune = findTuneParam("NNUEPruning");
 	const auto* selfW = findTuneParam("PolicySelfWeight");
+	const auto* timeMoves = findTuneParam("TimeMovesToGo");
 	const auto* pruneSlope = findTuneParam("PolicyPruneSlope");
 	check(overhead != nullptr && std::string_view(overhead->tuneScope) == "fixed", "MoveOverhead must be tagged fixed");
 	check(nnuePrune != nullptr && std::string_view(nnuePrune->tuneScope) == "fixed",
 		  "NNUEPruning must be tagged fixed");
 	check(selfW != nullptr && std::string_view(selfW->tuneScope) == "classical",
 		  "PolicySelfWeight must be tagged classical");
+	check(timeMoves != nullptr && std::string_view(timeMoves->tuneGroup) == "time" &&
+			  std::string_view(timeMoves->tuneScope) == "clock",
+		  "TimeMovesToGo must belong to clock-scoped time group");
 	check(pruneSlope != nullptr && std::string_view(pruneSlope->tuneGroup) == "policy_lmr" &&
 			  std::string_view(pruneSlope->tuneScope) == "nnue",
 		  "PolicyPruneSlope must belong to nnue-scoped policy_lmr group");

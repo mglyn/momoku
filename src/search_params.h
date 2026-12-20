@@ -88,9 +88,11 @@ struct SearchParams {
 //     - "classical"       (2): Classical-only policy weights (inactive under NNUE)
 //     - "fixed"           (6): Mode switches, collinear multipliers, safety/OS margins (never SPSA)
 //   tuneScope: runtime & SPSA eligibility:
-//     - "shared":    active in both NNUE and classical search
+//     - "shared":    active in both NNUE and classical search (any search budget mode)
 //     - "nnue":      active only when NNUE is enabled
-//     - "classical": active only when NNUE is disabled
+//     - "classical": primary classical policy weights (under NNUE used only in qsearch P_VCF or when
+//                    NNUEPolicyWeight=0; excluded from default NNUE SPSA to avoid noisy/near-dead dims)
+//     - "clock":     active only in real-clock mode (`--mode clock`; ignored in nodes/movetime modes)
 //     - "fixed":     excluded from automated SPSA selection (manual --param-spec override only)
 struct TuneParamDesc {
 	const char* name;
@@ -137,7 +139,7 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	{"AspirationDeltaDiv", 40483, 4000, 200000, 4000, &SearchParams::aspirationDeltaDiv, "aspiration", "aspiration",
 	 "shared"},
 
-	// Classical-only policy weights (dead under NNUE)
+	// Primary classical policy weights (under NNUE used only in qsearch P_VCF or when NNUEPolicyWeight=0)
 	{"PolicySelfWeight", 83, 0, 400, 10, &SearchParams::policySelfWeight, "ordering", "classical", "classical"},
 	{"PolicyOppWeight", 101, 0, 400, 10, &SearchParams::policyOppWeight, "ordering", "classical", "classical"},
 
@@ -159,12 +161,12 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning", "policy_lmr", "nnue"},
 
-	// Clock time management (MoveOverhead is fixed; tune time cluster independently at target TC)
+	// Clock time management (MoveOverhead is fixed; time cluster is clock-only and must be tuned in --mode clock)
 	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time", "fixed", "fixed"},
-	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time", "time", "shared"},
-	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "shared"},
-	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "shared"},
-	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "shared"},
+	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time", "time", "clock"},
+	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "clock"},
+	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "clock"},
+	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "clock"},
 }};
 
 template <typename Fn> inline void forEachTuneParam(Fn&& fn) {
@@ -210,6 +212,8 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	p.aspirationMinDepth = 5;
 	p.aspirationDeltaBase = 9;
 	p.aspirationDeltaDiv = 39166;
+	p.policySelfWeight = 83;
+	p.policyOppWeight = 101;
 	p.historyThreatDiv = 159;
 	p.historyQuietDiv = 253;
 	p.counterMoveBonus = 32;
@@ -254,6 +258,8 @@ constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	p.aspirationMinDepth = 5;
 	p.aspirationDeltaBase = 9;
 	p.aspirationDeltaDiv = 40483;
+	p.policySelfWeight = 83;
+	p.policyOppWeight = 101;
 	p.historyThreatDiv = 161;
 	p.historyQuietDiv = 266;
 	p.counterMoveBonus = 29;
@@ -326,12 +332,15 @@ static_assert(
 			const std::string_view scope(d.tuneScope);
 			if (name.empty() || cat.empty() || grp.empty() || d.step < 1 || d.minValue > d.maxValue)
 				return false;
-			const bool validScope = (scope == "shared" || scope == "nnue" || scope == "classical" || scope == "fixed");
+			const bool validScope =
+				(scope == "shared" || scope == "nnue" || scope == "classical" || scope == "clock" || scope == "fixed");
 			if (!validScope)
 				return false;
 			if ((grp == "fixed") != (scope == "fixed"))
 				return false;
 			if ((grp == "classical") != (scope == "classical"))
+				return false;
+			if ((grp == "time") != (scope == "clock"))
 				return false;
 			for (size_t j = i + 1; j < TUNE_PARAM_DESCS.size(); ++j) {
 				if (name == TUNE_PARAM_DESCS[j].name)
