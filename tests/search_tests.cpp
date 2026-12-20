@@ -1492,6 +1492,46 @@ void test_useless_defend_lmr_contracts() {
 		  "Square::NONE lastOppMove must not add useless-defend LMR");
 }
 
+void test_near_b4_ttmove_extension_contracts() {
+	const Square prevUs(7, 7);
+	const Square nearSq(7, 11); // Chebyshev distance == 4 (boundary: must extend)
+	const Square farSq(7, 12);	// Chebyshev distance == 5 (> 4: must not extend)
+	const Square diagNear(11, 11);
+	const Square diagFar(12, 12);
+
+	// Distance boundary: <= 4 triggers +1 half-ply on T4+ ttMove threats, > 4 returns 0.
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, T4, prevUs, nearSq) == 1,
+		  "distance == 4 near-B4 ttMove must add +1 half-ply");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, T4H3, prevUs, diagNear) == 1,
+		  "diagonal distance == 4 T4H3 ttMove must add +1 half-ply");
+	check(near_b4_ttmove_extension(true, false, 0, true, 15, 8, true, TH4, prevUs, nearSq) == 1,
+		  "ply == rootDepth*2 - 1 boundary must still extend");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, T4, prevUs, farSq) == 0,
+		  "distance == 5 must not extend near-B4 ttMove");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, T4, prevUs, diagFar) == 0,
+		  "diagonal distance == 5 must not extend near-B4 ttMove");
+
+	// Threat threshold & guard boundaries.
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, TH3, prevUs, nearSq) == 0,
+		  "sub-T4 threat (TH3) must not extend");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, TDH3, prevUs, nearSq) == 0,
+		  "sub-T4 threat (TDH3) must not extend");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, false, T4, prevUs, nearSq) == 0,
+		  "isThreat=false must disable near-B4 ttMove extension");
+	check(near_b4_ttmove_extension(false, false, 0, true, 6, 8, true, T4, prevUs, nearSq) == 0,
+		  "useNnue=false must keep classical search unchanged");
+	check(near_b4_ttmove_extension(true, true, 0, true, 6, 8, true, T4, prevUs, nearSq) == 0,
+		  "rootNode=true must not extend");
+	check(near_b4_ttmove_extension(true, false, 1, true, 6, 8, true, T4, prevUs, nearSq) == 0,
+		  "opT5 > 0 must not extend");
+	check(near_b4_ttmove_extension(true, false, 0, false, 6, 8, true, T4, prevUs, nearSq) == 0,
+		  "non-ttMove must not extend");
+	check(near_b4_ttmove_extension(true, false, 0, true, 16, 8, true, T4, prevUs, nearSq) == 0,
+		  "ply >= rootDepth*2 must cap extension");
+	check(near_b4_ttmove_extension(true, false, 0, true, 6, 8, true, T4, Square::NONE, nearSq) == 0,
+		  "Square::NONE prevUsMove must not extend");
+}
+
 void test_policy_lmr_contracts() {
 	// Pin explicit Policy LMR fixture parameters for exact anchor-point arithmetic checks.
 	SearchParams params;
@@ -3530,6 +3570,7 @@ int main(int argc, char** argv) {
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("policy_pruning_contracts", test_policy_pruning_contracts);
 		run_test("useless_defend_lmr_contracts", test_useless_defend_lmr_contracts);
+		run_test("near_b4_ttmove_extension_contracts", test_near_b4_ttmove_extension_contracts);
 		run_test("rfp_margin_contracts", test_rfp_margin_contracts);
 		run_test("lmr_research_depth_contracts", test_lmr_research_depth_contracts);
 		run_test("continuation_history_ordering", test_continuation_history_ordering);
