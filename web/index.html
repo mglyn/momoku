@@ -48,7 +48,7 @@
     <button id="btn-share" class="icon-btn" type="button" title="复制局面链接" aria-label="分享局面">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
     </button>
-    <button id="btn-open-lab" class="icon-btn icon-btn-lab" type="button" title="高级玩法：自定义搜索参数实验室" aria-label="高级玩法搜索参数">
+    <button id="btn-open-lab" class="icon-btn icon-btn-lab hidden" type="button" title="高级玩法：自定义搜索参数实验室" aria-label="高级玩法搜索参数">
       <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2.2" fill="currentColor"/></svg>
       <span id="lab-nav-badge" class="icon-badge hidden" aria-hidden="true">0</span>
     </button>
@@ -389,8 +389,8 @@
       </div>
     </div>
 
-    <!-- Quick Entry: Advanced Search Parameters Lab -->
-    <button id="btn-settings-open-lab" class="lab-entry-card" type="button">
+    <!-- Quick Entry: Advanced Search Parameters Lab (unlocked after NNUE weight loads) -->
+    <button id="btn-settings-open-lab" class="lab-entry-card hidden" type="button">
       <div class="lab-entry-left">
         <span class="lab-entry-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2.2" fill="currentColor"/></svg>
@@ -467,7 +467,6 @@
       <h2>高级玩法 · 搜索实验室</h2>
       <div class="lab-head-meta">
         <span id="lab-rule-pill" class="lab-meta-pill">无禁手</span>
-        <span id="lab-nnue-pill" class="lab-meta-pill">经典评估</span>
         <span id="lab-mod-pill" class="lab-meta-pill lab-meta-pill-mod">全部默认</span>
       </div>
     </div>
