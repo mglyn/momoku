@@ -48,6 +48,10 @@
     <button id="btn-share" class="icon-btn" type="button" title="复制局面链接" aria-label="分享局面">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
     </button>
+    <button id="btn-open-lab" class="icon-btn icon-btn-lab" type="button" title="高级玩法：自定义搜索参数实验室" aria-label="高级玩法搜索参数">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2.2" fill="currentColor"/></svg>
+      <span id="lab-nav-badge" class="icon-badge hidden" aria-hidden="true">0</span>
+    </button>
     <button id="btn-open-settings" class="icon-btn" type="button" title="引擎设置与棋谱工具" aria-label="设置">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
@@ -77,6 +81,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <button id="btn-swap1-chip" class="swap1-chip hidden" type="button" title="已开启 Swap1 一手交换规则 · 点击打开设置">Swap1</button>
+          <button id="btn-lab-chip" class="lab-chip hidden" type="button" title="已自定义引擎搜索参数 · 点击打开搜索实验室">调参 0</button>
           <span id="ai-thinking-chip" class="thinking-chip hidden" role="status" aria-live="polite">
             <i class="thinking-dot" aria-hidden="true"></i>
             <span id="ai-thinking-text">AI 思考中…</span>
@@ -384,6 +389,23 @@
       </div>
     </div>
 
+    <!-- Quick Entry: Advanced Search Parameters Lab -->
+    <button id="btn-settings-open-lab" class="lab-entry-card" type="button">
+      <div class="lab-entry-left">
+        <span class="lab-entry-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="11" cy="18" r="2.2" fill="currentColor"/></svg>
+        </span>
+        <div class="lab-entry-text">
+          <span class="lab-entry-title">高级玩法 · 搜索参数实验室</span>
+          <span class="lab-entry-sub">自定义全部 44 项裁剪、LMR 与排序参数（附原理与影响说明）</span>
+        </div>
+      </div>
+      <div class="lab-entry-right">
+        <span id="settings-lab-count" class="lab-entry-badge">默认</span>
+        <span class="lab-entry-arrow" aria-hidden="true">›</span>
+      </div>
+    </button>
+
     <!-- Group 2: NNUE Weights -->
     <div class="sheet-group">
       <div id="weight-group-title" class="group-title">Mix9SVQ NNUE 权重</div>
@@ -437,7 +459,66 @@
   </div>
 </aside>
 
+<!-- LEVEL 3B: Advanced Search Parameters Lab Sheet / Drawer -->
+<aside id="lab-sheet" class="sheet lab-sheet hidden" role="dialog" aria-modal="true" aria-label="高级玩法 · 搜索参数实验室">
+  <div class="sheet-handle" aria-hidden="true"></div>
+  <div class="sheet-head lab-head">
+    <div class="lab-head-title">
+      <h2>高级玩法 · 搜索实验室</h2>
+      <div class="lab-head-meta">
+        <span id="lab-rule-pill" class="lab-meta-pill">无禁手</span>
+        <span id="lab-nnue-pill" class="lab-meta-pill">经典评估</span>
+        <span id="lab-mod-pill" class="lab-meta-pill lab-meta-pill-mod">全部默认</span>
+      </div>
+    </div>
+    <button id="btn-close-lab" class="icon-btn" type="button" aria-label="关闭搜索实验室">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+
+  <div class="lab-toolbar">
+    <div class="lab-presets-wrap">
+      <div class="lab-presets-label">一键玩法预设</div>
+      <div id="lab-presets" class="lab-presets" role="group" aria-label="一键玩法预设"></div>
+      <div id="lab-preset-desc" class="lab-preset-desc">当前采用对应规则的官方 SPSA 标定默认参数；拖动任意参数即可实时影响搜索树。</div>
+    </div>
+
+    <div class="lab-search-row">
+      <div class="lab-search-box">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="lab-search" type="search" placeholder="搜索参数名、中文名或关键词（如 LMR / 漏杀 / 深度）" autocomplete="off" spellcheck="false">
+      </div>
+      <button id="btn-lab-only-mod" class="ios-pill lab-filter-toggle" type="button" aria-pressed="false">仅看已改</button>
+    </div>
+
+    <div id="lab-group-tabs" class="lab-group-tabs" role="tablist" aria-label="参数分组"></div>
+  </div>
+
+  <div id="lab-body" class="sheet-body lab-body">
+    <div id="lab-group-banner" class="lab-group-banner"></div>
+    <div id="lab-param-list" class="lab-param-list"></div>
+  </div>
+
+  <div id="lab-import-panel" class="lab-import-panel hidden">
+    <textarea id="lab-import-text" class="mono" rows="3" placeholder='粘贴 JSON（如 {"NNUEPruning": 1, "PolicyLmrMax": 350}）或 UCI setoption 行'></textarea>
+    <div class="lab-import-actions">
+      <button id="btn-lab-import-apply" class="ios-pill pill-accent" type="button">应用导入配置</button>
+      <button id="btn-lab-import-cancel" class="ios-pill" type="button">取消</button>
+    </div>
+  </div>
+
+  <div class="lab-footer">
+    <div class="lab-footer-left">
+      <button id="btn-lab-copy-uci" class="ios-pill" type="button" title="复制已修改参数的 UCI setoption 命令">复制 UCI</button>
+      <button id="btn-lab-copy-json" class="ios-pill" type="button" title="复制当前规则的参数配置 JSON">导出 JSON</button>
+      <button id="btn-lab-toggle-import" class="ios-pill" type="button">导入…</button>
+    </div>
+    <button id="btn-lab-reset-all" class="ios-pill lab-reset-all-btn" type="button" disabled>全部恢复默认</button>
+  </div>
+</aside>
+
 <div id="toast" class="toast"></div>
+<script src="./search_params_meta.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

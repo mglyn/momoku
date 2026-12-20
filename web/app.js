@@ -805,7 +805,13 @@
       $("badge-wasm").innerHTML = `<span class="dot dot-info"></span><span>${esc(statusText)}</span>`;
     }
     createWorker(buildWorkerUrl(variant, isRetry ? workerBootRetryCount : 0));
-    worker.postMessage({ type: "init", variant, wasmBaseUrl: "./wasm", rule: state.rule });
+    worker.postMessage({
+      type: "init",
+      variant,
+      wasmBaseUrl: "./wasm",
+      rule: state.rule,
+      searchParams: getActiveSearchParamOverrides(state.rule),
+    });
 
     // Safari Private Browsing can occasionally stall a newly spawned Worker or nested pthread
     // behind its ephemeral Service Worker; watch both first-message and ready deadlines so the
@@ -1002,6 +1008,10 @@
           : "";
       syncHashControls(hashHint);
 
+      if (Array.isArray(msg.tuneParams)) {
+        mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
+      }
+
       // Sync only user options actually modified before WASM finished initializing so
       // tweaking MultiPV/Swap1 never re-sends Hash and clears startup fallback hints.
       const syncOpts = {};
@@ -1010,6 +1020,11 @@
       if (state.multiPV !== 4) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
       if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
+      const activeOverrides = getActiveSearchParamOverrides(state.rule);
+      if (needsInitialSearchParamSync(msg.tuneParams, activeOverrides, state.rule)) {
+        syncOpts.searchParams = activeOverrides;
+        syncOpts.replaceSearchParams = true;
+      }
       if (Object.keys(syncOpts).length > 0) {
         const nextSeq = ++state.seq;
         if (syncOpts.hash != null) state.hashSeq = nextSeq;
@@ -1019,6 +1034,8 @@
           options: syncOpts,
         });
       }
+      refreshLabBadgesAndHeader();
+      if (isLabSheetOpen()) renderLabContent();
 
       const e2eMs = workerBootStartedAtMs ? Math.round(performance.now() - workerBootStartedAtMs) : null;
       const timingText = msg.timings
@@ -1035,6 +1052,11 @@
     }
 
     if (msg.type === "optionsApplied") {
+      if (Array.isArray(msg.tuneParams)) {
+        mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
+        refreshLabBadgesAndHeader();
+        if (isLabSheetOpen()) renderLabContent();
+      }
       if (typeof msg.hash === "number" && msg.hash >= 0) {
         if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
         state.hash = msg.hash;
@@ -1085,6 +1107,8 @@
           ? `已加载有禁手双权重：<code class="mono">${esc(msg.blackName || "black")}</code> + <code class="mono">${esc(msg.whiteName || "white")}</code>（共 ${mb} MB，已缓存）`
           : `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
         showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
+        refreshLabBadgesAndHeader();
+        if (isLabSheetOpen()) renderLabContent();
         triggerEngineForPosition();
       } else {
         if (msg.unloaded) {
@@ -1128,6 +1152,8 @@
         ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
         : "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
       showToast("已切换为内置经典评估");
+      refreshLabBadgesAndHeader();
+      if (isLabSheetOpen()) renderLabContent();
       triggerEngineForPosition();
       return;
     }
@@ -2461,6 +2487,8 @@
     restoreNnueBadge();
     updateRuleControls();
     updateDiagRuntime();
+    refreshLabBadgesAndHeader();
+    if (isLabSheetOpen()) renderLabContent();
     syncUrlHash();
 
     const meta = getRuleMeta(normalized);
@@ -2471,7 +2499,16 @@
     if (state.engineReady) {
       clearTransientAnalysis();
       renderAll();
-      worker.postMessage({ type: "options", seq: ++state.seq, options: { rule: normalized } });
+      cancelPendingSearchParamSync();
+      worker.postMessage({
+        type: "options",
+        seq: ++state.seq,
+        options: {
+          rule: normalized,
+          searchParams: getActiveSearchParamOverrides(normalized),
+          replaceSearchParams: true,
+        },
+      });
       if (hadMoves) {
         worker.postMessage({ type: "newGame", seq: ++state.seq });
       }
@@ -3828,6 +3865,664 @@
     triggerEngineForPosition();
   }
 
+  /* ---------- Advanced Search Parameters Lab ---------- */
+  const SEARCH_PARAMS_STORAGE_KEY = "momoku-search-params-v1";
+  const SEARCH_META = window.MOMOKU_SEARCH_PARAMS_META || {
+    GROUPS: [],
+    SCOPES: {},
+    RULE_DEFAULTS: { freestyle: {}, standard: {}, renju: {} },
+    PARAMS: [],
+    PARAM_BY_NAME: Object.create(null),
+    PRESETS: [],
+  };
+
+  const searchParamOverridesByRule = {
+    freestyle: Object.create(null),
+    standard: Object.create(null),
+    renju: Object.create(null),
+  };
+  const liveRuleSchemas = {
+    freestyle: null,
+    standard: null,
+    renju: null,
+  };
+  const labUiState = {
+    activeGroup: "all",
+    searchQuery: "",
+    onlyModified: false,
+  };
+  let pendingParamSyncTimer = null;
+  let pendingParamPatch = null;
+  let pendingParamReplaceAll = false;
+
+  function getParamSpec(name, rule = state.rule) {
+    const r = normalizeRule(rule);
+    const meta = SEARCH_META.PARAM_BY_NAME[name] || null;
+    const live = liveRuleSchemas[r]?.[name] || null;
+    const ruleDefMap = SEARCH_META.RULE_DEFAULTS[r] || SEARCH_META.RULE_DEFAULTS.freestyle || {};
+    const fallbackDef = typeof ruleDefMap[name] === "number" ? ruleDefMap[name] : meta?.default;
+    const defVal = typeof live?.default === "number" ? Math.round(live.default) : Math.round(Number(fallbackDef ?? 0));
+    const minVal = typeof live?.min === "number" ? Math.round(live.min) : Math.round(Number(meta?.min ?? 0));
+    const maxVal = typeof live?.max === "number" ? Math.round(live.max) : Math.round(Number(meta?.max ?? 1000));
+    const stepVal = Math.max(1, typeof live?.step === "number" ? Math.round(live.step) : Math.round(Number(meta?.step ?? 1)));
+    const group = (live && typeof live.group === "string" && live.group) || meta?.group || "fixed";
+    const scope = (live && typeof live.scope === "string" && live.scope) || meta?.scope || "shared";
+    const category = (live && typeof live.category === "string" && live.category) || meta?.category || "pruning";
+    return {
+      name,
+      title: meta?.title || name,
+      summary: meta?.summary || "引擎 UCI 搜索调参项。",
+      up: meta?.up || "数值增大时请观察搜索深度、NPS 与候选招法变化。",
+      down: meta?.down || "数值减小时请观察搜索深度、NPS 与候选招法变化。",
+      unit: meta?.unit || "",
+      enumLabels: meta?.enumLabels || null,
+      default: defVal,
+      min: minVal,
+      max: maxVal,
+      step: stepVal,
+      category,
+      group,
+      scope,
+    };
+  }
+
+  function getAllParamSpecs(rule = state.rule) {
+    const r = normalizeRule(rule);
+    const seen = new Set();
+    const list = [];
+    for (const p of SEARCH_META.PARAMS) {
+      seen.add(p.name);
+      list.push(getParamSpec(p.name, r));
+    }
+    const liveMap = liveRuleSchemas[r];
+    if (liveMap) {
+      for (const name of Object.keys(liveMap)) {
+        if (!seen.has(name)) {
+          seen.add(name);
+          list.push(getParamSpec(name, r));
+        }
+      }
+    }
+    return list;
+  }
+
+  function clampParamValue(spec, rawVal) {
+    let val = Math.round(Number(rawVal));
+    if (!Number.isFinite(val)) return spec.default;
+    if (val < spec.min) val = spec.min;
+    if (val > spec.max) val = spec.max;
+    return val;
+  }
+
+  function getActiveSearchParamOverrides(rule = state.rule) {
+    const r = normalizeRule(rule);
+    const src = searchParamOverridesByRule[r] || {};
+    const out = {};
+    for (const [name, val] of Object.entries(src)) {
+      if (typeof val === "number" && Number.isFinite(val)) out[name] = val;
+    }
+    return out;
+  }
+
+  function getEffectiveParamValue(name, rule = state.rule) {
+    const r = normalizeRule(rule);
+    const ov = searchParamOverridesByRule[r];
+    if (ov && Object.prototype.hasOwnProperty.call(ov, name)) return ov[name];
+    return getParamSpec(name, r).default;
+  }
+
+  function getModifiedCount(rule = state.rule) {
+    const r = normalizeRule(rule);
+    return Object.keys(searchParamOverridesByRule[r] || {}).length;
+  }
+
+  function saveSearchParamOverridesToStorage() {
+    try {
+      const payload = {
+        freestyle: getActiveSearchParamOverrides("freestyle"),
+        standard: getActiveSearchParamOverrides("standard"),
+        renju: getActiveSearchParamOverrides("renju"),
+      };
+      const hasAny =
+        Object.keys(payload.freestyle).length > 0 ||
+        Object.keys(payload.standard).length > 0 ||
+        Object.keys(payload.renju).length > 0;
+      if (hasAny) {
+        localStorage.setItem(SEARCH_PARAMS_STORAGE_KEY, JSON.stringify(payload));
+      } else {
+        localStorage.removeItem(SEARCH_PARAMS_STORAGE_KEY);
+      }
+    } catch {}
+  }
+
+  function normalizeRuleOverrides(rule) {
+    const r = normalizeRule(rule);
+    const store = searchParamOverridesByRule[r];
+    if (!store) return;
+    for (const name of Object.keys(store)) {
+      if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+        delete store[name];
+        continue;
+      }
+      const spec = getParamSpec(name, r);
+      const clamped = clampParamValue(spec, store[name]);
+      if (clamped === spec.default) {
+        delete store[name];
+      } else {
+        store[name] = clamped;
+      }
+    }
+  }
+
+  function loadSearchParamOverridesFromStorage() {
+    try {
+      const raw = localStorage.getItem(SEARCH_PARAMS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return;
+      for (const r of ["freestyle", "standard", "renju"]) {
+        const bucket = parsed[r];
+        if (!bucket || typeof bucket !== "object") continue;
+        const target = Object.create(null);
+        for (const [name, rawVal] of Object.entries(bucket)) {
+          if (!SEARCH_META.PARAM_BY_NAME[name]) continue;
+          const spec = getParamSpec(name, r);
+          const clamped = clampParamValue(spec, rawVal);
+          if (clamped !== spec.default) target[name] = clamped;
+        }
+        searchParamOverridesByRule[r] = target;
+      }
+    } catch {}
+  }
+
+  function mergeEngineTuneParams(rule, tuneParams) {
+    if (!Array.isArray(tuneParams)) return;
+    const r = normalizeRule(rule);
+    const map = Object.create(null);
+    for (const item of tuneParams) {
+      if (!item || typeof item.name !== "string") continue;
+      map[item.name] = item;
+    }
+    liveRuleSchemas[r] = map;
+    normalizeRuleOverrides(r);
+    saveSearchParamOverridesToStorage();
+  }
+
+  function needsInitialSearchParamSync(engineParams, activeOverrides, rule) {
+    const r = normalizeRule(rule);
+    const keys = Object.keys(activeOverrides || {});
+    if (!Array.isArray(engineParams)) return keys.length > 0;
+    const engMap = Object.create(null);
+    for (const item of engineParams) {
+      if (item && typeof item.name === "string") engMap[item.name] = item;
+    }
+    for (const [name, item] of Object.entries(engMap)) {
+      const expected = Object.prototype.hasOwnProperty.call(activeOverrides, name)
+        ? activeOverrides[name]
+        : typeof item.default === "number"
+          ? Math.round(item.default)
+          : getParamSpec(name, r).default;
+      if (typeof item.value === "number" && Math.round(item.value) !== expected) return true;
+    }
+    for (const name of keys) {
+      if (!engMap[name]) continue;
+      if (typeof engMap[name].value !== "number" || Math.round(engMap[name].value) !== activeOverrides[name]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function cancelPendingSearchParamSync() {
+    if (pendingParamSyncTimer !== null) {
+      clearTimeout(pendingParamSyncTimer);
+      pendingParamSyncTimer = null;
+    }
+    pendingParamPatch = null;
+    pendingParamReplaceAll = false;
+  }
+
+  function flushSearchParamSync() {
+    if (pendingParamSyncTimer !== null) {
+      clearTimeout(pendingParamSyncTimer);
+      pendingParamSyncTimer = null;
+    }
+    if (!pendingParamPatch && !pendingParamReplaceAll) return;
+    const patch = pendingParamPatch || {};
+    const replaceAll = pendingParamReplaceAll;
+    pendingParamPatch = null;
+    pendingParamReplaceAll = false;
+    if (!state.engineReady || !worker) return;
+    worker.postMessage({
+      type: "options",
+      seq: ++state.seq,
+      options: {
+        searchParams: patch,
+        replaceSearchParams: replaceAll,
+      },
+    });
+    clearTransientAnalysis();
+    renderEvalBar();
+    renderPvTable();
+    renderBoard();
+    triggerEngineForPosition();
+  }
+
+  function scheduleSearchParamSync(patch, { replaceAll = false, immediate = false } = {}) {
+    if (replaceAll) {
+      pendingParamPatch = { ...(patch || {}) };
+      pendingParamReplaceAll = true;
+    } else {
+      if (!pendingParamPatch) pendingParamPatch = {};
+      Object.assign(pendingParamPatch, patch || {});
+    }
+    if (immediate) {
+      flushSearchParamSync();
+      return;
+    }
+    if (pendingParamSyncTimer !== null) clearTimeout(pendingParamSyncTimer);
+    pendingParamSyncTimer = setTimeout(flushSearchParamSync, 180);
+  }
+
+  function detectMatchingPresetId(rule = state.rule) {
+    const r = normalizeRule(rule);
+    const active = getActiveSearchParamOverrides(r);
+    const activeKeys = Object.keys(active);
+    for (const preset of SEARCH_META.PRESETS) {
+      const normalizedPreset = {};
+      for (const [k, v] of Object.entries(preset.overrides || {})) {
+        const spec = getParamSpec(k, r);
+        const clamped = clampParamValue(spec, v);
+        if (clamped !== spec.default) normalizedPreset[k] = clamped;
+      }
+      const pKeys = Object.keys(normalizedPreset);
+      if (pKeys.length !== activeKeys.length) continue;
+      if (pKeys.every((k) => active[k] === normalizedPreset[k])) return preset.id;
+    }
+    return null;
+  }
+
+  function isLabSheetOpen() {
+    const el = $("lab-sheet");
+    return Boolean(el && !el.classList.contains("hidden"));
+  }
+
+  function refreshLabBadgesAndHeader() {
+    const r = state.rule;
+    const count = getModifiedCount(r);
+    const navBadge = $("lab-nav-badge");
+    if (navBadge) {
+      navBadge.textContent = String(count);
+      navBadge.classList.toggle("hidden", count === 0);
+    }
+    const boardChip = $("btn-lab-chip");
+    if (boardChip) {
+      boardChip.textContent = `调参 ${count}`;
+      boardChip.classList.toggle("hidden", count === 0);
+    }
+    const settingsBadge = $("settings-lab-count");
+    if (settingsBadge) {
+      settingsBadge.textContent = count > 0 ? `已改 ${count} 项` : "默认";
+      settingsBadge.classList.toggle("modified", count > 0);
+    }
+    const rulePill = $("lab-rule-pill");
+    if (rulePill) rulePill.textContent = getRuleMeta(r).label;
+    const nnuePill = $("lab-nnue-pill");
+    if (nnuePill) nnuePill.textContent = state.nnueLoaded ? "NNUE 已加载" : "经典评估";
+    const modPill = $("lab-mod-pill");
+    if (modPill) {
+      const total = getAllParamSpecs(r).length;
+      modPill.textContent = count > 0 ? `已改 ${count} / ${total}` : "全部默认";
+      modPill.classList.toggle("active", count > 0);
+    }
+    const onlyModBtn = $("btn-lab-only-mod");
+    if (onlyModBtn) {
+      onlyModBtn.textContent = count > 0 ? `仅看已改 (${count})` : "仅看已改";
+      onlyModBtn.classList.toggle("on", labUiState.onlyModified);
+      onlyModBtn.setAttribute("aria-pressed", String(labUiState.onlyModified));
+    }
+    const resetAllBtn = $("btn-lab-reset-all");
+    if (resetAllBtn) resetAllBtn.disabled = count === 0;
+  }
+
+  function renderLabPresets() {
+    const wrap = $("lab-presets");
+    const descEl = $("lab-preset-desc");
+    if (!wrap) return;
+    const activePresetId = detectMatchingPresetId(state.rule);
+    wrap.innerHTML = SEARCH_META.PRESETS.map(
+      (p) =>
+        `<button type="button" class="lab-preset-btn${p.id === activePresetId ? " on" : ""}" data-preset="${esc(p.id)}" title="${esc(p.desc)}">` +
+        `<span>${esc(p.label)}</span><small>${esc(p.tag)}</small></button>`
+    ).join("");
+    if (descEl) {
+      const matched = SEARCH_META.PRESETS.find((p) => p.id === activePresetId);
+      if (matched) {
+        descEl.textContent = `${matched.label}：${matched.desc}`;
+      } else {
+        const count = getModifiedCount(state.rule);
+        descEl.textContent = `自定义实验组合：当前已修改 ${count} 项搜索参数（按规则独立保存，调整后实时生效）。`;
+      }
+    }
+  }
+
+  function renderLabGroupTabs() {
+    const tabsEl = $("lab-group-tabs");
+    if (!tabsEl) return;
+    const allSpecs = getAllParamSpecs(state.rule);
+    const overrides = searchParamOverridesByRule[state.rule] || {};
+    const totalMod = Object.keys(overrides).length;
+    const items = [
+      { id: "all", label: "全部", count: allSpecs.length, hasMod: totalMod > 0 },
+      ...SEARCH_META.GROUPS.map((g) => {
+        const groupSpecs = allSpecs.filter((s) => s.group === g.id);
+        const hasMod = groupSpecs.some((s) => Object.prototype.hasOwnProperty.call(overrides, s.name));
+        return { id: g.id, label: g.shortLabel || g.label, count: groupSpecs.length, hasMod };
+      }).filter((g) => g.count > 0),
+    ];
+    tabsEl.innerHTML = items
+      .map(
+        (t) =>
+          `<button type="button" role="tab" aria-selected="${t.id === labUiState.activeGroup ? "true" : "false"}" class="lab-group-tab${t.id === labUiState.activeGroup ? " on" : ""}" data-group="${esc(t.id)}">` +
+          `${t.hasMod ? '<i class="tab-dot" aria-hidden="true"></i>' : ""}` +
+          `<span>${esc(t.label)}</span><span class="tab-count">${t.count}</span></button>`
+      )
+      .join("");
+  }
+
+  function getParamContextNote(spec) {
+    if (spec.scope === "nnue" && !state.nnueLoaded) {
+      return "当前尚未加载 NNUE 权重，此参数将在加载 Mix9SVQ 权重后生效。";
+    }
+    if (spec.scope === "classical" && state.nnueLoaded) {
+      return "当前已加载 NNUE：此参数仅在静态搜索 P_VCF 或将 NNUEPolicyWeight 设为 0 时生效。";
+    }
+    if (spec.scope === "clock") {
+      return "网页对弈采用固定每步限时，棋钟参数仅在 UCI btime/wtime 模式生效（可导出配置给桌面端使用）。";
+    }
+    return "";
+  }
+
+  function renderParamCardHtml(spec, curVal, isModified) {
+    const scopeMeta = SEARCH_META.SCOPES[spec.scope] || { label: spec.scope, cls: "scope-shared", tip: "" };
+    const unitHtml = spec.unit ? `<small>${esc(spec.unit)}</small>` : "";
+    const resetBtnHtml = isModified
+      ? `<button type="button" class="param-reset-btn" data-reset-param="${esc(spec.name)}">重置</button>`
+      : "";
+
+    let controlsHtml = "";
+    if (Array.isArray(spec.enumLabels) && spec.enumLabels.length > 0) {
+      const activeEnum = spec.enumLabels.find((e) => e.val === curVal) || spec.enumLabels[0];
+      controlsHtml =
+        `<div class="param-enum-group" data-enum-param="${esc(spec.name)}">` +
+        spec.enumLabels
+          .map(
+            (opt) =>
+              `<button type="button" class="param-enum-btn${opt.val === curVal ? " on" : ""}" data-enum-val="${opt.val}">${esc(opt.label)}</button>`
+          )
+          .join("") +
+        `</div>` +
+        `<div class="param-enum-desc" data-role="enum-desc">${esc(activeEnum?.desc || "")}</div>`;
+    } else {
+      controlsHtml =
+        `<div class="param-controls">` +
+        `<input type="range" class="param-slider" data-slider-param="${esc(spec.name)}" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${curVal}" aria-label="${esc(spec.title)}">` +
+        `<div class="param-stepper">` +
+        `<button type="button" class="param-step-btn" data-step-param="${esc(spec.name)}" data-step-dir="-1" aria-label="减小 ${esc(spec.title)}">−</button>` +
+        `<input type="number" class="param-num-input mono" data-num-param="${esc(spec.name)}" min="${spec.min}" max="${spec.max}" step="1" value="${curVal}" aria-label="${esc(spec.title)} 数值">` +
+        `<button type="button" class="param-step-btn" data-step-param="${esc(spec.name)}" data-step-dir="1" aria-label="增大 ${esc(spec.title)}">+</button>` +
+        `</div></div>` +
+        `<div class="param-bounds mono"><span>最小 ${spec.min}</span><span>步长 ${spec.step}</span><span>最大 ${spec.max}</span></div>`;
+    }
+
+    const ctxNote = getParamContextNote(spec);
+    const ctxHtml = ctxNote ? `<div class="param-context-note">${esc(ctxNote)}</div>` : "";
+
+    return (
+      `<article class="param-card${isModified ? " modified" : ""}" data-param-card="${esc(spec.name)}">` +
+      `<div class="param-card-head">` +
+      `<div class="param-title-col">` +
+      `<div class="param-title-line"><span class="param-title">${esc(spec.title)}</span><span class="param-scope ${esc(scopeMeta.cls)}" title="${esc(scopeMeta.tip)}">${esc(scopeMeta.label)}</span></div>` +
+      `<span class="param-code mono">${esc(spec.name)}</span>` +
+      `</div>` +
+      `<div class="param-val-col">` +
+      `<span class="param-val-readout mono" data-role="readout">${curVal}${unitHtml}</span>` +
+      `<div class="param-def-row"><span>默认 ${spec.default}</span><span data-role="reset-slot">${resetBtnHtml}</span></div>` +
+      `</div>` +
+      `</div>` +
+      controlsHtml +
+      `<div class="param-doc">` +
+      `<div class="param-summary">${esc(spec.summary)}</div>` +
+      `<div class="param-impacts">` +
+      `<div class="param-impact-row"><span class="impact-tag up">↑ 调大</span><span>${esc(spec.up)}</span></div>` +
+      `<div class="param-impact-row"><span class="impact-tag down">↓ 调小</span><span>${esc(spec.down)}</span></div>` +
+      `</div>` +
+      ctxHtml +
+      `</div>` +
+      `</article>`
+    );
+  }
+
+  function renderLabGroupBanner() {
+    const bannerEl = $("lab-group-banner");
+    if (!bannerEl) return;
+    const r = state.rule;
+    const allSpecs = getAllParamSpecs(r);
+    const overrides = searchParamOverridesByRule[r] || {};
+    const q = labUiState.searchQuery.trim();
+    if (q) {
+      bannerEl.innerHTML =
+        `<div><strong>全局搜索「${esc(q)}」</strong>：已跨全部分组匹配参数名、中文名与调参影响说明。</div>`;
+    } else if (labUiState.activeGroup === "all") {
+      const ruleLabel = getRuleMeta(r).label;
+      bannerEl.innerHTML =
+        `<div><strong>${esc(ruleLabel)} · 全部 ${allSpecs.length} 项搜索参数</strong>：按正交调参分组排列，修改后自动保存并实时同步给 WASM 引擎（自动清空置换表重算）。</div>`;
+    } else {
+      const gMeta = SEARCH_META.GROUPS.find((g) => g.id === labUiState.activeGroup);
+      const groupModCount = allSpecs.filter(
+        (s) => s.group === labUiState.activeGroup && Object.prototype.hasOwnProperty.call(overrides, s.name)
+      ).length;
+      const resetGroupBtn =
+        groupModCount > 0
+          ? `<button type="button" class="ios-pill lab-group-banner-reset" data-reset-group="${esc(labUiState.activeGroup)}">重置本组 (${groupModCount})</button>`
+          : "";
+      bannerEl.innerHTML =
+        `<div><strong>${esc(gMeta?.label || labUiState.activeGroup)}</strong>：${esc(gMeta?.desc || "")}</div>${resetGroupBtn}`;
+    }
+  }
+
+  function renderLabContent() {
+    refreshLabBadgesAndHeader();
+    renderLabPresets();
+    renderLabGroupTabs();
+    renderLabGroupBanner();
+
+    const r = state.rule;
+    const allSpecs = getAllParamSpecs(r);
+    const overrides = searchParamOverridesByRule[r] || {};
+    const q = labUiState.searchQuery.trim().toLowerCase();
+
+    const filtered = allSpecs.filter((spec) => {
+      if (!q && labUiState.activeGroup !== "all" && spec.group !== labUiState.activeGroup) return false;
+      const isMod = Object.prototype.hasOwnProperty.call(overrides, spec.name);
+      if (labUiState.onlyModified && !isMod) return false;
+      if (q) {
+        const hay = `${spec.name} ${spec.title} ${spec.summary} ${spec.up} ${spec.down} ${spec.group} ${spec.scope}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const listEl = $("lab-param-list");
+    if (!listEl) return;
+    if (!filtered.length) {
+      listEl.innerHTML = labUiState.onlyModified
+        ? `<div class="lab-empty">当前筛选条件下没有已修改的参数。</div>`
+        : `<div class="lab-empty">未找到匹配「${esc(labUiState.searchQuery)}」的搜索参数。</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((spec) => {
+        const isMod = Object.prototype.hasOwnProperty.call(overrides, spec.name);
+        const curVal = isMod ? overrides[spec.name] : spec.default;
+        return renderParamCardHtml(spec, curVal, isMod);
+      })
+      .join("");
+  }
+
+  function updateParamCardInPlace(name, curVal, isModified) {
+    const card = $("lab-param-list")?.querySelector(`[data-param-card="${CSS.escape(name)}"]`);
+    if (!card) return;
+    const spec = getParamSpec(name, state.rule);
+    card.classList.toggle("modified", isModified);
+    const readout = card.querySelector('[data-role="readout"]');
+    if (readout) {
+      readout.innerHTML = `${curVal}${spec.unit ? `<small>${esc(spec.unit)}</small>` : ""}`;
+    }
+    const resetSlot = card.querySelector('[data-role="reset-slot"]');
+    if (resetSlot) {
+      resetSlot.innerHTML = isModified
+        ? `<button type="button" class="param-reset-btn" data-reset-param="${esc(name)}">重置</button>`
+        : "";
+    }
+    const slider = card.querySelector("[data-slider-param]");
+    if (slider && Number(slider.value) !== curVal) slider.value = String(curVal);
+    const numInput = card.querySelector("[data-num-param]");
+    if (numInput && document.activeElement !== numInput && Number(numInput.value) !== curVal) {
+      numInput.value = String(curVal);
+    }
+    const enumGroup = card.querySelector("[data-enum-param]");
+    if (enumGroup) {
+      enumGroup.querySelectorAll("[data-enum-val]").forEach((btn) => {
+        btn.classList.toggle("on", Number(btn.dataset.enumVal) === curVal);
+      });
+      const enumDesc = card.querySelector('[data-role="enum-desc"]');
+      if (enumDesc && Array.isArray(spec.enumLabels)) {
+        const activeEnum = spec.enumLabels.find((e) => e.val === curVal);
+        enumDesc.textContent = activeEnum?.desc || "";
+      }
+    }
+  }
+
+  function setSingleSearchParam(name, rawVal, { immediate = false, inPlace = true } = {}) {
+    const r = state.rule;
+    const spec = getParamSpec(name, r);
+    const val = clampParamValue(spec, rawVal);
+    const store = searchParamOverridesByRule[r];
+    const isModified = val !== spec.default;
+    if (isModified) {
+      store[name] = val;
+    } else {
+      delete store[name];
+    }
+    saveSearchParamOverridesToStorage();
+    scheduleSearchParamSync({ [name]: isModified ? val : null }, { immediate });
+    refreshLabBadgesAndHeader();
+    renderLabPresets();
+    renderLabGroupTabs();
+    renderLabGroupBanner();
+    if (inPlace && !(labUiState.onlyModified && !isModified)) {
+      updateParamCardInPlace(name, val, isModified);
+    } else if (isLabSheetOpen()) {
+      renderLabContent();
+    }
+  }
+
+  function resetGroupSearchParams(groupId) {
+    const r = state.rule;
+    const store = searchParamOverridesByRule[r];
+    const patch = {};
+    let count = 0;
+    for (const spec of getAllParamSpecs(r)) {
+      if (spec.group !== groupId) continue;
+      if (Object.prototype.hasOwnProperty.call(store, spec.name)) {
+        delete store[spec.name];
+        patch[spec.name] = null;
+        count += 1;
+      }
+    }
+    if (count === 0) return;
+    saveSearchParamOverridesToStorage();
+    scheduleSearchParamSync(patch, { immediate: true });
+    renderLabContent();
+    showToast(`已恢复该分组 ${count} 项参数为默认值`);
+  }
+
+  function applySearchParamOverridesBulk(newOverrides, toastMsg) {
+    const r = state.rule;
+    const nextStore = Object.create(null);
+    for (const [name, rawVal] of Object.entries(newOverrides || {})) {
+      if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) continue;
+      const spec = getParamSpec(name, r);
+      const clamped = clampParamValue(spec, rawVal);
+      if (clamped !== spec.default) nextStore[name] = clamped;
+    }
+    searchParamOverridesByRule[r] = nextStore;
+    saveSearchParamOverridesToStorage();
+    scheduleSearchParamSync(getActiveSearchParamOverrides(r), { replaceAll: true, immediate: true });
+    renderLabContent();
+    if (toastMsg) showToast(toastMsg);
+  }
+
+  function applySearchParamPreset(presetId) {
+    const preset = SEARCH_META.PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    applySearchParamOverridesBulk(preset.overrides || {}, `已应用预设：${preset.label}`);
+  }
+
+  function parseImportedSearchParams(text, rule = state.rule) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) throw new Error("请输入 JSON 或 UCI setoption 文本");
+    const r = normalizeRule(rule);
+    const parsedPairs = {};
+    let unknownCount = 0;
+
+    if (trimmed.startsWith("{")) {
+      const obj = JSON.parse(trimmed);
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        throw new Error("JSON 顶层必须是参数对象");
+      }
+      const source =
+        obj.overrides && typeof obj.overrides === "object"
+          ? obj.overrides
+          : obj[r] && typeof obj[r] === "object"
+            ? obj[r]
+            : obj;
+      for (const [name, val] of Object.entries(source)) {
+        if (name === "rule" || name === "modifiedCount") continue;
+        if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+          unknownCount += 1;
+          continue;
+        }
+        const n = Number(val);
+        if (!Number.isFinite(n)) continue;
+        parsedPairs[name] = n;
+      }
+    } else {
+      const lines = trimmed.split(/\r?\n/);
+      let matchedAny = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+        const m = /^(?:setoption\s+name\s+)?([A-Za-z][A-Za-z0-9_]*)\s*(?:value\s+|=)\s*(-?\d+)/i.exec(line);
+        if (!m) continue;
+        matchedAny = true;
+        const name = m[1];
+        const val = Number(m[2]);
+        if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+          unknownCount += 1;
+          continue;
+        }
+        parsedPairs[name] = val;
+      }
+      if (!matchedAny) {
+        throw new Error("未识别到合法的 JSON 或 setoption name <参数> value <数值>");
+      }
+    }
+    return { overrides: parsedPairs, unknownCount };
+  }
+
   /* ---------- Event Wiring ---------- */
   function bindEvents() {
     $("b-first").onclick = () => navigateToPly(0);
@@ -3986,18 +4681,28 @@
       };
     });
 
-    // Level 3 Settings Sheet / Drawer (WAI-ARIA modal focus management)
+    // Level 3 Settings & Advanced Search Lab Drawers (WAI-ARIA modal focus management)
     let lastSheetOpener = null;
-    const isSheetOpen = () => !$("settings-sheet").classList.contains("hidden");
-    const getSheetFocusables = () =>
-      [...$("settings-sheet").querySelectorAll(
+    let activeSheetId = null;
+    const getActiveSheetEl = () => (activeSheetId ? $(activeSheetId) : null);
+    const isSheetOpen = () => Boolean(activeSheetId && $(activeSheetId) && !$(activeSheetId).classList.contains("hidden"));
+    const getSheetFocusables = () => {
+      const el = getActiveSheetEl();
+      if (!el) return [];
+      return [...el.querySelectorAll(
         'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
-      )].filter((el) => !el.closest(".hidden") && el.offsetParent !== null);
+      )].filter((node) => !node.closest(".hidden") && node.offsetParent !== null);
+    };
 
     const openSheet = (expandImport = false, focusTarget = null) => {
-      lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (!activeSheetId) {
+        lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      $("lab-sheet")?.classList.add("hidden");
+      activeSheetId = "settings-sheet";
       $("sheet-backdrop").classList.remove("hidden");
       $("settings-sheet").classList.remove("hidden");
+      refreshLabBadgesAndHeader();
       const body = $("settings-sheet")?.querySelector(".sheet-body");
       if (expandImport) {
         const sec = $("sec-import");
@@ -4009,14 +4714,37 @@
           (focusTarget && typeof focusTarget.focus === "function" && focusTarget) ||
           $("btn-close-settings");
         setTimeout(() => {
-          if (isSheetOpen() && target && typeof target.focus === "function") target.focus();
+          if (activeSheetId === "settings-sheet" && target && typeof target.focus === "function") target.focus();
         }, 0);
       }
     };
+
+    const openLabSheet = ({ onlyModified = false } = {}) => {
+      if (!activeSheetId) {
+        lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      $("settings-sheet")?.classList.add("hidden");
+      activeSheetId = "lab-sheet";
+      labUiState.onlyModified = Boolean(onlyModified && getModifiedCount(state.rule) > 0);
+      $("sheet-backdrop").classList.remove("hidden");
+      $("lab-sheet").classList.remove("hidden");
+      $("lab-import-panel")?.classList.add("hidden");
+      renderLabContent();
+      const body = $("lab-body");
+      if (body) body.scrollTop = 0;
+      const target = $("btn-close-lab");
+      setTimeout(() => {
+        if (activeSheetId === "lab-sheet" && target && typeof target.focus === "function") target.focus();
+      }, 0);
+    };
+
     const closeSheet = () => {
       if (!isSheetOpen()) return;
+      flushSearchParamSync();
       $("sheet-backdrop").classList.add("hidden");
       $("settings-sheet").classList.add("hidden");
+      $("lab-sheet")?.classList.add("hidden");
+      activeSheetId = null;
       const opener = lastSheetOpener;
       lastSheetOpener = null;
       const canRestore =
@@ -4034,6 +4762,10 @@
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
+    $("btn-open-lab").onclick = () => openLabSheet({ onlyModified: false });
+    $("btn-settings-open-lab").onclick = () => openLabSheet({ onlyModified: false });
+    const labChipBtn = $("btn-lab-chip");
+    if (labChipBtn) labChipBtn.onclick = () => openLabSheet({ onlyModified: true });
     $("badge-nnue").onclick = () => openSheet(false);
     const ruleChipBtn = $("btn-rule-chip");
     if (ruleChipBtn) {
@@ -4044,7 +4776,154 @@
     if (swap1ChipBtn) swap1ChipBtn.onclick = () => openSheet(false, $("opt-swap1"));
     $("btn-open-import").onclick = () => openSheet(true);
     $("btn-close-settings").onclick = closeSheet;
+    $("btn-close-lab").onclick = closeSheet;
     $("sheet-backdrop").onclick = closeSheet;
+
+    // Advanced Search Lab Interactions
+    $("lab-presets").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-preset]");
+      if (btn) applySearchParamPreset(btn.dataset.preset);
+    });
+    $("lab-group-tabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-group]");
+      if (!btn) return;
+      labUiState.activeGroup = btn.dataset.group;
+      renderLabContent();
+      const body = $("lab-body");
+      if (body) body.scrollTop = 0;
+    });
+    $("lab-search").addEventListener("input", (e) => {
+      labUiState.searchQuery = e.target.value || "";
+      renderLabContent();
+    });
+    $("btn-lab-only-mod").onclick = () => {
+      labUiState.onlyModified = !labUiState.onlyModified;
+      renderLabContent();
+    };
+    $("lab-group-banner").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-reset-group]");
+      if (btn) resetGroupSearchParams(btn.dataset.resetGroup);
+    });
+    $("lab-param-list").addEventListener("input", (e) => {
+      const slider = e.target.closest("input[data-slider-param]");
+      if (slider) {
+        setSingleSearchParam(slider.dataset.sliderParam, Number(slider.value), { immediate: false, inPlace: true });
+        return;
+      }
+      const numInput = e.target.closest("input[data-num-param]");
+      if (numInput && numInput.value !== "" && numInput.value !== "-") {
+        const parsed = Number(numInput.value);
+        if (Number.isFinite(parsed)) {
+          setSingleSearchParam(numInput.dataset.numParam, parsed, { immediate: false, inPlace: true });
+        }
+      }
+    });
+    $("lab-param-list").addEventListener("change", (e) => {
+      const slider = e.target.closest("input[data-slider-param]");
+      if (slider) {
+        setSingleSearchParam(slider.dataset.sliderParam, Number(slider.value), { immediate: true, inPlace: true });
+        return;
+      }
+      const numInput = e.target.closest("input[data-num-param]");
+      if (numInput) {
+        const name = numInput.dataset.numParam;
+        const spec = getParamSpec(name, state.rule);
+        const clamped = clampParamValue(spec, numInput.value === "" ? spec.default : Number(numInput.value));
+        numInput.value = String(clamped);
+        setSingleSearchParam(name, clamped, { immediate: true, inPlace: true });
+      }
+    });
+    $("lab-param-list").addEventListener("click", (e) => {
+      const resetBtn = e.target.closest("button[data-reset-param]");
+      if (resetBtn) {
+        const name = resetBtn.dataset.resetParam;
+        const spec = getParamSpec(name, state.rule);
+        setSingleSearchParam(name, spec.default, { immediate: true, inPlace: !labUiState.onlyModified });
+        return;
+      }
+      const stepBtn = e.target.closest("button[data-step-param]");
+      if (stepBtn) {
+        const name = stepBtn.dataset.stepParam;
+        const dir = Number(stepBtn.dataset.stepDir) || 0;
+        const spec = getParamSpec(name, state.rule);
+        const cur = getEffectiveParamValue(name, state.rule);
+        setSingleSearchParam(name, cur + dir * spec.step, { immediate: true, inPlace: true });
+        return;
+      }
+      const enumBtn = e.target.closest("button[data-enum-val]");
+      if (enumBtn) {
+        const group = enumBtn.closest("[data-enum-param]");
+        if (!group) return;
+        setSingleSearchParam(group.dataset.enumParam, Number(enumBtn.dataset.enumVal), { immediate: true, inPlace: true });
+      }
+    });
+    $("btn-lab-copy-uci").onclick = async () => {
+      const overrides = getActiveSearchParamOverrides(state.rule);
+      const entries = Object.entries(overrides);
+      if (!entries.length) {
+        showToast("当前全部为默认参数，暂无已修改的 UCI 命令");
+        return;
+      }
+      const lines = entries.map(([k, v]) => `setoption name ${k} value ${v}`).join("\n");
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+        await navigator.clipboard.writeText(lines);
+        showToast(`已复制 ${entries.length} 条 UCI setoption 命令`);
+      } catch {
+        $("lab-import-panel").classList.remove("hidden");
+        $("lab-import-text").value = lines;
+        $("lab-import-text").select();
+        showToast("已将 UCI 命令填入下方文本框供手动复制");
+      }
+    };
+    $("btn-lab-copy-json").onclick = async () => {
+      const overrides = getActiveSearchParamOverrides(state.rule);
+      const payload = JSON.stringify(
+        { rule: state.rule, modifiedCount: Object.keys(overrides).length, overrides },
+        null,
+        2
+      );
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+        await navigator.clipboard.writeText(payload);
+        showToast("已复制当前搜索参数 JSON 配置");
+      } catch {
+        $("lab-import-panel").classList.remove("hidden");
+        $("lab-import-text").value = payload;
+        $("lab-import-text").select();
+        showToast("已将配置 JSON 填入下方文本框供手动复制");
+      }
+    };
+    $("btn-lab-toggle-import").onclick = () => {
+      const panel = $("lab-import-panel");
+      const opening = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !opening);
+      if (opening) {
+        $("lab-import-text").focus();
+      }
+    };
+    $("btn-lab-import-cancel").onclick = () => {
+      $("lab-import-panel").classList.add("hidden");
+    };
+    $("btn-lab-import-apply").onclick = () => {
+      try {
+        const { overrides, unknownCount } = parseImportedSearchParams($("lab-import-text").value, state.rule);
+        const appliedCount = Object.keys(overrides).length;
+        applySearchParamOverridesBulk(
+          overrides,
+          unknownCount > 0
+            ? `已应用 ${appliedCount} 项参数（忽略 ${unknownCount} 项未知字段）`
+            : `已导入并应用 ${appliedCount} 项搜索参数`
+        );
+        $("lab-import-panel").classList.add("hidden");
+      } catch (err) {
+        showToast(`导入失败：${err?.message || err}`);
+      }
+    };
+    $("btn-lab-reset-all").onclick = () => {
+      if (getModifiedCount(state.rule) === 0) return;
+      applySearchParamOverridesBulk({}, `已将${getRuleMeta(state.rule).label}全部搜索参数恢复默认`);
+    };
 
     document.querySelectorAll("#mode-seg button").forEach((btn) => {
       btn.onclick = () => setMode(btn.dataset.mode);
@@ -4458,7 +5337,8 @@
           if (!focusables.length) return;
           const first = focusables[0];
           const last = focusables[focusables.length - 1];
-          const sheetEl = $("settings-sheet");
+          const sheetEl = getActiveSheetEl();
+          if (!sheetEl) return;
           if (e.shiftKey) {
             if (document.activeElement === first || !sheetEl.contains(document.activeElement)) {
               e.preventDefault();
@@ -4499,12 +5379,14 @@
     if (localStorage.getItem(SHOW_FORBID_KEY) === "0") state.showForbidden = false;
     if (localStorage.getItem(SHOW_EVAL_KEY) === "0") state.showEval = false;
   } catch {}
+  loadSearchParamOverridesFromStorage();
   initTheme();
   buildBoardChrome();
   loadFromUrlHash();
   bindEvents();
   updateRuleControls();
   updateSwap1Controls();
+  refreshLabBadgesAndHeader();
   renderMovetimeControls();
   updateAnalyzeButton();
   renderAll();

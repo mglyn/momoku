@@ -118,7 +118,7 @@ jobs:
           CF_PAGES_URL: ${{ vars.CLOUDFLARE_PAGES_URL }}
         run: |
           mkdir -p _site/wasm _site/assets
-          cp web/index.html web/style.css web/app.js web/worker.js web/coi-serviceworker.js web/_headers _site/
+          cp web/index.html web/style.css web/search_params_meta.js web/app.js web/worker.js web/coi-serviceworker.js web/_headers _site/
           cp docs/assets/momoku.png _site/assets/momoku.png
           cp build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.* _site/wasm/
           cp build/wasm/multi-simd128/wasm/momoku-multi-simd128.* _site/wasm/
@@ -131,7 +131,7 @@ jobs:
           cf_url = os.environ.get("CF_PAGES_URL", "").strip().rstrip("/")
           idx = pathlib.Path("_site/index.html")
           html = idx.read_text(encoding="utf-8")
-          for asset in ("./style.css", "./coi-serviceworker.js", "./app.js"):
+          for asset in ("./style.css", "./coi-serviceworker.js", "./search_params_meta.js", "./app.js"):
               old = f'"{asset}"'
               new = f'"{asset}?v={ver}"'
               assert old in html, f"Expected {old} in index.html"

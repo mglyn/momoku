@@ -100,6 +100,9 @@ const controlQueue = [];
 let pendingSearchTask = null;
 let readyWaiters = [];
 let lastInfoString = null;
+let latestTuneParams = null;
+const tuneParamSchema = new Map();
+const dirtyCxxTuneParams = new Set();
 
 // Progressive-depth scheduler for single-threaded WASM fallback (no SharedArrayBuffer).
 let stSliceTimer = null;
@@ -222,6 +225,22 @@ function handleEngineLine(line) {
   if (line === "readyok") {
     const fn = readyWaiters.shift();
     if (fn) fn();
+    return;
+  }
+
+  if (line.startsWith('[{"name":')) {
+    try {
+      const parsed = JSON.parse(line);
+      if (Array.isArray(parsed)) {
+        latestTuneParams = parsed;
+        tuneParamSchema.clear();
+        for (const item of parsed) {
+          if (item && typeof item.name === "string") {
+            tuneParamSchema.set(item.name, item);
+          }
+        }
+      }
+    } catch {}
     return;
   }
 
@@ -386,16 +405,80 @@ async function applyHashWithFallback(requestedMb) {
   return { requestedMb: req, actualMb: activeHashMb, fallback: activeHashMb < req };
 }
 
+async function queryTuneParams() {
+  latestTuneParams = null;
+  sendCmd("tuneparams");
+  await waitForReady();
+  return latestTuneParams;
+}
+
+function applySearchParamMap(paramMap, replaceAll = false) {
+  let changed = false;
+  const target = paramMap && typeof paramMap === "object" ? paramMap : {};
+  const targetKeys = new Set(Object.keys(target));
+
+  if (replaceAll) {
+    for (const name of dirtyCxxTuneParams) {
+      if (targetKeys.has(name)) continue;
+      const schema = tuneParamSchema.get(name);
+      if (schema && typeof schema.default === "number") {
+        const defVal = Math.round(schema.default);
+        if (schema.value !== defVal) {
+          sendCmd(`setoption name ${name} value ${defVal}`);
+          schema.value = defVal;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  for (const [name, rawVal] of Object.entries(target)) {
+    if (typeof name !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) continue;
+    const schema = tuneParamSchema.get(name);
+    if (tuneParamSchema.size > 0 && !schema) continue;
+
+    if (rawVal === null || rawVal === undefined) {
+      if (schema && typeof schema.default === "number") {
+        const defVal = Math.round(schema.default);
+        if (schema.value !== defVal) {
+          sendCmd(`setoption name ${name} value ${defVal}`);
+          dirtyCxxTuneParams.add(name);
+          schema.value = defVal;
+          changed = true;
+        }
+      }
+      continue;
+    }
+
+    let val = Math.round(Number(rawVal));
+    if (!Number.isFinite(val)) continue;
+    if (schema) {
+      if (typeof schema.min === "number" && val < schema.min) val = schema.min;
+      if (typeof schema.max === "number" && val > schema.max) val = schema.max;
+    }
+    if (!schema || schema.value !== val) {
+      sendCmd(`setoption name ${name} value ${val}`);
+      dirtyCxxTuneParams.add(name);
+      if (schema) schema.value = val;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 async function applyOptions(opts, seq = 0) {
   if (!opts) return;
   let hashResult = null;
   let ruleChanged = false;
+  let searchParamsChanged = false;
   if (opts.rule != null) {
     const nextRule = normalizeRule(opts.rule);
     if (nextRule !== activeRule) {
       activeRule = nextRule;
       ruleChanged = true;
       sendCmd(`setoption name Rule value ${nextRule}`);
+      await queryTuneParams();
     }
   }
   if (opts.threads != null && hasPthreads) {
@@ -405,12 +488,21 @@ async function applyOptions(opts, seq = 0) {
   }
   if (opts.swap1 != null) sendCmd(`setoption name Swap1 value ${opts.swap1 ? "true" : "false"}`);
   if (opts.multiPV != null) sendCmd(`setoption name MultiPV value ${opts.multiPV}`);
+  if (opts.searchParams != null || (ruleChanged && dirtyCxxTuneParams.size > 0)) {
+    searchParamsChanged = applySearchParamMap(
+      opts.searchParams || {},
+      Boolean(opts.replaceSearchParams || ruleChanged)
+    );
+  }
   if (opts.hash != null) {
     hashResult = await applyHashWithFallback(opts.hash);
-  } else {
+  }
+  if (ruleChanged || searchParamsChanged) {
+    await queryTuneParams();
+  } else if (opts.hash == null) {
     await waitForReady();
   }
-  if (hashResult || ruleChanged) {
+  if (hashResult || ruleChanged || searchParamsChanged || opts.searchParams != null) {
     const reply = {
       type: "optionsApplied",
       seq,
@@ -421,6 +513,9 @@ async function applyOptions(opts, seq = 0) {
       reply.hash = hashResult.actualMb;
       reply.requestedHash = hashResult.requestedMb;
       reply.hashFallback = hashResult.fallback;
+    }
+    if (ruleChanged || searchParamsChanged || opts.searchParams != null) {
+      reply.tuneParams = latestTuneParams;
     }
     self.postMessage(reply);
   }
@@ -938,6 +1033,12 @@ async function initEngine(msg) {
       sendCmd("setoption name MultiPV value 4");
 
       const hashRes = await applyHashWithFallback(hashPlan.targetMb);
+      await queryTuneParams();
+      if (msg.searchParams && typeof msg.searchParams === "object") {
+        if (applySearchParamMap(msg.searchParams, false)) {
+          await queryTuneParams();
+        }
+      }
       const tReady = performance.now();
       const hashFallback = hashRes.actualMb < 128;
       const hashReason = hashRes.actualMb < hashPlan.targetMb ? "内存分配不足" : hashPlan.reason;
@@ -958,6 +1059,7 @@ async function initEngine(msg) {
         hashReason,
         deviceMemory: hashPlan.deviceMemGb,
         hardwareConcurrency: hw,
+        tuneParams: latestTuneParams,
         timings: {
           fetchMs: Math.round(tFetch - tStart),
           compileMs: Math.round(tCompile - tFetch),
