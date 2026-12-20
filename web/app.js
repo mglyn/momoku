@@ -810,7 +810,6 @@
       variant,
       wasmBaseUrl: "./wasm",
       rule: state.rule,
-      searchParams: getActiveSearchParamOverrides(state.rule),
     });
 
     // Safari Private Browsing can occasionally stall a newly spawned Worker or nested pthread
@@ -1021,12 +1020,12 @@
       if (state.multiPV !== 4) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
       if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
-      const activeOverrides = getActiveSearchParamOverrides(state.rule);
+      const effectiveOverrides = state.nnueLoaded ? getActiveSearchParamOverrides(state.rule) : {};
       if (
         normalizeRule(msg.rule) !== state.rule ||
-        needsInitialSearchParamSync(msg.tuneParams, activeOverrides, state.rule)
+        needsInitialSearchParamSync(msg.tuneParams, effectiveOverrides, state.rule)
       ) {
-        syncOpts.searchParams = activeOverrides;
+        syncOpts.searchParams = effectiveOverrides;
         syncOpts.replaceSearchParams = true;
       }
       if (Object.keys(syncOpts).length > 0) {
@@ -1120,6 +1119,16 @@
           : `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
         showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
         refreshLabBadgesAndHeader();
+        if (state.engineReady && worker && getModifiedCount(state.rule) > 0) {
+          worker.postMessage({
+            type: "options",
+            seq: ++state.seq,
+            options: {
+              searchParams: getActiveSearchParamOverrides(state.rule),
+              replaceSearchParams: true,
+            },
+          });
+        }
         if (isLabSheetOpen()) renderLabContent();
         triggerEngineForPosition();
       } else {
@@ -1138,6 +1147,14 @@
         }
         if (!state.nnueLoaded) {
           setNnueBadge("pill-err", "权重未加载", true);
+          if (msg.unloaded && state.engineReady && worker) {
+            cancelPendingSearchParamSync();
+            worker.postMessage({
+              type: "options",
+              seq: ++state.seq,
+              options: { searchParams: {}, replaceSearchParams: true },
+            });
+          }
         } else {
           restoreNnueBadge();
         }
@@ -1165,6 +1182,14 @@
         ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
         : "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
       showToast("已切换为内置经典评估");
+      if (state.engineReady && worker) {
+        cancelPendingSearchParamSync();
+        worker.postMessage({
+          type: "options",
+          seq: ++state.seq,
+          options: { searchParams: {}, replaceSearchParams: true },
+        });
+      }
       refreshLabBadgesAndHeader();
       if (isLabSheetOpen()) renderLabContent();
       triggerEngineForPosition();
@@ -2518,7 +2543,7 @@
         seq: ++state.seq,
         options: {
           rule: normalized,
-          searchParams: getActiveSearchParamOverrides(normalized),
+          searchParams: {},
           replaceSearchParams: true,
         },
       });
@@ -4062,6 +4087,7 @@
       }
       for (const r of ["freestyle", "standard", "renju"]) {
         let bucket = null;
+        let fromLegacy = false;
         const ruleRaw = localStorage.getItem(SEARCH_PARAMS_STORAGE_PREFIX + r);
         if (ruleRaw) {
           try {
@@ -4070,6 +4096,7 @@
           } catch {}
         } else if (legacyParsed && legacyParsed[r] && typeof legacyParsed[r] === "object") {
           bucket = legacyParsed[r];
+          fromLegacy = true;
         }
         if (!bucket) continue;
         const target = Object.create(null);
@@ -4082,6 +4109,12 @@
           if (clamped !== spec.default) target[name] = clamped;
         }
         searchParamOverridesByRule[r] = target;
+        if (fromLegacy && Object.keys(target).length > 0) {
+          saveSearchParamOverridesForRule(r);
+        }
+      }
+      if (legacyRaw !== null) {
+        localStorage.removeItem(SEARCH_PARAMS_STORAGE_LEGACY_KEY);
       }
     } catch {}
   }
@@ -4561,10 +4594,10 @@
           : obj[r] && typeof obj[r] === "object" && !Array.isArray(obj[r])
             ? obj[r]
             : obj;
-      const entries = Object.entries(source).filter(([name]) => name !== "rule" && name !== "modifiedCount");
-      if (entries.length === 0) {
+      if (Object.keys(source).length === 0) {
         explicitEmptyObject = true;
       }
+      const entries = Object.entries(source).filter(([name]) => name !== "rule" && name !== "modifiedCount");
       for (const [name, val] of entries) {
         if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
           unknownCount += 1;

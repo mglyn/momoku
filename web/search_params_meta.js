@@ -198,7 +198,7 @@
       summary: "局面静态明显落后时，允许提前放弃完整展开的最大层数；设为 0 关闭。",
       up: "更激进：更深层的劣势分支也能快速剪掉，速度更快，但可能漏掉大逆转妙手。",
       down: "更稳健：深层劣势局面仍认真展开算清，不易误判逆转。",
-      detail: "生效方式：在非强制防守、无冲四/活三威胁、且 NNUEPruning != 2 时，于 depth <= maxRazorDepth 触发剃刀裁剪（NNUEPruning == 1 时深度封顶为 min(RazorMaxDepth, 8)），转入静态搜索验证。",
+      detail: "生效方式：在非强制防守、无冲四/活三威胁、且 NNUEPruning != 2 时，于 depth < maxRazorDepth（严格小于）触发剃刀裁剪（NNUEPruning == 1 时深度封顶为 min(RazorMaxDepth, 8)），转入静态搜索验证。",
     },
     {
       name: "RazorBase",
@@ -228,7 +228,7 @@
       summary: "局面静态明显占优时，允许直接判定“已经赢够了”的最大层数；设为 0 关闭。",
       up: "更激进：高层优势局面直接截断，搜索提速明显，但可能漏看对手冷门反杀。",
       down: "更稳健：优势局面也老老实实往深算，防守更严密。",
-      detail: "生效方式：反向静态裁剪（RFP）仅在非 PV 节点、无威胁且 NNUEPruning != 2 时对 depth <= maxFutDepth 生效（NNUEPruning == 1 时深度封顶为 min(FutilityMaxDepth, 8)）。",
+      detail: "生效方式：反向静态裁剪（RFP）仅在非 PV 节点、无威胁且 NNUEPruning != 2 时对 depth < maxFutDepth（严格小于）生效（NNUEPruning == 1 时深度封顶为 min(FutilityMaxDepth, 8)）。",
     },
     {
       name: "FutilityBase",
@@ -359,12 +359,12 @@
     },
     {
       name: "AspirationDeltaDiv",
-      title: "评分波动放宽灵敏度",
+      title: "高分局面窗口放宽除数",
       min: 4000, max: 200000, step: 4000, default: 40483, category: "aspiration", group: "aspiration", scope: "shared",
-      summary: "局面评分大幅摇摆时，窗口自动变宽的灵敏度（数值越小，越容易放宽）。",
-      up: "保持紧凑：大起大落时窗口依然较窄，重搜概率略升。",
-      down: "自适应更宽：评分一抖动就大幅放宽窗口，减少反复重搜。",
-      detail: "生效方式：spread 取自根节点带符号平方评分指数平滑值（squaredScore）的绝对值；作为 delta = Base + spread / Div 的分母，除数越小，高分或波动局面窗口越宽。",
+      summary: "局面优劣分差越大时，窗口自动变宽的灵敏度（数值越小，优劣悬殊时窗口越宽）。",
+      up: "窗口更紧凑：优劣较大时依然保持较窄窗口，重搜概率略升。",
+      down: "自适应更宽：平滑分差较大时更快放宽窗口，减少重搜次数。",
+      detail: "生效方式：spread 取自根节点带符号平方评分指数平滑值（squaredScore）的绝对值；作为 delta = Base + spread / Div 的分母，除数越小，持续大优/大劣局面下的窗口越宽（正负交替摇摆时会部分抵消）。",
     },
 
     // --- scale (1) ---
