@@ -669,7 +669,7 @@
     branchMoves: null,   // null when on main line; otherwise full move array of active variation
     branchOrigin: 0,     // ply where variation diverged
     ply: 0,              // visible move count in active line
-    scoresByKey: new Map(), // key("x,y ...") -> black-perspective cp
+    scoresByKey: new Map(), // key("x,y ...") -> { blackCp, ply, rule, nnueLoaded }
 
     // Modes & toggles
     rule: "freestyle",   // 'freestyle' | 'standard' | 'renju'
@@ -1402,9 +1402,10 @@
           if (r > state.multiPV) state.pvMap.delete(r);
         }
         const blackCp = stmIsBlack ? score : -score;
-        state.scoresByKey.set(movesKey(currentMoves()), blackCp);
+        const evalEntry = { blackCp, ply: evalPly, rule: evalRule, nnueLoaded: evalNnue };
+        state.scoresByKey.set(movesKey(currentMoves()), evalEntry);
         if (state.mode === "ai-vs-ai" || isHumanVsAiMode()) {
-          state.lastAiEval = { blackCp, ply: evalPly, rule: evalRule, nnueLoaded: evalNnue };
+          state.lastAiEval = evalEntry;
         }
       }
     }
@@ -3426,9 +3427,15 @@
     const hasSearchScore = Boolean(!outcome && pv1 && Number.isFinite(pv1.score));
     const fallbackEval =
       !outcome && !hasSearchScore && (state.mode === "ai-vs-ai" || isHumanVsAiMode()) ? state.lastAiEval : null;
-    const cachedBlackCp =
+    const rawCached =
       !outcome && !hasSearchScore && !fallbackEval ? state.scoresByKey.get(movesKey(moves)) : undefined;
-    const hasCachedScore = Number.isFinite(cachedBlackCp);
+    const cachedEval =
+      rawCached && typeof rawCached === "object"
+        ? rawCached
+        : Number.isFinite(rawCached)
+          ? { blackCp: rawCached, ply: state.ply, rule: state.rule, nnueLoaded: state.nnueLoaded }
+          : null;
+    const hasCachedScore = Boolean(cachedEval && Number.isFinite(cachedEval.blackCp));
     const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval) || hasCachedScore;
     const showBar = state.showEvalBar;
     const wrap = $("eval-bar-wrap");
@@ -3486,7 +3493,10 @@
         evalRule = fallbackEval.rule ?? state.rule;
         evalUseCal = fallbackEval.nnueLoaded ?? state.nnueLoaded;
       } else if (hasCachedScore) {
-        blackCp = cachedBlackCp;
+        blackCp = cachedEval.blackCp;
+        evalPly = cachedEval.ply ?? state.ply;
+        evalRule = cachedEval.rule ?? state.rule;
+        evalUseCal = cachedEval.nnueLoaded ?? state.nnueLoaded;
       }
 
       if (hasEval && Number.isFinite(blackCp)) {
@@ -3703,7 +3713,9 @@
     for (let p = 0; p <= line.length; p++) {
       const key = movesKey(line.slice(0, p));
       if (state.scoresByKey.has(key)) {
-        const cp = state.scoresByKey.get(key);
+        const entry = state.scoresByKey.get(key);
+        const cp = typeof entry === "number" ? entry : entry?.blackCp;
+        if (!Number.isFinite(cp)) continue;
         const y = cp / (Math.abs(cp) + 600);
         pts.push([p, y, p % 2 === 1 ? (isLight ? "#1d7850" : "#3ec488") : (isLight ? "#388ce8" : "#9cdcfe")]);
       }
