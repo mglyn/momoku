@@ -1340,9 +1340,12 @@ void test_search_params_metadata_and_rule_isolation() {
 	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyPruneMaxDepth == 16 &&
 			  st.policyPruneBias == 372 && st.policyPruneSlope == 24,
 		  "Standard defaults must preserve tuned values and explicit policyPrune baseline");
-	check(rj.nnueValueScale == 100 && rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 &&
-			  rj.policyPruneBias == 372 && rj.policyPruneSlope == 24,
-		  "Renju defaults must explicitly pin baseline values");
+	check(rj.nnueValueScale == 94 && rj.razorBase == 44 && rj.razorQuad == 12 && rj.futilityBase == 34 &&
+			  rj.futilitySlope == 33 && rj.futilityTtSlope == 45 && rj.lmpDepthCoeff == 12 &&
+			  rj.nnuePolicyWeight == 53 && rj.policyLmrBias == 482 && rj.policyLmrScale == 256 &&
+			  rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 && rj.policyPruneBias == 351 &&
+			  rj.policyPruneSlope == 25,
+		  "Renju defaults must preserve Fishtest-SPSA-tuned values and explicit baseline");
 }
 
 void test_clock_time_management_budget() {
@@ -3417,10 +3420,12 @@ void test_renju_search_tactics(SearchHarness& harness) {
 					  square_name(resFK.bestMove) + ", got score=" + std::to_string(resWhiteReply.score));
 		}
 		// T-03a negative controls: proven losing moves (3,5), (2,3), and (0,9) lose to White.
+		// Note: (0,9) allows a 9-ply forced mate (score=31992, PV 4,6 7,5 7,6 6,4 5,6 4,7 6,6 3,6 8,6);
+		// use checkDepth=9 so the negative control matches the exact mate depth under tuned Renju LMPDepthCoeff=12.
 		for (Square badSq : {Square(3, 5), Square(2, 3), Square(0, 9)}) {
 			std::vector<Square> seqBad = seqForbidKill;
 			seqBad.push_back(badSq);
-			const int checkDepth = (badSq == Square(3, 5)) ? 2 : 8;
+			const int checkDepth = (badSq == Square(3, 5)) ? 2 : (badSq == Square(0, 9) ? 9 : 8);
 			const SearchResult resBad = harness.run_depth(seqBad, checkDepth, true);
 			check(resBad.nodes > 0 && is_win(resBad.score),
 				  "T-03a negative control: after Black " + square_name(badSq) + ", White must find forced win, got " +
