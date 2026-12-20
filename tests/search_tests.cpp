@@ -1291,6 +1291,56 @@ void test_tunable_params_roundtrip(SearchHarness& harness) {
 	});
 }
 
+void test_search_params_metadata_and_rule_isolation() {
+	std::map<std::string, int> groupCounts;
+	std::map<std::string, int> scopeCounts;
+	int total = 0;
+	forEachTuneParam([&](const TuneParamDesc& desc) {
+		++total;
+		++groupCounts[desc.tuneGroup];
+		++scopeCounts[desc.tuneScope];
+	});
+	check(total == 44, "TUNE_PARAM_DESCS must contain all 44 UCI search parameters");
+	check(groupCounts["policy_lmr"] == 6, "policy_lmr group must hold 6 coupled Policy-LMR/PolicyPrune params");
+	check(groupCounts["forward_pruning"] == 8, "forward_pruning group must hold 8 continuous forward-pruning params");
+	check(groupCounts["ordering"] == 7, "ordering group must hold 7 NNUE/history ordering params");
+	check(groupCounts["time"] == 4, "time group must hold 4 clock-management params (excluding MoveOverhead)");
+	check(groupCounts["aspiration"] == 3, "aspiration group must hold 3 window params");
+	check(groupCounts["discrete"] == 7, "discrete group must hold 7 small-step pruning thresholds");
+	check(groupCounts["scale"] == 1, "scale group must hold NNUEValueScale");
+	check(groupCounts["classical"] == 2, "classical group must hold PolicySelfWeight and PolicyOppWeight");
+	check(groupCounts["fixed"] == 6, "fixed group must hold 6 non-tunable control/collinear/OS params");
+	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["nnue"] == 8 &&
+			  scopeCounts["shared"] == 28,
+		  "tuneScope breakdown must be 6 fixed + 2 classical + 8 nnue + 28 shared");
+
+	const auto* overhead = findTuneParam("MoveOverhead");
+	const auto* nnuePrune = findTuneParam("NNUEPruning");
+	const auto* selfW = findTuneParam("PolicySelfWeight");
+	const auto* pruneSlope = findTuneParam("PolicyPruneSlope");
+	check(overhead != nullptr && std::string_view(overhead->tuneScope) == "fixed", "MoveOverhead must be tagged fixed");
+	check(nnuePrune != nullptr && std::string_view(nnuePrune->tuneScope) == "fixed",
+		  "NNUEPruning must be tagged fixed");
+	check(selfW != nullptr && std::string_view(selfW->tuneScope) == "classical",
+		  "PolicySelfWeight must be tagged classical");
+	check(pruneSlope != nullptr && std::string_view(pruneSlope->tuneGroup) == "policy_lmr" &&
+			  std::string_view(pruneSlope->tuneScope) == "nnue",
+		  "PolicyPruneSlope must belong to nnue-scoped policy_lmr group");
+
+	// Per-rule default tables must remain explicitly isolated and preserve exact baseline values.
+	const SearchParams& fs = defaultSearchParams(Rule::Freestyle);
+	const SearchParams& st = defaultSearchParams(Rule::Standard);
+	const SearchParams& rj = defaultSearchParams(Rule::Renju);
+	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyPruneMaxDepth == 16,
+		  "Freestyle defaults must match verified baseline");
+	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyPruneMaxDepth == 16 &&
+			  st.policyPruneBias == 372 && st.policyPruneSlope == 24,
+		  "Standard defaults must preserve tuned values and explicit policyPrune baseline");
+	check(rj.nnueValueScale == 100 && rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 &&
+			  rj.policyPruneBias == 372 && rj.policyPruneSlope == 24,
+		  "Renju defaults must explicitly pin baseline values");
+}
+
 void test_clock_time_management_budget() {
 	const SearchParams params;
 	struct ClockCase {
@@ -3562,6 +3612,7 @@ int main(int argc, char** argv) {
 		run_test("t4h3_defence_preserves_own_tdh3_win", [&] { test_t4h3_defence_preserves_own_tdh3_win(harness); });
 		run_test("multithread_search_smoke", [&] { test_multithread_search_smoke(harness); });
 		run_test("tunable_params_roundtrip", [&] { test_tunable_params_roundtrip(harness); });
+		run_test("search_params_metadata_and_rule_isolation", test_search_params_metadata_and_rule_isolation);
 		run_test("rule_profile_and_param_overrides", [&] { test_rule_profile_and_param_overrides(harness); });
 		run_test("standard_exact_five_search_tactics", [&] { test_standard_exact_five_search_tactics(harness); });
 		run_test("renju_search_tactics", [&] { test_renju_search_tactics(harness); });

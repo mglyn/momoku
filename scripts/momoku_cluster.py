@@ -830,7 +830,7 @@ def validate_spsa_result_record(res: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _SEARCH_PARAM_ENTRY_RE = re.compile(
-    r'\{\s*"([A-Za-z0-9_]+)"\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*&SearchParams::([A-Za-z0-9_]+)\s*,\s*"([A-Za-z0-9_]+)"\s*\}'
+    r'\{\s*"([A-Za-z0-9_]+)"\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*&SearchParams::([A-Za-z0-9_]+)\s*,\s*"([A-Za-z0-9_]+)"(?:\s*,\s*"([A-Za-z0-9_]+)"\s*,\s*"([A-Za-z0-9_]+)")?\s*\}'
 )
 _SEARCH_PARAM_ASSIGN_RE = re.compile(r"\bp\.([A-Za-z0-9_]+)\s*=\s*(-?\d+)\s*;")
 _FORBIDDEN_SPSA_PARAM_NAMES = frozenset(
@@ -894,6 +894,8 @@ def load_tunable_params_from_source(repo_dir: Path, rule: str = mt.DEFAULT_RULE)
         step = int(m.group(5))
         field_name = m.group(6)
         category = m.group(7)
+        group = m.group(8) or category
+        scope = m.group(9) or "shared"
         if field_name in rule_overrides:
             default_val = rule_overrides[field_name]
         params.append(
@@ -906,6 +908,8 @@ def load_tunable_params_from_source(repo_dir: Path, rule: str = mt.DEFAULT_RULE)
                 "max": hi,
                 "step": max(1, step),
                 "category": category,
+                "group": group,
+                "scope": scope,
             }
         )
     if not params:
@@ -966,6 +970,8 @@ def normalize_spsa_params(raw_params: Any) -> list[dict[str, Any]]:
                 "max": hi,
                 "step": step,
                 "category": str(item.get("category") or "custom"),
+                "group": str(item.get("group") or item.get("category") or "custom"),
+                "scope": str(item.get("scope") or "shared"),
             }
         )
     return out
@@ -7554,18 +7560,55 @@ def verify_job_creation_rule(resp: dict[str, Any], rule: str) -> None:
         )
 
 
+def _is_spsa_scope_eligible(entry: dict[str, Any], *, no_nnue: bool) -> bool:
+    scope = str(entry.get("scope") or "shared").strip().lower()
+    if scope == "fixed":
+        return False
+    if scope == "classical" and not no_nnue:
+        return False
+    if scope == "nnue" and no_nnue:
+        return False
+    return True
+
+
+def _reject_ineligible_spsa_param(entry: dict[str, Any], *, no_nnue: bool) -> None:
+    scope = str(entry.get("scope") or "shared").strip().lower()
+    name = entry.get("name")
+    if scope == "fixed":
+        raise ValueError(
+            f"parameter {name!r} has scope='fixed' (non-tunable control/collinear/OS margin); "
+            "pass explicit --param-spec Name=Init:Min:Max:Step only for deliberate manual ablations"
+        )
+    if scope == "classical" and not no_nnue:
+        raise ValueError(
+            f"parameter {name!r} has scope='classical' (inactive when NNUE is enabled); "
+            "use --no-nnue for classical tuning or omit it from NNUE SPSA"
+        )
+    if scope == "nnue" and no_nnue:
+        raise ValueError(
+            f"parameter {name!r} has scope='nnue' (inactive with --no-nnue); "
+            "enable NNUE or omit it from classical SPSA"
+        )
+
+
 def _resolve_spsa_cli_params(
     repo_dir: Path,
     rule: str,
     *,
     category: str | None = None,
+    group: str | None = None,
     params_csv: str | None = None,
     param_specs: list[str] | None = None,
+    no_nnue: bool = False,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     by_name_idx: dict[str, int] = {}
 
-    if params_csv or category or not param_specs:
+    selectors_used = sum(bool(x) for x in (params_csv, group, category))
+    if selectors_used > 1:
+        raise ValueError("specify at most one of --params, --group, or --category (you may combine any with --param-spec)")
+
+    if params_csv or group or category or not param_specs:
         catalog = load_tunable_params_from_source(repo_dir, rule=rule)
         cat_by_ci = {p["name"].lower(): p for p in catalog}
         if params_csv:
@@ -7576,21 +7619,42 @@ def _resolve_spsa_cli_params(
                 entry = cat_by_ci.get(w.lower())
                 if entry is None:
                     raise ValueError(f"unknown tunable parameter {w!r} in src/search_params.h")
+                _reject_ineligible_spsa_param(entry, no_nnue=no_nnue)
                 key = entry["name"].lower()
                 if key not in by_name_idx:
                     by_name_idx[key] = len(selected)
                     selected.append(dict(entry))
+        elif group:
+            wanted_groups = [x.strip().lower() for x in str(group).split(",") if x.strip()]
+            if not wanted_groups:
+                raise ValueError("--group must list at least one tune group name")
+            known_groups = {str(p.get("group") or "").lower() for p in catalog}
+            for wg in wanted_groups:
+                if wg not in known_groups:
+                    avail = sorted(g for g in known_groups if g != "fixed")
+                    raise ValueError(f"unknown SPSA group {wg!r}; expected one of {avail}")
+                matched_group = [e for e in catalog if str(e.get("group") or "").lower() == wg]
+                eligible = [e for e in matched_group if _is_spsa_scope_eligible(e, no_nnue=no_nnue)]
+                if not eligible:
+                    _reject_ineligible_spsa_param(matched_group[0], no_nnue=no_nnue)
+                for entry in eligible:
+                    key = entry["name"].lower()
+                    if key not in by_name_idx:
+                        by_name_idx[key] = len(selected)
+                        selected.append(dict(entry))
         elif category:
             cat_l = str(category).strip().lower()
             for entry in catalog:
+                if not _is_spsa_scope_eligible(entry, no_nnue=no_nnue):
+                    continue
                 if cat_l == "all" or str(entry.get("category") or "").lower() == cat_l:
                     key = entry["name"].lower()
                     if key not in by_name_idx:
                         by_name_idx[key] = len(selected)
                         selected.append(dict(entry))
             if not selected:
-                avail = sorted({str(p.get("category") or "") for p in catalog})
-                raise ValueError(f"unknown SPSA category {category!r}; expected 'all' or one of {avail}")
+                avail = sorted({str(p.get("category") or "") for p in catalog if _is_spsa_scope_eligible(p, no_nnue=no_nnue)})
+                raise ValueError(f"no eligible SPSA params for category {category!r}; expected 'all' or one of {avail}")
 
     for raw_spec in param_specs or []:
         parsed = parse_param_spec(raw_spec)
@@ -7774,8 +7838,10 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         repo_dir,
         rule,
         category=args.category,
+        group=args.group,
         params_csv=args.params,
         param_specs=args.param_spec,
+        no_nnue=bool(args.no_nnue),
     )
     draw_adj = mt.resolve_draw_adjudication(args)
     payload = {
@@ -7929,8 +7995,10 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
                     repo_dir,
                     rule,
                     category=spec.pop("category", None),
+                    group=spec.pop("group", None),
                     params_csv=p_csv,
                     param_specs=spec.pop("param_specs", None),
+                    no_nnue=bool(spec.get("no_nnue", False)),
                 )
         elif kind == "tournament":
             ps_out = []
@@ -8337,7 +8405,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit external engine binary digest '[Platform/Arch=]SHA256'",
     )
     p_spsa.add_argument("--base-opt", action="append", default=[], help="Fixed UCI option KEY=VALUE applied to both +/- perturbations")
-    p_spsa.add_argument("--category", default=None, help="Parameter category from src/search_params.h (pruning, ordering, nnue, aspiration, all)")
+    p_spsa.add_argument(
+        "--group",
+        default=None,
+        help="Orthogonal SPSA tuneGroup from src/search_params.h (comma-separated: policy_lmr, forward_pruning, ordering, time, aspiration, scale, discrete, classical)",
+    )
+    p_spsa.add_argument("--category", default=None, help="Legacy parameter category from src/search_params.h (pruning, ordering, nnue, aspiration, time, all; excludes fixed/inactive scopes)")
     p_spsa.add_argument("--params", default=None, help="Comma-separated parameter names from src/search_params.h")
     p_spsa.add_argument("--param-spec", action="append", default=[], help="Explicit parameter spec 'Name=Init:Min:Max:Step' (repeatable)")
     p_spsa.add_argument("--pairs-per-batch", type=int, default=2, help="Opening pairs played per async SPSA micro-batch (default: 2)")

@@ -13,7 +13,7 @@
 #include <optional>
 #include <string_view>
 
-// Flat POD snapshot of all tunable search, pruning, and move-ordering parameters.
+// Flat POD snapshot of all UCI-exposed search, pruning, ordering, and clock parameters.
 // Copied onto each Worker at search start so hot search paths never touch std::map.
 struct SearchParams {
 	// NNUE evaluation & pruning controls
@@ -64,7 +64,7 @@ struct SearchParams {
 	int policyPruneSlope = 24;
 
 	// Clock time management (only used for `go btime/wtime/binc/winc`).
-	// moveOverhead: ms reserved per move for protocol / OS latency.
+	// moveOverhead: ms reserved per move for protocol / OS latency (fixed, never SPSA-tuned).
 	// timeMovesToGo: assumed remaining own moves when splitting the clock.
 	// timeOptimumPct / timeMaximumPct: soft per-move target and hard cap (percent of the target).
 	// timeIterStopPct: no new iteration once this share of the target is used.
@@ -75,6 +75,23 @@ struct SearchParams {
 	int timeIterStopPct = 60;
 };
 
+// Descriptor for a UCI-exposed SearchParams field.
+//   category:  coarse legacy bucket ("nnue", "pruning", "aspiration", "ordering", "time")
+//   tuneGroup: orthogonal SPSA cluster:
+//     - "policy_lmr"      (6): Policy-LMR + shallow Policy pruning (tightly coupled, high leverage)
+//     - "forward_pruning" (8): Razoring, RFP/Futility, continuous LMP slope
+//     - "ordering"        (7): NNUE policy weight, history divisors/bonuses, countermove
+//     - "time"            (4): Clock allocation (must be tuned independently at target TC)
+//     - "aspiration"      (3): Aspiration window depth/delta
+//     - "scale"           (1): NNUE value scale
+//     - "discrete"        (7): Small-step (step=1) discrete thresholds (prefer direct SPRT/grid)
+//     - "classical"       (2): Classical-only policy weights (inactive under NNUE)
+//     - "fixed"           (6): Mode switches, collinear multipliers, safety/OS margins (never SPSA)
+//   tuneScope: runtime & SPSA eligibility:
+//     - "shared":    active in both NNUE and classical search
+//     - "nnue":      active only when NNUE is enabled
+//     - "classical": active only when NNUE is disabled
+//     - "fixed":     excluded from automated SPSA selection (manual --param-spec override only)
 struct TuneParamDesc {
 	const char* name;
 	int defaultValue;
@@ -83,66 +100,75 @@ struct TuneParamDesc {
 	int step;
 	int SearchParams::* field;
 	const char* category;
+	const char* tuneGroup;
+	const char* tuneScope;
 };
 
-inline constexpr std::array<TuneParamDesc, 30> TUNE_PARAM_DESCS{{
-	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue"},
-	{"NNUEPruning", 0, 0, 2, 1, &SearchParams::nnuePruning, "nnue"},
-	{"NNUERazorScale", 100, 25, 300, 10, &SearchParams::nnueRazorScale, "nnue"},
-	{"NNUEFutilityScale", 100, 25, 300, 10, &SearchParams::nnueFutilityScale, "nnue"},
-	{"NNUEMoveCountScale", 100, 25, 300, 10, &SearchParams::nnueMoveCountScale, "nnue"},
+inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
+	// Scale & fixed NNUE controls
+	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue", "scale", "nnue"},
+	{"NNUEPruning", 0, 0, 2, 1, &SearchParams::nnuePruning, "nnue", "fixed", "fixed"},
+	{"NNUERazorScale", 100, 25, 300, 10, &SearchParams::nnueRazorScale, "nnue", "fixed", "fixed"},
+	{"NNUEFutilityScale", 100, 25, 300, 10, &SearchParams::nnueFutilityScale, "nnue", "fixed", "fixed"},
+	{"NNUEMoveCountScale", 100, 25, 300, 10, &SearchParams::nnueMoveCountScale, "nnue", "fixed", "fixed"},
 
-	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning"},
-	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning"},
-	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning"},
-	{"FutilityMaxDepth", 24, 0, 32, 1, &SearchParams::futilityMaxDepth, "pruning"},
-	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning"},
-	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning"},
-	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning"},
-	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning"},
-	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning"},
-	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning"},
-	{"LMPBase", 1, 1, 20, 1, &SearchParams::lmpBase, "pruning"},
-	{"TrivialPruneDepth", 3, 0, 12, 1, &SearchParams::trivialPruneDepth, "pruning"},
-	{"DispersedPruneDepth", 3, 0, 12, 1, &SearchParams::dispersedPruneDepth, "pruning"},
-	{"DispersedDistance", 2, 2, 10, 1, &SearchParams::dispersedDistance, "pruning"},
-	{"QSearchQuietLimit", 5, 0, 16, 1, &SearchParams::qsearchQuietLimit, "pruning"},
+	// Forward-pruning continuous cluster
+	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning", "forward_pruning", "shared"},
+	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning", "forward_pruning", "shared"},
+	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning", "forward_pruning", "shared"},
+	{"FutilityMaxDepth", 24, 0, 32, 1, &SearchParams::futilityMaxDepth, "pruning", "forward_pruning", "shared"},
+	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning", "forward_pruning", "shared"},
+	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning", "forward_pruning", "shared"},
+	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning", "forward_pruning", "shared"},
+	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning", "forward_pruning", "shared"},
 
-	{"AspirationMinDepth", 5, 1, 16, 1, &SearchParams::aspirationMinDepth, "aspiration"},
-	{"AspirationDeltaBase", 9, 4, 200, 4, &SearchParams::aspirationDeltaBase, "aspiration"},
-	{"AspirationDeltaDiv", 40483, 4000, 200000, 4000, &SearchParams::aspirationDeltaDiv, "aspiration"},
+	// Discrete small-integer pruning thresholds (step=1; prefer direct SPRT/grid over noisy SPSA)
+	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning", "discrete", "shared"},
+	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning", "discrete", "shared"},
+	{"LMPBase", 1, 1, 20, 1, &SearchParams::lmpBase, "pruning", "discrete", "shared"},
+	{"TrivialPruneDepth", 3, 0, 12, 1, &SearchParams::trivialPruneDepth, "pruning", "discrete", "shared"},
+	{"DispersedPruneDepth", 3, 0, 12, 1, &SearchParams::dispersedPruneDepth, "pruning", "discrete", "shared"},
+	{"DispersedDistance", 2, 2, 10, 1, &SearchParams::dispersedDistance, "pruning", "discrete", "shared"},
+	{"QSearchQuietLimit", 5, 0, 16, 1, &SearchParams::qsearchQuietLimit, "pruning", "discrete", "shared"},
 
-	{"PolicySelfWeight", 83, 0, 400, 10, &SearchParams::policySelfWeight, "ordering"},
-	{"PolicyOppWeight", 101, 0, 400, 10, &SearchParams::policyOppWeight, "ordering"},
-	{"HistoryThreatDiv", 161, 16, 1024, 16, &SearchParams::historyThreatDiv, "ordering"},
-	{"HistoryQuietDiv", 266, 16, 1024, 32, &SearchParams::historyQuietDiv, "ordering"},
-	{"CounterMoveBonus", 29, 0, 200, 5, &SearchParams::counterMoveBonus, "ordering"},
-	{"HistoryBonusQuad", 24, 0, 100, 5, &SearchParams::historyBonusQuad, "ordering"},
-	{"HistoryBonusLin", 73, 0, 400, 15, &SearchParams::historyBonusLin, "ordering"},
-}};
+	// Aspiration window cluster
+	{"AspirationMinDepth", 5, 1, 16, 1, &SearchParams::aspirationMinDepth, "aspiration", "aspiration", "shared"},
+	{"AspirationDeltaBase", 9, 4, 200, 4, &SearchParams::aspirationDeltaBase, "aspiration", "aspiration", "shared"},
+	{"AspirationDeltaDiv", 40483, 4000, 200000, 4000, &SearchParams::aspirationDeltaDiv, "aspiration", "aspiration",
+	 "shared"},
 
-// Additional ordering and policy-LMR/pruning parameters kept alongside for completeness.
-inline constexpr std::array<TuneParamDesc, 14> EXTRA_TUNE_PARAM_DESCS{{
-	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering"},
-	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering"},
-	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering"},
-	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning"},
-	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning"},
-	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning"},
-	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning"},
-	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning"},
-	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning"},
-	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time"},
-	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time"},
-	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time"},
-	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time"},
-	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time"},
+	// Classical-only policy weights (dead under NNUE)
+	{"PolicySelfWeight", 83, 0, 400, 10, &SearchParams::policySelfWeight, "ordering", "classical", "classical"},
+	{"PolicyOppWeight", 101, 0, 400, 10, &SearchParams::policyOppWeight, "ordering", "classical", "classical"},
+
+	// Move ordering & history gravity cluster
+	{"HistoryThreatDiv", 161, 16, 1024, 16, &SearchParams::historyThreatDiv, "ordering", "ordering", "shared"},
+	{"HistoryQuietDiv", 266, 16, 1024, 32, &SearchParams::historyQuietDiv, "ordering", "ordering", "shared"},
+	{"CounterMoveBonus", 29, 0, 200, 5, &SearchParams::counterMoveBonus, "ordering", "ordering", "shared"},
+	{"HistoryBonusQuad", 24, 0, 100, 5, &SearchParams::historyBonusQuad, "ordering", "ordering", "shared"},
+	{"HistoryBonusLin", 73, 0, 400, 15, &SearchParams::historyBonusLin, "ordering", "ordering", "shared"},
+	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering", "ordering", "shared"},
+	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering", "ordering", "nnue"},
+	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering", "fixed", "fixed"},
+
+	// Policy-LMR & shallow NNUE policy pruning cluster
+	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning", "policy_lmr", "nnue"},
+	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning", "policy_lmr", "nnue"},
+	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning", "policy_lmr", "nnue"},
+	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning", "policy_lmr", "nnue"},
+
+	// Clock time management (MoveOverhead is fixed; tune time cluster independently at target TC)
+	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time", "fixed", "fixed"},
+	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time", "time", "shared"},
+	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "shared"},
+	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "shared"},
+	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "shared"},
 }};
 
 template <typename Fn> inline void forEachTuneParam(Fn&& fn) {
 	for (const auto& desc : TUNE_PARAM_DESCS)
-		fn(desc);
-	for (const auto& desc : EXTRA_TUNE_PARAM_DESCS)
 		fn(desc);
 }
 
@@ -150,19 +176,23 @@ inline const TuneParamDesc* findTuneParam(std::string_view name) {
 	for (const auto& desc : TUNE_PARAM_DESCS)
 		if (name == desc.name)
 			return &desc;
-	for (const auto& desc : EXTRA_TUNE_PARAM_DESCS)
-		if (name == desc.name)
-			return &desc;
 	return nullptr;
 }
 
+// Freestyle NNUE-tuned default search parameters (matches SearchParams{}).
+constexpr SearchParams makeFreestyleDefaultSearchParams() noexcept {
+	return SearchParams{};
+}
+
 // Standard (exact-5, overlines do not win) NNUE-tuned default search parameters.
-// Tuned via 29-parameter SPSA strictly on bench/openings/stc_standard_256.json
-// (Polyak-Ruppert average of the final 50 iterations; classical-only PolicySelf/OppWeight
-// and clock-management parameters remain at Freestyle defaults).
+// Core pruning/ordering/LMR fields were tuned via 29-parameter SPSA strictly on
+// bench/openings/stc_standard_256.json (Polyak-Ruppert average of the final 50 iterations).
+// All tunable search/clock parameters are pinned explicitly here so future Freestyle
+// tuning updates to SearchParams{} cannot silently drift Standard defaults.
 constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	SearchParams p{};
 	p.nnueValueScale = 95;
+	p.razorMaxDepth = 14;
 	p.razorBase = 64;
 	p.razorQuad = 14;
 	p.futilityMaxDepth = 23;
@@ -170,7 +200,15 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	p.futilitySlope = 32;
 	p.futilityTtSlope = 53;
 	p.iirCutDepth = 8;
+	p.iirReduction = 2;
 	p.lmpDepthCoeff = 12;
+	p.lmpBase = 1;
+	p.trivialPruneDepth = 3;
+	p.dispersedPruneDepth = 3;
+	p.dispersedDistance = 2;
+	p.qsearchQuietLimit = 5;
+	p.aspirationMinDepth = 5;
+	p.aspirationDeltaBase = 9;
 	p.aspirationDeltaDiv = 39166;
 	p.historyThreatDiv = 159;
 	p.historyQuietDiv = 253;
@@ -182,6 +220,57 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	p.policyLmrBias = 465;
 	p.policyLmrScale = 233;
 	p.policyLmrMax = 540;
+	p.policyPruneMaxDepth = 16;
+	p.policyPruneBias = 372;
+	p.policyPruneSlope = 24;
+	p.timeMovesToGo = 20;
+	p.timeOptimumPct = 100;
+	p.timeMaximumPct = 400;
+	p.timeIterStopPct = 60;
+	return p;
+}
+
+// Renju (Black forbidden moves, dual Black/White NNUE weights) default search parameters.
+// Currently pins the verified baseline values explicitly (not yet independently tuned on
+// stc_uho_renju) so future Freestyle SPSA updates to SearchParams{} never silently drift Renju.
+constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
+	SearchParams p{};
+	p.nnueValueScale = 100;
+	p.razorMaxDepth = 14;
+	p.razorBase = 43;
+	p.razorQuad = 12;
+	p.futilityMaxDepth = 24;
+	p.futilityBase = 35;
+	p.futilitySlope = 34;
+	p.futilityTtSlope = 42;
+	p.iirCutDepth = 7;
+	p.iirReduction = 2;
+	p.lmpDepthCoeff = 11;
+	p.lmpBase = 1;
+	p.trivialPruneDepth = 3;
+	p.dispersedPruneDepth = 3;
+	p.dispersedDistance = 2;
+	p.qsearchQuietLimit = 5;
+	p.aspirationMinDepth = 5;
+	p.aspirationDeltaBase = 9;
+	p.aspirationDeltaDiv = 40483;
+	p.historyThreatDiv = 161;
+	p.historyQuietDiv = 266;
+	p.counterMoveBonus = 29;
+	p.historyBonusQuad = 24;
+	p.historyBonusLin = 73;
+	p.historyBonusBias = 107;
+	p.nnuePolicyWeight = 52;
+	p.policyLmrBias = 486;
+	p.policyLmrScale = 252;
+	p.policyLmrMax = 500;
+	p.policyPruneMaxDepth = 16;
+	p.policyPruneBias = 372;
+	p.policyPruneSlope = 24;
+	p.timeMovesToGo = 20;
+	p.timeOptimumPct = 100;
+	p.timeMaximumPct = 400;
+	p.timeIterStopPct = 60;
 	return p;
 }
 
@@ -189,9 +278,9 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 // Keeping all rule parameter tables in search_params.h lets rule.h stay a minimal rule-ID
 // header and makes cross-rule parameter comparison and tuning self-contained.
 inline constexpr std::array<SearchParams, RULE_NB> RULE_DEFAULT_SEARCH_PARAMS{{
-	SearchParams{},					   // Rule::Freestyle
-	makeStandardDefaultSearchParams(), // Rule::Standard
-	SearchParams{},					   // Rule::Renju
+	makeFreestyleDefaultSearchParams(), // Rule::Freestyle
+	makeStandardDefaultSearchParams(),	// Rule::Standard
+	makeRenjuDefaultSearchParams(),		// Rule::Renju
 }};
 
 constexpr const SearchParams& defaultSearchParams(Rule rule) noexcept {
@@ -204,10 +293,6 @@ static_assert(
 	[]() constexpr {
 		const SearchParams& defaults = defaultSearchParams(Rule::Freestyle);
 		for (const auto& desc : TUNE_PARAM_DESCS) {
-			if (defaults.*(desc.field) != desc.defaultValue)
-				return false;
-		}
-		for (const auto& desc : EXTRA_TUNE_PARAM_DESCS) {
 			if (defaults.*(desc.field) != desc.defaultValue)
 				return false;
 		}
@@ -225,15 +310,37 @@ static_assert(
 				if (v < desc.minValue || v > desc.maxValue)
 					return false;
 			}
-			for (const auto& desc : EXTRA_TUNE_PARAM_DESCS) {
-				const int v = defaults.*(desc.field);
-				if (v < desc.minValue || v > desc.maxValue)
+		}
+		return true;
+	}(),
+	"All per-rule defaultSearchParams must stay within TuneParamDesc [minValue, maxValue]");
+
+// Validate parameter catalog uniqueness, orthogonal tuneGroup values, and tuneScope consistency.
+static_assert(
+	[]() constexpr {
+		for (size_t i = 0; i < TUNE_PARAM_DESCS.size(); ++i) {
+			const auto& d = TUNE_PARAM_DESCS[i];
+			const std::string_view name(d.name);
+			const std::string_view cat(d.category);
+			const std::string_view grp(d.tuneGroup);
+			const std::string_view scope(d.tuneScope);
+			if (name.empty() || cat.empty() || grp.empty() || d.step < 1 || d.minValue > d.maxValue)
+				return false;
+			const bool validScope = (scope == "shared" || scope == "nnue" || scope == "classical" || scope == "fixed");
+			if (!validScope)
+				return false;
+			if ((grp == "fixed") != (scope == "fixed"))
+				return false;
+			if ((grp == "classical") != (scope == "classical"))
+				return false;
+			for (size_t j = i + 1; j < TUNE_PARAM_DESCS.size(); ++j) {
+				if (name == TUNE_PARAM_DESCS[j].name)
 					return false;
 			}
 		}
 		return true;
 	}(),
-	"All per-rule defaultSearchParams must stay within TuneParamDesc [minValue, maxValue]");
+	"TUNE_PARAM_DESCS names must be unique with valid tuneGroup/tuneScope invariants");
 
 // Resolve effective SearchParams from a base defaults snapshot, preserving any explicitly
 // overridden parameter while letting all non-overridden fields inherit the defaults.
