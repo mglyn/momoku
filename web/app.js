@@ -1197,7 +1197,7 @@
         state.renjuLastBuffers = { black: null, white: null };
         updateRenjuSlotButtons();
       }
-      setNnueBadge("pill-warn", "权重未加载", true);
+      setNnueBadge("pill-err", "权重未加载", true);
       const meta = getRuleMeta(state.rule);
       $("weight-status").textContent = meta.dualWeight
         ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
@@ -1436,7 +1436,7 @@
 
   function setNnueBadge(cls, text, warnIcon = false) {
     const el = $("badge-nnue");
-    el.className = `status-pill ${cls}`;
+    el.className = `status-pill board-nnue-pill ${cls}`;
     el.innerHTML = `${warnIcon ? ICON_WARN_EXCL : '<span class="dot"></span>'}<span>${esc(text)}</span>`;
   }
 
@@ -1444,7 +1444,7 @@
     if (state.nnueLoaded) {
       setNnueBadge("pill-ok", "NNUE");
     } else {
-      setNnueBadge("pill-warn", "权重未加载", true);
+      setNnueBadge("pill-err", "权重未加载", true);
     }
   }
 
