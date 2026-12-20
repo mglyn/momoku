@@ -2717,25 +2717,33 @@ console.log('REPORT_TPL_OK');
             {"name": "PolicyPruneBias", "default": 372, "min": 0, "max": 600, "step": 20, "category": "pruning", "group": "policy_lmr", "scope": "nnue"},
             {"name": "PolicySelfWeight", "default": 83, "min": 0, "max": 400, "step": 10, "category": "ordering", "group": "classical", "scope": "classical"},
             {"name": "MoveOverhead", "default": 10, "min": 0, "max": 500, "step": 5, "category": "time", "group": "fixed", "scope": "fixed"},
+            {"name": "TimeMovesToGo", "default": 20, "min": 6, "max": 60, "step": 2, "category": "time", "group": "time", "scope": "clock"},
             {"name": "RazorBase", "default": 43, "min": 0, "max": 500, "step": 12, "category": "pruning", "group": "forward_pruning", "scope": "shared"},
         ]
-        # Fixed param rejected by --params.
-        args_fixed = self.parser.parse_args([
-            "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
-            "--params", "MoveOverhead", "--iterations", "1", "--pairs-per-iter", "1",
-            "--workers", "1", "--output", str(self.root / "spsa_fixed_err"),
-        ])
-        with patch.object(mt, "query_tuneparams", return_value=fake_catalog), self.assertRaises(ValueError):
-            mt.cmd_spsa(args_fixed)
+        # Fixed param, clock-only group, empty --group ",", NNUE-only group under --no-nnue, and legacy missing-meta --group all fail fast.
+        for bad_flags in (
+            ["--params", "MoveOverhead"],
+            ["--group", "time"],
+            ["--category", "time"],
+            ["--group", ","],
+            ["--group", "policy_lmr"],
+        ):
+            args_bad = self.parser.parse_args([
+                "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
+                *bad_flags, "--iterations", "1", "--pairs-per-iter", "1",
+                "--workers", "1", "--output", str(self.root / "spsa_bad_err"),
+            ])
+            with self.subTest(bad_flags=bad_flags), patch.object(mt, "query_tuneparams", return_value=fake_catalog), self.assertRaises(ValueError):
+                mt.cmd_spsa(args_bad)
 
-        # NNUE-only group rejected under --no-nnue.
-        args_nnue_only = self.parser.parse_args([
+        legacy_catalog = [{"name": "RazorBase", "default": 43, "min": 0, "max": 500, "step": 12, "category": "pruning"}]
+        args_legacy = self.parser.parse_args([
             "spsa", "--engine", sys.executable, "--no-nnue", "--openings", str(book),
-            "--group", "policy_lmr", "--iterations", "1", "--pairs-per-iter", "1",
-            "--workers", "1", "--output", str(self.root / "spsa_nnue_err"),
+            "--group", "forward_pruning", "--iterations", "1", "--pairs-per-iter", "1",
+            "--workers", "1", "--output", str(self.root / "spsa_legacy_err"),
         ])
-        with patch.object(mt, "query_tuneparams", return_value=fake_catalog), self.assertRaises(ValueError):
-            mt.cmd_spsa(args_nnue_only)
+        with patch.object(mt, "query_tuneparams", return_value=legacy_catalog), self.assertRaises(ValueError):
+            mt.cmd_spsa(args_legacy)
 
         # Eligible shared group runs cleanly under --no-nnue and tunes only that group.
         out_ok = self.root / "spsa_group_ok"

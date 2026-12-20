@@ -4825,14 +4825,24 @@ def cmd_spsa(args: argparse.Namespace) -> int:
             )
     all_params = query_tuneparams(engine_bin, rule=rule)
     by_name = {p["name"]: p for p in all_params}
+    nnue_policy_disabled = any(
+        k.lower() == "nnuepolicyweight" and str(v).strip().lstrip("-").isdigit() and int(str(v).strip()) <= 0
+        for k, v in fixed_opts.items()
+    )
 
     def _scope_ok(entry: dict[str, Any]) -> bool:
         scope = str(entry.get("scope") or "shared").strip().lower()
+        group = str(entry.get("group") or entry["category"]).strip().lower()
         if scope == "fixed":
+            return False
+        if scope == "clock":
+            # Local cmd_spsa only supports nodes/movetime (not real clock time management).
             return False
         if scope == "classical" and use_nnue:
             return False
         if scope == "nnue" and not use_nnue:
+            return False
+        if nnue_policy_disabled and group == "policy_lmr":
             return False
         return True
 
@@ -4840,6 +4850,16 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         if _scope_ok(entry):
             return
         scope = str(entry.get("scope") or "shared").strip().lower()
+        group = str(entry.get("group") or entry["category"]).strip().lower()
+        if scope == "clock":
+            raise ValueError(
+                f"Parameter {entry['name']!r} has scope='clock' and is inactive in local "
+                f"mode={args.mode!r}; tune clock parameters via cluster submit-spsa --mode clock"
+            )
+        if nnue_policy_disabled and group == "policy_lmr":
+            raise ValueError(
+                f"Parameter {entry['name']!r} belongs to group='policy_lmr' which is inactive when NNUEPolicyWeight=0"
+            )
         raise ValueError(
             f"Parameter {entry['name']!r} has scope={scope!r} and is not eligible for "
             f"{'NNUE' if use_nnue else 'classical'} SPSA"
@@ -4851,19 +4871,30 @@ def cmd_spsa(args: argparse.Namespace) -> int:
 
     if args.params:
         selected_names = [x.strip() for x in args.params.split(",") if x.strip()]
+        if not selected_names:
+            raise ValueError("--params must list at least one parameter name")
         for name in selected_names:
             if name not in by_name:
                 raise ValueError(f"Unknown tunable parameter '{name}'. Available: {sorted(by_name)}")
             _assert_scope_ok(by_name[name])
         tuned_defs = [by_name[n] for n in selected_names]
     elif getattr(args, "group", None):
+        if not all("group" in p and "scope" in p for p in all_params):
+            raise ValueError(
+                "SPSA --group requires 'group' and 'scope' metadata in engine tuneparams JSON; "
+                "rebuild engine or pass --params"
+            )
         groups = [g.strip().lower() for g in args.group.split(",") if g.strip()]
+        if not groups:
+            raise ValueError("--group must list at least one tune group name")
         known_groups = {str(p.get("group") or p["category"]).lower() for p in all_params}
         tuned_defs = []
         seen_names: set[str] = set()
         for g in groups:
             if g not in known_groups:
-                raise ValueError(f"Unknown tune group {g!r}. Available: {sorted(x for x in known_groups if x != 'fixed')}")
+                raise ValueError(
+                    f"Unknown tune group {g!r}. Available: {sorted(x for x in known_groups if x not in ('fixed', 'time'))}"
+                )
             matched = [p for p in all_params if str(p.get("group") or p["category"]).lower() == g]
             eligible = [p for p in matched if _scope_ok(p)]
             if not eligible:
@@ -4874,6 +4905,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                     tuned_defs.append(p)
     elif args.category:
         cats = {c.strip().lower() for c in args.category.split(",") if c.strip()}
+        if not cats:
+            raise ValueError("--category must list at least one category name")
         tuned_defs = [
             p for p in all_params if _scope_ok(p) and ("all" in cats or str(p["category"]).lower() in cats)
         ]
@@ -6444,9 +6477,9 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument(
         "--group",
         default=None,
-        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,ordering,time,aspiration,scale,discrete,classical",
+        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,ordering,aspiration,scale,discrete,classical (time requires cluster --mode clock)",
     )
-    ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,time,all")
+    ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,all")
     ps.add_argument("--fixed-opt", action="append", help="Fixed UCI options (KEY=VALUE)")
     ps.add_argument("--mode", choices=("nodes", "movetime"), default="nodes")
     ps.add_argument("--nodes", type=int, default=8_000)

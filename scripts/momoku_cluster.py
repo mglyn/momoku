@@ -894,6 +894,7 @@ def load_tunable_params_from_source(repo_dir: Path, rule: str = mt.DEFAULT_RULE)
         step = int(m.group(5))
         field_name = m.group(6)
         category = m.group(7)
+        has_meta = bool(m.group(8) and m.group(9))
         group = m.group(8) or category
         scope = m.group(9) or "shared"
         if field_name in rule_overrides:
@@ -910,6 +911,7 @@ def load_tunable_params_from_source(repo_dir: Path, rule: str = mt.DEFAULT_RULE)
                 "category": category,
                 "group": group,
                 "scope": scope,
+                "_has_group_meta": has_meta,
             }
         )
     if not params:
@@ -7560,35 +7562,72 @@ def verify_job_creation_rule(resp: dict[str, Any], rule: str) -> None:
         )
 
 
-def _is_spsa_scope_eligible(entry: dict[str, Any], *, no_nnue: bool) -> bool:
+def _is_spsa_scope_eligible(
+    entry: dict[str, Any],
+    *,
+    no_nnue: bool,
+    mode: str = "clock",
+    nnue_policy_disabled: bool = False,
+) -> bool:
     scope = str(entry.get("scope") or "shared").strip().lower()
+    group = str(entry.get("group") or entry.get("category") or "").strip().lower()
     if scope == "fixed":
+        return False
+    if scope == "clock" and str(mode or "").strip().lower() != "clock":
         return False
     if scope == "classical" and not no_nnue:
         return False
     if scope == "nnue" and no_nnue:
         return False
+    if nnue_policy_disabled and group == "policy_lmr":
+        return False
     return True
 
 
-def _reject_ineligible_spsa_param(entry: dict[str, Any], *, no_nnue: bool) -> None:
+def _reject_ineligible_spsa_param(
+    entry: dict[str, Any],
+    *,
+    no_nnue: bool,
+    mode: str = "clock",
+    nnue_policy_disabled: bool = False,
+) -> None:
     scope = str(entry.get("scope") or "shared").strip().lower()
+    group = str(entry.get("group") or entry.get("category") or "").strip().lower()
     name = entry.get("name")
     if scope == "fixed":
         raise ValueError(
             f"parameter {name!r} has scope='fixed' (non-tunable control/collinear/OS margin); "
             "pass explicit --param-spec Name=Init:Min:Max:Step only for deliberate manual ablations"
         )
+    if scope == "clock" and str(mode or "").strip().lower() != "clock":
+        raise ValueError(
+            f"parameter {name!r} has scope='clock' (ignored in mode={mode!r}); "
+            "pass --mode clock to tune clock time-management parameters"
+        )
     if scope == "classical" and not no_nnue:
         raise ValueError(
-            f"parameter {name!r} has scope='classical' (inactive when NNUE is enabled); "
-            "use --no-nnue for classical tuning or omit it from NNUE SPSA"
+            f"parameter {name!r} has scope='classical' (excluded from default NNUE SPSA); "
+            "use --no-nnue for classical tuning or pass explicit --param-spec for manual ablations"
         )
     if scope == "nnue" and no_nnue:
         raise ValueError(
             f"parameter {name!r} has scope='nnue' (inactive with --no-nnue); "
             "enable NNUE or omit it from classical SPSA"
         )
+    if nnue_policy_disabled and group == "policy_lmr":
+        raise ValueError(
+            f"parameter {name!r} belongs to group='policy_lmr' which is inactive when NNUEPolicyWeight=0"
+        )
+
+
+def _has_zero_nnue_policy_weight(opts: dict[str, Any] | None) -> bool:
+    for k, v in (opts or {}).items():
+        if str(k).strip().lower() == "nnuepolicyweight":
+            try:
+                return int(str(v).strip()) <= 0
+            except ValueError:
+                return False
+    return False
 
 
 def _resolve_spsa_cli_params(
@@ -7600,9 +7639,12 @@ def _resolve_spsa_cli_params(
     params_csv: str | None = None,
     param_specs: list[str] | None = None,
     no_nnue: bool = False,
+    mode: str = "clock",
+    base_opts: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     by_name_idx: dict[str, int] = {}
+    nnue_policy_disabled = _has_zero_nnue_policy_weight(base_opts)
 
     selectors_used = sum(bool(x) for x in (params_csv, group, category))
     if selectors_used > 1:
@@ -7619,12 +7661,19 @@ def _resolve_spsa_cli_params(
                 entry = cat_by_ci.get(w.lower())
                 if entry is None:
                     raise ValueError(f"unknown tunable parameter {w!r} in src/search_params.h")
-                _reject_ineligible_spsa_param(entry, no_nnue=no_nnue)
+                _reject_ineligible_spsa_param(
+                    entry, no_nnue=no_nnue, mode=mode, nnue_policy_disabled=nnue_policy_disabled
+                )
                 key = entry["name"].lower()
                 if key not in by_name_idx:
                     by_name_idx[key] = len(selected)
                     selected.append(dict(entry))
         elif group:
+            if not all(bool(p.get("_has_group_meta", False)) for p in catalog):
+                raise ValueError(
+                    "SPSA --group requires explicit tuneGroup/tuneScope metadata in src/search_params.h; "
+                    "upgrade the catalog checkout or use --params / --param-spec"
+                )
             wanted_groups = [x.strip().lower() for x in str(group).split(",") if x.strip()]
             if not wanted_groups:
                 raise ValueError("--group must list at least one tune group name")
@@ -7634,9 +7683,17 @@ def _resolve_spsa_cli_params(
                     avail = sorted(g for g in known_groups if g != "fixed")
                     raise ValueError(f"unknown SPSA group {wg!r}; expected one of {avail}")
                 matched_group = [e for e in catalog if str(e.get("group") or "").lower() == wg]
-                eligible = [e for e in matched_group if _is_spsa_scope_eligible(e, no_nnue=no_nnue)]
+                eligible = [
+                    e
+                    for e in matched_group
+                    if _is_spsa_scope_eligible(
+                        e, no_nnue=no_nnue, mode=mode, nnue_policy_disabled=nnue_policy_disabled
+                    )
+                ]
                 if not eligible:
-                    _reject_ineligible_spsa_param(matched_group[0], no_nnue=no_nnue)
+                    _reject_ineligible_spsa_param(
+                        matched_group[0], no_nnue=no_nnue, mode=mode, nnue_policy_disabled=nnue_policy_disabled
+                    )
                 for entry in eligible:
                     key = entry["name"].lower()
                     if key not in by_name_idx:
@@ -7645,7 +7702,9 @@ def _resolve_spsa_cli_params(
         elif category:
             cat_l = str(category).strip().lower()
             for entry in catalog:
-                if not _is_spsa_scope_eligible(entry, no_nnue=no_nnue):
+                if not _is_spsa_scope_eligible(
+                    entry, no_nnue=no_nnue, mode=mode, nnue_policy_disabled=nnue_policy_disabled
+                ):
                     continue
                 if cat_l == "all" or str(entry.get("category") or "").lower() == cat_l:
                     key = entry["name"].lower()
@@ -7653,8 +7712,18 @@ def _resolve_spsa_cli_params(
                         by_name_idx[key] = len(selected)
                         selected.append(dict(entry))
             if not selected:
-                avail = sorted({str(p.get("category") or "") for p in catalog if _is_spsa_scope_eligible(p, no_nnue=no_nnue)})
-                raise ValueError(f"no eligible SPSA params for category {category!r}; expected 'all' or one of {avail}")
+                avail = sorted(
+                    {
+                        str(p.get("category") or "")
+                        for p in catalog
+                        if _is_spsa_scope_eligible(
+                            p, no_nnue=no_nnue, mode=mode, nnue_policy_disabled=nnue_policy_disabled
+                        )
+                    }
+                )
+                raise ValueError(
+                    f"no eligible SPSA params for category {category!r} in mode={mode!r}; expected 'all' or one of {avail}"
+                )
 
     for raw_spec in param_specs or []:
         parsed = parse_param_spec(raw_spec)
@@ -7842,6 +7911,8 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         params_csv=args.params,
         param_specs=args.param_spec,
         no_nnue=bool(args.no_nnue),
+        mode=str(args.mode or "movetime"),
+        base_opts=base_opts,
     )
     draw_adj = mt.resolve_draw_adjudication(args)
     payload = {
@@ -7999,6 +8070,8 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
                     params_csv=p_csv,
                     param_specs=spec.pop("param_specs", None),
                     no_nnue=bool(spec.get("no_nnue", False)),
+                    mode=str(spec.get("mode") or "movetime"),
+                    base_opts=spec.get("base_opts") if isinstance(spec.get("base_opts"), dict) else None,
                 )
         elif kind == "tournament":
             ps_out = []
