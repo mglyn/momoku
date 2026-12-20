@@ -87,6 +87,7 @@
   const IDB_STORE = "weights";
   const SHOW_FORBID_KEY = "momoku-show-forbidden";
   const SHOW_EVAL_KEY = "momoku-show-eval";
+  const SHOW_EVAL_BAR_KEY = "momoku-show-eval-bar";
   const COLS = "ABCDEFGHIJKLMNO";
 
   function normalizeRule(rule) {
@@ -689,12 +690,12 @@
     swap1: false,
     swap1ResolvedKey: null, // 1-ply movesKey where Swap1 was already exercised (prevents re-swap loops)
     showForbidden: true,
-    showEval: true,      // user-controlled visibility for eval bar, PV info, and score curve across all modes
+    showEval: true,      // user-controlled visibility for candidate overlays, PV info, and score curve
+    showEvalBar: true,   // independent visibility for board-top win-rate bar (decoupled from analysis & AI play)
     renjuStaged: { black: null, white: null }, // staged local Renju dual-weight buffers before pair load
     renjuLastBuffers: { black: null, white: null }, // latest committed/in-flight Renju pair buffers for slot replacement
     showNumbers: true,
     showCand: true,
-    showWinMode: true,
     showPolicy: false,
     showTopPv: false,
     useRawCoords: false,
@@ -2532,6 +2533,7 @@
     forbidCacheMap = EMPTY_FORBID_MAP;
 
     state.lastAiEval = null;
+    state.scoresByKey.clear();
     setAiPlaying(false);
     if (hadMoves) {
       state.mainMoves = [];
@@ -2539,7 +2541,6 @@
       state.branchOrigin = 0;
       state.ply = 0;
       state.swap1ResolvedKey = null;
-      state.scoresByKey.clear();
     }
 
     $("weight-prog-wrap").classList.add("hidden");
@@ -3225,17 +3226,7 @@
           const cx = cxOf(x);
           const cy = cyOf(y);
           const rankStyle = pvStyles.get(cand) || { tierClass: "cand-tier-blue", css: "rgb(24, 114, 210)" };
-          const candUseCal = cand.nnueLoaded ?? state.nnueLoaded;
-          const candWdl = state.showWinMode
-            ? computeStmWdl(
-                cand.score,
-                cand.stmIsBlack ?? isBlackTurn(),
-                cand.ply ?? state.ply,
-                cand.rule ?? state.rule,
-                candUseCal
-              )
-            : null;
-          const valTxt = formatScoreShort(cand.score, state.showWinMode, candWdl);
+          const valTxt = formatScoreShort(cand.score, false);
           const subTxt = `#${cand.rank}`;
 
           ctx.save();
@@ -3429,19 +3420,22 @@
   }
 
   function renderEvalBar() {
-    const outcome = detectOutcome(currentMoves());
+    const moves = currentMoves();
+    const outcome = detectOutcome(moves);
     const pv1 = state.pvMap.get(1);
     const hasSearchScore = Boolean(!outcome && pv1 && Number.isFinite(pv1.score));
     const fallbackEval =
       !outcome && !hasSearchScore && (state.mode === "ai-vs-ai" || isHumanVsAiMode()) ? state.lastAiEval : null;
-    const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval);
-    const showEval =
-      state.showEval && ((state.mode === "analyze" && state.analyzing) || state.mode === "ai-vs-ai" || isHumanVsAiMode());
+    const cachedBlackCp =
+      !outcome && !hasSearchScore && !fallbackEval ? state.scoresByKey.get(movesKey(moves)) : undefined;
+    const hasCachedScore = Number.isFinite(cachedBlackCp);
+    const hasEval = Boolean(outcome) || hasSearchScore || Boolean(fallbackEval) || hasCachedScore;
+    const showBar = state.showEvalBar;
     const wrap = $("eval-bar-wrap");
     if (wrap) {
-      wrap.classList.toggle("eval-off", !showEval);
+      wrap.classList.toggle("eval-off", !showBar);
     }
-    if (!showEval) {
+    if (!showBar) {
       $("wdl-black").textContent = "—";
       $("wdl-white").textContent = "—";
       const drawEl = $("wdl-draw");
@@ -3491,6 +3485,8 @@
         evalPly = fallbackEval.ply ?? state.ply;
         evalRule = fallbackEval.rule ?? state.rule;
         evalUseCal = fallbackEval.nnueLoaded ?? state.nnueLoaded;
+      } else if (hasCachedScore) {
+        blackCp = cachedBlackCp;
       }
 
       if (hasEval && Number.isFinite(blackCp)) {
@@ -4796,6 +4792,9 @@
     // Display overlay iOS icon toggle tiles
     const bindToggleTile = (id, key, onChange) => {
       const el = $(id);
+      if (!el) return;
+      el.classList.toggle("active", Boolean(state[key]));
+      el.setAttribute("aria-pressed", String(Boolean(state[key])));
       el.onclick = () => {
         state[key] = !state[key];
         el.classList.toggle("active", state[key]);
@@ -4805,7 +4804,12 @@
     };
     bindToggleTile("t-num", "showNumbers", renderBoard);
     bindToggleTile("t-cand", "showCand", renderBoard);
-    bindToggleTile("t-score-mode", "showWinMode", renderBoard);
+    bindToggleTile("t-eval-bar", "showEvalBar", () => {
+      try {
+        localStorage.setItem(SHOW_EVAL_BAR_KEY, state.showEvalBar ? "1" : "0");
+      } catch {}
+      renderEvalBar();
+    });
     bindToggleTile("t-policy", "showPolicy", renderBoard);
     bindToggleTile("t-pv", "showTopPv", renderBoard);
     bindToggleTile("t-coord", "useRawCoords", () => {
@@ -5549,6 +5553,7 @@
   try {
     if (localStorage.getItem(SHOW_FORBID_KEY) === "0") state.showForbidden = false;
     if (localStorage.getItem(SHOW_EVAL_KEY) === "0") state.showEval = false;
+    if (localStorage.getItem(SHOW_EVAL_BAR_KEY) === "0") state.showEvalBar = false;
   } catch {}
   loadSearchParamOverridesFromStorage();
   initTheme();
