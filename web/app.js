@@ -354,6 +354,26 @@
     return stmWdl.stmIsBlack ? [bQ, dQ, wQ] : [wQ, dQ, bQ];
   }
 
+  // Canonical tenths-quantized expected score (W + 0.5*D in 0..1000 tenths, i.e. 0.0..100.0)
+  // so Black + White expected scores always sum to exact 100.0 without tie drift.
+  function quantizeStmExpectedScoreTenths(cp, stmWdl = null) {
+    if (!Number.isFinite(cp)) return 500;
+    if (cp >= MATE_THRESHOLD) return 1000;
+    if (cp <= -MATE_THRESHOLD) return 0;
+    if (stmWdl) {
+      const bExpRaw = Number.isFinite(stmWdl.b) && Number.isFinite(stmWdl.d)
+        ? stmWdl.b + 0.5 * stmWdl.d
+        : stmWdl.stmIsBlack
+          ? stmWdl.exp
+          : 100 - stmWdl.exp;
+      const clampedB = Math.max(0, Math.min(100, Number.isFinite(bExpRaw) ? bExpRaw : 50));
+      const bExp10 = Math.round(clampedB * 10);
+      return stmWdl.stmIsBlack ? bExp10 : 1000 - bExp10;
+    }
+    const clamped = Math.max(0, Math.min(100, cpToLegacyWinPct(cp)));
+    return Math.round(clamped * 10);
+  }
+
   function formatWdlBrief(score, stmWdl, useCalibrated = true) {
     if (!Number.isFinite(score) || !stmWdl) return "";
     if (score >= MATE_THRESHOLD) return "100%";
@@ -371,7 +391,8 @@
     if (score <= -MATE_THRESHOLD) return "必败";
     const [w10, d10, l10] = quantizeStmWdl(stmWdl, 1000);
     if (!useCalibrated) return `胜率 ${(w10 / 10).toFixed(1)}%`;
-    return `胜 ${(w10 / 10).toFixed(1)}% · 和 ${(d10 / 10).toFixed(1)}% · 负 ${(l10 / 10).toFixed(1)}%`;
+    const exp10 = quantizeStmExpectedScoreTenths(score, stmWdl);
+    return `期望 ${(exp10 / 10).toFixed(1)} · 胜 ${(w10 / 10).toFixed(1)}% · 和 ${(d10 / 10).toFixed(1)}% · 负 ${(l10 / 10).toFixed(1)}%`;
   }
 
   function formatScoreShort(cp, winMode = false, stmWdl = null) {
@@ -385,8 +406,8 @@
       return `L${m}`;
     }
     if (winMode) {
-      const pct = stmWdl ? quantizeStmWdl(stmWdl, 100)[0] : Math.round(cpToLegacyWinPct(cp));
-      return `${pct}%`;
+      const exp10 = quantizeStmExpectedScoreTenths(cp, stmWdl);
+      return (exp10 / 10).toFixed(1);
     }
     return `${cp > 0 ? "+" : ""}${cp}`;
   }
@@ -2931,9 +2952,9 @@
       row.rule ?? state.rule,
       useCal
     );
-    const pct = quantizeStmWdl(stmWdl, 100)[0];
-    if (pct >= 67) return "green";
-    if (pct >= 34) return "blue";
+    const exp10 = quantizeStmExpectedScoreTenths(score, stmWdl);
+    if (exp10 >= 667) return "green";
+    if (exp10 >= 334) return "blue";
     return "gray";
   }
 
@@ -3242,7 +3263,7 @@
           }
 
           ctx.fillStyle = "#ffffff";
-          let valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 4 ? 0.25 : 0.28)));
+          let valSize = Math.max(7.2, Math.min(10.5, cell * (valTxt.length >= 5 ? 0.23 : valTxt.length >= 4 ? 0.26 : 0.28)));
           const subSize = Math.max(6.4, Math.min(8.5, cell * 0.21));
           ctx.font = `700 ${valSize.toFixed(1)}px ${fontFamily}`;
           const maxInnerW = Math.max(8, (badgeR - (cand.rank === 1 ? 1.4 : 0.4)) * 1.66);
