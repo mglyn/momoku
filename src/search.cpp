@@ -125,6 +125,14 @@ Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, i
 	return Square::distance(lastOppMove, move) > 4 ? 2 : 0;
 }
 
+Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
+							   bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
+	if (!useNnue || rootNode || opT5 || !isTtMove || ply >= rootDepth * 2 || !isThreat || moveThreat < T4 ||
+		prevUsMove == Square::NONE)
+		return 0;
+	return Square::distance(prevUsMove, move) <= 4 ? 1 : 0;
+}
+
 Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
@@ -1459,6 +1467,12 @@ moves_loop:
 				if (decision.extension != 0)
 					newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
 			}
+		} else if (const Depth ttExt = near_b4_ttmove_extension(
+					   useNnue, rootNode, opT5, move == ttData.move, ss->ply, thisThread->rootDepth,
+					   pos.isThreatType(us, ss->moveFT[us]), ss->moveFT[us], pos.prevst().move, move);
+				   ttExt > 0) {
+			// Rapfi-style near-B4 ttMove half-ply extension when singular extension did not run.
+			newDepth = std::min<Depth>(newDepth + ttExt, MAX_PLY - 1);
 		}
 
 		// Step 15. Make the move

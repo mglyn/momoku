@@ -322,6 +322,9 @@ struct SingularDecision {
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
 										   bool pvNode, bool allowDoubleExt);
 
+Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
+							   bool isThreat, FType moveThreat, Square prevUsMove, Square move);
+
 int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params);
 
