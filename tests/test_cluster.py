@@ -6546,7 +6546,7 @@ const runCase = async (job, moves) => {
         self.assertEqual([p["name"] for p in ablation], ["PolicySelfWeight"])
 
     def test_spsa_fishtest_schedule_snr_stats_and_validation(self) -> None:
-        """Verify Fishtest SPSA c_end/r_end math, narrow-range capping, param_stats SNR, legacy compat, and validation."""
+        """Verify Fishtest SPSA math, rollback triggers, k_claim parity, historic SNR backfill, batch/CLI validation, and dashboard."""
         stc_book = write_tiny_openings(self.tmp_path / "stc_fishtest_spsa.json", 40)
         self.assertIn("spsa_fishtest", mc.COORDINATOR_CAPABILITIES)
 
@@ -6571,7 +6571,66 @@ const runCase = async (job, moves) => {
             with self.subTest(bad_overrides=bad_overrides), self.assertRaises(ValueError):
                 self.store.create_spsa_job({**base_spec, **bad_overrides})
 
-        # Default schedule is 'fishtest' with c_k = step * c_mult * (N / k)^gamma_exp and 0.45*(hi-lo) cap.
+        # Unified schedule inference (P3-03): explicit --lr without --schedule infers legacy seamlessly.
+        self.assertEqual(mc.normalize_spsa_schedule({"lr": 0.15}), ("legacy", 1.0, None, 0.15))
+        self.assertEqual(mc.normalize_spsa_schedule({}), ("fishtest", 1.0, 0.005, None))
+        cli_legacy_args = mc.build_parser().parse_args([
+            "submit-spsa", "--server", self.url, "--engine-ref", COMMIT_A, "--lr", "0.15", "--params", "PolicyLmrBias",
+        ])
+        self.assertIsNone(cli_legacy_args.schedule)
+        self.assertEqual(
+            mc.normalize_spsa_schedule(
+                {"schedule": cli_legacy_args.schedule, "c_mult": cli_legacy_args.c_mult, "r_end": cli_legacy_args.r_end, "lr": cli_legacy_args.lr}
+            ),
+            ("legacy", 1.0, None, 0.15),
+        )
+
+        # Batch submit pre-POST validation (P2-03): typo 'fishtset' or mixed fishtest+lr fails BEFORE posting job 0.
+        for bad_job1 in (
+            {"schedule": "fishtset"},
+            {"schedule": "fishtest", "lr": 0.1},
+        ):
+            manifest = self.tmp_path / f"bad_batch_{bad_job1['schedule']}.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "kind": "spsa",
+                                "name": "batch-good-0",
+                                "engine_ref": COMMIT_A,
+                                "no_nnue": True,
+                                "openings": str(stc_book),
+                                "total_batches": 2,
+                                "pairs_per_batch": 1,
+                                "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 0, "max": 600, "step": 20}],
+                            },
+                            {
+                                "kind": "spsa",
+                                "name": "batch-bad-1",
+                                "engine_ref": COMMIT_A,
+                                "no_nnue": True,
+                                "openings": str(stc_book),
+                                "total_batches": 2,
+                                "pairs_per_batch": 1,
+                                "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 0, "max": 600, "step": 20}],
+                                **bad_job1,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before_cnt = self.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            b_args = mc.build_parser().parse_args([
+                "submit-batch", "--server", self.url, "--token", self.token, "--repo", str(REPO_ROOT), "--manifest", str(manifest),
+            ])
+            with self.assertRaises(ValueError):
+                mc.cmd_submit_batch(b_args)
+            after_cnt = self.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            self.assertEqual(before_cnt, after_cnt)
+
+        # Default schedule is 'fishtest' with c_k = step * c_mult * (N / k)^gamma_exp and 0.45*(hi-lo) cap (P3-01).
         N = 1000
         job_resp = self.store.create_spsa_job(
             {
@@ -6588,7 +6647,8 @@ const runCase = async (job, moves) => {
                 "alpha_exp": 0.602,
                 "params": [
                     {"name": "PolicyLmrBias", "initial": 400, "min": 0, "max": 600, "step": 20},
-                    {"name": "NarrowKnob", "initial": 5, "min": 0, "max": 10, "step": 4},
+                    # NarrowKnob range=20 -> raw_c = 8*1.5*2.009 = 24.1 -> WITHOUT 0.45 cap gives 20/0, WITH 0.45 cap (=9.0) gives EXACT 19/1!
+                    {"name": "NarrowKnob", "initial": 10, "min": 0, "max": 20, "step": 8},
                 ],
             }
         )
@@ -6604,22 +6664,95 @@ const runCase = async (job, moves) => {
         # At k=1, ck_scale == N^gamma_exp (~2.009) -> PolicyLmrBias c_i = 20 * 1.5 * 2.009 ≈ 60.3 (NOT 20!).
         p_start = self.store._build_spsa_task_payload(cfg, summary, task_idx=0, lease_epoch=1)
         expected_ck_1 = float(N) ** 0.101
+        self.assertEqual(p_start["schedule"], "fishtest")
+        self.assertEqual(p_start["c_mult"], 1.5)
         self.assertAlmostEqual(p_start["ck_scale"], round(expected_ck_1, 6), places=5)
         span_bias_start = abs(p_start["plus_opts"]["PolicyLmrBias"] - p_start["minus_opts"]["PolicyLmrBias"])
         self.assertAlmostEqual(span_bias_start, round(2.0 * 20.0 * 1.5 * expected_ck_1), delta=2)
-        # NarrowKnob range=10 -> capped at 0.45*10 = 4.5 around 5 (stays strictly inside [0, 10] without pinning both ends).
-        self.assertLessEqual(abs(p_start["plus_opts"]["NarrowKnob"] - 5), 5)
-        self.assertNotEqual(p_start["plus_opts"]["NarrowKnob"], p_start["minus_opts"]["NarrowKnob"])
+        # Exact cap assertion (fails if 0.45 cap is removed): NarrowKnob must be {1, 19}, NOT {0, 20}!
+        self.assertEqual(
+            {p_start["plus_opts"]["NarrowKnob"], p_start["minus_opts"]["NarrowKnob"]},
+            {1, 19},
+        )
 
         # At k=N (updates_done = N - 1), ck_scale == 1.0 -> c_i == step * c_mult == 30.
         summary_end = {**summary, "updates_done": N - 1}
         p_end = self.store._build_spsa_task_payload(cfg, summary_end, task_idx=N - 1, lease_epoch=1)
         self.assertAlmostEqual(p_end["ck_scale"], 1.0, places=6)
-        span_bias_end = abs(p_end["plus_opts"]["PolicyLmrBias"] - p_end["minus_opts"]["PolicyLmrBias"])
-        self.assertEqual(span_bias_end, 60)
+        self.assertEqual(abs(p_end["plus_opts"]["PolicyLmrBias"] - p_end["minus_opts"]["PolicyLmrBias"]), 60)
+
+        # Rollback guard (P1-01): legacy Coordinator omitting schedule/c_mult in payload_json or spsa_schedule_applied_update
+        # in summary_json MUST be blocked by SQLite triggers for both fishtest AND legacy+c_mult!=1 jobs!
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE tasks SET payload_json=? WHERE job_id=? AND task_idx=0",
+                (json.dumps({"k_claim": 1, "ck_scale": 1.0, "delta": {"PolicyLmrBias": 1.0}}), jid),
+            )
+        stale_summary = {**summary, "updates_done": 1}
+        stale_summary.pop("spsa_schedule_applied_update", None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE jobs SET summary_json=? WHERE job_id=?",
+                (json.dumps(stale_summary), jid),
+            )
         self.store.cancel_job(jid)
 
-        # Verify exact Fishtest update step + param_stats SNR (strong signal vs pure zero-gradient noise).
+        cm_leg_jid = self.store.create_spsa_job(
+            {**base_spec, "name": "legacy-cmult-guard", "schedule": "legacy", "c_mult": 1.5, "lr": 0.1}
+        )["job_id"]
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE tasks SET payload_json=? WHERE job_id=? AND task_idx=0",
+                (json.dumps({"k_claim": 1, "ck_scale": 1.0, "delta": {"PolicyLmrBias": 1.0}}), cm_leg_jid),
+            )
+        self.store.cancel_job(cm_leg_jid)
+
+        # Async k_claim parity (P2-02): two tasks claimed in the same wave (k_claim=1) MUST produce identical |Δθ|
+        # regardless of submission order!
+        wave_jid = self.store.create_spsa_job(
+            {
+                "name": "fishtest-kclaim-wave",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "openings": str(stc_book),
+                "pairs_per_batch": 2,
+                "total_batches": 100,
+                "r_end": 0.005,
+                "A": 10.0,
+                "params": [{"name": "PolicyLmrBias", "initial": 300, "min": 0, "max": 600, "step": 20}],
+            }
+        )["job_id"]
+        wave_claim = self.store.claim_tasks(
+            "w-wave", max_tasks=2, max_threads=2, worker_slots=2, has_nnue=False,
+            worker_capabilities=mc.WORKER_CAPABILITIES, only_job_id=wave_jid,
+        )
+        t0, t1 = wave_claim["tasks"][0], wave_claim["tasks"][1]
+        self.assertEqual(t0["spsa_payload"]["k_claim"], 1)
+        self.assertEqual(t1["spsa_payload"]["k_claim"], 1)
+        dummy_sha = "a" * 64
+        deltas_applied: list[float] = []
+        prev_th = 300.0
+        for tk in (t1, t0):  # submit out-of-order!
+            d_sign = float(tk["spsa_payload"]["delta"]["PolicyLmrBias"])
+            w, l = (3, 1) if d_sign > 0 else (1, 3)
+            self.store.submit_results(
+                "w-wave", wave_jid,
+                [{
+                    "task_idx": tk["task_idx"], "lease_epoch": tk["lease_epoch"], "pair_idx": tk["pair_idx"],
+                    "matchup_id": 0, "opening_id": tk["opening_id"], "rule": "freestyle", "spsa_pairs": 2,
+                    "wins": w, "draws": 0, "losses": l, "forfeit": None,
+                    "base_sha256": dummy_sha, "cand_sha256": dummy_sha,
+                    "base_source": f"git:{COMMIT_A}", "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical", "cand_nnue_mode": "classical",
+                }],
+            )
+            cur_th = float(mc.http_json(self.url, f"/api/jobs/{wave_jid}")["spsa"]["theta"]["PolicyLmrBias"])
+            deltas_applied.append(round(cur_th - prev_th, 4))
+            prev_th = cur_th
+        self.assertAlmostEqual(deltas_applied[0], deltas_applied[1], places=3)
+        self.store.cancel_job(wave_jid)
+
+        # Verify exact Fishtest update step + param_stats SNR (strong signal vs pure zero-gradient noise, P3-02).
         snr_resp = self.store.create_spsa_job(
             {
                 "name": "fishtest-snr-e2e",
@@ -6638,19 +6771,13 @@ const runCase = async (job, moves) => {
             }
         )
         sjid = snr_resp["job_id"]
-        dummy_sha = "a" * 64
         for step_idx in range(40):
             cl = self.store.claim_tasks(
-                "w-fishtest",
-                max_tasks=1,
-                max_threads=1,
-                has_nnue=False,
-                worker_capabilities=mc.WORKER_CAPABILITIES,
-                only_job_id=sjid,
+                "w-fishtest", max_tasks=1, max_threads=1, has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES, only_job_id=sjid,
             )
             t = cl["tasks"][0]
             delta_s = float(t["spsa_payload"]["delta"]["StrongSignal"])
-            # StrongSignal has a genuine positive gradient with realistic game variance; ZeroNoise is orthogonal.
             if step_idx % 4 == 0:
                 wins, draws, losses = (4, 0, 0) if delta_s > 0 else (0, 0, 4)
             elif step_idx % 4 == 3:
@@ -6658,29 +6785,15 @@ const runCase = async (job, moves) => {
             else:
                 wins, draws, losses = (3, 0, 1) if delta_s > 0 else (1, 0, 3)
             self.store.submit_results(
-                "w-fishtest",
-                sjid,
-                [
-                    {
-                        "task_idx": t["task_idx"],
-                        "lease_epoch": t["lease_epoch"],
-                        "pair_idx": t["pair_idx"],
-                        "matchup_id": 0,
-                        "opening_id": t["opening_id"],
-                        "rule": "freestyle",
-                        "spsa_pairs": 2,
-                        "wins": wins,
-                        "draws": draws,
-                        "losses": losses,
-                        "forfeit": None,
-                        "base_sha256": dummy_sha,
-                        "cand_sha256": dummy_sha,
-                        "base_source": f"git:{COMMIT_A}",
-                        "cand_source": f"git:{COMMIT_A}",
-                        "base_nnue_mode": "classical",
-                        "cand_nnue_mode": "classical",
-                    }
-                ],
+                "w-fishtest", sjid,
+                [{
+                    "task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "pair_idx": t["pair_idx"],
+                    "matchup_id": 0, "opening_id": t["opening_id"], "rule": "freestyle", "spsa_pairs": 2,
+                    "wins": wins, "draws": draws, "losses": losses, "forfeit": None,
+                    "base_sha256": dummy_sha, "cand_sha256": dummy_sha,
+                    "base_source": f"git:{COMMIT_A}", "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical", "cand_nnue_mode": "classical",
+                }],
             )
         det = mc.http_json(self.url, f"/api/jobs/{sjid}")
         self.assertEqual(det["status"], "COMPLETED")
@@ -6690,34 +6803,93 @@ const runCase = async (job, moves) => {
         self.assertGreater(pstats["StrongSignal"]["t_stat"], 3.0)
         self.assertGreater(pstats["StrongSignal"]["elo_signal"], 100.0)
         self.assertGreater(pstats["StrongSignal"]["drift_z"], 2.0)
+        self.assertFalse(pstats["ZeroNoise"]["significant"])
+        self.assertLess(abs(pstats["ZeroNoise"]["t_stat"]), 1.5)
         self.assertIn("p.strongSignal =", det["spsa"]["cpp_snippet"])
         self.assertIn("t=", det["spsa"]["cpp_snippet"])
 
-        # Backward compatibility: historic SQLite job without `schedule` in config_json uses legacy math cleanly.
-        leg_resp = self.store.create_spsa_job(
-            {
-                "name": "legacy-compat",
-                "engine_ref": COMMIT_A,
-                "no_nnue": True,
-                "openings": str(stc_book),
-                "pairs_per_batch": 1,
-                "total_batches": 100,
-                "lr": 0.15,
-                "params": [{"name": "PolicyLmrBias", "initial": 400, "min": 0, "max": 600, "step": 20}],
-            }
-        )
-        ljid = leg_resp["job_id"]
-        lcfg = json.loads(self.store.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (ljid,)).fetchone()["config_json"])
-        self.assertEqual(lcfg["schedule"], "legacy")
-        self.assertEqual(lcfg["lr"], 0.15)
-        self.store.cancel_job(ljid)
+        # Historic SQLite DB upgrade backfill (P2-01 & P3-02): simulate a legacy DB job that ran 9 updates
+        # WITHOUT schedule/sig_sum/sig_sq_sum/noise_var_sum, then resumes for update 10 under new Coordinator.
+        def run_legacy_10(strip_before_last: bool) -> dict[str, Any]:
+            lj = self.store.create_spsa_job(
+                {
+                    "name": f"leg-hist-{strip_before_last}",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(stc_book),
+                    "pairs_per_batch": 2,
+                    "total_batches": 10,
+                    "lr": 0.15,
+                    "seed": 77,
+                    "params": [{"name": "PolicyLmrBias", "initial": 400, "min": 0, "max": 600, "step": 20}],
+                }
+            )["job_id"]
+            outcomes = [(3, 0, 1), (1, 0, 3), (3, 1, 0), (2, 0, 2), (4, 0, 0), (1, 1, 2), (3, 0, 1), (0, 2, 2), (3, 0, 1), (1, 0, 3)]
+            for idx_u, (w, d, l) in enumerate(outcomes):
+                if strip_before_last and idx_u == 9:
+                    # Strip new fields to emulate a pre-upgrade SQLite DB row resuming mid-run.
+                    r_old = self.store.conn.execute("SELECT config_json, summary_json FROM jobs WHERE job_id=?", (lj,)).fetchone()
+                    oc = json.loads(r_old["config_json"])
+                    osumm = json.loads(r_old["summary_json"])
+                    oc.pop("schedule", None)
+                    oc.pop("c_mult", None)
+                    for k_rm in ("sig_sum", "sig_sq_sum", "noise_var_sum", "param_stats", "spsa_schedule_applied_update"):
+                        osumm.pop(k_rm, None)
+                    self.store.conn.execute(
+                        "UPDATE jobs SET config_json=?, summary_json=? WHERE job_id=?",
+                        (json.dumps(oc), json.dumps(osumm), lj),
+                    )
+                cl = self.store.claim_tasks(
+                    "w-leg", max_tasks=1, max_threads=1, has_nnue=False,
+                    worker_capabilities=mc.WORKER_CAPABILITIES, only_job_id=lj,
+                )
+                tk = cl["tasks"][0]
+                self.store.submit_results(
+                    "w-leg", lj,
+                    [{
+                        "task_idx": tk["task_idx"], "lease_epoch": tk["lease_epoch"], "pair_idx": tk["pair_idx"],
+                        "matchup_id": 0, "opening_id": tk["opening_id"], "rule": "freestyle", "spsa_pairs": 2,
+                        "wins": w, "draws": d, "losses": l, "forfeit": None,
+                        "base_sha256": dummy_sha, "cand_sha256": dummy_sha,
+                        "base_source": f"git:{COMMIT_A}", "cand_source": f"git:{COMMIT_A}",
+                        "base_nnue_mode": "classical", "cand_nnue_mode": "classical",
+                    }],
+                )
+            return mc.http_json(self.url, f"/api/jobs/{lj}")["spsa"]["param_stats"]["PolicyLmrBias"]
+
+        fresh_stats = run_legacy_10(strip_before_last=False)
+        resumed_stats = run_legacy_10(strip_before_last=True)
+        self.assertEqual(fresh_stats, resumed_stats)
+
+        # Dashboard template displays schedule / r_end instead of `lr=undefined` (P3-04).
+        dash_html = (REPO_ROOT / "scripts" / "cluster_dashboard_template.html").read_text(encoding="utf-8")
+        self.assertIn("fishtest (r_end=", dash_html)
+        self.assertNotIn("· lr=${cfg.lr} ·", dash_html)
 
     def test_worker_shutdown_suppresses_spurious_fault_on_running_job(self) -> None:
-        """Graceful SIGTERM/_stop_event interruption releases in-flight tasks cleanly instead of marking a running job INVALID."""
+        """SIGTERM abort releases in-flight tasks cleanly, while real faults & game-1 forfeits STILL invalidate jobs (P1-02)."""
         stc_book = write_tiny_openings(self.tmp_path / "stc_sigterm.json", 10)
-        job_resp = self.store.create_spsa_job(
+        dummy_bin = self.tmp_path / "dummy_sigterm_bin"
+        dummy_bin.write_bytes(b"sigterm-bin")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+
+        def make_worker(wid: str) -> mc.ClusterWorker:
+            w_args = mc.build_parser().parse_args([
+                "worker", "--server", self.url, "--token", self.token,
+                "--name", wid, "--worker-id", wid,
+                "--work-dir", str(self.tmp_path / f"work_{wid}"),
+                "--nnue", "<internal>",
+                "--max-threads", "1", "--slots", "1", "--poll", "0.02",
+                "--idle-exit-seconds", "0.1",
+            ])
+            w = mc.ClusterWorker(w_args)
+            w.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+            return w
+
+        # 1. Clean SIGTERM child-engine abort (-15) on running SPSA releases task back to pending (NOT INVALID).
+        spsa_jid = self.store.create_spsa_job(
             {
-                "name": "sigterm-spsa-resilience",
+                "name": "sigterm-spsa-clean",
                 "engine_ref": COMMIT_A,
                 "no_nnue": True,
                 "mode": "movetime",
@@ -6727,44 +6899,96 @@ const runCase = async (job, moves) => {
                 "total_batches": 4,
                 "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 300, "max": 600, "step": 20}],
             }
-        )
-        jid = job_resp["job_id"]
-        dummy_bin = self.tmp_path / "dummy_sigterm_bin"
-        dummy_bin.write_bytes(b"sigterm-bin")
-        dummy_sha = mt.sha256_file(dummy_bin).lower()
-
-        w_args = mc.build_parser().parse_args([
-            "worker", "--server", self.url, "--token", self.token,
-            "--name", "sigterm-worker", "--worker-id", "w-sigterm",
-            "--work-dir", str(self.tmp_path / "w_sigterm_work"),
-            "--nnue", "<internal>",
-            "--max-threads", "1", "--slots", "1", "--poll", "0.02",
-            "--idle-exit-seconds", "0.1",
-        ])
-        worker = mc.ClusterWorker(w_args)
-        worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+        )["job_id"]
+        w_clean = make_worker("w-sigterm-clean")
+        calls = {"n": 0}
 
         def simulate_sigterm_interrupt(**kwargs: Any) -> dict[str, Any]:
-            # Simulate systemd SIGTERM hitting worker + child engine simultaneously.
-            worker._stop_event.set()
+            calls["n"] += 1
+            w_clean._stop_event.set()
             raise RuntimeError("engine terminated with code -15: []")
 
         orig_play = mt.play_opening_pair
         mt.play_opening_pair = simulate_sigterm_interrupt  # type: ignore[assignment]
         try:
-            worker.run()
+            w_clean.run()
         finally:
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
 
-        # Job MUST NOT be marked INVALID; interrupted task must be released back to pending!
-        det = mc.http_json(self.url, f"/api/jobs/{jid}")
+        self.assertGreaterEqual(calls["n"], 1)
+        det = mc.http_json(self.url, f"/api/jobs/{spsa_jid}")
         self.assertNotEqual(det["status"], "INVALID")
         self.assertIsNone(det["fault_reason"])
         pending_cnt = self.store.conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE job_id=? AND state='pending'", (jid,)
+            "SELECT COUNT(*) FROM tasks WHERE job_id=? AND state='pending'", (spsa_jid,)
         ).fetchone()[0]
         self.assertEqual(pending_cnt, 4)
-        self.store.cancel_job(jid)
+        self.store.cancel_job(spsa_jid)
+
+        # 2. Real fault (illegal move / SIGSEGV) occurring concurrently with worker shutdown MUST still invalidate SPSA!
+        spsa_bad_jid = self.store.create_spsa_job(
+            {
+                "name": "sigterm-spsa-real-fault",
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "movetime",
+                "movetime": 50,
+                "openings": str(stc_book),
+                "pairs_per_batch": 1,
+                "total_batches": 4,
+                "params": [{"name": "PolicyLmrBias", "initial": 480, "min": 300, "max": 600, "step": 20}],
+            }
+        )["job_id"]
+        w_fault = make_worker("w-sigterm-fault")
+
+        def simulate_real_fault_during_shutdown(**kwargs: Any) -> dict[str, Any]:
+            w_fault._stop_event.set()
+            raise RuntimeError("engine terminated with code -11: ['segfault']")
+
+        mt.play_opening_pair = simulate_real_fault_during_shutdown  # type: ignore[assignment]
+        try:
+            w_fault.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        det_bad = mc.http_json(self.url, f"/api/jobs/{spsa_bad_jid}")
+        self.assertEqual(det_bad["status"], "INVALID")
+        self.assertIn("code -11", det_bad["fault_reason"] or "")
+
+        # 3. SPRT game 1 time forfeit + game 2 SIGTERM (-15): play_opening_pair MUST preserve game 1 forfeit -> INVALID!
+        sprt_jid = self.store.create_sprt_job(
+            {
+                "name": "sigterm-sprt-g1-forfeit",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 500,
+                "max_pairs": 4,
+                "openings": str(stc_book),
+            }
+        )["job_id"]
+        w_sprt = make_worker("w-sigterm-sprt")
+        g_idx = {"i": 0}
+        orig_single = mt.play_single_game
+
+        def fake_single_game(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            g_idx["i"] += 1
+            if g_idx["i"] == 1:
+                return {"winner": "white", "end": "time_forfeit", "forfeit": {"reason": "time_forfeit", "side": "black"}, "plies": 3, "moves": ["7,7", "7,8", "8,8"], "search": []}
+            w_sprt._stop_event.set()
+            raise RuntimeError("engine terminated with code -15: []")
+
+        mt.play_single_game = fake_single_game  # type: ignore[assignment]
+        try:
+            w_sprt.run()
+        finally:
+            mt.play_single_game = orig_single  # type: ignore[assignment]
+
+        det_sprt = mc.http_json(self.url, f"/api/jobs/{sprt_jid}")
+        self.assertEqual(det_sprt["status"], "INVALID")
+        self.assertIn("game 1 already forfeited", det_sprt["fault_reason"] or "")
 
 
 if __name__ == "__main__":

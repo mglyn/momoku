@@ -2154,9 +2154,20 @@ def play_opening_pair(
 
     # Alternate which color assignment runs first, keeping result keys stable.
     games = {}
+    first_forfeit = None
     for cand_black in ((True, False) if pair_idx % 2 == 0 else (False, True)):
         arms = (cand_bin, base_bin, cand_opts, base_opts) if cand_black else (base_bin, cand_bin, base_opts, cand_opts)
-        games[cand_black] = play_single_game(coords, *arms, *limits)
+        try:
+            g = play_single_game(coords, *arms, *limits)
+        except Exception as exc:
+            if first_forfeit is not None:
+                raise RuntimeError(
+                    f"pair game 1 already forfeited ({first_forfeit}) before game 2 aborted ({type(exc).__name__})"
+                ) from exc
+            raise
+        if first_forfeit is None and g.get("forfeit"):
+            first_forfeit = g.get("forfeit")
+        games[cand_black] = g
     g1, g2 = games[True], games[False]
 
     p1 = cand_points(g1, "black")
