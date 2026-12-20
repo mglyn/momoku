@@ -884,6 +884,7 @@
     weightAutoLoadAttemptedRule = null;
     weightLoadEpoch += 1;
     restoreNnueBadge();
+    refreshLabBadgesAndHeader();
     state.renjuStaged = { black: null, white: null };
     state.renjuLastBuffers = { black: null, white: null };
     pendingWeightCaches.clear();
@@ -1021,7 +1022,10 @@
       if (state.swap1) syncOpts.swap1 = state.swap1;
       if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
       const activeOverrides = getActiveSearchParamOverrides(state.rule);
-      if (needsInitialSearchParamSync(msg.tuneParams, activeOverrides, state.rule)) {
+      if (
+        normalizeRule(msg.rule) !== state.rule ||
+        needsInitialSearchParamSync(msg.tuneParams, activeOverrides, state.rule)
+      ) {
         syncOpts.searchParams = activeOverrides;
         syncOpts.replaceSearchParams = true;
       }
@@ -1053,9 +1057,17 @@
 
     if (msg.type === "optionsApplied") {
       if (Array.isArray(msg.tuneParams)) {
-        mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
+        const merged = mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
         refreshLabBadgesAndHeader();
-        if (isLabSheetOpen()) renderLabContent();
+        if (isLabSheetOpen()) {
+          if (merged.schemaChanged || merged.overridesChanged) {
+            renderLabContent();
+          } else {
+            renderLabPresets();
+            renderLabGroupTabs();
+            renderLabGroupBanner();
+          }
+        }
       }
       if (typeof msg.hash === "number" && msg.hash >= 0) {
         if (msg.seq && state.hashSeq && msg.seq !== state.hashSeq) return;
@@ -1129,6 +1141,7 @@
         } else {
           restoreNnueBadge();
         }
+        refreshLabBadgesAndHeader();
         $("weight-status").textContent = `权重加载失败：${msg.error}`;
         showToast(`权重加载失败：${msg.error}`);
         triggerEngineForPosition();
@@ -3866,7 +3879,8 @@
   }
 
   /* ---------- Advanced Search Parameters Lab ---------- */
-  const SEARCH_PARAMS_STORAGE_KEY = "momoku-search-params-v1";
+  const SEARCH_PARAMS_STORAGE_LEGACY_KEY = "momoku-search-params-v1";
+  const SEARCH_PARAMS_STORAGE_PREFIX = "momoku-search-params-v1-";
   const SEARCH_META = window.MOMOKU_SEARCH_PARAMS_META || {
     GROUPS: [],
     SCOPES: {},
@@ -3875,6 +3889,8 @@
     PARAM_BY_NAME: Object.create(null),
     PRESETS: [],
   };
+
+  let closeLabSheetIfOpen = () => {};
 
   const searchParamOverridesByRule = {
     freestyle: Object.create(null),
@@ -3895,6 +3911,20 @@
   let pendingParamPatch = null;
   let pendingParamReplaceAll = false;
 
+  function parseStrictIntValue(rawVal) {
+    if (typeof rawVal === "number") {
+      return Number.isFinite(rawVal) && Number.isInteger(rawVal) ? rawVal : null;
+    }
+    if (typeof rawVal === "string") {
+      const s = rawVal.trim();
+      if (/^-?\d+$/.test(s)) {
+        const n = Number(s);
+        return Number.isSafeInteger(n) ? n : null;
+      }
+    }
+    return null;
+  }
+
   function getParamSpec(name, rule = state.rule) {
     const r = normalizeRule(rule);
     const meta = SEARCH_META.PARAM_BY_NAME[name] || null;
@@ -3914,6 +3944,7 @@
       summary: meta?.summary || "引擎 UCI 搜索调参项。",
       up: meta?.up || "数值增大时请观察搜索深度、NPS 与候选招法变化。",
       down: meta?.down || "数值减小时请观察搜索深度、NPS 与候选招法变化。",
+      detail: meta?.detail || "",
       unit: meta?.unit || "",
       enumLabels: meta?.enumLabels || null,
       default: defVal,
@@ -3976,21 +4007,15 @@
     return Object.keys(searchParamOverridesByRule[r] || {}).length;
   }
 
-  function saveSearchParamOverridesToStorage() {
+  function saveSearchParamOverridesForRule(rule = state.rule) {
+    const r = normalizeRule(rule);
+    const key = SEARCH_PARAMS_STORAGE_PREFIX + r;
     try {
-      const payload = {
-        freestyle: getActiveSearchParamOverrides("freestyle"),
-        standard: getActiveSearchParamOverrides("standard"),
-        renju: getActiveSearchParamOverrides("renju"),
-      };
-      const hasAny =
-        Object.keys(payload.freestyle).length > 0 ||
-        Object.keys(payload.standard).length > 0 ||
-        Object.keys(payload.renju).length > 0;
-      if (hasAny) {
-        localStorage.setItem(SEARCH_PARAMS_STORAGE_KEY, JSON.stringify(payload));
+      const overrides = getActiveSearchParamOverrides(r);
+      if (Object.keys(overrides).length > 0) {
+        localStorage.setItem(key, JSON.stringify(overrides));
       } else {
-        localStorage.removeItem(SEARCH_PARAMS_STORAGE_KEY);
+        localStorage.removeItem(key);
       }
     } catch {}
   }
@@ -3998,36 +4023,62 @@
   function normalizeRuleOverrides(rule) {
     const r = normalizeRule(rule);
     const store = searchParamOverridesByRule[r];
-    if (!store) return;
+    if (!store) return false;
+    let changed = false;
     for (const name of Object.keys(store)) {
       if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
         delete store[name];
+        changed = true;
+        continue;
+      }
+      const parsed = parseStrictIntValue(store[name]);
+      if (parsed === null) {
+        delete store[name];
+        changed = true;
         continue;
       }
       const spec = getParamSpec(name, r);
-      const clamped = clampParamValue(spec, store[name]);
+      const clamped = clampParamValue(spec, parsed);
       if (clamped === spec.default) {
         delete store[name];
-      } else {
+        changed = true;
+      } else if (store[name] !== clamped) {
         store[name] = clamped;
+        changed = true;
       }
     }
+    return changed;
   }
 
   function loadSearchParamOverridesFromStorage() {
     try {
-      const raw = localStorage.getItem(SEARCH_PARAMS_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return;
+      let legacyParsed = null;
+      const legacyRaw = localStorage.getItem(SEARCH_PARAMS_STORAGE_LEGACY_KEY);
+      if (legacyRaw) {
+        try {
+          const obj = JSON.parse(legacyRaw);
+          if (obj && typeof obj === "object") legacyParsed = obj;
+        } catch {}
+      }
       for (const r of ["freestyle", "standard", "renju"]) {
-        const bucket = parsed[r];
-        if (!bucket || typeof bucket !== "object") continue;
+        let bucket = null;
+        const ruleRaw = localStorage.getItem(SEARCH_PARAMS_STORAGE_PREFIX + r);
+        if (ruleRaw) {
+          try {
+            const obj = JSON.parse(ruleRaw);
+            if (obj && typeof obj === "object" && !Array.isArray(obj)) bucket = obj;
+          } catch {}
+        } else if (legacyParsed && legacyParsed[r] && typeof legacyParsed[r] === "object") {
+          bucket = legacyParsed[r];
+        }
+        if (!bucket) continue;
         const target = Object.create(null);
         for (const [name, rawVal] of Object.entries(bucket)) {
           if (!SEARCH_META.PARAM_BY_NAME[name]) continue;
+          const parsed = parseStrictIntValue(rawVal);
+          if (parsed === null) continue;
           const spec = getParamSpec(name, r);
-          const clamped = clampParamValue(spec, rawVal);
+          const clamped = clampParamValue(spec, parsed);
           if (clamped !== spec.default) target[name] = clamped;
         }
         searchParamOverridesByRule[r] = target;
@@ -4036,16 +4087,38 @@
   }
 
   function mergeEngineTuneParams(rule, tuneParams) {
-    if (!Array.isArray(tuneParams)) return;
+    if (!Array.isArray(tuneParams)) return { schemaChanged: false, overridesChanged: false };
     const r = normalizeRule(rule);
+    const prev = liveRuleSchemas[r];
     const map = Object.create(null);
+    let schemaChanged = !prev;
     for (const item of tuneParams) {
       if (!item || typeof item.name !== "string") continue;
       map[item.name] = item;
+      if (!schemaChanged && prev) {
+        const old = prev[item.name];
+        if (
+          !old ||
+          old.default !== item.default ||
+          old.min !== item.min ||
+          old.max !== item.max ||
+          old.step !== item.step ||
+          old.group !== item.group ||
+          old.scope !== item.scope
+        ) {
+          schemaChanged = true;
+        }
+      }
+    }
+    if (!schemaChanged && prev && Object.keys(prev).length !== Object.keys(map).length) {
+      schemaChanged = true;
     }
     liveRuleSchemas[r] = map;
-    normalizeRuleOverrides(r);
-    saveSearchParamOverridesToStorage();
+    const overridesChanged = normalizeRuleOverrides(r);
+    if (overridesChanged) {
+      saveSearchParamOverridesForRule(r);
+    }
+    return { schemaChanged, overridesChanged };
   }
 
   function needsInitialSearchParamSync(engineParams, activeOverrides, rule) {
@@ -4149,16 +4222,24 @@
 
   function refreshLabBadgesAndHeader() {
     const r = state.rule;
+    const unlocked = Boolean(state.nnueLoaded);
     const count = getModifiedCount(r);
+    const openBtn = $("btn-open-lab");
+    if (openBtn) openBtn.classList.toggle("hidden", !unlocked);
+    const settingsCard = $("btn-settings-open-lab");
+    if (settingsCard) settingsCard.classList.toggle("hidden", !unlocked);
+    if (!unlocked && isLabSheetOpen()) {
+      closeLabSheetIfOpen();
+    }
     const navBadge = $("lab-nav-badge");
     if (navBadge) {
       navBadge.textContent = String(count);
-      navBadge.classList.toggle("hidden", count === 0);
+      navBadge.classList.toggle("hidden", !unlocked || count === 0);
     }
     const boardChip = $("btn-lab-chip");
     if (boardChip) {
       boardChip.textContent = `调参 ${count}`;
-      boardChip.classList.toggle("hidden", count === 0);
+      boardChip.classList.toggle("hidden", !unlocked || count === 0);
     }
     const settingsBadge = $("settings-lab-count");
     if (settingsBadge) {
@@ -4167,8 +4248,6 @@
     }
     const rulePill = $("lab-rule-pill");
     if (rulePill) rulePill.textContent = getRuleMeta(r).label;
-    const nnuePill = $("lab-nnue-pill");
-    if (nnuePill) nnuePill.textContent = state.nnueLoaded ? "NNUE 已加载" : "经典评估";
     const modPill = $("lab-mod-pill");
     if (modPill) {
       const total = getAllParamSpecs(r).length;
@@ -4230,21 +4309,11 @@
       .join("");
   }
 
-  function getParamContextNote(spec) {
-    if (spec.scope === "nnue" && !state.nnueLoaded) {
-      return "当前尚未加载 NNUE 权重，此参数将在加载 Mix9SVQ 权重后生效。";
-    }
-    if (spec.scope === "classical" && state.nnueLoaded) {
-      return "当前已加载 NNUE：此参数仅在静态搜索 P_VCF 或将 NNUEPolicyWeight 设为 0 时生效。";
-    }
-    if (spec.scope === "clock") {
-      return "网页对弈采用固定每步限时，棋钟参数仅在 UCI btime/wtime 模式生效（可导出配置给桌面端使用）。";
-    }
-    return "";
-  }
-
   function renderParamCardHtml(spec, curVal, isModified) {
-    const scopeMeta = SEARCH_META.SCOPES[spec.scope] || { label: spec.scope, cls: "scope-shared", tip: "" };
+    const scopeMeta = SEARCH_META.SCOPES[spec.scope] || { label: "", cls: "", tip: "" };
+    const scopeBadgeHtml = scopeMeta.label
+      ? `<span class="param-scope ${esc(scopeMeta.cls)}" title="${esc(scopeMeta.tip)}">${esc(scopeMeta.label)}</span>`
+      : "";
     const unitHtml = spec.unit ? `<small>${esc(spec.unit)}</small>` : "";
     const resetBtnHtml = isModified
       ? `<button type="button" class="param-reset-btn" data-reset-param="${esc(spec.name)}">重置</button>`
@@ -4266,23 +4335,24 @@
     } else {
       controlsHtml =
         `<div class="param-controls">` +
-        `<input type="range" class="param-slider" data-slider-param="${esc(spec.name)}" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${curVal}" aria-label="${esc(spec.title)}">` +
+        `<input type="range" class="param-slider" data-slider-param="${esc(spec.name)}" min="${spec.min}" max="${spec.max}" step="1" value="${curVal}" aria-label="${esc(spec.title)}">` +
         `<div class="param-stepper">` +
         `<button type="button" class="param-step-btn" data-step-param="${esc(spec.name)}" data-step-dir="-1" aria-label="减小 ${esc(spec.title)}">−</button>` +
         `<input type="number" class="param-num-input mono" data-num-param="${esc(spec.name)}" min="${spec.min}" max="${spec.max}" step="1" value="${curVal}" aria-label="${esc(spec.title)} 数值">` +
         `<button type="button" class="param-step-btn" data-step-param="${esc(spec.name)}" data-step-dir="1" aria-label="增大 ${esc(spec.title)}">+</button>` +
         `</div></div>` +
-        `<div class="param-bounds mono"><span>最小 ${spec.min}</span><span>步长 ${spec.step}</span><span>最大 ${spec.max}</span></div>`;
+        `<div class="param-bounds mono"><span>最小 ${spec.min}</span><span>点按步长 ${spec.step}</span><span>最大 ${spec.max}</span></div>`;
     }
 
-    const ctxNote = getParamContextNote(spec);
-    const ctxHtml = ctxNote ? `<div class="param-context-note">${esc(ctxNote)}</div>` : "";
+    const detailHtml = spec.detail
+      ? `<details class="param-more"><summary>详细原理与生效方式</summary><div class="param-more-body">${esc(spec.detail)}</div></details>`
+      : "";
 
     return (
       `<article class="param-card${isModified ? " modified" : ""}" data-param-card="${esc(spec.name)}">` +
       `<div class="param-card-head">` +
       `<div class="param-title-col">` +
-      `<div class="param-title-line"><span class="param-title">${esc(spec.title)}</span><span class="param-scope ${esc(scopeMeta.cls)}" title="${esc(scopeMeta.tip)}">${esc(scopeMeta.label)}</span></div>` +
+      `<div class="param-title-line"><span class="param-title">${esc(spec.title)}</span>${scopeBadgeHtml}</div>` +
       `<span class="param-code mono">${esc(spec.name)}</span>` +
       `</div>` +
       `<div class="param-val-col">` +
@@ -4297,7 +4367,7 @@
       `<div class="param-impact-row"><span class="impact-tag up">↑ 调大</span><span>${esc(spec.up)}</span></div>` +
       `<div class="param-impact-row"><span class="impact-tag down">↓ 调小</span><span>${esc(spec.down)}</span></div>` +
       `</div>` +
-      ctxHtml +
+      detailHtml +
       `</div>` +
       `</article>`
     );
@@ -4347,7 +4417,7 @@
       const isMod = Object.prototype.hasOwnProperty.call(overrides, spec.name);
       if (labUiState.onlyModified && !isMod) return false;
       if (q) {
-        const hay = `${spec.name} ${spec.title} ${spec.summary} ${spec.up} ${spec.down} ${spec.group} ${spec.scope}`.toLowerCase();
+        const hay = `${spec.name} ${spec.title} ${spec.summary} ${spec.up} ${spec.down} ${spec.detail} ${spec.group} ${spec.scope}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -4416,7 +4486,7 @@
     } else {
       delete store[name];
     }
-    saveSearchParamOverridesToStorage();
+    saveSearchParamOverridesForRule(r);
     scheduleSearchParamSync({ [name]: isModified ? val : null }, { immediate });
     refreshLabBadgesAndHeader();
     renderLabPresets();
@@ -4443,7 +4513,7 @@
       }
     }
     if (count === 0) return;
-    saveSearchParamOverridesToStorage();
+    saveSearchParamOverridesForRule(r);
     scheduleSearchParamSync(patch, { immediate: true });
     renderLabContent();
     showToast(`已恢复该分组 ${count} 项参数为默认值`);
@@ -4459,7 +4529,7 @@
       if (clamped !== spec.default) nextStore[name] = clamped;
     }
     searchParamOverridesByRule[r] = nextStore;
-    saveSearchParamOverridesToStorage();
+    saveSearchParamOverridesForRule(r);
     scheduleSearchParamSync(getActiveSearchParamOverrides(r), { replaceAll: true, immediate: true });
     renderLabContent();
     if (toastMsg) showToast(toastMsg);
@@ -4477,6 +4547,8 @@
     const r = normalizeRule(rule);
     const parsedPairs = {};
     let unknownCount = 0;
+    let invalidValueCount = 0;
+    let explicitEmptyObject = false;
 
     if (trimmed.startsWith("{")) {
       const obj = JSON.parse(trimmed);
@@ -4484,20 +4556,33 @@
         throw new Error("JSON 顶层必须是参数对象");
       }
       const source =
-        obj.overrides && typeof obj.overrides === "object"
+        obj.overrides && typeof obj.overrides === "object" && !Array.isArray(obj.overrides)
           ? obj.overrides
-          : obj[r] && typeof obj[r] === "object"
+          : obj[r] && typeof obj[r] === "object" && !Array.isArray(obj[r])
             ? obj[r]
             : obj;
-      for (const [name, val] of Object.entries(source)) {
-        if (name === "rule" || name === "modifiedCount") continue;
+      const entries = Object.entries(source).filter(([name]) => name !== "rule" && name !== "modifiedCount");
+      if (entries.length === 0) {
+        explicitEmptyObject = true;
+      }
+      for (const [name, val] of entries) {
         if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
           unknownCount += 1;
           continue;
         }
-        const n = Number(val);
-        if (!Number.isFinite(n)) continue;
-        parsedPairs[name] = n;
+        const parsed = parseStrictIntValue(val);
+        if (parsed === null) {
+          invalidValueCount += 1;
+          continue;
+        }
+        parsedPairs[name] = parsed;
+      }
+      if (!explicitEmptyObject && Object.keys(parsedPairs).length === 0) {
+        throw new Error(
+          invalidValueCount > 0
+            ? "未解析到有效的整数参数值（拒绝 null / 非整数），已保留原配置"
+            : "未匹配到可调搜索参数，已保留原配置"
+        );
       }
     } else {
       const lines = trimmed.split(/\r?\n/);
@@ -4505,11 +4590,15 @@
       for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#") || line.startsWith("//")) continue;
-        const m = /^(?:setoption\s+name\s+)?([A-Za-z][A-Za-z0-9_]*)\s*(?:value\s+|=)\s*(-?\d+)/i.exec(line);
+        const m = /^(?:setoption\s+name\s+)?([A-Za-z][A-Za-z0-9_]*)\s*(?:value\s+|=)\s*(-?\d+)(?:\s*(?:#|\/\/).*)?$/i.exec(line);
         if (!m) continue;
         matchedAny = true;
         const name = m[1];
-        const val = Number(m[2]);
+        const val = parseStrictIntValue(m[2]);
+        if (val === null) {
+          invalidValueCount += 1;
+          continue;
+        }
         if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
           unknownCount += 1;
           continue;
@@ -4517,10 +4606,13 @@
         parsedPairs[name] = val;
       }
       if (!matchedAny) {
-        throw new Error("未识别到合法的 JSON 或 setoption name <参数> value <数值>");
+        throw new Error("未识别到合法的 JSON 或整数 setoption name <参数> value <数值>");
+      }
+      if (Object.keys(parsedPairs).length === 0) {
+        throw new Error("输入中没有匹配的搜索调参项（如 Hash/Threads 属基础设置），已保留原配置");
       }
     }
-    return { overrides: parsedPairs, unknownCount };
+    return { overrides: parsedPairs, unknownCount, invalidValueCount, explicitEmptyObject };
   }
 
   /* ---------- Event Wiring ---------- */
@@ -4720,6 +4812,10 @@
     };
 
     const openLabSheet = ({ onlyModified = false } = {}) => {
+      if (!state.nnueLoaded) {
+        showToast("请先加载 NNUE 权重后再使用搜索实验室");
+        return;
+      }
       if (!activeSheetId) {
         lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       }
@@ -4759,6 +4855,9 @@
         const fallback = $("btn-rule-chip") || $("btn-open-settings");
         if (fallback && typeof fallback.focus === "function") fallback.focus();
       }
+    };
+    closeLabSheetIfOpen = () => {
+      if (activeSheetId === "lab-sheet") closeSheet();
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
@@ -4811,10 +4910,15 @@
         return;
       }
       const numInput = e.target.closest("input[data-num-param]");
-      if (numInput && numInput.value !== "" && numInput.value !== "-") {
-        const parsed = Number(numInput.value);
-        if (Number.isFinite(parsed)) {
-          setSingleSearchParam(numInput.dataset.numParam, parsed, { immediate: false, inPlace: true });
+      if (numInput) {
+        const parsed = parseStrictIntValue(numInput.value);
+        if (parsed !== null) {
+          const name = numInput.dataset.numParam;
+          const spec = getParamSpec(name, state.rule);
+          // Avoid premature min-clamping while the user is mid-typing a larger number (e.g. "5" -> "50000").
+          if (parsed >= spec.min && parsed <= spec.max) {
+            setSingleSearchParam(name, parsed, { immediate: false, inPlace: true });
+          }
         }
       }
     });
@@ -4907,14 +5011,18 @@
     };
     $("btn-lab-import-apply").onclick = () => {
       try {
-        const { overrides, unknownCount } = parseImportedSearchParams($("lab-import-text").value, state.rule);
-        const appliedCount = Object.keys(overrides).length;
-        applySearchParamOverridesBulk(
-          overrides,
-          unknownCount > 0
-            ? `已应用 ${appliedCount} 项参数（忽略 ${unknownCount} 项未知字段）`
-            : `已导入并应用 ${appliedCount} 项搜索参数`
+        const { overrides, unknownCount, invalidValueCount, explicitEmptyObject } = parseImportedSearchParams(
+          $("lab-import-text").value,
+          state.rule
         );
+        const appliedCount = Object.keys(overrides).length;
+        const skipped = unknownCount + invalidValueCount;
+        const msg = explicitEmptyObject
+          ? "已导入空配置并恢复当前规则默认值"
+          : skipped > 0
+            ? `已应用 ${appliedCount} 项参数（忽略 ${skipped} 项无效/未知项）`
+            : `已导入并应用 ${appliedCount} 项搜索参数`;
+        applySearchParamOverridesBulk(overrides, msg);
         $("lab-import-panel").classList.add("hidden");
       } catch (err) {
         showToast(`导入失败：${err?.message || err}`);
