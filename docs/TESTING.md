@@ -2,7 +2,7 @@
 
 以下命令均在仓库根目录运行。
 
-贡献者或 Coding Agent 可直接阅读 [docs/TUNING_GUIDE.md](TUNING_GUIDE.md)（覆盖搜索性能、剪枝、选点、NNUE 阈值、数据库/时间管理、VCF 六大方向实战指南）、[AGENTS.md](../AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](../.agents/skills/tune-momoku/SKILL.md)，使用零依赖跨平台 CLI [scripts/momoku_tune.py](../scripts/momoku_tune.py) 完成全流程：
+贡献者或 Coding Agent 可直接阅读 [docs/TUNING_GUIDE.md](TUNING_GUIDE.md)（覆盖搜索性能、剪枝、选点、NNUE 阈值、数据库/时间管理、VCF 六大方向实战指南）与 [AGENTS.md](../AGENTS.md)，使用零依赖跨平台 CLI [scripts/momoku_tune.py](../scripts/momoku_tune.py) 完成全流程：
 
 ```bash
 # 1. 全量验证（编译 + 单元测试 + NNUE 回归 + 协议冒烟 + 确定性 bench + ASan/UBSan）
@@ -17,7 +17,7 @@ python3 scripts/momoku_tune.py bench-ab --base /tmp/base_bin --cand build/cmake/
 # 4. SPSA 自动参数调优（支持 pruning / ordering / aspiration / nnue 分类或任意参数子集，仅用 STC 集）
 python3 scripts/momoku_tune.py spsa --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --category pruning --iterations 40 --pairs-per-iter 8 --output /tmp/spsa
 
-# 5. 两阶段 Pentanomial SPRT 对局验证（与 Stockfish Fishtest 对齐的棋钟：STC 10+0.1 -> 严格留出 LTC 60+0.6，按本机 NPS 自动缩放时控）
+# 5. 两阶段 Pentanomial SPRT 对局验证（与 Stockfish Fishtest 对齐的棋钟：STC 20+0.2 -> 严格留出 LTC 60+0.6，按本机 NPS 自动缩放时控）
 python3 scripts/momoku_tune.py match --preset stc --base /tmp/base_bin --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --output /tmp/stc
 python3 scripts/momoku_tune.py match --preset ltc --base /tmp/base_bin --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release --output /tmp/ltc
 

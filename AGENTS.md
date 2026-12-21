@@ -1,6 +1,6 @@
 # Momoku Agent Tuning & Contribution Guide
 
-Momoku is a standalone C++20 15×15 Freestyle Gomoku search engine with a UCI-like protocol and Rapfi Mix9SVQ NNUE evaluation (value + optional policy). This repository is designed so contributors and coding agents can run Stockfish-style scientific optimization loops and submit verifiable Pull Requests.
+Momoku is a standalone C++20 15×15 Gomoku search engine (Freestyle / Standard / Renju) with a UCI-like protocol and Rapfi Mix9SVQ NNUE evaluation (value + optional policy). This repository is designed so contributors and coding agents can run Stockfish-style scientific optimization loops and submit verifiable Pull Requests.
 
 ## Quick Commands
 
@@ -40,14 +40,16 @@ Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passin
 
 ## What You Can Optimize
 
-1. **Pruning & Search Threshold Parameters** (`src/search_params.h`, exposed via UCI `tuneparams` & `setoption`):
+1. **Pruning, Singular Extension & Search Threshold Parameters** (`src/search_params.h`, 63 UCI params exposed via `tuneparams` & `setoption`):
    - `NNUEValueScale`
-   - `RazorMaxDepth`, `RazorBase`, `RazorQuad`, `FutilityMaxDepth`, `FutilityBase`, `FutilitySlope`, `FutilityTtSlope`
-   - `IIRCutDepth`, `IIRReduction`, `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `DispersedPruneDepth`, `DispersedDistance`, `QSearchQuietLimit`
+   - `RazorMaxDepth`, `RazorBase`, `RazorQuad`, `FutilityMaxDepth`, `FutilityBase`, `FutilitySlope`, `FutilityTtSlope`, `LMPDepthCoeff`, `LmrDeeperBase`, `LmrDeeperSlope`
+   - `SingularMinDepth`, `SingularTtDepthMargin`, `SingularBetaSlope`, `SingularDepthPct`, `SingularDoubleExtMargin`
+   - `IIRCutDepth`, `IIRReduction`, `LMPBase`, `TrivialPruneDepth`, `DispersedPruneDepth`, `DispersedDistance`, `QSearchQuietLimit`
    - `AspirationMinDepth`, `AspirationDeltaBase`, `AspirationDeltaDiv`
-2. **Move Ordering & Selection Weights**:
-   - `PolicySelfWeight`, `PolicyOppWeight`, `HistoryThreatDiv`, `HistoryQuietDiv`, `CounterMoveBonus`, `HistoryBonusQuad`, `HistoryBonusLin`, `HistoryBonusBias`
-   - Rapfi Mix9SVQ NNUE policy ordering & Policy-LMR: `NNUEPolicyWeight`, `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax`
+   - Clock time management (`--mode clock` only): `MoveOverhead`, `TimeMovesToGo`, `TimeOptimumPct`, `TimeMaximumPct`, `TimeIterStopPct`, `TimePhaseAmpPct`, `TimePhaseCenter`, `TimePhaseWidth`, `TimeFallSlope`, `TimeStableSlope`, `TimeInstabPct`
+2. **Move Ordering & Policy-LMR Weights**:
+   - `HistoryThreatDiv`, `HistoryQuietDiv`, `Cont1HistoryPct`, `Cont2HistoryPct`, `CounterMoveBonus`, `HistoryBonusQuad`, `HistoryBonusLin`, `HistoryBonusBias`, `HistoryHighFailMargin`, `HistoryMalusPct` (`PolicySelfWeight`, `PolicyOppWeight` for classical fallback)
+   - Rapfi Mix9SVQ NNUE policy ordering, Policy-LMR & shallow policy pruning: `NNUEPolicyWeight`, `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax`, `PolicyLmr2dSlope`, `PolicyLmrMaxSlope`, `PolicyLmrTtPv`, `PolicyLmrCutNode`, `PolicyLmrNotImproving`, `PolicyLmrGivesThreat`, `PolicyLmrUselessDefend`, `PolicyPruneMaxDepth`, `PolicyPruneBias`, `PolicyPruneSlope`
    - 3876-entry CombIndex tables via `PolicyFile` / `EvalFile` (`src/eval.cpp`)
 3. **New Search Optimizations & Pruning Mechanisms** (`src/search.cpp`, `src/move.cpp`, `src/history.h`, `src/tt.cpp`):
    - Late Move Reductions (LMR) scaled by depth, moveCount, tactical class, and policy score

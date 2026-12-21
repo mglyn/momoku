@@ -49,8 +49,8 @@ cmake --build --preset nnue-avx2-build --parallel 4
 
 升级已有工作区时，如果 `build/cmake/<预设>` 曾使用 Visual Studio 生成器，
 先执行一次 `cmake --fresh --preset <预设>`，重建 CMake 缓存后再使用上述命令。
-`release` / `debug` 等原有预设名和 `scripts/bump-version-and-build.ps1` 发布入口保持一致，编译器改为 GCC。
-benchmark 脚本从 CMake 生成的路径文件读取 exe，兼容 Ninja 的单配置输出布局。
+`release` / `debug` 等原有预设名保持一致，编译器统一为 GCC。
+跨平台验证与基准入口统一使用 `scripts/momoku_tune.py`（从 CMake 生成的路径文件读取可执行文件，兼容 Ninja 的单配置输出布局）。
 
 Windows 预设静态链接 GCC 运行库，生成原生 exe，无需 WSL 或额外的 MinGW DLL。
 `native` 仅适合本机或指令集兼容的机器；对外分发使用明确声明指令要求的固定 ISA 构建。

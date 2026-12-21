@@ -17,29 +17,19 @@ It reports medians across samples for:
   clearing is outside the timed window so every search remains cold without
   turning memory clearing into a search-speed result.
 
-Run it on Windows with:
+Build and run `momoku_bench` with CMake presets:
 
-```powershell
-cd momoku
-.\scripts\run-bench.ps1
+```bash
+cmake --preset bench
+cmake --build --preset bench-build -j
+./build/cmake/bench/bin/release/momoku_bench
 ```
 
-Useful options are `-Samples`, `-Scale`, `-SearchTimeMs` (default 1000), and
-`-Native`.
-The default build is the portable GCC LTO release. `-Native` enables
-`-march=native` for the search core and automatic NNUE ISA selection; compare it
-only against a build with the same settings. `-NoLto` disables interprocedural
-optimization. `-Cpu` defaults to logical CPU 2, keeping local
-measurements on the same core. The variants are separate CMake build trees, so
-compare only equal labels printed by the benchmark.
+For cross-platform engine benchmarking and alternating A/B speed tests (`[perf]` PR gate), use `scripts/momoku_tune.py`:
 
-For a candidate change, do not compare two disconnected long runs. Use the
-alternating A/B runner, which executes one 1-second baseline search and one
-candidate search per round on the same logical CPU and reports the median of
-the per-pair deltas:
-
-```powershell
-.\scripts\compare-bench.ps1 -BaselinePreset bench -CandidatePreset <candidate-preset> -Rounds 9
+```bash
+python3 scripts/momoku_tune.py bench --engine <engine_bin> --depth 12 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
+python3 scripts/momoku_tune.py bench-ab --base <base_bin> --cand <cand_bin> --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 ```
 
 Rejected and accepted local experiments are recorded in `experiments.md` (see
