@@ -31,18 +31,19 @@ struct TTBucket;
 struct TTData {
 	Square move;
 	Value value, eval;
-	int depth;
+	SearchDepth depth;
 	Bound bound;
 	bool is_pv;
 
 	TTData() = delete;
-	TTData(Square move, Value value, Value eval, int depth, Bound bound, bool isPv)
+	TTData(Square move, Value value, Value eval, SearchDepth depth, Bound bound, bool isPv)
 		: move(move), value(value), eval(eval), depth(depth), bound(bound), is_pv(isPv) {}
 };
 
 struct TTWriter {
   public:
-	void write(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation);
+	void write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+			   uint8_t generation);
 
   private:
 	friend class TranspositionTable;

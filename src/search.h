@@ -217,8 +217,8 @@ class Worker {
 
 	// This is the main search function, templated on `UseDb` so all DB hooks
 	// compile out to zero instructions when no opening database is active.
-	template <bool UseDb> Value search(NType, Position&, Stack*, Value, Value, Depth, bool cutNode);
-	Value search(NType nt, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cutNode) {
+	template <bool UseDb> Value search(NType, Position&, Stack*, Value, Value, SearchDepth, bool cutNode);
+	Value search(NType nt, Position& pos, Stack* ss, Value alpha, Value beta, SearchDepth depth, bool cutNode) {
 		return dbSearchActive ? search<true>(nt, pos, ss, alpha, beta, depth, cutNode)
 							  : search<false>(nt, pos, ss, alpha, beta, depth, cutNode);
 	}
@@ -295,33 +295,34 @@ class Worker {
 	Database::SearchConfig dbConfig;
 };
 
-Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params);
+SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth baseReduction, bool applyPolicyLmr,
+								  int moveScore, bool ttPv, bool cutNode, bool improving, bool givesThreat,
+								  const SearchParams& params);
 
-bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth depth, int moveCount, bool rootNode,
-							 int opT5, Depth newDepth);
+bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, SearchDepth depth, int moveCount,
+							 bool rootNode, int opT5, SearchDepth newDepth);
 
-bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, Depth depth, int moveScore,
+bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, SearchDepth depth, int moveScore,
 						 const SearchParams& params);
 
-Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-							   Square lastOppMove, Square move, Depth bonus = 2);
+SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
+									 Square lastOppMove, Square move, Depth bonus = 2);
 
-Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue, int deeperBase = 45,
-								 int deeperSlope = 2);
+SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase = 45,
+									   int deeperSlope = 2);
 
 struct SingularDecision {
-	Depth extension = 0;
+	SearchDepth extension = 0.0f;
 	bool multiCut = false;
 };
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
 										   bool pvNode, bool allowDoubleExt, int doubleExtMargin = 50);
 
-Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
-							   bool isThreat, FType moveThreat, Square prevUsMove, Square move);
+SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
+									 bool isThreat, FType moveThreat, Square prevUsMove, Square move);
 
-int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
+int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params);
 
 struct PreviousSearchContext {
@@ -335,9 +336,9 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 													  Value previousScore, Value previousAverageScore,
 													  double previousTimeReduction);
 
-bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
+bool can_tt_cutoff(bool pvNode, SearchDepth ttDepth, SearchDepth depth, Value ttValue, Value beta, Bound ttBound);
 
-Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta, int highFailMargin = 100);
+SearchDepth compute_history_bonus_depth(SearchDepth depth, Value bestValue, Value beta, int highFailMargin = 100);
 
 int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT);
 

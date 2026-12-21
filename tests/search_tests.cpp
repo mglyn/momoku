@@ -1365,24 +1365,122 @@ void test_search_params_metadata_and_rule_isolation() {
 
 	// Policy-LMR new continuous adjustments & 2D slope.
 	SearchParams lmrParams = defaultSearchParams(Rule::Freestyle);
-	const Depth baseRed = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, lmrParams);
+	const SearchDepth baseRed = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, false, lmrParams);
 	lmrParams.policyLmr2dSlope = 90;
-	const Depth steeper2d = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, lmrParams);
+	const SearchDepth steeper2d = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, false, lmrParams);
 	check(steeper2d > baseRed, "Increasing PolicyLmr2dSlope must increase Policy-LMR reduction");
 
 	SearchParams lmrAdj = defaultSearchParams(Rule::Freestyle);
 	lmrAdj.policyLmrCutNode = 200; // +2.0 plies (+4 half-plies)
-	const Depth cutHeavy = compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, lmrAdj);
+	const SearchDepth cutHeavy = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, true, true, false, lmrAdj);
 	lmrAdj.policyLmrCutNode = 0;
-	const Depth cutNone = compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, lmrAdj);
-	check(cutHeavy == cutNone + 4, "PolicyLmrCutNode=200 vs 0 must shift cutNode LMR by +4 half-plies");
+	const SearchDepth cutNone = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, true, true, false, lmrAdj);
+	check(std::abs(cutHeavy - (cutNone + 4.0f)) < 1e-4f,
+		  "PolicyLmrCutNode=200 vs 0 must shift cutNode LMR by +4 half-plies");
 
-	// [P2-01] Exact integer accumulation before /50.0 avoids FP cancellation at 0.5 half-ply ties.
+	// [P2-01] Continuous half-ply LMR preserves exact +0.5 half-ply adjustment without rounding loss.
 	SearchParams lmrTie = defaultSearchParams(Rule::Freestyle);
 	lmrTie.policyLmrCutNode = 115;
-	lmrTie.policyLmrGivesThreat = 90; // net +25 hundredths = exact +0.5 half-ply -> rounds to 1
-	check(compute_lmr_reduction(4, 2, 0, true, 800, false, true, true, true, lmrTie) == 1,
-		  "PolicyLmrCutNode=115 - PolicyLmrGivesThreat=90 must equal exact +0.5 half-ply (rounds to 1)");
+	lmrTie.policyLmrGivesThreat = 90; // net +25 hundredths = exact +0.5 half-ply
+	check(std::abs(compute_lmr_reduction(4.0f, 2, 0.0f, true, 800, false, true, true, true, lmrTie) - 0.5f) < 1e-5f,
+		  "PolicyLmrCutNode=115 - PolicyLmrGivesThreat=90 must equal exact +0.5 half-ply");
+
+	// Fractional depth continuity across LMR, RFP, policy pruning, TT cutoff, and re-search helpers.
+	{
+		const SearchParams def = defaultSearchParams(Rule::Freestyle);
+		const SearchDepth rLo = compute_lmr_reduction(4.0f, 8, 0.0f, true, 64, false, false, true, false, def);
+		const SearchDepth rMid = compute_lmr_reduction(4.5f, 8, 0.0f, true, 64, false, false, true, false, def);
+		const SearchDepth rHi = compute_lmr_reduction(5.0f, 8, 0.0f, true, 64, false, false, true, false, def);
+		check(rLo < rMid && rMid < rHi, "Continuous float depth LMR must interpolate strictly between half-plies");
+
+		const int rfpLo = compute_rfp_margin(6.0f, false, false, 0, 100, def);
+		const int rfpMid = compute_rfp_margin(6.5f, false, false, 0, 100, def);
+		const int rfpHi = compute_rfp_margin(7.0f, false, false, 0, 100, def);
+		check(rfpLo < rfpMid && rfpMid < rfpHi, "Continuous float depth RFP margin must interpolate smoothly");
+
+		// Conservative TT cutoff & 10-bit uniform 1/8-ply TT round-trip (flagsMove 13 bits untouched):
+		check(can_tt_cutoff(false, 6.0f, 6.0f, 150, 100, BOUND_LOWER), "TT depth=6.0f must cut off float depth=6.0f");
+		check(can_tt_cutoff(false, 5.75f, 5.75f, 150, 100, BOUND_LOWER),
+			  "Lossless fractional TT depth=5.75f must self-cut off at 5.75f");
+		check(!can_tt_cutoff(false, 6.0f, 6.25f, 150, 100, BOUND_LOWER),
+			  "TT depth=6.0f must NOT cut off deeper float depth=6.25f");
+		check(!can_tt_cutoff(false, DEPTH_QS, 0.5f, 150, 100, BOUND_LOWER),
+			  "DEPTH_QS TT entry must NOT cut off fractional search depth >= 0.5f");
+
+		TranspositionTable fracTt;
+		fracTt.resize(1ULL << 16);
+		for (SearchDepth d : {SearchDepth(DEPTH_UNSEARCHED), SearchDepth(DEPTH_QS), 0.5f, 5.75f, 48.0f, 100.25f,
+							  SearchDepth(MAX_PLY - 1)}) {
+			const Key k = static_cast<Key>(0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(d * 16.0f + 64.0f));
+			auto [h0, td0, w] = fracTt.probe(k);
+			(void)h0;
+			(void)td0;
+			w.write(k, 123, true, BOUND_LOWER, d, Square(7, 8), 45, fracTt.generation());
+			auto [h1, td1] = fracTt.probe_readonly(k);
+			check(h1 && td1.depth == d && td1.move == Square(7, 8) && td1.bound == BOUND_LOWER && td1.is_pv,
+				  "10-bit uniform 1/8-ply TT depth must round-trip losslessly up to MAX_PLY - 1");
+		}
+		// [P3-01] 6-bit generation wraparound: verify refreshed high-bit depth survives writeback via probe_readonly.
+		const Key wrapKey = 0x123456789ABCDEF0ULL;
+		{
+			auto [h0, td0, w] = fracTt.probe(wrapKey);
+			(void)h0;
+			(void)td0;
+			w.write(wrapKey, 88, true, BOUND_EXACT, 100.25f, Square(5, 5), 12, fracTt.generation());
+		}
+		for (int g = 0; g < 65; ++g)
+			fracTt.new_search();
+		{
+			auto [h1, td1, w1] = fracTt.probe(wrapKey);
+			(void)w1;
+			check(h1 && td1.depth == 100.25f, "6-bit TT generation wraparound probe must still hit live entry");
+			auto [h2, td2] = fracTt.probe_readonly(wrapKey);
+			check(
+				h2 && td2.depth == 100.25f && td2.value == 88 && td2.eval == 12 && td2.move == Square(5, 5) &&
+					td2.bound == BOUND_EXACT && td2.is_pv,
+				"6-bit TT generation refresh writeback must preserve high-bit 10-bit depth, payload, and XOR checksum");
+		}
+		// [P3-02] DEPTH_UNSEARCHED (-2) must stay 2 half-plies below DEPTH_QS (0) in replacement priority.
+		{
+			TranspositionTable repTt;
+			repTt.resize(64); // single 5-entry bucket
+			const std::array<Key, 6> ks{
+				0xA001ULL, 0xA002ULL, 0xA003ULL, 0xA004ULL, 0xA005ULL, 0xA006ULL,
+			};
+			// Put 1 aged QS entry + 3 deep entries in generation 0, then 1 current-gen UNSEARCHED entry in
+			// generation 1.
+			{
+				auto [h, d, w] = repTt.probe(ks[0]);
+				(void)h;
+				(void)d;
+				w.write(ks[0], 10, false, BOUND_LOWER, SearchDepth(DEPTH_QS), Square(1, 1), 10, repTt.generation());
+			}
+			for (int i = 1; i <= 3; ++i) {
+				auto [h, d, w] = repTt.probe(ks[i]);
+				(void)h;
+				(void)d;
+				w.write(ks[i], 20, false, BOUND_LOWER, 10.0f, Square(i, i), 20, repTt.generation());
+			}
+			repTt.new_search();
+			{
+				auto [h, d, w] = repTt.probe(ks[4]);
+				(void)h;
+				(void)d;
+				w.write(ks[4], VALUE_NONE, false, BOUND_NONE, SearchDepth(DEPTH_UNSEARCHED), Square::NONE, 15,
+						repTt.generation());
+			}
+			// 6th key must evict current-gen UNSEARCHED (score -6) before 1-gen-old QS (score 2 - 4 = -2).
+			{
+				auto [h, d, w] = repTt.probe(ks[5]);
+				(void)h;
+				(void)d;
+				w.write(ks[5], 30, false, BOUND_LOWER, 12.0f, Square(5, 5), 30, repTt.generation());
+			}
+			check(repTt.probe_readonly(ks[0]).first, "1-gen-old QS entry must outrank current-gen UNSEARCHED entry");
+			check(!repTt.probe_readonly(ks[4]).first,
+				  "Current-gen UNSEARCHED entry must be evicted before 1-gen-old QS");
+		}
+	}
 
 	// Useless-defend, LMR re-search, singular double-ext, and history high-fail margin hooks.
 	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 4) == 4,
@@ -1701,43 +1799,50 @@ void test_policy_lmr_contracts() {
 		  "ttPv cancelled base LMR when PolicyLmrMax=0");
 
 	// Anchor point (depth=12, moveCount=6): Policy LMR applies ttPv protection (-2) only to policy component.
-	const Depth unguarded = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, params);
-	check(unguarded == 7, "unexpected policy LMR value at anchor (depth=12, moveCount=6, score=64)");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, true, false, true, false, params) == 5,
+	const SearchDepth unguarded = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, false, params);
+	check(unguarded == 6.75f, "unexpected continuous policy LMR value at anchor (depth=12, moveCount=6, score=64)");
+	check(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, true, false, true, false, params) == 4.75f,
 		  "ttPv did not reduce positive policy LMR by 2");
-	check(compute_lmr_reduction(12, 6, 2, true, 64, true, false, true, false, params) == 7,
+	check(compute_lmr_reduction(12.0f, 6, 2.0f, true, 64, true, false, true, false, params) == 6.75f,
 		  "ttPv should preserve base LMR while reducing policy LMR");
-	check(compute_lmr_reduction(12, 6, 2, false, -200, true, true, false, false, params) == 2,
+	check(compute_lmr_reduction(12.0f, 6, 2.0f, false, -200, true, true, false, false, params) == 2.0f,
 		  "disabled policy LMR should return base reduction unchanged");
 
 	// 2D depth x moveCount monotonicity: shallow early moves reduce less, deep late moves reduce more.
-	const Depth shallowEarly = compute_lmr_reduction(4, 2, 0, true, 64, false, false, true, false, params);
-	const Depth deepLate = compute_lmr_reduction(20, 14, 0, true, 64, false, false, true, false, params);
+	const SearchDepth shallowEarly = compute_lmr_reduction(4.0f, 2, 0.0f, true, 64, false, false, true, false, params);
+	const SearchDepth deepLate = compute_lmr_reduction(20.0f, 14, 0.0f, true, 64, false, false, true, false, params);
 	check(shallowEarly < unguarded && unguarded < deepLate,
 		  "2D LMR must increase monotonically with depth and moveCount");
 
 	// Multi-factor adjustments: cutNode (+2), !improving (+1), givesThreat (-2).
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, params) == unguarded + 2,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, true, true, false, params) -
+				   (unguarded + 2.0f)) < 1e-4f,
 		  "cutNode must increase LMR by 2 half-plies");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, false, false, params) == unguarded + 1,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, false, false, params) -
+				   (unguarded + 1.0f)) < 1e-4f,
 		  "non-improving position must increase LMR by 1 half-ply");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, params) == unguarded - 2,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, true, params) -
+				   (unguarded - 2.0f)) < 1e-4f,
 		  "forcing threat move must reduce LMR by 2 half-plies");
 
 	// Verify the same monotonicity and multi-factor contracts hold under current default SearchParams.
 	const SearchParams defaults{};
-	const Depth defAnchor = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, defaults);
-	check(defAnchor >= 2, "default SearchParams must produce positive LMR at depth=12, moveCount=6");
-	check(compute_lmr_reduction(4, 2, 0, true, 64, false, false, true, false, defaults) < defAnchor &&
-			  defAnchor < compute_lmr_reduction(20, 14, 0, true, 64, false, false, true, false, defaults),
+	const SearchDepth defAnchor = compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, false, defaults);
+	check(defAnchor >= 2.0f, "default SearchParams must produce positive LMR at depth=12, moveCount=6");
+	check(compute_lmr_reduction(4.0f, 2, 0.0f, true, 64, false, false, true, false, defaults) < defAnchor &&
+			  defAnchor < compute_lmr_reduction(20.0f, 14, 0.0f, true, 64, false, false, true, false, defaults),
 		  "default SearchParams 2D LMR must increase monotonically with depth and moveCount");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, true, false, true, false, defaults) == defAnchor - 2,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, true, false, true, false, defaults) -
+				   (defAnchor - 2.0f)) < 1e-4f,
 		  "default SearchParams ttPv must reduce policy LMR by 2 half-plies");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, defaults) == defAnchor + 2,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, true, true, false, defaults) -
+				   (defAnchor + 2.0f)) < 1e-4f,
 		  "default SearchParams cutNode must increase LMR by 2 half-plies");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, false, false, defaults) == defAnchor + 1,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, false, false, defaults) -
+				   (defAnchor + 1.0f)) < 1e-4f,
 		  "default SearchParams non-improving must increase LMR by 1 half-ply");
-	check(compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, true, defaults) == defAnchor - 2,
+	check(std::abs(compute_lmr_reduction(12.0f, 6, 0.0f, true, 64, false, false, true, true, defaults) -
+				   (defAnchor - 2.0f)) < 1e-4f,
 		  "default SearchParams giving threat must reduce LMR by 2 half-plies");
 
 	// Singular extension / multi-cut / negative extension decision contracts.
