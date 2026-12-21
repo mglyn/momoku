@@ -6488,7 +6488,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument(
         "--group",
         default=None,
-        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,ordering,aspiration,scale,discrete,classical (time requires cluster --mode clock)",
+        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,singular,ordering,aspiration,scale,discrete,classical (time requires cluster --mode clock)",
     )
     ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,all")
     ps.add_argument("--fixed-opt", action="append", help="Fixed UCI options (KEY=VALUE)")

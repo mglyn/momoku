@@ -46,7 +46,10 @@ void TimeManagement::init(const LimitsType& limits, Piece us, const SearchParams
 	const TimePoint overhead = std::max(0, params.moveOverhead);
 	const TimePoint mtg = std::max(1, params.timeMovesToGo);
 
-	const double phaseScale = 0.75 + 0.80 / (1.0 + std::exp((double(std::max(0, ply)) - 52.0) / 14.0));
+	const double phaseAmp = static_cast<double>(std::max(0, params.timePhaseAmpPct)) / 100.0;
+	const double phaseCenter = static_cast<double>(params.timePhaseCenter);
+	const double phaseWidth = static_cast<double>(std::max(1, params.timePhaseWidth));
+	const double phaseScale = 0.75 + phaseAmp / (1.0 + std::exp((double(std::max(0, ply)) - phaseCenter) / phaseWidth));
 	const TimePoint timeLeft = std::max(TimePoint(1), time + inc * (mtg - 1) - overhead * (2 + mtg));
 	const TimePoint target =
 		std::max(TimePoint(1), static_cast<TimePoint>(double(timeLeft) * double(std::max(1, params.timeOptimumPct)) *

@@ -8772,7 +8772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument(
         "--group",
         default=None,
-        help="Orthogonal SPSA tuneGroup from src/search_params.h (comma-separated: policy_lmr, forward_pruning, ordering, time, aspiration, scale, discrete, classical)",
+        help="Orthogonal SPSA tuneGroup from src/search_params.h (comma-separated: policy_lmr, forward_pruning, singular, ordering, time, aspiration, scale, discrete, classical)",
     )
     p_spsa.add_argument("--category", default=None, help="Legacy parameter category from src/search_params.h (pruning, ordering, nnue, aspiration, time, all; excludes fixed/inactive scopes)")
     p_spsa.add_argument("--params", default=None, help="Comma-separated parameter names from src/search_params.h")

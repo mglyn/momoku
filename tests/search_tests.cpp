@@ -1300,19 +1300,21 @@ void test_search_params_metadata_and_rule_isolation() {
 		++groupCounts[desc.tuneGroup];
 		++scopeCounts[desc.tuneScope];
 	});
-	check(total == 44, "TUNE_PARAM_DESCS must contain all 44 UCI search parameters");
-	check(groupCounts["policy_lmr"] == 6, "policy_lmr group must hold 6 coupled Policy-LMR/PolicyPrune params");
-	check(groupCounts["forward_pruning"] == 8, "forward_pruning group must hold 8 continuous forward-pruning params");
-	check(groupCounts["ordering"] == 7, "ordering group must hold 7 NNUE/history ordering params");
-	check(groupCounts["time"] == 4, "time group must hold 4 clock-management params (excluding MoveOverhead)");
+	check(total == 68, "TUNE_PARAM_DESCS must contain all 68 UCI search parameters");
+	check(groupCounts["policy_lmr"] == 13, "policy_lmr group must hold 13 coupled Policy-LMR/PolicyPrune params");
+	check(groupCounts["forward_pruning"] == 10,
+		  "forward_pruning group must hold 10 continuous forward-pruning/LMR-research params");
+	check(groupCounts["singular"] == 5, "singular group must hold 5 singular-extension/multi-cut params");
+	check(groupCounts["ordering"] == 11, "ordering group must hold 11 NNUE/history/continuation ordering params");
+	check(groupCounts["time"] == 10, "time group must hold 10 clock-management params (excluding MoveOverhead)");
 	check(groupCounts["aspiration"] == 3, "aspiration group must hold 3 window params");
 	check(groupCounts["discrete"] == 7, "discrete group must hold 7 small-step pruning thresholds");
 	check(groupCounts["scale"] == 1, "scale group must hold NNUEValueScale");
 	check(groupCounts["classical"] == 2, "classical group must hold PolicySelfWeight and PolicyOppWeight");
 	check(groupCounts["fixed"] == 6, "fixed group must hold 6 non-tunable control/collinear/OS params");
-	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 4 &&
-			  scopeCounts["nnue"] == 8 && scopeCounts["shared"] == 24,
-		  "tuneScope breakdown must be 6 fixed + 2 classical + 4 clock + 8 nnue + 24 shared");
+	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 10 &&
+			  scopeCounts["nnue"] == 15 && scopeCounts["shared"] == 35,
+		  "tuneScope breakdown must be 6 fixed + 2 classical + 10 clock + 15 nnue + 35 shared");
 
 	const auto* overhead = findTuneParam("MoveOverhead");
 	const auto* nnuePrune = findTuneParam("NNUEPruning");
@@ -1346,6 +1348,61 @@ void test_search_params_metadata_and_rule_isolation() {
 			  rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 && rj.policyPruneBias == 351 &&
 			  rj.policyPruneSlope == 25,
 		  "Renju defaults must preserve Fishtest-SPSA-tuned values and explicit baseline");
+
+	// Verify newly exposed Tier-1 parameters take effect deterministically while defaults preserve legacy behavior.
+	const auto* singSlope = findTuneParam("SingularBetaSlope");
+	check(singSlope != nullptr && std::string_view(singSlope->tuneGroup) == "singular" &&
+			  std::string_view(singSlope->tuneScope) == "shared",
+		  "SingularBetaSlope must belong to shared singular group");
+	const auto* phaseAmp = findTuneParam("TimePhaseAmpPct");
+	check(phaseAmp != nullptr && std::string_view(phaseAmp->tuneGroup) == "time" &&
+			  std::string_view(phaseAmp->tuneScope) == "clock",
+		  "TimePhaseAmpPct must belong to clock-scoped time group");
+
+	// Policy-LMR new continuous adjustments & 2D slope.
+	SearchParams lmrParams = defaultSearchParams(Rule::Freestyle);
+	const Depth baseRed = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, lmrParams);
+	lmrParams.policyLmr2dSlope = 90;
+	const Depth steeper2d = compute_lmr_reduction(12, 6, 0, true, 64, false, false, true, false, lmrParams);
+	check(steeper2d > baseRed, "Increasing PolicyLmr2dSlope must increase Policy-LMR reduction");
+
+	SearchParams lmrAdj = defaultSearchParams(Rule::Freestyle);
+	lmrAdj.policyLmrCutNode = 200; // +2.0 plies (+4 half-plies)
+	const Depth cutHeavy = compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, lmrAdj);
+	lmrAdj.policyLmrCutNode = 0;
+	const Depth cutNone = compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, lmrAdj);
+	check(cutHeavy == cutNone + 4, "PolicyLmrCutNode=200 vs 0 must shift cutNode LMR by +4 half-plies");
+
+	// Useless-defend, LMR re-search, singular double-ext, and history high-fail margin hooks.
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 4) == 4,
+		  "Custom PolicyLmrUselessDefend bonus must be returned");
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 0) == 0,
+		  "PolicyLmrUselessDefend=0 must disable useless-defend bonus");
+	check(compute_lmr_research_depth(10, 120, 40, 100, 2) == 10,
+		  "Raising LmrDeeperBase must suppress deeper LMR re-search");
+	check(compute_lmr_research_depth(10, 120, 40, 20, 2) == 12,
+		  "Lowering LmrDeeperBase must trigger deeper LMR re-search");
+	check(compute_singular_decision(120, 200, 220, 210, false, true, 100).extension == 2,
+		  "Raising SingularDoubleExtMargin must suppress double extension");
+	check(compute_singular_decision(120, 200, 220, 210, false, true, 50).extension == 4,
+		  "Default SingularDoubleExtMargin must allow double extension");
+	check(compute_history_bonus_depth(4, 250, 100, 200) == 4,
+		  "Raising HistoryHighFailMargin must suppress +2 bonus depth");
+	check(compute_history_bonus_depth(4, 250, 100, 100) == 6,
+		  "Default HistoryHighFailMargin must grant +2 bonus depth");
+
+	// TimePhaseAmpPct=0 flattens early/endgame phase scaling.
+	LimitsType tmLimits;
+	tmLimits.time[P1] = tmLimits.time[P2] = 20'000;
+	tmLimits.inc[P1] = tmLimits.inc[P2] = 200;
+	tmLimits.startTime = now();
+	SearchParams flatTm = defaultSearchParams(Rule::Freestyle);
+	flatTm.timePhaseAmpPct = 0;
+	TimeManagement tmEarly, tmLate;
+	tmEarly.init(tmLimits, P1, flatTm, 4);
+	tmLate.init(tmLimits, P1, flatTm, 90);
+	check(tmEarly.optimum() == tmLate.optimum(),
+		  "TimePhaseAmpPct=0 must flatten early-game vs endgame optimum time allocation");
 }
 
 void test_clock_time_management_budget() {

@@ -310,9 +310,10 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, D
 						 const SearchParams& params);
 
 Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-							   Square lastOppMove, Square move);
+							   Square lastOppMove, Square move, Depth bonus = 2);
 
-Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue);
+Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue, int deeperBase = 45,
+								 int deeperSlope = 2);
 
 struct SingularDecision {
 	Depth extension = 0;
@@ -320,7 +321,7 @@ struct SingularDecision {
 };
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
-										   bool pvNode, bool allowDoubleExt);
+										   bool pvNode, bool allowDoubleExt, int doubleExtMargin = 50);
 
 Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
 							   bool isThreat, FType moveThreat, Square prevUsMove, Square move);
@@ -341,7 +342,7 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 
 bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound);
 
-Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta);
+Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta, int highFailMargin = 100);
 
 int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT);
 
