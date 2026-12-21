@@ -8698,14 +8698,16 @@ class ClusterWorker:
                     self._active_tasks.update(new_keys)
                 task_queue.extend(more_tasks)
 
-            def release_unstarted_queue() -> bool:
+            def release_unstarted_queue() -> str:
                 """Atomically release unstarted prefetched tasks ONLY if job is still paused (P1-02).
 
-                Returns True if tasks were released (or queue was empty), False if Coordinator signaled
-                keep_tasks=True (e.g., job raced into strict draining or resumed) so caller must keep running!
+                Returns:
+                  - 'released': tasks were released (or queue was empty)
+                  - 'keep_tasks': Coordinator signaled keep_tasks=True (raced into draining/resumed)
+                  - 'error': transient transport failure; retain leases and let outer 1s loop retry
                 """
                 if not task_queue:
-                    return True
+                    return "released"
                 candidates: list[tuple[dict[str, Any], tuple[str, int, int]]] = []
                 for qt in list(task_queue):
                     q_key = (jid, int(qt["task_idx"]), int(qt["lease_epoch"]))
@@ -8716,7 +8718,7 @@ class ClusterWorker:
                             continue
                     candidates.append((qt, q_key))
                 if not candidates:
-                    return True
+                    return "released"
                 to_release = [[k[1], k[2]] for _, k in candidates]
                 try:
                     resp = http_json(
@@ -8733,12 +8735,12 @@ class ClusterWorker:
                         timeout=10.0,
                     )
                 except Exception:
-                    # Do NOT drop local tasks without coordinator confirmation!
-                    return False
+                    # Do NOT drop local tasks without coordinator confirmation; retry from outer loop.
+                    return "error"
                 if resp.get("keep_tasks"):
                     with self._state_lock:
                         self._paused_jobs.discard(jid)
-                    return False
+                    return "keep_tasks"
                 released_key_set = {k for _, k in candidates}
                 remaining_q = collections.deque(
                     qt for qt in task_queue if (jid, int(qt["task_idx"]), int(qt["lease_epoch"])) not in released_key_set
@@ -8750,7 +8752,7 @@ class ClusterWorker:
                         self._active_tasks.discard(q_key)
                 for q_key in released_key_set:
                     batch_keys.discard(q_key)
-                return True
+                return "released"
 
             def record_completed_result(res: dict[str, Any]) -> None:
                 key = (jid, int(res["task_idx"]), int(res["lease_epoch"]))
@@ -8783,10 +8785,12 @@ class ClusterWorker:
                                 return
                             paused_hit = jid in self._paused_jobs
                         if paused_hit:
-                            if release_unstarted_queue():
-                                return
-                            # Coordinator returned keep_tasks=True (raced into draining/resumed) -> keep filling!
-                            continue
+                            rel_st = release_unstarted_queue()
+                            if rel_st == "keep_tasks":
+                                # Coordinator returned keep_tasks=True (raced into draining/resumed) -> keep filling!
+                                continue
+                            # 'released' or transient 'error' -> return to outer 1s wait loop (avoid busy-looping on network error)
+                            return
                         if not task_queue:
                             replenish_for_job()
                             if not task_queue:
