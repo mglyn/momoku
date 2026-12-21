@@ -237,7 +237,7 @@
     {
       name: "PolicyLmrUselessDefend",
       title: "远方无效防守额外减深",
-      min: 0, max: 6, step: 1, default: 2, category: "pruning", group: "policy_lmr", scope: "nnue",
+      min: 0, max: 6, step: 1, default: 4, category: "pruning", group: "policy_lmr", scope: "nnue",
       unit: "半层",
       summary: "对手存在威胁时，远离战场（距离 > 4）且不直接解杀的招法额外多减几半层。",
       up: "更专注局部攻防：严厉压浅脱手远招。",

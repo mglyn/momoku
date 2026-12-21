@@ -1297,7 +1297,8 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		depth -= static_cast<SearchDepth>(params.iirReduction);
 		if (depth < 0.5f)
 			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
-	} else if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db)) {
+	} else if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
+			   params.iirReduction > 0) {
 		const SearchDepth ttLagRed =
 			compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move, ttData.depth);
 		if (ttLagRed > 0.0f) {
