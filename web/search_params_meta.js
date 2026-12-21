@@ -98,7 +98,7 @@
       PolicyLmrBias: 486, PolicyLmrScale: 252, PolicyLmrMax: 500, PolicyLmr2dSlope: 45, PolicyLmrMaxSlope: 35,
       PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 2,
       PolicyPruneMaxDepth: 16, PolicyPruneBias: 372, PolicyPruneSlope: 24,
-      MoveOverhead: 10, TimeMovesToGo: 20, TimeOptimumPct: 100, TimeMaximumPct: 400, TimeIterStopPct: 60,
+      MoveOverhead: 10, TimeMovesToGo: 19, TimeOptimumPct: 106, TimeMaximumPct: 409, TimeIterStopPct: 63,
       TimePhaseAmpPct: 80, TimePhaseCenter: 52, TimePhaseWidth: 14, TimeFallSlope: 60, TimeStableSlope: 30, TimeInstabPct: 150,
     },
     standard: {
@@ -717,7 +717,7 @@
     {
       name: "TimeMovesToGo",
       title: "预计剩余手数",
-      min: 6, max: 60, step: 2, default: 20, category: "time", group: "time", scope: "clock",
+      min: 6, max: 60, step: 2, default: 19, category: "time", group: "time", scope: "clock",
       unit: "步",
       summary: "棋钟模式下估算本方还剩多少步要走，用来平摊总时间。",
       up: "前期更省时：把时间留给后盘，每步用时更紧凑。",
@@ -727,9 +727,9 @@
     {
       name: "TimeOptimumPct",
       title: "理想步时倍率",
-      min: 25, max: 300, step: 10, default: 100, category: "time", group: "time", scope: "clock",
+      min: 25, max: 300, step: 10, default: 106, category: "time", group: "time", scope: "clock",
       unit: "%",
-      summary: "棋钟模式下整体放宽或压缩每步的标准思考时间（100% 为默认）。",
+      summary: "棋钟模式下整体放宽或压缩每步的标准思考时间（106% 为 Freestyle 默认）。",
       up: "每步算得更久更深，总棋钟消耗更快。",
       down: "每步出手更利落，为关键中后盘攒时间。",
       detail: "生效方式：仅 UCI 棋钟模式生效。按百分比缩放 TimeManagement 计算出的单步软目标时间 target。",
@@ -737,7 +737,7 @@
     {
       name: "TimeMaximumPct",
       title: "难局最长加时倍率",
-      min: 100, max: 1000, step: 50, default: 400, category: "time", group: "time", scope: "clock",
+      min: 100, max: 1000, step: 50, default: 409, category: "time", group: "time", scope: "clock",
       unit: "%",
       summary: "棋钟模式下遇到复杂变局时，允许单步最多延长到标准步时的几倍。",
       up: "关键难局敢花更多时间深算到底，减少关键一着失误。",
@@ -747,7 +747,7 @@
     {
       name: "TimeIterStopPct",
       title: "停开新层时间线",
-      min: 20, max: 100, step: 5, default: 60, category: "time", group: "time", scope: "clock",
+      min: 20, max: 100, step: 5, default: 63, category: "time", group: "time", scope: "clock",
       unit: "%",
       summary: "棋钟模式下本步时间用到多少比例后，就不再硬冲下一层。",
       up: "更敢冲新层：有机会多算一层，但也更常搜到一半被打断。",

@@ -1337,16 +1337,20 @@ void test_search_params_metadata_and_rule_isolation() {
 	const SearchParams& fs = defaultSearchParams(Rule::Freestyle);
 	const SearchParams& st = defaultSearchParams(Rule::Standard);
 	const SearchParams& rj = defaultSearchParams(Rule::Renju);
-	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyPruneMaxDepth == 16,
-		  "Freestyle defaults must match verified baseline");
+	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyPruneMaxDepth == 16 &&
+			  fs.timeMovesToGo == 19 && fs.timeOptimumPct == 106 && fs.timeMaximumPct == 409 &&
+			  fs.timeIterStopPct == 63,
+		  "Freestyle defaults must match verified baseline and Fishtest-SPSA-tuned clock params");
 	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyPruneMaxDepth == 16 &&
-			  st.policyPruneBias == 372 && st.policyPruneSlope == 24,
-		  "Standard defaults must preserve tuned values and explicit policyPrune baseline");
+			  st.policyPruneBias == 372 && st.policyPruneSlope == 24 && st.timeMovesToGo == 20 &&
+			  st.timeOptimumPct == 100 && st.timeMaximumPct == 400 && st.timeIterStopPct == 60,
+		  "Standard defaults must preserve tuned values and explicit policyPrune/clock baseline");
 	check(rj.nnueValueScale == 94 && rj.razorBase == 44 && rj.razorQuad == 12 && rj.futilityBase == 34 &&
 			  rj.futilitySlope == 33 && rj.futilityTtSlope == 45 && rj.lmpDepthCoeff == 12 &&
 			  rj.nnuePolicyWeight == 53 && rj.policyLmrBias == 482 && rj.policyLmrScale == 256 &&
 			  rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 && rj.policyPruneBias == 351 &&
-			  rj.policyPruneSlope == 25,
+			  rj.policyPruneSlope == 25 && rj.timeMovesToGo == 20 && rj.timeOptimumPct == 100 &&
+			  rj.timeMaximumPct == 400 && rj.timeIterStopPct == 60,
 		  "Renju defaults must preserve Fishtest-SPSA-tuned values and explicit baseline");
 
 	// Verify newly exposed Tier-1 parameters take effect deterministically while defaults preserve legacy behavior.
