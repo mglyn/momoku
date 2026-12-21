@@ -18,7 +18,7 @@
   - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/backends/](../src/nnue/backends/)（**28.5%**）：`starBlock4` / `evalValueHead`（`19.9%`）与 `evalPolicyHead`（`8.6%`）按 ISA 独立的零 SIMDe 原生 SIMD 算子内核。
   - [src/position.cpp](../src/position.cpp)（**9.5%**）：`make_move_impl<false>` 四方向单线棋型更新、`PackedUnit` 日志悔棋与 `candCol[16]` 维护。
   - [src/move.cpp](../src/move.cpp)（**8.8%**）：SoA `MovePicker::nextMove()`、`extraScore()` 与向量化 `popBestMove()`。
-  - [src/tt.cpp](../src/tt.cpp)（**4.6%**）：64B 5-slot 无锁原子置换表探测与写入（已验证子表预取无效，详见 [bench/experiments.md](../bench/experiments.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+  - [src/tt.cpp](../src/tt.cpp)（**4.6%**）：64B 5-slot 无锁原子置换表探测与写入（已验证子表预取无效，详见 [EXPERIMENTS.md](EXPERIMENTS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。
 - **验证标准**：
   ```bash
   # 绑核交替成对测速（要求 non_functional_identical == true 且中位 NPS 增益 >= +1.5%）

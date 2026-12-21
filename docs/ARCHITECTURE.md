@@ -167,7 +167,7 @@ flowchart LR
   - **无锁原子读写**（PR #68）：通过原子载荷与完整 32-bit XOR 校验（`uint32_t(key) ^ words[0] ^ words[1]`）消除 Lazy SMP 下的撕裂读与 TSan 数据竞争；
   - 替换评分 `replacement_score = depth - age`，保留更深条目（同 key 非 exact 写入若 `depth + 2 < prev.depth` 则保留旧值）。
 - **关键取舍**：
-  - 不启用子局面 TT 预取（`-1.46%` NPS，`bench/experiments.md`）；不加大 TT 年龄惩罚（H29 `-10.22 Elo`）。
+  - 不启用子局面 TT 预取（`-1.46%` NPS，`docs/EXPERIMENTS.md`）；不加大 TT 年龄惩罚（H29 `-10.22 Elo`）。
 
 ---
 
@@ -320,8 +320,8 @@ flowchart LR
 ### 4.2 非功能性性能优化（`[perf]` NFC）
 | 方向 | 实测结果 | 否决根因 |
 |---|---|---|
-| 子节点 TT 预取（`bench/experiments.md`） | `-1.46%` NPS | 额外指令与缓存带宽竞争高于命中收益 |
-| `search`/`qsearch`/`MovePicker` 模板特化（`bench/experiments.md`） | `-0.66%` / `-0.77%` NPS | 代码膨胀增加指令缓存压力 |
+| 子节点 TT 预取（`docs/EXPERIMENTS.md`） | `-1.46%` NPS | 额外指令与缓存带宽竞争高于命中收益 |
+| `search`/`qsearch`/`MovePicker` 模板特化（`docs/EXPERIMENTS.md`） | `-0.66%` / `-0.77%` NPS | 代码膨胀增加指令缓存压力 |
 | `_candRow[15]` 增量行位棋盘（H13） | `-2.69%` NPS | `make_move`/`undo` 内层 32 邻居分支开销大于枚举节省（后被 `candCol[16]` 取代） |
 | `make_move_impl` 绕过 `COMB_TABLE` / 拆单边分支（H30 / P2） | `-0.17%` / `-0.70%` NPS | EPYC L2 下无条件查表快于高误预测分支 |
 | `ExtMove` 去默认构造 + `qsearch` 零 T4 早退（H35） | `-0.82%` NPS | GCC 15 LTO 已消除冗余写（后由 PR #80 SoA 布局整体替代） |

@@ -203,7 +203,7 @@ objdump -d -C ./build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release
 
 ### 2. 已实测排除的负优化方向（请勿重复尝试）
 
-以下方向均已在多 ISA 环境下实测验证为负收益或低于单 PR `+1.5%` 门槛，记录于此供后续优化参考（搜索层完整避坑清单见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [bench/experiments.md](../bench/experiments.md)）：
+以下方向均已在多 ISA 环境下实测验证为负收益或低于单 PR `+1.5%` 门槛，记录于此供后续优化参考（搜索层完整避坑清单见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [EXPERIMENTS.md](EXPERIMENTS.md)）：
 
 - **NNZ 4 字节零块跳过（`value_l1`/`l2`/`policy_l2`）与 `oldCb == newCb` 射线跳过**：实测 Mix9SVQ 激活值中全零 4B 块仅占 5%–9.9%，且落子后单线编码命中 `oldCb == newCb` 比例为 0.0%，分支开销直接抵消计算节省。
 - **非 VNNI `AVX2` / `SSE4.1` 启用 4-way `starBlock4`**：受限于 16 个 XMM/YMM 寄存器与非 VNNI 乘加中间临时量，4-way 会触发严重栈溢出，实测 `AVX2 -4.68%`、`SSE4.1 -8.43%`（因此 `AVX2` 仅保留 2-way、`SSE4.1` 保持单路）。
