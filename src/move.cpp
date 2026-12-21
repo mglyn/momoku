@@ -27,17 +27,6 @@
 #include <bit>
 #include <bitset>
 
-template <typename Comparator> void insertionSort(ExtMove* cur, ExtMove* end, Comparator comp) {
-
-	for (ExtMove *sortedEnd = cur, *p = cur + 1; p < end; ++p) {
-		ExtMove tmp = *p, *q;
-		*p = *++sortedEnd;
-		for (q = sortedEnd; q != cur && comp(*(q - 1), tmp); --q)
-			*q = *(q - 1);
-		*q = tmp;
-	}
-}
-
 enum MoveStage {
 	M_main_tt,
 	M_main_init,

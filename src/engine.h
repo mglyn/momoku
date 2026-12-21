@@ -87,8 +87,6 @@ class Engine {
 
 	~Engine();
 
-	// std::uint64_t perft(const std::string& fen, Depth depth);
-
 	// non blocking call to start searching
 	void go(int, std::vector<Square>);
 	// non blocking call to stop searching
@@ -107,7 +105,6 @@ class Engine {
 	void set_on_bestmove(std::function<void(const std::vector<RootMove>&)>&&);
 
 	// utility functions
-	int get_hashfull(int maxAge = 0) const;
 	size_t hash_size_mb() const;
 	uint64_t nodes_searched() const;
 
@@ -138,8 +135,6 @@ class Engine {
 	bool db_del(int gameSize, const std::vector<Square>& seq, bool& existed, std::string& error);
 
 	const Options& get_options() const;
-
-	void consoleDBG(int gameSize, std::vector<Square> seq);
 };
 
 #endif

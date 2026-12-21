@@ -73,13 +73,6 @@ std::ostream& operator<<(std::ostream& os, SyncCout sc) {
 	return os;
 }
 
-void sync_cout_start() {
-	std::cout << IO_LOCK;
-}
-void sync_cout_end() {
-	std::cout << IO_UNLOCK;
-}
-
 #if defined(_WIN32)
 
 static void* aligned_large_pages_alloc_windows([[maybe_unused]] size_t allocSize) {
@@ -215,43 +208,3 @@ void aligned_large_pages_free(void* mem) {
 #endif
 
 size_t testData[128];
-
-void PrintTest() {
-
-	std::string testText;
-
-	testText += "--------- TEST INFO ---------\n";
-	testText += "main node:" + std::to_string(testData[mainn] / 1000.f) + "\n";
-	testData[mainn] = 0;
-	testText += "vcf node:" + std::to_string(testData[qn] / 1000.f) + "\n";
-	testData[qn] = 0;
-	testText += "tot node:" + std::to_string((testData[qn] + testData[mainn]) / 1000.f) + "\n";
-	testText += "TT cutoff: " + std::to_string(testData[TTcutoff] / 1000.f) + "\n";
-	testData[TTcutoff] = 0;
-	testText += "beta cutoff: " + std::to_string(testData[betacutoff] / 1000.f) + "\n";
-	testData[betacutoff] = 0;
-	testText += "vcf TT cutoff: " + std::to_string(testData[vcfTTcutoff] / 1000.f) + "\n";
-	testData[vcfTTcutoff] = 0;
-	testText += "vcf beta cutoff: " + std::to_string(testData[vcfbetacutoff] / 1000.f) + "\n";
-	testData[vcfbetacutoff] = 0;
-	testText += "moveCnt pruning: " + std::to_string(testData[moveCntpruning] / 1000.f) + "\n";
-	testData[moveCntpruning] = 0;
-	testText += "dispersed T: " + std::to_string(testData[dispersedT] / 1000.f) + "\n";
-	testData[dispersedT] = 0;
-
-	testText += "razor:\n";
-	for (int i = 0; i < 32; i++) {
-		testText += std::to_string(testData[razor + i]) + " ";
-		testData[razor + i] = 0;
-	}
-	testText += "\n";
-
-	std::cout << "futility:\n";
-	for (int i = 0; i < 32; i++) {
-		testText += std::to_string(testData[futility + i]) + " ";
-		testData[futility + i] = 0;
-	}
-	testText += "\n";
-
-	sync_cout << testText << sync_endl;
-}

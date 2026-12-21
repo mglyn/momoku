@@ -141,18 +141,6 @@ struct Square {
 	static int distance(Square u, Square v) {
 		return (std::max)(std::abs(u.x() - v.x()), std::abs(u.y() - v.y()));
 	}
-	static int lineDistance(Square u, Square v) {
-
-		int dx = u.x() - v.x();
-		int dy = u.y() - v.y();
-
-		if (dx == 0)
-			return std::abs(dy);
-		else if (dy == 0 || dx - dy == 0 || dx + dy == 0)
-			return std::abs(dx);
-		else
-			return MAX_GAME_LENGTH;
-	}
 	bool operator==(Square sq) const {
 		return _sq == sq._sq;
 	}
@@ -190,98 +178,6 @@ enum Direction : int {
 
 constexpr int Direction4[4] = {D_R, D_D, D_DR, D_UR};
 
-const int EXPAND_S2L3[] = {
-	// S2L3
-	D_U * 3 + D_L * 3,
-	D_U * 3,
-	D_U * 3 + D_R * 3,
-
-	D_U * 2 + D_L * 2,
-	D_U * 2 + D_L,
-	D_U * 2,
-	D_U * 2 + D_R,
-	D_U * 2 + D_R * 2,
-
-	D_U + D_L * 2,
-	D_U + D_L,
-	D_U,
-	D_U + D_R,
-	D_U + D_R * 2,
-
-	D_L * 3,
-	D_L * 2,
-	D_L,
-	D_R,
-	D_R * 2,
-	D_R * 3,
-
-	D_D + D_L * 2,
-	D_D + D_L,
-	D_D,
-	D_D + D_R,
-	D_D + D_R * 2,
-
-	D_D * 2 + D_L * 2,
-	D_D * 2 + D_L,
-	D_D * 2,
-	D_D * 2 + D_R,
-	D_D * 2 + D_R * 2,
-
-	D_D * 3 + D_L * 3,
-	D_D * 3,
-	D_D * 3 + D_R * 3,
-};
-const int EXPAND_S2L4[] = {
-	// S2L4
-	D_U * 4 + D_L * 4,
-	D_U * 4,
-	D_U * 4 + D_R * 4,
-
-	D_U * 3 + D_L * 3,
-	D_U * 3,
-	D_U * 3 + D_R * 3,
-
-	D_U * 2 + D_L * 2,
-	D_U * 2 + D_L,
-	D_U * 2,
-	D_U * 2 + D_R,
-	D_U * 2 + D_R * 2,
-
-	D_U + D_L * 2,
-	D_U + D_L,
-	D_U,
-	D_U + D_R,
-	D_U + D_R * 2,
-
-	D_L * 4,
-	D_L * 3,
-	D_L * 2,
-	D_L,
-	D_R,
-	D_R * 2,
-	D_R * 3,
-	D_R * 4,
-
-	D_D + D_L * 2,
-	D_D + D_L,
-	D_D,
-	D_D + D_R,
-	D_D + D_R * 2,
-
-	D_D * 2 + D_L * 2,
-	D_D * 2 + D_L,
-	D_D * 2,
-	D_D * 2 + D_R,
-	D_D * 2 + D_R * 2,
-
-	D_D * 3 + D_L * 3,
-	D_D * 3,
-	D_D * 3 + D_R * 3,
-
-	D_D * 4 + D_L * 4,
-	D_D * 4,
-	D_D * 4 + D_R * 4,
-};
 const int EXPAND_L4[] = {
 	// L4
 	D_L,	   D_L * 2,			  D_L * 3,			 D_L * 4,

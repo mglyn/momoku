@@ -24,8 +24,6 @@
 #include <bitset>
 #include <cassert>
 #include <cstring>
-#include <iostream>
-#include <queue>
 
 #include "eval.h"
 #include "rule.h"
@@ -35,9 +33,6 @@ struct RenjuRule;
 
 struct Range {
 	int x1 = 32, y1 = 32, x2 = -1, y2 = -1;
-	constexpr int area() const {
-		return (x2 - x1 + 1) * (y2 - y1 + 1);
-	}
 };
 
 // Four shared single-line bytes plus the deterministic two-side FType cache.
@@ -312,38 +307,6 @@ class Position {
 	void make_move(Square sq);
 	void undo();
 	void apply_candidate_expansion(const std::bitset<BOARD_SIZE>& mask);
-
-	void DBG();
 };
-
-inline void Position::DBG() {
-
-	Piece board[15][15] = {};
-	for (int i = 0; i < 15; i++) {
-		for (int j = 0; j < 15; j++) {
-			board[i][j] = Empty;
-		}
-	}
-	Piece player = P1;
-	for (int u = 0; u <= _cntMove; u++) {
-		int x = _st[u].move.x(), y = _st[u].move.y();
-		board[x][y] = player;
-		player = ~player;
-
-		std::cout << "move" << u << "\n";
-		for (int i = 0; i < 15; i++) {
-			for (int j = 0; j < 15; j++) {
-
-				if (board[i][j] == P1)
-					std::cout << "# ";
-				else if (board[i][j] == P2)
-					std::cout << "@ ";
-				else
-					std::cout << "- ";
-			}
-			std::cout << "\n";
-		}
-	}
-}
 
 #endif

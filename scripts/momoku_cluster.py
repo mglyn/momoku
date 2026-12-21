@@ -550,12 +550,6 @@ def normalize_job_nnue_pins(
     return digest, None, None
 
 
-def normalize_job_nnue_spec(use_nnue: bool, nnue_sha256_raw: Any) -> str | None:
-    """Enforce Fishtest/OpenBench immutable upfront single-weight NNUE pinning at job creation."""
-    single, _, _ = normalize_job_nnue_pins(use_nnue, nnue_sha256_raw)
-    return single
-
-
 def verify_reported_nnue_identity(
     *,
     use_nnue: bool,
@@ -1227,18 +1221,6 @@ def load_and_schedule_openings(
             return openings, digest
         return (openings * ((count // len(openings)) + 1))[:count], digest
     return openings[:count], digest
-
-
-def build_scheduled_openings(
-    openings_path: Path,
-    count: int,
-    seed: int,
-    mode: str,
-    draw_adj: dict[str, int] | None,
-    rule: str = mt.DEFAULT_RULE,
-) -> list[dict[str, Any]]:
-    scheduled, _ = load_and_schedule_openings(openings_path, count, seed, mode, draw_adj, rule=rule)
-    return scheduled
 
 
 def format_budget_label(cfg: dict[str, Any]) -> str:
@@ -5371,16 +5353,6 @@ class ClusterStore:
         out.sort(key=lambda x: (-x["pairs"], x["worker_name"]))
         return out
 
-    def _worker_breakdown_locked(self, job_id: str) -> list[dict[str, Any]]:
-        w_names = {
-            r["worker_id"]: r["name"]
-            for r in self.conn.execute("SELECT worker_id, name FROM workers").fetchall()
-        }
-        rows = self.conn.execute(
-            "SELECT result_json FROM tasks WHERE job_id=? AND state='done'", (job_id,)
-        ).fetchall()
-        return self._worker_breakdown_from_rows(rows, w_names)
-
     def get_overview(self) -> dict[str, Any]:
         now = utc_now()
         with self._tx():
@@ -7779,13 +7751,6 @@ def resolve_cli_nnue_pins(args: argparse.Namespace) -> tuple[str | None, str | N
         f"NNUE jobs ({rule}) require pinned weight digest(s) at submission: pass --nnue-sha256 / --nnue PATH "
         f"(or --nnue-black + --nnue-white), set {env_hint}, or pass --no-nnue for classical"
     )
-
-
-def resolve_cli_nnue_sha256(args: argparse.Namespace) -> str | None:
-    single, black, white = resolve_cli_nnue_pins(args)
-    if black is not None or white is not None:
-        raise ValueError("dual-weight NNUE pins require resolve_cli_nnue_pins()")
-    return single
 
 
 def ensure_coordinator_supports_rule(

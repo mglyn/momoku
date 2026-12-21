@@ -233,10 +233,6 @@ void ThreadPool::wait_on_thread(size_t threadId) {
 	threads[threadId]->wait_for_search_finished();
 }
 
-size_t ThreadPool::num_threads() const {
-	return threads.size();
-}
-
 // Wakes up main thread waiting in idle_loop() and returns immediately.
 // Main thread will wake up other threads and start the search.
 void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {

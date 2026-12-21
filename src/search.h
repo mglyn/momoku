@@ -40,8 +40,6 @@ class TranspositionTable;
 class ThreadPool;
 class Options;
 
-constexpr int threadNum = 1;
-
 // Keep per-ply search state compact (24 B vs 1,032 B previously) by storing
 // per-ply PV buffers in a separate caller-owned table (`pvTable`). Keeping
 // `ss - 2 .. ss + 1` within two cache lines avoids cache thrashing across deep
@@ -260,9 +258,6 @@ class Worker {
 	Value rootDelta;
 
 	size_t threadIdx;
-
-	// Reductions lookup table initialized at startup
-	// std::array<int, MAX_PLY + 10> reductions;  // [depth or moveNumber]
 
 	// The main thread has a SearchManager, the others have a NullSearchManager
 	std::unique_ptr<ISearchManager> manager;
