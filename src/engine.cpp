@@ -33,7 +33,6 @@ constexpr size_t DEFAULT_HASH_BYTES = 32ULL * MEBIBYTE;
 #else
 constexpr size_t DEFAULT_HASH_BYTES = 300ULL * MEBIBYTE;
 #endif
-constexpr size_t MAX_THREADS = 128;
 
 size_t normalized_hash_bytes(size_t bytes) {
 	return std::max(bytes, MIN_HASH_BYTES);
@@ -532,10 +531,6 @@ void Engine::set_on_bestmove(std::function<void(const std::vector<RootMove>&)>&&
 	updateContext.onBestmove = std::move(f);
 }
 
-int Engine::get_hashfull(int maxAge) const {
-	return tt.hashfull(maxAge);
-}
-
 size_t Engine::hash_size_mb() const {
 	const size_t bytes = tt.size_bytes();
 	return bytes ? std::max<size_t>(1, bytes / MEBIBYTE) : 0;
@@ -543,66 +538,4 @@ size_t Engine::hash_size_mb() const {
 
 uint64_t Engine::nodes_searched() const {
 	return threads.nodes_searched();
-}
-
-void Engine::consoleDBG(int gameSize, std::vector<Square> seq) {
-
-	Position pos(gameSize, true, rule_);
-	for (auto& sq : seq) {
-		pos.make_move(sq);
-	}
-
-	const StateInfo& st = pos.st();
-
-	std::cout << "valueP1:" << st.valueP1 << '\n';
-	std::cout << "P1 value:\n";
-	for (int i = 0; i < 15; i++) {
-		for (int j = 0; j < 15; j++) {
-			if (pos[{i, j}] == Empty)
-				std::cout << pos.value(P1, {i, j}) << "\t";
-			else
-				std::cout << "-\t";
-		}
-		std::cout << "\n";
-	}
-	std::cout << "P2 value:\n";
-	for (int i = 0; i < 15; i++) {
-		for (int j = 0; j < 15; j++) {
-			if (pos[{i, j}] == Empty)
-				std::cout << pos.value(P2, {i, j}) << "\t";
-			else
-				std::cout << "-\t";
-		}
-		std::cout << "\n";
-	}
-	/*std::cout << "P1 type:\n";
-	for (int i = 0; i < 15; i++) {
-		for (int j = 0; j < 15; j++) {
-			if (pos[{i, j}] == Empty)
-				std::cout << (int)pos.type(P1, { i, j }) << "\t";
-			else std::cout << "-\t";
-		}
-		std::cout << "\n";
-	}*/
-	std::cout << "\n";
-
-	std::cout << "P1 threats: \n";
-	std::cout << "TH3:" << (int)st.cntT[TH3][P1] << " ";
-	std::cout << "TDH3:" << (int)st.cntT[TDH3][P1] << " ";
-	std::cout << "T4H3:" << (int)st.cntT[T4H3][P1] << " ";
-	std::cout << "T4:" << (int)st.cntT[T4][P1] << " ";
-	std::cout << "TH4:" << (int)st.cntT[TH4][P1] << " ";
-	std::cout << "T5:" << (int)st.cntT[T5][P1] << " ";
-	std::cout << "\n";
-
-	std::cout << "P2 threats: \n";
-	std::cout << "TH3:" << (int)st.cntT[TH3][P2] << " ";
-	std::cout << "TDH3:" << (int)st.cntT[TDH3][P2] << " ";
-	std::cout << "T4H3:" << (int)st.cntT[T4H3][P2] << " ";
-	std::cout << "T4:" << (int)st.cntT[T4][P2] << " ";
-	std::cout << "TH4:" << (int)st.cntT[TH4][P2] << " ";
-	std::cout << "T5:" << (int)st.cntT[T5][P2] << " ";
-	std::cout << "\n";
-
-	std::cout << "TT hashfull: " << tt.hashfull(10) << "\n";
 }

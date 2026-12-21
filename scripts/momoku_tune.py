@@ -941,19 +941,6 @@ def options_with_rule(opts: dict[str, str | int], rule: str) -> dict[str, str | 
     return out
 
 
-def _find_non_freestyle_rule_option(opts: dict[str, Any] | None) -> tuple[str, str] | None:
-    """Return (key, value) if opts configures a non-freestyle Rule option, else None."""
-    for key, val in _find_rule_options(opts):
-        if val.lower() != "freestyle":
-            return key, val
-    return None
-
-
-def validate_freestyle_rule_options(opts: dict[str, Any] | None, context: str) -> None:
-    """Verify opts is compatible with the Freestyle adjudicator."""
-    validate_options_for_rule(opts, "freestyle", context)
-
-
 # ---------------------------------------------------------------------------
 # Stockfish Fishtest-grade Pentanomial SPRT & Elo Statistics
 # ---------------------------------------------------------------------------
@@ -3670,10 +3657,6 @@ def _forms_win(
         if count == 5 if exact_five else count >= 5:
             return True
     return False
-
-
-def _forms_five(owner: dict[tuple[int, int], int], x: int, y: int, color: int) -> bool:
-    return _forms_win(owner, x, y, color, "freestyle")
 
 
 def rejudge_game(

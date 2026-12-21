@@ -1090,13 +1090,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	assert(!(PvNode && cutNode));
 
 	const StateInfo& st = pos.st();
-	;
 
 	Key posKey;
 	Square move, bestMove;
 	const Square excludedMove = ss->excludedMove;
 	Depth newDepth;
-	Value bestValue, value, eval; // maxValue, probCutBeta;
+	Value bestValue, value, eval;
 	int opT5, opT;
 
 	// Step 1. Initialize node

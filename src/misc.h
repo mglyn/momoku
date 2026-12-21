@@ -69,12 +69,6 @@ class PRNG {
 	template <typename T> T rand() {
 		return T(rand64());
 	}
-
-	// Special generator used to fast init magic numbers.
-	// Output values only have 1/8th of their bits set on average.
-	template <typename T> T sparse_rand() {
-		return T(rand64() & rand64() & rand64());
-	}
 };
 
 inline uint64_t mulhi64(uint64_t a, uint64_t b) {
@@ -92,9 +86,6 @@ enum SyncCout { IO_LOCK, IO_UNLOCK };
 #define sync_endl std::endl << IO_UNLOCK
 
 std::ostream& operator<<(std::ostream& os, SyncCout sc);
-
-void sync_cout_start();
-void sync_cout_end();
 
 using TimePoint = std::chrono::milliseconds::rep; // A value in milliseconds
 static_assert(sizeof(TimePoint) == sizeof(int64_t), "TimePoint should be 64 bits");
@@ -127,7 +118,5 @@ enum Test {
 };
 
 extern size_t testData[128];
-
-void PrintTest();
 
 #endif

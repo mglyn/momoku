@@ -114,7 +114,6 @@ class ThreadPool {
 	void start_thinking(const Position&, LimitsType);
 	void run_on_thread(size_t threadId, std::function<void()> f);
 	void wait_on_thread(size_t threadId);
-	size_t num_threads() const;
 	void clear();
 	void set(SharedState, const SearchManager::UpdateContext&);
 	void set_database(Database::YXDBStorage* db);

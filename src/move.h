@@ -32,14 +32,6 @@ enum PickerMod {
 	P_VCF,
 };
 
-struct ExtMove {
-	Square sq = Square::NONE;
-	int16_t val = 0;
-	ExtMove() = default;
-	ExtMove(Square sq) : sq(sq), val(0) {};
-	ExtMove(Square sq, int val) : sq(sq), val(static_cast<int16_t>(std::clamp(val, -30000, 30000))) {}
-};
-
 class MovePicker {
 	const Position& pos;
 	const MainHistory* mainHistory;
