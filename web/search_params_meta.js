@@ -789,6 +789,7 @@
         FutilitySlope: 68,
         FutilityTtSlope: 84,
         LMPDepthCoeff: 22,
+        LMPBase: 2,
         PolicyPruneMaxDepth: 8,
         PolicyLmrMax: 350,
         QSearchQuietLimit: 8,
@@ -810,9 +811,9 @@
     },
     {
       id: "pure_verify",
-      label: "关裁剪纯搜",
+      label: "弱裁剪验证",
       tag: "原理实验",
-      desc: "关闭前向裁剪与策略跳过/减深，体验近全宽 Alpha-Beta：深度明显变浅但几乎不漏战术。",
+      desc: "关闭剃刀/RFP/IIR/策略跳过与减深，并将 LMP 与叶节点安静招限额拉至上限，便于复盘对比裁剪影响。",
       overrides: {
         RazorMaxDepth: 0,
         FutilityMaxDepth: 0,
