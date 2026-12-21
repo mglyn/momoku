@@ -151,21 +151,20 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	const float maxPly = params.policyLmrMax * 0.01f + (static_cast<float>(params.policyLmrMaxSlope) / 100.0f) * r2d;
 	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
 
-	// Accumulate node-property adjustments in continuous half-plies before rounding once.
-	// At integer half-ply defaults (-2, +2, +1, -2), `round(max(0, 2*rPly + k))` is
-	// strictly identical to `max(0, round(2*rPly) + k)` while eliminating half-ply dead-zones
-	// during SPSA tuning.
-	double adjHalfPlies = 0.0;
+	// Accumulate node-property adjustments in exact integer hundredths-of-a-ply before
+	// converting once to half-plies. Avoids floating-point cancellation error (e.g.,
+	// 115/50.0 - 90/50.0 < 0.5) while keeping default integer half-ply offsets 100% NFC.
+	int adjHundredths = 0;
 	if (ttPv)
-		adjHalfPlies -= static_cast<double>(params.policyLmrTtPv) / 50.0;
+		adjHundredths -= params.policyLmrTtPv;
 	if (cutNode)
-		adjHalfPlies += static_cast<double>(params.policyLmrCutNode) / 50.0;
+		adjHundredths += params.policyLmrCutNode;
 	if (!improving)
-		adjHalfPlies += static_cast<double>(params.policyLmrNotImproving) / 50.0;
+		adjHundredths += params.policyLmrNotImproving;
 	if (givesThreat)
-		adjHalfPlies -= static_cast<double>(params.policyLmrGivesThreat) / 50.0;
-	const Depth policyReduction =
-		static_cast<Depth>(roundNonNegativeToInt(std::max(0.0, 2.0 * static_cast<double>(rPly) + adjHalfPlies)));
+		adjHundredths -= params.policyLmrGivesThreat;
+	const Depth policyReduction = static_cast<Depth>(roundNonNegativeToInt(
+		std::max(0.0, 2.0 * static_cast<double>(rPly) + static_cast<double>(adjHundredths) / 50.0)));
 	return baseReduction + policyReduction;
 }
 
@@ -173,7 +172,7 @@ Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue, i
 	if (!is_valid(bestValue) || is_decisive(bestValue) || is_decisive(value))
 		return newDepth;
 	const bool doDeeper = value > bestValue + deeperBase + deeperSlope * newDepth;
-	const bool doShallower = value < bestValue + newDepth;
+	const bool doShallower = !doDeeper && value < bestValue + newDepth;
 	const Depth researchDepth = newDepth + (doDeeper ? 2 : 0) - (doShallower ? 2 : 0);
 	return std::clamp<Depth>(researchDepth, 1, MAX_PLY - 1);
 }
