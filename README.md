@@ -5,6 +5,7 @@
 <h1 align="center">Momoku</h1>
 
 <p align="center">15×15 无禁手五子棋搜索引擎</p>
+<p align="center">QQ 交流群：<code>873375521</code></p>
 
 
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
@@ -55,6 +56,7 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 - **了解架构与避坑**：先查阅 [架构与优化历史](docs/ARCHITECTURE.md) 与 [已证伪方案档案](bench/experiments.md)，避免重复验证已淘汰思路；优化方向与切入点见 [调优指南](docs/TUNING_GUIDE.md)。
 - **代码导航与构建**：模块划分见 [开发说明](docs/DEVELOPMENT.md)，Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)。
 - **Coding Agent 入口**：直接遵循 [AGENTS.md](AGENTS.md) 与 [.agents/skills/tune-momoku/SKILL.md](.agents/skills/tune-momoku/SKILL.md)，可通过零依赖 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成端到端编译、基准、SPRT 对局、审计与 PR 报告生成。
+- **交流与反馈**：欢迎加入 QQ 交流群 **`873375521`**（对弈交流、问题反馈与开发讨论），或提交 GitHub Issue / PR。
 
 ### 本地验证与 CI 说明
 

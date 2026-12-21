@@ -1123,6 +1123,19 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   stroke-width: 2;
   flex-shrink: 0;
 }
+.qq-card {
+  width: 100%;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.qq-icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 /* ---------- Level 3: Settings Drawer / Mobile Bottom Sheet ---------- */
 .sheet-backdrop {
