@@ -153,6 +153,10 @@ code, .mono {
 .st-INVALID, .st-H0_REJECTED, .st-FAILED, .st-offline { background: #3a1d1d; border-color: #6b2b2b; color: var(--red) }
 .st-INCONCLUSIVE, .st-CANCELLED, .st-queued, .st-stale, .st-draining { background: #332b14; border-color: #665520; color: var(--yellow) }
 .st-running, .st-busy { background: #182c42; border-color: #28517a; color: #75beff }
+.st-paused { background: #2c243d; border-color: #5b4880; color: #c7a6ff }
+.badge.wait-cpu { background: #1f2d3a; border-color: #365e85; color: #9cdcfe; margin-left: 4px }
+.badge.trust-comm { background: #2d2d30; border-color: #4b4b50; color: #bbbbbb; margin-left: 4px }
+.badge.quarantined { background: #3a1d1d; border-color: #7a2929; color: var(--red); margin-left: 4px }
 .strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -266,6 +270,25 @@ code, .mono {
   font-size: 12.5px;
 }
 .fleet-banner strong { color: #ffd27d }
+.fleet-banner.waiting {
+  background: #172738;
+  border-color: #2b5784;
+  border-left-color: #3794ff;
+  color: #cfe7ff;
+}
+.fleet-banner.waiting strong { color: #75beff }
+.join-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  display: grid;
+  gap: 8px;
+}
+.join-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+.join-row label { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--text-muted) }
+.act-btns { display: inline-flex; gap: 4px; flex-wrap: nowrap }
 .code-pre {
   background: var(--surface-alt);
   border: 1px solid var(--border-subtle);
@@ -406,6 +429,42 @@ code, .mono {
     <div class="scroll-x" id="tour-matchups"></div>
   </section>
 
+  <!-- Contributors & Quick Join -->
+  <section class="card wide">
+    <h2>
+      <span>算力贡献者</span>
+      <span class="hdr-actions">
+        <small id="contributors-count"></small>
+        <button id="btn-join-help" class="ghost sm" type="button">接入我的 CPU</button>
+      </span>
+    </h2>
+    <div id="join-helper" class="join-box hidden">
+      <div class="join-row">
+        <label>系统
+          <select id="join-os">
+            <option value="win">Windows (PowerShell)</option>
+            <option value="unix">Linux / macOS (Bash)</option>
+          </select>
+        </label>
+        <label>贡献者名称 <input id="join-contrib" type="text" value="my-pc" size="14"></label>
+        <label>线程数 <input id="join-threads" type="number" min="1" max="128" value="4" style="width:64px"></label>
+        <label><input id="join-lowprio" type="checkbox" checked> 低优先级不卡日常</label>
+        <label><input id="join-syncw" type="checkbox" checked> 自动同步权重</label>
+        <button id="btn-copy-join" class="sm" type="button">复制启动命令</button>
+      </div>
+      <pre id="join-cmd-pre" class="code-pre"></pre>
+      <small class="hint">将 <code>&lt;WORKER_TOKEN&gt;</code> 替换为 Worker Token 或贡献者 Key（也可设为环境变量 <code>MOMOKU_CLUSTER_WORKER_TOKEN</code>）。支持随时 Ctrl+C 优雅退出：当前对局完成后自动归还剩余任务。</small>
+    </div>
+    <div class="scroll-x" style="margin-top:6px">
+      <table id="contributors-table">
+        <thead>
+          <tr><th>贡献者</th><th>在线节点</th><th>活跃 / 总槽位</th><th>在线核心</th><th>累计对数</th><th>累计核时</th><th>最近活跃</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- Workers -->
   <section class="card wide">
     <h2>
@@ -418,7 +477,7 @@ code, .mono {
     <div class="scroll-x">
       <table id="workers-table">
         <thead>
-          <tr><th>节点</th><th>平台 / ISA</th><th>槽 / 核</th><th>单核 NPS</th><th>当前任务</th><th>累计对数</th><th>心跳</th><th>状态</th><th>操作</th></tr>
+          <tr><th>节点 / 贡献者</th><th>平台 / ISA</th><th>槽 / 核</th><th>单核 NPS</th><th>当前任务</th><th>累计对数 / 核时</th><th>心跳</th><th>状态</th><th>操作</th></tr>
         </thead>
         <tbody></tbody>
       </table>
@@ -433,9 +492,14 @@ const esc = t => String(t ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fmt = (v, d=2, sign=false) => v == null || Number.isNaN(Number(v)) ? '—' : (sign && Number(v) > 0 ? '+' : '') + Number(v).toFixed(d);
 const BIN = ['LL','LD','WL/DD','WD','WW'];
 const STATUS_CN = {
-  queued:'排队', running:'运行', draining:'排空待终审', H1_ACCEPTED:'通过 H1', H0_REJECTED:'否决 H0',
+  queued:'排队', running:'运行', paused:'已暂停', draining:'排空待终审', H1_ACCEPTED:'通过 H1', H0_REJECTED:'否决 H0',
   INCONCLUSIVE:'未决', INVALID:'故障无效', COMPLETED:'已完成', CANCELLED:'已取消',
   online:'空闲', busy:'计算中', stale:'心跳超时', offline:'离线'
+};
+const WAIT_REASON_CN = {
+  no_online_workers: '当前无在线 CPU 节点，任务已自动暂停等待；任意兼容节点上线后自动续跑',
+  no_compatible_workers: '在线节点不满足任务线程/权重/规则要求，等待兼容算力节点接入',
+  manual_pause: '任务已由管理员手动暂停'
 };
 
 let selectedJobId = sessionStorage.getItem('momoku-cluster-job') || null;
@@ -449,8 +513,45 @@ function formatWriteError(err) {
 }
 $('btn-token').onclick = () => {
   const cur = getToken();
-  const next = prompt('输入调度中心 Bearer Token（取消/删除任务、删除节点等写操作需要，留空清除）：', cur);
+  const next = prompt('输入调度中心 Admin Bearer Token（暂停/恢复/取消/删除任务、删除节点等管理操作需要，留空清除）：', cur);
   if (next !== null) localStorage.setItem('momoku-cluster-token', next.trim());
+};
+function updateJoinCmd() {
+  const osKind = $('join-os').value;
+  const contrib = ($('join-contrib').value || 'my-pc').trim().replace(/["'`\r\n]/g, '') || 'my-pc';
+  const threads = Math.max(1, parseInt($('join-threads').value, 10) || 4);
+  const lowPrio = $('join-lowprio').checked ? ' --low-priority' : '';
+  const syncW = $('join-syncw').checked ? ' --sync-weights' : '';
+  const srv = window.location.origin;
+  if (osKind === 'win') {
+    $('join-cmd-pre').textContent =
+      `$env:MOMOKU_CLUSTER_WORKER_TOKEN = "<WORKER_TOKEN>"\n` +
+      `python scripts\\momoku_cluster.py worker --server "${srv}" --name "${contrib}-win" --contributor "${contrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+  } else {
+    $('join-cmd-pre').textContent =
+      `export MOMOKU_CLUSTER_WORKER_TOKEN="<WORKER_TOKEN>"\n` +
+      `python3 scripts/momoku_cluster.py worker --server "${srv}" --name "${contrib}-node" --contributor "${contrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+  }
+}
+$('btn-join-help').onclick = () => {
+  const box = $('join-helper');
+  box.classList.toggle('hidden');
+  if (!box.classList.contains('hidden')) updateJoinCmd();
+};
+['join-os','join-contrib','join-threads','join-lowprio','join-syncw'].forEach(id => {
+  const el = $(id);
+  if (el) { el.oninput = updateJoinCmd; el.onchange = updateJoinCmd; }
+});
+$('btn-copy-join').onclick = async () => {
+  updateJoinCmd();
+  const txt = $('join-cmd-pre').textContent || '';
+  try {
+    await navigator.clipboard.writeText(txt);
+    $('btn-copy-join').textContent = '已复制 ✓';
+    setTimeout(() => { $('btn-copy-join').textContent = '复制启动命令'; }, 1500);
+  } catch (_) {
+    prompt('请手动复制以下命令：', txt);
+  }
 };
 $('btn-live').onclick = () => {
   livePaused = !livePaused;
@@ -503,6 +604,13 @@ function ageStr(sec) {
   if (sec < 3600) return `${Math.floor(sec/60)}m`;
   return `${Math.floor(sec/3600)}h`;
 }
+function durStr(sec) {
+  if (sec == null || Number(sec) <= 0) return '—';
+  const s = Number(sec);
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.floor(s/60)}m${Math.round(s%60)}s`;
+  return `${(s/3600).toFixed(1)}h`;
+}
 function renderStrip(tiles) {
   return tiles.map(([k, v, cls, extra]) => `<div class="tile${cls ? ' ' + cls : ''}"><span class="k">${k}</span><strong>${v}</strong>${extra || ''}</div>`).join('');
 }
@@ -513,18 +621,33 @@ function renderOverview(ov) {
   const st = ov.stats;
   const fleet = ov.fleet || {};
   const banner = $('fleet-idle-banner');
-  if (fleet.state === 'ALL_IDLE' && st.online_workers > 0) {
-    banner.innerHTML = `<div><strong>任务队列已清空（ALL_IDLE）</strong> · ${st.online_workers} 台节点 / ${st.total_slots} 槽位已空闲 <strong>${ageStr(fleet.idle_seconds || 0)}</strong> — 若使用弹性/按量算力节点，当前可安全停机释放。</div>`;
+  banner.classList.remove('waiting');
+  if (fleet.waiting_for_cpu) {
+    const wj = fleet.waiting_cpu_jobs || 0;
+    const reasonMsg = st.online_workers === 0
+      ? '当前无在线 CPU 节点'
+      : '当前无满足任务要求的兼容节点';
+    banner.classList.add('waiting');
+    banner.innerHTML = `<div><strong>⏸ 等待算力（自动暂停）</strong> · ${reasonMsg}，<strong>${wj}</strong> 个待执行任务已安全挂起并保留全部进度 — 任意兼容 CPU 节点上线后将自动续跑。</div>`;
+    banner.classList.remove('hidden');
+  } else if (fleet.state === 'ALL_IDLE' && st.online_workers > 0) {
+    const pausedNote = (fleet.paused_jobs || 0) > 0 ? `（另有 ${fleet.paused_jobs} 个手动暂停任务）` : '';
+    banner.innerHTML = `<div><strong>任务队列已清空（ALL_IDLE）</strong> · ${st.online_workers} 台节点 / ${st.total_slots} 槽位已空闲 <strong>${ageStr(fleet.idle_seconds || 0)}</strong>${pausedNote} — 若使用弹性/按量算力节点，当前可安全停机释放。</div>`;
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
   }
   const utilPct = st.total_slots > 0 ? Math.round(st.busy_slots / st.total_slots * 100) : 0;
+  const pausedJobs = st.paused_jobs || 0;
+  const waitingJobs = st.waiting_cpu_jobs || 0;
+  const jobSubParts = [`共 ${ov.jobs.length} 项`];
+  if (pausedJobs > 0) jobSubParts.push(`${pausedJobs} 暂停`);
+  if (waitingJobs > 0) jobSubParts.push(`${waitingJobs} 等算力`);
   $('cluster-tiles').innerHTML = renderStrip([
-    ['在线节点', `${st.online_workers} / ${st.total_workers}`, st.online_workers === 0 ? 'neg' : ''],
+    ['在线节点', `${st.online_workers} / ${st.total_workers}`, st.online_workers === 0 ? 'neg' : '', `<small>${st.total_contributors || 0} 位贡献者</small>`],
     ['活跃 / 总槽位', `${st.busy_slots} / ${st.total_slots}`, st.online_workers > 0 && st.busy_slots === 0 && fleet.state === 'ALL_IDLE' ? 'warn' : 'neutral', `<small>利用率 ${utilPct}% · ${st.total_threads} 核</small>`],
     ['吞吐 (5m)', `${fmt(st.pairs_per_min, 1)} 对/分`, 'neutral', `<small>${fmt(st.pairs_per_min * 2, 1)} 局/分</small>`],
-    ['任务', `${st.running_jobs} 运行 · ${st.queued_jobs} 排队`, 'neutral', `<small>共 ${ov.jobs.length} 项</small>`],
+    ['任务', `${st.running_jobs} 运行 · ${st.queued_jobs} 排队`, waitingJobs > 0 ? 'warn' : 'neutral', `<small>${jobSubParts.join(' · ')}</small>`],
     ['累计完成', `${st.total_pairs_done} 对`, 'neutral', `<small>${st.total_pairs_done * 2} 局</small>`],
   ]);
 
@@ -537,17 +660,23 @@ function renderOverview(ov) {
     jtb.innerHTML = '<tr><td colspan="8" class="empty">暂无任务，使用 <code>momoku_cluster.py submit-sprt</code> / <code>submit-spsa</code> / <code>submit-batch</code> 提交</td></tr>';
   } else {
     if (!selectedJobId || !ov.jobs.some(j => j.job_id === selectedJobId)) {
-      const active = ov.jobs.find(j => j.status === 'running' || j.status === 'draining' || j.status === 'queued') || ov.jobs[0];
+      const active = ov.jobs.find(j => j.status === 'running' || j.status === 'draining' || j.status === 'queued' || j.status === 'paused') || ov.jobs[0];
       selectedJobId = active.job_id;
       sessionStorage.setItem('momoku-cluster-job', selectedJobId);
     }
     jtb.innerHTML = ov.jobs.map(j => {
       const pct = j.total_tasks ? Math.min(100, j.done_tasks / j.total_tasks * 100) : 0;
-      const canCancel = j.status === 'running' || j.status === 'queued' || j.status === 'draining';
+      const canPause = j.status === 'running' || j.status === 'queued';
+      const canResume = j.status === 'paused';
+      const canCancel = j.status === 'running' || j.status === 'queued' || j.status === 'paused' || j.status === 'draining';
       const canDelete = j.deletable === true || (!canCancel && !j.leased_tasks);
       let actHtml = '—';
       if (canCancel) {
-        actHtml = `<button class="danger sm" type="button" data-cancel="${esc(j.job_id)}">取消</button>`;
+        const btns = [];
+        if (canPause) btns.push(`<button class="ghost sm" type="button" data-pause="${esc(j.job_id)}">暂停</button>`);
+        if (canResume) btns.push(`<button class="sm" type="button" data-resume="${esc(j.job_id)}">继续</button>`);
+        btns.push(`<button class="danger sm" type="button" data-cancel="${esc(j.job_id)}">取消</button>`);
+        actHtml = `<span class="act-btns">${btns.join('')}</span>`;
       } else if (canDelete) {
         actHtml = `<button class="danger sm" type="button" data-del-job="${esc(j.job_id)}" data-del-name="${esc(j.name)}">删除</button>`;
       } else if (j.leased_tasks > 0) {
@@ -567,6 +696,9 @@ function renderOverview(ov) {
           ? `<span class="badge anom-high" title="检测到高危异常警告">高危 ${j.anomaly_summary.high}${j.anomaly_summary.warn ? ` · 警 ${j.anomaly_summary.warn}` : ''}</span>`
           : `<span class="badge anom-warn" title="检测到统计/搜索警告">警告 ${j.anomaly_summary.warn}</span>`)
         : '';
+      const waitBadge = j.compute_state === 'waiting_cpu'
+        ? `<span class="badge wait-cpu" title="${esc(WAIT_REASON_CN[j.wait_reason] || '等待可用算力')}">⏸ 等算力</span>`
+        : '';
       const rulePill = j.rule && j.rule !== 'freestyle'
         ? `<span class="pill rule-std" title="规则：${esc(j.rule)}">${esc(j.rule)}</span>`
         : '';
@@ -576,14 +708,15 @@ function renderOverview(ov) {
       const kindPill = j.kind === 'sprt'
         ? '<span class="pill b2">SPRT</span>'
         : (j.kind === 'spsa' ? '<span class="pill b4">SPSA</span>' : '<span class="pill b2">锦标赛</span>');
+      const activeDur = j.active_seconds > 0 ? ` <small title="有效计算耗时">· ${durStr(j.active_seconds)}</small>` : '';
       return `<tr class="clickable${j.job_id === selectedJobId ? ' sel' : ''}" data-id="${esc(j.job_id)}">
         <td><code>${esc(j.job_id)}</code></td>
         <td><strong>${esc(j.name)}</strong>${pipePill}</td>
         <td>${kindPill}${rulePill}</td>
         <td><small>${esc(j.budget_label)} · ${esc(j.threads_label)}</small></td>
-        <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
+        <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}${activeDur}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
-        <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span>${anomBadge}</td>
+        <td><span class="badge st-${esc(j.status)}">${STATUS_CN[j.status] || esc(j.status)}</span>${waitBadge}${anomBadge}</td>
         <td>${actHtml}</td>
       </tr>`;
     }).join('');
@@ -593,6 +726,26 @@ function renderOverview(ov) {
         selectedJobId = tr.dataset.id;
         sessionStorage.setItem('momoku-cluster-job', selectedJobId);
         refreshAll();
+      };
+    });
+    jtb.querySelectorAll('button[data-pause]').forEach(btn => {
+      btn.onclick = async ev => {
+        ev.stopPropagation();
+        const jid = btn.dataset.pause;
+        try {
+          await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/pause`, {method:'POST'});
+          refreshAll();
+        } catch (e) { alert(`暂停失败：${formatWriteError(e)}`); }
+      };
+    });
+    jtb.querySelectorAll('button[data-resume]').forEach(btn => {
+      btn.onclick = async ev => {
+        ev.stopPropagation();
+        const jid = btn.dataset.resume;
+        try {
+          await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/resume`, {method:'POST'});
+          refreshAll();
+        } catch (e) { alert(`恢复失败：${formatWriteError(e)}`); }
       };
     });
     jtb.querySelectorAll('button[data-cancel]').forEach(btn => {
@@ -624,6 +777,24 @@ function renderOverview(ov) {
     });
   }
 
+  // Contributors leaderboard
+  const contribs = ov.contributors || [];
+  $('contributors-count').textContent = `${contribs.length} 位贡献者`;
+  const ctb = $('contributors-table').querySelector('tbody');
+  if (!contribs.length) {
+    ctb.innerHTML = '<tr><td colspan="7" class="empty">暂无算力贡献记录，点击右上角「接入我的 CPU」获取启动命令</td></tr>';
+  } else {
+    ctb.innerHTML = contribs.map(c => `<tr>
+      <td><strong>${esc(c.contributor)}</strong></td>
+      <td>${c.online_workers} / ${c.total_workers}</td>
+      <td>${c.busy_slots} / ${c.online_slots}</td>
+      <td>${c.online_threads}T</td>
+      <td>${c.pairs_done}</td>
+      <td>${durStr(c.compute_seconds)}</td>
+      <td>${ageStr(c.age_s)}</td>
+    </tr>`).join('');
+  }
+
   // Workers table
   const deletableCount = ov.workers.filter(w => w.deletable).length;
   $('workers-count').textContent = `${st.online_workers} 在线 / ${ov.workers.length} 注册`;
@@ -645,13 +816,16 @@ function renderOverview(ov) {
       } else if ((w.live_status === 'stale' || w.live_status === 'offline') && w.leased_tasks > 0) {
         act = `<small title="仍有未过期在途租约，租约过期后可删除">在途 ${w.leased_tasks}</small>`;
       }
+      const contribTag = w.contributor && w.contributor !== w.name ? ` <small>by ${esc(w.contributor)}</small>` : '';
+      const trustTag = w.trust_level === 'community' ? '<span class="badge trust-comm">community</span>' : '';
+      const quarTag = w.quarantined ? '<span class="badge quarantined" title="社区节点故障超限已自动隔离">已隔离</span>' : '';
       return `<tr>
-        <td><strong>${esc(w.name)}</strong> <span class="mono sub-id">${esc(w.worker_id)}</span></td>
+        <td><strong>${esc(w.name)}</strong>${contribTag}${trustTag}${quarTag} <span class="mono sub-id">${esc(w.worker_id)}</span></td>
         <td>${esc(w.platform)}/${esc(w.arch)} <small>${esc(w.isa || 'auto')}</small></td>
         <td>${w.busy_slots}/${w.slots} 槽 <small>(${w.max_threads}/${w.cpu_count}T)</small></td>
         <td>${w.last_nps ? Number(w.last_nps).toLocaleString() : '—'}</td>
         <td>${w.current_job_id ? `<code>${esc(w.current_job_id)}</code>` : '—'}</td>
-        <td>${w.pairs_done}</td>
+        <td>${w.pairs_done} <small>· ${durStr(w.compute_seconds)}</small></td>
         <td>${ageStr(w.age_s)}</td>
         <td><span class="badge st-${esc(w.live_status)}">${STATUS_CN[w.live_status] || esc(w.live_status)}</span></td>
         <td>${act}</td>

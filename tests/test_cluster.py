@@ -7011,6 +7011,481 @@ const runCase = async (job, moves) => {
         self.assertEqual(det_sprt["status"], "INVALID")
         self.assertIn("game 1 already forfeited", det_sprt["fault_reason"] or "")
 
+    def test_pause_resume_and_auto_waiting_cpu_lifecycle(self) -> None:
+        """Auto-pause (waiting_cpu) with 0/incompatible CPUs, manual pause/resume, active_seconds freeze, and in-flight finish."""
+        book = write_tiny_openings(self.tmp_path / "elastic_pause.json", 16)
+        created = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "elastic-pause-sprt",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "threads": 2,
+                "openings": str(book),
+                "min_pairs": 10,
+                "max_pairs": 12,
+                "batch_size": 2,
+                "no_nnue": True,
+            },
+            token=self.token,
+        )
+        jid = created["job_id"]
+
+        # 1. With 0 online workers -> waiting_cpu (no_online_workers) & fleet.waiting_for_cpu=True
+        ov0 = mc.http_json(self.url, "/api/overview")
+        self.assertEqual(ov0["fleet"]["state"], "QUEUED")
+        self.assertTrue(ov0["fleet"]["waiting_for_cpu"])
+        self.assertEqual(ov0["fleet"]["waiting_cpu_jobs"], 1)
+        j0 = next(j for j in ov0["jobs"] if j["job_id"] == jid)
+        self.assertEqual(j0["compute_state"], "waiting_cpu")
+        self.assertEqual(j0["wait_reason"], "no_online_workers")
+        self.assertEqual(j0["active_seconds"], 0.0)
+
+        # 2. Online 1T worker cannot run 2T job -> waiting_cpu (no_compatible_workers)
+        mc.http_json(
+            self.url,
+            "/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "w-small",
+                "name": "small-1t",
+                "contributor": "owner",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "cpu_count": 2,
+                "max_threads": 1,
+                "slots": 1,
+                "busy_slots": 0,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+                "has_nnue": False,
+            },
+            token=self.token,
+        )
+        ov1 = mc.http_json(self.url, "/api/overview")
+        j1 = next(j for j in ov1["jobs"] if j["job_id"] == jid)
+        self.assertEqual(j1["compute_state"], "waiting_cpu")
+        self.assertEqual(j1["wait_reason"], "no_compatible_workers")
+        self.assertEqual(j1["compatible_online_workers"], 0)
+
+        # 3. Compatible 4T worker joins & claims 2 pairs -> active!
+        mc.http_json(
+            self.url,
+            "/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "w-big",
+                "name": "big-4t",
+                "contributor": "owner",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "cpu_count": 8,
+                "max_threads": 4,
+                "slots": 2,
+                "busy_slots": 1,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+                "has_nnue": False,
+            },
+            token=self.token,
+        )
+        cl = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {
+                "worker_id": "w-big",
+                "max_tasks": 2,
+                "max_threads": 4,
+                "slots": 2,
+                "has_nnue": False,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+            },
+            token=self.token,
+        )
+        self.assertEqual(cl["job"]["job_id"], jid)
+        self.assertEqual(len(cl["tasks"]), 2)
+        det_run = mc.http_json(self.url, f"/api/jobs/{jid}")
+        self.assertEqual(det_run["status"], "running")
+        self.assertEqual(det_run["compute_state"], "active")
+        self.assertEqual(det_run["compatible_online_workers"], 1)
+
+        # 4. Pause job via CLI/API -> heartbeat notifies pause_jobs (NOT cancel_jobs!), new claims blocked,
+        #    in-flight pair still accepted without clobbering status back to 'running'!
+        pause_resp = mc.http_json(self.url, f"/api/jobs/{jid}/pause", "POST", {}, token=self.token)
+        self.assertEqual(pause_resp["status"], "paused")
+
+        hb_p = mc.http_json(
+            self.url,
+            "/api/workers/heartbeat",
+            "POST",
+            {
+                "worker_id": "w-big",
+                "name": "big-4t",
+                "contributor": "owner",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "cpu_count": 8,
+                "max_threads": 4,
+                "slots": 2,
+                "busy_slots": 1,
+                "current_job_id": jid,
+                "active_tasks": [[jid, cl["tasks"][0]["task_idx"], cl["tasks"][0]["lease_epoch"]]],
+            },
+            token=self.token,
+        )
+        self.assertIn(jid, hb_p["pause_jobs"])
+        self.assertNotIn(jid, hb_p["cancel_jobs"])
+
+        # Cannot claim paused job
+        cl_none = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": "w-big", "max_tasks": 2, "max_threads": 4, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+            token=self.token,
+        )
+        self.assertIsNone(cl_none["job"])
+
+        # Cannot delete paused job before cancelling
+        with self.assertRaises(mc.HTTPClientError) as del_ctx:
+            mc.http_json(self.url, f"/api/jobs/{jid}", "DELETE", None, token=self.token)
+        self.assertEqual(del_ctx.exception.status_code, 409)
+
+        # Release unstarted pair 1 -> goes back to pending; finish in-flight pair 0 -> accepted, job stays paused!
+        mc.http_json(
+            self.url,
+            "/api/tasks/release",
+            "POST",
+            {"worker_id": "w-big", "job_id": jid, "task_indices": [[cl["tasks"][1]["task_idx"], cl["tasks"][1]["lease_epoch"]]]},
+            token=self.token,
+        )
+        sub_p = mc.http_json(
+            self.url,
+            "/api/tasks/submit",
+            "POST",
+            {
+                "worker_id": "w-big",
+                "job_id": jid,
+                "results": [make_git_result(cl["tasks"][0]["task_idx"], cl["tasks"][0]["lease_epoch"])],
+            },
+            token=self.token,
+        )
+        self.assertEqual(sub_p["accepted"], 1)
+        self.assertEqual(sub_p["job_status"], "paused")
+        det_p = mc.http_json(self.url, f"/api/jobs/{jid}")
+        self.assertEqual(det_p["status"], "paused")
+        self.assertEqual(det_p["compute_state"], "paused")
+        self.assertEqual(det_p["done_tasks"], 1)
+        self.assertIsNotNone(det_p["paused_at"])
+
+        # 5. Resume -> restores 'running', worker immediately claims task 1!
+        res_resp = mc.http_json(self.url, f"/api/jobs/{jid}/resume", "POST", {}, token=self.token)
+        self.assertEqual(res_resp["status"], "running")
+        cl2 = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": "w-big", "max_tasks": 1, "max_threads": 4, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+            token=self.token,
+        )
+        self.assertEqual(cl2["job"]["job_id"], jid)
+        self.assertEqual(cl2["tasks"][0]["task_idx"], 1)
+
+        # Pause again and cancel directly from paused state
+        mc.http_json(self.url, f"/api/jobs/{jid}/pause", "POST", {}, token=self.token)
+        can = mc.http_json(self.url, f"/api/jobs/{jid}/cancel", "POST", {}, token=self.token)
+        self.assertEqual(can["status"], "CANCELLED")
+
+    def test_elastic_draining_tolerates_disconnect_and_clean_release_but_rejects_trusted_fault(self) -> None:
+        """Elastic draining finalizes cleanly on volunteer release/disconnect while trusted engine faults STILL invalidate."""
+        book = write_tiny_openings(self.tmp_path / "elastic_drain.json", 64)
+
+        # A. Graceful release during elastic draining -> H1_ACCEPTED (NOT INVALID!)
+        jid_rel = self.store.create_sprt_job(
+            {
+                "name": "elastic-release-drain",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "elastic",
+                "no_nnue": True,
+            }
+        )["job_id"]
+        c1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
+        c2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
+        self.store.submit_results("w1", jid_rel, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c1["tasks"]])
+        r_drain = self.store.submit_results(
+            "w2", jid_rel, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c2["tasks"][:-1]]
+        )
+        self.assertEqual(r_drain["job_status"], "draining")
+
+        released = self.store.release_tasks("w2", jid_rel, [[c2["tasks"][-1]["task_idx"], c2["tasks"][-1]["lease_epoch"]]])
+        self.assertEqual(released, 1)
+        det_rel = self.store.get_job_detail(jid_rel)
+        self.assertEqual(det_rel["status"], "H1_ACCEPTED")
+        self.assertEqual(det_rel["elastic_reclaimed_leases"], 1)
+
+        # B. Dead/disconnected worker lease expiry during elastic draining -> H1_ACCEPTED (NOT INVALID!)
+        jid_exp = self.store.create_sprt_job(
+            {
+                "name": "elastic-expire-drain",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "elastic",
+                "no_nnue": True,
+            }
+        )["job_id"]
+        e1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
+        e2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
+        self.store.submit_results("w1", jid_exp, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in e1["tasks"]])
+        r_d2 = self.store.submit_results(
+            "w2", jid_exp, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in e2["tasks"][:-1]]
+        )
+        self.assertEqual(r_d2["job_status"], "draining")
+        with self.store._tx():
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at = ? WHERE job_id = ? AND state = 'leased'",
+                (time.time() - 5.0, jid_exp),
+            )
+        det_exp = self.store.get_job_detail(jid_exp)
+        self.assertEqual(det_exp["status"], "H1_ACCEPTED")
+        self.assertEqual(det_exp["elastic_reclaimed_leases"], 1)
+
+        # C. Real engine fault from trusted worker during elastic draining STILL invalidates!
+        jid_flt = self.store.create_sprt_job(
+            {
+                "name": "elastic-trusted-fault",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "elastic",
+                "no_nnue": True,
+            }
+        )["job_id"]
+        f1 = self.store.claim_tasks("w1", max_tasks=30, max_threads=2)
+        f2 = self.store.claim_tasks("w2", max_tasks=24, max_threads=2)
+        self.store.submit_results("w1", jid_flt, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in f1["tasks"]])
+        self.store.submit_results("w2", jid_flt, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in f2["tasks"][:-1]])
+        last_t = f2["tasks"][-1]
+        r_flt = self.store.submit_results(
+            "w2", jid_flt, [{"task_idx": last_t["task_idx"], "lease_epoch": last_t["lease_epoch"], "fault": "engine crash"}]
+        )
+        self.assertEqual(r_flt["job_status"], "INVALID")
+
+    def test_auth_roles_contributor_keys_community_isolation_and_weight_sync(self) -> None:
+        """Admin/worker role separation, revocable contributor keys, community fault quarantine, weight sync, and dashboard UI."""
+        book = write_tiny_openings(self.tmp_path / "roles_book.json", 12)
+        weights_dir = self.tmp_path / "hosted_weights"
+        weights_dir.mkdir()
+        w_file = weights_dir / "mix9svq_test.bin.lz4"
+        w_file.write_bytes(b"fake-mix9svq-weight-payload-v1")
+        w_sha = mt.sha256_file(w_file).lower()
+
+        role_store = mc.ClusterStore(
+            self.tmp_path / "roles.db",
+            repo_dir=REPO_ROOT,
+            draining_policy="elastic",
+            weights_dirs=[weights_dir],
+        )
+        # Reject invalid server token combos
+        with self.assertRaises(ValueError):
+            mc.ClusterHTTPServer(("127.0.0.1", 0), role_store, token="", worker_token="w-only")
+        with self.assertRaises(ValueError):
+            mc.ClusterHTTPServer(("127.0.0.1", 0), role_store, token="same-tok", worker_token="same-tok")
+
+        admin_tok = "admin-secret-999"
+        worker_tok = "worker-shared-888"
+        role_srv = mc.ClusterHTTPServer(
+            ("127.0.0.1", 0), role_store, token=admin_tok, worker_token=worker_tok
+        )
+        role_port = role_srv.server_address[1]
+        role_url = f"http://127.0.0.1:{role_port}"
+        t = threading.Thread(target=role_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            health = mc.http_json(role_url, "/api/health")
+            self.assertEqual(health["draining_policy"], "elastic")
+            self.assertTrue(health["auth_roles_enabled"])
+            self.assertEqual(health["weight_artifacts_count"], 1)
+            for cap in ("pause_resume", "elastic_draining", "worker_auth_roles", "contributor_keys", "weight_artifacts"):
+                self.assertIn(cap, health["capabilities"])
+
+            # Shared worker token CANNOT invoke admin endpoints (403 Forbidden)
+            with self.assertRaises(mc.HTTPClientError) as e_job:
+                mc.http_json(role_url, "/api/jobs", "POST", {"kind": "sprt"}, token=worker_tok)
+            self.assertEqual(e_job.exception.status_code, 403)
+            with self.assertRaises(mc.HTTPClientError) as e_keys:
+                mc.http_json(role_url, "/api/keys", "GET", None, token=worker_tok)
+            self.assertEqual(e_keys.exception.status_code, 403)
+
+            # Shared worker token CAN access weight manifest and heartbeat
+            wm = mc.http_json(role_url, "/api/artifacts/weights", "GET", None, token=worker_tok)
+            self.assertEqual(len(wm["weights"]), 1)
+            self.assertEqual(wm["weights"][0]["sha256"], w_sha)
+
+            # Admin creates a revocable community contributor key for 'alice'
+            k_alice = mc.http_json(
+                role_url,
+                "/api/keys",
+                "POST",
+                {"contributor": "alice", "trust_level": "community"},
+                token=admin_tok,
+            )
+            alice_tok = k_alice["token"]
+            alice_kid = k_alice["key_id"]
+            self.assertTrue(alice_tok.startswith("mk_"))
+            k_list = mc.http_json(role_url, "/api/keys", "GET", None, token=admin_tok)["keys"]
+            self.assertEqual(len(k_list), 1)
+            self.assertNotIn("token", k_list[0])
+            self.assertNotIn("key_hash", k_list[0])
+
+            # Alice's key binds contributor='alice' and trust_level='community' even if payload tries to spoof!
+            mc.http_json(
+                role_url,
+                "/api/workers/heartbeat",
+                "POST",
+                {
+                    "worker_id": "w-alice-1",
+                    "name": "alice-laptop",
+                    "contributor": "spoofed-name",
+                    "platform": "Windows",
+                    "arch": "AMD64",
+                    "cpu_count": 8,
+                    "max_threads": 4,
+                    "slots": 4,
+                },
+                token=alice_tok,
+            )
+            # Alice's key cannot call admin routes (403)
+            with self.assertRaises(mc.HTTPClientError) as e_alice_adm:
+                mc.http_json(role_url, "/api/workers/prune", "POST", {}, token=alice_tok)
+            self.assertEqual(e_alice_adm.exception.status_code, 403)
+
+            # Admin creates a classical job; Alice claims and submits 5 faults -> job NEVER becomes INVALID,
+            # task returns to pending each time, and after 5 faults Alice's worker is quarantined!
+            jid = mc.http_json(
+                role_url,
+                "/api/jobs",
+                "POST",
+                {
+                    "kind": "sprt",
+                    "name": "community-isolation",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(book),
+                    "max_pairs": 6,
+                    "no_nnue": True,
+                },
+                token=admin_tok,
+            )["job_id"]
+            for i in range(mc.COMMUNITY_FAULT_QUARANTINE_THRESHOLD):
+                cl = mc.http_json(
+                    role_url,
+                    "/api/tasks/claim",
+                    "POST",
+                    {"worker_id": "w-alice-1", "max_tasks": 1, "max_threads": 4, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+                    token=alice_tok,
+                )
+                self.assertEqual(cl["job"]["job_id"], jid)
+                t0 = cl["tasks"][0]
+                sub = mc.http_json(
+                    role_url,
+                    "/api/tasks/submit",
+                    "POST",
+                    {
+                        "worker_id": "w-alice-1",
+                        "job_id": jid,
+                        "results": [{"task_idx": t0["task_idx"], "lease_epoch": t0["lease_epoch"], "fault": f"sleep glitch {i}"}],
+                    },
+                    token=alice_tok,
+                )
+                self.assertEqual(sub["accepted"], 1)
+                self.assertEqual(sub["job_status"], "running")
+
+            # Next claim by Alice is quarantined!
+            cl_q = mc.http_json(
+                role_url,
+                "/api/tasks/claim",
+                "POST",
+                {"worker_id": "w-alice-1", "max_tasks": 1, "max_threads": 4, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+                token=alice_tok,
+            )
+            self.assertIsNone(cl_q["job"])
+            self.assertTrue(cl_q.get("quarantined"))
+
+            det_iso = mc.http_json(role_url, f"/api/jobs/{jid}")
+            self.assertEqual(det_iso["status"], "running")
+            self.assertEqual(det_iso["community_faults"], mc.COMMUNITY_FAULT_QUARANTINE_THRESHOLD)
+
+            # Revoke Alice's key -> immediate 401; unknown key -> 404
+            rev = mc.http_json(role_url, f"/api/keys/{alice_kid}/revoke", "POST", {}, token=admin_tok)
+            self.assertFalse(rev["enabled"])
+            with self.assertRaises(mc.HTTPClientError) as e_rev:
+                mc.http_json(role_url, "/api/workers/heartbeat", "POST", {"worker_id": "w-alice-1"}, token=alice_tok)
+            self.assertEqual(e_rev.exception.status_code, 401)
+            with self.assertRaises(mc.HTTPClientError) as e_404:
+                mc.http_json(role_url, "/api/keys/key-does-not-exist/revoke", "POST", {}, token=admin_tok)
+            self.assertEqual(e_404.exception.status_code, 404)
+
+            # Worker --sync-weights downloads and SHA-256 verifies hosted NNUE weight cleanly
+            w_args = mc.build_parser().parse_args([
+                "worker", "--server", role_url, "--token", worker_tok,
+                "--name", "sync-node", "--contributor", "bob",
+                "--work-dir", str(self.tmp_path / "work_sync"),
+                "--nnue", "<internal>",
+                "--sync-weights",
+                "--max-threads", "2", "--slots", "2",
+            ])
+            w_sync = mc.ClusterWorker(w_args)
+            self.assertEqual(w_sync.nnue_by_sha, {})
+            synced = w_sync._sync_weights_from_coordinator()
+            self.assertEqual(synced, 1)
+            self.assertIn(w_sha, w_sync.nnue_by_sha)
+            self.assertTrue(w_sync.nnue_by_sha[w_sha].is_file())
+            self.assertEqual(mt.sha256_file(w_sync.nnue_by_sha[w_sha]).lower(), w_sha)
+            w_sync._send_heartbeat()
+
+            ov = mc.http_json(role_url, "/api/overview")
+            c_names = {c["contributor"] for c in ov["contributors"]}
+            self.assertIn("alice", c_names)
+            self.assertIn("bob", c_names)
+            self.assertNotIn("spoofed-name", c_names)
+
+            # Dashboard HTML includes elastic pause/resume, contributor leaderboard, and quick-join markers
+            with urlrequest.urlopen(role_url + "/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+            for marker in ("contributors-table", "btn-join-help", "data-pause", "data-resume", "waiting_for_cpu"):
+                self.assertIn(marker, html)
+        finally:
+            role_srv.shutdown()
+            role_srv.server_close()
+            role_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

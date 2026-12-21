@@ -148,8 +148,58 @@ python3 scripts/momoku_cluster.py submit-spsa \
 
 ### 3. 高核利用率、掉线快回收与队列空闲通知
 - **连续槽位补给**：多槽位 Worker（`slots > 1`）通过 `/api/health` 协商 `only_job_id` 能力后，在单槽位空闲时自动持续补领同任务，消除高核心数节点批次长尾空闲；
-- **失联节点租约快回收**：`server --heartbeat-reclaim-s 180`（默认 180 秒，设 `0` 关闭）自动回收长时间无心跳节点在 `running` 任务上的租约（`draining` 终审阶段保持严格 TTL 对账）；
+- **失联节点租约快回收**：`server --heartbeat-reclaim-s 180`（默认 180 秒，设 `0` 关闭）自动回收长时间无心跳节点在 `running` / `paused` 任务上的租约；
 - **队列空闲提醒与自动退出**：
   - Web 看板顶部在 `ALL_IDLE` 且仍有在线节点时展示队列清空提示条与槽位利用率；
   - `server --notify-webhook <URL> --notify-format generic|feishu|dingtalk` 在任务终结（`JOB_FINISHED`）与全队列清空（`FLEET_ALL_IDLE`）时发送 Webhook 通知；
   - Worker 可选 `--idle-exit-seconds N` 在队列连续空置 N 秒后刷盘并优雅退出。
+
+---
+
+## 五、弹性志愿算力调度、自动暂停续跑与权限隔离
+
+适用于「自有电脑/台式机 + 按需云端节点 + 志愿算力」随时加入与退出的弹性调度场景：
+
+### 1. 无 CPU 自动暂停、有 CPU 自动续跑 & 手动暂停/恢复
+- **自动暂停等待（`waiting_cpu`）**：当任务当前无活跃租约且在线兼容节点数为 `0` 时，看板自动展示「⏸ 等待算力（自动暂停）」并**冻结有效计算耗时（`active_seconds`）**，所有已完成进度与开局状态持久化保留；任意兼容 CPU 节点一上线即秒级自动续跑。
+- **手动暂停 / 恢复（`pause` / `resume`）**：
+  ```bash
+  python3 scripts/momoku_cluster.py pause --server https://cluster.example.com --job-id <JOB_ID>
+  python3 scripts/momoku_cluster.py resume --server https://cluster.example.com --job-id <JOB_ID>
+  ```
+  暂停期间在途对局会平稳跑完并正常入账（不浪费算力），未开始的预领任务会立即退回队列，恢复后无缝续跑。
+- **弹性排空策略（`--draining-policy elastic`）**：
+  - Coordinator 支持 `server --draining-policy elastic`（或单任务提交时加 `--draining-policy elastic`）：在任务触界进入 `draining` 后，节点优雅退出或掉线/抢占不再把整个已完成任务判成 `INVALID`，而是记录审计计数 `elastic_reclaimed_leases` 并正常发布最终结论；**来自可信节点的真实引擎故障/棋钟违例仍严格判 `INVALID`**。
+
+### 2. Admin / Worker 权限隔离与可吊销贡献者 Key
+- **共享只读 Worker Token**：启动 Coordinator 时传入 `--worker-token`（或 `MOMOKU_CLUSTER_WORKER_TOKEN`），仅允许心跳/领任务/交结果/退租约与权重同步，调用建单、暂停、取消、删记录等管理接口一律返回 `403 Forbidden`。
+- **独立可吊销贡献者 Key（按贡献者归属 + 信任分级）**：
+  ```bash
+  # 签发独立 Key（原文仅展示一次，库内仅存 SHA-256 摘要）
+  python3 scripts/momoku_cluster.py create-key \
+    --server https://cluster.example.com \
+    --contributor alice \
+    --trust-level community
+
+  # 查看与吊销
+  python3 scripts/momoku_cluster.py list-keys --server https://cluster.example.com
+  python3 scripts/momoku_cluster.py revoke-key --server https://cluster.example.com --key-id <KEY_ID>
+  ```
+  - `trust_level=community` 的节点发生本地崩溃/超时时，不会单方面把整场任务炸成 `INVALID`，而是自动将该对局退回队列重算，连续故障达到阈值（5 次）自动隔离该节点。
+
+### 3. 日常电脑低门槛接入（低优先级 + 可选权重同步 + 两段式优雅退出）
+- Coordinator 可选配置 `--weights-dir /path/to/weights` 向已鉴权 Worker 提供带 SHA-256 摘要的权重清单；
+- 贡献者在自己的 Windows / Linux / macOS 电脑上直接接入：
+  ```powershell
+  $env:MOMOKU_CLUSTER_WORKER_TOKEN = "<WORKER_TOKEN_OR_KEY>"
+  python scripts\momoku_cluster.py worker `
+    --server https://cluster.example.com `
+    --name my-desktop `
+    --contributor my-name `
+    --max-threads 6 --slots 6 `
+    --low-priority `
+    --sync-weights
+  ```
+  - `--low-priority`：自动降为低调度优先级（Windows `BELOW_NORMAL` / POSIX `nice+10`），不卡日常使用；
+  - `--sync-weights`：显式启用从当前 Coordinator 自动拉取缺失 NNUE 权重并强制校验 SHA-256；
+  - **两段式 `Ctrl+C`**：按第一次等待当前正在下的对局平稳交卷并归还剩余任务，按第二次立刻退出。
