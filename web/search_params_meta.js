@@ -96,7 +96,7 @@
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
       NNUEPolicyWeight: 52,
       PolicyLmrBias: 486, PolicyLmrScale: 252, PolicyLmrMax: 500, PolicyLmr2dSlope: 45, PolicyLmrMaxSlope: 35,
-      PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 2,
+      PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 4,
       PolicyPruneMaxDepth: 16, PolicyPruneBias: 372, PolicyPruneSlope: 24,
       MoveOverhead: 10, TimeMovesToGo: 19, TimeOptimumPct: 106, TimeMaximumPct: 409, TimeIterStopPct: 63,
       TimePhaseAmpPct: 80, TimePhaseCenter: 52, TimePhaseWidth: 14, TimeFallSlope: 60, TimeStableSlope: 30, TimeInstabPct: 150,

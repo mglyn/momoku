@@ -60,7 +60,7 @@ struct SearchParams {
 	int policyLmrCutNode = 100;
 	int policyLmrNotImproving = 50;
 	int policyLmrGivesThreat = 100;
-	int policyLmrUselessDefend = 2;
+	int policyLmrUselessDefend = 4;
 	int policyPruneMaxDepth = 16;
 	int policyPruneBias = 372;
 	int policyPruneSlope = 24;
@@ -198,7 +198,7 @@ inline constexpr std::array<TuneParamDesc, 63> TUNE_PARAM_DESCS{{
 	{"PolicyLmrCutNode", 100, 0, 300, 15, &SearchParams::policyLmrCutNode, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrNotImproving", 50, 0, 250, 15, &SearchParams::policyLmrNotImproving, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrGivesThreat", 100, 0, 300, 15, &SearchParams::policyLmrGivesThreat, "pruning", "policy_lmr", "nnue"},
-	{"PolicyLmrUselessDefend", 2, 0, 6, 1, &SearchParams::policyLmrUselessDefend, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrUselessDefend", 4, 0, 6, 1, &SearchParams::policyLmrUselessDefend, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning", "policy_lmr", "nnue"},
