@@ -21,6 +21,8 @@
 
 #include "engine.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -53,6 +55,7 @@ class PiskvorkSession {
 
 	explicit PiskvorkSession(LineEmitter emitLine);
 	PiskvorkSession(LineEmitter emitLine, Config config, Limits limits = {8192, 128});
+	~PiskvorkSession();
 
 	// Returns true when `line` starts with a Piskvork/Gomocup protocol command
 	// (used for zero-config auto-detection on the first CLI command).
@@ -67,13 +70,18 @@ class PiskvorkSession {
 		int field; // 1 = self, 2 = opponent
 	};
 
+	static size_t initial_hash_bytes(const Config& config, const Limits& limits);
+	size_t reserved_memory_mb() const;
+	void apply_memory_limit();
+
 	void emit(const std::string& line) const;
 	void attach_callbacks();
 	void apply_initial_config();
-	void ensure_nnue_loaded(bool forceReload = false);
+	bool ensure_nnue_loaded(bool forceReload, std::string& errorOut);
 	bool try_load_weights_from_dir(const std::filesystem::path& dir, Rule rule);
 
-	void handle_start(int size);
+	void cancel_active_search();
+	void handle_start(int width, int height);
 	void handle_restart();
 	void handle_begin();
 	void handle_turn(std::string_view arg);
@@ -82,13 +90,14 @@ class PiskvorkSession {
 	void handle_show_forbid() const;
 	void handle_board_line(std::string_view trimmed);
 	void finalize_board();
-	void run_search_and_reply();
+	void start_search_async();
 
 	Engine engine_;
 	LineEmitter emitLine_;
 	Config config_;
 	Limits limits_;
 	mutable std::mutex emitMutex_;
+	mutable std::mutex stateMutex_;
 
 	int boardSize_ = RULE_BOARD_SIZE;
 	bool started_ = false;
@@ -100,6 +109,11 @@ class PiskvorkSession {
 	bool boardHadError_ = false;
 	std::vector<BoardEntry> pendingBoard_;
 
+	// Memory budget state (MAX_MEMORY total cap + optional HASH_SIZE request)
+	size_t maxMemoryBudgetBytes_ = 0;
+	size_t requestedHashMb_ = 0;
+	bool memoryConfigured_ = false;
+
 	// Time & search options configured via INFO
 	int64_t timeoutTurnMs_ = 5000;
 	bool timeoutTurnSet_ = false;
@@ -107,17 +121,25 @@ class PiskvorkSession {
 	bool timeoutMatchSet_ = false;
 	int64_t timeLeftMs_ = 2147483647LL;
 	bool timeLeftSet_ = false;
+	bool timeLeftConsumed_ = false;
 	int64_t timeIncrementMs_ = 0;
-	int showDetail_ = 2;
+	std::atomic<int> showDetail_{2};
 	size_t maxNodes_ = 0;
 	int maxDepth_ = 0;
 
-	// Weight auto-discovery state
+	// Weight configuration / auto-discovery state
 	bool nnueAttemptedForRule_ = false;
 	Rule nnueAttemptedRule_ = Rule::Freestyle;
+	bool explicitClassical_ = false;
+	bool lastNnueOk_ = true;
+	std::string lastNnueError_;
 
-	// Captured result from synchronous Engine::go()
-	Square lastBestMove_ = Square::NONE;
+	// Active async search metadata (protected by stateMutex_)
+	std::atomic<bool> suppressBestMove_{false};
+	bool activeSearchHasMatchClock_ = false;
+	int64_t activeSearchEffectiveTimeLeft_ = 0;
+	int64_t activeSearchTimeIncrement_ = 0;
+	std::chrono::steady_clock::time_point activeSearchStartTime_{};
 };
 
 #endif

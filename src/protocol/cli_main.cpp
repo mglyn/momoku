@@ -170,6 +170,16 @@ int main(int argc, char** argv) {
 		}
 	}
 
+	const bool hasPair = !piskvorkCfg.nnueBlackFile.empty() || !piskvorkCfg.nnueWhiteFile.empty();
+	if (!piskvorkCfg.nnueFile.empty() && hasPair) {
+		std::cerr << "momoku: --nnue cannot be combined with --nnue-black / --nnue-white\n";
+		return 1;
+	}
+	if (piskvorkCfg.nnueBlackFile.empty() != piskvorkCfg.nnueWhiteFile.empty()) {
+		std::cerr << "momoku: both --nnue-black and --nnue-white must be specified together\n";
+		return 1;
+	}
+
 	auto emitLine = [](const std::string& outLine) { sync_cout << outLine << sync_endl; };
 
 	std::unique_ptr<UciSession> uciSession;

@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -39,7 +40,9 @@
 
 namespace {
 
+constexpr size_t MEBIBYTE = 1024ULL * 1024ULL;
 constexpr size_t MIN_HASH_MB = 16;
+constexpr size_t DEFAULT_PISKVORK_MEMORY_MB = 350;
 constexpr int64_t UNLIMITED_TIME_LEFT = 2147483647LL;
 
 std::string_view trim_sv(std::string_view s) {
@@ -67,6 +70,22 @@ template <typename T> std::optional<T> parse_int(std::string_view text) {
 	if (ec != std::errc{} || end != text.data() + text.size())
 		return std::nullopt;
 	return val;
+}
+
+std::vector<std::string_view> split_ws(std::string_view s) {
+	std::vector<std::string_view> tokens;
+	size_t i = 0;
+	while (i < s.size()) {
+		while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])))
+			++i;
+		if (i >= s.size())
+			break;
+		const size_t start = i;
+		while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i])))
+			++i;
+		tokens.push_back(s.substr(start, i - start));
+	}
+	return tokens;
 }
 
 bool parse_xy(std::string_view token, int boardSize, Square& out) {
@@ -121,11 +140,25 @@ std::filesystem::path env_path(const char* name) {
 	return std::filesystem::path(v);
 }
 
+bool is_internal_token(const std::filesystem::path& p) {
+	const std::string s = p.string();
+	return s == "<internal>" || s == "default";
+}
+
 bool is_occupied(const std::vector<Square>& moves, Square sq) {
 	return std::find(moves.begin(), moves.end(), sq) != moves.end();
 }
 
 } // namespace
+
+size_t PiskvorkSession::initial_hash_bytes(const Config& config, const Limits& limits) {
+	// Start at the minimum 16 MiB TT unless --hash was passed explicitly so
+	// hosts that immediately send INFO MAX_MEMORY (e.g. 64 MiB) never see an
+	// upfront 300 MiB working-set spike on startup.
+	const size_t mb =
+		(config.initialHashMb > 0) ? std::clamp(config.initialHashMb, MIN_HASH_MB, limits.maxHashMb) : MIN_HASH_MB;
+	return mb * MEBIBYTE;
+}
 
 bool PiskvorkSession::looks_like_piskvork_command(std::string_view line) {
 	line = trim_sv(line);
@@ -144,9 +177,16 @@ bool PiskvorkSession::looks_like_piskvork_command(std::string_view line) {
 PiskvorkSession::PiskvorkSession(LineEmitter emitLine) : PiskvorkSession(std::move(emitLine), Config{}) {}
 
 PiskvorkSession::PiskvorkSession(LineEmitter emitLine, Config config, Limits limits)
-	: engine_(), emitLine_(std::move(emitLine)), config_(std::move(config)), limits_(limits) {
+	: engine_(initial_hash_bytes(config, limits)), emitLine_(std::move(emitLine)), config_(std::move(config)),
+	  limits_(limits) {
 	attach_callbacks();
 	apply_initial_config();
+}
+
+PiskvorkSession::~PiskvorkSession() {
+	// On normal EOF (without END), let any in-flight search finish cleanly so
+	// its best move is emitted and no worker callback outlives `this`.
+	engine_.wait_for_search_finished();
 }
 
 void PiskvorkSession::emit(const std::string& line) const {
@@ -156,9 +196,43 @@ void PiskvorkSession::emit(const std::string& line) const {
 	emitLine_(line);
 }
 
+size_t PiskvorkSession::reserved_memory_mb() const {
+	// Reserve realistic headroom for process image, thread search stacks/histories,
+	// and Mix9SVQ weights (codebook 16 MiB + mapping_index 1.69 MiB + FC layers +
+	// accumulator buffers: ~22 MiB single network, ~40 MiB dual Renju pair).
+	const size_t threads = std::max<size_t>(1, static_cast<size_t>(engine_.get_options()["Threads"]));
+	const size_t baseAndThreadsMb = 12 + 4 * threads;
+	size_t nnueMb = 0;
+	if (!explicitClassical_) {
+		const bool dualNetwork = (engine_.rule() == Rule::Renju);
+		nnueMb = dualNetwork ? 40 : 22;
+	}
+	return baseAndThreadsMb + nnueMb;
+}
+
+void PiskvorkSession::apply_memory_limit() {
+	engine_.wait_for_search_finished();
+	const size_t reservedMb = reserved_memory_mb();
+	size_t targetMb = MIN_HASH_MB;
+
+	if (maxMemoryBudgetBytes_ > 0) {
+		const size_t totalMb = maxMemoryBudgetBytes_ / MEBIBYTE;
+		const size_t maxAllowedTtMb = (totalMb > reservedMb) ? (totalMb - reservedMb) : MIN_HASH_MB;
+		targetMb = (requestedHashMb_ > 0) ? std::min(requestedHashMb_, maxAllowedTtMb) : maxAllowedTtMb;
+	} else if (requestedHashMb_ > 0) {
+		targetMb = requestedHashMb_;
+	} else {
+		targetMb = (DEFAULT_PISKVORK_MEMORY_MB > reservedMb) ? (DEFAULT_PISKVORK_MEMORY_MB - reservedMb) : MIN_HASH_MB;
+	}
+
+	targetMb = std::clamp(targetMb, MIN_HASH_MB, limits_.maxHashMb);
+	if (engine_.hash_size_mb() != targetMb)
+		engine_.set_options("max_memory", targetMb * MEBIBYTE);
+}
+
 void PiskvorkSession::attach_callbacks() {
 	engine_.set_on_update_no_moves([this](const InfoShort& info) {
-		if (showDetail_ <= 0)
+		if (showDetail_.load(std::memory_order_relaxed) <= 0)
 			return;
 		std::ostringstream out;
 		out << "MESSAGE depth " << info.depth << "-0 ev " << format_ev_value(info.score)
@@ -169,7 +243,7 @@ void PiskvorkSession::attach_callbacks() {
 	engine_.set_on_iter([](const InfoIteration&) {});
 
 	engine_.set_on_update_full([this](const InfoFull& info) {
-		if (showDetail_ <= 0 || info.multiPV > 1)
+		if (showDetail_.load(std::memory_order_relaxed) <= 0 || info.multiPV > 1)
 			return;
 		std::ostringstream out;
 		out << "MESSAGE depth " << info.depth << '-' << info.selDepth << " ev " << format_ev_value(info.score) << " n "
@@ -184,10 +258,31 @@ void PiskvorkSession::attach_callbacks() {
 	});
 
 	engine_.set_on_bestmove([this](const std::vector<RootMove>& rootMoves) {
-		if (!rootMoves.empty() && !rootMoves.front().pv.empty())
-			lastBestMove_ = rootMoves.front().pv.front();
-		else
-			lastBestMove_ = Square::NONE;
+		const Square bestMove =
+			(!rootMoves.empty() && !rootMoves.front().pv.empty()) ? rootMoves.front().pv.front() : Square::NONE;
+		const auto finishedAt = std::chrono::steady_clock::now();
+		std::string reply;
+		{
+			std::lock_guard<std::mutex> lock(stateMutex_);
+			if (activeSearchHasMatchClock_) {
+				const int64_t elapsedMs =
+					std::chrono::duration_cast<std::chrono::milliseconds>(finishedAt - activeSearchStartTime_).count();
+				timeLeftMs_ =
+					std::max<int64_t>(0, activeSearchEffectiveTimeLeft_ - elapsedMs + activeSearchTimeIncrement_);
+				timeLeftSet_ = true;
+				timeLeftConsumed_ = true;
+			}
+			if (!suppressBestMove_.load(std::memory_order_acquire)) {
+				if (bestMove == Square::NONE) {
+					reply = "ERROR No legal moves";
+				} else {
+					moves_.push_back(bestMove);
+					reply = bestMove.gomocupMove();
+				}
+			}
+		}
+		if (!reply.empty())
+			emit(reply);
 	});
 }
 
@@ -197,8 +292,8 @@ void PiskvorkSession::apply_initial_config() {
 		engine_.set_rule(config_.initialRule, err);
 	}
 	if (config_.initialHashMb > 0) {
-		const size_t mb = std::clamp(config_.initialHashMb, MIN_HASH_MB, limits_.maxHashMb);
-		engine_.set_options("max_memory", mb * 1024ULL * 1024ULL);
+		requestedHashMb_ = std::clamp(config_.initialHashMb, MIN_HASH_MB, limits_.maxHashMb);
+		memoryConfigured_ = true;
 	}
 	if (config_.initialThreads > 0) {
 		const size_t th = std::clamp(config_.initialThreads, size_t(1), limits_.maxThreads);
@@ -219,6 +314,7 @@ bool PiskvorkSession::try_load_weights_from_dir(const std::filesystem::path& dir
 		const auto whitePath = dir / "mix9svqrenju_bs15_white.bin.lz4";
 		if (std::filesystem::is_regular_file(blackPath, ec) && std::filesystem::is_regular_file(whitePath, ec)) {
 			if (engine_.load_nnue_pair(blackPath, whitePath, err)) {
+				explicitClassical_ = false;
 				emit("MESSAGE Loaded Mix9SVQ NNUE (renju): " + blackPath.filename().string() + " + " +
 					 whitePath.filename().string());
 				return true;
@@ -232,6 +328,7 @@ bool PiskvorkSession::try_load_weights_from_dir(const std::filesystem::path& dir
 	const auto weightPath = dir / fname;
 	if (std::filesystem::is_regular_file(weightPath, ec)) {
 		if (engine_.load_nnue(weightPath, err)) {
+			explicitClassical_ = false;
 			emit("MESSAGE Loaded Mix9SVQ NNUE: " + weightPath.filename().string());
 			return true;
 		}
@@ -240,37 +337,85 @@ bool PiskvorkSession::try_load_weights_from_dir(const std::filesystem::path& dir
 	return false;
 }
 
-void PiskvorkSession::ensure_nnue_loaded(bool forceReload) {
+bool PiskvorkSession::ensure_nnue_loaded(bool forceReload, std::string& errorOut) {
+	errorOut.clear();
 	const Rule curRule = engine_.rule();
-	if (!forceReload && Nnue::enabled() && Nnue::supportsRule(curRule))
-		return;
-	if (!forceReload && nnueAttemptedForRule_ && nnueAttemptedRule_ == curRule)
-		return;
+	if (!forceReload && nnueAttemptedForRule_ && nnueAttemptedRule_ == curRule) {
+		if (!lastNnueOk_) {
+			errorOut = lastNnueError_;
+			return false;
+		}
+		return true;
+	}
+
 	nnueAttemptedForRule_ = true;
 	nnueAttemptedRule_ = curRule;
+	lastNnueOk_ = true;
+	lastNnueError_.clear();
+
+	auto failExplicit = [&](std::string msg) {
+		lastNnueOk_ = false;
+		lastNnueError_ = std::move(msg);
+		errorOut = lastNnueError_;
+		return false;
+	};
 
 	std::string err;
-	// 1. Explicit CLI / INFO overrides
+	// 1. Explicit CLI / INFO / environment overrides (fail closed — never fall back silently).
 	if (curRule == Rule::Renju) {
 		const auto b = !config_.nnueBlackFile.empty() ? config_.nnueBlackFile : env_path("MOMOKU_NNUE_BLACK_WEIGHT");
 		const auto w = !config_.nnueWhiteFile.empty() ? config_.nnueWhiteFile : env_path("MOMOKU_NNUE_WHITE_WEIGHT");
-		if (!b.empty() && !w.empty()) {
-			if (engine_.load_nnue_pair(b, w, err)) {
-				emit("MESSAGE Loaded Mix9SVQ NNUE (renju): " + b.filename().string() + " + " + w.filename().string());
-				return;
+		if (!b.empty() || !w.empty()) {
+			if (b.empty() || w.empty()) {
+				return failExplicit(
+					"Incomplete Renju NNUE config: both black and white weight paths must be specified");
 			}
-			emit("MESSAGE Failed to load Renju NNUE: " + err);
+			if (is_internal_token(b) && is_internal_token(w)) {
+				if (!engine_.load_nnue_pair(b, w, err))
+					return failExplicit("Failed to switch to classical evaluation: " + err);
+				explicitClassical_ = true;
+				emit("MESSAGE Using classical evaluation (<internal>)");
+				return true;
+			}
+			if (is_internal_token(b) || is_internal_token(w)) {
+				return failExplicit(
+					"Invalid Renju NNUE config: specify both weight files or <internal> for both sides");
+			}
+			if (!engine_.load_nnue_pair(b, w, err))
+				return failExplicit("Failed to load Renju NNUE: " + err);
+			explicitClassical_ = false;
+			emit("MESSAGE Loaded Mix9SVQ NNUE (renju): " + b.filename().string() + " + " + w.filename().string());
+			return true;
+		}
+		if (!config_.nnueFile.empty() && is_internal_token(config_.nnueFile)) {
+			if (!engine_.load_nnue(config_.nnueFile, err))
+				return failExplicit("Failed to switch to classical evaluation: " + err);
+			explicitClassical_ = true;
+			emit("MESSAGE Using classical evaluation (<internal>)");
+			return true;
 		}
 	} else {
 		const auto p = !config_.nnueFile.empty() ? config_.nnueFile : env_path("MOMOKU_NNUE_WEIGHT");
 		if (!p.empty()) {
-			if (engine_.load_nnue(p, err)) {
-				emit("MESSAGE Loaded Mix9SVQ NNUE: " + p.filename().string());
-				return;
+			if (is_internal_token(p)) {
+				if (!engine_.load_nnue(p, err))
+					return failExplicit("Failed to switch to classical evaluation: " + err);
+				explicitClassical_ = true;
+				emit("MESSAGE Using classical evaluation (<internal>)");
+				return true;
 			}
-			emit("MESSAGE Failed to load NNUE: " + err);
+			if (!engine_.load_nnue(p, err))
+				return failExplicit("Failed to load NNUE: " + err);
+			explicitClassical_ = false;
+			emit("MESSAGE Loaded Mix9SVQ NNUE: " + p.filename().string());
+			return true;
 		}
 	}
+
+	if (explicitClassical_)
+		return true;
+	if (!forceReload && Nnue::enabled() && Nnue::supportsRule(curRule))
+		return true;
 
 	// 2. Local directory discovery (MOMOKU_NNUE_DIR -> exeDir -> cwd)
 	std::error_code ec;
@@ -284,80 +429,122 @@ void PiskvorkSession::ensure_nnue_loaded(bool forceReload) {
 	};
 	for (const auto& d : dirs) {
 		if (try_load_weights_from_dir(d, curRule))
-			return;
+			return true;
 	}
+	return true;
 }
 
-void PiskvorkSession::handle_start(int size) {
+void PiskvorkSession::cancel_active_search() {
+	suppressBestMove_.store(true, std::memory_order_release);
 	engine_.stop();
 	engine_.wait_for_search_finished();
-	if (size != RULE_BOARD_SIZE) {
+	suppressBestMove_.store(false, std::memory_order_release);
+}
+
+void PiskvorkSession::handle_start(int width, int height) {
+	cancel_active_search();
+	if (width != RULE_BOARD_SIZE || height != RULE_BOARD_SIZE) {
 		emit("ERROR Unsupported board size (only 15x15 is supported)");
 		return;
 	}
-	boardSize_ = size;
-	started_ = true;
-	moves_.clear();
+	std::string nnueErr;
+	if (!ensure_nnue_loaded(/*forceReload=*/false, nnueErr)) {
+		started_ = false;
+		emit("ERROR " + nnueErr);
+		return;
+	}
+	apply_memory_limit();
+	memoryConfigured_ = true;
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		boardSize_ = width;
+		started_ = true;
+		moves_.clear();
+		if (timeLeftConsumed_) {
+			timeLeftSet_ = false;
+			timeLeftConsumed_ = false;
+		}
+	}
 	engine_.search_clear();
-	ensure_nnue_loaded();
 	emit("OK");
 }
 
 void PiskvorkSession::handle_restart() {
-	engine_.stop();
-	engine_.wait_for_search_finished();
-	if (!started_) {
-		boardSize_ = RULE_BOARD_SIZE;
-		started_ = true;
+	cancel_active_search();
+	std::string nnueErr;
+	if (!ensure_nnue_loaded(/*forceReload=*/false, nnueErr)) {
+		started_ = false;
+		emit("ERROR " + nnueErr);
+		return;
 	}
-	moves_.clear();
+	apply_memory_limit();
+	memoryConfigured_ = true;
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		if (!started_) {
+			boardSize_ = RULE_BOARD_SIZE;
+			started_ = true;
+		}
+		moves_.clear();
+		if (timeLeftConsumed_) {
+			timeLeftSet_ = false;
+			timeLeftConsumed_ = false;
+		}
+	}
 	engine_.search_clear();
-	ensure_nnue_loaded();
 	emit("OK");
 }
 
 void PiskvorkSession::handle_begin() {
-	if (!started_) {
-		emit("ERROR Game not started");
-		return;
-	}
-	if (!moves_.empty()) {
-		emit("ERROR Board is not empty");
-		return;
-	}
-	run_search_and_reply();
-}
-
-void PiskvorkSession::handle_turn(std::string_view arg) {
-	if (!started_) {
-		emit("ERROR Game not started");
-		return;
-	}
-	Square sq = Square::NONE;
-	if (!parse_xy(arg, boardSize_, sq)) {
-		emit("ERROR Invalid coordinates");
-		return;
-	}
-	if (is_occupied(moves_, sq)) {
-		emit("ERROR Square is already occupied");
-		return;
-	}
-	if (engine_.rule() == Rule::Renju && (moves_.size() % 2 == 0)) {
-		Position pos(boardSize_, false, Rule::Renju);
-		for (Square m : moves_)
-			pos.make_move(m);
-		if (pos.isForbidden(sq)) {
-			emit("ERROR Forbidden move in Renju");
+	engine_.wait_for_search_finished();
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		if (!started_) {
+			emit("ERROR Game not started");
+			return;
+		}
+		if (!moves_.empty()) {
+			emit("ERROR Board is not empty");
 			return;
 		}
 	}
-	moves_.push_back(sq);
-	run_search_and_reply();
+	start_search_async();
+}
+
+void PiskvorkSession::handle_turn(std::string_view arg) {
+	engine_.wait_for_search_finished();
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		if (!started_) {
+			emit("ERROR Game not started");
+			return;
+		}
+		Square sq = Square::NONE;
+		if (!parse_xy(arg, boardSize_, sq)) {
+			emit("ERROR Invalid coordinates");
+			return;
+		}
+		if (is_occupied(moves_, sq)) {
+			emit("ERROR Square is already occupied");
+			return;
+		}
+		if (engine_.rule() == Rule::Renju && (moves_.size() % 2 == 0)) {
+			Position pos(boardSize_, false, Rule::Renju);
+			for (Square m : moves_)
+				pos.make_move(m);
+			if (pos.isForbidden(sq)) {
+				emit("ERROR Forbidden move in Renju");
+				return;
+			}
+		}
+		moves_.push_back(sq);
+	}
+	start_search_async();
 }
 
 void PiskvorkSession::handle_takeback(std::string_view arg) {
-	engine_.stop();
 	engine_.wait_for_search_finished();
+	std::lock_guard<std::mutex> lock(stateMutex_);
 	if (!started_ || moves_.empty()) {
 		emit("ERROR Board is empty");
 		return;
@@ -381,6 +568,8 @@ void PiskvorkSession::handle_info(std::string_view args) {
 	const std::string key = to_upper_ascii(args.substr(0, sp));
 	const std::string_view val = trim_sv(args.substr(sp));
 
+	engine_.wait_for_search_finished();
+
 	if (key == "TIMEOUT_TURN") {
 		if (auto v = parse_int<int64_t>(val)) {
 			timeoutTurnMs_ = std::max<int64_t>(0, *v);
@@ -388,38 +577,43 @@ void PiskvorkSession::handle_info(std::string_view args) {
 		}
 	} else if (key == "TIMEOUT_MATCH") {
 		if (auto v = parse_int<int64_t>(val)) {
+			std::lock_guard<std::mutex> lock(stateMutex_);
 			timeoutMatchMs_ = std::max<int64_t>(0, *v);
 			timeoutMatchSet_ = true;
+			if (timeLeftConsumed_) {
+				timeLeftSet_ = false;
+				timeLeftConsumed_ = false;
+			}
 		}
 	} else if (key == "TIME_LEFT") {
 		if (auto v = parse_int<int64_t>(val)) {
+			std::lock_guard<std::mutex> lock(stateMutex_);
 			timeLeftMs_ = *v;
 			timeLeftSet_ = true;
+			timeLeftConsumed_ = false;
 		}
 	} else if (key == "TIME_INCREMENT") {
 		if (auto v = parse_int<int64_t>(val))
 			timeIncrementMs_ = std::max<int64_t>(0, *v);
 	} else if (key == "MAX_MEMORY") {
 		if (auto v = parse_int<int64_t>(val)) {
-			size_t mb = 256;
-			if (*v > 0) {
-				const size_t totalMb = static_cast<size_t>(*v / (1024LL * 1024LL));
-				// Reserve ~16 MiB for process/NNUE weights when budget allows so RSS stays within MAX_MEMORY.
-				mb = totalMb >= 32 ? (totalMb - 16) : totalMb;
-			}
-			mb = std::clamp(mb, MIN_HASH_MB, limits_.maxHashMb);
-			engine_.set_options("max_memory", mb * 1024ULL * 1024ULL);
+			maxMemoryBudgetBytes_ = (*v > 0) ? static_cast<size_t>(*v) : 0;
+			memoryConfigured_ = true;
+			apply_memory_limit();
 		}
 	} else if (key == "HASH_SIZE") {
-		// Yixin-Board extension: TT size directly in KiB.
+		// Yixin-Board extension: TT size in KiB (still capped by MAX_MEMORY if set).
 		if (auto v = parse_int<int64_t>(val); v && *v > 0) {
-			const size_t mb = std::clamp(static_cast<size_t>(*v / 1024LL), MIN_HASH_MB, limits_.maxHashMb);
-			engine_.set_options("max_memory", mb * 1024ULL * 1024ULL);
+			requestedHashMb_ = std::clamp(static_cast<size_t>(*v / 1024LL), MIN_HASH_MB, limits_.maxHashMb);
+			memoryConfigured_ = true;
+			apply_memory_limit();
 		}
 	} else if (key == "THREAD_NUM") {
 		if (auto v = parse_int<int64_t>(val); v && *v >= 1) {
 			const size_t th = std::clamp(static_cast<size_t>(*v), size_t(1), limits_.maxThreads);
 			engine_.set_options("Threads", th);
+			if (memoryConfigured_)
+				apply_memory_limit();
 		}
 	} else if (key == "RULE") {
 		if (auto v = parse_int<int>(val)) {
@@ -433,46 +627,78 @@ void PiskvorkSession::handle_info(std::string_view args) {
 			if (target != engine_.rule()) {
 				std::string err;
 				engine_.set_rule(target, err);
-				moves_.clear();
+				{
+					std::lock_guard<std::mutex> lock(stateMutex_);
+					moves_.clear();
+				}
 				engine_.search_clear();
 				nnueAttemptedForRule_ = false;
-				if (started_)
-					ensure_nnue_loaded();
+				if (started_) {
+					std::string nnueErr;
+					if (!ensure_nnue_loaded(/*forceReload=*/false, nnueErr))
+						emit("ERROR " + nnueErr);
+				}
+				if (memoryConfigured_)
+					apply_memory_limit();
 			}
 		}
 	} else if (key == "MAX_DEPTH") {
 		if (auto v = parse_int<int>(val))
 			maxDepth_ = std::clamp(*v, 0, MAX_PLY - 1);
 	} else if (key == "MAX_NODE") {
-		if (auto v = parse_int<uint64_t>(val))
-			maxNodes_ = static_cast<size_t>(*v);
+		// Yixin-Board sends -1 (or ULLONG_MAX) to clear an earlier node limit.
+		if (auto sv = parse_int<int64_t>(val); sv && *sv < 0) {
+			maxNodes_ = 0;
+		} else if (auto uv = parse_int<uint64_t>(val)) {
+			maxNodes_ = (*uv == std::numeric_limits<uint64_t>::max()) ? 0 : static_cast<size_t>(*uv);
+		}
 	} else if (key == "SHOW_DETAIL") {
 		if (auto v = parse_int<int>(val))
-			showDetail_ = std::clamp(*v, 0, 3);
+			showDetail_.store(std::clamp(*v, 0, 3), std::memory_order_relaxed);
 	} else if (key == "NNUE_FILE") {
 		if (!val.empty()) {
 			config_.nnueFile = std::filesystem::path(std::string(val));
+			explicitClassical_ = is_internal_token(config_.nnueFile);
 			nnueAttemptedForRule_ = false;
-			if (started_ && engine_.rule() != Rule::Renju)
-				ensure_nnue_loaded(/*forceReload=*/true);
+			if (started_ && engine_.rule() != Rule::Renju) {
+				std::string nnueErr;
+				if (!ensure_nnue_loaded(/*forceReload=*/true, nnueErr))
+					emit("ERROR " + nnueErr);
+				if (memoryConfigured_)
+					apply_memory_limit();
+			}
 		}
 	} else if (key == "NNUE_BLACK_FILE") {
 		if (!val.empty()) {
 			config_.nnueBlackFile = std::filesystem::path(std::string(val));
+			if (!is_internal_token(config_.nnueBlackFile))
+				explicitClassical_ = false;
 			nnueAttemptedForRule_ = false;
 			const auto w =
 				!config_.nnueWhiteFile.empty() ? config_.nnueWhiteFile : env_path("MOMOKU_NNUE_WHITE_WEIGHT");
-			if (started_ && engine_.rule() == Rule::Renju && !w.empty())
-				ensure_nnue_loaded(/*forceReload=*/true);
+			if (started_ && engine_.rule() == Rule::Renju && !w.empty()) {
+				std::string nnueErr;
+				if (!ensure_nnue_loaded(/*forceReload=*/true, nnueErr))
+					emit("ERROR " + nnueErr);
+				if (memoryConfigured_)
+					apply_memory_limit();
+			}
 		}
 	} else if (key == "NNUE_WHITE_FILE") {
 		if (!val.empty()) {
 			config_.nnueWhiteFile = std::filesystem::path(std::string(val));
+			if (!is_internal_token(config_.nnueWhiteFile))
+				explicitClassical_ = false;
 			nnueAttemptedForRule_ = false;
 			const auto b =
 				!config_.nnueBlackFile.empty() ? config_.nnueBlackFile : env_path("MOMOKU_NNUE_BLACK_WEIGHT");
-			if (started_ && engine_.rule() == Rule::Renju && !b.empty())
-				ensure_nnue_loaded(/*forceReload=*/true);
+			if (started_ && engine_.rule() == Rule::Renju && !b.empty()) {
+				std::string nnueErr;
+				if (!ensure_nnue_loaded(/*forceReload=*/true, nnueErr))
+					emit("ERROR " + nnueErr);
+				if (memoryConfigured_)
+					apply_memory_limit();
+			}
 		}
 	}
 	// Standard Piskvork/Yixin no-op INFO keys (GAME_TYPE, FOLDER, PONDERING, EVALUATE,
@@ -481,14 +707,23 @@ void PiskvorkSession::handle_info(std::string_view args) {
 }
 
 void PiskvorkSession::handle_show_forbid() const {
+	std::vector<Square> snapshot;
+	bool isStarted = false;
+	int bSize = RULE_BOARD_SIZE;
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		snapshot = moves_;
+		isStarted = started_;
+		bSize = boardSize_;
+	}
 	std::ostringstream out;
 	out << "FORBID ";
-	if (started_ && engine_.rule() == Rule::Renju && (moves_.size() % 2 == 0)) {
-		Position pos(boardSize_, false, Rule::Renju);
-		for (Square m : moves_)
+	if (isStarted && engine_.rule() == Rule::Renju && (snapshot.size() % 2 == 0)) {
+		Position pos(bSize, false, Rule::Renju);
+		for (Square m : snapshot)
 			pos.make_move(m);
-		for (int x = 0; x < boardSize_; ++x) {
-			for (int y = 0; y < boardSize_; ++y) {
+		for (int x = 0; x < bSize; ++x) {
+			for (int y = 0; y < bSize; ++y) {
 				const Square sq(x, y);
 				if (pos[sq] == Empty && pos.isForbidden(sq))
 					out << std::setfill('0') << std::setw(2) << x << std::setw(2) << y;
@@ -532,6 +767,8 @@ void PiskvorkSession::finalize_board() {
 	readingBoard_ = false;
 	const bool doThink = boardThinkOnDone_;
 	boardThinkOnDone_ = false;
+
+	engine_.wait_for_search_finished();
 
 	if (!started_) {
 		pendingBoard_.clear();
@@ -615,21 +852,40 @@ void PiskvorkSession::finalize_board() {
 		}
 	}
 
-	moves_ = std::move(ordered);
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		moves_ = std::move(ordered);
+	}
 	if (doThink)
-		run_search_and_reply();
+		start_search_async();
 }
 
-void PiskvorkSession::run_search_and_reply() {
-	engine_.stop();
+void PiskvorkSession::start_search_async() {
 	engine_.wait_for_search_finished();
-	ensure_nnue_loaded();
+	std::string nnueErr;
+	if (!ensure_nnue_loaded(/*forceReload=*/false, nnueErr)) {
+		emit("ERROR " + nnueErr);
+		return;
+	}
 
-	// Configure time / node / depth budgets cleanly.
-	const bool matchLimited = !timeoutMatchSet_ || timeoutMatchMs_ > 0;
-	const int64_t effectiveTimeLeft =
-		timeLeftSet_ ? timeLeftMs_ : (timeoutMatchSet_ && timeoutMatchMs_ > 0 ? timeoutMatchMs_ : UNLIMITED_TIME_LEFT);
-	const bool hasMatchClock = matchLimited && effectiveTimeLeft < UNLIMITED_TIME_LEFT;
+	int64_t effectiveTimeLeft = UNLIMITED_TIME_LEFT;
+	bool hasMatchClock = false;
+	std::vector<Square> snapshot;
+	int bSize = RULE_BOARD_SIZE;
+	{
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		const bool matchLimited = !timeoutMatchSet_ || timeoutMatchMs_ > 0;
+		effectiveTimeLeft = timeLeftSet_
+								? timeLeftMs_
+								: (timeoutMatchSet_ && timeoutMatchMs_ > 0 ? timeoutMatchMs_ : UNLIMITED_TIME_LEFT);
+		hasMatchClock = matchLimited && effectiveTimeLeft < UNLIMITED_TIME_LEFT;
+		activeSearchHasMatchClock_ = hasMatchClock;
+		activeSearchEffectiveTimeLeft_ = effectiveTimeLeft;
+		activeSearchTimeIncrement_ = std::max<int64_t>(0, timeIncrementMs_);
+		activeSearchStartTime_ = std::chrono::steady_clock::now();
+		snapshot = moves_;
+		bSize = boardSize_;
+	}
 
 	if (hasMatchClock) {
 		const size_t clk = static_cast<size_t>(std::max<int64_t>(1, effectiveTimeLeft));
@@ -667,23 +923,8 @@ void PiskvorkSession::run_search_and_reply() {
 	engine_.set_options("swap1", 0);
 	engine_.set_options("swapable", 0);
 
-	lastBestMove_ = Square::NONE;
-	const auto t0 = std::chrono::steady_clock::now();
-	engine_.go(boardSize_, moves_);
-	engine_.wait_for_search_finished();
-	const int64_t elapsedMs =
-		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-	if (hasMatchClock) {
-		timeLeftMs_ = std::max<int64_t>(0, effectiveTimeLeft - elapsedMs + timeIncrementMs_);
-		timeLeftSet_ = true;
-	}
-
-	if (lastBestMove_ == Square::NONE) {
-		emit("ERROR No legal moves");
-		return;
-	}
-	moves_.push_back(lastBestMove_);
-	emit(lastBestMove_.gomocupMove());
+	suppressBestMove_.store(false, std::memory_order_release);
+	engine_.go(bSize, std::move(snapshot));
 }
 
 bool PiskvorkSession::handle_line(std::string_view rawLine) {
@@ -703,9 +944,14 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 	const std::string_view rest = trim_sv(trimmed.substr(sp));
 
 	if (cmd == "END") {
-		engine_.stop();
-		engine_.wait_for_search_finished();
+		cancel_active_search();
 		return false;
+	}
+	if (cmd == "YXSTOP" || cmd == "STOP") {
+		// Interrupt any running search immediately without blocking the protocol thread;
+		// the search worker will emit its best move via on_bestmove.
+		engine_.stop();
+		return true;
 	}
 	if (cmd == "ABOUT") {
 		emit("name=\"Momoku\", version=\"" MOMOKU_VERSION
@@ -713,8 +959,17 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 		return true;
 	}
 	if (cmd == "START") {
-		auto sz = parse_int<int>(rest);
-		handle_start(sz ? *sz : -1);
+		const auto tokens = split_ws(rest);
+		if (tokens.size() == 1) {
+			auto sz = parse_int<int>(tokens[0]);
+			handle_start(sz ? *sz : -1, sz ? *sz : -1);
+		} else if (tokens.size() == 2) {
+			auto w = parse_int<int>(tokens[0]);
+			auto h = parse_int<int>(tokens[1]);
+			handle_start(w ? *w : -1, h ? *h : -1);
+		} else {
+			handle_start(-1, -1);
+		}
 		return true;
 	}
 	if (cmd == "RECTSTART") {
@@ -723,7 +978,7 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 			auto w = parse_int<int>(rest.substr(0, comma));
 			auto h = parse_int<int>(rest.substr(comma + 1));
 			if (w && h && *w == RULE_BOARD_SIZE && *h == RULE_BOARD_SIZE) {
-				handle_start(*w);
+				handle_start(*w, *h);
 				return true;
 			}
 		}
@@ -747,6 +1002,7 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 		return true;
 	}
 	if (cmd == "BOARD" || cmd == "YXBOARD") {
+		engine_.wait_for_search_finished();
 		readingBoard_ = true;
 		boardThinkOnDone_ = (cmd == "BOARD");
 		boardHadError_ = false;
@@ -758,7 +1014,6 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 		return true;
 	}
 	if (cmd == "YXHASHCLEAR") {
-		engine_.stop();
 		engine_.wait_for_search_finished();
 		engine_.search_clear();
 		emit("MESSAGE Transposition table cleared.");
@@ -769,12 +1024,8 @@ bool PiskvorkSession::handle_line(std::string_view rawLine) {
 		return true;
 	}
 	if (cmd == "YXSHOWFORBID") {
-		handle_show_forbid();
-		return true;
-	}
-	if (cmd == "YXSTOP" || cmd == "STOP") {
-		engine_.stop();
 		engine_.wait_for_search_finished();
+		handle_show_forbid();
 		return true;
 	}
 

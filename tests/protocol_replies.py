@@ -1181,46 +1181,86 @@ def check_database_protocol(engine_path: str) -> None:
 
 def check_piskvork_protocol(engine, weight=None):
     import os
+    import time
 
-    def run_piskvork(args, commands, *, env=None):
+    def clean_env(overrides=None):
         full_env = os.environ.copy()
-        if env:
-            full_env.update(env)
-        # Ensure stray host env vars don't interfere with explicit discovery assertions.
-        if not env or "MOMOKU_NNUE_WEIGHT" not in env:
-            full_env.pop("MOMOKU_NNUE_WEIGHT", None)
-        if not env or "MOMOKU_NNUE_BLACK_WEIGHT" not in env:
-            full_env.pop("MOMOKU_NNUE_BLACK_WEIGHT", None)
-        if not env or "MOMOKU_NNUE_WHITE_WEIGHT" not in env:
-            full_env.pop("MOMOKU_NNUE_WHITE_WEIGHT", None)
-        if not env or "MOMOKU_NNUE_DIR" not in env:
-            full_env.pop("MOMOKU_NNUE_DIR", None)
-        script = "\n".join(commands) + "\n"
-        res = subprocess.run(
-            [engine, *args],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=full_env,
-        )
-        if res.returncode != 0:
-            raise AssertionError(
-                f"piskvork command failed (rc={res.returncode}): args={args!r}\n"
-                f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+        for k in ("MOMOKU_NNUE_WEIGHT", "MOMOKU_NNUE_BLACK_WEIGHT", "MOMOKU_NNUE_WHITE_WEIGHT", "MOMOKU_NNUE_DIR"):
+            full_env.pop(k, None)
+        if overrides:
+            full_env.update(overrides)
+        return full_env
+
+    class PiskvorkClient:
+        def __init__(self, args=(), *, env=None):
+            self.proc = subprocess.Popen(
+                [engine, *args],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=clean_env(env),
             )
-        return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            self.messages = []
 
-    def non_message_lines(lines):
-        return [ln for ln in lines if not ln.startswith("MESSAGE ")]
+        def __enter__(self):
+            return self
 
-    # 1. Auto-detection on first Piskvork command (no --piskvork flag), core commands,
-    #    grouped/alternating BOARD, Standard & Renju rules, YXSHOWFORBID, TAKEBACK, RESTART.
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                if self.proc.poll() is None:
+                    try:
+                        self.send("END")
+                    except OSError:
+                        pass
+                    self.proc.wait(timeout=10)
+            finally:
+                if self.proc.poll() is None:
+                    self.proc.kill()
+
+        def send(self, *commands):
+            for cmd in commands:
+                self.proc.stdin.write(cmd + "\n")
+            self.proc.stdin.flush()
+
+        def recv_reply(self):
+            msgs = []
+            for raw in iter(self.proc.stdout.readline, ""):
+                ln = raw.strip()
+                if not ln:
+                    continue
+                if ln.startswith("MESSAGE "):
+                    msgs.append(ln)
+                    self.messages.append(ln)
+                    continue
+                return ln, msgs
+            raise AssertionError("EOF waiting for Piskvork reply")
+
+        def recv_message_matching(self, predicate):
+            for raw in iter(self.proc.stdout.readline, ""):
+                ln = raw.strip()
+                if not ln:
+                    continue
+                if ln.startswith("MESSAGE "):
+                    self.messages.append(ln)
+                if predicate(ln):
+                    return ln
+            raise AssertionError("EOF waiting for matching Piskvork message")
+
+        def finish(self):
+            self.send("END")
+            rc = self.proc.wait(timeout=10)
+            err = self.proc.stderr.read()
+            if rc != 0:
+                raise AssertionError(f"piskvork exited with rc={rc}, stderr={err!r}")
+
+    # 1. Auto-detection on first Piskvork command (no --piskvork flag), core Gomocup commands,
+    #    START 15 15 (P1-01), grouped/alternating BOARD, Standard & Renju rules, YXSHOWFORBID,
+    #    MAX_MEMORY / HASH_SIZE cap (P1-03), TAKEBACK, RESTART, MAX_NODE -1 (P2-02).
     std_b_moves = [(5, 7), (6, 7), (7, 7), (9, 7), (10, 7), (7, 6), (7, 8), (7, 9)]
     std_w_moves = [(7, 5), (0, 1), (0, 3), (14, 0), (14, 2), (14, 4), (0, 6), (0, 8)]
-    # Grouped BOARD: all field=1 first, then all field=2 (tests interleaving + parity).
     grouped_board_cmds = ["BOARD"] + [f"{x},{y},1" for x, y in std_b_moves] + [f"{x},{y},2" for x, y in std_w_moves] + ["DONE"]
-    # Renju White overline win (6 opponent Black stones, 5 self White stones -> odd ply, engine is White).
     rj_w_black = [(0, 0), (0, 2), (0, 4), (0, 6), (0, 8), (14, 0)]
     rj_w_white = [(5, 7), (6, 7), (7, 7), (9, 7), (10, 7)]
     rj_white_board = ["BOARD"]
@@ -1230,113 +1270,250 @@ def check_piskvork_protocol(engine, weight=None):
             rj_white_board.append(f"{rj_w_white[i][0]},{rj_w_white[i][1]},1")
     rj_white_board.append("DONE")
 
-    lines = run_piskvork(
-        [],
-        [
-            "ABOUT",
-            "START 19",
-            "RECTSTART 15,14",
-            "RECTSTART 15,15",
+    with PiskvorkClient() as cli:
+        cli.send("ABOUT")
+        about, _ = cli.recv_reply()
+        if not about.startswith('name="Momoku", version='):
+            raise AssertionError(f"unexpected ABOUT reply: {about!r}")
+
+        for bad_start in ("START 19", "START 15 19", "RECTSTART 15,14"):
+            cli.send(bad_start)
+            r, _ = cli.recv_reply()
+            if not r.startswith("ERROR "):
+                raise AssertionError(f"{bad_start!r} must fail with ERROR, got {r!r}")
+
+        for good_start in ("START 15 15", "RECTSTART 15,15"):
+            cli.send(good_start)
+            r, _ = cli.recv_reply()
+            if r != "OK":
+                raise AssertionError(f"{good_start!r} must reply OK, got {r!r}")
+
+        # P1-03: MAX_MEMORY 64 MiB reserves NNUE+process headroom and caps later HASH_SIZE requests.
+        cli.send("INFO MAX_MEMORY 67108864", "INFO HASH_SIZE 131072", "YXSHOWHASHUSAGE")
+        hash_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        hash_mb = int(hash_msg.split("Transposition table size:")[1].strip().split()[0])
+        if hash_mb > 26:
+            raise AssertionError(f"MAX_MEMORY 64 MiB must reserve NNUE headroom and cap HASH_SIZE, got {hash_msg!r}")
+
+        # P1-03: 350 MiB budget reserves more headroom under Renju dual-network than Freestyle.
+        cli.send("INFO MAX_MEMORY 367001600", "INFO HASH_SIZE 524288", "YXSHOWHASHUSAGE")
+        fs_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        fs_mb = int(fs_msg.split("Transposition table size:")[1].strip().split()[0])
+        if fs_mb > 312:
+            raise AssertionError(f"350 MiB Freestyle budget exceeded safe TT cap: {fs_msg!r}")
+
+        cli.send(
             "INFO TIMEOUT_TURN 500",
             "INFO TIMEOUT_MATCH 60000",
             "INFO TIME_LEFT 60000",
             "INFO TIME_INCREMENT 500",
-            "INFO MAX_MEMORY 67108864",
-            "INFO HASH_SIZE 32768",
             "INFO THREAD_NUM 1",
             "INFO MAX_DEPTH 4",
             "INFO MAX_NODE 0",
             "INFO SHOW_DETAIL 2",
             "INFO GAME_TYPE 2",
             "BEGIN",
-            "TURN 7,7",
-            "TURN 7,8",
-            "YXHASHCLEAR",
-            "YXSHOWHASHUSAGE",
-            "YXSTOP",
-            "RESTART",
-            "INFO RULE 1",
-            *grouped_board_cmds,
-            "INFO RULE 4",
-            *grouped_board_cmds,
+        )
+        m0, _ = cli.recv_reply()
+        if m0 != "7,7":
+            raise AssertionError(f"expected BEGIN -> 7,7, got {m0!r}")
+
+        cli.send("TURN 7,7")
+        r, _ = cli.recv_reply()
+        if not r.startswith("ERROR "):
+            raise AssertionError(f"expected occupied-square ERROR on TURN 7,7, got {r!r}")
+
+        cli.send("TURN 7,8")
+        m1, msgs1 = cli.recv_reply()
+        parts = m1.split(",")
+        if len(parts) != 2 or not all(p.isdigit() and 0 <= int(p) < 15 for p in parts) or m1 in ("7,7", "7,8"):
+            raise AssertionError(f"invalid TURN reply: {m1!r}")
+        if not any(ln.startswith("MESSAGE depth ") and " pv " in ln for ln in msgs1):
+            raise AssertionError(f"expected Rapfi-style MESSAGE depth/pv line: {msgs1!r}")
+
+        cli.send("YXHASHCLEAR")
+        cli.recv_message_matching(lambda ln: "Transposition table cleared." in ln)
+
+        cli.send("RESTART")
+        r, _ = cli.recv_reply()
+        if r != "OK":
+            raise AssertionError(f"expected RESTART -> OK, got {r!r}")
+
+        cli.send("INFO RULE 1", *grouped_board_cmds)
+        r, _ = cli.recv_reply()
+        if r != "7,10":
+            raise AssertionError(f"Standard grouped BOARD must pick exact-5 7,10 over overline 8,7, got {r!r}")
+
+        cli.send("INFO RULE 4", "YXSHOWHASHUSAGE")
+        rj_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        rj_mb = int(rj_msg.split("Transposition table size:")[1].strip().split()[0])
+        if rj_mb >= fs_mb or rj_mb > 294:
+            raise AssertionError(f"Renju dual-weight 350 MiB budget must reserve more headroom than Freestyle: {rj_msg!r} vs {fs_msg!r}")
+
+        cli.send(*grouped_board_cmds)
+        r, _ = cli.recv_reply()
+        if r != "7,10":
+            raise AssertionError(f"Renju Black grouped BOARD must pick exact-5 7,10 over forbidden 8,7, got {r!r}")
+
+        cli.send(
             "YXBOARD",
             *[f"{x},{y},1" for x, y in std_b_moves],
             *[f"{x},{y},2" for x, y in std_w_moves],
             "DONE",
             "YXSHOWFORBID",
-            "TURN 8,7",
-            *rj_white_board,
-            "BOARD",
-            "7,7,1",
-            "7,8,1",
-            "DONE",
-            "BOARD",
-            "7,7,1",
-            "7,7,2",
-            "DONE",
-            "END",
-        ],
-    )
-    replies = non_message_lines(lines)
-    if not replies[0].startswith('name="Momoku", version='):
-        raise AssertionError(f"unexpected ABOUT reply: {replies[0]!r}")
-    if not replies[1].startswith("ERROR ") or not replies[2].startswith("ERROR ") or replies[3] != "OK":
-        raise AssertionError(f"unexpected START/RECTSTART replies: {replies[:5]!r}")
-    if replies[4] != "7,7":
-        raise AssertionError(f"expected BEGIN -> 7,7, got {replies[4]!r}")
-    if not replies[5].startswith("ERROR "):
-        raise AssertionError(f"expected occupied-square ERROR on TURN 7,7, got {replies[5]!r}")
-    # replies[6] is engine's move after TURN 7,8
-    parts = replies[6].split(",")
-    if len(parts) != 2 or not all(p.isdigit() and 0 <= int(p) < 15 for p in parts) or replies[6] in ("7,7", "7,8"):
-        raise AssertionError(f"invalid TURN reply: {replies[6]!r}")
-    if replies[7] != "OK":
-        raise AssertionError(f"expected RESTART -> OK, got {replies[7]!r}")
-    if replies[8] != "7,10":
-        raise AssertionError(f"Standard grouped BOARD must pick exact-5 7,10 over overline 8,7, got {replies[8]!r}")
-    if replies[9] != "7,10":
-        raise AssertionError(f"Renju Black grouped BOARD must pick exact-5 7,10 over forbidden 8,7, got {replies[9]!r}")
-    if not replies[10].startswith("FORBID ") or "0807" not in replies[10] or not replies[10].endswith("."):
-        raise AssertionError(f"YXSHOWFORBID must report forbidden overline 0807, got {replies[10]!r}")
-    if not replies[11].startswith("ERROR "):
-        raise AssertionError(f"Renju TURN on forbidden square 8,7 must return ERROR, got {replies[11]!r}")
-    if replies[12] != "8,7":
-        raise AssertionError(f"Renju White BOARD must win with 6-in-a-row 8,7, got {replies[12]!r}")
-    if not replies[13].startswith("ERROR ") or not replies[14].startswith("ERROR "):
-        raise AssertionError(f"unbalanced/duplicate BOARD must return ERROR, got {replies[13:15]!r}")
-    if not any(ln.startswith("MESSAGE depth ") and " pv " in ln for ln in lines):
-        raise AssertionError(f"expected Rapfi-style MESSAGE depth/pv line in Piskvork output: {lines!r}")
-    if not any("Transposition table cleared." in ln for ln in lines):
-        raise AssertionError(f"missing YXHASHCLEAR confirmation: {lines!r}")
-
-    # 2. TAKEBACK roundtrip + invalid CLI flag check
-    tb_lines = non_message_lines(
-        run_piskvork(
-            ["--piskvork", "--hash", "16", "--threads", "1"],
-            [
-                "START 15",
-                "INFO MAX_DEPTH 2",
-                "BEGIN",
-                "TAKEBACK 0,0",
-                "TAKEBACK 7,7",
-                "BEGIN",
-                "END",
-            ],
         )
-    )
-    if tb_lines != ["OK", "7,7", "ERROR Takeback square does not match last move", "OK", "7,7"]:
-        raise AssertionError(f"unexpected TAKEBACK sequence: {tb_lines!r}")
+        forbid_line, _ = cli.recv_reply()
+        if not forbid_line.startswith("FORBID ") or "0807" not in forbid_line or not forbid_line.endswith("."):
+            raise AssertionError(f"YXSHOWFORBID must report forbidden overline 0807, got {forbid_line!r}")
 
-    bad_cli = subprocess.run([engine, "--bogus-flag"], capture_output=True, text=True, timeout=15)
-    if bad_cli.returncode == 0 or "unknown option" not in bad_cli.stderr:
-        raise AssertionError(f"expected non-zero exit for unknown CLI flag, got rc={bad_cli.returncode}, err={bad_cli.stderr!r}")
+        cli.send("TURN 8,7")
+        r, _ = cli.recv_reply()
+        if not r.startswith("ERROR "):
+            raise AssertionError(f"Renju TURN on forbidden square 8,7 must return ERROR, got {r!r}")
 
-    # 3. NNUE loading via explicit --nnue flag and MOMOKU_NNUE_DIR auto-discovery (Freestyle + optional Renju).
+        cli.send(*rj_white_board)
+        r, _ = cli.recv_reply()
+        if r != "8,7":
+            raise AssertionError(f"Renju White BOARD must win with 6-in-a-row 8,7, got {r!r}")
+
+        cli.send("BOARD", "7,7,1", "7,8,1", "DONE")
+        r, _ = cli.recv_reply()
+        if not r.startswith("ERROR "):
+            raise AssertionError(f"unbalanced BOARD must return ERROR, got {r!r}")
+
+        cli.send("BOARD", "7,7,1", "7,7,2", "DONE")
+        r, _ = cli.recv_reply()
+        if not r.startswith("ERROR "):
+            raise AssertionError(f"duplicate BOARD must return ERROR, got {r!r}")
+
+        cli.finish()
+
+    # 2. P1-02: Real-time interactive YXSTOP & END interruption during a long search.
+    with PiskvorkClient(["--piskvork", "--hash", "16", "--threads", "1"]) as cli:
+        cli.send("YXSHOWHASHUSAGE")
+        init_hash = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        if "16 MB" not in init_hash:
+            raise AssertionError(f"--hash 16 must construct 16 MB TT directly, got {init_hash!r}")
+
+        cli.send("START 15")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("START 15 failed")
+
+        cli.send("INFO TIMEOUT_TURN 3000", "INFO TIMEOUT_MATCH 0", "INFO MAX_DEPTH 0", "INFO MAX_NODE 0", "TURN 7,7")
+        cli.recv_message_matching(lambda ln: ln.startswith("MESSAGE depth "))
+        t0 = time.monotonic()
+        cli.send("YXSTOP")
+        move_after_stop, _ = cli.recv_reply()
+        stop_elapsed = time.monotonic() - t0
+        if stop_elapsed > 1.2 or "," not in move_after_stop:
+            raise AssertionError(f"YXSTOP failed to interrupt search promptly: move={move_after_stop!r} elapsed={stop_elapsed:.3f}s")
+
+        # Verify subsequent command responds cleanly immediately after YXSTOP.
+        cli.send("ABOUT")
+        about2, _ = cli.recv_reply()
+        if not about2.startswith('name="Momoku"'):
+            raise AssertionError(f"ABOUT after YXSTOP failed: {about2!r}")
+
+        # P2-02: MAX_NODE -1 clears a previous node cap.
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed")
+        cli.send("INFO MAX_NODE 100", "INFO TIMEOUT_TURN 1000", "TURN 7,7")
+        _, capped_msgs = cli.recv_reply()
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed")
+        cli.send("INFO MAX_NODE -1", "INFO MAX_DEPTH 5", "INFO TIMEOUT_TURN 2000", "TURN 7,7")
+        _, uncapped_msgs = cli.recv_reply()
+        if not any(ln.startswith("MESSAGE depth 5-") for ln in uncapped_msgs):
+            raise AssertionError(f"INFO MAX_NODE -1 failed to clear earlier MAX_NODE 100 limit: {uncapped_msgs!r} (capped={capped_msgs!r})")
+
+        # P2-01: RESTART resets consumed match clock instead of inheriting stale 1ms budget.
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed")
+        cli.send("INFO MAX_DEPTH 0", "INFO TIMEOUT_TURN 0", "INFO TIMEOUT_MATCH 200", "INFO TIME_LEFT 5", "TURN 7,7")
+        cli.recv_reply()
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed")
+        cli.send("INFO TIMEOUT_MATCH 60000", "INFO MAX_DEPTH 5", "TURN 7,7")
+        _, fresh_msgs = cli.recv_reply()
+        if not any(ln.startswith("MESSAGE depth 5-") for ln in fresh_msgs):
+            raise AssertionError(f"RESTART inherited stale consumed match clock: {fresh_msgs!r}")
+
+        # Verify END interrupts a long search immediately.
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed")
+        cli.send("INFO MAX_DEPTH 0", "INFO TIMEOUT_MATCH 0", "INFO TIMEOUT_TURN 3000", "TURN 7,7")
+        cli.recv_message_matching(lambda ln: ln.startswith("MESSAGE depth "))
+        t_end = time.monotonic()
+        cli.finish()
+        end_elapsed = time.monotonic() - t_end
+        if end_elapsed > 1.2:
+            raise AssertionError(f"END failed to interrupt active search promptly: elapsed={end_elapsed:.3f}s")
+
+    # 3. TAKEBACK roundtrip + CLI flag validation (including P2-03 partial pair / conflict checks)
+    with PiskvorkClient(["--piskvork", "--hash", "16", "--threads", "1"]) as cli:
+        cli.send("START 15")
+        assert cli.recv_reply()[0] == "OK"
+        cli.send("INFO MAX_DEPTH 2", "BEGIN")
+        assert cli.recv_reply()[0] == "7,7"
+        cli.send("TAKEBACK 0,0")
+        assert cli.recv_reply()[0] == "ERROR Takeback square does not match last move"
+        cli.send("TAKEBACK 7,7")
+        assert cli.recv_reply()[0] == "OK"
+        cli.send("BEGIN")
+        assert cli.recv_reply()[0] == "7,7"
+        cli.finish()
+
+    for bad_args, needle in (
+        (["--bogus-flag"], "unknown option"),
+        (["--piskvork", "--nnue-black", "b.lz4"], "must be specified together"),
+        (["--piskvork", "--nnue", "a.lz4", "--nnue-black", "b.lz4", "--nnue-white", "w.lz4"], "cannot be combined"),
+    ):
+        bad_cli = subprocess.run([engine, *bad_args], capture_output=True, text=True, timeout=15)
+        if bad_cli.returncode == 0 or needle not in bad_cli.stderr:
+            raise AssertionError(f"expected non-zero exit with {needle!r} for {bad_args!r}, got rc={bad_cli.returncode}, err={bad_cli.stderr!r}")
+
+    # 4. P2-03: Explicit missing NNUE fails closed with ERROR (never falls back to dir or classical);
+    #    explicit <internal> disables auto-discovery and reports classical mode accurately;
+    #    incomplete Renju INFO NNUE_BLACK_FILE fails closed on START.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        missing_w = str(Path(tmpdir) / "does-not-exist.lz4")
+        if weight:
+            shutil.copyfile(weight, Path(tmpdir) / "mix9svqfreestyle_bsmix.bin.lz4")
+
+        with PiskvorkClient(["--piskvork", "--nnue", missing_w], env={"MOMOKU_NNUE_DIR": tmpdir}) as cli:
+            cli.send("START 15")
+            r, _ = cli.recv_reply()
+            if not r.startswith("ERROR Failed to load NNUE:"):
+                raise AssertionError(f"explicit missing --nnue must fail START with ERROR, got {r!r}")
+            cli.finish()
+
+        with PiskvorkClient(["--piskvork", "--nnue", "<internal>"], env={"MOMOKU_NNUE_DIR": tmpdir}) as cli:
+            cli.send("START 15")
+            r, msgs = cli.recv_reply()
+            if r != "OK" or any("Loaded Mix9SVQ NNUE" in m for m in msgs) or not any("Using classical evaluation (<internal>)" in m for m in msgs):
+                raise AssertionError(f"--nnue <internal> must report classical mode without loading dir weights: r={r!r} msgs={msgs!r}")
+            cli.finish()
+
+        with PiskvorkClient() as cli:
+            cli.send("INFO RULE 4", f"INFO NNUE_BLACK_FILE {missing_w}", "START 15")
+            r, _ = cli.recv_reply()
+            if not r.startswith("ERROR Incomplete Renju NNUE config:"):
+                raise AssertionError(f"incomplete Renju INFO NNUE_BLACK_FILE must fail START with ERROR, got {r!r}")
+            cli.finish()
+
+    # 5. Real NNUE loading via explicit --nnue flag and MOMOKU_NNUE_DIR auto-discovery (Freestyle + optional Renju).
     if weight:
-        w_lines = run_piskvork(
-            ["--piskvork", "--nnue", weight, "--hash", "32", "--threads", "1"],
-            [
-                "START 15",
+        with PiskvorkClient(["--piskvork", "--nnue", weight, "--hash", "32", "--threads", "1"]) as cli:
+            cli.send("START 15")
+            r, msgs = cli.recv_reply()
+            if r != "OK" or not any("Loaded Mix9SVQ NNUE:" in m for m in msgs):
+                raise AssertionError(f"expected Mix9SVQ load message with --nnue: r={r!r} msgs={msgs!r}")
+            cli.send(
                 "INFO TIMEOUT_MATCH 60000",
                 "INFO TIME_LEFT 60000",
                 "INFO TIME_INCREMENT 500",
@@ -1346,38 +1523,37 @@ def check_piskvork_protocol(engine, weight=None):
                 "8,8,1",
                 "6,7,2",
                 "DONE",
-                "END",
-            ],
-        )
-        if not any("Loaded Mix9SVQ NNUE:" in ln for ln in w_lines):
-            raise AssertionError(f"expected Mix9SVQ load message with --nnue: {w_lines!r}")
-        w_replies = non_message_lines(w_lines)
-        if len(w_replies) != 2 or w_replies[0] != "OK":
-            raise AssertionError(f"unexpected --nnue Piskvork replies: {w_replies!r}")
+            )
+            mv, _ = cli.recv_reply()
+            if "," not in mv:
+                raise AssertionError(f"unexpected --nnue Piskvork move: {mv!r}")
+            cli.finish()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             shutil.copyfile(weight, Path(tmpdir) / "mix9svqfreestyle_bsmix.bin.lz4")
-            auto_lines = run_piskvork(
-                [],
-                ["START 15", "INFO MAX_DEPTH 3", "BEGIN", "END"],
-                env={"MOMOKU_NNUE_DIR": tmpdir},
-            )
-            if not any("Loaded Mix9SVQ NNUE: mix9svqfreestyle_bsmix.bin.lz4" in ln for ln in auto_lines):
-                raise AssertionError(f"Piskvork MOMOKU_NNUE_DIR auto-discovery failed: {auto_lines!r}")
+            with PiskvorkClient([], env={"MOMOKU_NNUE_DIR": tmpdir}) as cli:
+                cli.send("START 15")
+                r, msgs = cli.recv_reply()
+                if r != "OK" or not any("Loaded Mix9SVQ NNUE: mix9svqfreestyle_bsmix.bin.lz4" in m for m in msgs):
+                    raise AssertionError(f"Piskvork MOMOKU_NNUE_DIR auto-discovery failed: r={r!r} msgs={msgs!r}")
+                cli.send("INFO MAX_DEPTH 3", "BEGIN")
+                if cli.recv_reply()[0] != "7,7":
+                    raise AssertionError("auto-discovery BEGIN failed")
+                cli.finish()
 
         w_dir = Path(weight).resolve().parent
         renju_b = w_dir / "mix9svqrenju_bs15_black.bin.lz4"
         renju_w = w_dir / "mix9svqrenju_bs15_white.bin.lz4"
         if renju_b.is_file() and renju_w.is_file():
-            rj_lines = run_piskvork(
-                [],
-                ["INFO RULE 4", "START 15", "INFO MAX_DEPTH 3", "BEGIN", "END"],
-                env={"MOMOKU_NNUE_DIR": str(w_dir)},
-            )
-            if not any("Loaded Mix9SVQ NNUE (renju):" in ln for ln in rj_lines):
-                raise AssertionError(f"Piskvork Renju auto-discovery failed: {rj_lines!r}")
-            if non_message_lines(rj_lines) != ["OK", "7,7"]:
-                raise AssertionError(f"unexpected Renju Piskvork replies: {rj_lines!r}")
+            with PiskvorkClient([], env={"MOMOKU_NNUE_DIR": str(w_dir)}) as cli:
+                cli.send("INFO RULE 4", "START 15")
+                r, msgs = cli.recv_reply()
+                if r != "OK" or not any("Loaded Mix9SVQ NNUE (renju):" in m for m in msgs):
+                    raise AssertionError(f"Piskvork Renju auto-discovery failed: r={r!r} msgs={msgs!r}")
+                cli.send("INFO MAX_DEPTH 3", "BEGIN")
+                if cli.recv_reply()[0] != "7,7":
+                    raise AssertionError("Renju Piskvork BEGIN failed")
+                cli.finish()
 
 
 if __name__ == "__main__":
