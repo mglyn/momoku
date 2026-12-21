@@ -1488,6 +1488,19 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "Custom PolicyLmrUselessDefend bonus must be returned");
 	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 0) == 0,
 		  "PolicyLmrUselessDefend=0 must disable useless-defend bonus");
+	// Continuous 1/8-ply PV TT-lag IIR reduction.
+	check(compute_pv_tt_lag_reduction(true, true, 12.0f, true, Square(7, 7), 4.0f) == 0.0f,
+		  "PV TT-lag IIR must not apply at root");
+	check(compute_pv_tt_lag_reduction(false, false, 12.0f, true, Square(7, 7), 4.0f) == 0.0f,
+		  "PV TT-lag IIR must not apply on NonPV nodes");
+	check(compute_pv_tt_lag_reduction(false, true, 12.0f, false, Square(7, 7), 4.0f) == 0.0f,
+		  "PV TT-lag IIR must require a TT hit");
+	check(compute_pv_tt_lag_reduction(false, true, 12.0f, true, Square(7, 7), 12.0f) == 0.0f,
+		  "PV TT-lag IIR must be zero when TT depth is current");
+	check(compute_pv_tt_lag_reduction(false, true, 6.0f, true, Square(7, 7), 4.0f) == 0.5f,
+		  "PV TT-lag IIR lag=2 half-plies must quantize to 0.5 half-ply (1/4 ply)");
+	check(compute_pv_tt_lag_reduction(false, true, 60.0f, true, Square(7, 7), 4.0f) == 7.25f,
+		  "PV TT-lag IIR must cap at 7.25 half-plies");
 	check(compute_lmr_research_depth(10, 120, 40, 100, 2) == 10,
 		  "Raising LmrDeeperBase must suppress deeper LMR re-search");
 	check(compute_lmr_research_depth(10, 120, 40, 20, 2) == 12,

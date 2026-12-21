@@ -116,6 +116,19 @@ SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAnd
 	return Square::distance(lastOppMove, move) > 4 ? static_cast<SearchDepth>(bonus) : 0.0f;
 }
 
+SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth depth, bool ttHit, Square ttMove,
+										SearchDepth ttDepth) {
+	if (rootNode || !pvNode || depth <= 2.0f || !ttHit || ttMove == Square::NONE)
+		return 0.0f;
+	const float lag = depth - std::max<SearchDepth>(0.0f, ttDepth);
+	if (lag <= 0.0f)
+		return 0.0f;
+	// Rapfi IIR_REDUCTION_TT (~0.19) capped at 3.6 plies (7.25 half-plies), quantized to exact
+	// 0.25 half-ply (1/8 full ply) dyadic steps for lossless 10-bit TT round-trip.
+	const float rawHalfPlies = std::min(7.25f, lag * 0.19f);
+	return static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0f + 0.5f)) * 0.25f;
+}
+
 SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
 									 bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
 	if (!useNnue || rootNode || opT5 || !isTtMove || ply >= rootDepth * 2 || !isThreat || moveThreat < T4 ||
@@ -1274,6 +1287,14 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		depth -= static_cast<SearchDepth>(params.iirReduction);
 		if (depth < 0.5f)
 			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
+	} else if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db)) {
+		const SearchDepth ttLagRed =
+			compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move, ttData.depth);
+		if (ttLagRed > 0.0f) {
+			depth -= ttLagRed;
+			if (depth < 0.5f)
+				return qsearch(PV, pos, ss, alpha, beta);
+		}
 	}
 
 moves_loop:

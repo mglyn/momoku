@@ -308,6 +308,9 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, S
 SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
 									 Square lastOppMove, Square move, Depth bonus = 2);
 
+SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth depth, bool ttHit, Square ttMove,
+										SearchDepth ttDepth);
+
 SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase = 45,
 									   int deeperSlope = 2);
 
