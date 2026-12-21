@@ -30,10 +30,10 @@ quit
 - 启用 `setoption name MultiPV value N` 时，搜索输出的每条 `info depth ...` 行均携带 `multipv <1..N>` 字段。
 
 - `tuneparams` 以 JSON 输出 [src/search_params.h](../src/search_params.h) 中全部 40 项可调参数（含 `default`/`min`/`max`/`step`/`category`），涵盖：
-  - **NNUE 控制**（`nnue`）：`NNUEValueScale`、`NNUEPruning`、`NNUERazorScale`、`NNUEFutilityScale`、`NNUEMoveCountScale`；
+  - **NNUE 控制**（`nnue`）：`NNUEValueScale`；
   - **剪枝与 LMR**（`pruning`）：`Razor*`、`Futility*`、`IIR*`、`LMP*`、`TrivialPruneDepth`、`Dispersed*`、`QSearchQuietLimit`、`PolicyLmrBias`、`PolicyLmrScale`、`PolicyLmrMax`；
   - **Aspiration 窗口**（`aspiration`）：`AspirationMinDepth`、`AspirationDeltaBase`、`AspirationDeltaDiv`；
-  - **选点与排序权重**（`ordering`）：`PolicySelfWeight`、`PolicyOppWeight`、`History*`、`CounterMoveBonus`、`NNUEPolicyWeight`、`NNUEPolicyMinDepth`，以及 3876 维外部 `EvalFile` / `PolicyFile`；
+  - **选点与排序权重**（`ordering`）：`PolicySelfWeight`、`PolicyOppWeight`、`History*`、`CounterMoveBonus`、`NNUEPolicyWeight`，以及 3876 维外部 `EvalFile` / `PolicyFile`；
   - **棋钟时间管理**（`time`）：`MoveOverhead`、`TimeMovesToGo`、`TimeOptimumPct`、`TimeMaximumPct`、`TimeIterStopPct`（配合 `go btime/wtime/binc/winc` 生效）。
 - 启用 Swap1 开局时，先发 `setoption name Swap1 value true`，再发 `position startpos` 和 `go depth 1`。空盘上引擎返回 `bestmove 7,1`。
 - 轮到第二手时，先传入实际首着（例如 `position startpos moves 7,1`），再发 `go depth 12 swapable`。这允许引擎在本次搜索中选择交换，并以 `bestmove swap` 表示交换。

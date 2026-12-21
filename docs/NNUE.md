@@ -91,10 +91,7 @@ NNUE 与搜索树的交互由 [src/search_params.h](../src/search_params.h) 统�
 | 参数 | 作用说明 |
 |---|---|
 | `NNUEValueScale` | NNUE Value Head 输出分值缩放比例（相对剪枝阈值与 Aspiration 窗口） |
-| `NNUEPruning` | `0` 默认 / `1` 保守放宽 / `2` 关闭 NNUE 下前向剪枝 |
-| `NNUERazorScale` / `NNUEFutilityScale` / `NNUEMoveCountScale` | NNUE 启用时的 Razoring、Futility 与 LMP 缩放系数 |
-| `NNUEPolicyWeight` | NNUE Policy Head 在 `MovePicker` 中的排序权重（当前默认 `50`，同时驱动 Policy-LMR） |
-| `NNUEPolicyMinDepth` | 触发 NNUE Policy Head 的最低剩余深度（当前默认 `1` 全深度启用；实测提高至 `3` 会因浅层 LMP 失准损失 `-30.6 Elo`） |
+| `NNUEPolicyWeight` | NNUE Policy Head 在 `MovePicker` 中的排序权重（全主搜索深度启用，同时驱动 Policy-LMR 与浅层策略裁剪） |
 
 搜索层调参原则与 SPSA 流程见 [调优指南](TUNING_GUIDE.md)。
 

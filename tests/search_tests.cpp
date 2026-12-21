@@ -1300,7 +1300,7 @@ void test_search_params_metadata_and_rule_isolation() {
 		++groupCounts[desc.tuneGroup];
 		++scopeCounts[desc.tuneScope];
 	});
-	check(total == 68, "TUNE_PARAM_DESCS must contain all 68 UCI search parameters");
+	check(total == 63, "TUNE_PARAM_DESCS must contain all 63 UCI search parameters");
 	check(groupCounts["policy_lmr"] == 13, "policy_lmr group must hold 13 coupled Policy-LMR/PolicyPrune params");
 	check(groupCounts["forward_pruning"] == 10,
 		  "forward_pruning group must hold 10 continuous forward-pruning/LMR-research params");
@@ -1311,19 +1311,20 @@ void test_search_params_metadata_and_rule_isolation() {
 	check(groupCounts["discrete"] == 7, "discrete group must hold 7 small-step pruning thresholds");
 	check(groupCounts["scale"] == 1, "scale group must hold NNUEValueScale");
 	check(groupCounts["classical"] == 2, "classical group must hold PolicySelfWeight and PolicyOppWeight");
-	check(groupCounts["fixed"] == 6, "fixed group must hold 6 non-tunable control/collinear/OS params");
-	check(scopeCounts["fixed"] == 6 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 10 &&
+	check(groupCounts["fixed"] == 1, "fixed group must hold MoveOverhead");
+	check(scopeCounts["fixed"] == 1 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 10 &&
 			  scopeCounts["nnue"] == 15 && scopeCounts["shared"] == 35,
-		  "tuneScope breakdown must be 6 fixed + 2 classical + 10 clock + 15 nnue + 35 shared");
+		  "tuneScope breakdown must be 1 fixed + 2 classical + 10 clock + 15 nnue + 35 shared");
 
 	const auto* overhead = findTuneParam("MoveOverhead");
-	const auto* nnuePrune = findTuneParam("NNUEPruning");
 	const auto* selfW = findTuneParam("PolicySelfWeight");
 	const auto* timeMoves = findTuneParam("TimeMovesToGo");
 	const auto* pruneSlope = findTuneParam("PolicyPruneSlope");
 	check(overhead != nullptr && std::string_view(overhead->tuneScope) == "fixed", "MoveOverhead must be tagged fixed");
-	check(nnuePrune != nullptr && std::string_view(nnuePrune->tuneScope) == "fixed",
-		  "NNUEPruning must be tagged fixed");
+	for (const char* removed :
+		 {"NNUEPruning", "NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale", "NNUEPolicyMinDepth"}) {
+		check(findTuneParam(removed) == nullptr, std::string("Removed legacy param must stay absent: ") + removed);
+	}
 	check(selfW != nullptr && std::string_view(selfW->tuneScope) == "classical",
 		  "PolicySelfWeight must be tagged classical");
 	check(timeMoves != nullptr && std::string_view(timeMoves->tuneGroup) == "time" &&
@@ -1393,9 +1394,9 @@ void test_search_params_metadata_and_rule_isolation() {
 		const SearchDepth rHi = compute_lmr_reduction(5.0f, 8, 0.0f, true, 64, false, false, true, false, def);
 		check(rLo < rMid && rMid < rHi, "Continuous float depth LMR must interpolate strictly between half-plies");
 
-		const int rfpLo = compute_rfp_margin(6.0f, false, false, 0, 100, def);
-		const int rfpMid = compute_rfp_margin(6.5f, false, false, 0, 100, def);
-		const int rfpHi = compute_rfp_margin(7.0f, false, false, 0, 100, def);
+		const int rfpLo = compute_rfp_margin(6.0f, false, false, def);
+		const int rfpMid = compute_rfp_margin(6.5f, false, false, def);
+		const int rfpHi = compute_rfp_margin(7.0f, false, false, def);
 		check(rfpLo < rfpMid && rfpMid < rfpHi, "Continuous float depth RFP margin must interpolate smoothly");
 
 		// Conservative TT cutoff & 10-bit uniform 1/8-ply TT round-trip (flagsMove 13 bits untouched):
@@ -2055,10 +2056,10 @@ void test_swap1_opening_and_decision(SearchHarness& harness, bool expectNnueSwap
 
 void test_rfp_margin_contracts() {
 	const SearchParams params{};
-	const int mNotImpNoTt = compute_rfp_margin(6, false, false, 0, 100, params);
-	const int mImpNoTt = compute_rfp_margin(6, true, false, 0, 100, params);
-	const int mImpWithTt = compute_rfp_margin(6, true, true, 0, 100, params);
-	const int mDeep = compute_rfp_margin(10, false, false, 0, 100, params);
+	const int mNotImpNoTt = compute_rfp_margin(6, false, false, params);
+	const int mImpNoTt = compute_rfp_margin(6, true, false, params);
+	const int mImpWithTt = compute_rfp_margin(6, true, true, params);
+	const int mDeep = compute_rfp_margin(10, false, false, params);
 	check(mImpNoTt < mNotImpNoTt, "improving positions must have a tighter RFP margin");
 	check(mImpWithTt > mImpNoTt, "present TT move must add a safety buffer to RFP margin");
 	check(mDeep > mNotImpNoTt, "RFP margin must grow monotonically with depth");
@@ -2066,10 +2067,9 @@ void test_rfp_margin_contracts() {
 	SearchParams steeper = params;
 	steeper.futilitySlope += 10;
 	steeper.futilityTtSlope += 12;
-	check(compute_rfp_margin(6, false, false, 0, 100, steeper) > mNotImpNoTt,
+	check(compute_rfp_margin(6, false, false, steeper) > mNotImpNoTt,
 		  "FutilitySlope must control non-TT RFP margin slope");
-	check(compute_rfp_margin(6, true, true, 0, 100, steeper) > mImpWithTt,
-		  "FutilityTtSlope must control TT RFP margin slope");
+	check(compute_rfp_margin(6, true, true, steeper) > mImpWithTt, "FutilityTtSlope must control TT RFP margin slope");
 }
 
 void test_lmr_research_depth_contracts() {
@@ -2678,7 +2678,6 @@ void test_border_opening_candidates_without_swap1(SearchHarness& harness, bool n
 	if (nnueLoaded) {
 		const SearchParams defaults{};
 		harness.configure("NNUEPolicyWeight", static_cast<size_t>(defaults.nnuePolicyWeight));
-		harness.configure("NNUEPolicyMinDepth", static_cast<size_t>(defaults.nnuePolicyMinDepth));
 		harness.configure("NNUEValueScale", static_cast<size_t>(defaults.nnueValueScale));
 		harness.configure("swap1", 0);
 		harness.configure("swapable", 0);
@@ -3861,38 +3860,36 @@ int main(int argc, char** argv) {
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
 				check(matches_nnue_isa(argv[2], Nnue::isa()), "NNUE kernel does not match configured ISA");
-			for (size_t profile : {size_t(0), size_t(1), size_t(2)}) {
-				harness.configure("NNUEPruning", profile);
-				for (size_t scale : {size_t(100), size_t(192)}) {
-					harness.configure("NNUEValueScale", scale);
-					std::cout << "NNUE profile=" << profile << " scale=" << scale << std::endl;
-					test_strict_node_budget(harness);
-					test_t5_priority_matrix(harness);
-					test_forced_threat_classes(harness);
-				}
+			for (size_t scale : {size_t(100), size_t(192)}) {
+				harness.configure("NNUEValueScale", scale);
+				std::cout << "NNUE scale=" << scale << std::endl;
+				test_strict_node_budget(harness);
+				test_t5_priority_matrix(harness);
+				test_forced_threat_classes(harness);
 			}
-			harness.configure("NNUEPruning", 0);
 			harness.configure("NNUEValueScale", 100);
-			for (const char* parameter : {"NNUERazorScale", "NNUEFutilityScale", "NNUEMoveCountScale"}) {
-				for (size_t value : {size_t(50), size_t(125), size_t(250)}) {
-					harness.configure(parameter, value);
-					test_strict_node_budget(harness);
-					test_t5_priority_matrix(harness);
-					test_forced_threat_classes(harness);
-				}
-				harness.configure(parameter, 100);
+			// Verify pruning boundary toggles (disabled Razoring/RFP and wide LMP) under NNUE.
+			{
+				const SearchParams defaults{};
+				harness.configure("RazorMaxDepth", 0);
+				harness.configure("FutilityMaxDepth", 0);
+				harness.configure("LMPDepthCoeff", 60);
+				test_strict_node_budget(harness);
+				test_t5_priority_matrix(harness);
+				test_forced_threat_classes(harness);
+				harness.configure("RazorMaxDepth", static_cast<size_t>(defaults.razorMaxDepth));
+				harness.configure("FutilityMaxDepth", static_cast<size_t>(defaults.futilityMaxDepth));
+				harness.configure("LMPDepthCoeff", static_cast<size_t>(defaults.lmpDepthCoeff));
 			}
 			// Verify optional NNUE policy move ordering integration and Policy LMR ablation switch.
 			harness.configure("NNUEPolicyWeight", 64);
-			harness.configure("NNUEPolicyMinDepth", 2);
 			test_strict_node_budget(harness);
 			test_forced_threat_classes(harness);
 			harness.configure("PolicyLmrMax", 0);
 			test_strict_node_budget(harness);
 			test_forced_threat_classes(harness);
-			harness.configure("PolicyLmrMax", 479);
+			harness.configure("PolicyLmrMax", 500);
 			harness.configure("NNUEPolicyWeight", 0);
-			harness.configure("NNUEPolicyMinDepth", 4);
 			// Verify multithreaded NNUE evaluator isolation and Swap1 NNUE swap decisions.
 			test_multithread_search_smoke(harness);
 			run_test("swap1_opening_and_decision_nnue", [&] { test_swap1_opening_and_decision(harness, true); });

@@ -338,9 +338,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 }
 
 bool MovePicker::shouldUseNnuePolicy() const {
-	if (!params || params->nnuePolicyWeight <= 0 ||
-		searchDepth < static_cast<SearchDepth>(params->nnuePolicyMinDepth) - 0.5f || !Nnue::enabled() ||
-		pos.cntMove() == 0)
+	if (!params || params->nnuePolicyWeight <= 0 || searchDepth < 0.5f || !Nnue::enabled() || pos.cntMove() == 0)
 		return false;
 	const Piece us = pos.side_to_move(), op = ~us;
 	const StateInfo& st = pos.st();

@@ -16,12 +16,8 @@
 // Flat POD snapshot of all UCI-exposed search, pruning, ordering, and clock parameters.
 // Copied onto each Worker at search start so hot search paths never touch std::map.
 struct SearchParams {
-	// NNUE evaluation & pruning controls
+	// NNUE evaluation scale
 	int nnueValueScale = 100;
-	int nnuePruning = 0;
-	int nnueRazorScale = 100;
-	int nnueFutilityScale = 100;
-	int nnueMoveCountScale = 100;
 
 	// Forward-pruning thresholds
 	int razorMaxDepth = 14;
@@ -55,7 +51,6 @@ struct SearchParams {
 	int historyBonusLin = 73;
 	int historyBonusBias = 107;
 	int nnuePolicyWeight = 52;
-	int nnuePolicyMinDepth = 1;
 	int policyLmrBias = 486;
 	int policyLmrScale = 252;
 	int policyLmrMax = 500;
@@ -117,7 +112,7 @@ struct SearchParams {
 //     - "scale"           (1):  NNUE value scale
 //     - "discrete"        (7):  Small-step (step=1) discrete thresholds (prefer direct SPRT/grid)
 //     - "classical"       (2):  Classical-only policy weights (inactive under NNUE)
-//     - "fixed"           (6):  Mode switches, collinear multipliers, safety/OS margins (never SPSA)
+//     - "fixed"           (1):  Non-tunable safety/OS margins (MoveOverhead; never SPSA)
 //   tuneScope: runtime & SPSA eligibility:
 //     - "shared":    active in both NNUE and classical search (any search budget mode)
 //     - "nnue":      active only when NNUE is enabled
@@ -137,13 +132,9 @@ struct TuneParamDesc {
 	const char* tuneScope;
 };
 
-inline constexpr std::array<TuneParamDesc, 68> TUNE_PARAM_DESCS{{
-	// Scale & fixed NNUE controls
+inline constexpr std::array<TuneParamDesc, 63> TUNE_PARAM_DESCS{{
+	// NNUE evaluation scale
 	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue", "scale", "nnue"},
-	{"NNUEPruning", 0, 0, 2, 1, &SearchParams::nnuePruning, "nnue", "fixed", "fixed"},
-	{"NNUERazorScale", 100, 25, 300, 10, &SearchParams::nnueRazorScale, "nnue", "fixed", "fixed"},
-	{"NNUEFutilityScale", 100, 25, 300, 10, &SearchParams::nnueFutilityScale, "nnue", "fixed", "fixed"},
-	{"NNUEMoveCountScale", 100, 25, 300, 10, &SearchParams::nnueMoveCountScale, "nnue", "fixed", "fixed"},
 
 	// Forward-pruning continuous cluster
 	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning", "forward_pruning", "shared"},
@@ -196,7 +187,6 @@ inline constexpr std::array<TuneParamDesc, 68> TUNE_PARAM_DESCS{{
 	{"HistoryHighFailMargin", 100, 0, 400, 20, &SearchParams::historyHighFailMargin, "ordering", "ordering", "shared"},
 	{"HistoryMalusPct", 100, 25, 200, 10, &SearchParams::historyMalusPct, "ordering", "ordering", "shared"},
 	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering", "ordering", "nnue"},
-	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering", "fixed", "fixed"},
 
 	// Policy-LMR & shallow NNUE policy pruning cluster
 	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning", "policy_lmr", "nnue"},
