@@ -97,6 +97,7 @@ WORKER_CAPABILITIES = (
     "pinned_reference_nps",
     "async_spsa",
     "win_adjudication",
+    "pause_resume",
 )
 
 
@@ -4290,10 +4291,11 @@ class ClusterStore:
 
             if policy == "elastic":
                 elastic_abandoned = 0
+                elastic_stop_ts: float | None = None
                 if self.heartbeat_reclaim_s > 0.0:
                     dead_in_flight = self.conn.execute(
                         """
-                        SELECT t.task_idx, t.lease_worker, t.lease_epoch
+                        SELECT t.task_idx, t.lease_worker, t.lease_epoch, t.lease_expires_at, w.last_seen
                         FROM tasks t
                         LEFT JOIN workers w ON w.worker_id = t.lease_worker
                         WHERE t.job_id=? AND t.state='leased'
@@ -4307,12 +4309,20 @@ class ClusterStore:
                     ).fetchall()
                 else:
                     dead_in_flight = self.conn.execute(
-                        "SELECT task_idx, lease_worker, lease_epoch FROM tasks "
+                        "SELECT task_idx, lease_worker, lease_epoch, lease_expires_at, NULL AS last_seen FROM tasks "
                         "WHERE job_id=? AND state='leased' AND lease_expires_at < ? "
                         "ORDER BY task_idx ASC",
                         (jid, now),
                     ).fetchall()
                 if dead_in_flight:
+                    for r in dead_in_flight:
+                        cand_ends: list[float] = []
+                        if r["lease_expires_at"] is not None:
+                            cand_ends.append(float(r["lease_expires_at"]))
+                        if self.heartbeat_reclaim_s > 0.0 and r["last_seen"] is not None:
+                            cand_ends.append(float(r["last_seen"]) + self.heartbeat_reclaim_s)
+                        eff_end = min(now, min(cand_ends)) if cand_ends else now
+                        elastic_stop_ts = eff_end if elastic_stop_ts is None else max(elastic_stop_ts, eff_end)
                     self.conn.executemany(
                         "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
                         "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_epoch=?",
@@ -4332,6 +4342,8 @@ class ClusterStore:
                         "WHERE job_id=? AND state='expired'",
                         (jid,),
                     ).fetchall()
+                    if exp_to_abandon and elastic_stop_ts is None:
+                        elastic_stop_ts = min(now, draining_since + elastic_grace)
                 elif self.heartbeat_reclaim_s > 0.0:
                     exp_to_abandon = self.conn.execute(
                         """
@@ -4359,18 +4371,20 @@ class ClusterStore:
                         "UPDATE jobs SET summary_json=? WHERE job_id=?",
                         (json.dumps(sm), jid),
                     )
-                    self._tick_job_active_time_locked(jid, now)
+                    self._tick_job_active_time_locked(jid, now, stop_at=elastic_stop_ts)
                 self._finalize_draining_if_ready_locked(jid, now)
                 continue
 
             expired_rows = self.conn.execute(
-                "SELECT task_idx, lease_worker, lease_epoch FROM tasks "
+                "SELECT task_idx, lease_worker, lease_epoch, lease_expires_at FROM tasks "
                 "WHERE job_id=? AND state='leased' AND lease_expires_at < ? "
                 "ORDER BY task_idx ASC",
                 (jid, now),
             ).fetchall()
             if expired_rows:
-                self._tick_job_active_time_locked(jid, now, force_stop=True)
+                exp_ends = [float(r["lease_expires_at"]) for r in expired_rows if r["lease_expires_at"] is not None]
+                strict_stop_ts = min(now, max(exp_ends)) if exp_ends else now
+                self._tick_job_active_time_locked(jid, now, force_stop=True, stop_at=strict_stop_ts)
                 self.conn.executemany(
                     "UPDATE task_leases SET state='expired' "
                     "WHERE job_id=? AND task_idx=? AND lease_epoch=? AND state='open'",
@@ -4398,7 +4412,9 @@ class ClusterStore:
                     (jid,),
                 ).fetchall()
                 if unrec_rows:
-                    self._tick_job_active_time_locked(jid, now, force_stop=True)
+                    self._tick_job_active_time_locked(
+                        jid, now, force_stop=True, stop_at=min(now, draining_since + lease_ttl)
+                    )
                     desc = ", ".join(f"{r['task_idx']}:e{r['lease_epoch']}({r['worker_id']})" for r in unrec_rows[:8])
                     reason = f"unreconciled expired lease(s) timed out during draining: [{desc}]"
                     self.conn.execute(
@@ -4533,7 +4549,7 @@ class ClusterStore:
         with self._tx():
             self._reclaim_expired_locked(now)
             w_guard = self.conn.execute(
-                "SELECT contributor, trust_level, consec_faults FROM workers WHERE worker_id=?",
+                "SELECT contributor, trust_level, consec_faults, capabilities_json FROM workers WHERE worker_id=?",
                 (worker_id,),
             ).fetchone()
             if auth_contributor and w_guard is not None:
@@ -4542,6 +4558,11 @@ class ClusterStore:
                     raise PermissionError(
                         f"worker_id {worker_id!r} is bound to contributor {prev_c!r}, not {auth_contributor!r}"
                     )
+            if w_guard is not None and worker_capabilities is not None and w_guard["capabilities_json"] is None:
+                self.conn.execute(
+                    "UPDATE workers SET capabilities_json=? WHERE worker_id=?",
+                    (json.dumps(sorted({str(c) for c in worker_capabilities if c})), worker_id),
+                )
             lease_trust = normalize_trust_level(
                 auth_trust_level or (w_guard["trust_level"] if w_guard is not None else None),
                 default="trusted",
@@ -4707,6 +4728,24 @@ class ClusterStore:
         *,
         auth_contributor: str | None = None,
     ) -> int:
+        res = self.release_tasks_ex(
+            worker_id=worker_id,
+            job_id=job_id,
+            task_indices=task_indices,
+            auth_contributor=auth_contributor,
+            only_if_paused=False,
+        )
+        return int(res["released"])
+
+    def release_tasks_ex(
+        self,
+        worker_id: str,
+        job_id: str | None = None,
+        task_indices: list[Any] | None = None,
+        *,
+        auth_contributor: str | None = None,
+        only_if_paused: bool = False,
+    ) -> dict[str, Any]:
         now = utc_now()
         with self._tx():
             if auth_contributor:
@@ -4719,6 +4758,18 @@ class ClusterStore:
                         raise PermissionError(
                             f"worker_id {worker_id!r} is bound to contributor {prev_c!r}, not {auth_contributor!r}"
                         )
+            if only_if_paused:
+                if not job_id:
+                    raise ValueError("only_if_paused requires an explicit job_id")
+                jchk = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                cur_st = str(jchk["status"]) if jchk else "CANCELLED"
+                if cur_st in ("draining", "running", "queued"):
+                    # Atomic race guard (P1-02): another worker crossed the SPRT bound into draining
+                    # (or admin resumed the job) before this pause-release arrived. Keep leases intact
+                    # so this worker verifies them cleanly instead of failing strict draining!
+                    return {"released": 0, "keep_tasks": True, "job_status": cur_st}
+                if cur_st != "paused":
+                    return {"released": 0, "keep_tasks": False, "job_status": cur_st}
             affected_draining_strict: set[str] = set()
             affected_draining_elastic: dict[str, int] = {}
             touched_jobs: set[str] = set()
@@ -4826,8 +4877,12 @@ class ClusterStore:
                     self._tick_job_active_time_locked(jid, now)
             if affected_draining_strict:
                 self._update_fleet_idle_locked(now)
+            final_job_st: str | None = None
+            if job_id:
+                jr_end = self.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                final_job_st = str(jr_end["status"]) if jr_end else None
         self._flush_notifications()
-        return count
+        return {"released": count, "keep_tasks": False, "job_status": final_job_st}
 
     def pause_job(self, job_id: str) -> dict[str, Any]:
         now = utc_now()
@@ -4979,7 +5034,9 @@ class ClusterStore:
 
             cfg = json.loads(job["config_json"])
             wrow = self.conn.execute(
-                "SELECT platform, arch, contributor, trust_level FROM workers WHERE worker_id=?", (worker_id,)
+                "SELECT platform, arch, contributor, trust_level, consec_faults, capabilities_json "
+                "FROM workers WHERE worker_id=?",
+                (worker_id,),
             ).fetchone()
             if auth_contributor and wrow is not None:
                 prev_c = str(wrow["contributor"] or "").strip()
@@ -4987,6 +5044,17 @@ class ClusterStore:
                     raise PermissionError(
                         f"worker_id {worker_id!r} is bound to contributor {prev_c!r}, not {auth_contributor!r}"
                     )
+            worker_supports_pause = True
+            if wrow is not None:
+                caps_raw = wrow["capabilities_json"]
+                if caps_raw is None:
+                    worker_supports_pause = False
+                else:
+                    try:
+                        w_caps_list = json.loads(caps_raw)
+                        worker_supports_pause = isinstance(w_caps_list, list) and "pause_resume" in w_caps_list
+                    except Exception:
+                        worker_supports_pause = False
             registered_platform = f"{wrow['platform']}/{wrow['arch']}" if wrow else None
             fallback_trust = normalize_trust_level(
                 auth_trust_level or (wrow["trust_level"] if wrow else None),
@@ -5012,9 +5080,10 @@ class ClusterStore:
             rejected = 0
             fault_msg: str | None = None
             community_faults_inc = 0
-            non_fault_raw: list[Any] = []
+            consec_events: list[tuple[int, str]] = []
+            non_fault_raw: list[tuple[int, Any]] = []
 
-            for raw_res in results:
+            for orig_idx, raw_res in enumerate(results):
                 has_valid_fault = (
                     isinstance(raw_res, dict)
                     and is_exact_int(raw_res.get("task_idx"))
@@ -5028,7 +5097,7 @@ class ClusterStore:
                     )
                 )
                 if not has_valid_fault:
-                    non_fault_raw.append(raw_res)
+                    non_fault_raw.append((orig_idx, raw_res))
                     continue
 
                 res = raw_res
@@ -5105,6 +5174,7 @@ class ClusterStore:
                             (job_id, tidx, worker_id, epoch),
                         )
                     community_faults_inc += 1
+                    consec_events.append((orig_idx, "comm_fault"))
                     accepted += 1
                     continue
 
@@ -5133,8 +5203,8 @@ class ClusterStore:
 
             if community_faults_inc > 0:
                 self.conn.execute(
-                    "UPDATE workers SET fault_count = fault_count + ?, consec_faults = consec_faults + ?, last_seen=? WHERE worker_id=?",
-                    (community_faults_inc, community_faults_inc, now, worker_id),
+                    "UPDATE workers SET fault_count = fault_count + ?, last_seen=? WHERE worker_id=?",
+                    (community_faults_inc, now, worker_id),
                 )
                 cur_sm = json.loads(job["summary_json"])
                 cur_sm["community_faults"] = int(cur_sm.get("community_faults", 0)) + community_faults_inc
@@ -5195,9 +5265,9 @@ class ClusterStore:
 
             # No verified fault/forfeit invalidated the job: strictly validate all remaining records atomically.
             if job["kind"] == "spsa":
-                non_fault_items = [validate_spsa_result_record(r) for r in non_fault_raw]
+                non_fault_items = [(oi, validate_spsa_result_record(r)) for oi, r in non_fault_raw]
             else:
-                non_fault_items = [validate_task_result_record(r) for r in non_fault_raw]
+                non_fault_items = [(oi, validate_task_result_record(r)) for oi, r in non_fault_raw]
 
             # PASS 2 — Non-fault results: verify ALL engine, pinned NNUE, rule, and task identities BEFORE writes!
             def verify_non_fault_identities(res: dict[str, Any], tidx: int, trow: sqlite3.Row) -> None:
@@ -5358,10 +5428,10 @@ class ClusterStore:
                                 f"reference_nps={exp_ref_nps}/worker_nps={rep_wnps} ({exp_scale:.4f})"
                             )
 
-            to_apply: list[tuple[dict[str, Any], int, int]] = []
+            to_apply: list[tuple[int, dict[str, Any], int, int]] = []
             reconciled_expired: list[tuple[int, int]] = []
 
-            for res in non_fault_items:
+            for orig_idx, res in non_fault_items:
                 tidx = int(res["task_idx"])
                 epoch = int(res["lease_epoch"])
                 trow = self.conn.execute(
@@ -5403,13 +5473,13 @@ class ClusterStore:
                     continue
 
                 verify_non_fault_identities(res, tidx, trow)
-                to_apply.append((res, tidx, epoch))
+                to_apply.append((orig_idx, res, tidx, epoch))
 
             applied_spsa: list[tuple[int, dict[str, Any]]] = []
             applied_non_fault_count = 0
             compute_sec_inc = 0.0
             job_threads_mult = max(1, int(job["required_threads"] or 1))
-            for res, tidx, epoch in to_apply:
+            for orig_idx, res, tidx, epoch in to_apply:
                 stored = dict(res)
                 stored["worker_id"] = worker_id
                 cur = self.conn.execute(
@@ -5423,6 +5493,7 @@ class ClusterStore:
                 if cur.rowcount == 1:
                     accepted += 1
                     applied_non_fault_count += 1
+                    consec_events.append((orig_idx, "clean"))
                     dur_val = stored.get("duration_s")
                     if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool) and math.isfinite(float(dur_val)):
                         compute_sec_inc += max(0.0, min(float(dur_val), 7200.0)) * job_threads_mult
@@ -5446,8 +5517,20 @@ class ClusterStore:
             if applied_non_fault_count > 0:
                 pairs_inc = sum(int(r.get("spsa_pairs", 1)) for _, r in applied_spsa) if job["kind"] == "spsa" else applied_non_fault_count
                 self.conn.execute(
-                    "UPDATE workers SET pairs_done = pairs_done + ?, compute_seconds = compute_seconds + ?, consec_faults = 0, last_seen=? WHERE worker_id=?",
+                    "UPDATE workers SET pairs_done = pairs_done + ?, compute_seconds = compute_seconds + ?, last_seen=? WHERE worker_id=?",
                     (pairs_inc, compute_sec_inc, now, worker_id),
+                )
+
+            if consec_events:
+                cur_consec = int(wrow["consec_faults"] or 0) if wrow is not None else 0
+                for _, ev_kind in sorted(consec_events, key=lambda x: x[0]):
+                    if ev_kind == "clean":
+                        cur_consec = 0
+                    elif ev_kind == "comm_fault":
+                        cur_consec += 1
+                self.conn.execute(
+                    "UPDATE workers SET consec_faults = ?, last_seen=? WHERE worker_id=?",
+                    (cur_consec, now, worker_id),
                 )
 
             new_status = job["status"]
@@ -5486,7 +5569,16 @@ class ClusterStore:
                 self._tick_job_active_time_locked(job_id, now, force_stop=True)
 
         self._flush_notifications()
-        return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected, "job_status": new_status}
+        # Rolling-upgrade compatibility (P1-01): legacy workers without 'pause_resume' capability
+        # treat any status other than ('running', 'draining') as permanently cancelled. Keep their
+        # response status as 'running' while DB stays 'paused' so they never poison _cancel_jobs!
+        reported_status = "running" if (new_status == "paused" and not worker_supports_pause) else new_status
+        return {
+            "accepted": accepted,
+            "duplicates": duplicates,
+            "rejected": rejected,
+            "job_status": reported_status,
+        }
 
     def _apply_spsa_updates_locked(
         self,
@@ -6917,13 +7009,14 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/release":
-                released = self.server.store.release_tasks(
+                rel_out = self.server.store.release_tasks_ex(
                     worker_id=str(payload["worker_id"]),
                     job_id=payload.get("job_id"),
                     task_indices=payload.get("task_indices"),
                     auth_contributor=auth.get("contributor"),
+                    only_if_paused=bool(payload.get("only_if_paused", False)),
                 )
-                self._send_json(HTTPStatus.OK, {"released": released})
+                self._send_json(HTTPStatus.OK, rel_out)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
         except PermissionError as e:
@@ -8605,33 +8698,59 @@ class ClusterWorker:
                     self._active_tasks.update(new_keys)
                 task_queue.extend(more_tasks)
 
-            def release_unstarted_queue() -> None:
+            def release_unstarted_queue() -> bool:
+                """Atomically release unstarted prefetched tasks ONLY if job is still paused (P1-02).
+
+                Returns True if tasks were released (or queue was empty), False if Coordinator signaled
+                keep_tasks=True (e.g., job raced into strict draining or resumed) so caller must keep running!
+                """
                 if not task_queue:
-                    return
-                to_release: list[list[int]] = []
-                while task_queue:
-                    qt = task_queue.popleft()
+                    return True
+                candidates: list[tuple[dict[str, Any], tuple[str, int, int]]] = []
+                for qt in list(task_queue):
                     q_key = (jid, int(qt["task_idx"]), int(qt["lease_epoch"]))
                     if q_key in started_keys or q_key in completed_keys:
                         continue
                     with self._state_lock:
                         if q_key in self._spooled_keys or q_key in self._unacked_results:
                             continue
+                    candidates.append((qt, q_key))
+                if not candidates:
+                    return True
+                to_release = [[k[1], k[2]] for _, k in candidates]
+                try:
+                    resp = http_json(
+                        self.server_url,
+                        "/api/tasks/release",
+                        "POST",
+                        {
+                            "worker_id": self.worker_id,
+                            "job_id": jid,
+                            "task_indices": to_release,
+                            "only_if_paused": True,
+                        },
+                        self.token,
+                        timeout=10.0,
+                    )
+                except Exception:
+                    # Do NOT drop local tasks without coordinator confirmation!
+                    return False
+                if resp.get("keep_tasks"):
+                    with self._state_lock:
+                        self._paused_jobs.discard(jid)
+                    return False
+                released_key_set = {k for _, k in candidates}
+                remaining_q = collections.deque(
+                    qt for qt in task_queue if (jid, int(qt["task_idx"]), int(qt["lease_epoch"])) not in released_key_set
+                )
+                task_queue.clear()
+                task_queue.extend(remaining_q)
+                with self._state_lock:
+                    for q_key in released_key_set:
                         self._active_tasks.discard(q_key)
+                for q_key in released_key_set:
                     batch_keys.discard(q_key)
-                    to_release.append([q_key[1], q_key[2]])
-                if to_release:
-                    try:
-                        http_json(
-                            self.server_url,
-                            "/api/tasks/release",
-                            "POST",
-                            {"worker_id": self.worker_id, "job_id": jid, "task_indices": to_release},
-                            self.token,
-                            timeout=10.0,
-                        )
-                    except Exception:
-                        pass
+                return True
 
             def record_completed_result(res: dict[str, Any]) -> None:
                 key = (jid, int(res["task_idx"]), int(res["lease_epoch"]))
@@ -8664,8 +8783,10 @@ class ClusterWorker:
                                 return
                             paused_hit = jid in self._paused_jobs
                         if paused_hit:
-                            release_unstarted_queue()
-                            return
+                            if release_unstarted_queue():
+                                return
+                            # Coordinator returned keep_tasks=True (raced into draining/resumed) -> keep filling!
+                            continue
                         if not task_queue:
                             replenish_for_job()
                             if not task_queue:
@@ -9797,6 +9918,15 @@ def cmd_worker(args: argparse.Namespace) -> int:
     try:
         worker.run()
     except KeyboardInterrupt:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        if sig_count["n"] >= 2:
+            # Forced 2nd Ctrl+C (P2-08): worker.run() finally block has already spooled finished
+            # results and released unstarted tasks; exit immediately instead of blocking on engine threads.
+            os._exit(130)
         return 130
     return 0
 
