@@ -1338,9 +1338,9 @@ void test_search_params_metadata_and_rule_isolation() {
 	const SearchParams& fs = defaultSearchParams(Rule::Freestyle);
 	const SearchParams& st = defaultSearchParams(Rule::Standard);
 	const SearchParams& rj = defaultSearchParams(Rule::Renju);
-	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyPruneMaxDepth == 16 &&
-			  fs.timeMovesToGo == 19 && fs.timeOptimumPct == 106 && fs.timeMaximumPct == 409 &&
-			  fs.timeIterStopPct == 63,
+	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyLmrUselessDefend == 4 &&
+			  fs.policyPruneMaxDepth == 16 && fs.timeMovesToGo == 19 && fs.timeOptimumPct == 106 &&
+			  fs.timeMaximumPct == 409 && fs.timeIterStopPct == 63,
 		  "Freestyle defaults must match verified baseline and Fishtest-SPSA-tuned clock params");
 	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyPruneMaxDepth == 16 &&
 			  st.policyPruneBias == 372 && st.policyPruneSlope == 24 && st.timeMovesToGo == 20 &&
