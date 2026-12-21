@@ -832,6 +832,7 @@
       variant,
       wasmBaseUrl: "./wasm",
       rule: state.rule,
+      searchParams: getActiveSearchParamOverrides(state.rule),
     });
 
     // Safari Private Browsing can occasionally stall a newly spawned Worker or nested pthread
@@ -1042,7 +1043,7 @@
       if (state.multiPV !== 4) syncOpts.multiPV = state.multiPV;
       if (state.swap1) syncOpts.swap1 = state.swap1;
       if (state.threads !== defaultThreads) syncOpts.threads = state.threads;
-      const effectiveOverrides = state.nnueLoaded ? getActiveSearchParamOverrides(state.rule) : {};
+      const effectiveOverrides = getActiveSearchParamOverrides(state.rule);
       if (
         normalizeRule(msg.rule) !== state.rule ||
         needsInitialSearchParamSync(msg.tuneParams, effectiveOverrides, state.rule)
@@ -1050,6 +1051,7 @@
         syncOpts.searchParams = effectiveOverrides;
         syncOpts.replaceSearchParams = true;
       }
+      cancelPendingSearchParamSync();
       if (Object.keys(syncOpts).length > 0) {
         const nextSeq = ++state.seq;
         if (syncOpts.hash != null) state.hashSeq = nextSeq;
@@ -1141,16 +1143,6 @@
           : `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
         showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
         refreshLabBadgesAndHeader();
-        if (state.engineReady && worker && getModifiedCount(state.rule) > 0) {
-          worker.postMessage({
-            type: "options",
-            seq: ++state.seq,
-            options: {
-              searchParams: getActiveSearchParamOverrides(state.rule),
-              replaceSearchParams: true,
-            },
-          });
-        }
         if (isLabSheetOpen()) renderLabContent();
         triggerEngineForPosition();
       } else {
@@ -1169,14 +1161,6 @@
         }
         if (!state.nnueLoaded) {
           setNnueBadge("pill-err", "权重未加载", true);
-          if (msg.unloaded && state.engineReady && worker) {
-            cancelPendingSearchParamSync();
-            worker.postMessage({
-              type: "options",
-              seq: ++state.seq,
-              options: { searchParams: {}, replaceSearchParams: true },
-            });
-          }
         } else {
           restoreNnueBadge();
         }
@@ -1201,17 +1185,8 @@
       setNnueBadge("pill-err", "权重未加载", true);
       const meta = getRuleMeta(state.rule);
       $("weight-status").textContent = meta.dualWeight
-        ? "当前使用内置经典评估（有禁手需导入黑/白两份 .bin.lz4 权重启用 NNUE）"
-        : "当前使用内置经典评估（可导入 .bin.lz4 启用 NNUE）";
-      showToast("已切换为内置经典评估");
-      if (state.engineReady && worker) {
-        cancelPendingSearchParamSync();
-        worker.postMessage({
-          type: "options",
-          seq: ++state.seq,
-          options: { searchParams: {}, replaceSearchParams: true },
-        });
-      }
+        ? "NNUE 权重未加载（有禁手需导入黑/白两份 .bin.lz4 权重）"
+        : "NNUE 权重未加载（可点击或拖入本地 .bin.lz4 权重）";
       refreshLabBadgesAndHeader();
       if (isLabSheetOpen()) renderLabContent();
       triggerEngineForPosition();
@@ -1484,7 +1459,7 @@
     if (!state.engineReady) {
       pendingReadyWeight = { rule: targetRule, dual: false, name, buffer, saveToCache };
       $("weight-prog-wrap").classList.add("hidden");
-      setNnueBadge("pill-info", "NNUE 待载入");
+      setNnueBadge("pill-err", "NNUE 待载入");
       $("weight-status").textContent = `${name} 已就绪，等待引擎启动完成后自动载入…`;
       return true;
     }
@@ -1494,7 +1469,7 @@
     if (saveToCache) {
       pendingWeightCaches.set(loadId, { rule: targetRule, dual: false, name, buffer: buffer.slice(0) });
     }
-    setNnueBadge("pill-info", "NNUE 加载中");
+    setNnueBadge("pill-err", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化 ${name}…`;
     worker.postMessage({ type: "loadWeight", loadId, rule: targetRule, name, buffer }, [buffer]);
     return true;
@@ -1521,7 +1496,7 @@
       };
       updateRenjuSlotButtons();
       $("weight-prog-wrap").classList.add("hidden");
-      setNnueBadge("pill-info", "NNUE 待载入");
+      setNnueBadge("pill-err", "NNUE 待载入");
       $("weight-status").textContent = `有禁手黑/白双权重已就绪，等待引擎启动完成后自动载入…`;
       return true;
     }
@@ -1544,7 +1519,7 @@
         white: { name: whiteName, buffer: whiteCopy },
       });
     }
-    setNnueBadge("pill-info", "NNUE 加载中");
+    setNnueBadge("pill-err", "NNUE 加载中");
     $("weight-status").textContent = `正在解压并初始化有禁手黑/白双权重…`;
     worker.postMessage(
       {
@@ -1874,7 +1849,7 @@
       : `正在连接并下载${meta.label} Mix9SVQ 权重 (~${approxTotalMb} MB)…`;
     $("weight-prog-wrap").classList.remove("hidden");
     $("weight-prog").style.width = "0%";
-    setNnueBadge("pill-info", "NNUE 0%");
+    setNnueBadge("pill-err", "NNUE 0%");
 
     try {
       const loadedPerFile = new Array(totalCount).fill(0);
@@ -1898,11 +1873,11 @@
           const pctInt = Math.floor(overallPct);
           $("weight-prog").style.width = `${overallPct.toFixed(1)}%`;
           $("weight-status").textContent = `正在下载${label}… ${(sumLoaded / 1048576).toFixed(1)} / ${(sumTotal / 1048576).toFixed(1)} MB (${pctInt}%)`;
-          setNnueBadge("pill-info", `NNUE ${pctInt}%`);
+          setNnueBadge("pill-err", `NNUE ${pctInt}%`);
         } else {
           const mb = (sumLoaded / 1048576).toFixed(1);
           $("weight-status").textContent = `正在下载${label}… ${mb} MB`;
-          setNnueBadge("pill-info", `NNUE ${mb}M`);
+          setNnueBadge("pill-err", `NNUE ${mb}M`);
         }
       };
 
@@ -1958,8 +1933,8 @@
       $("weight-status").textContent = state.nnueLoaded
         ? `拉取在线权重失败，继续使用当前 ${state.nnueName}`
         : meta.dualWeight
-        ? "未检测到在线有禁手权重，当前使用内置经典评估（可拖入或分别导入黑/白 .bin.lz4 权重）"
-        : "未检测到在线权重，当前使用内置经典评估（可点击或拖入本地 .bin.lz4 权重）";
+        ? "未检测到在线有禁手权重，NNUE 权重未加载（可拖入或分别导入黑/白 .bin.lz4 权重）"
+        : "未检测到在线权重，NNUE 权重未加载（可点击或拖入本地 .bin.lz4 权重）";
       appendLog(`Remote weight unavailable (${rule}): ${err}`);
       return false;
     }
@@ -2557,16 +2532,16 @@
       showToast(hadMoves ? `已切换为${meta.label}并开启新对局` : `已切换为${meta.label}（${meta.desc}）`);
     }
 
+    cancelPendingSearchParamSync();
     if (state.engineReady) {
       clearTransientAnalysis();
       renderAll();
-      cancelPendingSearchParamSync();
       worker.postMessage({
         type: "options",
         seq: ++state.seq,
         options: {
           rule: normalized,
-          searchParams: {},
+          searchParams: getActiveSearchParamOverrides(normalized),
           replaceSearchParams: true,
         },
       });
@@ -3944,7 +3919,24 @@
     PRESETS: [],
   };
 
-  let closeLabSheetIfOpen = () => {};
+  // Classical-only policy weights are hidden from the Web Lab UI even if C++ `tuneparams` emits them.
+  const EXCLUDED_LAB_PARAMS = new Set(["PolicySelfWeight", "PolicyOppWeight"]);
+
+  function isExcludedLabParam(nameOrItem) {
+    if (!nameOrItem) return false;
+    if (typeof nameOrItem === "string") return EXCLUDED_LAB_PARAMS.has(nameOrItem);
+    return (
+      EXCLUDED_LAB_PARAMS.has(nameOrItem.name) ||
+      nameOrItem.group === "classical" ||
+      nameOrItem.scope === "classical"
+    );
+  }
+
+  function isKnownLabParam(name, rule = state.rule) {
+    if (!name || isExcludedLabParam(name)) return false;
+    const r = normalizeRule(rule);
+    return Boolean(SEARCH_META.PARAM_BY_NAME[name] || (liveRuleSchemas[r] && liveRuleSchemas[r][name]));
+  }
 
   const searchParamOverridesByRule = {
     freestyle: Object.create(null),
@@ -4016,12 +4008,14 @@
     const seen = new Set();
     const list = [];
     for (const p of SEARCH_META.PARAMS) {
+      if (isExcludedLabParam(p)) continue;
       seen.add(p.name);
       list.push(getParamSpec(p.name, r));
     }
     const liveMap = liveRuleSchemas[r];
     if (liveMap) {
       for (const name of Object.keys(liveMap)) {
+        if (isExcludedLabParam(liveMap[name]) || isExcludedLabParam(name)) continue;
         if (!seen.has(name)) {
           seen.add(name);
           list.push(getParamSpec(name, r));
@@ -4080,7 +4074,7 @@
     if (!store) return false;
     let changed = false;
     for (const name of Object.keys(store)) {
-      if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+      if (!isKnownLabParam(name, r)) {
         delete store[name];
         changed = true;
         continue;
@@ -4129,7 +4123,12 @@
         }
         if (!bucket) continue;
         const target = Object.create(null);
+        let strippedExcluded = false;
         for (const [name, rawVal] of Object.entries(bucket)) {
+          if (isExcludedLabParam(name)) {
+            strippedExcluded = true;
+            continue;
+          }
           if (!SEARCH_META.PARAM_BY_NAME[name]) continue;
           const parsed = parseStrictIntValue(rawVal);
           if (parsed === null) continue;
@@ -4138,7 +4137,7 @@
           if (clamped !== spec.default) target[name] = clamped;
         }
         searchParamOverridesByRule[r] = target;
-        if (fromLegacy && Object.keys(target).length > 0) {
+        if (strippedExcluded || (fromLegacy && Object.keys(target).length > 0)) {
           saveSearchParamOverridesForRule(r);
         }
       }
@@ -4156,6 +4155,7 @@
     let schemaChanged = !prev;
     for (const item of tuneParams) {
       if (!item || typeof item.name !== "string") continue;
+      if (isExcludedLabParam(item)) continue;
       map[item.name] = item;
       if (!schemaChanged && prev) {
         const old = prev[item.name];
@@ -4189,7 +4189,8 @@
     if (!Array.isArray(engineParams)) return keys.length > 0;
     const engMap = Object.create(null);
     for (const item of engineParams) {
-      if (item && typeof item.name === "string") engMap[item.name] = item;
+      if (!item || typeof item.name !== "string" || isExcludedLabParam(item)) continue;
+      engMap[item.name] = item;
     }
     for (const [name, item] of Object.entries(engMap)) {
       const expected = Object.prototype.hasOwnProperty.call(activeOverrides, name)
@@ -4284,24 +4285,16 @@
 
   function refreshLabBadgesAndHeader() {
     const r = state.rule;
-    const unlocked = Boolean(state.nnueLoaded);
     const count = getModifiedCount(r);
-    const openBtn = $("btn-open-lab");
-    if (openBtn) openBtn.classList.toggle("hidden", !unlocked);
-    const settingsCard = $("btn-settings-open-lab");
-    if (settingsCard) settingsCard.classList.toggle("hidden", !unlocked);
-    if (!unlocked && isLabSheetOpen()) {
-      closeLabSheetIfOpen();
-    }
     const navBadge = $("lab-nav-badge");
     if (navBadge) {
       navBadge.textContent = String(count);
-      navBadge.classList.toggle("hidden", !unlocked || count === 0);
+      navBadge.classList.toggle("hidden", count === 0);
     }
     const boardChip = $("btn-lab-chip");
     if (boardChip) {
       boardChip.textContent = `调参 ${count}`;
-      boardChip.classList.toggle("hidden", !unlocked || count === 0);
+      boardChip.classList.toggle("hidden", count === 0);
     }
     const settingsBadge = $("settings-lab-count");
     if (settingsBadge) {
@@ -4539,6 +4532,7 @@
 
   function setSingleSearchParam(name, rawVal, { immediate = false, inPlace = true } = {}) {
     const r = state.rule;
+    if (!isKnownLabParam(name, r)) return;
     const spec = getParamSpec(name, r);
     const val = clampParamValue(spec, rawVal);
     const store = searchParamOverridesByRule[r];
@@ -4585,7 +4579,7 @@
     const r = state.rule;
     const nextStore = Object.create(null);
     for (const [name, rawVal] of Object.entries(newOverrides || {})) {
-      if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) continue;
+      if (!isKnownLabParam(name, r)) continue;
       const spec = getParamSpec(name, r);
       const clamped = clampParamValue(spec, rawVal);
       if (clamped !== spec.default) nextStore[name] = clamped;
@@ -4628,7 +4622,7 @@
       }
       const entries = Object.entries(source).filter(([name]) => name !== "rule" && name !== "modifiedCount");
       for (const [name, val] of entries) {
-        if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+        if (!isKnownLabParam(name, r)) {
           unknownCount += 1;
           continue;
         }
@@ -4661,7 +4655,7 @@
           invalidValueCount += 1;
           continue;
         }
-        if (!SEARCH_META.PARAM_BY_NAME[name] && !(liveRuleSchemas[r] && liveRuleSchemas[r][name])) {
+        if (!isKnownLabParam(name, r)) {
           unknownCount += 1;
           continue;
         }
@@ -4886,10 +4880,6 @@
     };
 
     const openLabSheet = ({ onlyModified = false } = {}) => {
-      if (!state.nnueLoaded) {
-        showToast("请先加载 NNUE 权重后再使用搜索实验室");
-        return;
-      }
       if (!activeSheetId) {
         lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       }
@@ -4929,9 +4919,6 @@
         const fallback = $("btn-rule-chip") || $("btn-open-settings");
         if (fallback && typeof fallback.focus === "function") fallback.focus();
       }
-    };
-    closeLabSheetIfOpen = () => {
-      if (activeSheetId === "lab-sheet") closeSheet();
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
     $("btn-open-settings").onclick = () => openSheet(false);
@@ -5373,31 +5360,6 @@
       if (e.dataTransfer?.files?.length) handleWeightFiles(e.dataTransfer.files);
     });
     $("btn-reload-remote").onclick = () => fetchRemoteWeight(state.rule);
-    $("btn-clear-weight").onclick = async () => {
-      const startRule = state.rule;
-      abortActiveWeightDownload();
-      clearPendingReadyWeight();
-      activeWeightAutoLoadRule = null;
-      activeWeightAutoLoadEpoch = 0;
-      weightAutoLoadAttemptedRule = startRule;
-      const myEpoch = ++weightLoadEpoch;
-      $("weight-prog-wrap").classList.add("hidden");
-      pendingWeightCaches.clear();
-      latestWeightLoadId = ++nextWeightLoadId;
-      state.renjuStaged = { black: null, white: null };
-      state.renjuLastBuffers = { black: null, white: null };
-      await clearRuleWeightCache(startRule);
-      if (myEpoch !== weightLoadEpoch || startRule !== state.rule) return;
-      if (state.engineReady) {
-        worker.postMessage({ type: "unloadWeight", rule: startRule, seq: ++state.seq });
-      } else {
-        state.nnueLoaded = false;
-        state.nnueName = "";
-        restoreNnueBadge();
-        $("weight-status").textContent = "已清除缓存权重（等待引擎启动）";
-        showToast("已清除本地权重缓存");
-      }
-    };
 
     // Import / Export / Share
     $("btn-import").onclick = () => {

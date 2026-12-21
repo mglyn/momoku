@@ -57,12 +57,6 @@
       desc: "全局裁剪模式开关与整体倍率，最适合一键体验“保守防漏杀”或“关裁剪纯搜”。",
     },
     {
-      id: "classical",
-      label: "经典策略权重",
-      shortLabel: "经典权重",
-      desc: "当 NNUE 策略头未参与当前节点排序时（如屏蔽策略头、提高策略启用深度或静态搜索）使用的经典棋型权重。",
-    },
-    {
       id: "time",
       label: "棋钟时间分配",
       shortLabel: "棋钟分配",
@@ -70,15 +64,10 @@
     },
   ];
 
-  // Only surface non-obvious scope tags in the card header (since the Lab only opens with NNUE loaded).
+  // Only surface non-obvious scope tags in the card header.
   const SCOPES = {
     shared: { label: "", cls: "", tip: "" },
     nnue: { label: "", cls: "", tip: "" },
-    classical: {
-      label: "无策略头时生效",
-      cls: "scope-classical",
-      tip: "当 NNUE 策略头未参与当前节点排序时生效（含静态搜索、NNUEPolicyWeight=0 或深度低于 NNUEPolicyMinDepth）",
-    },
     clock: {
       label: "仅棋钟模式",
       cls: "scope-clock",
@@ -102,7 +91,6 @@
       SingularMinDepth: 10, SingularTtDepthMargin: 6, SingularBetaSlope: 150, SingularDepthPct: 50, SingularDoubleExtMargin: 50,
       IIRCutDepth: 7, IIRReduction: 2, LMPBase: 1, TrivialPruneDepth: 3, DispersedPruneDepth: 3, DispersedDistance: 2, QSearchQuietLimit: 5,
       AspirationMinDepth: 5, AspirationDeltaBase: 9, AspirationDeltaDiv: 40483,
-      PolicySelfWeight: 83, PolicyOppWeight: 101,
       HistoryThreatDiv: 161, HistoryQuietDiv: 266, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 29, HistoryBonusQuad: 24, HistoryBonusLin: 73, HistoryBonusBias: 107,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
@@ -121,7 +109,6 @@
       SingularMinDepth: 10, SingularTtDepthMargin: 6, SingularBetaSlope: 150, SingularDepthPct: 50, SingularDoubleExtMargin: 50,
       IIRCutDepth: 8, IIRReduction: 2, LMPBase: 1, TrivialPruneDepth: 3, DispersedPruneDepth: 3, DispersedDistance: 2, QSearchQuietLimit: 5,
       AspirationMinDepth: 5, AspirationDeltaBase: 9, AspirationDeltaDiv: 39166,
-      PolicySelfWeight: 83, PolicyOppWeight: 101,
       HistoryThreatDiv: 159, HistoryQuietDiv: 253, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 32, HistoryBonusQuad: 23, HistoryBonusLin: 75, HistoryBonusBias: 122,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
@@ -140,7 +127,6 @@
       SingularMinDepth: 10, SingularTtDepthMargin: 6, SingularBetaSlope: 150, SingularDepthPct: 50, SingularDoubleExtMargin: 50,
       IIRCutDepth: 7, IIRReduction: 2, LMPBase: 1, TrivialPruneDepth: 3, DispersedPruneDepth: 3, DispersedDistance: 2, QSearchQuietLimit: 5,
       AspirationMinDepth: 5, AspirationDeltaBase: 9, AspirationDeltaDiv: 40483,
-      PolicySelfWeight: 83, PolicyOppWeight: 101,
       HistoryThreatDiv: 161, HistoryQuietDiv: 266, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 29, HistoryBonusQuad: 24, HistoryBonusLin: 73, HistoryBonusBias: 107,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
@@ -153,7 +139,8 @@
     },
   };
 
-  // Exhaustive metadata for all 68 UCI parameters in TUNE_PARAM_DESCS.
+  // Exhaustive metadata for all 66 non-classical UCI parameters in TUNE_PARAM_DESCS
+  // (excluding classical-only PolicySelfWeight / PolicyOppWeight).
   // summary / up / down: plain-language everyday Chinese; detail: exact C++ formula & trigger rules.
   const PARAMS = [
     // --- policy_lmr (13) ---
@@ -215,7 +202,7 @@
       summary: "当前局面曾属于主变（PV）时，给招法少减多少层以保证精度。",
       up: "主变算得更稳：显著保护主变线上的候选分支。",
       down: "主变也敢快剪：减少主变分支的额外保护。",
-      detail: "生效方式：当 ss->ttPv 为真时，在最终取整前从策略 LMR 中扣除 PolicyLmrTtPv / 100 层（默认 1.00 层 = 2 半层）。",
+      detail: "生效方式：当 ss->ttPv 为真时，以精确整数百分层累计扣除 PolicyLmrTtPv（默认 −1.00 层 = −2 半层），汇总后统一换算半层并取整。",
     },
     {
       name: "PolicyLmrCutNode",
@@ -225,7 +212,7 @@
       summary: "预期会发生截断的节点（CutNode），额外多减多少层。",
       up: "更激进：在 CutNode 更果断地压缩靠后分支。",
       down: "更稳健：降低 CutNode 的额外减深幅度。",
-      detail: "生效方式：当 cutNode 为真时，在最终取整前向策略 LMR 增加 PolicyLmrCutNode / 100 层（默认 1.00 层 = 2 半层）。",
+      detail: "生效方式：当 cutNode 为真时，以精确整数百分层累计增加 PolicyLmrCutNode（默认 +1.00 层 = +2 半层），汇总后统一换算半层并取整。",
     },
     {
       name: "PolicyLmrNotImproving",
@@ -235,7 +222,7 @@
       summary: "当前静态评估比两步前更差时，额外多减多少层。",
       up: "更激进：走下坡路的分支更早收窄。",
       down: "更稳健：局面暂时走低时仍认真检查后续反击。",
-      detail: "生效方式：当 !(improving || opT) 时，在最终取整前向策略 LMR 增加 PolicyLmrNotImproving / 100 层（默认 0.50 层 = 1 半层）。",
+      detail: "生效方式：当 !(improving || opT) 时，以精确整数百分层累计增加 PolicyLmrNotImproving（默认 +0.50 层 = +1 半层），汇总后统一换算半层并取整。",
     },
     {
       name: "PolicyLmrGivesThreat",
@@ -245,7 +232,7 @@
       summary: "落子能制造活三/冲四等威胁时，少减多少层避免漏杀。",
       up: "进攻更犀利：大力保护造杀招法的搜索深度。",
       down: "对虚张声势的威胁招不再过度保护。",
-      detail: "生效方式：当该招构成己方威胁（givesThreat）时，在最终取整前从策略 LMR 中扣除 PolicyLmrGivesThreat / 100 层（默认 1.00 层 = 2 半层）。",
+      detail: "生效方式：当该招构成己方威胁（givesThreat）时，以精确整数百分层累计扣除 PolicyLmrGivesThreat（默认 −1.00 层 = −2 半层），汇总后统一换算半层并取整。",
     },
     {
       name: "PolicyLmrUselessDefend",
@@ -375,7 +362,7 @@
       summary: "减深探测意外翻红时，超出当前最佳分多少 cp 就直接加深一层重搜。",
       up: "更克制：只有暴涨很多才触发加深重搜，省节点。",
       down: "更灵敏：翻红幅度不大也额外加深一层验证。",
-      detail: "生效方式：compute_lmr_research_depth() 判断 value > bestValue + LmrDeeperBase + LmrDeeperSlope × newDepth，成立则重搜深度 +2 半层。",
+      detail: "生效方式：compute_lmr_research_depth() 先判断 doDeeper = (value > bestValue + LmrDeeperBase + LmrDeeperSlope × newDepth)，成立则重搜深度 +2 半层（且不再触发减浅重搜 doShallower）。",
     },
     {
       name: "LmrDeeperSlope",
@@ -448,7 +435,7 @@
       summary: "决定 AI 多优先去算神经网络推荐的点；设为 0 可关闭神经网络策略排序。",
       up: "更听神经网络直觉：通常前几手就猜中最佳招，剪枝飞快；但历史表纠错占比变小。",
       down: "更依赖搜索经验（历史表）；设为 0 会屏蔽 NNUE 策略头与策略裁剪，可用来做对照实验。",
-      detail: "生效方式：在着法排序中将 NNUE Policy 原始分数乘以 NNUEPolicyWeight 叠加进着法评分；设为 0 时 move.cpp 跳过 NNUE 策略推理并回退到经典棋型排序，同时关闭浅层策略裁剪。",
+      detail: "生效方式：在着法排序中将 NNUE Policy 原始分数乘以 NNUEPolicyWeight 叠加进着法评分；设为 0 时 move.cpp 跳过 NNUE 策略推理并改用内置棋型与历史表排序，同时关闭浅层策略裁剪。",
     },
     {
       name: "HistoryThreatDiv",
@@ -710,10 +697,10 @@
       title: "策略头最低启用层数",
       min: 1, max: 24, step: 1, default: 1, category: "ordering", group: "fixed", scope: "fixed",
       unit: "层",
-      summary: "剩几层以上才调用神经网络策略头排序；浅于该层将改用经典棋型排序。",
+      summary: "剩几层以上才调用神经网络策略头排序；浅于该层将跳过策略头推理。",
       up: "浅层跳过策略头计算：NPS 可能略高，但浅层排序变差、整体树体反而可能变宽。",
       down: "保持 1（默认）让全部主搜索层都享受神经网络策略头排序与裁剪。",
-      detail: "生效方式：move.cpp 在 searchDepth < NNUEPolicyMinDepth 时跳过 NNUE 策略推理，自动回退到经典 scorePolicy()（此时 PolicySelfWeight / PolicyOppWeight 会重新参与浅层排序）。",
+      detail: "生效方式：move.cpp 在 searchDepth < NNUEPolicyMinDepth 时跳过 NNUE 策略推理，改用内置棋型与历史表排序。",
     },
     {
       name: "MoveOverhead",
@@ -724,26 +711,6 @@
       up: "更安全：更早一点停搜落子，几乎不会超时。",
       down: "多挤一点思考时间，但在高延迟环境下有压哨超时风险。",
       detail: "生效方式：仅在棋钟管理（TimeManagement）计算单步可用时间时从剩余时间中扣除 MoveOverhead 毫秒。",
-    },
-
-    // --- classical (2) ---
-    {
-      name: "PolicySelfWeight",
-      title: "经典进攻棋型权重",
-      min: 0, max: 400, step: 10, default: 83, category: "ordering", group: "classical", scope: "classical",
-      summary: "回退经典排序时，AI 多偏重先看己方活三/冲四等进攻点。",
-      up: "更偏主动进攻：优先尝试自己造杀的点位。",
-      down: "更偏先手防守：相对降低己方进攻排序权重。",
-      detail: "生效方式：当 NNUE 策略头未参与当前节点排序时生效（包括静态搜索 P_VCF、NNUEPolicyWeight 设为 0、或剩余深度低于 NNUEPolicyMinDepth）。",
-    },
-    {
-      name: "PolicyOppWeight",
-      title: "经典防守棋型权重",
-      min: 0, max: 400, step: 10, default: 101, category: "ordering", group: "classical", scope: "classical",
-      summary: "回退经典排序时，AI 多偏重先防对手的潜在好点。",
-      up: "更偏稳健防守：优先拆解对手棋型威胁。",
-      down: "更偏以攻代守：降低防守点排序优先级。",
-      detail: "生效方式：当 NNUE 策略头未参与当前节点排序时生效（包括静态搜索 P_VCF、NNUEPolicyWeight 设为 0、或剩余深度低于 NNUEPolicyMinDepth）。",
     },
 
     // --- time (10) ---
@@ -905,7 +872,7 @@
       id: "no_nnue_policy",
       label: "屏蔽策略头",
       tag: "对照实验",
-      desc: "关闭神经网络策略排序（NNUEPolicyWeight=0），改用经典棋型与历史表排序，直观对比加速效果。",
+      desc: "关闭神经网络策略排序（NNUEPolicyWeight=0），仅用内置棋型与历史表排序，直观对比策略头加速效果。",
       overrides: {
         NNUEPolicyWeight: 0,
       },
