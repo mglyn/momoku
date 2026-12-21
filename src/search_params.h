@@ -59,34 +59,65 @@ struct SearchParams {
 	int policyLmrBias = 486;
 	int policyLmrScale = 252;
 	int policyLmrMax = 500;
+	int policyLmr2dSlope = 45;
+	int policyLmrMaxSlope = 35;
+	int policyLmrTtPv = 100;
+	int policyLmrCutNode = 100;
+	int policyLmrNotImproving = 50;
+	int policyLmrGivesThreat = 100;
+	int policyLmrUselessDefend = 2;
 	int policyPruneMaxDepth = 16;
 	int policyPruneBias = 372;
 	int policyPruneSlope = 24;
+	int lmrDeeperBase = 45;
+	int lmrDeeperSlope = 2;
+
+	// Singular extension & multi-cut pruning
+	int singularMinDepth = 10;
+	int singularTtDepthMargin = 6;
+	int singularBetaSlope = 150;
+	int singularDepthPct = 50;
+	int singularDoubleExtMargin = 50;
+
+	// Continuation history & fail-high bonus/malus scaling
+	int cont1HistoryPct = 100;
+	int cont2HistoryPct = 100;
+	int historyHighFailMargin = 100;
+	int historyMalusPct = 100;
 
 	// Clock time management (only used for `go btime/wtime/binc/winc`).
 	// moveOverhead: ms reserved per move for protocol / OS latency (fixed, never SPSA-tuned).
 	// timeMovesToGo: assumed remaining own moves when splitting the clock.
 	// timeOptimumPct / timeMaximumPct: soft per-move target and hard cap (percent of the target).
 	// timeIterStopPct: no new iteration once this share of the target is used.
+	// timePhaseAmpPct / timePhaseCenter / timePhaseWidth: sigmoid move-phase time curve.
+	// timeFallSlope / timeStableSlope / timeInstabPct: per-iteration dynamic time adjustments.
 	int moveOverhead = 10;
 	int timeMovesToGo = 20;
 	int timeOptimumPct = 100;
 	int timeMaximumPct = 400;
 	int timeIterStopPct = 60;
+	int timePhaseAmpPct = 80;
+	int timePhaseCenter = 52;
+	int timePhaseWidth = 14;
+	int timeFallSlope = 60;
+	int timeStableSlope = 30;
+	int timeInstabPct = 150;
 };
 
 // Descriptor for a UCI-exposed SearchParams field.
 //   category:  coarse legacy bucket ("nnue", "pruning", "aspiration", "ordering", "time")
 //   tuneGroup: orthogonal SPSA cluster:
-//     - "policy_lmr"      (6): Policy-LMR + shallow Policy pruning (tightly coupled, high leverage)
-//     - "forward_pruning" (8): Razoring, RFP/Futility, continuous LMP slope
-//     - "ordering"        (7): NNUE policy weight, history divisors/bonuses, countermove
-//     - "time"            (4): Clock allocation (must be tuned independently at target TC)
-//     - "aspiration"      (3): Aspiration window depth/delta
-//     - "scale"           (1): NNUE value scale
-//     - "discrete"        (7): Small-step (step=1) discrete thresholds (prefer direct SPRT/grid)
-//     - "classical"       (2): Classical-only policy weights (inactive under NNUE)
-//     - "fixed"           (6): Mode switches, collinear multipliers, safety/OS margins (never SPSA)
+//     - "policy_lmr"      (13): Policy-LMR (2D/cap/node adjustments/useless-defend) + shallow Policy pruning
+//     - "forward_pruning" (10): Razoring, RFP/Futility, continuous LMP slope, LMR re-search margins
+//     - "singular"        (5):  Singular extension & multi-cut depth/beta/double-extension thresholds
+//     - "ordering"        (11): NNUE policy weight, history/cont1/cont2 scaling, bonuses/malus, countermove
+//     - "time"            (10): Clock allocation, phase curve, and per-iteration dynamic scaling (clock-only)
+//     - "aspiration"      (3):  Aspiration window depth/delta
+//     - "scale"           (1):  NNUE value scale
+//     - "discrete"        (7):  Small-step (step=1) discrete thresholds (prefer direct SPRT/grid)
+//     - "classical"       (2):  Classical-only policy weights (inactive under NNUE)
+//     - "fixed"           (6):  Mode switches, collinear multipliers, safety/OS margins (never SPSA)
 //   tuneScope: runtime & SPSA eligibility:
 //     - "shared":    active in both NNUE and classical search (any search budget mode)
 //     - "nnue":      active only when NNUE is enabled
@@ -106,7 +137,7 @@ struct TuneParamDesc {
 	const char* tuneScope;
 };
 
-inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
+inline constexpr std::array<TuneParamDesc, 68> TUNE_PARAM_DESCS{{
 	// Scale & fixed NNUE controls
 	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue", "scale", "nnue"},
 	{"NNUEPruning", 0, 0, 2, 1, &SearchParams::nnuePruning, "nnue", "fixed", "fixed"},
@@ -123,6 +154,16 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning", "forward_pruning", "shared"},
 	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning", "forward_pruning", "shared"},
 	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning", "forward_pruning", "shared"},
+	{"LmrDeeperBase", 45, 0, 200, 10, &SearchParams::lmrDeeperBase, "pruning", "forward_pruning", "shared"},
+	{"LmrDeeperSlope", 2, 0, 16, 1, &SearchParams::lmrDeeperSlope, "pruning", "forward_pruning", "shared"},
+
+	// Singular extension & multi-cut cluster
+	{"SingularMinDepth", 10, 4, 20, 1, &SearchParams::singularMinDepth, "pruning", "singular", "shared"},
+	{"SingularTtDepthMargin", 6, 2, 12, 1, &SearchParams::singularTtDepthMargin, "pruning", "singular", "shared"},
+	{"SingularBetaSlope", 150, 50, 400, 15, &SearchParams::singularBetaSlope, "pruning", "singular", "shared"},
+	{"SingularDepthPct", 50, 25, 75, 5, &SearchParams::singularDepthPct, "pruning", "singular", "shared"},
+	{"SingularDoubleExtMargin", 50, 10, 200, 10, &SearchParams::singularDoubleExtMargin, "pruning", "singular",
+	 "shared"},
 
 	// Discrete small-integer pruning thresholds (step=1; prefer direct SPRT/grid over noisy SPSA)
 	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning", "discrete", "shared"},
@@ -146,10 +187,14 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	// Move ordering & history gravity cluster
 	{"HistoryThreatDiv", 161, 16, 1024, 16, &SearchParams::historyThreatDiv, "ordering", "ordering", "shared"},
 	{"HistoryQuietDiv", 266, 16, 1024, 32, &SearchParams::historyQuietDiv, "ordering", "ordering", "shared"},
+	{"Cont1HistoryPct", 100, 0, 300, 15, &SearchParams::cont1HistoryPct, "ordering", "ordering", "shared"},
+	{"Cont2HistoryPct", 100, 0, 300, 15, &SearchParams::cont2HistoryPct, "ordering", "ordering", "shared"},
 	{"CounterMoveBonus", 29, 0, 200, 5, &SearchParams::counterMoveBonus, "ordering", "ordering", "shared"},
 	{"HistoryBonusQuad", 24, 0, 100, 5, &SearchParams::historyBonusQuad, "ordering", "ordering", "shared"},
 	{"HistoryBonusLin", 73, 0, 400, 15, &SearchParams::historyBonusLin, "ordering", "ordering", "shared"},
 	{"HistoryBonusBias", 107, 0, 500, 20, &SearchParams::historyBonusBias, "ordering", "ordering", "shared"},
+	{"HistoryHighFailMargin", 100, 0, 400, 20, &SearchParams::historyHighFailMargin, "ordering", "ordering", "shared"},
+	{"HistoryMalusPct", 100, 25, 200, 10, &SearchParams::historyMalusPct, "ordering", "ordering", "shared"},
 	{"NNUEPolicyWeight", 52, 0, 500, 8, &SearchParams::nnuePolicyWeight, "ordering", "ordering", "nnue"},
 	{"NNUEPolicyMinDepth", 1, 1, 24, 1, &SearchParams::nnuePolicyMinDepth, "ordering", "fixed", "fixed"},
 
@@ -157,6 +202,13 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	{"PolicyLmrBias", 486, 0, 600, 20, &SearchParams::policyLmrBias, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrScale", 252, 0, 1000, 25, &SearchParams::policyLmrScale, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrMax", 500, 0, 1000, 25, &SearchParams::policyLmrMax, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmr2dSlope", 45, 0, 150, 5, &SearchParams::policyLmr2dSlope, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrMaxSlope", 35, 0, 100, 5, &SearchParams::policyLmrMaxSlope, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrTtPv", 100, 0, 300, 15, &SearchParams::policyLmrTtPv, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrCutNode", 100, 0, 300, 15, &SearchParams::policyLmrCutNode, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrNotImproving", 50, 0, 250, 15, &SearchParams::policyLmrNotImproving, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrGivesThreat", 100, 0, 300, 15, &SearchParams::policyLmrGivesThreat, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrUselessDefend", 2, 0, 6, 1, &SearchParams::policyLmrUselessDefend, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning", "policy_lmr", "nnue"},
@@ -167,6 +219,12 @@ inline constexpr std::array<TuneParamDesc, 44> TUNE_PARAM_DESCS{{
 	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "clock"},
 	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "clock"},
 	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "clock"},
+	{"TimePhaseAmpPct", 80, 0, 200, 10, &SearchParams::timePhaseAmpPct, "time", "time", "clock"},
+	{"TimePhaseCenter", 52, 16, 100, 4, &SearchParams::timePhaseCenter, "time", "time", "clock"},
+	{"TimePhaseWidth", 14, 4, 40, 2, &SearchParams::timePhaseWidth, "time", "time", "clock"},
+	{"TimeFallSlope", 60, 0, 200, 10, &SearchParams::timeFallSlope, "time", "time", "clock"},
+	{"TimeStableSlope", 30, 0, 100, 5, &SearchParams::timeStableSlope, "time", "time", "clock"},
+	{"TimeInstabPct", 150, 0, 400, 15, &SearchParams::timeInstabPct, "time", "time", "clock"},
 }};
 
 template <typename Fn> inline void forEachTuneParam(Fn&& fn) {
@@ -224,13 +282,37 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	p.policyLmrBias = 465;
 	p.policyLmrScale = 233;
 	p.policyLmrMax = 540;
+	p.policyLmr2dSlope = 45;
+	p.policyLmrMaxSlope = 35;
+	p.policyLmrTtPv = 100;
+	p.policyLmrCutNode = 100;
+	p.policyLmrNotImproving = 50;
+	p.policyLmrGivesThreat = 100;
+	p.policyLmrUselessDefend = 2;
 	p.policyPruneMaxDepth = 16;
 	p.policyPruneBias = 372;
 	p.policyPruneSlope = 24;
+	p.lmrDeeperBase = 45;
+	p.lmrDeeperSlope = 2;
+	p.singularMinDepth = 10;
+	p.singularTtDepthMargin = 6;
+	p.singularBetaSlope = 150;
+	p.singularDepthPct = 50;
+	p.singularDoubleExtMargin = 50;
+	p.cont1HistoryPct = 100;
+	p.cont2HistoryPct = 100;
+	p.historyHighFailMargin = 100;
+	p.historyMalusPct = 100;
 	p.timeMovesToGo = 20;
 	p.timeOptimumPct = 100;
 	p.timeMaximumPct = 400;
 	p.timeIterStopPct = 60;
+	p.timePhaseAmpPct = 80;
+	p.timePhaseCenter = 52;
+	p.timePhaseWidth = 14;
+	p.timeFallSlope = 60;
+	p.timeStableSlope = 30;
+	p.timeInstabPct = 150;
 	return p;
 }
 
@@ -273,13 +355,37 @@ constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	p.policyLmrBias = 482;
 	p.policyLmrScale = 256;
 	p.policyLmrMax = 500;
+	p.policyLmr2dSlope = 45;
+	p.policyLmrMaxSlope = 35;
+	p.policyLmrTtPv = 100;
+	p.policyLmrCutNode = 100;
+	p.policyLmrNotImproving = 50;
+	p.policyLmrGivesThreat = 100;
+	p.policyLmrUselessDefend = 2;
 	p.policyPruneMaxDepth = 16;
 	p.policyPruneBias = 351;
 	p.policyPruneSlope = 25;
+	p.lmrDeeperBase = 45;
+	p.lmrDeeperSlope = 2;
+	p.singularMinDepth = 10;
+	p.singularTtDepthMargin = 6;
+	p.singularBetaSlope = 150;
+	p.singularDepthPct = 50;
+	p.singularDoubleExtMargin = 50;
+	p.cont1HistoryPct = 100;
+	p.cont2HistoryPct = 100;
+	p.historyHighFailMargin = 100;
+	p.historyMalusPct = 100;
 	p.timeMovesToGo = 20;
 	p.timeOptimumPct = 100;
 	p.timeMaximumPct = 400;
 	p.timeIterStopPct = 60;
+	p.timePhaseAmpPct = 80;
+	p.timePhaseCenter = 52;
+	p.timePhaseWidth = 14;
+	p.timeFallSlope = 60;
+	p.timeStableSlope = 30;
+	p.timeInstabPct = 150;
 	return p;
 }
 

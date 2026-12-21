@@ -85,14 +85,14 @@ const std::array<float, 256>& lmr_log_table() {
 
 } // namespace
 
-// Exact half-away-from-zero rounding for small non-negative floats (matching
-// `std::lround`) without a `lroundf@plt` libm call in the inner LMR loop.
-// Note: `int(x + 0.5f)` is NOT equivalent at `x = 0.5f - ulp` (rounds up to 1.0f),
-// whereas checking `x - floor(x) >= 0.5f` preserves exact IEEE-754 tie behavior.
-inline int roundNonNegativeToInt(float value) {
-	assert(value >= 0.0f);
+// Exact half-away-from-zero rounding for small non-negative values (matching
+// `std::lround`) without a `lround@plt` libm call in the inner LMR loop.
+// Using `double` ensures adding integer half-ply adjustments preserves all 24
+// mantissa bits of `float rPly` (strict IEEE-754 NFC at default integer offsets).
+inline int roundNonNegativeToInt(double value) {
+	assert(value >= 0.0);
 	const int floored = static_cast<int>(value);
-	return floored + (value - static_cast<float>(floored) >= 0.5f);
+	return floored + (value - static_cast<double>(floored) >= 0.5);
 }
 
 // Compute the per-node Late Move Pruning threshold once before entering the move loop.
@@ -119,10 +119,11 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, D
 }
 
 Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-							   Square lastOppMove, Square move) {
-	if (!applyPolicyLmr || blockReductionAndLmp || !opT || oppMoveThreat >= T4 || lastOppMove == Square::NONE)
+							   Square lastOppMove, Square move, Depth bonus) {
+	if (!applyPolicyLmr || blockReductionAndLmp || !opT || oppMoveThreat >= T4 || lastOppMove == Square::NONE ||
+		bonus <= 0)
 		return 0;
-	return Square::distance(lastOppMove, move) > 4 ? 2 : 0;
+	return Square::distance(lastOppMove, move) > 4 ? bonus : 0;
 }
 
 Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
@@ -137,44 +138,51 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
+	static_assert(static_cast<float>(45) / 100.0f == 0.45f && static_cast<float>(35) / 100.0f == 0.35f,
+				  "Default PolicyLmr2dSlope/PolicyLmrMaxSlope must match legacy float literals bit-for-bit");
 	const auto& logTbl = lmr_log_table();
 	const float logD = std::max(0.0f, logTbl[std::clamp<int>(depth, 1, 255)] - 0.69314718f);
 	const float logM = logTbl[std::clamp(moveCount, 1, 255)];
-	const float r2d = 0.45f * logD * logM;
+	const float r2d = (static_cast<float>(params.policyLmr2dSlope) / 100.0f) * logD * logM;
 
 	const float scaledScore =
 		static_cast<float>(moveScore) * (0.1f / static_cast<float>(std::max(1, params.nnuePolicyWeight)));
 	const float baseBias = params.policyLmrBias * 0.01f - 1.44f;
-	const float maxPly = params.policyLmrMax * 0.01f + 0.35f * r2d;
+	const float maxPly = params.policyLmrMax * 0.01f + (static_cast<float>(params.policyLmrMaxSlope) / 100.0f) * r2d;
 	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
 
-	Depth policyReduction = static_cast<Depth>(roundNonNegativeToInt(2.0f * rPly));
+	// Accumulate node-property adjustments in continuous half-plies before rounding once.
+	// At integer half-ply defaults (-2, +2, +1, -2), `round(max(0, 2*rPly + k))` is
+	// strictly identical to `max(0, round(2*rPly) + k)` while eliminating half-ply dead-zones
+	// during SPSA tuning.
+	double adjHalfPlies = 0.0;
 	if (ttPv)
-		policyReduction -= 2;
+		adjHalfPlies -= static_cast<double>(params.policyLmrTtPv) / 50.0;
 	if (cutNode)
-		policyReduction += 2;
+		adjHalfPlies += static_cast<double>(params.policyLmrCutNode) / 50.0;
 	if (!improving)
-		policyReduction += 1;
+		adjHalfPlies += static_cast<double>(params.policyLmrNotImproving) / 50.0;
 	if (givesThreat)
-		policyReduction -= 2;
-	policyReduction = std::max<Depth>(0, policyReduction);
+		adjHalfPlies -= static_cast<double>(params.policyLmrGivesThreat) / 50.0;
+	const Depth policyReduction =
+		static_cast<Depth>(roundNonNegativeToInt(std::max(0.0, 2.0 * static_cast<double>(rPly) + adjHalfPlies)));
 	return baseReduction + policyReduction;
 }
 
-Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue) {
+Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue, int deeperBase, int deeperSlope) {
 	if (!is_valid(bestValue) || is_decisive(bestValue) || is_decisive(value))
 		return newDepth;
-	const bool doDeeper = value > bestValue + 45 + 2 * newDepth;
+	const bool doDeeper = value > bestValue + deeperBase + deeperSlope * newDepth;
 	const bool doShallower = value < bestValue + newDepth;
 	const Depth researchDepth = newDepth + (doDeeper ? 2 : 0) - (doShallower ? 2 : 0);
 	return std::clamp<Depth>(researchDepth, 1, MAX_PLY - 1);
 }
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
-										   bool pvNode, bool allowDoubleExt) {
+										   bool pvNode, bool allowDoubleExt, int doubleExtMargin) {
 	if (singularValue < singularBeta) {
 		Depth ext = 2;
-		if (!pvNode && allowDoubleExt && singularValue < singularBeta - 50)
+		if (!pvNode && allowDoubleExt && singularValue < singularBeta - doubleExtMargin)
 			ext = 4;
 		return {ext, false};
 	}
@@ -225,10 +233,10 @@ bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
-Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta) {
+Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta, int highFailMargin) {
 	// Skip <= 1-ply leaf cutoffs (depth <= 2) where statBonus(1) == 0 and a +2 jump
-	// magnifies leaf static-eval noise; above 1 ply, reward decisive fail-highs (> beta + 100).
-	return depth + (depth >= 3 && bestValue > beta + 100 ? 2 : 0);
+	// magnifies leaf static-eval noise; above 1 ply, reward decisive fail-highs.
+	return depth + (depth >= 3 && bestValue > beta + highFailMargin ? 2 : 0);
 }
 
 int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT) {
@@ -997,14 +1005,14 @@ void Worker::iterative_deepening() {
 											   ? double(mainThread->bestPreviousAverageScore)
 											   : double(mainThread->bestPreviousScore);
 					const double drop = 0.65 * (mainThread->bestPreviousScore - curScore) + 0.35 * (avgPrev - curScore);
-					fallingEval = std::clamp(1.0 + drop * 0.006, 0.55, 1.65);
+					fallingEval = std::clamp(1.0 + drop * (params.timeFallSlope / 10000.0), 0.55, 1.65);
 				}
 				const int stableDepth = std::max(0, rootDepth - lastBestMoveDepth);
-				timeReduction = 1.0 + 0.030 * std::min(stableDepth, 12);
+				timeReduction = 1.0 + (params.timeStableSlope / 1000.0) * std::min(stableDepth, 12);
 				const double reduction =
 					std::clamp(std::sqrt(std::max(1.0, mainThread->previousTimeReduction)) / timeReduction, 0.72, 1.35);
 				const double avgChanges = totBestMoveChanges / double(threads.size());
-				const double instability = std::clamp(1.0 + 1.5 * avgChanges, 1.0, 2.5);
+				const double instability = std::clamp(1.0 + (params.timeInstabPct / 100.0) * avgChanges, 1.0, 2.5);
 				double effortScale = 1.0;
 				const uint64_t mainNodes = nodes.load(std::memory_order_relaxed);
 				if (doneDepth >= 6 && mainNodes > 0 && double(rootMoves[0].effort) > 0.88 * double(mainNodes) &&
@@ -1424,11 +1432,12 @@ moves_loop:
 		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
 
 		// Step 14. Singular extensions & multi-cut pruning
-		if (!rootNode && depth >= 10 && move == ttData.move && excludedMove == Square::NONE && !opT5 && ttHit &&
-			is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER) &&
-			ttData.depth >= depth - 6 && ss->ply < thisThread->rootDepth * 2) {
-			const Value singularBeta = std::max<Value>(ttData.value - depth * 3 / 2, VALUE_MATED_IN_MAX_PLY + 1);
-			const Depth singularDepth = std::max<Depth>(1, (depth - 2) / 2);
+		if (!rootNode && depth >= params.singularMinDepth && move == ttData.move && excludedMove == Square::NONE &&
+			!opT5 && ttHit && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER) &&
+			ttData.depth >= depth - params.singularTtDepthMargin && ss->ply < thisThread->rootDepth * 2) {
+			const Value singularBeta =
+				std::max<Value>(ttData.value - depth * params.singularBetaSlope / 100, VALUE_MATED_IN_MAX_PLY + 1);
+			const Depth singularDepth = std::max<Depth>(1, (depth - 2) * params.singularDepthPct / 100);
 			const bool savedTtPv = ss->ttPv;
 			const FType savedFT0 = ss->moveFT[P1];
 			const FType savedFT1 = ss->moveFT[P2];
@@ -1452,16 +1461,18 @@ moves_loop:
 				if (value == -VALUE_BLOCKED) {
 					ss->set_db_block_skipped(true);
 				} else {
-					const SingularDecision decision = compute_singular_decision(
-						value, singularBeta, ttData.value, beta, PvNode, ss->ply < thisThread->rootDepth);
+					const SingularDecision decision =
+						compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
+												  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
 					if (decision.multiCut)
 						return singularBeta;
 					if (decision.extension != 0)
 						newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
 				}
 			} else {
-				const SingularDecision decision = compute_singular_decision(value, singularBeta, ttData.value, beta,
-																			PvNode, ss->ply < thisThread->rootDepth);
+				const SingularDecision decision =
+					compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
+											  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
 				if (decision.multiCut)
 					return singularBeta;
 				if (decision.extension != 0)
@@ -1498,14 +1509,15 @@ moves_loop:
 			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
 													ss->ttPv, cutNode, improving || opT, givesThreat, params);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
-			// (distance > 4 from opponent's last move) by 1 full ply (+2 half-plies).
+			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
-												  st.move, move);
+												  st.move, move, params.policyLmrUselessDefend);
 			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed)) {
-				const Depth researchDepth = compute_lmr_research_depth(newDepth, value, bestValue);
+				const Depth researchDepth =
+					compute_lmr_research_depth(newDepth, value, bestValue, params.lmrDeeperBase, params.lmrDeeperSlope);
 				if (researchDepth > lmrDepth)
 					value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, researchDepth, !cutNode);
 			}
@@ -1652,7 +1664,9 @@ moves_loop:
 	// we update the stats of searched moves.
 	else if (bestMove) {
 
-		const int bonus = statBonus(compute_history_bonus_depth(depth, bestValue, beta), params);
+		const int bonus =
+			statBonus(compute_history_bonus_depth(depth, bestValue, beta, params.historyHighFailMargin), params);
+		const int malus = bonus * params.historyMalusPct / 100;
 
 		const int prev1Idx = st.move != Square::NONE ? st.move.moveIndex() : -1;
 		const int prev2Idx =
@@ -1675,15 +1689,15 @@ moves_loop:
 			updateCont(bestMove, bonus);
 			// Decrease stats for all the other played non-best quiet moves
 			for (Square sq : quietsSearched) {
-				mainHistory[us][sq][HIST_QUIET] << -bonus;
-				updateCont(sq, -bonus);
+				mainHistory[us][sq][HIST_QUIET] << -malus;
+				updateCont(sq, -malus);
 			}
 		}
 
 		// Decrease stats for all the other played non-best attack moves
 		for (Square sq : threatsSearched) {
-			mainHistory[us][sq][HIST_THREAT] << -bonus;
-			updateCont(sq, -bonus);
+			mainHistory[us][sq][HIST_THREAT] << -malus;
+			updateCont(sq, -malus);
 		}
 
 		// Update counter move history keyed by opponent's last move

@@ -778,22 +778,27 @@ void MovePicker::extraScore() {
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;
+	const int cont1Pct = params ? params->cont1HistoryPct : 100;
+	const int cont2Pct = params ? params->cont2HistoryPct : 100;
 	const int cmBonus = params ? params->counterMoveBonus : 20;
 	const bool allowCounter = counterMoveHistory && !st.cntT[T5][op] && st.move != Square::NONE;
 	const std::pair<Square, FType> counterEntry =
 		allowCounter ? (*counterMoveHistory)[op][st.move.moveIndex()] : std::pair<Square, FType>{Square::NONE, TNone};
-	const auto* cont1Row =
-		(cont1History && st.move != Square::NONE) ? (*cont1History)[us][st.move.moveIndex()].data() : nullptr;
+	const auto* cont1Row = (cont1History && cont1Pct > 0 && st.move != Square::NONE)
+							   ? (*cont1History)[us][st.move.moveIndex()].data()
+							   : nullptr;
 	const Square prev2Move = pos.cntMove() >= 2 ? pos.prevst().move : Square::NONE;
-	const auto* cont2Row =
-		(cont2History && prev2Move != Square::NONE) ? (*cont2History)[us][prev2Move.moveIndex()].data() : nullptr;
+	const auto* cont2Row = (cont2History && cont2Pct > 0 && prev2Move != Square::NONE)
+							   ? (*cont2History)[us][prev2Move.moveIndex()].data()
+							   : nullptr;
 	const auto* mainHistSide = mainHistory ? (*mainHistory)[us].data() : nullptr;
 	const float policyWeight = hasPolicy ? static_cast<float>(params->nnuePolicyWeight) : 0.0f;
 
-	// Fast path for power-of-two history divisors (including defaults 128 / 256)
+	// Fast path for power-of-two history divisors with unit continuation scaling
 	// replaces hardware `idiv` with branchless shift-with-bias division.
-	const bool pow2Divisors =
-		std::has_single_bit(static_cast<unsigned>(threatDiv)) && std::has_single_bit(static_cast<unsigned>(quietDiv));
+	const bool pow2Divisors = std::has_single_bit(static_cast<unsigned>(threatDiv)) &&
+							  std::has_single_bit(static_cast<unsigned>(quietDiv)) && cont1Pct == 100 &&
+							  cont2Pct == 100;
 	const int threatShift = pow2Divisors ? std::countr_zero(static_cast<unsigned>(threatDiv)) : 0;
 	const int quietShift = pow2Divisors ? std::countr_zero(static_cast<unsigned>(quietDiv)) : 0;
 
@@ -821,9 +826,11 @@ void MovePicker::extraScore() {
 			if (mainHistSide)
 				score += mainHistSide[sq][isThreat ? HIST_THREAT : HIST_QUIET] / hDiv;
 			if (cont1Row)
-				score += cont1Row[moveIdx] / hDiv;
+				score += (cont1Pct == 100) ? (cont1Row[moveIdx] / hDiv)
+										   : (static_cast<int>(cont1Row[moveIdx]) * cont1Pct) / (hDiv * 100);
 			if (cont2Row)
-				score += cont2Row[moveIdx] / hDiv;
+				score += (cont2Pct == 100) ? (cont2Row[moveIdx] / hDiv)
+										   : (static_cast<int>(cont2Row[moveIdx]) * cont2Pct) / (hDiv * 100);
 		}
 
 		if (allowCounter && counterEntry.first == sq && counterEntry.second <= usType)
