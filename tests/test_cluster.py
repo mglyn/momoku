@@ -7486,6 +7486,402 @@ const runCase = async (job, moves) => {
             role_srv.server_close()
             role_store.close()
 
+    def test_astra_r1_worker_pause_resume_strict_draining_trust_idempotency_and_hardening(self) -> None:
+        """Regression tests for Astra R1 P1-01..P1-05 and P2-01..P2-07 through real ClusterWorker control flow."""
+        book = write_tiny_openings(self.tmp_path / "r1_reg.json", 64)
+        dummy_bin = self.tmp_path / "dummy_r1_bin"
+        dummy_bin.write_bytes(b"dummy-r1-bin")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+
+        def make_worker(wid: str, srv_url: str, tok: str, **extra: Any) -> mc.ClusterWorker:
+            cli = [
+                "worker", "--server", srv_url, "--token", tok,
+                "--name", wid, "--worker-id", wid,
+                "--work-dir", str(self.tmp_path / f"work_{wid}"),
+                "--nnue", "<internal>",
+                "--max-threads", str(extra.get("max_threads", 1)),
+                "--slots", str(extra.get("slots", 1)),
+                "--poll", "0.02",
+                "--idle-exit-seconds", "0.1",
+            ]
+            if extra.get("sync_weights"):
+                cli.append("--sync-weights")
+            w_args = mc.build_parser().parse_args(cli)
+            w = mc.ClusterWorker(w_args)
+            w.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+            return w
+
+        # --- P1-01 & P2-01: Real ClusterWorker pause -> submit -> resume continues on SAME worker,
+        #     and paused job with in-flight lease does NOT emit ALL_IDLE ---
+        jid1 = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "r1-pause-resume-worker",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 10,
+                "max_pairs": 3,
+                "batch_size": 3,
+                "no_nnue": True,
+            },
+            token=self.token,
+        )["job_id"]
+        w1 = make_worker("w-r1-pause", self.url, self.token, max_threads=1, slots=1)
+        orig_play_pair = mt.play_opening_pair
+        play_calls = {"n": 0}
+        fleet_while_paused_inflight: dict[str, Any] = {}
+
+        def fake_play_pair_pause(**kwargs: Any) -> dict[str, Any]:
+            play_calls["n"] += 1
+            if play_calls["n"] == 1:
+                # Pause job while pair 0 is in flight; verify fleet stays BUSY (P2-01)!
+                mc.http_json(self.url, f"/api/jobs/{jid1}/pause", "POST", {}, token=self.token)
+                fleet_while_paused_inflight.update(mc.http_json(self.url, "/api/overview")["fleet"])
+                # Deliver heartbeat so worker observes pause_jobs BEFORE finishing pair 0
+                w1._send_heartbeat()
+            return {
+                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "game_cand_white": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "cand_wins": 1, "draws": 0, "cand_losses": 1, "pair_bin": 2,
+            }
+
+        mt.play_opening_pair = fake_play_pair_pause  # type: ignore[assignment]
+        try:
+            cl1 = mc.http_json(
+                self.url, "/api/tasks/claim", "POST",
+                {"worker_id": w1.worker_id, "max_tasks": 3, "max_threads": 1, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+                token=self.token,
+            )
+            self.assertEqual(len(cl1["tasks"]), 3)
+            w1._execute_batch(cl1["job"], cl1["tasks"])
+            # P2-01: fleet was BUSY while paused job had in-flight lease
+            self.assertEqual(fleet_while_paused_inflight.get("state"), "BUSY")
+            # P1-01: worker MUST NOT mark paused job as cancelled!
+            self.assertNotIn(jid1, w1._cancel_jobs)
+            self.assertEqual(play_calls["n"], 1)
+            det_p = mc.http_json(self.url, f"/api/jobs/{jid1}")
+            self.assertEqual(det_p["status"], "paused")
+            self.assertEqual(det_p["done_tasks"], 1)
+
+            # Resume -> SAME worker re-claims and finishes remaining 2 pairs cleanly!
+            mc.http_json(self.url, f"/api/jobs/{jid1}/resume", "POST", {}, token=self.token)
+            cl2 = mc.http_json(
+                self.url, "/api/tasks/claim", "POST",
+                {"worker_id": w1.worker_id, "max_tasks": 3, "max_threads": 1, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+                token=self.token,
+            )
+            self.assertEqual(len(cl2["tasks"]), 2)
+            w1._execute_batch(cl2["job"], cl2["tasks"])
+            self.assertEqual(play_calls["n"], 3)
+            self.assertEqual(mc.http_json(self.url, f"/api/jobs/{jid1}")["done_tasks"], 3)
+        finally:
+            mt.play_opening_pair = orig_play_pair  # type: ignore[assignment]
+
+        # --- P1-02: Strict SPRT paused right before in-flight completion crosses bound with prefetched unstarted task ---
+        jid2 = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "r1-pause-strict-bound",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "strict",
+                "no_nnue": True,
+            },
+            token=self.token,
+        )["job_id"]
+        # Seed 52 double-wins so pair 52 (53rd pair) crosses H1_ACCEPTED bound!
+        pre_c = self.store.claim_tasks("w-seed", max_tasks=52, max_threads=2)
+        self.store.submit_results("w-seed", jid2, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in pre_c["tasks"]])
+        w2 = make_worker("w-r1-bound", self.url, self.token, max_threads=1, slots=1)
+
+        def fake_play_pair_cross_bound(**kwargs: Any) -> dict[str, Any]:
+            # Pause while pair 52 is running and pair 53 is still prefetched in task_queue!
+            mc.http_json(self.url, f"/api/jobs/{jid2}/pause", "POST", {}, token=self.token)
+            w2._send_heartbeat()
+            return {
+                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "game_cand_white": {"winner": "white", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "cand_wins": 2, "draws": 0, "cand_losses": 0, "pair_bin": 4,
+            }
+
+        mt.play_opening_pair = fake_play_pair_cross_bound  # type: ignore[assignment]
+        try:
+            cl_b = mc.http_json(
+                self.url, "/api/tasks/claim", "POST",
+                {"worker_id": w2.worker_id, "max_tasks": 2, "max_threads": 1, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+                token=self.token,
+            )
+            self.assertEqual(len(cl_b["tasks"]), 2)
+            w2._execute_batch(cl_b["job"], cl_b["tasks"])
+            det_b = mc.http_json(self.url, f"/api/jobs/{jid2}")
+            # MUST finalize H1_ACCEPTED cleanly, NEVER INVALID!
+            self.assertEqual(det_b["status"], "H1_ACCEPTED")
+        finally:
+            mt.play_opening_pair = orig_play_pair  # type: ignore[assignment]
+
+        # --- P1-05: 2nd Ctrl+C (KeyboardInterrupt) harvests completed fault and NEVER releases started tasks ---
+        jid5 = self.store.create_sprt_job(
+            {
+                "name": "r1-second-ctrl-c",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 4,
+                "batch_size": 2,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        w5 = make_worker("w-r1-ctrlc", self.url, self.token, max_threads=1, slots=1)
+        orig_wait = mc.concurrent.futures.wait
+
+        def fake_play_fault(**kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("engine exited rc=-11")
+
+        def fake_wait_interrupt(fs: Any, **kwargs: Any) -> Any:
+            # Wait until task 0's future is already done, then raise KeyboardInterrupt like 2nd Ctrl+C!
+            done, pending = orig_wait(fs, timeout=5.0, return_when=mc.concurrent.futures.FIRST_COMPLETED)
+            self.assertTrue(done)
+            raise KeyboardInterrupt
+
+        mt.play_opening_pair = fake_play_fault  # type: ignore[assignment]
+        mc.concurrent.futures.wait = fake_wait_interrupt  # type: ignore[assignment]
+        try:
+            cl5 = self.store.claim_tasks(w5.worker_id, max_tasks=2, max_threads=1)
+            with self.assertRaises(KeyboardInterrupt):
+                w5._execute_batch(cl5["job"], cl5["tasks"])
+        finally:
+            mt.play_opening_pair = orig_play_pair  # type: ignore[assignment]
+            mc.concurrent.futures.wait = orig_wait  # type: ignore[assignment]
+
+        # Task 0 (started, faulted) MUST be spooled & NOT released back to pending; task 1 (unstarted) WAS released!
+        t0_row = self.store.conn.execute("SELECT state FROM tasks WHERE job_id=? AND task_idx=0", (jid5,)).fetchone()
+        t1_row = self.store.conn.execute("SELECT state FROM tasks WHERE job_id=? AND task_idx=1", (jid5,)).fetchone()
+        self.assertEqual(t0_row["state"], "leased")
+        self.assertEqual(t1_row["state"], "pending")
+        self.assertTrue(w5._drain_pending_spool(retries=0, allow_when_stopping=True))
+        self.assertEqual(self.store.get_job_detail(jid5)["status"], "INVALID")
+
+        # --- P1-03, P1-04, P2-05, P2-06: Lease trust snapshot, idempotent community fault, consec reset, summary preserve ---
+        # 1) Trusted lease retried with auth_trust_level='community' MUST still invalidate (P1-03)!
+        jid3 = self.store.create_sprt_job(
+            {
+                "name": "r1-trust-snapshot",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 4,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        c_tr = self.store.claim_tasks("w-mig", max_tasks=1, max_threads=1, auth_trust_level="trusted")
+        r_mig = self.store.submit_results(
+            "w-mig",
+            jid3,
+            [{"task_idx": c_tr["tasks"][0]["task_idx"], "lease_epoch": c_tr["tasks"][0]["lease_epoch"], "fault": "real crash"}],
+            auth_trust_level="community",
+        )
+        self.assertEqual(r_mig["job_status"], "INVALID")
+
+        # 2) Community fault retry idempotency (P1-04), consec_faults reset (P2-06), summary preservation (P2-05)
+        jid4 = self.store.create_sprt_job(
+            {
+                "name": "r1-comm-idem",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "strict",
+                "no_nnue": True,
+            }
+        )["job_id"]
+        self.store.upsert_worker_heartbeat(
+            {"worker_id": "w-comm-r1", "name": "c1", "platform": "Linux", "arch": "x86_64", "max_threads": 2, "slots": 2},
+            auth_contributor="carol",
+            auth_trust_level="community",
+        )
+        c_cm = self.store.claim_tasks("w-comm-r1", max_tasks=1, max_threads=2, auth_contributor="carol", auth_trust_level="community")
+        t_cm = c_cm["tasks"][0]
+        flt_payload = [{"task_idx": t_cm["task_idx"], "lease_epoch": t_cm["lease_epoch"], "fault": "glitch"}]
+        first_sub = self.store.submit_results("w-comm-r1", jid4, flt_payload, auth_contributor="carol", auth_trust_level="community")
+        self.assertEqual(first_sub["accepted"], 1)
+        for _ in range(5):
+            dup_sub = self.store.submit_results("w-comm-r1", jid4, flt_payload, auth_contributor="carol", auth_trust_level="community")
+            self.assertEqual(dup_sub["accepted"], 0)
+            self.assertEqual(dup_sub["duplicates"], 1)
+        w_row = self.store.conn.execute("SELECT fault_count, consec_faults FROM workers WHERE worker_id='w-comm-r1'").fetchone()
+        self.assertEqual(int(w_row["fault_count"]), 1)
+        self.assertEqual(int(w_row["consec_faults"]), 1)
+
+        # Clean submission resets consec_faults to 0 while preserving community_faults in SPRT summary (P2-05 & P2-06)!
+        c_ok = self.store.claim_tasks("w-comm-r1", max_tasks=1, max_threads=2, auth_contributor="carol", auth_trust_level="community")
+        self.store.submit_results(
+            "w-comm-r1",
+            jid4,
+            [make_git_result(c_ok["tasks"][0]["task_idx"], c_ok["tasks"][0]["lease_epoch"])],
+            auth_contributor="carol",
+            auth_trust_level="community",
+        )
+        w_row2 = self.store.conn.execute("SELECT fault_count, consec_faults FROM workers WHERE worker_id='w-comm-r1'").fetchone()
+        self.assertEqual(int(w_row2["fault_count"]), 1)
+        self.assertEqual(int(w_row2["consec_faults"]), 0)
+        self.assertEqual(self.store.get_job_detail(jid4)["community_faults"], 1)
+
+        # Even if job later enters strict draining, replaying the already-handled community fault returns duplicates & NEVER invalidates!
+        c_rest = self.store.claim_tasks("w-tr2", max_tasks=53, max_threads=2)
+        self.store.submit_results("w-tr2", jid4, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in c_rest["tasks"][:-1]])
+        self.assertEqual(self.store.get_job_detail(jid4)["status"], "draining")
+        dup_drain = self.store.submit_results("w-comm-r1", jid4, flt_payload, auth_contributor="carol", auth_trust_level="community")
+        self.assertEqual(dup_drain["duplicates"], 1)
+        self.assertEqual(self.store.get_job_detail(jid4)["status"], "draining")
+        self.store.cancel_job(jid4)
+
+        # --- P2-03: active_seconds capped at lease expiry when checked 1 hour later ---
+        jid_act = self.store.create_sprt_job(
+            {
+                "name": "r1-active-cap",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 4,
+                "lease_ttl_s": 60.0,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        self.store.claim_tasks("w-act", max_tasks=1, max_threads=1)
+        now_t = time.time()
+        with self.store._tx():
+            # Pretend claim started 3660s ago and lease expired 3600s ago (only 60s of active lease!)
+            self.store.conn.execute(
+                "UPDATE jobs SET last_active_at=?, active_seconds=0.0 WHERE job_id=?",
+                (now_t - 3660.0, jid_act),
+            )
+            self.store.conn.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND state='leased'",
+                (now_t - 3600.0, jid_act),
+            )
+        det_act = self.store.get_job_detail(jid_act)
+        self.assertLessEqual(det_act["active_seconds"], 65.0)
+        self.assertGreaterEqual(det_act["active_seconds"], 55.0)
+        self.store.cancel_job(jid_act)
+
+        # --- P2-04: External-engine compatibility check honors local_bin_digests from heartbeat ---
+        ext_sha = "a" * 64
+        jid_ext = self.store.create_sprt_job(
+            {
+                "name": "r1-ext-compat",
+                "preset": "stc",
+                "base_kind": "external",
+                "base_ref": "ext-a",
+                "base_allowed_sha256": {"*": [ext_sha]},
+                "cand_kind": "external",
+                "cand_ref": "ext-b",
+                "cand_allowed_sha256": {"*": [ext_sha]},
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 2,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-no-ext",
+                "name": "no-ext",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "max_threads": 4,
+                "slots": 4,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+                "has_nnue": False,
+                "local_bin_digests": {},
+            }
+        )
+        self.assertEqual(self.store.get_job_detail(jid_ext)["compatible_online_workers"], 0)
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": "w-has-ext",
+                "name": "has-ext",
+                "platform": "Linux",
+                "arch": "x86_64",
+                "max_threads": 4,
+                "slots": 4,
+                "capabilities": list(mc.WORKER_CAPABILITIES),
+                "has_nnue": False,
+                "local_bin_digests": {"ext-a": ext_sha, "ext-b": ext_sha},
+            }
+        )
+        self.assertEqual(self.store.get_job_detail(jid_ext)["compatible_online_workers"], 1)
+        self.store.cancel_job(jid_ext)
+
+        # --- P2-02: --draining-policy elastic fails fast against older Coordinator lacking elastic_draining ---
+        orig_http = mc.http_json
+
+        def fake_old_health(srv_url: str, path: str, *a: Any, **kw: Any) -> dict[str, Any]:
+            if path == "/api/health":
+                return {"ok": True, "protocol_version": 2, "capabilities": ["pinned_reference_nps"]}
+            return orig_http(srv_url, path, *a, **kw)
+
+        mc.http_json = fake_old_health  # type: ignore[assignment]
+        try:
+            with self.assertRaises(RuntimeError) as cap_err:
+                mc.ensure_coordinator_supports_rule(
+                    self.url, "freestyle", self.token, extra_caps=("pinned_reference_nps", "elastic_draining")
+                )
+            self.assertIn("elastic_draining", str(cap_err.exception))
+        finally:
+            mc.http_json = orig_http  # type: ignore[assignment]
+
+        # --- P2-07: Non-ASCII weight filename downloads cleanly without UnicodeEncodeError ---
+        wdir_utf8 = self.tmp_path / "weights_utf8"
+        wdir_utf8.mkdir()
+        utf8_weight = wdir_utf8 / "五子棋权重_v1.bin.lz4"
+        utf8_weight.write_bytes(b"utf8-weight-bytes-123456")
+        utf8_sha = mt.sha256_file(utf8_weight).lower()
+        u_store = mc.ClusterStore(self.tmp_path / "utf8_w.db", repo_dir=REPO_ROOT, weights_dirs=[wdir_utf8])
+        u_srv = mc.ClusterHTTPServer(("127.0.0.1", 0), u_store, token=self.token)
+        u_url = f"http://127.0.0.1:{u_srv.server_address[1]}"
+        ut = threading.Thread(target=u_srv.serve_forever, daemon=True)
+        ut.start()
+        try:
+            w_u = make_worker("w-utf8-sync", u_url, self.token, sync_weights=True)
+            self.assertEqual(w_u._sync_weights_from_coordinator(), 1)
+            self.assertIn(utf8_sha, w_u.nnue_by_sha)
+            # Tampered bytes -> rejected by SHA-256 verification!
+            utf8_weight.write_bytes(b"tampered-bytes")
+            w_u2 = make_worker("w-utf8-bad", u_url, self.token, sync_weights=True)
+            self.assertEqual(w_u2._sync_weights_from_coordinator(), 0)
+            self.assertNotIn(utf8_sha, w_u2.nnue_by_sha)
+        finally:
+            u_srv.shutdown()
+            u_srv.server_close()
+            u_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
