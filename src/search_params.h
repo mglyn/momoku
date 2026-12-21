@@ -93,10 +93,10 @@ struct SearchParams {
 	// timePhaseAmpPct / timePhaseCenter / timePhaseWidth: sigmoid move-phase time curve.
 	// timeFallSlope / timeStableSlope / timeInstabPct: per-iteration dynamic time adjustments.
 	int moveOverhead = 10;
-	int timeMovesToGo = 20;
-	int timeOptimumPct = 100;
-	int timeMaximumPct = 400;
-	int timeIterStopPct = 60;
+	int timeMovesToGo = 19;
+	int timeOptimumPct = 106;
+	int timeMaximumPct = 409;
+	int timeIterStopPct = 63;
 	int timePhaseAmpPct = 80;
 	int timePhaseCenter = 52;
 	int timePhaseWidth = 14;
@@ -215,10 +215,10 @@ inline constexpr std::array<TuneParamDesc, 68> TUNE_PARAM_DESCS{{
 
 	// Clock time management (MoveOverhead is fixed; time cluster is clock-only and must be tuned in --mode clock)
 	{"MoveOverhead", 10, 0, 500, 5, &SearchParams::moveOverhead, "time", "fixed", "fixed"},
-	{"TimeMovesToGo", 20, 6, 60, 2, &SearchParams::timeMovesToGo, "time", "time", "clock"},
-	{"TimeOptimumPct", 100, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "clock"},
-	{"TimeMaximumPct", 400, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "clock"},
-	{"TimeIterStopPct", 60, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "clock"},
+	{"TimeMovesToGo", 19, 6, 60, 2, &SearchParams::timeMovesToGo, "time", "time", "clock"},
+	{"TimeOptimumPct", 106, 25, 300, 10, &SearchParams::timeOptimumPct, "time", "time", "clock"},
+	{"TimeMaximumPct", 409, 100, 1000, 50, &SearchParams::timeMaximumPct, "time", "time", "clock"},
+	{"TimeIterStopPct", 63, 20, 100, 5, &SearchParams::timeIterStopPct, "time", "time", "clock"},
 	{"TimePhaseAmpPct", 80, 0, 200, 10, &SearchParams::timePhaseAmpPct, "time", "time", "clock"},
 	{"TimePhaseCenter", 52, 16, 100, 4, &SearchParams::timePhaseCenter, "time", "time", "clock"},
 	{"TimePhaseWidth", 14, 4, 40, 2, &SearchParams::timePhaseWidth, "time", "time", "clock"},
