@@ -362,7 +362,21 @@ bool PiskvorkSession::ensure_nnue_loaded(bool forceReload, std::string& errorOut
 
 	std::string err;
 	// 1. Explicit CLI / INFO / environment overrides (fail closed — never fall back silently).
+	if (!config_.nnueFile.empty() && is_internal_token(config_.nnueFile)) {
+		if (!engine_.load_nnue(config_.nnueFile, err))
+			return failExplicit("Failed to switch to classical evaluation: " + err);
+		explicitClassical_ = true;
+		emit("MESSAGE Using classical evaluation (<internal>)");
+		return true;
+	}
 	if (curRule == Rule::Renju) {
+		if (!config_.nnueFile.empty()) {
+			if (!engine_.load_nnue(config_.nnueFile, err))
+				return failExplicit("Failed to load Renju NNUE: " + err);
+			explicitClassical_ = false;
+			emit("MESSAGE Loaded Mix9SVQ NNUE: " + config_.nnueFile.filename().string());
+			return true;
+		}
 		const auto b = !config_.nnueBlackFile.empty() ? config_.nnueBlackFile : env_path("MOMOKU_NNUE_BLACK_WEIGHT");
 		const auto w = !config_.nnueWhiteFile.empty() ? config_.nnueWhiteFile : env_path("MOMOKU_NNUE_WHITE_WEIGHT");
 		if (!b.empty() || !w.empty()) {
@@ -385,13 +399,6 @@ bool PiskvorkSession::ensure_nnue_loaded(bool forceReload, std::string& errorOut
 				return failExplicit("Failed to load Renju NNUE: " + err);
 			explicitClassical_ = false;
 			emit("MESSAGE Loaded Mix9SVQ NNUE (renju): " + b.filename().string() + " + " + w.filename().string());
-			return true;
-		}
-		if (!config_.nnueFile.empty() && is_internal_token(config_.nnueFile)) {
-			if (!engine_.load_nnue(config_.nnueFile, err))
-				return failExplicit("Failed to switch to classical evaluation: " + err);
-			explicitClassical_ = true;
-			emit("MESSAGE Using classical evaluation (<internal>)");
 			return true;
 		}
 	} else {
@@ -453,8 +460,10 @@ void PiskvorkSession::handle_start(int width, int height) {
 		emit("ERROR " + nnueErr);
 		return;
 	}
-	apply_memory_limit();
-	memoryConfigured_ = true;
+	// Keep the initial 16 MiB TT until explicit memory config arrives (c-gomoku-cli
+	// sends INFO MAX_MEMORY after START -> OK) or until the first search starts.
+	if (memoryConfigured_)
+		apply_memory_limit();
 	{
 		std::lock_guard<std::mutex> lock(stateMutex_);
 		boardSize_ = width;
@@ -477,8 +486,8 @@ void PiskvorkSession::handle_restart() {
 		emit("ERROR " + nnueErr);
 		return;
 	}
-	apply_memory_limit();
-	memoryConfigured_ = true;
+	if (memoryConfigured_)
+		apply_memory_limit();
 	{
 		std::lock_guard<std::mutex> lock(stateMutex_);
 		if (!started_) {
@@ -513,6 +522,11 @@ void PiskvorkSession::handle_begin() {
 
 void PiskvorkSession::handle_turn(std::string_view arg) {
 	engine_.wait_for_search_finished();
+	std::string nnueErr;
+	if (!ensure_nnue_loaded(/*forceReload=*/false, nnueErr)) {
+		emit("ERROR " + nnueErr);
+		return;
+	}
 	{
 		std::lock_guard<std::mutex> lock(stateMutex_);
 		if (!started_) {
@@ -568,10 +582,15 @@ void PiskvorkSession::handle_info(std::string_view args) {
 	const std::string key = to_upper_ascii(args.substr(0, sp));
 	const std::string_view val = trim_sv(args.substr(sp));
 
-	engine_.wait_for_search_finished();
+	if (key == "SHOW_DETAIL") {
+		if (auto v = parse_int<int>(val))
+			showDetail_.store(std::clamp(*v, 0, 3), std::memory_order_relaxed);
+		return;
+	}
 
 	if (key == "TIMEOUT_TURN") {
 		if (auto v = parse_int<int64_t>(val)) {
+			std::lock_guard<std::mutex> lock(stateMutex_);
 			timeoutTurnMs_ = std::max<int64_t>(0, *v);
 			timeoutTurnSet_ = true;
 		}
@@ -593,10 +612,26 @@ void PiskvorkSession::handle_info(std::string_view args) {
 			timeLeftConsumed_ = false;
 		}
 	} else if (key == "TIME_INCREMENT") {
-		if (auto v = parse_int<int64_t>(val))
+		if (auto v = parse_int<int64_t>(val)) {
+			std::lock_guard<std::mutex> lock(stateMutex_);
 			timeIncrementMs_ = std::max<int64_t>(0, *v);
+		}
+	} else if (key == "MAX_DEPTH") {
+		if (auto v = parse_int<int>(val)) {
+			std::lock_guard<std::mutex> lock(stateMutex_);
+			maxDepth_ = std::clamp(*v, 0, MAX_PLY - 1);
+		}
+	} else if (key == "MAX_NODE") {
+		// Yixin-Board sends -1 (or ULLONG_MAX) to clear an earlier node limit.
+		std::lock_guard<std::mutex> lock(stateMutex_);
+		if (auto sv = parse_int<int64_t>(val); sv && *sv < 0) {
+			maxNodes_ = 0;
+		} else if (auto uv = parse_int<uint64_t>(val)) {
+			maxNodes_ = (*uv == std::numeric_limits<uint64_t>::max()) ? 0 : static_cast<size_t>(*uv);
+		}
 	} else if (key == "MAX_MEMORY") {
 		if (auto v = parse_int<int64_t>(val)) {
+			engine_.wait_for_search_finished();
 			maxMemoryBudgetBytes_ = (*v > 0) ? static_cast<size_t>(*v) : 0;
 			memoryConfigured_ = true;
 			apply_memory_limit();
@@ -604,12 +639,14 @@ void PiskvorkSession::handle_info(std::string_view args) {
 	} else if (key == "HASH_SIZE") {
 		// Yixin-Board extension: TT size in KiB (still capped by MAX_MEMORY if set).
 		if (auto v = parse_int<int64_t>(val); v && *v > 0) {
+			engine_.wait_for_search_finished();
 			requestedHashMb_ = std::clamp(static_cast<size_t>(*v / 1024LL), MIN_HASH_MB, limits_.maxHashMb);
 			memoryConfigured_ = true;
 			apply_memory_limit();
 		}
 	} else if (key == "THREAD_NUM") {
 		if (auto v = parse_int<int64_t>(val); v && *v >= 1) {
+			engine_.wait_for_search_finished();
 			const size_t th = std::clamp(static_cast<size_t>(*v), size_t(1), limits_.maxThreads);
 			engine_.set_options("Threads", th);
 			if (memoryConfigured_)
@@ -624,6 +661,7 @@ void PiskvorkSession::handle_info(std::string_view args) {
 				target = Rule::Renju;
 			else
 				target = Rule::Freestyle;
+			engine_.wait_for_search_finished();
 			if (target != engine_.rule()) {
 				std::string err;
 				engine_.set_rule(target, err);
@@ -642,25 +680,13 @@ void PiskvorkSession::handle_info(std::string_view args) {
 					apply_memory_limit();
 			}
 		}
-	} else if (key == "MAX_DEPTH") {
-		if (auto v = parse_int<int>(val))
-			maxDepth_ = std::clamp(*v, 0, MAX_PLY - 1);
-	} else if (key == "MAX_NODE") {
-		// Yixin-Board sends -1 (or ULLONG_MAX) to clear an earlier node limit.
-		if (auto sv = parse_int<int64_t>(val); sv && *sv < 0) {
-			maxNodes_ = 0;
-		} else if (auto uv = parse_int<uint64_t>(val)) {
-			maxNodes_ = (*uv == std::numeric_limits<uint64_t>::max()) ? 0 : static_cast<size_t>(*uv);
-		}
-	} else if (key == "SHOW_DETAIL") {
-		if (auto v = parse_int<int>(val))
-			showDetail_.store(std::clamp(*v, 0, 3), std::memory_order_relaxed);
 	} else if (key == "NNUE_FILE") {
 		if (!val.empty()) {
+			engine_.wait_for_search_finished();
 			config_.nnueFile = std::filesystem::path(std::string(val));
 			explicitClassical_ = is_internal_token(config_.nnueFile);
 			nnueAttemptedForRule_ = false;
-			if (started_ && engine_.rule() != Rule::Renju) {
+			if (started_) {
 				std::string nnueErr;
 				if (!ensure_nnue_loaded(/*forceReload=*/true, nnueErr))
 					emit("ERROR " + nnueErr);
@@ -670,6 +696,7 @@ void PiskvorkSession::handle_info(std::string_view args) {
 		}
 	} else if (key == "NNUE_BLACK_FILE") {
 		if (!val.empty()) {
+			engine_.wait_for_search_finished();
 			config_.nnueBlackFile = std::filesystem::path(std::string(val));
 			if (!is_internal_token(config_.nnueBlackFile))
 				explicitClassical_ = false;
@@ -686,6 +713,7 @@ void PiskvorkSession::handle_info(std::string_view args) {
 		}
 	} else if (key == "NNUE_WHITE_FILE") {
 		if (!val.empty()) {
+			engine_.wait_for_search_finished();
 			config_.nnueWhiteFile = std::filesystem::path(std::string(val));
 			if (!is_internal_token(config_.nnueWhiteFile))
 				explicitClassical_ = false;
@@ -867,9 +895,18 @@ void PiskvorkSession::start_search_async() {
 		emit("ERROR " + nnueErr);
 		return;
 	}
+	if (!memoryConfigured_) {
+		apply_memory_limit();
+		memoryConfigured_ = true;
+	}
 
 	int64_t effectiveTimeLeft = UNLIMITED_TIME_LEFT;
 	bool hasMatchClock = false;
+	int64_t turnMs = 0;
+	bool turnSet = false;
+	int64_t incMs = 0;
+	size_t nodeLim = 0;
+	int depthLim = 0;
 	std::vector<Square> snapshot;
 	int bSize = RULE_BOARD_SIZE;
 	{
@@ -879,9 +916,14 @@ void PiskvorkSession::start_search_async() {
 								? timeLeftMs_
 								: (timeoutMatchSet_ && timeoutMatchMs_ > 0 ? timeoutMatchMs_ : UNLIMITED_TIME_LEFT);
 		hasMatchClock = matchLimited && effectiveTimeLeft < UNLIMITED_TIME_LEFT;
+		turnMs = timeoutTurnMs_;
+		turnSet = timeoutTurnSet_;
+		incMs = std::max<int64_t>(0, timeIncrementMs_);
+		nodeLim = maxNodes_;
+		depthLim = maxDepth_;
 		activeSearchHasMatchClock_ = hasMatchClock;
 		activeSearchEffectiveTimeLeft_ = effectiveTimeLeft;
-		activeSearchTimeIncrement_ = std::max<int64_t>(0, timeIncrementMs_);
+		activeSearchTimeIncrement_ = incMs;
 		activeSearchStartTime_ = std::chrono::steady_clock::now();
 		snapshot = moves_;
 		bSize = boardSize_;
@@ -889,15 +931,15 @@ void PiskvorkSession::start_search_async() {
 
 	if (hasMatchClock) {
 		const size_t clk = static_cast<size_t>(std::max<int64_t>(1, effectiveTimeLeft));
-		const size_t inc = static_cast<size_t>(std::max<int64_t>(0, timeIncrementMs_));
+		const size_t inc = static_cast<size_t>(incMs);
 		engine_.set_options("clock_p1", clk);
 		engine_.set_options("clock_p2", clk);
 		engine_.set_options("inc_p1", inc);
 		engine_.set_options("inc_p2", inc);
 		// If timeout_turn is a tighter per-move cap than remaining match time, enforce both;
 		// otherwise keep timeout_turn=0 so full game-clock mode (singleForcedMove, singularRootStop) applies.
-		if (timeoutTurnSet_ && timeoutTurnMs_ > 0 && timeoutTurnMs_ < effectiveTimeLeft)
-			engine_.set_options("timeout_turn", static_cast<size_t>(timeoutTurnMs_));
+		if (turnSet && turnMs > 0 && turnMs < effectiveTimeLeft)
+			engine_.set_options("timeout_turn", static_cast<size_t>(turnMs));
 		else
 			engine_.set_options("timeout_turn", 0);
 	} else {
@@ -905,20 +947,20 @@ void PiskvorkSession::start_search_async() {
 		engine_.set_options("clock_p2", 0);
 		engine_.set_options("inc_p1", 0);
 		engine_.set_options("inc_p2", 0);
-		if (timeoutTurnSet_ && timeoutTurnMs_ > 0) {
-			engine_.set_options("timeout_turn", static_cast<size_t>(timeoutTurnMs_));
-		} else if (timeoutTurnSet_ && timeoutTurnMs_ == 0 && maxNodes_ == 0 && maxDepth_ == 0) {
+		if (turnSet && turnMs > 0) {
+			engine_.set_options("timeout_turn", static_cast<size_t>(turnMs));
+		} else if (turnSet && turnMs == 0 && nodeLim == 0 && depthLim == 0) {
 			// Piskvork: timeout_turn=0 without match/node/depth limits means "play as fast as possible".
 			engine_.set_options("timeout_turn", 50);
-		} else if (maxNodes_ == 0 && maxDepth_ == 0) {
-			engine_.set_options("timeout_turn", static_cast<size_t>(std::max<int64_t>(100, timeoutTurnMs_)));
+		} else if (nodeLim == 0 && depthLim == 0) {
+			engine_.set_options("timeout_turn", static_cast<size_t>(std::max<int64_t>(100, turnMs)));
 		} else {
 			engine_.set_options("timeout_turn", 0);
 		}
 	}
 
-	engine_.set_options("nodes_limit", maxNodes_);
-	engine_.set_options("depth_limit", static_cast<size_t>(maxDepth_));
+	engine_.set_options("nodes_limit", nodeLim);
+	engine_.set_options("depth_limit", static_cast<size_t>(depthLim));
 	engine_.set_options("MultiPV", 1);
 	engine_.set_options("swap1", 0);
 	engine_.set_options("swapable", 0);

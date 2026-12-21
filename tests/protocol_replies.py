@@ -1288,6 +1288,13 @@ def check_piskvork_protocol(engine, weight=None):
             if r != "OK":
                 raise AssertionError(f"{good_start!r} must reply OK, got {r!r}")
 
+        # P1-03 (c-gomoku-cli startup order): without --hash or prior INFO MAX_MEMORY,
+        # START 15 must NOT spike TT to 312 MiB before INFO MAX_MEMORY arrives.
+        cli.send("YXSHOWHASHUSAGE")
+        pre_mem_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        if "16 MB" not in pre_mem_msg:
+            raise AssertionError(f"default START must keep 16 MB TT until MAX_MEMORY or search, got {pre_mem_msg!r}")
+
         # P1-03: MAX_MEMORY 64 MiB reserves NNUE+process headroom and caps later HASH_SIZE requests.
         cli.send("INFO MAX_MEMORY 67108864", "INFO HASH_SIZE 131072", "YXSHOWHASHUSAGE")
         hash_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
@@ -1402,11 +1409,13 @@ def check_piskvork_protocol(engine, weight=None):
         cli.send("INFO TIMEOUT_TURN 3000", "INFO TIMEOUT_MATCH 0", "INFO MAX_DEPTH 0", "INFO MAX_NODE 0", "TURN 7,7")
         cli.recv_message_matching(lambda ln: ln.startswith("MESSAGE depth "))
         t0 = time.monotonic()
-        cli.send("YXSTOP")
+        # R2-P2-04: non-mutating INFO SHOW_DETAIL during search must not block subsequent YXSTOP.
+        cli.send("INFO SHOW_DETAIL 1", "YXSTOP")
         move_after_stop, _ = cli.recv_reply()
         stop_elapsed = time.monotonic() - t0
         if stop_elapsed > 1.2 or "," not in move_after_stop:
-            raise AssertionError(f"YXSTOP failed to interrupt search promptly: move={move_after_stop!r} elapsed={stop_elapsed:.3f}s")
+            raise AssertionError(f"YXSTOP after INFO SHOW_DETAIL failed to interrupt search promptly: move={move_after_stop!r} elapsed={stop_elapsed:.3f}s")
+        cli.send("INFO SHOW_DETAIL 2")
 
         # Verify subsequent command responds cleanly immediately after YXSTOP.
         cli.send("ABOUT")
@@ -1428,19 +1437,20 @@ def check_piskvork_protocol(engine, weight=None):
         if not any(ln.startswith("MESSAGE depth 5-") for ln in uncapped_msgs):
             raise AssertionError(f"INFO MAX_NODE -1 failed to clear earlier MAX_NODE 100 limit: {uncapped_msgs!r} (capped={capped_msgs!r})")
 
-        # P2-01: RESTART resets consumed match clock instead of inheriting stale 1ms budget.
+        # P2-01: RESTART resets consumed match clock even without re-sending TIMEOUT_MATCH.
+        # Verify depth reaches >= 9 (which 1ms stale clock cannot reach on a 3-ply position).
         cli.send("RESTART")
         if cli.recv_reply()[0] != "OK":
             raise AssertionError("RESTART failed")
-        cli.send("INFO MAX_DEPTH 0", "INFO TIMEOUT_TURN 0", "INFO TIMEOUT_MATCH 200", "INFO TIME_LEFT 5", "TURN 7,7")
-        cli.recv_reply()
+        cli.send("INFO MAX_DEPTH 0", "INFO TIMEOUT_TURN 0", "INFO TIMEOUT_MATCH 15000", "INFO TIME_LEFT 2", "BOARD", "7,7,2", "8,8,1", "6,7,2", "DONE")
+        _, low_msgs = cli.recv_reply()
         cli.send("RESTART")
         if cli.recv_reply()[0] != "OK":
             raise AssertionError("RESTART failed")
-        cli.send("INFO TIMEOUT_MATCH 60000", "INFO MAX_DEPTH 5", "TURN 7,7")
+        cli.send("INFO MAX_DEPTH 9", "BOARD", "7,7,2", "8,8,1", "6,7,2", "DONE")
         _, fresh_msgs = cli.recv_reply()
-        if not any(ln.startswith("MESSAGE depth 5-") for ln in fresh_msgs):
-            raise AssertionError(f"RESTART inherited stale consumed match clock: {fresh_msgs!r}")
+        if not any(ln.startswith("MESSAGE depth 9-") for ln in fresh_msgs):
+            raise AssertionError(f"RESTART inherited stale consumed match clock: fresh={fresh_msgs!r} low={low_msgs!r}")
 
         # Verify END interrupts a long search immediately.
         cli.send("RESTART")
@@ -1497,6 +1507,37 @@ def check_piskvork_protocol(engine, weight=None):
             r, msgs = cli.recv_reply()
             if r != "OK" or any("Loaded Mix9SVQ NNUE" in m for m in msgs) or not any("Using classical evaluation (<internal>)" in m for m in msgs):
                 raise AssertionError(f"--nnue <internal> must report classical mode without loading dir weights: r={r!r} msgs={msgs!r}")
+            cli.finish()
+
+        with PiskvorkClient(["--piskvork", "--rule", "renju", "--nnue", missing_w]) as cli:
+            cli.send("START 15")
+            r, _ = cli.recv_reply()
+            if not r.startswith("ERROR Failed to load Renju NNUE:"):
+                raise AssertionError(f"Renju with missing --nnue must fail closed, got {r!r}")
+            cli.finish()
+
+        with PiskvorkClient(
+            ["--piskvork", "--rule", "renju", "--nnue", "<internal>"],
+            env={"MOMOKU_NNUE_BLACK_WEIGHT": missing_w, "MOMOKU_NNUE_WHITE_WEIGHT": missing_w},
+        ) as cli:
+            cli.send("START 15")
+            r, msgs = cli.recv_reply()
+            if r != "OK" or not any("Using classical evaluation (<internal>)" in m for m in msgs):
+                raise AssertionError(f"Renju --nnue <internal> must override env weights cleanly: r={r!r} msgs={msgs!r}")
+            cli.finish()
+
+        # R2-P2-05: Failed NNUE config during TURN must not mutate board state before rejecting.
+        with PiskvorkClient(["--piskvork", "--nnue", "<internal>"]) as cli:
+            cli.send("START 15")
+            assert cli.recv_reply()[0] == "OK"
+            cli.send(f"INFO NNUE_FILE {missing_w}")
+            assert cli.recv_reply()[0].startswith("ERROR Failed to load NNUE:")
+            cli.send("TURN 7,7")
+            assert cli.recv_reply()[0].startswith("ERROR Failed to load NNUE:")
+            cli.send("INFO NNUE_FILE <internal>", "INFO MAX_DEPTH 2", "TURN 7,7")
+            recovered_mv, _ = cli.recv_reply()
+            if "," not in recovered_mv or recovered_mv == "7,7":
+                raise AssertionError(f"TURN 7,7 after NNUE recovery should succeed cleanly, got {recovered_mv!r}")
             cli.finish()
 
         with PiskvorkClient() as cli:
