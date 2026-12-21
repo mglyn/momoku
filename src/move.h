@@ -39,7 +39,7 @@ class MovePicker {
 	const ContinuationHistory* cont1History;
 	const ContinuationHistory* cont2History;
 	const SearchParams* params;
-	Depth searchDepth;
+	SearchDepth searchDepth;
 
 	Square ttMove;
 	int stage;
@@ -83,7 +83,7 @@ class MovePicker {
 
   public:
 	MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch, Square ttMove,
-			   const SearchParams* params = nullptr, Depth depth = 0, const ContinuationHistory* c1 = nullptr,
+			   const SearchParams* params = nullptr, SearchDepth depth = 0.0f, const ContinuationHistory* c1 = nullptr,
 			   const ContinuationHistory* c2 = nullptr, bool wideRange = false);
 
 	Square nextMove();

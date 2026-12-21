@@ -67,8 +67,10 @@ static int staticEval(const Position& pos, const SearchParams& params) {
 	return us == P1 ? evalP1 : -evalP1;
 }
 
-static constexpr int statBonus(Depth d, const SearchParams& params) {
-	return std::clamp(params.historyBonusQuad * d * d + params.historyBonusLin * d - params.historyBonusBias, 0, 9000);
+static int statBonus(SearchDepth d, const SearchParams& params) {
+	const float raw = static_cast<float>(params.historyBonusQuad) * d * d +
+					  static_cast<float>(params.historyBonusLin) * d - static_cast<float>(params.historyBonusBias);
+	return std::clamp(static_cast<int>(raw), 0, 9000);
 }
 
 namespace {
@@ -85,63 +87,59 @@ const std::array<float, 256>& lmr_log_table() {
 
 } // namespace
 
-// Exact half-away-from-zero rounding for small non-negative values (matching
-// `std::lround`) without a `lround@plt` libm call in the inner LMR loop.
-// Using `double` ensures adding integer half-ply adjustments preserves all 24
-// mantissa bits of `float rPly` (strict IEEE-754 NFC at default integer offsets).
-inline int roundNonNegativeToInt(double value) {
-	assert(value >= 0.0);
-	const int floored = static_cast<int>(value);
-	return floored + (value - static_cast<double>(floored) >= 0.5);
-}
-
 // Compute the per-node Late Move Pruning threshold once before entering the move loop.
-inline float computeLmpLimit(Depth depth, bool improving, int nnuePruning, int moveCountScale,
+inline float computeLmpLimit(SearchDepth depth, bool improving, int nnuePruning, int moveCountScale,
 							 const SearchParams& params) {
 	const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
 	const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
 	return lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f);
 }
 
-bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, Depth depth, int moveCount, bool rootNode,
-							 int opT5, Depth newDepth) {
-	return moveFromPicker && mpHasPolicyScore && depth >= 4 && moveCount > 1 + rootNode && !opT5 && newDepth > 1;
+bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, SearchDepth depth, int moveCount,
+							 bool rootNode, int opT5, SearchDepth newDepth) {
+	return moveFromPicker && mpHasPolicyScore && depth >= 4.0f && moveCount > 1 + rootNode && !opT5 && newDepth > 1.0f;
 }
 
-bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, Depth depth, int moveScore,
+bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, SearchDepth depth, int moveScore,
 						 const SearchParams& params) {
-	if (!moveFromPicker || !mpHasPolicyScore || opT5 || params.policyPruneMaxDepth <= 0 || depth <= 0 ||
-		depth >= params.policyPruneMaxDepth || params.nnuePolicyWeight <= 0)
+	if (!moveFromPicker || !mpHasPolicyScore || opT5 || params.policyPruneMaxDepth <= 0 || depth <= 0.0f ||
+		depth >= static_cast<SearchDepth>(params.policyPruneMaxDepth) || params.nnuePolicyWeight <= 0)
 		return false;
-	const int64_t rhs =
-		static_cast<int64_t>(params.policyPruneBias - params.policyPruneSlope * depth) * params.nnuePolicyWeight;
-	return static_cast<int64_t>(moveScore) * 32 < rhs;
+	const float rhs =
+		(static_cast<float>(params.policyPruneBias) - static_cast<float>(params.policyPruneSlope) * depth) *
+		static_cast<float>(params.nnuePolicyWeight);
+	return static_cast<float>(moveScore) * 32.0f < rhs;
 }
 
-Depth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-							   Square lastOppMove, Square move, Depth bonus) {
+SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
+									 Square lastOppMove, Square move, Depth bonus) {
 	if (!applyPolicyLmr || blockReductionAndLmp || !opT || oppMoveThreat >= T4 || lastOppMove == Square::NONE ||
 		bonus <= 0)
-		return 0;
-	return Square::distance(lastOppMove, move) > 4 ? bonus : 0;
+		return 0.0f;
+	return Square::distance(lastOppMove, move) > 4 ? static_cast<SearchDepth>(bonus) : 0.0f;
 }
 
-Depth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
-							   bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
+SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
+									 bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
 	if (!useNnue || rootNode || opT5 || !isTtMove || ply >= rootDepth * 2 || !isThreat || moveThreat < T4 ||
 		prevUsMove == Square::NONE)
-		return 0;
-	return Square::distance(prevUsMove, move) <= 4 ? 1 : 0;
+		return 0.0f;
+	return Square::distance(prevUsMove, move) <= 4 ? 1.0f : 0.0f;
 }
 
-Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, bool applyPolicyLmr, int moveScore,
-							bool ttPv, bool cutNode, bool improving, bool givesThreat, const SearchParams& params) {
+SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth baseReduction, bool applyPolicyLmr,
+								  int moveScore, bool ttPv, bool cutNode, bool improving, bool givesThreat,
+								  const SearchParams& params) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
 	static_assert(static_cast<float>(45) / 100.0f == 0.45f && static_cast<float>(35) / 100.0f == 0.35f,
 				  "Default PolicyLmr2dSlope/PolicyLmrMaxSlope must match legacy float literals bit-for-bit");
 	const auto& logTbl = lmr_log_table();
-	const float logD = std::max(0.0f, logTbl[std::clamp<int>(depth, 1, 255)] - 0.69314718f);
+	const float dClamped = std::clamp(depth, 1.0f, 254.0f);
+	const int dIdx = static_cast<int>(dClamped);
+	const float dFrac = dClamped - static_cast<float>(dIdx);
+	const float logVal = logTbl[dIdx] + dFrac * (logTbl[dIdx + 1] - logTbl[dIdx]);
+	const float logD = std::max(0.0f, logVal - 0.69314718f);
 	const float logM = logTbl[std::clamp(moveCount, 1, 255)];
 	const float r2d = (static_cast<float>(params.policyLmr2dSlope) / 100.0f) * logD * logM;
 
@@ -151,9 +149,9 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 	const float maxPly = params.policyLmrMax * 0.01f + (static_cast<float>(params.policyLmrMaxSlope) / 100.0f) * r2d;
 	const float rPly = std::clamp(baseBias + r2d - params.policyLmrScale * 0.01f * scaledScore, 0.0f, maxPly);
 
-	// Accumulate node-property adjustments in exact integer hundredths-of-a-ply before
-	// converting once to half-plies. Avoids floating-point cancellation error (e.g.,
-	// 115/50.0 - 90/50.0 < 0.5) while keeping default integer half-ply offsets 100% NFC.
+	// Accumulate node-property adjustments in exact integer hundredths-of-a-ply, then quantize
+	// to exact 0.25 half-ply (1/8 full ply) dyadic steps so every search depth is IEEE-754 exact
+	// and round-trips losslessly through the piecewise 8-bit TT depth field (flagsMove untouched).
 	int adjHundredths = 0;
 	if (ttPv)
 		adjHundredths -= params.policyLmrTtPv;
@@ -163,42 +161,45 @@ Depth compute_lmr_reduction(Depth depth, int moveCount, Depth baseReduction, boo
 		adjHundredths += params.policyLmrNotImproving;
 	if (givesThreat)
 		adjHundredths -= params.policyLmrGivesThreat;
-	const Depth policyReduction = static_cast<Depth>(roundNonNegativeToInt(
-		std::max(0.0, 2.0 * static_cast<double>(rPly) + static_cast<double>(adjHundredths) / 50.0)));
+	const double rawHalfPlies =
+		std::max(0.0, 2.0 * static_cast<double>(rPly) + static_cast<double>(adjHundredths) / 50.0);
+	const SearchDepth policyReduction = static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0 + 0.5)) * 0.25f;
 	return baseReduction + policyReduction;
 }
 
-Depth compute_lmr_research_depth(Depth newDepth, Value value, Value bestValue, int deeperBase, int deeperSlope) {
+SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase,
+									   int deeperSlope) {
 	if (!is_valid(bestValue) || is_decisive(bestValue) || is_decisive(value))
 		return newDepth;
-	const bool doDeeper = value > bestValue + deeperBase + deeperSlope * newDepth;
-	const bool doShallower = !doDeeper && value < bestValue + newDepth;
-	const Depth researchDepth = newDepth + (doDeeper ? 2 : 0) - (doShallower ? 2 : 0);
-	return std::clamp<Depth>(researchDepth, 1, MAX_PLY - 1);
+	const bool doDeeper = static_cast<float>(value) > static_cast<float>(bestValue) + static_cast<float>(deeperBase) +
+														  static_cast<float>(deeperSlope) * newDepth;
+	const bool doShallower = !doDeeper && static_cast<float>(value) < static_cast<float>(bestValue) + newDepth;
+	const SearchDepth researchDepth = newDepth + (doDeeper ? 2.0f : 0.0f) - (doShallower ? 2.0f : 0.0f);
+	return std::clamp<SearchDepth>(researchDepth, 1.0f, static_cast<SearchDepth>(MAX_PLY - 1));
 }
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
 										   bool pvNode, bool allowDoubleExt, int doubleExtMargin) {
 	if (singularValue < singularBeta) {
-		Depth ext = 2;
+		SearchDepth ext = 2.0f;
 		if (!pvNode && allowDoubleExt && singularValue < singularBeta - doubleExtMargin)
-			ext = 4;
+			ext = 4.0f;
 		return {ext, false};
 	}
 	if (singularBeta >= beta)
-		return {0, true};
+		return {0.0f, true};
 	if (ttValue >= beta)
-		return {-2, false};
-	return {0, false};
+		return {-2.0f, false};
+	return {0.0f, false};
 }
 
-int compute_rfp_margin(Depth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
+int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
 					   const SearchParams& params) {
-	const int perHalfPly = hasTtMove ? params.futilityTtSlope : params.futilitySlope;
-	const int effDepth = std::max<int>(0, depth - 2 - (improving ? 1 : 0));
-	const int futBase = params.futilityBase + perHalfPly * effDepth;
-	const int futMul = nnuePruning == 1 ? 2 : 1;
-	return futBase * futMul * futilityScale / 100;
+	const float perHalfPly = static_cast<float>(hasTtMove ? params.futilityTtSlope : params.futilitySlope);
+	const float effDepth = std::max(0.0f, depth - (improving ? 3.0f : 2.0f));
+	const float futBase = static_cast<float>(params.futilityBase) + perHalfPly * effDepth;
+	const float futMul = nnuePruning == 1 ? 2.0f : 1.0f;
+	return static_cast<int>((futBase * futMul * static_cast<float>(futilityScale)) / 100.0f);
 }
 
 PreviousSearchContext resolve_previous_search_context(const Position& currentPos,
@@ -227,15 +228,15 @@ PreviousSearchContext resolve_previous_search_context(const Position& currentPos
 	return {flipScore(previousScore), flipScore(previousAverageScore), 1.0};
 }
 
-bool can_tt_cutoff(bool pvNode, Depth ttDepth, Depth depth, Value ttValue, Value beta, Bound ttBound) {
+bool can_tt_cutoff(bool pvNode, SearchDepth ttDepth, SearchDepth depth, Value ttValue, Value beta, Bound ttBound) {
 	return !pvNode && ttDepth >= depth && is_valid(ttValue) &&
 		   (ttBound & (ttValue >= beta ? BOUND_LOWER : BOUND_UPPER));
 }
 
-Depth compute_history_bonus_depth(Depth depth, Value bestValue, Value beta, int highFailMargin) {
+SearchDepth compute_history_bonus_depth(SearchDepth depth, Value bestValue, Value beta, int highFailMargin) {
 	// Skip <= 1-ply leaf cutoffs (depth <= 2) where statBonus(1) == 0 and a +2 jump
 	// magnifies leaf static-eval noise; above 1 ply, reward decisive fail-highs.
-	return depth + (depth >= 3 && bestValue > beta + highFailMargin ? 2 : 0);
+	return depth + (depth >= 3.0f && bestValue > beta + highFailMargin ? 2.0f : 0.0f);
 }
 
 int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT) {
@@ -617,16 +618,16 @@ void Worker::start_searching() {
 					(void)ttWriter;
 					if (ttHit && is_valid(ttData.value)) {
 						const Value rootVal = -value_from_tt(ttData.value, 1);
-						if (ttData.bound == BOUND_EXACT && (ttData.depth >= 4 || is_decisive(rootVal))) {
+						if (ttData.bound == BOUND_EXACT && (ttData.depth >= 4.0f || is_decisive(rootVal))) {
 							fastScore = rootVal;
-							fastDepth = std::max<Depth>(1, ttData.depth);
+							fastDepth = std::max<Depth>(1, static_cast<Depth>(ttData.depth));
 						} else if (is_win(rootVal) && (ttData.bound & BOUND_UPPER)) {
 							fastScore = rootVal;
-							fastDepth = std::max<Depth>(1, ttData.depth);
+							fastDepth = std::max<Depth>(1, static_cast<Depth>(ttData.depth));
 							fastBound = "lowerbound";
 						} else if (is_loss(rootVal) && (ttData.bound & BOUND_LOWER)) {
 							fastScore = rootVal;
-							fastDepth = std::max<Depth>(1, ttData.depth);
+							fastDepth = std::max<Depth>(1, static_cast<Depth>(ttData.depth));
 							fastBound = "upperbound";
 						}
 					}
@@ -1060,12 +1061,13 @@ void Worker::clear() {
 }
 
 template <bool UseDb>
-int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cutNode) {
+int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, SearchDepth depth, bool cutNode) {
 
 	bool PvNode = NT != NonPV;
 	bool rootNode = NT == Root;
-	// qsearch if depth <= 0
-	if (depth <= 0) {
+	// qsearch if depth < 0.5f (centered half-ply boundary matching integer rounding,
+	// while keeping every search() node at depth >= 0.5f > DEPTH_QS = 0.0f in TT)
+	if (depth < 0.5f) {
 		if constexpr (UseDb) {
 			ss->set_db_block_skipped(false);
 			if (!rootNode && (!dbConfig.readonly || pos.cntMove() <= static_cast<int>(dbMaxStones))) {
@@ -1086,7 +1088,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
 	assert(PvNode || (alpha == beta - 1));
-	assert(0 < depth && depth < MAX_PLY);
+	assert(0.5f <= depth && depth < static_cast<SearchDepth>(MAX_PLY));
 	assert(!(PvNode && cutNode));
 
 	const StateInfo& st = pos.st();
@@ -1094,7 +1096,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	Key posKey;
 	Square move, bestMove;
 	const Square excludedMove = ss->excludedMove;
-	Depth newDepth;
+	SearchDepth newDepth;
 	Value bestValue, value, eval;
 	int opT5, opT;
 
@@ -1196,9 +1198,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	if constexpr (UseDb) {
 		if (!dbConfig.readonly || (!rootNode && pos.cntMove() <= static_cast<int>(dbMaxStones))) {
 			Value dbCutValue;
-			const Depth ttEffDepth = ttHit ? ttData.depth : DEPTH_UNSEARCHED;
-			if (DbSearch::probe_node(dbClient, dbConfig, rootDepth, PvNode, rootNode, pos, ss, alpha, beta, depth,
-									 ttEffDepth, posKey, ttWriter, tt.generation(), db, dbCutValue))
+			const Depth ttEffDepth = ttHit ? static_cast<Depth>(std::ceil(ttData.depth)) : DEPTH_UNSEARCHED;
+			if (DbSearch::probe_node(dbClient, dbConfig, rootDepth, PvNode, rootNode, pos, ss, alpha, beta,
+									 static_cast<Depth>(std::ceil(depth)), ttEffDepth, posKey, ttWriter,
+									 tt.generation(), db, dbCutValue))
 				return dbCutValue;
 		}
 	}
@@ -1247,9 +1250,12 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// If eval is really low, skip search entirely and return the qsearch value.
 	// For PvNodes, we must have a guard against mates being returned.
 	{
-		const int maxRazorDepth = nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth;
-		const int razorMargin =
-			(params.razorQuad * depth * depth + params.razorBase) * (nnuePruning == 1 ? 2 : 1) * razorScale / 100;
+		const float maxRazorDepth =
+			static_cast<float>(nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth);
+		const int razorMargin = static_cast<int>(
+			((static_cast<float>(params.razorQuad) * depth * depth + static_cast<float>(params.razorBase)) *
+			 (nnuePruning == 1 ? 2.0f : 1.0f) * static_cast<float>(razorScale)) /
+			100.0f);
 		if (nnuePruning != 2 && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning &&
 			!DbSearch::has_determined_label(db) && !PvNode && depth < maxRazorDepth && !is_win(alpha) &&
 			eval + razorMargin < alpha) {
@@ -1280,9 +1286,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Skip IIR on nodes with a determined DB label (matching Razoring/RFP) so shallow PV searches
 	// never dive straight into raw qsearch() and drop an already-hit trusted LABEL_WIN/LABEL_LOSE.
 	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
-		params.iirReduction > 0 && (PvNode || (cutNode && depth >= params.iirCutDepth)) && !ttData.move) {
-		depth -= params.iirReduction;
-		if (depth <= 0)
+		params.iirReduction > 0 && (PvNode || (cutNode && depth >= static_cast<SearchDepth>(params.iirCutDepth))) &&
+		!ttData.move) {
+		depth -= static_cast<SearchDepth>(params.iirReduction);
+		if (depth < 0.5f)
 			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
 	}
 
@@ -1290,7 +1297,7 @@ moves_loop:
 	// Dual-range candidate policy: use wider SQUARE3_LINE4 at root and deep PV nodes
 	// (plus lazy expansion on losing-defense fallback), while keeping compact SQUARE2_LINE3
 	// on routine interior nodes to avoid MovePicker/NNUE policy O(N) overhead.
-	const bool wideRange = rootNode || (PvNode && depth >= 10);
+	const bool wideRange = rootNode || (PvNode && depth >= 10.0f);
 	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
 				  &cont2History, wideRange);
 
@@ -1427,15 +1434,21 @@ moves_loop:
 				break;
 		}
 
-		newDepth = depth - (opT5 ? 0 : (opT ? 1 : 2));
+		newDepth = depth - (opT5 ? 0.0f : (opT ? 1.0f : 2.0f));
 
 		// Step 14. Singular extensions & multi-cut pruning
-		if (!rootNode && depth >= params.singularMinDepth && move == ttData.move && excludedMove == Square::NONE &&
-			!opT5 && ttHit && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER) &&
-			ttData.depth >= depth - params.singularTtDepthMargin && ss->ply < thisThread->rootDepth * 2) {
-			const Value singularBeta =
-				std::max<Value>(ttData.value - depth * params.singularBetaSlope / 100, VALUE_MATED_IN_MAX_PLY + 1);
-			const Depth singularDepth = std::max<Depth>(1, (depth - 2) * params.singularDepthPct / 100);
+		if (!rootNode && depth >= static_cast<SearchDepth>(params.singularMinDepth) && move == ttData.move &&
+			excludedMove == Square::NONE && !opT5 && ttHit && is_valid(ttData.value) && !is_decisive(ttData.value) &&
+			(ttData.bound & BOUND_LOWER) &&
+			ttData.depth >= depth - static_cast<SearchDepth>(params.singularTtDepthMargin) &&
+			ss->ply < thisThread->rootDepth * 2) {
+			const Value singularBeta = std::max<Value>(
+				ttData.value - static_cast<Value>((depth * static_cast<float>(params.singularBetaSlope)) / 100.0f),
+				VALUE_MATED_IN_MAX_PLY + 1);
+			const double rawSingularDepth =
+				(static_cast<double>(depth) - 2.0) * static_cast<double>(params.singularDepthPct) / 100.0;
+			const SearchDepth singularDepth =
+				std::max<SearchDepth>(1.0f, static_cast<SearchDepth>(std::floor(rawSingularDepth * 4.0)) * 0.25f);
 			const bool savedTtPv = ss->ttPv;
 			const FType savedFT0 = ss->moveFT[P1];
 			const FType savedFT1 = ss->moveFT[P2];
@@ -1464,8 +1477,9 @@ moves_loop:
 												  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
 					if (decision.multiCut)
 						return singularBeta;
-					if (decision.extension != 0)
-						newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
+					if (decision.extension != 0.0f)
+						newDepth = std::clamp<SearchDepth>(newDepth + decision.extension, 1.0f,
+														   static_cast<SearchDepth>(MAX_PLY - 1));
 				}
 			} else {
 				const SingularDecision decision =
@@ -1473,15 +1487,16 @@ moves_loop:
 											  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
 				if (decision.multiCut)
 					return singularBeta;
-				if (decision.extension != 0)
-					newDepth = std::clamp<Depth>(newDepth + decision.extension, 1, MAX_PLY - 1);
+				if (decision.extension != 0.0f)
+					newDepth = std::clamp<SearchDepth>(newDepth + decision.extension, 1.0f,
+													   static_cast<SearchDepth>(MAX_PLY - 1));
 			}
-		} else if (const Depth ttExt = near_b4_ttmove_extension(
+		} else if (const SearchDepth ttExt = near_b4_ttmove_extension(
 					   useNnue, rootNode, opT5, move == ttData.move, ss->ply, thisThread->rootDepth,
 					   pos.isThreatType(us, ss->moveFT[us]), ss->moveFT[us], pos.prevst().move, move);
-				   ttExt > 0) {
+				   ttExt > 0.0f) {
 			// Rapfi-style near-B4 ttMove half-ply extension when singular extension did not run.
-			newDepth = std::min<Depth>(newDepth + ttExt, MAX_PLY - 1);
+			newDepth = std::min<SearchDepth>(newDepth + ttExt, static_cast<SearchDepth>(MAX_PLY - 1));
 		}
 
 		// Step 15. Make the move
@@ -1500,21 +1515,24 @@ moves_loop:
 		if (!PvNode || bestValue > -VALUE_INFINITE) {
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
 			// re-search depth from the margin over bestValue and re-search only if deeper.
-			const Depth baseReduction = (cutNode && !opT && trivialMove && depth >= 8 && moveCount >= 4) ? 2 : 0;
+			const SearchDepth baseReduction =
+				(cutNode && !opT && trivialMove && depth >= 8.0f && moveCount >= 4) ? 2.0f : 0.0f;
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			Depth reduction = compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(),
-													ss->ttPv, cutNode, improving || opT, givesThreat, params);
+			SearchDepth reduction =
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
+									  cutNode, improving || opT, givesThreat, params);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
 												  st.move, move, params.policyLmrUselessDefend);
-			const Depth lmrDepth = reduction > 0 ? std::max(newDepth - reduction, 1) : newDepth;
+			const SearchDepth lmrDepth =
+				reduction > 0.0f ? std::max<SearchDepth>(newDepth - reduction, 1.0f) : newDepth;
 			const bool childCutNode = (lmrDepth < newDepth || PvNode) ? true : !cutNode;
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed)) {
-				const Depth researchDepth =
+				const SearchDepth researchDepth =
 					compute_lmr_research_depth(newDepth, value, bestValue, params.lmrDeeperBase, params.lmrDeeperSlope);
 				if (researchDepth > lmrDepth)
 					value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, researchDepth, !cutNode);
@@ -1529,7 +1547,7 @@ moves_loop:
 
 			// Extend move from transposition table if we are about to dive into qsearch
 			if (move == ttData.move && ss->ply <= thisThread->rootDepth * 2)
-				newDepth = std::max(newDepth, 1);
+				newDepth = std::max<SearchDepth>(newDepth, 1.0f);
 
 			value = -search<UseDb>(PV, pos, ss + 1, -beta, -alpha, newDepth, false);
 		}
@@ -1706,16 +1724,18 @@ moves_loop:
 	// If no good move is found and the previous position was ttPv, then the previous
 	// opponent move is probably good and the new position is added to the search tree.
 	if (bestValue <= alpha)
-		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3);
+		ss->ttPv = ss->ttPv || ((ss - 1)->ttPv && depth > 3.0f);
 
 	Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
 
+	const Depth dbWriteDepth = static_cast<Depth>(std::floor(depth));
+
 	if constexpr (UseDb) {
 		if (!dbConfig.readonly && !threads.stop.load(std::memory_order_relaxed) && !(rootNode && thisThread->pvIdx))
-			DbSearch::write_node(dbClient, dbConfig, PvNode, rootNode, pos, ss, depth, bestValue, bound, excludedMove,
-								 ss->db_block_skipped(), db);
+			DbSearch::write_node(dbClient, dbConfig, PvNode, rootNode, pos, ss, dbWriteDepth, bestValue, bound,
+								 excludedMove, ss->db_block_skipped(), db);
 		if (!rootNode && db.hit && (PvNode || db.labelBound != BOUND_NONE))
-			DbSearch::adjust_pv_value(PvNode, alpha, beta, depth, bestMove, ss, db, bestValue, bound);
+			DbSearch::adjust_pv_value(PvNode, alpha, beta, dbWriteDepth, bestMove, ss, db, bestValue, bound);
 	}
 
 	const bool skipTtForBlock = [&]() {
@@ -1739,8 +1759,8 @@ moves_loop:
 	return bestValue;
 }
 
-template Value Worker::search<false>(NType, Position&, Stack*, Value, Value, Depth, bool);
-template Value Worker::search<true>(NType, Position&, Stack*, Value, Value, Depth, bool);
+template Value Worker::search<false>(NType, Position&, Stack*, Value, Value, SearchDepth, bool);
+template Value Worker::search<true>(NType, Position&, Stack*, Value, Value, SearchDepth, bool);
 
 int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta) {
 	this->qnodes++;
@@ -1807,7 +1827,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 	pvHit = ttHit && ttData.is_pv;
 
 	// At non-PV nodes we check for an early TT cutoff
-	if (!PvNode && ttData.depth >= DEPTH_QS &&
+	if (!PvNode && ttData.depth >= static_cast<SearchDepth>(DEPTH_QS) &&
 		is_valid(ttData.value) // Can happen when !ttHit or when access race in probe()
 		&& (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))) {
 		return ttData.value;

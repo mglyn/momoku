@@ -69,6 +69,10 @@ constexpr int MAX_MOVE = MAX_GAME_LENGTH * MAX_GAME_LENGTH + 1;
 constexpr int CAND_RANGE = 3;
 
 using Depth = int;
+// Continuous floating-point depth in half-ply units (2.0f = 1 full ply, 1.0f = 0.5 ply)
+// used inside recursive Worker::search() and its depth-dependent pruning/LMR helpers.
+// Keeps identical units to integer Depth (TT, UCI, rootDepth, SearchParams) with zero scaling drift.
+using SearchDepth = float;
 // Value is used as an alias for int, this is done to differentiate between a search
 // value and any other integer value. The values used in search are always supposed
 // to be in the range (-VALUE_NONE, VALUE_NONE] and should not exceed this range.

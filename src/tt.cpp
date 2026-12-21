@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -34,13 +35,46 @@ constexpr uint16_t TT_MOVE_MASK = (1U << TT_MOVE_BITS) - 1;
 constexpr int TT_BOUND_SHIFT = 13;
 constexpr int TT_PV_SHIFT = 15;
 
+// Pack 10-bit uniform 1/8-ply (0.25 half-ply) depth + 6-bit generation into 16 bits,
+// leaving flagsMove bits 0..12 (13 bits) completely untouched for future larger boards:
+//   depthCode 0       : empty slot
+//   depthCode 1       : DEPTH_UNSEARCHED (-2.0 half-plies)
+//   depthCode 2       : DEPTH_QS (0.0 half-plies)
+//   depthCode 3..1023 : (code - 2) * 0.25f half-plies -> [0.25 .. 255.25] half-plies (127.625 full plies)
+// Fits MAX_PLY - 1 (249 half-plies, DB exact labels) losslessly with zero piecewise branching.
+constexpr int TT_DEPTH_BITS = 10;
+constexpr uint16_t TT_DEPTH_MASK = (1U << TT_DEPTH_BITS) - 1; // 1023
+constexpr int TT_GEN_SHIFT = 10;
+constexpr uint8_t TT_GEN_MASK = (1U << (16 - TT_DEPTH_BITS)) - 1; // 63 (64 generations)
+constexpr uint16_t TT_CODE_UNSEARCHED = 1;
+constexpr uint16_t TT_CODE_QS = 2;
+
+static_assert(TT_CODE_QS + (MAX_PLY - 1) * 4 <= TT_DEPTH_MASK,
+			  "10-bit uniform 1/8-ply TT depth must losslessly encode up to MAX_PLY - 1");
+
+inline uint16_t encode_tt_depth(SearchDepth d) {
+	if (d < 0.0f)
+		return TT_CODE_UNSEARCHED;
+	if (d < 0.25f)
+		return TT_CODE_QS;
+	const int q = int(TT_CODE_QS) + static_cast<int>(std::floor(d * 4.0f));
+	return static_cast<uint16_t>(std::min<int>(TT_DEPTH_MASK, q));
+}
+
+inline SearchDepth decode_tt_depth(uint16_t code) {
+	if (code == 0)
+		return static_cast<SearchDepth>(DEPTH_ENTRY_OFFSET);
+	if (code == TT_CODE_UNSEARCHED)
+		return static_cast<SearchDepth>(DEPTH_UNSEARCHED);
+	return static_cast<SearchDepth>(int(code) - int(TT_CODE_QS)) * 0.25f;
+}
+
 union TTEntryPayload {
 	struct Fields {
 		int16_t value;
 		int16_t eval;
 		uint16_t flagsMove;
-		uint8_t depth;
-		uint8_t generation;
+		uint16_t depthGen;
 	} fields;
 	uint32_t words[2];
 };
@@ -54,20 +88,28 @@ struct TTEntrySnapshot {
 	uint32_t key() const {
 		return key32 ^ payload.words[0] ^ payload.words[1];
 	}
-	bool occupied() const {
-		return payload.fields.depth != 0;
+	uint16_t depth_code() const {
+		return payload.fields.depthGen & TT_DEPTH_MASK;
 	}
-	int depth() const {
-		return int(payload.fields.depth) + DEPTH_ENTRY_OFFSET;
+	bool occupied() const {
+		return depth_code() != 0;
+	}
+	SearchDepth depth() const {
+		return decode_tt_depth(depth_code());
 	}
 	uint8_t generation() const {
-		return payload.fields.generation;
+		return static_cast<uint8_t>((payload.fields.depthGen >> TT_GEN_SHIFT) & TT_GEN_MASK);
 	}
 	uint8_t age(uint8_t currentGeneration) const {
-		return uint8_t(currentGeneration - payload.fields.generation);
+		return static_cast<uint8_t>((currentGeneration - generation()) & TT_GEN_MASK);
 	}
 	int replacement_score(uint8_t currentGeneration) const {
-		return int(payload.fields.depth) - int(age(currentGeneration));
+		const uint16_t code = depth_code();
+		if (code == 0)
+			return std::numeric_limits<int>::min();
+		// Preserve exact baseline 2-half-ply (8-unit) gap between DEPTH_QS (code 2) and DEPTH_UNSEARCHED (-6).
+		const int depthScore = (code == TT_CODE_UNSEARCHED) ? -6 : int(code);
+		return depthScore - int(age(currentGeneration)) * 4;
 	}
 	Square move() const {
 		return Square(int(payload.fields.flagsMove & TT_MOVE_MASK));
@@ -113,7 +155,8 @@ struct TTEntry {
 	}
 
   public:
-	void save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation);
+	void save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+			  uint8_t generation);
 };
 
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "TTEntry requires lock-free 32-bit atomics");
@@ -126,7 +169,8 @@ struct TTBucket {
 
 static_assert(sizeof(TTBucket) == 64, "TT bucket must occupy one cache line");
 
-void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval, uint8_t generation) {
+void TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+				   uint8_t generation) {
 
 	const TTEntrySnapshot previous = load();
 	const uint32_t newKey = uint32_t(key);
@@ -134,7 +178,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 
 	// Keep a substantially deeper non-exact entry for the same position,
 	// updating only its move if a new non-empty move was discovered.
-	if (bound != BOUND_EXACT && sameKey && depth + 2 < previous.depth()) {
+	if (bound != BOUND_EXACT && sameKey && depth + 2.0f < previous.depth()) {
 		if (move != Square::NONE && move != previous.move()) {
 			assert(move._sq >= 0 && move._sq <= TT_MOVE_MASK);
 			TTEntrySnapshot updated = previous;
@@ -148,7 +192,8 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 	if (move == Square::NONE && sameKey)
 		move = previous.move();
 
-	assert(depth > DEPTH_ENTRY_OFFSET && depth < DEPTH_ENTRY_OFFSET + 256);
+	const uint16_t encodedDepth = encode_tt_depth(depth);
+	assert(encodedDepth != 0);
 	assert(move._sq >= 0 && move._sq <= TT_MOVE_MASK);
 	assert(value >= -VALUE_INFINITE && value <= VALUE_NONE);
 	assert(eval >= -VALUE_INFINITE && eval <= VALUE_NONE);
@@ -158,8 +203,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 	replacement.payload.fields.eval = int16_t(eval);
 	replacement.payload.fields.flagsMove =
 		uint16_t(move._sq) | uint16_t(bound) << TT_BOUND_SHIFT | uint16_t(pv) << TT_PV_SHIFT;
-	replacement.payload.fields.depth = uint8_t(depth - DEPTH_ENTRY_OFFSET);
-	replacement.payload.fields.generation = generation;
+	replacement.payload.fields.depthGen = encodedDepth | (uint16_t(generation & TT_GEN_MASK) << TT_GEN_SHIFT);
 	replacement.key32 = newKey ^ replacement.payload.words[0] ^ replacement.payload.words[1];
 
 	store(replacement);
@@ -167,7 +211,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, int depth, Square
 
 TTWriter::TTWriter(TTEntry* entry) : entry(entry) {}
 
-void TTWriter::write(Key key, Value value, bool pv, Bound bound, int depth, Square move, Value eval,
+void TTWriter::write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
 					 uint8_t generation) {
 	entry->save(key, value, pv, bound, depth, move, eval, generation);
 }
@@ -210,7 +254,7 @@ int TranspositionTable::hashfull(int maxAge) const {
 	if (!table || !bucketCount)
 		return 0;
 
-	const uint8_t currentGen = generation8.load(std::memory_order_relaxed);
+	const uint8_t currentGen = generation();
 	const size_t sampleBuckets = std::min<size_t>(1'000, bucketCount);
 	size_t occupied = 0;
 	for (size_t index = 0; index < sampleBuckets; ++index) {
@@ -232,12 +276,12 @@ void TranspositionTable::new_search() {
 }
 
 uint8_t TranspositionTable::generation() const {
-	return generation8.load(std::memory_order_relaxed);
+	return static_cast<uint8_t>(generation8.load(std::memory_order_relaxed) & TT_GEN_MASK);
 }
 
 std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 
-	const uint8_t currentGen = generation8.load(std::memory_order_relaxed);
+	const uint8_t currentGen = generation();
 	TTEntry* const entries = first_entry(key);
 	const uint32_t key32 = uint32_t(key);
 	TTEntry* replacement = &entries[0];
@@ -250,7 +294,7 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 			// generation; this avoids dirtying shared cache lines on hot TT hits.
 			if (snapshot.generation() != currentGen) {
 				TTEntrySnapshot refreshed = snapshot;
-				refreshed.payload.fields.generation = currentGen;
+				refreshed.payload.fields.depthGen = snapshot.depth_code() | (uint16_t(currentGen) << TT_GEN_SHIFT);
 				refreshed.key32 = key32 ^ refreshed.payload.words[0] ^ refreshed.payload.words[1];
 				entries[slot].store(refreshed);
 			}
@@ -264,8 +308,10 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(Key key) const {
 		}
 	}
 
-	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, DEPTH_ENTRY_OFFSET, BOUND_NONE, false},
-			TTWriter(replacement)};
+	return {
+		false,
+		TTData{Square::NONE, VALUE_NONE, VALUE_NONE, static_cast<SearchDepth>(DEPTH_ENTRY_OFFSET), BOUND_NONE, false},
+		TTWriter(replacement)};
 }
 
 std::pair<bool, TTData> TranspositionTable::probe_readonly(Key key) const {
@@ -276,7 +322,8 @@ std::pair<bool, TTData> TranspositionTable::probe_readonly(Key key) const {
 		if (snapshot.occupied() && snapshot.key() == key32)
 			return {true, snapshot.read()};
 	}
-	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, DEPTH_ENTRY_OFFSET, BOUND_NONE, false}};
+	return {false, TTData{Square::NONE, VALUE_NONE, VALUE_NONE, static_cast<SearchDepth>(DEPTH_ENTRY_OFFSET),
+						  BOUND_NONE, false}};
 }
 
 TTEntry* TranspositionTable::first_entry(Key key) const {

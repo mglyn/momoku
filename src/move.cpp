@@ -323,7 +323,7 @@ inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchPar
 } // namespace
 
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
-					   Square ttMove, const SearchParams* params, Depth depth, const ContinuationHistory* c1,
+					   Square ttMove, const SearchParams* params, SearchDepth depth, const ContinuationHistory* c1,
 					   const ContinuationHistory* c2, bool wideRange)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
 	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange), wideExpanded(wideRange),
@@ -338,7 +338,8 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 }
 
 bool MovePicker::shouldUseNnuePolicy() const {
-	if (!params || params->nnuePolicyWeight <= 0 || searchDepth < params->nnuePolicyMinDepth || !Nnue::enabled() ||
+	if (!params || params->nnuePolicyWeight <= 0 ||
+		searchDepth < static_cast<SearchDepth>(params->nnuePolicyMinDepth) - 0.5f || !Nnue::enabled() ||
 		pos.cntMove() == 0)
 		return false;
 	const Piece us = pos.side_to_move(), op = ~us;
@@ -753,7 +754,7 @@ void MovePicker::extraScore() {
 	// lazy wide fallback). Zero `moveVals[curIdx]` so `popBestMove()` never reads
 	// an uninitialized slot from `pushUnscoredMove()`.
 	const bool hadPriorMoves = ttMove != Square::NONE || (usedCompactCandidates && wideExpanded);
-	if (count == 1 && (!useNnuePolicy || searchDepth < 4 || !hadPriorMoves)) {
+	if (count == 1 && (!useNnuePolicy || searchDepth < 4.0f || !hadPriorMoves)) {
 		moveVals[curIdx] = 0;
 		return;
 	}
