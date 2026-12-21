@@ -1179,6 +1179,207 @@ def check_database_protocol(engine_path: str) -> None:
                 )
 
 
+def check_piskvork_protocol(engine, weight=None):
+    import os
+
+    def run_piskvork(args, commands, *, env=None):
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        # Ensure stray host env vars don't interfere with explicit discovery assertions.
+        if not env or "MOMOKU_NNUE_WEIGHT" not in env:
+            full_env.pop("MOMOKU_NNUE_WEIGHT", None)
+        if not env or "MOMOKU_NNUE_BLACK_WEIGHT" not in env:
+            full_env.pop("MOMOKU_NNUE_BLACK_WEIGHT", None)
+        if not env or "MOMOKU_NNUE_WHITE_WEIGHT" not in env:
+            full_env.pop("MOMOKU_NNUE_WHITE_WEIGHT", None)
+        if not env or "MOMOKU_NNUE_DIR" not in env:
+            full_env.pop("MOMOKU_NNUE_DIR", None)
+        script = "\n".join(commands) + "\n"
+        res = subprocess.run(
+            [engine, *args],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=full_env,
+        )
+        if res.returncode != 0:
+            raise AssertionError(
+                f"piskvork command failed (rc={res.returncode}): args={args!r}\n"
+                f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+            )
+        return [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+
+    def non_message_lines(lines):
+        return [ln for ln in lines if not ln.startswith("MESSAGE ")]
+
+    # 1. Auto-detection on first Piskvork command (no --piskvork flag), core commands,
+    #    grouped/alternating BOARD, Standard & Renju rules, YXSHOWFORBID, TAKEBACK, RESTART.
+    std_b_moves = [(5, 7), (6, 7), (7, 7), (9, 7), (10, 7), (7, 6), (7, 8), (7, 9)]
+    std_w_moves = [(7, 5), (0, 1), (0, 3), (14, 0), (14, 2), (14, 4), (0, 6), (0, 8)]
+    # Grouped BOARD: all field=1 first, then all field=2 (tests interleaving + parity).
+    grouped_board_cmds = ["BOARD"] + [f"{x},{y},1" for x, y in std_b_moves] + [f"{x},{y},2" for x, y in std_w_moves] + ["DONE"]
+    # Renju White overline win (6 opponent Black stones, 5 self White stones -> odd ply, engine is White).
+    rj_w_black = [(0, 0), (0, 2), (0, 4), (0, 6), (0, 8), (14, 0)]
+    rj_w_white = [(5, 7), (6, 7), (7, 7), (9, 7), (10, 7)]
+    rj_white_board = ["BOARD"]
+    for i in range(len(rj_w_black)):
+        rj_white_board.append(f"{rj_w_black[i][0]},{rj_w_black[i][1]},2")
+        if i < len(rj_w_white):
+            rj_white_board.append(f"{rj_w_white[i][0]},{rj_w_white[i][1]},1")
+    rj_white_board.append("DONE")
+
+    lines = run_piskvork(
+        [],
+        [
+            "ABOUT",
+            "START 19",
+            "RECTSTART 15,14",
+            "RECTSTART 15,15",
+            "INFO TIMEOUT_TURN 500",
+            "INFO TIMEOUT_MATCH 60000",
+            "INFO TIME_LEFT 60000",
+            "INFO TIME_INCREMENT 500",
+            "INFO MAX_MEMORY 67108864",
+            "INFO HASH_SIZE 32768",
+            "INFO THREAD_NUM 1",
+            "INFO MAX_DEPTH 4",
+            "INFO MAX_NODE 0",
+            "INFO SHOW_DETAIL 2",
+            "INFO GAME_TYPE 2",
+            "BEGIN",
+            "TURN 7,7",
+            "TURN 7,8",
+            "YXHASHCLEAR",
+            "YXSHOWHASHUSAGE",
+            "YXSTOP",
+            "RESTART",
+            "INFO RULE 1",
+            *grouped_board_cmds,
+            "INFO RULE 4",
+            *grouped_board_cmds,
+            "YXBOARD",
+            *[f"{x},{y},1" for x, y in std_b_moves],
+            *[f"{x},{y},2" for x, y in std_w_moves],
+            "DONE",
+            "YXSHOWFORBID",
+            "TURN 8,7",
+            *rj_white_board,
+            "BOARD",
+            "7,7,1",
+            "7,8,1",
+            "DONE",
+            "BOARD",
+            "7,7,1",
+            "7,7,2",
+            "DONE",
+            "END",
+        ],
+    )
+    replies = non_message_lines(lines)
+    if not replies[0].startswith('name="Momoku", version='):
+        raise AssertionError(f"unexpected ABOUT reply: {replies[0]!r}")
+    if not replies[1].startswith("ERROR ") or not replies[2].startswith("ERROR ") or replies[3] != "OK":
+        raise AssertionError(f"unexpected START/RECTSTART replies: {replies[:5]!r}")
+    if replies[4] != "7,7":
+        raise AssertionError(f"expected BEGIN -> 7,7, got {replies[4]!r}")
+    if not replies[5].startswith("ERROR "):
+        raise AssertionError(f"expected occupied-square ERROR on TURN 7,7, got {replies[5]!r}")
+    # replies[6] is engine's move after TURN 7,8
+    parts = replies[6].split(",")
+    if len(parts) != 2 or not all(p.isdigit() and 0 <= int(p) < 15 for p in parts) or replies[6] in ("7,7", "7,8"):
+        raise AssertionError(f"invalid TURN reply: {replies[6]!r}")
+    if replies[7] != "OK":
+        raise AssertionError(f"expected RESTART -> OK, got {replies[7]!r}")
+    if replies[8] != "7,10":
+        raise AssertionError(f"Standard grouped BOARD must pick exact-5 7,10 over overline 8,7, got {replies[8]!r}")
+    if replies[9] != "7,10":
+        raise AssertionError(f"Renju Black grouped BOARD must pick exact-5 7,10 over forbidden 8,7, got {replies[9]!r}")
+    if not replies[10].startswith("FORBID ") or "0807" not in replies[10] or not replies[10].endswith("."):
+        raise AssertionError(f"YXSHOWFORBID must report forbidden overline 0807, got {replies[10]!r}")
+    if not replies[11].startswith("ERROR "):
+        raise AssertionError(f"Renju TURN on forbidden square 8,7 must return ERROR, got {replies[11]!r}")
+    if replies[12] != "8,7":
+        raise AssertionError(f"Renju White BOARD must win with 6-in-a-row 8,7, got {replies[12]!r}")
+    if not replies[13].startswith("ERROR ") or not replies[14].startswith("ERROR "):
+        raise AssertionError(f"unbalanced/duplicate BOARD must return ERROR, got {replies[13:15]!r}")
+    if not any(ln.startswith("MESSAGE depth ") and " pv " in ln for ln in lines):
+        raise AssertionError(f"expected Rapfi-style MESSAGE depth/pv line in Piskvork output: {lines!r}")
+    if not any("Transposition table cleared." in ln for ln in lines):
+        raise AssertionError(f"missing YXHASHCLEAR confirmation: {lines!r}")
+
+    # 2. TAKEBACK roundtrip + invalid CLI flag check
+    tb_lines = non_message_lines(
+        run_piskvork(
+            ["--piskvork", "--hash", "16", "--threads", "1"],
+            [
+                "START 15",
+                "INFO MAX_DEPTH 2",
+                "BEGIN",
+                "TAKEBACK 0,0",
+                "TAKEBACK 7,7",
+                "BEGIN",
+                "END",
+            ],
+        )
+    )
+    if tb_lines != ["OK", "7,7", "ERROR Takeback square does not match last move", "OK", "7,7"]:
+        raise AssertionError(f"unexpected TAKEBACK sequence: {tb_lines!r}")
+
+    bad_cli = subprocess.run([engine, "--bogus-flag"], capture_output=True, text=True, timeout=15)
+    if bad_cli.returncode == 0 or "unknown option" not in bad_cli.stderr:
+        raise AssertionError(f"expected non-zero exit for unknown CLI flag, got rc={bad_cli.returncode}, err={bad_cli.stderr!r}")
+
+    # 3. NNUE loading via explicit --nnue flag and MOMOKU_NNUE_DIR auto-discovery (Freestyle + optional Renju).
+    if weight:
+        w_lines = run_piskvork(
+            ["--piskvork", "--nnue", weight, "--hash", "32", "--threads", "1"],
+            [
+                "START 15",
+                "INFO TIMEOUT_MATCH 60000",
+                "INFO TIME_LEFT 60000",
+                "INFO TIME_INCREMENT 500",
+                "INFO MAX_DEPTH 4",
+                "BOARD",
+                "7,7,2",
+                "8,8,1",
+                "6,7,2",
+                "DONE",
+                "END",
+            ],
+        )
+        if not any("Loaded Mix9SVQ NNUE:" in ln for ln in w_lines):
+            raise AssertionError(f"expected Mix9SVQ load message with --nnue: {w_lines!r}")
+        w_replies = non_message_lines(w_lines)
+        if len(w_replies) != 2 or w_replies[0] != "OK":
+            raise AssertionError(f"unexpected --nnue Piskvork replies: {w_replies!r}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shutil.copyfile(weight, Path(tmpdir) / "mix9svqfreestyle_bsmix.bin.lz4")
+            auto_lines = run_piskvork(
+                [],
+                ["START 15", "INFO MAX_DEPTH 3", "BEGIN", "END"],
+                env={"MOMOKU_NNUE_DIR": tmpdir},
+            )
+            if not any("Loaded Mix9SVQ NNUE: mix9svqfreestyle_bsmix.bin.lz4" in ln for ln in auto_lines):
+                raise AssertionError(f"Piskvork MOMOKU_NNUE_DIR auto-discovery failed: {auto_lines!r}")
+
+        w_dir = Path(weight).resolve().parent
+        renju_b = w_dir / "mix9svqrenju_bs15_black.bin.lz4"
+        renju_w = w_dir / "mix9svqrenju_bs15_white.bin.lz4"
+        if renju_b.is_file() and renju_w.is_file():
+            rj_lines = run_piskvork(
+                [],
+                ["INFO RULE 4", "START 15", "INFO MAX_DEPTH 3", "BEGIN", "END"],
+                env={"MOMOKU_NNUE_DIR": str(w_dir)},
+            )
+            if not any("Loaded Mix9SVQ NNUE (renju):" in ln for ln in rj_lines):
+                raise AssertionError(f"Piskvork Renju auto-discovery failed: {rj_lines!r}")
+            if non_message_lines(rj_lines) != ["OK", "7,7"]:
+                raise AssertionError(f"unexpected Renju Piskvork replies: {rj_lines!r}")
+
+
 if __name__ == "__main__":
     if sys.argv[2:] == ["--check-missing-weight"]:
         with tempfile.TemporaryDirectory() as directory:
@@ -1192,5 +1393,6 @@ if __name__ == "__main__":
         check(*sys.argv[1:])
         check_renju_bench_cli(sys.argv[1])
         check_database_protocol(sys.argv[1])
+        check_piskvork_protocol(sys.argv[1], sys.argv[2] if len(sys.argv) >= 3 and sys.argv[2] else None)
         if len(sys.argv) >= 3 and sys.argv[2]:
             check_hugepages_regressions(sys.argv[1], sys.argv[2])

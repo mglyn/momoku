@@ -117,6 +117,7 @@ endif()
 if(NOT EMSCRIPTEN)
     add_executable(momoku
         src/protocol/uci.cpp
+        src/protocol/piskvork.cpp
         src/protocol/cli_main.cpp
     )
     target_link_libraries(momoku PRIVATE momoku_core)

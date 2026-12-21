@@ -17,10 +17,13 @@
 // along with Momoku. If not, see <https://www.gnu.org/licenses/>.
 
 #include "misc.h"
+#include "protocol/piskvork.h"
 #include "protocol/uci.h"
 
 #include <charconv>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -91,19 +94,118 @@ int main(int argc, char** argv) {
 											 nnueWhitePath);
 	}
 
-	UciSession session([](const std::string& line) { sync_cout << line << sync_endl; });
+	enum class ProtocolMode { Auto, Uci, Piskvork };
+	ProtocolMode mode = ProtocolMode::Auto;
+	PiskvorkSession::Config piskvorkCfg;
+
+	if (argc > 0 && argv[0] && *argv[0]) {
+		std::error_code ec;
+		auto exePath = std::filesystem::weakly_canonical(std::filesystem::path(argv[0]), ec);
+		if (!ec && exePath.has_parent_path())
+			piskvorkCfg.exeDir = exePath.parent_path();
+		else
+			piskvorkCfg.exeDir = std::filesystem::path(argv[0]).parent_path();
+	}
+
+	for (int i = 1; i < argc; ++i) {
+		const std::string_view arg(argv[i]);
+		if (arg == "--piskvork") {
+			mode = ProtocolMode::Piskvork;
+		} else if (arg == "--uci") {
+			mode = ProtocolMode::Uci;
+		} else if (arg == "--nnue") {
+			if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+				std::cerr << "momoku: missing value for --nnue\n";
+				return 1;
+			}
+			piskvorkCfg.nnueFile = argv[++i];
+		} else if (arg == "--nnue-black") {
+			if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+				std::cerr << "momoku: missing value for --nnue-black\n";
+				return 1;
+			}
+			piskvorkCfg.nnueBlackFile = argv[++i];
+		} else if (arg == "--nnue-white") {
+			if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+				std::cerr << "momoku: missing value for --nnue-white\n";
+				return 1;
+			}
+			piskvorkCfg.nnueWhiteFile = argv[++i];
+		} else if (arg == "--rule") {
+			if (i + 1 >= argc) {
+				std::cerr << "momoku: missing value for --rule\n";
+				return 1;
+			}
+			auto parsed = parseRule(argv[++i]);
+			if (!parsed) {
+				std::cerr << "momoku: unsupported rule '" << argv[i] << "'\n";
+				return 1;
+			}
+			piskvorkCfg.initialRule = *parsed;
+		} else if (arg == "--hash") {
+			if (i + 1 >= argc) {
+				std::cerr << "momoku: missing value for --hash\n";
+				return 1;
+			}
+			auto v = parse_integer<size_t>(argv[++i]);
+			if (!v || *v == 0) {
+				std::cerr << "momoku: invalid --hash value '" << argv[i] << "'\n";
+				return 1;
+			}
+			piskvorkCfg.initialHashMb = *v;
+		} else if (arg == "--threads") {
+			if (i + 1 >= argc) {
+				std::cerr << "momoku: missing value for --threads\n";
+				return 1;
+			}
+			auto v = parse_integer<size_t>(argv[++i]);
+			if (!v || *v == 0) {
+				std::cerr << "momoku: invalid --threads value '" << argv[i] << "'\n";
+				return 1;
+			}
+			piskvorkCfg.initialThreads = *v;
+		} else {
+			std::cerr << "momoku: unknown option '" << arg << "'\n";
+			return 1;
+		}
+	}
+
+	auto emitLine = [](const std::string& outLine) { sync_cout << outLine << sync_endl; };
+
+	std::unique_ptr<UciSession> uciSession;
+	std::unique_ptr<PiskvorkSession> piskvorkSession;
+	if (mode == ProtocolMode::Uci)
+		uciSession = std::make_unique<UciSession>(emitLine);
+	else if (mode == ProtocolMode::Piskvork)
+		piskvorkSession = std::make_unique<PiskvorkSession>(emitLine, std::move(piskvorkCfg));
 
 	std::string line;
 	while (std::getline(std::cin, line)) {
-		if (!session.handle_line(line))
-			break;
+		if (!uciSession && !piskvorkSession) {
+			const auto firstNonSpace = line.find_first_not_of(" \t\r\n");
+			if (firstNonSpace == std::string::npos)
+				continue;
+			if (PiskvorkSession::looks_like_piskvork_command(line))
+				piskvorkSession = std::make_unique<PiskvorkSession>(emitLine, std::move(piskvorkCfg));
+			else
+				uciSession = std::make_unique<UciSession>(emitLine);
+		}
+		if (piskvorkSession) {
+			if (!piskvorkSession->handle_line(line))
+				break;
+		} else {
+			if (!uciSession->handle_line(line))
+				break;
+		}
 	}
 
-	std::string exitError;
-	if (!session.flush_database_on_exit(exitError)) {
-		sync_cout << "info string db error " << exitError << sync_endl;
-		std::cerr << "database flush on exit failed: " << exitError << '\n';
-		return 1;
+	if (uciSession) {
+		std::string exitError;
+		if (!uciSession->flush_database_on_exit(exitError)) {
+			sync_cout << "info string db error " << exitError << sync_endl;
+			std::cerr << "database flush on exit failed: " << exitError << '\n';
+			return 1;
+		}
 	}
 
 	return 0;
