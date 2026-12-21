@@ -23,7 +23,7 @@
 - `[refactor]`：代码简化/重构（须通过 `simplify` 非退化 SPRT 或零功能变更校验）；
 - `[bugfix]`：正确性/稳定性修复（须附回归测试）。
 
-普通 PR 严禁修改 `VERSION`（版本号由维护者发版时统一通过 `scripts/bump-version-and-build.ps1` 递增）。
+普通 PR 严禁修改 `VERSION`（版本号由维护者发版时统一递增）。
 
 ## 开源协议与致谢
 
