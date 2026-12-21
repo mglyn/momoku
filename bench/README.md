@@ -32,7 +32,7 @@ python3 scripts/momoku_tune.py bench --engine <engine_bin> --depth 12 --nnue /pa
 python3 scripts/momoku_tune.py bench-ab --base <base_bin> --cand <cand_bin> --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 ```
 
-Rejected and accepted local experiments are recorded in `experiments.md` (see
+Rejected and accepted local experiments are recorded in [docs/EXPERIMENTS.md](../docs/EXPERIMENTS.md) (see
 also [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for the full search and
 NNUE optimization archive).
 
