@@ -137,9 +137,18 @@ SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool
 	return Square::distance(prevUsMove, move) <= 4 ? 1.0f : 0.0f;
 }
 
+float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth) {
+	// Rapfi statScore = mainHistory[ATTACK] + mainHistory[QUIET] * 778 / 1024 - 3323,
+	// scaled from Rapfi's [-10692, 10692] range to Momoku's [-10000, 10000] range.
+	const int statScore = threatHist + quietHist * 778 / 1024 - 3108;
+	// Rapfi extensionFromStatScore: divisor increases above 5.3 plies (10.6 half-plies).
+	const float denom = depth > 10.6f ? 15568.0f : 11472.0f;
+	return -static_cast<float>(statScore) / denom;
+}
+
 SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth baseReduction, bool applyPolicyLmr,
 								  int moveScore, bool ttPv, bool cutNode, bool improving, bool givesThreat,
-								  const SearchParams& params) {
+								  const SearchParams& params, float extraPlyDelta) {
 	if (!applyPolicyLmr || params.policyLmrMax <= 0)
 		return baseReduction;
 	static_assert(static_cast<float>(45) / 100.0f == 0.45f && static_cast<float>(35) / 100.0f == 0.35f,
@@ -172,7 +181,8 @@ SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth 
 	if (givesThreat)
 		adjHundredths -= params.policyLmrGivesThreat;
 	const double rawHalfPlies =
-		std::max(0.0, 2.0 * static_cast<double>(rPly) + static_cast<double>(adjHundredths) / 50.0);
+		std::max(0.0, 2.0 * static_cast<double>(rPly) + static_cast<double>(adjHundredths) / 50.0 +
+						  2.0 * static_cast<double>(extraPlyDelta));
 	const SearchDepth policyReduction = static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0 + 0.5)) * 0.25f;
 	return baseReduction + policyReduction;
 }
@@ -1524,9 +1534,13 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
+			const float histDeltaPly = applyPolicyLmr
+										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
+																		   mainHistory[us][move][HIST_QUIET], depth)
+										   : 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params);
+									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],

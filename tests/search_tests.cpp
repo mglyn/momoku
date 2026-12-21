@@ -1501,6 +1501,21 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "PV TT-lag IIR lag=2 half-plies must quantize to 0.5 half-ply (1/4 ply)");
 	check(compute_pv_tt_lag_reduction(false, true, 60.0f, true, Square(7, 7), 4.0f) == 7.25f,
 		  "PV TT-lag IIR must cap at 7.25 half-plies");
+	// Continuous 1/8-ply mainHistory statScore LMR adjustment.
+	{
+		const float goodDelta = compute_history_lmr_delta_ply(6000, 4000, 8.0f);
+		const float badDelta = compute_history_lmr_delta_ply(-6000, -4000, 8.0f);
+		check(goodDelta < 0.0f && badDelta > 0.0f,
+			  "Positive history must reduce LMR and negative history must increase LMR");
+		check(std::abs(compute_history_lmr_delta_ply(6000, 4000, 14.0f)) < std::abs(goodDelta),
+			  "Deeper search (>10.6 half-plies) must dampen history LMR delta");
+		const SearchParams def = defaultSearchParams(Rule::Freestyle);
+		const SearchDepth rGood =
+			compute_lmr_reduction(8.0f, 6, 0.0f, true, 64, false, false, true, false, def, goodDelta);
+		const SearchDepth rBad =
+			compute_lmr_reduction(8.0f, 6, 0.0f, true, 64, false, false, true, false, def, badDelta);
+		check(rGood < rBad, "History LMR delta must shift quantized 1/8-ply reduction monotonically");
+	}
 	check(compute_lmr_research_depth(10, 120, 40, 100, 2) == 10,
 		  "Raising LmrDeeperBase must suppress deeper LMR re-search");
 	check(compute_lmr_research_depth(10, 120, 40, 20, 2) == 12,

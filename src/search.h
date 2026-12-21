@@ -295,9 +295,11 @@ class Worker {
 	Database::SearchConfig dbConfig;
 };
 
+float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth);
+
 SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth baseReduction, bool applyPolicyLmr,
 								  int moveScore, bool ttPv, bool cutNode, bool improving, bool givesThreat,
-								  const SearchParams& params);
+								  const SearchParams& params, float extraPlyDelta = 0.0f);
 
 bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, SearchDepth depth, int moveCount,
 							 bool rootNode, int opT5, SearchDepth newDepth);
