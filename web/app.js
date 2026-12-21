@@ -1031,8 +1031,9 @@
           : "";
       syncHashControls(hashHint);
 
+      let mergedTune = null;
       if (Array.isArray(msg.tuneParams)) {
-        mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
+        mergedTune = mergeEngineTuneParams(normalizeRule(msg.rule || state.rule), msg.tuneParams);
       }
 
       // Sync only user options actually modified before WASM finished initializing so
@@ -1062,7 +1063,9 @@
         });
       }
       refreshLabBadgesAndHeader();
-      if (isLabSheetOpen()) renderLabContent();
+      if (isLabSheetOpen() && mergedTune && (mergedTune.schemaChanged || mergedTune.overridesChanged)) {
+        renderLabContent();
+      }
 
       const e2eMs = workerBootStartedAtMs ? Math.round(performance.now() - workerBootStartedAtMs) : null;
       const timingText = msg.timings
@@ -1143,7 +1146,6 @@
           : `已加载 <code class="mono">${esc(msg.name)}</code>（${mb} MB，已缓存）`;
         showToast(`${meta.label} Mix9SVQ NNUE 权重加载完成`);
         refreshLabBadgesAndHeader();
-        if (isLabSheetOpen()) renderLabContent();
         triggerEngineForPosition();
       } else {
         if (msg.unloaded) {
@@ -1188,7 +1190,6 @@
         ? "NNUE 权重未加载（有禁手需导入黑/白两份 .bin.lz4 权重）"
         : "NNUE 权重未加载（可点击或拖入本地 .bin.lz4 权重）";
       refreshLabBadgesAndHeader();
-      if (isLabSheetOpen()) renderLabContent();
       triggerEngineForPosition();
       return;
     }
@@ -4099,6 +4100,7 @@
   }
 
   function loadSearchParamOverridesFromStorage() {
+    if (!SEARCH_META.PARAMS.length) return;
     try {
       let legacyParsed = null;
       const legacyRaw = localStorage.getItem(SEARCH_PARAMS_STORAGE_LEGACY_KEY);
@@ -4152,23 +4154,40 @@
     const r = normalizeRule(rule);
     const prev = liveRuleSchemas[r];
     const map = Object.create(null);
-    let schemaChanged = !prev;
+    let schemaChanged = false;
+    const ruleDefMap = SEARCH_META.RULE_DEFAULTS[r] || SEARCH_META.RULE_DEFAULTS.freestyle || {};
     for (const item of tuneParams) {
       if (!item || typeof item.name !== "string") continue;
       if (isExcludedLabParam(item)) continue;
       map[item.name] = item;
-      if (!schemaChanged && prev) {
-        const old = prev[item.name];
-        if (
-          !old ||
-          old.default !== item.default ||
-          old.min !== item.min ||
-          old.max !== item.max ||
-          old.step !== item.step ||
-          old.group !== item.group ||
-          old.scope !== item.scope
-        ) {
-          schemaChanged = true;
+      if (!schemaChanged) {
+        if (prev) {
+          const old = prev[item.name];
+          if (
+            !old ||
+            old.default !== item.default ||
+            old.min !== item.min ||
+            old.max !== item.max ||
+            old.step !== item.step ||
+            old.group !== item.group ||
+            old.scope !== item.scope
+          ) {
+            schemaChanged = true;
+          }
+        } else {
+          const meta = SEARCH_META.PARAM_BY_NAME[item.name];
+          const staticDef = typeof ruleDefMap[item.name] === "number" ? ruleDefMap[item.name] : meta?.default;
+          if (
+            !meta ||
+            staticDef !== item.default ||
+            meta.min !== item.min ||
+            meta.max !== item.max ||
+            meta.step !== item.step ||
+            meta.group !== item.group ||
+            meta.scope !== item.scope
+          ) {
+            schemaChanged = true;
+          }
         }
       }
     }
