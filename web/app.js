@@ -5407,6 +5407,45 @@
       await navigator.clipboard?.writeText(location.href).catch(() => {});
       showToast("链接已复制，请在系统浏览器粘贴打开");
     };
+    const QQ_GROUP_NUMBER = "873375521";
+    const copyQqGroup = async () => {
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(QQ_GROUP_NUMBER);
+          copied = true;
+        }
+      } catch {}
+      if (!copied) {
+        const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        let ta = null;
+        try {
+          ta = document.createElement("textarea");
+          ta.value = QQ_GROUP_NUMBER;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          ta.style.pointerEvents = "none";
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          ta.setSelectionRange(0, QQ_GROUP_NUMBER.length);
+          copied = Boolean(document.execCommand && document.execCommand("copy"));
+        } catch {
+          copied = false;
+        } finally {
+          if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+          if (prevFocus && prevFocus.isConnected) {
+            try { prevFocus.focus(); } catch {}
+          }
+        }
+      }
+      showToast(copied ? `已复制 QQ 群号：${QQ_GROUP_NUMBER}` : `请手动复制 QQ 群号：${QQ_GROUP_NUMBER}`);
+    };
+    const btnQqGroup = $("btn-qq-group");
+    if (btnQqGroup) btnQqGroup.onclick = copyQqGroup;
+    const btnDiagQq = $("btn-diag-qq");
+    if (btnDiagQq) btnDiagQq.onclick = copyQqGroup;
     $("btn-perf-close").onclick = () => {
       $("perf-hint").classList.add("hidden");
       try {
