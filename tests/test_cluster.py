@@ -7545,9 +7545,10 @@ const runCase = async (job, moves) => {
                 fleet_while_paused_inflight.update(mc.http_json(self.url, "/api/overview")["fleet"])
                 # Deliver heartbeat so worker observes pause_jobs BEFORE finishing pair 0
                 w1._send_heartbeat()
+            win_moves_b = ["7,7", "6,6", "7,8", "6,7", "7,9", "6,8", "7,10", "6,9", "7,11"]
             return {
-                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
-                "game_cand_white": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 9, "moves": win_moves_b, "search": []},
+                "game_cand_white": {"winner": "black", "end": "win", "forfeit": None, "plies": 9, "moves": win_moves_b, "search": []},
                 "cand_wins": 1, "draws": 0, "cand_losses": 1, "pair_bin": 2,
             }
 
@@ -7614,9 +7615,11 @@ const runCase = async (job, moves) => {
             # Pause while pair 52 is running and pair 53 is still prefetched in task_queue!
             mc.http_json(self.url, f"/api/jobs/{jid2}/pause", "POST", {}, token=self.token)
             w2._send_heartbeat()
+            win_moves_b = ["7,7", "6,6", "7,8", "6,7", "7,9", "6,8", "7,10", "6,9", "7,11"]
+            win_moves_w = ["7,7", "6,6", "8,8", "6,7", "8,9", "6,8", "8,10", "6,9", "9,9", "6,10"]
             return {
-                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
-                "game_cand_white": {"winner": "white", "end": "win", "forfeit": None, "plies": 10, "moves": ["7,7", "7,8"], "search": []},
+                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 9, "moves": win_moves_b, "search": []},
+                "game_cand_white": {"winner": "white", "end": "win", "forfeit": None, "plies": 10, "moves": win_moves_w, "search": []},
                 "cand_wins": 2, "draws": 0, "cand_losses": 0, "pair_bin": 4,
             }
 
@@ -7881,6 +7884,196 @@ const runCase = async (job, moves) => {
             u_srv.shutdown()
             u_srv.server_close()
             u_store.close()
+
+        # --- R2 P1-01: Legacy worker without 'pause_resume' cap gets 'running' on paused submit ---
+        jid_leg = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "r2-legacy-worker-pause",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 4,
+                "no_nnue": True,
+            },
+            token=self.token,
+        )["job_id"]
+        legacy_caps = [c for c in mc.WORKER_CAPABILITIES if c != "pause_resume"]
+        mc.http_json(
+            self.url,
+            "/api/workers/heartbeat",
+            "POST",
+            {"worker_id": "w-legacy-old", "name": "legacy-old", "platform": "Linux", "arch": "x86_64", "max_threads": 2, "slots": 2},
+            token=self.token,
+        )
+        cl_leg = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": "w-legacy-old", "max_tasks": 2, "max_threads": 2, "has_nnue": False, "capabilities": legacy_caps},
+            token=self.token,
+        )
+        mc.http_json(self.url, f"/api/jobs/{jid_leg}/pause", "POST", {}, token=self.token)
+        sub_leg = mc.http_json(
+            self.url,
+            "/api/tasks/submit",
+            "POST",
+            {
+                "worker_id": "w-legacy-old",
+                "job_id": jid_leg,
+                "results": [make_git_result(cl_leg["tasks"][0]["task_idx"], cl_leg["tasks"][0]["lease_epoch"])],
+            },
+            token=self.token,
+        )
+        # Legacy worker receives 'running' (never poisons _cancel_jobs), while DB stays 'paused'!
+        self.assertEqual(sub_leg["job_status"], "running")
+        self.assertEqual(mc.http_json(self.url, f"/api/jobs/{jid_leg}")["status"], "paused")
+        self.store.cancel_job(jid_leg)
+
+        # --- R2 P1-02: Dual-worker race (Worker A pushes paused strict SPRT -> draining before Worker B releases task 54) ---
+        jid_race = mc.http_json(
+            self.url,
+            "/api/jobs",
+            "POST",
+            {
+                "kind": "sprt",
+                "name": "r2-dual-worker-pause-drain-race",
+                "preset": "stc",
+                "elo1": 20.0,
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "min_pairs": 20,
+                "max_pairs": 60,
+                "batch_size": 30,
+                "draining_policy": "strict",
+                "no_nnue": True,
+            },
+            token=self.token,
+        )["job_id"]
+        pre_r = self.store.claim_tasks("w-seed-r2", max_tasks=52, max_threads=2)
+        self.store.submit_results("w-seed-r2", jid_race, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in pre_r["tasks"]])
+        cl_a = self.store.claim_tasks("w-race-A", max_tasks=1, max_threads=1)
+        w_b = make_worker("w-race-B", self.url, self.token, max_threads=1, slots=1)
+        w_b._send_heartbeat()
+        cl_b_race = mc.http_json(
+            self.url,
+            "/api/tasks/claim",
+            "POST",
+            {"worker_id": w_b.worker_id, "max_tasks": 2, "max_threads": 1, "has_nnue": False, "capabilities": list(mc.WORKER_CAPABILITIES)},
+            token=self.token,
+        )
+        self.assertEqual(len(cl_b_race["tasks"]), 2)
+        race_plays = {"n": 0}
+        win_moves_b = ["7,7", "6,6", "7,8", "6,7", "7,9", "6,8", "7,10", "6,9", "7,11"]
+        win_moves_w = ["7,7", "6,6", "8,8", "6,7", "8,9", "6,8", "8,10", "6,9", "9,9", "6,10"]
+
+        def fake_play_race_b(**kwargs: Any) -> dict[str, Any]:
+            race_plays["n"] += 1
+            if race_plays["n"] == 1:
+                # Admin pauses; B receives pause_jobs; THEN Worker A submits pair 52 pushing job into STRICT draining!
+                mc.http_json(self.url, f"/api/jobs/{jid_race}/pause", "POST", {}, token=self.token)
+                w_b._send_heartbeat()
+                self.assertIn(jid_race, w_b._paused_jobs)
+                r_a = self.store.submit_results(
+                    "w-race-A", jid_race, [make_git_result(cl_a["tasks"][0]["task_idx"], cl_a["tasks"][0]["lease_epoch"])]
+                )
+                self.assertEqual(r_a["job_status"], "draining")
+            return {
+                "game_cand_black": {"winner": "black", "end": "win", "forfeit": None, "plies": 9, "moves": win_moves_b, "search": []},
+                "game_cand_white": {"winner": "white", "end": "win", "forfeit": None, "plies": 10, "moves": win_moves_w, "search": []},
+                "cand_wins": 2, "draws": 0, "cand_losses": 0, "pair_bin": 4,
+            }
+
+        mt.play_opening_pair = fake_play_race_b  # type: ignore[assignment]
+        try:
+            w_b._execute_batch(cl_b_race["job"], cl_b_race["tasks"])
+        finally:
+            mt.play_opening_pair = orig_play_pair  # type: ignore[assignment]
+        # Worker B kept & verified task 54 instead of releasing onto strict draining -> H1_ACCEPTED!
+        self.assertEqual(race_plays["n"], 2)
+        self.assertEqual(mc.http_json(self.url, f"/api/jobs/{jid_race}")["status"], "H1_ACCEPTED")
+
+        # --- R2 P2-03: Draining active_seconds capped at lease expiry for BOTH strict and elastic ---
+        for pol in ("strict", "elastic"):
+            jid_dr_act = self.store.create_sprt_job(
+                {
+                    "name": f"r2-drain-act-{pol}",
+                    "preset": "stc",
+                    "elo1": 20.0,
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(book),
+                    "min_pairs": 20,
+                    "max_pairs": 60,
+                    "batch_size": 30,
+                    "lease_ttl_s": 60.0,
+                    "draining_policy": pol,
+                    "no_nnue": True,
+                }
+            )["job_id"]
+            d1 = self.store.claim_tasks("w-da1", max_tasks=30, max_threads=2)
+            d2 = self.store.claim_tasks("w-da2", max_tasks=24, max_threads=2)
+            self.store.submit_results("w-da1", jid_dr_act, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in d1["tasks"]])
+            r_da = self.store.submit_results("w-da2", jid_dr_act, [make_git_result(t["task_idx"], t["lease_epoch"]) for t in d2["tasks"][:-1]])
+            self.assertEqual(r_da["job_status"], "draining")
+            now_da = time.time()
+            with self.store._tx():
+                self.store.conn.execute(
+                    "UPDATE jobs SET last_active_at=?, active_seconds=0.0 WHERE job_id=?",
+                    (now_da - 3660.0, jid_dr_act),
+                )
+                self.store.conn.execute(
+                    "UPDATE tasks SET lease_expires_at=? WHERE job_id=? AND state='leased'",
+                    (now_da - 3600.0, jid_dr_act),
+                )
+            det_da = self.store.get_job_detail(jid_dr_act)
+            self.assertEqual(det_da["status"], "INVALID" if pol == "strict" else "H1_ACCEPTED")
+            self.assertLessEqual(det_da["active_seconds"], 65.0)
+            self.assertGreaterEqual(det_da["active_seconds"], 55.0)
+
+        # --- R2 P2-06: Mixed batch [clean, fault*5] yields consec_faults=5 and triggers quarantine ---
+        jid_mix = self.store.create_sprt_job(
+            {
+                "name": "r2-mixed-batch-consec",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "mode": "movetime",
+                "openings": str(book),
+                "max_pairs": 10,
+                "batch_size": 6,
+                "no_nnue": True,
+            }
+        )["job_id"]
+        self.store.upsert_worker_heartbeat(
+            {"worker_id": "w-mix-comm", "name": "mix-c", "platform": "Linux", "arch": "x86_64", "max_threads": 6, "slots": 6},
+            auth_contributor="dave",
+            auth_trust_level="community",
+        )
+        cl_mix = self.store.claim_tasks("w-mix-comm", max_tasks=6, max_threads=6, auth_contributor="dave", auth_trust_level="community")
+        self.assertEqual(len(cl_mix["tasks"]), 6)
+        mixed_batch = [make_git_result(cl_mix["tasks"][0]["task_idx"], cl_mix["tasks"][0]["lease_epoch"])] + [
+            {"task_idx": t["task_idx"], "lease_epoch": t["lease_epoch"], "fault": f"mix-fault-{i}"}
+            for i, t in enumerate(cl_mix["tasks"][1:])
+        ]
+        self.store.submit_results("w-mix-comm", jid_mix, mixed_batch, auth_contributor="dave", auth_trust_level="community")
+        w_mix_row = self.store.conn.execute(
+            "SELECT fault_count, consec_faults FROM workers WHERE worker_id='w-mix-comm'"
+        ).fetchone()
+        self.assertEqual(int(w_mix_row["fault_count"]), 5)
+        self.assertEqual(int(w_mix_row["consec_faults"]), 5)
+        self.assertTrue(
+            self.store.claim_tasks("w-mix-comm", max_tasks=1, max_threads=6, auth_contributor="dave", auth_trust_level="community").get("quarantined")
+        )
+        self.store.cancel_job(jid_mix)
 
 
 if __name__ == "__main__":
