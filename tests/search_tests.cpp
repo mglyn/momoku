@@ -1373,6 +1373,13 @@ void test_search_params_metadata_and_rule_isolation() {
 	const Depth cutNone = compute_lmr_reduction(12, 6, 0, true, 64, false, true, true, false, lmrAdj);
 	check(cutHeavy == cutNone + 4, "PolicyLmrCutNode=200 vs 0 must shift cutNode LMR by +4 half-plies");
 
+	// [P2-01] Exact integer accumulation before /50.0 avoids FP cancellation at 0.5 half-ply ties.
+	SearchParams lmrTie = defaultSearchParams(Rule::Freestyle);
+	lmrTie.policyLmrCutNode = 115;
+	lmrTie.policyLmrGivesThreat = 90; // net +25 hundredths = exact +0.5 half-ply -> rounds to 1
+	check(compute_lmr_reduction(4, 2, 0, true, 800, false, true, true, true, lmrTie) == 1,
+		  "PolicyLmrCutNode=115 - PolicyLmrGivesThreat=90 must equal exact +0.5 half-ply (rounds to 1)");
+
 	// Useless-defend, LMR re-search, singular double-ext, and history high-fail margin hooks.
 	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 4) == 4,
 		  "Custom PolicyLmrUselessDefend bonus must be returned");
@@ -1382,6 +1389,9 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "Raising LmrDeeperBase must suppress deeper LMR re-search");
 	check(compute_lmr_research_depth(10, 120, 40, 20, 2) == 12,
 		  "Lowering LmrDeeperBase must trigger deeper LMR re-search");
+	// [P3-01] doDeeper takes precedence over doShallower when LmrDeeperSlope=0 overlaps bestValue + newDepth.
+	check(compute_lmr_research_depth(10, 47, 40, 5, 0) == 12,
+		  "doDeeper must take precedence over doShallower when thresholds overlap");
 	check(compute_singular_decision(120, 200, 220, 210, false, true, 100).extension == 2,
 		  "Raising SingularDoubleExtMargin must suppress double extension");
 	check(compute_singular_decision(120, 200, 220, 210, false, true, 50).extension == 4,
@@ -1390,6 +1400,30 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "Raising HistoryHighFailMargin must suppress +2 bonus depth");
 	check(compute_history_bonus_depth(4, 250, 100, 100) == 6,
 		  "Default HistoryHighFailMargin must grant +2 bonus depth");
+
+	// Cont1HistoryPct scaling (0% disables cont1, 300% amplifies cont1 over classical policy).
+	{
+		Position pos(RULE_BOARD_SIZE, true, Rule::Freestyle);
+		pos.make_move(Square(7, 7));
+		pos.make_move(Square(8, 8));
+		MainHistory mh{};
+		CounterMoveHistory cmh{};
+		ContinuationHistory c1{};
+		ContinuationHistory c2{};
+		const Square target(5, 5);
+		const int prev1Idx = pos.st().move.moveIndex();
+		c1[pos.side_to_move()][prev1Idx][target.moveIndex()] = 9000;
+		SearchParams p0 = defaultSearchParams(Rule::Freestyle);
+		p0.cont1HistoryPct = 0;
+		SearchParams p300 = defaultSearchParams(Rule::Freestyle);
+		p300.cont1HistoryPct = 300;
+		MovePicker mp0(P_main, pos, &mh, &cmh, Square::NONE, &p0, 6, &c1, &c2, false);
+		MovePicker mp300(P_main, pos, &mh, &cmh, Square::NONE, &p300, 6, &c1, &c2, false);
+		const Square first0 = mp0.nextMove();
+		const Square first300 = mp300.nextMove();
+		check(first0 != target && first300 == target,
+			  "Cont1HistoryPct=300 must promote strong cont1 move ahead of Cont1HistoryPct=0");
+	}
 
 	// TimePhaseAmpPct=0 flattens early/endgame phase scaling.
 	LimitsType tmLimits;
