@@ -1,16 +1,18 @@
 <p align="center">
   <img src="docs/assets/momoku.png" width="144" height="144" alt="Momoku 灰白小猫图标">
 </p>
-
 <h1 align="center">Momoku</h1>
-
 <p align="center">15×15 无禁手五子棋搜索引擎</p>
 <p align="center">QQ 交流群：<code>873375521</code></p>
-
+<p align="center">
+  <a href="docs/BUILD.md">构建与运行</a> ·
+  <a href="docs/PROTOCOL.md">引擎协议</a> ·
+  <a href="docs/TUNING_GUIDE.md">调优指南</a> ·
+  <a href="docs/TESTING.md">对局与验证</a>
+</p>
 
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
 
-[构建与运行](docs/BUILD.md) · [引擎协议](docs/PROTOCOL.md) · [调优指南](docs/TUNING_GUIDE.md) · [对局与验证](docs/TESTING.md)
 
 ## 在线体验（Web 版）
 
@@ -57,26 +59,6 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 - **代码导航与构建**：模块划分见 [开发说明](docs/DEVELOPMENT.md)，Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)。
 - **Coding Agent 入口**：直接遵循 [AGENTS.md](AGENTS.md)，可通过零依赖 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成端到端编译、基准、SPRT 对局、审计与 PR 报告生成。
 - **交流与反馈**：欢迎加入 QQ 交流群 **`873375521`**（对弈交流、问题反馈与开发讨论），或提交 GitHub Issue / PR。
-
-### 本地验证与 CI 说明
-
-```bash
-# 1. 全量编译、单元测试、协议冒烟、确定性 bench 与 ASan/UBSan（权重通过 --nnue 或 MOMOKU_NNUE_WEIGHT 指定）
-python3 scripts/momoku_tune.py verify --preset linux-nnue-avx2 --asan --output /tmp/verify.json
-
-# 2. 纯速度 A/B 配对测试（[perf] 补丁）
-python3 scripts/momoku_tune.py bench-ab --base /tmp/momoku_base --cand <cand_bin> --rounds 9 --depth 14 --output /tmp/bench_ab.json
-
-# 3. 两阶段 Pentanomial SPRT（STC 10+0.1 初筛 -> 严格留出 LTC 60+0.6 验收，自动按 NPS 缩放棋钟并审计每局）
-python3 scripts/momoku_tune.py match --preset stc --base /tmp/momoku_base --cand <cand_bin> --output /tmp/stc
-python3 scripts/momoku_tune.py match --preset ltc --base /tmp/momoku_base --cand <cand_bin> --output /tmp/ltc
-```
-
-- 完整命令、SPSA 调参、独立裁判审计（`verify-games` + 交互式 `report.html`）与多机并行测试见 [对局与验证](docs/TESTING.md) 和 [分布式集群](docs/CLUSTER.md)。
-- **CI 标签**：普通 PR 默认自动运行 6 项必过检查（`clang-format`、Linux GCC/Clang、ASan+UBSan、Windows MinGW、PR Guardrails）；专项平台构建按需通过独立标签触发：
-  - **`AVX`**：触发 x86-64 全 5 档 NNUE 矩阵（AVX2 / AVX2VNNI / AVX2VNNIINT8 / AVX-512 / AVX512VNNI）与 Windows INT8 编译检查；
-  - **`NEON`**：触发 ARM64（Linux `NEON` / `NEON_DOTPROD` / `NEON_I8MM`、Clang + 原生契约）与 macOS Apple Silicon 构建测试；
-  - **`WASM`**：触发全部 5 个 WebAssembly 变体的编译、SIMD 位精确测试与冒烟测试。
 
 ## 开源协议与致谢
 
