@@ -88,11 +88,8 @@ const std::array<float, 256>& lmr_log_table() {
 } // namespace
 
 // Compute the per-node Late Move Pruning threshold once before entering the move loop.
-inline float computeLmpLimit(SearchDepth depth, bool improving, int nnuePruning, int moveCountScale,
-							 const SearchParams& params) {
-	const float lmpMul = nnuePruning == 1 ? 2.0f : 1.0f;
-	const float lmpBaseLimit = (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) * lmpMul;
-	return lmpBaseLimit / (2 - improving) * (moveCountScale / 100.0f);
+inline float computeLmpLimit(SearchDepth depth, bool improving, const SearchParams& params) {
+	return (params.lmpDepthCoeff * 0.1f * depth + params.lmpBase) / (2 - improving);
 }
 
 bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, SearchDepth depth, int moveCount,
@@ -193,13 +190,10 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 	return {0.0f, false};
 }
 
-int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
-					   const SearchParams& params) {
+int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, const SearchParams& params) {
 	const float perHalfPly = static_cast<float>(hasTtMove ? params.futilityTtSlope : params.futilitySlope);
 	const float effDepth = std::max(0.0f, depth - (improving ? 3.0f : 2.0f));
-	const float futBase = static_cast<float>(params.futilityBase) + perHalfPly * effDepth;
-	const float futMul = nnuePruning == 1 ? 2.0f : 1.0f;
-	return static_cast<int>((futBase * futMul * static_cast<float>(futilityScale)) / 100.0f);
+	return static_cast<int>(static_cast<float>(params.futilityBase) + perHalfPly * effDepth);
 }
 
 PreviousSearchContext resolve_previous_search_context(const Position& currentPos,
@@ -1161,10 +1155,6 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	// Step 4. Transposition table lookup
 	const bool useNnue = Nnue::enabled();
-	const int nnuePruning = useNnue ? params.nnuePruning : 0;
-	const int razorScale = useNnue ? params.nnueRazorScale : 100;
-	const int futilityScale = useNnue ? params.nnueFutilityScale : 100;
-	const int moveCountScale = useNnue ? params.nnueMoveCountScale : 100;
 
 	posKey = pos.key();
 	auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
@@ -1250,15 +1240,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// If eval is really low, skip search entirely and return the qsearch value.
 	// For PvNodes, we must have a guard against mates being returned.
 	{
-		const float maxRazorDepth =
-			static_cast<float>(nnuePruning == 1 ? std::min(params.razorMaxDepth, 8) : params.razorMaxDepth);
-		const int razorMargin = static_cast<int>(
-			((static_cast<float>(params.razorQuad) * depth * depth + static_cast<float>(params.razorBase)) *
-			 (nnuePruning == 1 ? 2.0f : 1.0f) * static_cast<float>(razorScale)) /
-			100.0f);
-		if (nnuePruning != 2 && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning &&
-			!DbSearch::has_determined_label(db) && !PvNode && depth < maxRazorDepth && !is_win(alpha) &&
-			eval + razorMargin < alpha) {
+		const int razorMargin = static_cast<int>(static_cast<float>(params.razorQuad) * depth * depth +
+												 static_cast<float>(params.razorBase));
+		if (!opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) && !PvNode &&
+			depth < static_cast<float>(params.razorMaxDepth) && !is_win(alpha) && eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
@@ -1270,12 +1255,10 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// and adding a safety buffer when a TT move is present.
 	{
 		const bool improving = !opT && is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
-		const int maxFutDepth = nnuePruning == 1 ? std::min(params.futilityMaxDepth, 8) : params.futilityMaxDepth;
-		const int futMargin =
-			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, nnuePruning, futilityScale, params);
+		const int futMargin = compute_rfp_margin(depth, improving, ttData.move != Square::NONE, params);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
-		if (nnuePruning != 2 && !PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning &&
-			!DbSearch::has_determined_label(db) && !ss->ttPv && !contB4 && depth < maxFutDepth && !is_loss(beta) &&
+		if (!PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) &&
+			!ss->ttPv && !contB4 && depth < static_cast<float>(params.futilityMaxDepth) && !is_loss(beta) &&
 			!is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
@@ -1285,7 +1268,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// For non-root PV nodes without a ttMove as well as for deep enough cutNodes, we decrease depth.
 	// Skip IIR on nodes with a determined DB label (matching Razoring/RFP) so shallow PV searches
 	// never dive straight into raw qsearch() and drop an already-hit trusted LABEL_WIN/LABEL_LOSE.
-	if (!rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
+	if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
 		params.iirReduction > 0 && (PvNode || (cutNode && depth >= static_cast<SearchDepth>(params.iirCutDepth))) &&
 		!ttData.move) {
 		depth -= static_cast<SearchDepth>(params.iirReduction);
@@ -1314,8 +1297,8 @@ moves_loop:
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
-	const float lmpLimit = computeLmpLimit(depth, improving, nnuePruning, moveCountScale, params);
-	const bool canPruneLoop = !rootNode && nnuePruning != 2 && !ruleGuards.blockReductionAndLmp;
+	const float lmpLimit = computeLmpLimit(depth, improving, params);
+	const bool canPruneLoop = !rootNode && !ruleGuards.blockReductionAndLmp;
 	[[maybe_unused]] std::conditional_t<UseDb, DbSearch::RootMoveCursor, DbSearch::EmptyState> dbCursor{};
 	if constexpr (UseDb) {
 		if (rootNode)
@@ -1863,7 +1846,6 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 			alpha = bestValue;
 	}
 
-	const bool disableQsQuietPrune = Nnue::enabled() && params.nnuePruning == 2;
 	const bool singleThread = threads.size() == 1;
 	auto reachedNodeLimit = [&]() {
 		if (!limits.nodes)
@@ -1922,7 +1904,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 
 		// Futility pruning and moveCount pruning
 		if (!is_loss(bestValue) && !pos.isForcingType(us, ss->moveFT[us])) {
-			if (!disableQsQuietPrune && moveCount > params.qsearchQuietLimit)
+			if (moveCount > params.qsearchQuietLimit)
 				continue;
 		}
 

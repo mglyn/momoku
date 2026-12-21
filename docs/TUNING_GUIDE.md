@@ -69,7 +69,7 @@ python3 scripts/momoku_tune.py spsa \
 - **现有候选与排序体系**：
   1. **强制手阶梯**：`T5[us]` → `T5[op]`（`T5Square` 缓存）→ `TH4[us]` → `TH4[op]`（`>=T4` 单次扫描）→ `T4H3[op]`（精确防点 + `b4Pos` 反防牵制 + 反冲四，PR #75）→ `candCol[16]` 未裁切 `SQUARE2_LINE3`（`CAND_RANGE = 3`，`8855f59`）；
   2. **TT 着法（`ttMove`）**：最优先探测；
-  3. **全深度 NNUE Policy Head**：`NNUEPolicyWeight=52`、`NNUEPolicyMinDepth=1`（同时驱动 Policy-LMR）；
+  3. **全深度 NNUE Policy Head**：`NNUEPolicyWeight=52`（主搜索 `depth >= 0.5` 全深度启用，同时驱动 Policy-LMR）；
   4. **多层历史与反手启发**：`MainHistory`（`HIST_THREAT` / `HIST_QUIET`）+ 1-ply / 2-ply `ContinuationHistory`（`cont1History` / `cont2History`，405 KiB L2 常驻）+ `CounterMoveHistory`（PR #64 已对全部 `!opT5` 局面开放安静防守历史与反手）；经典模式回退至 3876 维 `PolicyFile` 表（`PolicySelfWeight` / `PolicyOppWeight`）。
 - **已验证边界**：
   - `NNUEPolicyMinDepth` 提高到 `3` 虽涨 `+7.4%` NPS 但损失 `-30.6 Elo`（浅层受 LMP 限制极度依赖 Policy 首着精度）；
@@ -80,7 +80,7 @@ python3 scripts/momoku_tune.py spsa \
 ### 4. NNUE 交互与权重演进
 
 - **现有 NNUE 控制参数**（[src/search_params.h](../src/search_params.h)）：
-  - `NNUEValueScale`（默认 `100`）、`NNUEPruning`（`0` 默认 / `1` 保守放宽 / `2` 关闭前向剪枝）、`NNUERazorScale`、`NNUEFutilityScale`、`NNUEMoveCountScale`、`NNUEPolicyWeight`、`NNUEPolicyMinDepth`；
+  - `NNUEValueScale`（默认 `100`）、`NNUEPolicyWeight`（默认 `52`）；
   - 详见 [NNUE 使用与性能优化指南](NNUE.md)。
 - **后续方向**：
   - 在保持现有搜索框架下，通过自弈管线生成训练数据并迭代自研 NNUE 网络结构与权重。

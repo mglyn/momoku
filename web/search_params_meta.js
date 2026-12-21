@@ -52,9 +52,9 @@
     },
     {
       id: "fixed",
-      label: "高级模式开关",
-      shortLabel: "模式开关",
-      desc: "全局裁剪模式开关与整体倍率，最适合一键体验“保守防漏杀”或“关裁剪纯搜”。",
+      label: "系统安全余量",
+      shortLabel: "安全余量",
+      desc: "不参与自动调参的系统安全余量（出招通信缓冲等）。",
     },
     {
       id: "time",
@@ -74,9 +74,9 @@
       tip: "仅 UCI 棋钟命令（btime/wtime）生效，网页固定每步限时下不触发",
     },
     fixed: {
-      label: "高级开关",
+      label: "安全余量",
       cls: "scope-fixed",
-      tip: "全局模式开关、乘性倍率或系统安全余量",
+      tip: "系统安全余量（不参与 SPSA 调参）",
     },
   };
 
@@ -84,7 +84,7 @@
   // Live engine defaults from UCI `tuneparams` always take precedence once WASM is ready.
   const RULE_DEFAULTS = {
     freestyle: {
-      NNUEValueScale: 100, NNUEPruning: 0, NNUERazorScale: 100, NNUEFutilityScale: 100, NNUEMoveCountScale: 100,
+      NNUEValueScale: 100,
       RazorMaxDepth: 14, RazorBase: 43, RazorQuad: 12,
       FutilityMaxDepth: 24, FutilityBase: 35, FutilitySlope: 34, FutilityTtSlope: 42, LMPDepthCoeff: 11,
       LmrDeeperBase: 45, LmrDeeperSlope: 2,
@@ -94,7 +94,7 @@
       HistoryThreatDiv: 161, HistoryQuietDiv: 266, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 29, HistoryBonusQuad: 24, HistoryBonusLin: 73, HistoryBonusBias: 107,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
-      NNUEPolicyWeight: 52, NNUEPolicyMinDepth: 1,
+      NNUEPolicyWeight: 52,
       PolicyLmrBias: 486, PolicyLmrScale: 252, PolicyLmrMax: 500, PolicyLmr2dSlope: 45, PolicyLmrMaxSlope: 35,
       PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 2,
       PolicyPruneMaxDepth: 16, PolicyPruneBias: 372, PolicyPruneSlope: 24,
@@ -102,7 +102,7 @@
       TimePhaseAmpPct: 80, TimePhaseCenter: 52, TimePhaseWidth: 14, TimeFallSlope: 60, TimeStableSlope: 30, TimeInstabPct: 150,
     },
     standard: {
-      NNUEValueScale: 95, NNUEPruning: 0, NNUERazorScale: 100, NNUEFutilityScale: 100, NNUEMoveCountScale: 100,
+      NNUEValueScale: 95,
       RazorMaxDepth: 14, RazorBase: 64, RazorQuad: 14,
       FutilityMaxDepth: 23, FutilityBase: 1, FutilitySlope: 32, FutilityTtSlope: 53, LMPDepthCoeff: 12,
       LmrDeeperBase: 45, LmrDeeperSlope: 2,
@@ -112,7 +112,7 @@
       HistoryThreatDiv: 159, HistoryQuietDiv: 253, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 32, HistoryBonusQuad: 23, HistoryBonusLin: 75, HistoryBonusBias: 122,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
-      NNUEPolicyWeight: 60, NNUEPolicyMinDepth: 1,
+      NNUEPolicyWeight: 60,
       PolicyLmrBias: 465, PolicyLmrScale: 233, PolicyLmrMax: 540, PolicyLmr2dSlope: 45, PolicyLmrMaxSlope: 35,
       PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 2,
       PolicyPruneMaxDepth: 16, PolicyPruneBias: 372, PolicyPruneSlope: 24,
@@ -120,7 +120,7 @@
       TimePhaseAmpPct: 80, TimePhaseCenter: 52, TimePhaseWidth: 14, TimeFallSlope: 60, TimeStableSlope: 30, TimeInstabPct: 150,
     },
     renju: {
-      NNUEValueScale: 94, NNUEPruning: 0, NNUERazorScale: 100, NNUEFutilityScale: 100, NNUEMoveCountScale: 100,
+      NNUEValueScale: 94,
       RazorMaxDepth: 14, RazorBase: 44, RazorQuad: 12,
       FutilityMaxDepth: 24, FutilityBase: 34, FutilitySlope: 33, FutilityTtSlope: 45, LMPDepthCoeff: 12,
       LmrDeeperBase: 45, LmrDeeperSlope: 2,
@@ -130,7 +130,7 @@
       HistoryThreatDiv: 161, HistoryQuietDiv: 266, Cont1HistoryPct: 100, Cont2HistoryPct: 100,
       CounterMoveBonus: 29, HistoryBonusQuad: 24, HistoryBonusLin: 73, HistoryBonusBias: 107,
       HistoryHighFailMargin: 100, HistoryMalusPct: 100,
-      NNUEPolicyWeight: 53, NNUEPolicyMinDepth: 1,
+      NNUEPolicyWeight: 53,
       PolicyLmrBias: 482, PolicyLmrScale: 256, PolicyLmrMax: 500, PolicyLmr2dSlope: 45, PolicyLmrMaxSlope: 35,
       PolicyLmrTtPv: 100, PolicyLmrCutNode: 100, PolicyLmrNotImproving: 50, PolicyLmrGivesThreat: 100, PolicyLmrUselessDefend: 2,
       PolicyPruneMaxDepth: 16, PolicyPruneBias: 351, PolicyPruneSlope: 25,
@@ -139,7 +139,7 @@
     },
   };
 
-  // Exhaustive metadata for all 66 non-classical UCI parameters in TUNE_PARAM_DESCS
+  // Exhaustive metadata for all 61 non-classical UCI parameters in TUNE_PARAM_DESCS
   // (excluding classical-only PolicySelfWeight / PolicyOppWeight).
   // summary / up / down: plain-language everyday Chinese; detail: exact C++ formula & trigger rules.
   const PARAMS = [
@@ -282,7 +282,7 @@
       summary: "局面静态明显落后时，允许提前放弃完整展开的最大层数；设为 0 关闭。",
       up: "更激进：更深层的劣势分支也能快速剪掉，速度更快，但可能漏掉大逆转妙手。",
       down: "更稳健：深层劣势局面仍认真展开算清，不易误判逆转。",
-      detail: "生效方式：在非强制防守、无冲四/活三威胁、且 NNUEPruning != 2 时，于 depth < maxRazorDepth（严格小于）触发剃刀裁剪（NNUEPruning == 1 时深度封顶为 min(RazorMaxDepth, 8)），转入静态搜索验证。",
+      detail: "生效方式：在非强制防守、无冲四/活三威胁且非 PV 节点时，于 depth < RazorMaxDepth（严格小于）触发剃刀裁剪，转入静态搜索验证。",
     },
     {
       name: "RazorBase",
@@ -292,7 +292,7 @@
       summary: "静态评估落后对手多少分，AI 才敢提前放弃完整展开。",
       up: "更稳健：必须落后非常多才放弃展开，防漏算但速度变慢。",
       down: "更激进：稍微落后就提前转静态验证，冲深更快但易错杀顽强防守。",
-      detail: "生效方式：剃刀裕量 margin = (RazorQuad × depth² + RazorBase) × (NNUEPruning == 1 ? 2 : 1) × NNUERazorScale / 100；当静态评估 staticEval + margin < alpha（严格小于）时触发剃刀。",
+      detail: "生效方式：剃刀裕量 margin = RazorQuad × depth² + RazorBase；当静态评估 staticEval + margin < alpha（严格小于）时触发剃刀。",
     },
     {
       name: "RazorQuad",
@@ -312,7 +312,7 @@
       summary: "局面静态明显占优时，允许直接判定“已经赢够了”的最大层数；设为 0 关闭。",
       up: "更激进：高层优势局面直接截断，搜索提速明显，但可能漏看对手冷门反杀。",
       down: "更稳健：优势局面也老老实实往深算，防守更严密。",
-      detail: "生效方式：反向静态裁剪（RFP）仅在非 PV 节点、无威胁且 NNUEPruning != 2 时对 depth < maxFutDepth（严格小于）生效（NNUEPruning == 1 时深度封顶为 min(FutilityMaxDepth, 8)）。",
+      detail: "生效方式：反向静态裁剪（RFP）仅在非 PV 节点、无威胁时对 depth < FutilityMaxDepth（严格小于）生效。",
     },
     {
       name: "FutilityBase",
@@ -322,7 +322,7 @@
       summary: "静态评估领先多少分，AI 才敢直接截断该分支。",
       up: "更稳健：领先足够多才敢提前截断，不易被对手偷袭反杀。",
       down: "更激进：小幅领先就直接截断，搜得更深但容易乐观误判。",
-      detail: "生效方式：RFP 基础裕量 futBase = FutilityBase + perHalfPly × effDepth，再乘以 NNUEPruning==1 的 2 倍系数与 NNUEFutilityScale / 100；当 staticEval − margin >= beta 时直接 β 截断。",
+      detail: "生效方式：RFP 裕量 futMargin = FutilityBase + perHalfPly × effDepth；当 staticEval − margin >= beta 时直接 β 截断。",
     },
     {
       name: "FutilitySlope",
@@ -352,7 +352,7 @@
       summary: "控制每个分支里最多检查多少手排名靠后的普通招法，超出的直接跳过。",
       up: "更宽更稳：每层多看几手候选招，不容易漏远方好棋，但搜索变慢。",
       down: "更窄更快：每层只看最前面几手，冲深很快但中盘容易漏妙手。",
-      detail: "生效方式：晚着数量裁剪（LMP）上限按 (LMPDepthCoeff × 0.1 × depth + LMPBase) × lmpMul 并结合局面改善状态与 NNUEMoveCountScale 缩放计算；超出上限的靠后安静招将被跳过。",
+      detail: "生效方式：晚着数量裁剪（LMP）上限按 (LMPDepthCoeff × 0.1 × depth + LMPBase) / (2 − improving) 计算；超出上限的靠后安静招将被跳过。",
     },
     {
       name: "LmrDeeperBase",
@@ -594,7 +594,7 @@
       summary: "触发未知局面探路时一次性少算几层；设为 0 可关闭此机制。",
       up: "更激进：省节点更快，但新分支首次探索可能偏浅。",
       down: "更严谨：设为 0 关闭 IIR，首次探索完整展开但节点数增加。",
-      detail: "生效方式：满足 IIR 条件且 IIRReduction > 0 且 NNUEPruning != 2 时，直接执行 depth -= IIRReduction。",
+      detail: "生效方式：满足 IIR 条件且 IIRReduction > 0 时，直接执行 depth -= IIRReduction。",
     },
     {
       name: "LMPBase",
@@ -604,7 +604,7 @@
       summary: "哪怕在最浅层，也至少完整搜索排名前几手的安静招。",
       up: "更宽更稳：浅层至少多保底看几手，降低漏手风险但树宽变大。",
       down: "更精干：设为 1 时浅层只保底最少招数，速度最快。",
-      detail: "生效方式：位于晚着裁剪公式 (LMPDepthCoeff × 0.1 × depth + LMPBase) × lmpMul 的常数基数项，保障极浅层节点的最少候选展开数量。",
+      detail: "生效方式：位于晚着裁剪公式 (LMPDepthCoeff × 0.1 × depth + LMPBase) / (2 − improving) 的常数基数项，保障极浅层节点的最少候选展开数量。",
     },
     {
       name: "TrivialPruneDepth",
@@ -644,64 +644,10 @@
       summary: "叶节点静态搜索中最多尝试多少手非强制安静着（对主线连冲 VCF 影响较小）。",
       up: "略微放宽叶节点里偶尔出现的非强制防守/缓冲尝试上限。",
       down: "收紧非强制着上限（设为 0 仅保留强制威胁着）。",
-      detail: "生效方式：在 qsearch() 中，当未开启 NNUEPruning == 2 且 moveCount > QSearchQuietLimit 时停止遍历后续非强制着。注：当前 VCF 生成以强制四/冲四防守为主，多数强制着会绕过该安静限制，因此实际对整体 NPS 与棋力影响有限。",
+      detail: "生效方式：在 qsearch() 中，当 moveCount > QSearchQuietLimit 时停止遍历后续非强制着。注：当前 VCF 生成以强制四/冲四防守为主，多数强制着会绕过该安静限制，因此实际对整体 NPS 与棋力影响有限。",
     },
 
-    // --- fixed (6) ---
-    {
-      name: "NNUEPruning",
-      title: "全局裁剪模式开关",
-      min: 0, max: 2, step: 1, default: 0, category: "nnue", group: "fixed", scope: "fixed",
-      enumLabels: [
-        { val: 0, label: "0 · 标准", desc: "正常全速裁剪，实战棋力最强" },
-        { val: 1, label: "1 · 保守", desc: "裁剪门槛全翻倍且深度封顶 8 层，更不易漏杀" },
-        { val: 2, label: "2 · 关闭", desc: "关闭剃刀/RFP/IIR/LMP 等前向裁剪，近全宽验证" },
-      ],
-      summary: "一键切换 AI 的搜索保守程度：标准最强、保守防漏杀、关闭做纯搜索验证。",
-      up: "切到 1 更稳健防漏算；切到 2 几乎关掉前向裁剪，适合验残局但显示深度会明显降低。",
-      down: "切回 0 恢复默认最强实战速度与深度。",
-      detail: "生效方式：0 为默认标定参数；1 将剃刀、RFP、LMP 裕量乘 2 并将剃刀/RFP 最大深度封顶为 8 层；2 禁用剃刀、RFP、IIR、LMP 及 qsearch 安静裁剪（Policy-LMR 与浅层策略裁剪可单独由对应参数置 0 关闭）。",
-    },
-    {
-      name: "NNUERazorScale",
-      title: "劣势快裁整体倍率",
-      min: 25, max: 300, step: 10, default: 100, category: "nnue", group: "fixed", scope: "fixed",
-      unit: "%",
-      summary: "一键按百分比整体调松或调紧劣势快裁（100% 为默认）。",
-      up: "更保守：整体抬高剃刀门槛，不轻易放弃劣势分支。",
-      down: "更激进：整体压低剃刀门槛，更快剪掉劣势分支。",
-      detail: "生效方式：在 NNUE 模式下直接乘在剃刀裁剪总裕量上（margin × NNUERazorScale / 100），用于快速整体缩放而无需逐个改 RazorBase / RazorQuad。",
-    },
-    {
-      name: "NNUEFutilityScale",
-      title: "优势快截整体倍率",
-      min: 25, max: 300, step: 10, default: 100, category: "nnue", group: "fixed", scope: "fixed",
-      unit: "%",
-      summary: "一键按百分比整体调松或调紧优势快截（100% 为默认）。",
-      up: "更保守：优势局面需要领先更多才敢提前截断。",
-      down: "更激进：优势局面更容易直接截断提速。",
-      detail: "生效方式：在 NNUE 模式下直接乘在 RFP 总裕量上（margin × NNUEFutilityScale / 100）。",
-    },
-    {
-      name: "NNUEMoveCountScale",
-      title: "每层保留招数整体倍率",
-      min: 25, max: 300, step: 10, default: 100, category: "nnue", group: "fixed", scope: "fixed",
-      unit: "%",
-      summary: "一键按百分比整体增减每层允许搜索的普通招数量（100% 为默认）。",
-      up: "更宽更稳：按比例多看更多候选招，不易漏冷手但变慢。",
-      down: "更窄更快：按比例减少候选招数量，冲深更快。",
-      detail: "生效方式：在 NNUE 模式下作为乘性因子（NNUEMoveCountScale / 100）直接缩放 computeLmpLimit() 算出的晚着上限。",
-    },
-    {
-      name: "NNUEPolicyMinDepth",
-      title: "策略头最低启用层数",
-      min: 1, max: 24, step: 1, default: 1, category: "ordering", group: "fixed", scope: "fixed",
-      unit: "层",
-      summary: "剩几层以上才调用神经网络策略头排序；浅于该层将跳过策略头推理。",
-      up: "浅层跳过策略头计算：NPS 可能略高，但浅层排序变差、整体树体反而可能变宽。",
-      down: "保持 1（默认）让全部主搜索层都享受神经网络策略头排序与裁剪。",
-      detail: "生效方式：move.cpp 在 searchDepth < NNUEPolicyMinDepth 时跳过 NNUE 策略推理，改用内置棋型与历史表排序。",
-    },
+    // --- fixed (1) ---
     {
       name: "MoveOverhead",
       title: "出招通信缓冲时间",
@@ -833,9 +779,16 @@
       id: "conservative",
       label: "稳健防漏杀",
       tag: "复盘做题",
-      desc: "开启保守裁剪（门槛翻倍、深度封顶 8），收窄策略跳过与减深上限，更不易漏隐蔽妙手。",
+      desc: "放宽前向裁剪门槛并将裁剪深度封顶 8，收窄策略跳过与减深上限，更不易漏隐蔽妙手。",
       overrides: {
-        NNUEPruning: 1,
+        RazorMaxDepth: 8,
+        RazorBase: 86,
+        RazorQuad: 24,
+        FutilityMaxDepth: 8,
+        FutilityBase: 70,
+        FutilitySlope: 68,
+        FutilityTtSlope: 84,
+        LMPDepthCoeff: 22,
         PolicyPruneMaxDepth: 8,
         PolicyLmrMax: 350,
         QSearchQuietLimit: 8,
@@ -861,11 +814,16 @@
       tag: "原理实验",
       desc: "关闭前向裁剪与策略跳过/减深，体验近全宽 Alpha-Beta：深度明显变浅但几乎不漏战术。",
       overrides: {
-        NNUEPruning: 2,
+        RazorMaxDepth: 0,
+        FutilityMaxDepth: 0,
+        IIRReduction: 0,
+        LMPDepthCoeff: 60,
+        LMPBase: 20,
         PolicyPruneMaxDepth: 0,
         PolicyLmrMax: 0,
         TrivialPruneDepth: 0,
         DispersedPruneDepth: 0,
+        QSearchQuietLimit: 16,
       },
     },
     {

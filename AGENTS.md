@@ -41,13 +41,13 @@ Set `MOMOKU_NNUE_WEIGHT=/path/to/mix9svqfreestyle_bsmix.bin.lz4` to avoid passin
 ## What You Can Optimize
 
 1. **Pruning & Search Threshold Parameters** (`src/search_params.h`, exposed via UCI `tuneparams` & `setoption`):
-   - `NNUEValueScale`, `NNUEPruning`, `NNUERazorScale`, `NNUEFutilityScale`, `NNUEMoveCountScale`
+   - `NNUEValueScale`
    - `RazorMaxDepth`, `RazorBase`, `RazorQuad`, `FutilityMaxDepth`, `FutilityBase`, `FutilitySlope`, `FutilityTtSlope`
    - `IIRCutDepth`, `IIRReduction`, `LMPDepthCoeff`, `LMPBase`, `TrivialPruneDepth`, `DispersedPruneDepth`, `DispersedDistance`, `QSearchQuietLimit`
    - `AspirationMinDepth`, `AspirationDeltaBase`, `AspirationDeltaDiv`
 2. **Move Ordering & Selection Weights**:
    - `PolicySelfWeight`, `PolicyOppWeight`, `HistoryThreatDiv`, `HistoryQuietDiv`, `CounterMoveBonus`, `HistoryBonusQuad`, `HistoryBonusLin`, `HistoryBonusBias`
-   - Rapfi Mix9SVQ NNUE policy ordering & Policy-LMR: `NNUEPolicyWeight`, `NNUEPolicyMinDepth`, `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax`
+   - Rapfi Mix9SVQ NNUE policy ordering & Policy-LMR: `NNUEPolicyWeight`, `PolicyLmrBias`, `PolicyLmrScale`, `PolicyLmrMax`
    - 3876-entry CombIndex tables via `PolicyFile` / `EvalFile` (`src/eval.cpp`)
 3. **New Search Optimizations & Pruning Mechanisms** (`src/search.cpp`, `src/move.cpp`, `src/history.h`, `src/tt.cpp`):
    - Late Move Reductions (LMR) scaled by depth, moveCount, tactical class, and policy score

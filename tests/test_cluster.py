@@ -6440,11 +6440,17 @@ const runCase = async (job, moves) => {
     def test_spsa_orthogonal_groups_and_scope_guards(self) -> None:
         """SearchParams catalog exposes orthogonal tuneGroup/tuneScope and blocks fixed/inactive SPSA picks."""
         catalog = mc.load_tunable_params_from_source(REPO_ROOT, rule="freestyle")
-        self.assertEqual(len(catalog), 68)
+        self.assertEqual(len(catalog), 63)
         by_name = {p["name"]: p for p in catalog}
         self.assertEqual(by_name["MoveOverhead"]["scope"], "fixed")
-        self.assertEqual(by_name["NNUEPruning"]["scope"], "fixed")
-        self.assertEqual(by_name["NNUERazorScale"]["scope"], "fixed")
+        for removed in (
+            "NNUEPruning",
+            "NNUERazorScale",
+            "NNUEFutilityScale",
+            "NNUEMoveCountScale",
+            "NNUEPolicyMinDepth",
+        ):
+            self.assertNotIn(removed, by_name)
         self.assertEqual(by_name["PolicySelfWeight"]["scope"], "classical")
         self.assertEqual(by_name["PolicyPruneBias"]["group"], "policy_lmr")
         self.assertEqual(by_name["PolicyPruneBias"]["scope"], "nnue")
@@ -6496,7 +6502,6 @@ const runCase = async (job, moves) => {
         g_ord = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="ordering")
         self.assertEqual(len(g_ord), 11)
         self.assertNotIn("PolicySelfWeight", {p["name"] for p in g_ord})
-        self.assertNotIn("NNUEPolicyMinDepth", {p["name"] for p in g_ord})
         g_time = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="time", mode="clock")
         self.assertEqual(len(g_time), 10)
         self.assertNotIn("MoveOverhead", {p["name"] for p in g_time})
@@ -6509,11 +6514,6 @@ const runCase = async (job, moves) => {
         self.assertEqual(len(cat_all_names), 50)
         for excluded in (
             "MoveOverhead",
-            "NNUEPruning",
-            "NNUERazorScale",
-            "NNUEFutilityScale",
-            "NNUEMoveCountScale",
-            "NNUEPolicyMinDepth",
             "PolicySelfWeight",
             "PolicyOppWeight",
             "TimeMovesToGo",
@@ -6523,7 +6523,7 @@ const runCase = async (job, moves) => {
         ):
             self.assertNotIn(excluded, cat_all_names)
 
-        # Explicit fixed / wrong-mode / non-clock / NNUEPolicyWeight=0 selections fail fast.
+        # Explicit fixed / removed / wrong-mode / non-clock / NNUEPolicyWeight=0 selections fail fast.
         for bad_kwargs in (
             {"params_csv": "MoveOverhead"},
             {"params_csv": "NNUEPruning"},

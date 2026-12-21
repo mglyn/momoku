@@ -130,7 +130,7 @@ python3 scripts/momoku_cluster.py submit-spsa \
   --engine-ref origin/master \
   --nnue-black /path/to/renju_black.bin.lz4 \
   --nnue-white /path/to/renju_white.bin.lz4 \
-  --params NNUEValueScale,NNUERazorScale,NNUEFutilityScale,NNUEMoveCountScale,NNUEPolicyWeight,PolicyLmrBias \
+  --params NNUEValueScale,RazorBase,FutilityBase,LMPDepthCoeff,NNUEPolicyWeight,PolicyLmrBias \
   --mode movetime --movetime 150 --hash-mb 16 \
   --pairs-per-batch 2 --total-batches 2000 \
   --auto-stc --auto-ltc

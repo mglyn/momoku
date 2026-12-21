@@ -322,8 +322,7 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
 									 bool isThreat, FType moveThreat, Square prevUsMove, Square move);
 
-int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, int nnuePruning, int futilityScale,
-					   const SearchParams& params);
+int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, const SearchParams& params);
 
 struct PreviousSearchContext {
 	Value previousScore = VALUE_INFINITE;

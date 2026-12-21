@@ -83,7 +83,7 @@ flowchart LR
      空盘天元 → 己方 `T5` → 对手 `T5`（优先 O(1) 读取 `st.T5Square` 缓存）→ 己方 `TH4` → 对手 `TH4`（扫描包围盒内 `type(us) >= T4 || type(op) >= T4`）→ 对手 `T4H3`（PR #75 补齐 Rapfi 式 `b4Pos` 反冲四牵制与中和点 `collectT4H3Defence`）→ 常规 `candCol[16]`。
   2. **SoA 无零初始化布局与向量化选优**（PR #80）：`MovePicker` 将 `ExtMove` 拆为紧凑 SoA（`alignas(32) int16_t moveVals[MAX_MOVE]` + `Square moveSqs[MAX_MOVE]`），消除每节点 ~1.8 KiB 冗余清零，使 `findBestMoveIndex()` 可自动向量化；`extraScore()` 在单选且不进 Policy-LMR 时早退，并在 2 的幂历史除数下走无分支移位除法。
   3. **全深度 NNUE Policy + 多层历史排序**（`src/move.cpp:516-590`）：
-     - `shouldUseNnuePolicy()`：只要 `NNUEPolicyWeight > 0`（默认 `52`）且 `depth >= NNUEPolicyMinDepth`（默认 `1`），且非 `T5/己方TH4` 即调用 NNUE Policy；
+     - `shouldUseNnuePolicy()`：只要 `NNUEPolicyWeight > 0`（默认 `52`）且 `depth >= 0.5`，且非 `T5/己方TH4` 即调用 NNUE Policy；
      - NNUE 策略分从 `int(nnueLogit * NNUEPolicyWeight)` 起算，加上 `mainHistory / hDiv + cont1History / hDiv + cont2History / hDiv`（向零截断，威胁除数 `161`、安静除数 `266`），非 `opT5` 局面均启用安静防守历史与 `CounterMoveBonus`（`29`，PR #64 放开 `!opT5`），总分限幅 `[-30000, 30000]`。
   4. **1-ply + 2-ply 连续历史**（PR #50）：`cont1History[side][prev1][sq]` 与 `cont2History[side][prev2][sq]`（合计 ~405 KiB，驻留 L2），仅参与 `MovePicker` 排序，**不重复计入 LMR**。
 - **关键取舍**：
