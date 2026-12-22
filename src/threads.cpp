@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <deque>
 #include <memory>
 #include <string>
@@ -280,6 +281,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 	});
 
 	const uint64_t nodeBatchSize = compute_mt_node_batch_size(limits.nodes, threads.size());
+	const float smpLmrDeltaPly = threads.size() > 1 ? 0.10f * std::log(static_cast<float>(threads.size())) : 0.0f;
 	nodeBudgetRemaining.store(limits.nodes, std::memory_order_relaxed);
 
 	for (auto&& th : threads) {
@@ -292,6 +294,7 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->qnodes = 0;
 			thread->worker->localNodeAllowance = 0;
 			thread->worker->nodeBatchSize = nodeBatchSize;
+			thread->worker->smpLmrDeltaPly = smpLmrDeltaPly;
 			thread->worker->rootDepth = 0;
 			thread->worker->completedDepth.store(0, std::memory_order_relaxed);
 			thread->worker->completedRootScore = VALUE_NONE;

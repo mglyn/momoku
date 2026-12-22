@@ -243,6 +243,7 @@ class Worker {
 	uint64_t qnodes = 0;
 	uint64_t localNodeAllowance = 0;
 	uint64_t nodeBatchSize = 1;
+	float smpLmrDeltaPly = 0.0f;
 	int selDepth;
 
 	// Only the owning Worker thread mutates `nodes`; other threads only read it
