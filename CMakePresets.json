@@ -193,6 +193,19 @@
             }
         },
         {
+            "name": "linux-tsan",
+            "displayName": "Linux TSan (Ninja)",
+            "description": "Linux RelWithDebInfo build with ThreadSanitizer.",
+            "inherits": "linux-base",
+            "binaryDir": "${sourceDir}/build/cmake/linux-tsan",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "MOMOKU_ENABLE_TSAN": "ON",
+                "BUILD_TESTING": "ON",
+                "MOMOKU_BUILD_LABEL": "linux-tsan"
+            }
+        },
+        {
             "name": "linux-nnue-avx2vnni",
             "displayName": "NNUE AVX2VNNI (Ninja + GCC/Clang + LTO)",
             "inherits": "linux-nnue-avx2",
@@ -337,6 +350,11 @@
             "name": "linux-asan-build",
             "displayName": "Build Linux ASan+UBSan",
             "configurePreset": "linux-asan"
+        },
+        {
+            "name": "linux-tsan-build",
+            "displayName": "Build Linux TSan",
+            "configurePreset": "linux-tsan"
         },
         {
             "name": "linux-nnue-avx2vnni-build",

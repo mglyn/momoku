@@ -241,7 +241,20 @@ class Worker {
 	size_t pvIdx = 0, pvLast = 0;
 	std::atomic<uint64_t> nodes, bestMoveChanges;
 	uint64_t qnodes = 0;
+	uint64_t nodeCheckMask = 0;
 	int selDepth;
+
+	// Only the owning Worker thread mutates `nodes`; other threads only read it
+	// via `ThreadPool::nodes_searched()`. Using relaxed load+store instead of
+	// `fetch_add` avoids atomic RMW (`lock add` / `ldadd` / `i64.atomic.rmw.add`)
+	// on every searched node while remaining race-free under C++20.
+	uint64_t increment_nodes() {
+		const uint64_t next = nodes.load(std::memory_order_relaxed) + 1;
+		nodes.store(next, std::memory_order_relaxed);
+		return next;
+	}
+
+	bool reached_node_limit();
 
 	SearchParams params;
 	Position rootPos;
@@ -296,6 +309,10 @@ class Worker {
 	Database::DBClient dbClient;
 	Database::SearchConfig dbConfig;
 };
+
+uint64_t compute_mt_node_check_mask(size_t nodeLimit, size_t threadCount);
+
+int compute_check_time_interval(int nodesTime, size_t threadCount);
 
 float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth);
 
