@@ -724,6 +724,82 @@ def verify_reported_win_adjudication_identity(
         raise ValueError(f"{context}: reported win_adjudication {rep!r} != job win_adjudication {exp!r}")
 
 
+def verify_reported_nodestime_identity(
+    *,
+    expected_nodestime: int,
+    res: dict[str, Any],
+    context: str,
+) -> None:
+    """Bidirectionally verify virtual-clock vs wall-clock budget identity on a submitted result."""
+    got_nt = res.get("nodestime")
+    if expected_nodestime > 0:
+        if not is_exact_int(got_nt) or int(got_nt) != expected_nodestime:
+            raise ValueError(
+                f"{context}: reported nodestime={got_nt!r} != job nodestime={expected_nodestime}"
+            )
+        rep_scale = res.get("tc_scale")
+        if rep_scale is not None:
+            if (
+                isinstance(rep_scale, bool)
+                or not isinstance(rep_scale, (int, float))
+                or not math.isfinite(float(rep_scale))
+                or not math.isclose(float(rep_scale), 1.0, rel_tol=0.0, abs_tol=1e-4)
+            ):
+                raise ValueError(
+                    f"{context}: nodestime={expected_nodestime} job requires tc_scale==1.0, got {rep_scale!r}"
+                )
+        rep_wnps = res.get("worker_nps")
+        if rep_wnps is not None and (not is_exact_int(rep_wnps) or int(rep_wnps) != 0):
+            raise ValueError(
+                f"{context}: nodestime={expected_nodestime} job forbids wall-clock worker_nps={rep_wnps!r}"
+            )
+        if res.get("reference_nps") is not None:
+            raise ValueError(
+                f"{context}: nodestime={expected_nodestime} job forbids wall-clock reference_nps={res.get('reference_nps')!r}"
+            )
+    else:
+        if got_nt is not None and (not is_exact_int(got_nt) or int(got_nt) != 0):
+            raise ValueError(
+                f"{context}: non-nodestime job forbids reported nodestime={got_nt!r}"
+            )
+
+
+def _normalize_and_collect_followup_caps(
+    fu: Any,
+    *,
+    use_nnue: bool,
+    parent_no_tc_scaling: bool,
+    context: str,
+    extra_caps: list[str],
+) -> None:
+    """Recursively validate/normalize follow_up nodestime & collect required Coordinator capabilities."""
+    if fu is None:
+        return
+    if not isinstance(fu, dict):
+        raise ValueError(f"{context} must be a JSON object")
+    fu_nt = mt.parse_nodestime(fu.get("nodestime"), use_nnue=use_nnue, context=f"{context}.nodestime")
+    fu_mode = str(fu.get("mode") or "clock").strip().lower()
+    if fu_mode not in ("clock", "movetime", "nodes"):
+        raise ValueError(f"{context}: unsupported mode {fu_mode!r}")
+    if fu_nt > 0:
+        if fu_mode != "clock":
+            raise ValueError(f"{context}: nodestime={fu_nt} requires mode='clock' (got {fu_mode!r})")
+        fu["nodestime"] = fu_nt
+        if "nodestime" not in extra_caps:
+            extra_caps.append("nodestime")
+    elif fu_mode == "clock" and not parent_no_tc_scaling:
+        if "pinned_reference_nps" not in extra_caps:
+            extra_caps.append("pinned_reference_nps")
+    if fu.get("follow_up") is not None:
+        _normalize_and_collect_followup_caps(
+            fu["follow_up"],
+            use_nnue=use_nnue,
+            parent_no_tc_scaling=parent_no_tc_scaling,
+            context=f"{context}.follow_up",
+            extra_caps=extra_caps,
+        )
+
+
 def _require_positive_int(val: Any, name: str) -> int:
     if isinstance(val, bool):
         raise ValueError(f"{name} must be a positive integer, got {val!r}")
@@ -2356,6 +2432,7 @@ class ClusterStore:
             self._has_non_freestyle_trigger = False
             self._has_win_adjudication_trigger = False
             self._has_spsa_fishtest_trigger = False
+            self._has_nodestime_trigger = False
             try:
                 self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
                 self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
@@ -2462,10 +2539,73 @@ class ClusterStore:
                     """
                 )
                 self._has_spsa_fishtest_trigger = True
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_nodestime_result")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_tasks_require_nodestime_result
+                    BEFORE UPDATE OF state, result_json ON tasks
+                    WHEN NEW.state = 'done'
+                     AND NEW.result_json IS NOT NULL
+                     AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs j
+                         WHERE j.job_id = NEW.job_id
+                           AND (
+                               (
+                                   COALESCE(CAST(json_extract(j.config_json, '$.nodestime') AS INTEGER), 0) > 0
+                                   AND (
+                                       json_type(NEW.result_json, '$.nodestime') IS NOT 'integer'
+                                       OR CAST(json_extract(NEW.result_json, '$.nodestime') AS INTEGER)
+                                          != CAST(json_extract(j.config_json, '$.nodestime') AS INTEGER)
+                                       OR (
+                                           json_extract(NEW.result_json, '$.tc_scale') IS NOT NULL
+                                           AND (
+                                               json_type(NEW.result_json, '$.tc_scale') NOT IN ('integer', 'real')
+                                               OR ABS(CAST(json_extract(NEW.result_json, '$.tc_scale') AS REAL) - 1.0) > 1e-4
+                                           )
+                                       )
+                                       OR COALESCE(CAST(json_extract(NEW.result_json, '$.worker_nps') AS INTEGER), 0) != 0
+                                       OR json_extract(NEW.result_json, '$.reference_nps') IS NOT NULL
+                                   )
+                               )
+                               OR (
+                                   COALESCE(CAST(json_extract(j.config_json, '$.nodestime') AS INTEGER), 0) = 0
+                                   AND json_extract(NEW.result_json, '$.nodestime') IS NOT NULL
+                                   AND (
+                                       json_type(NEW.result_json, '$.nodestime') IS NOT 'integer'
+                                       OR CAST(json_extract(NEW.result_json, '$.nodestime') AS INTEGER) != 0
+                                   )
+                               )
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'nodestime task result missing or mismatched budget identity (upgrade Coordinator)');
+                    END
+                    """
+                )
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_jobs_protect_nodestime_config")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_jobs_protect_nodestime_config
+                    BEFORE UPDATE OF config_json ON jobs
+                    WHEN COALESCE(CAST(json_extract(OLD.config_json, '$.nodestime') AS INTEGER), 0) > 0
+                     AND (
+                         json_extract(NEW.config_json, '$.reference_nps') IS NOT NULL
+                         OR COALESCE(CAST(json_extract(NEW.config_json, '$.nodestime') AS INTEGER), 0)
+                            != COALESCE(CAST(json_extract(OLD.config_json, '$.nodestime') AS INTEGER), 0)
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'nodestime job config cannot be downgraded or backfilled with wall-clock reference_nps');
+                    END
+                    """
+                )
+                self._has_nodestime_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
                 self._has_win_adjudication_trigger = False
                 self._has_spsa_fishtest_trigger = False
+                self._has_nodestime_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
@@ -2653,6 +2793,88 @@ class ClusterStore:
             # Backfill legacy pre-upgrade clock jobs missing `reference_nps` with
             # LEGACY_REFERENCE_NPS so upgrading the Coordinator/Workers never changes
             # an in-flight job's effective node budget mid-run.
+            # First run defense-in-depth startup audit for nodestime budget consistency
+            # (catches any contamination if DB was opened by a downgraded Coordinator).
+            nt_audit_jobs = self.conn.execute(
+                "SELECT job_id, status, config_json FROM jobs WHERE status != 'INVALID'"
+            ).fetchall()
+            for nrow in nt_audit_jobs:
+                jid = nrow["job_id"]
+                try:
+                    ncfg = json.loads(nrow["config_json"])
+                    if not isinstance(ncfg, dict):
+                        continue
+                    jnt = int(ncfg.get("nodestime") or 0)
+                except Exception:
+                    continue
+                if jnt > 0 and ncfg.get("reference_nps") is not None:
+                    reason = (
+                        f"nodestime={jnt} job carries conflicting wall-clock reference_nps="
+                        f"{ncfg.get('reference_nps')!r} (possible Coordinator rollback)"
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+                    continue
+                done_nt_rows = self.conn.execute(
+                    "SELECT task_idx, result_json FROM tasks WHERE job_id=? AND state='done'",
+                    (jid,),
+                ).fetchall()
+                bad_nt_tasks: list[int] = []
+                for dr in done_nt_rows:
+                    if dr["result_json"] is None:
+                        if jnt > 0:
+                            bad_nt_tasks.append(int(dr["task_idx"]))
+                            if len(bad_nt_tasks) >= 5:
+                                break
+                        continue
+                    try:
+                        rj = json.loads(dr["result_json"])
+                    except Exception:
+                        if jnt > 0:
+                            bad_nt_tasks.append(int(dr["task_idx"]))
+                            if len(bad_nt_tasks) >= 5:
+                                break
+                        continue
+                    if not isinstance(rj, dict):
+                        if jnt > 0:
+                            bad_nt_tasks.append(int(dr["task_idx"]))
+                            if len(bad_nt_tasks) >= 5:
+                                break
+                        continue
+                    if rj.get("fault") or rj.get("forfeit"):
+                        continue
+                    try:
+                        verify_reported_nodestime_identity(
+                            expected_nodestime=jnt,
+                            res=rj,
+                            context=f"task {dr['task_idx']}",
+                        )
+                    except ValueError:
+                        bad_nt_tasks.append(int(dr["task_idx"]))
+                        if len(bad_nt_tasks) >= 5:
+                            break
+                if bad_nt_tasks:
+                    reason = (
+                        f"job (nodestime={jnt}) contains completed task(s) with mismatched nodestime budget identity "
+                        f"(tasks {bad_nt_tasks}; possible Coordinator rollback)"
+                    )
+                    self.conn.execute(
+                        "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                        (reason, now, jid),
+                    )
+                    self.conn.execute(
+                        "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                        "WHERE job_id=? AND state IN ('pending', 'leased')",
+                        (jid,),
+                    )
+
             for brow in self.conn.execute("SELECT job_id, config_json FROM jobs").fetchall():
                 try:
                     bcfg = json.loads(brow["config_json"])
@@ -3288,6 +3510,8 @@ class ClusterStore:
         fu_nodestime = mt.parse_nodestime(raw.get("nodestime"), use_nnue=use_nnue, context="follow_up.nodestime")
         if fu_nodestime > 0 and mode != "clock":
             raise ValueError(f"follow_up.nodestime={fu_nodestime} requires follow_up mode='clock' (got {mode!r})")
+        if fu_nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create nodestime follow_up jobs")
         openings_spec = str(raw.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         # Fail fast if target opening book does not exist or fails rule/format validation on coordinator.
         fu_openings_path = resolve_openings_file(openings_spec, rule=rule)
@@ -3369,6 +3593,8 @@ class ClusterStore:
         nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="SPRT nodestime")
         if nodestime > 0 and mode != "clock":
             raise ValueError(f"SPRT nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
+        if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -3615,6 +3841,8 @@ class ClusterStore:
         nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="SPSA nodestime")
         if nodestime > 0 and mode != "clock":
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
+        if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -4042,6 +4270,8 @@ class ClusterStore:
         nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="tournament nodestime")
         if nodestime > 0 and mode != "clock":
             raise ValueError(f"tournament nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
+        if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
         pairs_per_matchup = _require_positive_int(
             50 if spec.get("pairs_per_matchup") is None else spec["pairs_per_matchup"], "pairs_per_matchup"
         )
@@ -5438,14 +5668,14 @@ class ClusterStore:
                     context=f"task {tidx} win_adjudication",
                 )
                 job_nodestime = int(cfg.get("nodestime") or 0)
-                if job_nodestime > 0:
-                    got_nt = res.get("nodestime")
-                    if not is_exact_int(got_nt) or int(got_nt) != job_nodestime:
-                        raise ValueError(
-                            f"task {tidx}: reported nodestime={got_nt!r} != job nodestime={job_nodestime}"
-                        )
-                elif (
-                    cfg.get("mode") == "clock"
+                verify_reported_nodestime_identity(
+                    expected_nodestime=job_nodestime,
+                    res=res,
+                    context=f"task {tidx}",
+                )
+                if (
+                    job_nodestime == 0
+                    and cfg.get("mode") == "clock"
                     and not cfg.get("no_tc_scaling", False)
                     and cfg.get("reference_nps") is not None
                 ):
@@ -9660,7 +9890,7 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
     eff_mode = args.mode or ("clock" if (nodestime > 0 or args.tc) else "movetime")
     if nodestime > 0 and eff_mode != "clock":
         raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {eff_mode})")
-    eff_tc = args.tc or (mt.PRESETS["stc"]["tc"] if eff_mode == "clock" else None)
+    eff_tc = args.tc
     sched_input = {
         "schedule": getattr(args, "schedule", None),
         "c_mult": getattr(args, "c_mult", None),
@@ -9916,13 +10146,22 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
                 extra_caps.append("spsa_fishtest")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
+            _normalize_and_collect_followup_caps(
+                spec["follow_up"],
+                use_nnue=not bool(spec.get("no_nnue", False)),
+                parent_no_tc_scaling=bool(spec.get("no_tc_scaling", False)),
+                context=f"manifest jobs[{idx}].follow_up",
+                extra_caps=extra_caps,
+            )
         eff_mode = str(spec.get("mode") or ("movetime" if kind == "spsa" else "clock")).strip().lower()
         if batch_nodestime > 0:
             if eff_mode != "clock":
                 raise ValueError(f"manifest jobs[{idx}]: nodestime={batch_nodestime} requires mode='clock'")
-            extra_caps.append("nodestime")
+            if "nodestime" not in extra_caps:
+                extra_caps.append("nodestime")
         elif eff_mode == "clock" and not bool(spec.get("no_tc_scaling", False)):
-            extra_caps.append("pinned_reference_nps")
+            if "pinned_reference_nps" not in extra_caps:
+                extra_caps.append("pinned_reference_nps")
         if not bool(spec.get("no_win_adjudication", False)) and spec.get("win_adjudication") is not None:
             mt.normalize_win_adjudication(spec.get("win_adjudication"))
             extra_caps.append("win_adjudication")

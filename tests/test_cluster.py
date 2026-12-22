@@ -8110,7 +8110,7 @@ const runCase = async (job, moves) => {
         with self.assertRaisesRegex(ValueError, "forbidden"):
             mc.normalize_spsa_params([{"name": "nodestime", "initial": 450, "min": 100, "max": 1000, "step": 50}])
 
-        # 3. Create nodestime SPSA job via CLI submit-spsa WITHOUT explicit --mode clock (auto-inferred!).
+        # 3. Create nodestime SPSA job via CLI submit-spsa WITHOUT explicit --mode clock or --tc (auto-inferred, preserves 10+0.1 default!).
         cli_args = mc.build_parser().parse_args([
             "submit-spsa",
             "--server", self.url,
@@ -8121,7 +8121,6 @@ const runCase = async (job, moves) => {
             "--no-nnue",
             "--group", "time",
             "--nodestime", "500",
-            "--tc", "10+0.1",
             "--openings", str(stc_book),
             "--total-batches", "2",
             "--pairs-per-batch", "1",
@@ -8137,6 +8136,7 @@ const runCase = async (job, moves) => {
         spsa_jid = spsa_job["job_id"]
         det0 = self.store.get_job_detail(spsa_jid)
         self.assertEqual(det0["config"]["mode"], "clock")
+        self.assertEqual(det0["config"]["tc"], "10+0.1")  # P2-01: matches existing clock SPSA default!
         self.assertEqual(det0["config"]["nodestime"], 500)
         self.assertNotIn("reference_nps", det0["config"])
         self.assertIn("nodestime=500", mc.format_budget_label(det0["config"]))
@@ -8150,6 +8150,99 @@ const runCase = async (job, moves) => {
         finally:
             reopened.close()
 
+        # 3b. [Astra R1 P1-01] SQLite rollback triggers block BOTH wall-clock result injection AND reference_nps config backfill!
+        with self.assertRaises(mc.sqlite3.IntegrityError):
+            with self.store._tx():
+                bad_cfg = {**det0["config"], "reference_nps": 1016000}
+                self.store.conn.execute(
+                    "UPDATE jobs SET config_json=? WHERE job_id=?",
+                    (json.dumps(bad_cfg), spsa_jid),
+                )
+        with self.assertRaises(mc.sqlite3.IntegrityError):
+            with self.store._tx():
+                self.store.conn.execute(
+                    "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=0",
+                    (json.dumps({"wins": 1, "draws": 0, "losses": 1, "tc_scale": 2.0, "worker_nps": 500000}), spsa_jid),
+                )
+
+        # Defense-in-depth startup audit invalidates a pre-contaminated nodestime DB on upgrade.
+        tamper_db = self.tmp_path / "nt_tamper.db"
+        tstore = mc.ClusterStore(tamper_db, repo_dir=REPO_ROOT)
+        try:
+            tjid = tstore.create_spsa_job({
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "nodestime": 450,
+                "openings": str(stc_book),
+                "params": [{"name": "TimeMovesToGo", "initial": 28, "min": 10, "max": 60, "step": 4}],
+                "total_batches": 1,
+                "pairs_per_batch": 1,
+            })["job_id"]
+            with tstore._tx():
+                tstore.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_nodestime_result")
+                tstore.conn.execute(
+                    "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=0",
+                    (json.dumps({"wins": 1, "draws": 0, "losses": 1, "tc_scale": 2.0}), tjid),
+                )
+        finally:
+            tstore.close()
+        tstore_reopen = mc.ClusterStore(tamper_db, repo_dir=REPO_ROOT)
+        try:
+            self.assertEqual(tstore_reopen.get_job_detail(tjid)["status"], "INVALID")
+        finally:
+            tstore_reopen.close()
+
+        # 3c. [Astra R1 P1-03] submit-batch MUST check nested follow_up nodestime capability BEFORE first POST!
+        nested_manifest = self.tmp_path / "nested_nt_followup.json"
+        nested_manifest.write_text(
+            json.dumps({
+                "jobs": [{
+                    "kind": "spsa",
+                    "name": "wall-spsa-to-nt-sprt",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "mode": "clock",
+                    "tc": "10+0.1",
+                    "openings": str(stc_book),
+                    "group": "time",
+                    "total_batches": 1,
+                    "pairs_per_batch": 1,
+                    "follow_up": {
+                        "preset": "stc",
+                        "mode": "clock",
+                        "nodestime": "auto",
+                        "max_pairs": 4,
+                        "openings": str(stc_book),
+                    },
+                }]
+            }),
+            encoding="utf-8",
+        )
+        post_seen: list[str] = []
+        orig_http_b = mc.http_json
+
+        def coord_without_nodestime(server, path, method="GET", payload=None, token=None, timeout=30.0):
+            if path == "/api/health":
+                return {
+                    "ok": True,
+                    "protocol_version": 2,
+                    "capabilities": [c for c in mc.COORDINATOR_CAPABILITIES if c != "nodestime"],
+                }
+            if method == "POST":
+                post_seen.append(path)
+            return orig_http_b(server, path, method, payload, token, timeout)
+
+        batch_args = mc.build_parser().parse_args([
+            "submit-batch", "--server", self.url, "--token", self.token,
+            "--repo", str(REPO_ROOT), "--manifest", str(nested_manifest),
+        ])
+        with patch.object(mc, "http_json", side_effect=coord_without_nodestime):
+            with self.assertRaisesRegex(RuntimeError, "nodestime"):
+                mc.cmd_submit_batch(batch_args)
+        self.assertEqual(post_seen, [], "P1-03: submit-batch must abort before first POST when Coordinator lacks nodestime")
+
         # 4. Capability gating: worker lacking 'nodestime' cannot claim it.
         legacy_caps = [c for c in mc.WORKER_CAPABILITIES if c != "nodestime"]
         cl_leg = self.store.claim_tasks(
@@ -8157,13 +8250,13 @@ const runCase = async (job, moves) => {
         )
         self.assertIsNone(cl_leg["job"])
 
-        # 5. Result identity check: missing or wrong nodestime in submitted result is rejected.
+        # 5. [Astra R1 P2-02] Bidirectional result identity checks (missing nodestime, tc_scale!=1, worker_nps!=0, or stray nodestime on wall-clock job).
         cl_chk = self.store.claim_tasks(
             "w-nt-chk", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=list(mc.WORKER_CAPABILITIES)
         )
         self.assertEqual(cl_chk["job"]["job_id"], spsa_jid)
         t0 = cl_chk["tasks"][0]
-        bad_res = {
+        base_res = {
             "task_idx": t0["task_idx"],
             "lease_epoch": t0["lease_epoch"],
             "pair_idx": t0["pair_idx"],
@@ -8183,12 +8276,21 @@ const runCase = async (job, moves) => {
             "base_nnue_mode": "classical",
             "cand_nnue_mode": "classical",
         }
-        with self.assertRaisesRegex(ValueError, "nodestime"):
-            self.store.submit_results("w-nt-chk", spsa_jid, [bad_res])
+        for bad_variant in (
+            dict(base_res),  # missing nodestime
+            {**base_res, "nodestime": 500, "tc_scale": 2.0, "worker_nps": 0},  # scaled tc_scale
+            {**base_res, "nodestime": 500, "tc_scale": 1.0, "worker_nps": 640000},  # nonzero worker_nps
+            {**base_res, "nodestime": 500, "tc_scale": 1.0, "worker_nps": 0, "reference_nps": 450000},  # reference_nps
+        ):
+            with self.assertRaises(ValueError):
+                self.store.submit_results("w-nt-chk", spsa_jid, [bad_variant])
         self.store.release_tasks("w-nt-chk", spsa_jid)
 
-        # 6. ClusterWorker E2E: skips NPS probe, checks supports_nodestime, passes nodestime=500 & watchdog>=300s,
-        #    completes SPSA, and auto-spawned STC follow-up runs in real wall-clock (nodestime absent, reference_nps set)!
+        # Reverse direction: real wall-clock job rejects positive reported nodestime!
+        with self.assertRaisesRegex(ValueError, "forbids reported nodestime"):
+            mc.verify_reported_nodestime_identity(expected_nodestime=0, res={"nodestime": 450}, context="wall-job")
+
+        # 6. [Astra R1 P3-01] ClusterWorker E2E WITHOUT --no-tc-scaling and with a real rejudge-verified 5-in-a-row game!
         dummy_bin = self.tmp_path / "dummy_nt_bin"
         dummy_bin.write_bytes(b"nt-bin")
         dummy_sha = mt.sha256_file(dummy_bin).lower()
@@ -8198,20 +8300,34 @@ const runCase = async (job, moves) => {
         def fake_play_nt(**kwargs: Any) -> dict[str, Any]:
             seen_play.append(dict(kwargs))
             op = kwargs["opening"]
-            seq = list(op["moves"]) + ["10,10", "11,11", "10,11"]
+            op_mvs = list(op["moves"])
+            # op_mvs has 2 plies (B, W) -> Black plays row 0 (5-in-a-row win) and White plays row 14.
+            tail = ["0,0", "0,14", "1,0", "1,14", "2,0", "2,14", "3,0", "3,14", "4,0"]
+            seq = op_mvs + tail
+            clk = {"black": 10000.0, "white": 10000.0}
+            search_entries = []
+            for k, mv in enumerate(tail):
+                side = "black" if (len(op_mvs) + k) % 2 == 0 else "white"
+                clk[side] = clk[side] - 1.0 + 100.0
+                search_entries.append({
+                    "depth": 8, "seldepth": 10, "score": 0, "bound": None,
+                    "nodes": 500, "ms": 2.0, "virtual_ms": 1.0, "pv": [mv], "clock": clk[side],
+                })
             g = {
                 "winner": "black",
                 "end": "five",
                 "forfeit": None,
                 "plies": len(seq),
-                "opening_plies": len(op["moves"]),
+                "opening_plies": len(op_mvs),
                 "moves": seq,
-                "search": [{"depth": 8, "nodes": 500, "ms": 2.0, "virtual_ms": 1.0, "clock": 10099.0}],
+                "search": search_entries,
             }
+            w_chk, p_chk = mt.rejudge_game(g, op_mvs, draw_adj=None, rule="freestyle")
+            assert w_chk == "black" and p_chk == [], (w_chk, p_chk)
             return {
                 "pair_idx": kwargs["pair_idx"],
                 "opening_id": op["id"],
-                "opening_moves": op["moves"],
+                "opening_moves": op_mvs,
                 "game_cand_black": g,
                 "game_cand_white": g,
                 "cand_wins": 1,
@@ -8220,16 +8336,27 @@ const runCase = async (job, moves) => {
                 "pair_bin": 2,
             }
 
+        # Explicitly do NOT pass --no-tc-scaling so normal wall-clock scaling is enabled -> proves nodestime branch skips _probe_worker_nps!
         w_args = mc.build_parser().parse_args([
             "worker", "--server", self.url, "--token", self.token,
             "--name", "laptop-nt-worker", "--worker-id", "w-laptop-nt",
             "--work-dir", str(self.tmp_path / "w_nt_work"),
-            "--nnue", "<internal>", "--no-tc-scaling",
+            "--nnue", "<internal>",
             "--max-threads", "1", "--slots", "1", "--poll", "0.02",
             "--idle-exit-seconds", "0.15",
         ])
         worker = mc.ClusterWorker(w_args)
+        self.assertFalse(worker.no_tc_scaling)
         self.assertIn("nodestime", worker.capabilities)
+        self.assertIn("pinned_reference_nps", worker.capabilities)
+        # Also verify a --no-tc-scaling worker retains 'nodestime' capability.
+        w_noscale = mc.ClusterWorker(mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--work-dir", str(self.tmp_path / "w_nt_noscale"),
+            "--nnue", "<internal>", "--no-tc-scaling",
+        ]))
+        self.assertIn("nodestime", w_noscale.capabilities)
+
         worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
         worker._probe_worker_nps = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("nodestime must skip wall-clock NPS probe"))  # type: ignore[assignment]
 

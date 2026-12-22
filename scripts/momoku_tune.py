@@ -5183,13 +5183,38 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 ]
                 results = [f.result() for f in futs]
 
+            forfeit_details: list[str] = []
+            for r in results:
+                for gkey in ("game_cand_black", "game_cand_white"):
+                    g = r[gkey]
+                    if g.get("forfeit") or g.get("end") == "time_forfeit":
+                        forfeit_details.append(
+                            f"opening={r['opening_id']} {gkey} forfeit={g.get('forfeit')!r}"
+                        )
+            if forfeit_details:
+                msg = (
+                    f"[spsa:{rule}] ABORTED at iter {k}/{args.iterations}: "
+                    f"{len(forfeit_details)} time forfeit(s) detected (zero-fault policy): "
+                    + "; ".join(forfeit_details[:4])
+                )
+                print(msg, file=sys.stderr, flush=True)
+                hist_f.write(
+                    json.dumps(
+                        {
+                            "iter": k,
+                            "status": "aborted_time_forfeit",
+                            "forfeits": len(forfeit_details),
+                            "details": forfeit_details[:4],
+                        }
+                    )
+                    + "\n"
+                )
+                hist_f.flush()
+                return 1
+
             wins = sum(r["cand_wins"] for r in results)
             losses = sum(r["cand_losses"] for r in results)
             draws = sum(r["draws"] for r in results)
-            forfeits = sum(
-                int(bool(r["game_cand_black"].get("forfeit"))) + int(bool(r["game_cand_white"].get("forfeit")))
-                for r in results
-            )
             total_games = wins + draws + losses
             # Normalized score diff in [-1, +1]
             diff = (wins - losses) / max(1, total_games)
@@ -5206,7 +5231,6 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 "wins": wins,
                 "draws": draws,
                 "losses": losses,
-                **({"forfeits": forfeits} if forfeits > 0 else {}),
                 "diff": round(diff, 4),
                 "theta": rounded,
             }
