@@ -217,7 +217,7 @@
       <div id="pv-detail" class="pv-detail hidden"></div>
     </div>
 
-    <!-- Tabbed Secondary Card: Display Tiles / Score Curve / Move List -->
+    <!-- Tabbed Secondary Card: Display Tiles / Score Curve / Live Notation -->
     <div class="panel tabs-panel">
       <div class="ios-seg sub-tabs" id="sub-tabs" role="tablist">
         <button type="button" class="on" data-tab="display">显示</button>
@@ -261,14 +261,30 @@
         <div id="score-chart" class="chart"></div>
       </div>
 
-      <!-- Tab: Move History + Quick Copy -->
+      <!-- Tab: Live Move Notation Import / Export + Move History -->
       <div id="tab-moves" class="tab-pane hidden">
-        <div id="move-list" class="move-list"></div>
-        <div class="quick-copy-row">
-          <button id="btn-copy-std" class="ios-pill" type="button">复制 H8 棋谱</button>
-          <button id="btn-copy-raw" class="ios-pill" type="button">复制 7,7 棋谱</button>
-          <button id="btn-open-import" class="ios-pill" type="button">导入棋谱…</button>
+        <div class="notation-head">
+          <div class="notation-title-row">
+            <span class="notation-label">局面代码</span>
+            <span id="moves-status" class="state-tag"></span>
+          </div>
+          <div class="notation-actions">
+            <button id="btn-copy-compact" class="ios-pill pill-compact" type="button" title="复制 f8h7f6l8 格式局面代码">复制代码</button>
+            <button id="btn-copy-raw" class="ios-pill pill-compact" type="button" title="复制 7,7 8,8 坐标棋谱">复制 7,7</button>
+          </div>
         </div>
+        <textarea
+          id="moves-input"
+          class="notation-input mono"
+          rows="2"
+          spellcheck="false"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          placeholder="粘贴或输入棋谱自动加载（如 f8h7f6l8 / H8 I9 / 7,7 8,8）"
+          aria-label="局面代码（粘贴自动加载，随时复制）"
+        ></textarea>
+        <div id="move-list" class="move-list hidden"></div>
       </div>
     </div>
 
@@ -444,15 +460,7 @@
       </div>
     </div>
 
-    <!-- Group 3: Move Import & Diagnostics (Collapsed by default to avoid textboxes) -->
-    <details id="sec-import" class="sheet-group sheet-details">
-      <summary class="group-title">导入棋谱</summary>
-      <div class="import-box">
-        <textarea id="moves-input" rows="2" placeholder="H8 I9 G8 或 7,7 8,8 6,7"></textarea>
-        <button id="btn-import" class="ios-pill pill-accent" type="button">解析并加载</button>
-      </div>
-    </details>
-
+    <!-- Group 3: Diagnostics -->
     <details class="sheet-group sheet-details">
       <summary class="group-title">引擎信息与日志</summary>
       <div class="diag-box">

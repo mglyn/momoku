@@ -195,6 +195,9 @@
   function toRawCoord(x, y) {
     return `${x},${y}`;
   }
+  function formatCompactMoves(moves) {
+    return moves.map(([x, y]) => toStdCoord(x, y).toLowerCase()).join("");
+  }
   function fmtCoord(x, y) {
     return state.useRawCoords ? toRawCoord(x, y) : toStdCoord(x, y);
   }
@@ -208,7 +211,7 @@
       if (x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE) return [x, y];
       return null;
     }
-    const std = /^([A-Oa-o])(\d{1,2})$/.exec(t);
+    const std = /^([A-Oa-o])(1[0-5]|[1-9])$/.exec(t);
     if (std) {
       const x = COLS.indexOf(std[1].toUpperCase());
       const row = Number(std[2]);
@@ -217,6 +220,113 @@
       return null;
     }
     return null;
+  }
+
+  // Parses free-form or compact move strings:
+  // - Compact algebraic (Gomocalc style): "f8h7f6l8", "h8i9j10"
+  // - Spaced/punctuated algebraic: "H8 I9 G8", "1. H8 2. I9", "h8->i9->g8", "h8,i9,g8"
+  // - Raw 0-based pairs: "7,7 8,8 6,7", "7,7_8,8_6,7"
+  // - Pasted share URLs: ".../#/f8h7f6l8" or "...#m=7,7_8,8"
+  function extractMoveTextFromInput(rawText) {
+    let s = String(rawText || "").trim();
+    if (!s) return "";
+    // Support pasting full Gomocalc (#/<moves>) or Momoku (#m=...&r=...) URLs/hashes
+    const hashIdx = s.indexOf("#");
+    if (hashIdx >= 0 && (/^https?:\/\//i.test(s) || hashIdx === 0)) {
+      const frag = s.slice(hashIdx + 1).trim();
+      if (frag.startsWith("/")) {
+        s = frag.replace(/^\/+/, "").split(/[?#]/)[0];
+      } else {
+        const params = new URLSearchParams(frag);
+        const mParam = params.get("m");
+        if (mParam !== null) s = mParam;
+      }
+    }
+    return s.trim();
+  }
+
+  function expandMoveToken(tok) {
+    const cleaned = tok.replace(/^\d+[.)]/, "").replace(/,$/, "");
+    if (!cleaned) return [];
+    const direct = parseCoordToken(cleaned);
+    if (direct) return [{ xy: direct, raw: cleaned }];
+
+    // Comma-separated algebraic tokens like "h8,i9,g8" or "f8h7,f6l8"
+    if (cleaned.includes(",") && !/^\d{1,2},\d{1,2}$/.test(cleaned)) {
+      const parts = cleaned.split(",");
+      if (parts.length > 0 && parts.every((p) => p.length > 0 && !/^\d+$/.test(p))) {
+        const out = [];
+        for (const p of parts) {
+          const sub = expandMoveToken(p);
+          if (!sub) return null;
+          out.push(...sub);
+        }
+        return out;
+      }
+    }
+
+    // Concatenated compact algebraic string like "f8h7f6l8" or "h8i9j10a15"
+    if (/^(?:[A-Oa-o](?:1[0-5]|[1-9]))+$/.test(cleaned)) {
+      const out = [];
+      const re = /([A-Oa-o])(1[0-5]|[1-9])/g;
+      let m;
+      while ((m = re.exec(cleaned)) !== null) {
+        const x = COLS.indexOf(m[1].toUpperCase());
+        const y = BOARD_SIZE - Number(m[2]);
+        out.push({ xy: [x, y], raw: m[0] });
+      }
+      return out;
+    }
+
+    return null;
+  }
+
+  function parseMovesSequence(text, rule = state.rule) {
+    const normalized = extractMoveTextFromInput(text);
+    if (!normalized) return { ok: true, moves: [] };
+
+    const tokens = normalized
+      .replace(/(?:^|[\s;→_]+)\d+[.)]\s*/g, " ")
+      .replace(/→|->|;|_/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const seen = new Set();
+    const parsed = [];
+    const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
+    let endedAtPly = 0;
+
+    for (const tok of tokens) {
+      const expanded = expandMoveToken(tok);
+      if (!expanded) {
+        return { ok: false, error: `无法识别着法：${tok}` };
+      }
+      for (const { xy, raw } of expanded) {
+        if (endedAtPly > 0) {
+          return { ok: false, error: `第 ${endedAtPly} 手已终局，后续着法无效` };
+        }
+        const k = `${xy[0]},${xy[1]}`;
+        if (seen.has(k)) {
+          return { ok: false, error: `存在重复落子：${raw}` };
+        }
+        if (rule === "renju" && parsed.length % 2 === 0) {
+          const forbidKind = getRenjuForbiddenKind(grid, xy[0], xy[1]);
+          if (forbidKind) {
+            return {
+              ok: false,
+              error: `第 ${parsed.length + 1} 手 ${fmtCoord(xy[0], xy[1])} 为${FORBID_LABELS[forbidKind]}，无法按有禁手规则导入`,
+            };
+          }
+        }
+        seen.add(k);
+        grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
+        parsed.push(xy);
+        if (detectOutcome(parsed, rule)) {
+          endedAtPly = parsed.length;
+        }
+      }
+    }
+    return { ok: true, moves: parsed };
   }
 
   /* ---------- Score & Calibrated 3-Rule WDL helpers ---------- */
@@ -1379,7 +1489,9 @@
         }
         const blackCp = stmIsBlack ? score : -score;
         const evalEntry = { blackCp, ply: evalPly, rule: evalRule, nnueLoaded: evalNnue };
-        state.scoresByKey.set(movesKey(currentMoves()), evalEntry);
+        if (evalPly > 0) {
+          state.scoresByKey.set(movesKey(currentMoves()), evalEntry);
+        }
         if (state.mode === "ai-vs-ai" || isHumanVsAiMode()) {
           state.lastAiEval = evalEntry;
         }
@@ -2297,7 +2409,7 @@
     }
 
     setAiPlaying(false);
-    if (state.mode === "analyze" && state.analyzing) {
+    if (state.mode === "analyze" && state.analyzing && moves.length > 0) {
       state.thinking = true;
       $("search-state").textContent = "实时分析中…";
       worker.postMessage({
@@ -2313,7 +2425,9 @@
         suppressAi || state.playTimer
           ? "自动回放中"
           : state.mode === "analyze"
-          ? "未开启分析"
+          ? state.analyzing
+            ? "等待落子"
+            : "未开启分析"
           : "等待你的落子";
       worker.postMessage({ type: "stop", seq: state.seq });
     }
@@ -3589,6 +3703,8 @@
         ? "自动回放中…"
         : state.mode === "analyze" && !state.analyzing
         ? "点击「开始分析」后实时展示候选变化"
+        : state.mode === "analyze" && curMoves.length === 0
+        ? "棋盘为空，落第一手后自动开始实时分析"
         : isHumanVsAiMode() && state.engineReady && !state.thinking && !isAiTurn(curMoves)
         ? "轮到你落子 · AI 思考时将展示最新评估"
         : "等待引擎搜索结果…";
@@ -3686,7 +3802,7 @@
     const isLight = state.theme === "light";
     const line = activeLine();
     const pts = [];
-    for (let p = 0; p <= line.length; p++) {
+    for (let p = 1; p <= line.length; p++) {
       const key = movesKey(line.slice(0, p));
       if (state.scoresByKey.has(key)) {
         const entry = state.scoresByKey.get(key);
@@ -3745,13 +3861,42 @@
     };
   }
 
+  function setMovesStatus(text, isError = false) {
+    const statusEl = $("moves-status");
+    if (statusEl) {
+      statusEl.textContent = text || "";
+      statusEl.classList.toggle("is-err", Boolean(isError));
+    }
+    const inputEl = $("moves-input");
+    if (inputEl) {
+      inputEl.classList.toggle("is-error", Boolean(isError));
+    }
+  }
+
+  function syncNotationInput({ force = false } = {}) {
+    const inputEl = $("moves-input");
+    if (!inputEl) return;
+    const moves = currentMoves();
+    const compact = formatCompactMoves(moves);
+    if (force || document.activeElement !== inputEl) {
+      if (inputEl.value !== compact) inputEl.value = compact;
+      setMovesStatus(moves.length ? `${moves.length} 手` : "", false);
+    } else if (!inputEl.classList.contains("is-error")) {
+      setMovesStatus(moves.length ? `${moves.length} 手` : "", false);
+    }
+  }
+
   function renderMoveList() {
+    syncNotationInput();
     const el = $("move-list");
+    if (!el) return;
     const line = activeLine();
     if (!line.length) {
-      el.innerHTML = '<span class="hint">尚无落子，点击棋盘任意交叉点开始</span>';
+      el.innerHTML = "";
+      el.classList.add("hidden");
       return;
     }
+    el.classList.remove("hidden");
     el.innerHTML = line
       .map(([x, y], i) => {
         const cls = `move-chip ${i % 2 === 0 ? "b" : "w"}${i + 1 === state.ply ? " cur" : ""}`;
@@ -3824,29 +3969,38 @@
   }
 
   function loadFromUrlHash() {
-    const h = new URLSearchParams(location.hash.slice(1));
-    const rawRule = h.get("r");
-    if (rawRule && VALID_RULES.has(rawRule.toLowerCase())) {
-      state.rule = normalizeRule(rawRule);
+    const frag = location.hash.slice(1);
+    if (!frag) return;
+    let raw = null;
+    if (frag.startsWith("/")) {
+      raw = frag.replace(/^\/+/, "");
+    } else {
+      const h = new URLSearchParams(frag);
+      const rawRule = h.get("r");
+      if (rawRule && VALID_RULES.has(rawRule.toLowerCase())) {
+        state.rule = normalizeRule(rawRule);
+      }
+      raw = h.get("m");
     }
-    const raw = h.get("m");
     if (!raw) return;
     const tokens = raw.split(/[_\s]+/).filter(Boolean);
     const seen = new Set();
     const parsed = [];
     const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
-    for (const tok of tokens) {
-      const xy = parseCoordToken(tok);
-      if (!xy) break;
-      const k = `${xy[0]},${xy[1]}`;
-      if (seen.has(k)) break;
-      if (state.rule === "renju" && parsed.length % 2 === 0 && getRenjuForbiddenKind(grid, xy[0], xy[1])) {
-        break;
+    outer: for (const tok of tokens) {
+      const expanded = expandMoveToken(tok);
+      if (!expanded) break;
+      for (const { xy } of expanded) {
+        const k = `${xy[0]},${xy[1]}`;
+        if (seen.has(k)) break outer;
+        if (state.rule === "renju" && parsed.length % 2 === 0 && getRenjuForbiddenKind(grid, xy[0], xy[1])) {
+          break outer;
+        }
+        seen.add(k);
+        grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
+        parsed.push(xy);
+        if (detectOutcome(parsed, state.rule)) break outer;
       }
-      seen.add(k);
-      grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
-      parsed.push(xy);
-      if (detectOutcome(parsed, state.rule)) break;
     }
     if (parsed.length) {
       state.mainMoves = parsed;
@@ -3854,58 +4008,35 @@
     }
   }
 
-  function importMovesText(text) {
-    const tokens = text
-      .replace(/^\s*\d+\.\s*/gm, " ")
-      .replace(/→|->|;/g, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-    const seen = new Set();
-    const parsed = [];
-    const grid = new Int8Array(BOARD_SIZE * BOARD_SIZE);
-    let endedAtPly = 0;
-    for (const tok of tokens) {
-      // Strip optional move number prefixes like "1." or "12)"
-      const cleaned = tok.replace(/^\d+[.)]/, "");
-      if (!cleaned) continue;
-      if (endedAtPly > 0) {
-        showToast(`第 ${endedAtPly} 手已终局，后续着法无效`);
-        return;
-      }
-      const xy = parseCoordToken(cleaned);
-      if (!xy) {
-        showToast(`无法识别着法：${tok}`);
-        return;
-      }
-      const k = `${xy[0]},${xy[1]}`;
-      if (seen.has(k)) {
-        showToast(`存在重复落子：${tok}`);
-        return;
-      }
-      if (state.rule === "renju" && parsed.length % 2 === 0) {
-        const forbidKind = getRenjuForbiddenKind(grid, xy[0], xy[1]);
-        if (forbidKind) {
-          showToast(`第 ${parsed.length + 1} 手 ${fmtCoord(xy[0], xy[1])} 为${FORBID_LABELS[forbidKind]}，无法按有禁手规则导入`);
-          return;
-        }
-      }
-      seen.add(k);
-      grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
-      parsed.push(xy);
-      if (detectOutcome(parsed, state.rule)) {
-        endedAtPly = parsed.length;
-      }
+  function applyMovesFromNotation(text, { announce = false } = {}) {
+    const res = parseMovesSequence(text, state.rule);
+    if (!res.ok) {
+      setMovesStatus(res.error, true);
+      if (announce) showToast(res.error);
+      return false;
     }
-    state.mainMoves = parsed;
+    setMovesStatus(res.moves.length ? `${res.moves.length} 手` : "", false);
+    if (movesKey(res.moves) === movesKey(currentMoves())) {
+      return true;
+    }
+    stopAutoPlay();
+    clearTimeout(state.aiNextTimer);
+    state.mainMoves = res.moves;
     state.branchMoves = null;
     state.branchOrigin = 0;
-    state.ply = parsed.length;
+    state.ply = res.moves.length;
     state.swap1ResolvedKey = null;
     state.scoresByKey.clear();
     state.lastAiEval = null;
     syncUrlHash();
-    showToast(`已导入 ${parsed.length} 手棋谱`);
+    if (res.moves.length === 0 && state.engineReady && worker) {
+      worker.postMessage({ type: "newGame", seq: ++state.seq });
+    }
+    if (announce) {
+      showToast(res.moves.length ? `已加载 ${res.moves.length} 手棋谱` : "已清空棋盘");
+    }
     triggerEngineForPosition();
+    return true;
   }
 
   /* ---------- Advanced Search Parameters Lab ---------- */
@@ -4842,7 +4973,7 @@
       renderAll();
     });
 
-    // Level 2 sub-tabs (Display / Score Curve / Move List)
+    // Level 2 sub-tabs (Display / Score Curve / Live Notation)
     document.querySelectorAll("#sub-tabs button[data-tab]").forEach((btn) => {
       btn.onclick = () => {
         const target = btn.dataset.tab;
@@ -4869,7 +5000,7 @@
       )].filter((node) => !node.closest(".hidden") && node.offsetParent !== null);
     };
 
-    const openSheet = (expandImport = false, focusTarget = null, scrollTarget = null) => {
+    const openSheet = (focusTarget = null, scrollTarget = null) => {
       if (!activeSheetId) {
         lastSheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       }
@@ -4879,23 +5010,17 @@
       $("settings-sheet").classList.remove("hidden");
       refreshLabBadgesAndHeader();
       const body = $("settings-sheet")?.querySelector(".sheet-body");
-      if (expandImport) {
-        const sec = $("sec-import");
-        sec.open = true;
-        setTimeout(() => $("moves-input").focus(), 40);
-      } else {
-        if (scrollTarget && typeof scrollTarget.scrollIntoView === "function") {
-          scrollTarget.scrollIntoView({ block: "center", behavior: "auto" });
-        } else if (body) {
-          body.scrollTop = 0;
-        }
-        const target =
-          (focusTarget && typeof focusTarget.focus === "function" && focusTarget) ||
-          $("btn-close-settings");
-        setTimeout(() => {
-          if (activeSheetId === "settings-sheet" && target && typeof target.focus === "function") target.focus();
-        }, 0);
+      if (scrollTarget && typeof scrollTarget.scrollIntoView === "function") {
+        scrollTarget.scrollIntoView({ block: "center", behavior: "auto" });
+      } else if (body) {
+        body.scrollTop = 0;
       }
+      const target =
+        (focusTarget && typeof focusTarget.focus === "function" && focusTarget) ||
+        $("btn-close-settings");
+      setTimeout(() => {
+        if (activeSheetId === "settings-sheet" && target && typeof target.focus === "function") target.focus();
+      }, 0);
     };
 
     const openLabSheet = ({ onlyModified = false } = {}) => {
@@ -4940,25 +5065,23 @@
       }
     };
     $("btn-theme").onclick = () => applyTheme(state.theme === "light" ? "dark" : "light", true);
-    $("btn-open-settings").onclick = () => openSheet(false);
+    $("btn-open-settings").onclick = () => openSheet();
     $("btn-open-lab").onclick = () => openLabSheet({ onlyModified: false });
     $("btn-settings-open-lab").onclick = () => openLabSheet({ onlyModified: false });
     const labChipBtn = $("btn-lab-chip");
     if (labChipBtn) labChipBtn.onclick = () => openLabSheet({ onlyModified: true });
     $("badge-nnue").onclick = () =>
       openSheet(
-        false,
         $("btn-reload-remote") || $("btn-pick-weight"),
         $("weight-dropzone")?.closest(".sheet-group") || $("weight-dropzone")
       );
     const ruleChipBtn = $("btn-rule-chip");
     if (ruleChipBtn) {
       ruleChipBtn.onclick = () =>
-        openSheet(false, $("opt-rule-group")?.querySelector("button.on") || $("opt-rule-group")?.querySelector("button"));
+        openSheet($("opt-rule-group")?.querySelector("button.on") || $("opt-rule-group")?.querySelector("button"));
     }
     const swap1ChipBtn = $("btn-swap1-chip");
-    if (swap1ChipBtn) swap1ChipBtn.onclick = () => openSheet(false, $("opt-swap1"));
-    $("btn-open-import").onclick = () => openSheet(true);
+    if (swap1ChipBtn) swap1ChipBtn.onclick = () => openSheet($("opt-swap1"));
     $("btn-close-settings").onclick = closeSheet;
     $("btn-close-lab").onclick = closeSheet;
     $("sheet-backdrop").onclick = closeSheet;
@@ -5380,39 +5503,12 @@
     });
     $("btn-reload-remote").onclick = () => fetchRemoteWeight(state.rule);
 
-    // Import / Export / Share
-    $("btn-import").onclick = () => {
-      importMovesText($("moves-input").value);
-      closeSheet();
-    };
-    $("btn-copy-std").onclick = async () => {
-      const text = currentMoves().map(([x, y]) => toStdCoord(x, y)).join(" ");
-      await navigator.clipboard?.writeText(text).catch(() => {});
-      $("moves-input").value = text;
-      showToast("已复制 H8 坐标棋谱");
-    };
-    $("btn-copy-raw").onclick = async () => {
-      const text = currentMoves().map(([x, y]) => toRawCoord(x, y)).join(" ");
-      await navigator.clipboard?.writeText(text).catch(() => {});
-      $("moves-input").value = text;
-      showToast("已复制 7,7 坐标棋谱");
-    };
-    $("btn-share").onclick = async () => {
-      syncUrlHash();
-      await navigator.clipboard?.writeText(location.href).catch(() => {});
-      showToast("分享链接已复制到剪贴板");
-    };
-    $("btn-perf-copy").onclick = async () => {
-      syncUrlHash();
-      await navigator.clipboard?.writeText(location.href).catch(() => {});
-      showToast("链接已复制，请在系统浏览器粘贴打开");
-    };
-    const QQ_GROUP_NUMBER = "873375521";
-    const copyQqGroup = async () => {
+    // Live Notation Import / Export & Share
+    const copyTextWithFallback = async (text) => {
       let copied = false;
       try {
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(QQ_GROUP_NUMBER);
+          await navigator.clipboard.writeText(text);
           copied = true;
         }
       } catch {}
@@ -5421,7 +5517,7 @@
         let ta = null;
         try {
           ta = document.createElement("textarea");
-          ta.value = QQ_GROUP_NUMBER;
+          ta.value = text;
           ta.setAttribute("readonly", "");
           ta.style.position = "fixed";
           ta.style.opacity = "0";
@@ -5429,7 +5525,7 @@
           document.body.appendChild(ta);
           ta.focus();
           ta.select();
-          ta.setSelectionRange(0, QQ_GROUP_NUMBER.length);
+          ta.setSelectionRange(0, text.length);
           copied = Boolean(document.execCommand && document.execCommand("copy"));
         } catch {
           copied = false;
@@ -5440,6 +5536,63 @@
           }
         }
       }
+      return copied;
+    };
+
+    const movesInput = $("moves-input");
+    if (movesInput) {
+      movesInput.addEventListener("input", () => {
+        applyMovesFromNotation(movesInput.value, { announce: false });
+      });
+      movesInput.addEventListener("blur", () => {
+        // Normalize formatting or restore synced board code after editing finishes.
+        syncNotationInput({ force: true });
+      });
+    }
+    const btnCopyCompact = $("btn-copy-compact");
+    if (btnCopyCompact) {
+      btnCopyCompact.onclick = async () => {
+        const moves = currentMoves();
+        if (!moves.length) {
+          showToast("当前为空盘，暂无可复制棋谱");
+          return;
+        }
+        const text = formatCompactMoves(moves);
+        if (movesInput) movesInput.value = text;
+        const copied = await copyTextWithFallback(text);
+        if (!copied && movesInput) {
+          movesInput.focus();
+          movesInput.select();
+        }
+        showToast(copied ? `已复制局面代码（${moves.length} 手）` : "已选中局面代码，请手动复制");
+      };
+    }
+    const btnCopyRaw = $("btn-copy-raw");
+    if (btnCopyRaw) {
+      btnCopyRaw.onclick = async () => {
+        const moves = currentMoves();
+        if (!moves.length) {
+          showToast("当前为空盘，暂无可复制棋谱");
+          return;
+        }
+        const text = moves.map(([x, y]) => toRawCoord(x, y)).join(" ");
+        const copied = await copyTextWithFallback(text);
+        showToast(copied ? `已复制 7,7 坐标棋谱（${moves.length} 手）` : "复制失败，请检查剪贴板权限");
+      };
+    }
+    $("btn-share").onclick = async () => {
+      syncUrlHash();
+      const copied = await copyTextWithFallback(location.href);
+      showToast(copied ? "分享链接已复制到剪贴板" : "复制失败，请从地址栏手动复制链接");
+    };
+    $("btn-perf-copy").onclick = async () => {
+      syncUrlHash();
+      const copied = await copyTextWithFallback(location.href);
+      showToast(copied ? "链接已复制，请在系统浏览器粘贴打开" : "复制失败，请从地址栏手动复制链接");
+    };
+    const QQ_GROUP_NUMBER = "873375521";
+    const copyQqGroup = async () => {
+      const copied = await copyTextWithFallback(QQ_GROUP_NUMBER);
       showToast(copied ? `已复制 QQ 群号：${QQ_GROUP_NUMBER}` : `请手动复制 QQ 群号：${QQ_GROUP_NUMBER}`);
     };
     const btnQqGroup = $("btn-qq-group");

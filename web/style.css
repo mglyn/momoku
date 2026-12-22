@@ -427,6 +427,9 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   padding: 0;
   white-space: nowrap;
 }
+.state-tag.is-err {
+  color: var(--red);
+}
 
 /* ---------- Board Header & Eval Bar ---------- */
 .board-head {
@@ -1060,12 +1063,71 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .chart .grid { stroke: #2c2c30; }
 
 .move-list {
-  max-height: 170px;
+  margin-top: 8px;
+  max-height: 128px;
   overflow: auto;
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
   padding: 2px 0;
+}
+.notation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.notation-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.notation-label {
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--text-strong);
+  white-space: nowrap;
+}
+.notation-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ios-pill.pill-compact {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 0.72rem;
+}
+.notation-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 112px;
+  padding: 8px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-strong);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  resize: vertical;
+  word-break: break-all;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.notation-input::placeholder {
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 0.75rem;
+}
+.notation-input:focus {
+  outline: none;
+  border-color: var(--blue);
+}
+.notation-input.is-error,
+.notation-input.is-error:focus {
+  border-color: var(--red);
 }
 .move-chip {
   padding: 5px 9px;
@@ -1378,25 +1440,7 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
 .prog { width: 100%; height: 6px; background: var(--tile); border-radius: 999px; overflow: hidden; }
 .prog i { display: block; height: 100%; background: var(--blue); width: 0; transition: width 0.12s linear; }
 
-/* Import & Diagnostics */
-.import-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.import-box textarea {
-  width: 100%;
-  background: var(--bg);
-  color: var(--text-strong);
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 0.8rem;
-  resize: vertical;
-}
-.import-box textarea:focus { outline: none; border-color: var(--blue); }
-
+/* Diagnostics */
 .diag-box {
   display: flex;
   flex-direction: column;
