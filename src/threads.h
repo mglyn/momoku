@@ -82,6 +82,7 @@ class Thread {
 class ThreadPool {
 
 	std::vector<std::unique_ptr<Thread>> threads;
+	std::atomic<uint64_t> nodeBudgetRemaining{0};
 
 	uint64_t accumulate(std::atomic<uint64_t> Worker::* member) const {
 
@@ -123,6 +124,11 @@ class ThreadPool {
 		return threads.front().get();
 	}
 	uint64_t nodes_searched() const;
+	uint64_t claim_node_budget(uint64_t maxChunk);
+	void release_node_budget(uint64_t unused);
+	uint64_t node_budget_remaining() const {
+		return nodeBudgetRemaining.load(std::memory_order_relaxed);
+	}
 	Thread* get_best_thread() const;
 	void start_searching();
 	void wait_for_search_finished() const;
