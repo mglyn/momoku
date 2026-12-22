@@ -211,7 +211,7 @@
       if (x >= 0 && x < BOARD_SIZE && y >= 0 && y < BOARD_SIZE) return [x, y];
       return null;
     }
-    const std = /^([A-Oa-o])(1[0-5]|[1-9])$/.exec(t);
+    const std = /^([A-Oa-o])(1[0-5]|0?[1-9])$/.exec(t);
     if (std) {
       const x = COLS.indexOf(std[1].toUpperCase());
       const row = Number(std[2]);
@@ -227,22 +227,32 @@
   // - Spaced/punctuated algebraic: "H8 I9 G8", "1. H8 2. I9", "h8->i9->g8", "h8,i9,g8"
   // - Raw 0-based pairs: "7,7 8,8 6,7", "7,7_8,8_6,7"
   // - Pasted share URLs: ".../#/f8h7f6l8" or "...#m=7,7_8,8"
-  function extractMoveTextFromInput(rawText) {
+  function extractNotationFromInput(rawText) {
     let s = String(rawText || "").trim();
-    if (!s) return "";
+    if (!s) return { text: "", rule: null, fromUrl: false };
     // Support pasting full Gomocalc (#/<moves>) or Momoku (#m=...&r=...) URLs/hashes
     const hashIdx = s.indexOf("#");
     if (hashIdx >= 0 && (/^https?:\/\//i.test(s) || hashIdx === 0)) {
       const frag = s.slice(hashIdx + 1).trim();
       if (frag.startsWith("/")) {
-        s = frag.replace(/^\/+/, "").split(/[?#]/)[0];
-      } else {
-        const params = new URLSearchParams(frag);
-        const mParam = params.get("m");
-        if (mParam !== null) s = mParam;
+        return {
+          text: frag.replace(/^\/+/, "").split(/[?#]/)[0].trim(),
+          rule: null,
+          fromUrl: true,
+        };
+      }
+      const params = new URLSearchParams(frag);
+      const rawRule = params.get("r");
+      const parsedRule = rawRule && VALID_RULES.has(rawRule.toLowerCase()) ? normalizeRule(rawRule) : null;
+      const mParam = params.get("m");
+      if (mParam !== null) {
+        return { text: mParam.trim(), rule: parsedRule, fromUrl: true };
+      }
+      if (parsedRule) {
+        return { text: "", rule: parsedRule, fromUrl: true };
       }
     }
-    return s.trim();
+    return { text: s, rule: null, fromUrl: false };
   }
 
   function expandMoveToken(tok) {
@@ -282,9 +292,15 @@
   }
 
   function parseMovesSequence(text, rule = state.rule) {
-    const normalized = extractMoveTextFromInput(text);
-    if (!normalized) return { ok: true, moves: [] };
+    const rawTrimmed = String(text || "").trim();
+    if (!rawTrimmed) return { ok: true, moves: [], rule: null };
 
+    const { text: normalized, rule: extractedRule, fromUrl } = extractNotationFromInput(rawTrimmed);
+    if (!normalized) {
+      return { ok: false, error: fromUrl ? "链接中未包含棋谱着法" : "未识别到有效坐标" };
+    }
+
+    const targetRule = extractedRule || rule;
     const tokens = normalized
       .replace(/(?:^|[\s;→_]+)\d+[.)]\s*/g, " ")
       .replace(/→|->|;|_/g, " ")
@@ -299,7 +315,8 @@
     for (const tok of tokens) {
       const expanded = expandMoveToken(tok);
       if (!expanded) {
-        return { ok: false, error: `无法识别着法：${tok}` };
+        const preview = tok.length > 18 ? `…${tok.slice(-14)}` : tok;
+        return { ok: false, error: `无法识别着法：${preview}` };
       }
       for (const { xy, raw } of expanded) {
         if (endedAtPly > 0) {
@@ -309,7 +326,7 @@
         if (seen.has(k)) {
           return { ok: false, error: `存在重复落子：${raw}` };
         }
-        if (rule === "renju" && parsed.length % 2 === 0) {
+        if (targetRule === "renju" && parsed.length % 2 === 0) {
           const forbidKind = getRenjuForbiddenKind(grid, xy[0], xy[1]);
           if (forbidKind) {
             return {
@@ -321,12 +338,15 @@
         seen.add(k);
         grid[xy[1] * BOARD_SIZE + xy[0]] = parsed.length % 2 === 0 ? 1 : 2;
         parsed.push(xy);
-        if (detectOutcome(parsed, rule)) {
+        if (detectOutcome(parsed, targetRule)) {
           endedAtPly = parsed.length;
         }
       }
     }
-    return { ok: true, moves: parsed };
+    if (!parsed.length) {
+      return { ok: false, error: "未识别到有效坐标" };
+    }
+    return { ok: true, moves: parsed, rule: extractedRule };
   }
 
   /* ---------- Score & Calibrated 3-Rule WDL helpers ---------- */
@@ -4016,8 +4036,12 @@
       return false;
     }
     setMovesStatus(res.moves.length ? `${res.moves.length} 手` : "", false);
-    if (movesKey(res.moves) === movesKey(currentMoves())) {
+    const ruleChanged = Boolean(res.rule && res.rule !== state.rule);
+    if (!ruleChanged && movesKey(res.moves) === movesKey(currentMoves())) {
       return true;
+    }
+    if (ruleChanged) {
+      setRule(res.rule, true);
     }
     stopAutoPlay();
     clearTimeout(state.aiNextTimer);
@@ -4032,7 +4056,10 @@
     if (res.moves.length === 0 && state.engineReady && worker) {
       worker.postMessage({ type: "newGame", seq: ++state.seq });
     }
-    if (announce) {
+    if (ruleChanged) {
+      const meta = getRuleMeta(res.rule);
+      showToast(`已按链接切换为${meta.label}并加载 ${res.moves.length} 手`);
+    } else if (announce) {
       showToast(res.moves.length ? `已加载 ${res.moves.length} 手棋谱` : "已清空棋盘");
     }
     triggerEngineForPosition();
@@ -5577,7 +5604,12 @@
         }
         const text = moves.map(([x, y]) => toRawCoord(x, y)).join(" ");
         const copied = await copyTextWithFallback(text);
-        showToast(copied ? `已复制 7,7 坐标棋谱（${moves.length} 手）` : "复制失败，请检查剪贴板权限");
+        if (!copied && movesInput) {
+          movesInput.value = text;
+          movesInput.focus();
+          movesInput.select();
+        }
+        showToast(copied ? `已复制 7,7 坐标棋谱（${moves.length} 手）` : "已选中 7,7 坐标，请手动复制");
       };
     }
     $("btn-share").onclick = async () => {
