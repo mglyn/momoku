@@ -771,33 +771,35 @@ def _normalize_and_collect_followup_caps(
     parent_no_tc_scaling: bool,
     context: str,
     extra_caps: list[str],
-) -> None:
-    """Recursively validate/normalize follow_up nodestime & collect required Coordinator capabilities."""
+) -> dict[str, Any] | None:
+    """Recursively validate/normalize follow_up nodestime on a fresh copy & collect required capabilities."""
     if fu is None:
-        return
+        return None
     if not isinstance(fu, dict):
         raise ValueError(f"{context} must be a JSON object")
-    fu_nt = mt.parse_nodestime(fu.get("nodestime"), use_nnue=use_nnue, context=f"{context}.nodestime")
-    fu_mode = str(fu.get("mode") or "clock").strip().lower()
+    out = dict(fu)
+    fu_nt = mt.parse_nodestime(out.get("nodestime"), use_nnue=use_nnue, context=f"{context}.nodestime")
+    fu_mode = str(out.get("mode") or "clock").strip().lower()
     if fu_mode not in ("clock", "movetime", "nodes"):
         raise ValueError(f"{context}: unsupported mode {fu_mode!r}")
     if fu_nt > 0:
         if fu_mode != "clock":
             raise ValueError(f"{context}: nodestime={fu_nt} requires mode='clock' (got {fu_mode!r})")
-        fu["nodestime"] = fu_nt
+        out["nodestime"] = fu_nt
         if "nodestime" not in extra_caps:
             extra_caps.append("nodestime")
     elif fu_mode == "clock" and not parent_no_tc_scaling:
         if "pinned_reference_nps" not in extra_caps:
             extra_caps.append("pinned_reference_nps")
-    if fu.get("follow_up") is not None:
-        _normalize_and_collect_followup_caps(
-            fu["follow_up"],
+    if out.get("follow_up") is not None:
+        out["follow_up"] = _normalize_and_collect_followup_caps(
+            out["follow_up"],
             use_nnue=use_nnue,
             parent_no_tc_scaling=parent_no_tc_scaling,
             context=f"{context}.follow_up",
             extra_caps=extra_caps,
         )
+    return out
 
 
 def _require_positive_int(val: Any, name: str) -> int:
@@ -2600,6 +2602,28 @@ class ClusterStore:
                     END
                     """
                 )
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_jobs_require_followup_nodestime_match")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_jobs_require_followup_nodestime_match
+                    BEFORE INSERT ON jobs
+                    WHEN json_extract(NEW.config_json, '$.parent_job_id') IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs p
+                         WHERE p.job_id = CAST(json_extract(NEW.config_json, '$.parent_job_id') AS TEXT)
+                           AND COALESCE(CAST(json_extract(p.config_json, '$.follow_up.nodestime') AS INTEGER), 0) > 0
+                           AND (
+                               json_type(NEW.config_json, '$.nodestime') IS NOT 'integer'
+                               OR CAST(json_extract(NEW.config_json, '$.nodestime') AS INTEGER)
+                                  != CAST(json_extract(p.config_json, '$.follow_up.nodestime') AS INTEGER)
+                               OR json_extract(NEW.config_json, '$.reference_nps') IS NOT NULL
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'follow-up job missing or mismatched parent follow_up.nodestime (upgrade Coordinator)');
+                    END
+                    """
+                )
                 self._has_nodestime_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
@@ -2807,6 +2831,25 @@ class ClusterStore:
                     jnt = int(ncfg.get("nodestime") or 0)
                 except Exception:
                     continue
+                parent_jid = ncfg.get("parent_job_id")
+                if isinstance(parent_jid, str) and parent_jid in cfg_by_jid:
+                    pfu = cfg_by_jid[parent_jid].get("follow_up")
+                    pfu_nt = int(pfu.get("nodestime") or 0) if isinstance(pfu, dict) else 0
+                    if pfu_nt > 0 and (jnt != pfu_nt or ncfg.get("reference_nps") is not None):
+                        reason = (
+                            f"follow-up job nodestime={jnt} (reference_nps={ncfg.get('reference_nps')!r}) != "
+                            f"parent {parent_jid} follow_up.nodestime={pfu_nt} (possible Coordinator rollback)"
+                        )
+                        self.conn.execute(
+                            "UPDATE jobs SET status='INVALID', fault_reason=?, finished_at=? WHERE job_id=?",
+                            (reason, now, jid),
+                        )
+                        self.conn.execute(
+                            "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
+                            "WHERE job_id=? AND state IN ('pending', 'leased')",
+                            (jid,),
+                        )
+                        continue
                 if jnt > 0 and ncfg.get("reference_nps") is not None:
                     reason = (
                         f"nodestime={jnt} job carries conflicting wall-clock reference_nps="
@@ -10146,7 +10189,7 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
                 extra_caps.append("spsa_fishtest")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
-            _normalize_and_collect_followup_caps(
+            spec["follow_up"] = _normalize_and_collect_followup_caps(
                 spec["follow_up"],
                 use_nnue=not bool(spec.get("no_nnue", False)),
                 parent_no_tc_scaling=bool(spec.get("no_tc_scaling", False)),
