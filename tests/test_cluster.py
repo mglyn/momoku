@@ -8243,6 +8243,116 @@ const runCase = async (job, moves) => {
                 mc.cmd_submit_batch(batch_args)
         self.assertEqual(post_seen, [], "P1-03: submit-batch must abort before first POST when Coordinator lacks nodestime")
 
+        # 3d. [Astra R2-P1-01] Shared defaults.follow_up.nodestime='auto' must resolve independently per job
+        #     (classical -> 1280, NNUE -> 450) in BOTH submission orders without mutating defaults!
+        fake_nnue_sha = "f" * 64
+        for order_name, job_list in (
+            (
+                "classical_first",
+                [
+                    {"kind": "spsa", "name": "cl-first", "engine_ref": COMMIT_A, "no_nnue": True, "mode": "clock", "openings": str(stc_book), "group": "time", "total_batches": 1, "pairs_per_batch": 1},
+                    {"kind": "spsa", "name": "nn-second", "engine_ref": COMMIT_A, "no_nnue": False, "nnue_sha256": fake_nnue_sha, "mode": "clock", "openings": str(stc_book), "group": "time", "total_batches": 1, "pairs_per_batch": 1},
+                ],
+            ),
+            (
+                "nnue_first",
+                [
+                    {"kind": "spsa", "name": "nn-first", "engine_ref": COMMIT_A, "no_nnue": False, "nnue_sha256": fake_nnue_sha, "mode": "clock", "openings": str(stc_book), "group": "time", "total_batches": 1, "pairs_per_batch": 1},
+                    {"kind": "spsa", "name": "cl-second", "engine_ref": COMMIT_A, "no_nnue": True, "mode": "clock", "openings": str(stc_book), "group": "time", "total_batches": 1, "pairs_per_batch": 1},
+                ],
+            ),
+        ):
+            mf_path = self.tmp_path / f"shared_fu_{order_name}.json"
+            mf_path.write_text(
+                json.dumps({
+                    "defaults": {
+                        "follow_up": {
+                            "preset": "stc",
+                            "mode": "clock",
+                            "nodestime": "auto",
+                            "max_pairs": 4,
+                            "openings": str(stc_book),
+                        }
+                    },
+                    "jobs": job_list,
+                }),
+                encoding="utf-8",
+            )
+            dry_buf = io.StringIO()
+            dry_args = mc.build_parser().parse_args([
+                "submit-batch", "--server", self.url, "--token", self.token,
+                "--repo", str(REPO_ROOT), "--manifest", str(mf_path), "--dry-run",
+            ])
+            with patch("sys.stdout", dry_buf):
+                self.assertEqual(mc.cmd_submit_batch(dry_args), 0)
+            dry_jobs = json.loads(dry_buf.getvalue())["jobs"]
+            by_name_nt = {j["name"]: j["follow_up"]["nodestime"] for j in dry_jobs}
+            for jn, nt_val in by_name_nt.items():
+                exp_nt = mt.REFERENCE_NPS["classical"] // 1000 if jn.startswith("cl-") else mt.REFERENCE_NPS["nnue"] // 1000
+                self.assertEqual(nt_val, exp_nt, f"R2-P1-01 ({order_name}): {by_name_nt}")
+
+        # 3e. [Astra R2-P1-02] SQLite INSERT trigger & startup audit protect parent follow_up.nodestime against Coordinator rollback!
+        fu_db = self.tmp_path / "nt_followup_rollback.db"
+        fustore = mc.ClusterStore(fu_db, repo_dir=REPO_ROOT)
+        try:
+            parent_jid = fustore.create_spsa_job({
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "openings": str(stc_book),
+                "params": [{"name": "TimeMovesToGo", "initial": 28, "min": 10, "max": 60, "step": 4}],
+                "total_batches": 1,
+                "pairs_per_batch": 1,
+                "follow_up": {
+                    "kind": "sprt",
+                    "preset": "stc",
+                    "mode": "clock",
+                    "nodestime": "auto",
+                    "max_pairs": 2,
+                    "openings": str(stc_book),
+                },
+            })["job_id"]
+            bad_child_cfg = {
+                "preset": "stc",
+                "rule": "freestyle",
+                "use_nnue": False,
+                "mode": "clock",
+                "tc": "20+0.2",
+                "reference_nps": 1280000,
+                "parent_job_id": parent_jid,
+                "base_opts": {"Threads": 1, "Hash": 32},
+                "cand_opts": {"Threads": 1, "Hash": 32},
+            }
+            # Trigger blocks downgraded wall-clock child insertion directly!
+            with self.assertRaises(mc.sqlite3.IntegrityError):
+                with fustore._tx():
+                    fustore.conn.execute(
+                        "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, config_json, summary_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("child-downgraded", "bad-child", "sprt", "queued", 1, 1, 1.0, json.dumps(bad_child_cfg), "{}"),
+                    )
+            # And if inserted while trigger was absent, startup audit marks the downgraded child INVALID!
+            with fustore._tx():
+                fustore.conn.execute("DROP TRIGGER IF EXISTS trg_jobs_require_followup_nodestime_match")
+                fustore.conn.execute(
+                    "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, config_json, summary_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("child-downgraded", "bad-child", "sprt", "queued", 1, 1, 1.0, json.dumps(bad_child_cfg), "{}"),
+                )
+        finally:
+            fustore.close()
+        fustore_re = mc.ClusterStore(fu_db, repo_dir=REPO_ROOT)
+        try:
+            row_ch = fustore_re.conn.execute(
+                "SELECT status, fault_reason FROM jobs WHERE job_id=?",
+                ("child-downgraded",),
+            ).fetchone()
+            self.assertEqual(row_ch["status"], "INVALID")
+            self.assertIn("follow_up.nodestime", row_ch["fault_reason"])
+        finally:
+            fustore_re.close()
+
         # 4. Capability gating: worker lacking 'nodestime' cannot claim it.
         legacy_caps = [c for c in mc.WORKER_CAPABILITIES if c != "nodestime"]
         cl_leg = self.store.claim_tasks(
