@@ -792,7 +792,7 @@ void Worker::start_searching() {
 
 Depth Worker::pick_next_depth(int lastDepth) {
 
-	if (is_mainthread() || threads.size() < 3)
+	if (is_mainthread() || threads.size() < 2)
 		return lastDepth + 1;
 
 	for (int nextDepth = lastDepth + 1;; nextDepth++) {
@@ -805,7 +805,7 @@ Depth Worker::pick_next_depth(int lastDepth) {
 
 		// If more than half of all threads are already searching depth above
 		// the next depth, skip and find another next depth.
-		if (numThreadsAboveNextDepth > threads.size() / 2)
+		if (numThreadsAboveNextDepth >= threads.size() / 2)
 			continue;
 		else
 			return nextDepth;
