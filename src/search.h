@@ -110,6 +110,7 @@ struct LimitsType {
 	TimePoint time[2], inc[2], startTime, movetime;
 	size_t nodes;
 	int depth;
+	int nodestime;
 	bool swap1;
 	bool swapable;
 
@@ -118,6 +119,7 @@ struct LimitsType {
 		startTime = time[P1] = time[P2] = inc[P1] = inc[P2] = movetime = TimePoint(0);
 		nodes = 0;
 		depth = 0;
+		nodestime = 0;
 		swap1 = false;
 		swapable = false;
 	}

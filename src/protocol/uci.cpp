@@ -262,6 +262,14 @@ bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize
 		auto multiPv = parse_integer<size_t>(value);
 		return multiPv && *multiPv >= 1 && *multiPv <= MAX_MULTIPV && engine.set_options("MultiPV", *multiPv);
 	}
+	if (name == "nodestime") {
+		auto v = parse_integer<size_t>(value);
+		if (!v || *v > 10000) {
+			error = "nodestime must be in [0, 10000]";
+			return false;
+		}
+		return engine.set_options("nodestime", *v);
+	}
 	if (name == "BoardSize") {
 		auto size = parse_integer<int>(value);
 		if (!size || *size < MIN_BOARD_SIZE || *size > MAX_BOARD_SIZE)
@@ -510,6 +518,7 @@ void UciSession::print_uci_options() const {
 		 std::to_string(MIN_HASH_MB) + " max " + std::to_string(limits_.maxHashMb));
 	emit("option name MultiPV type spin default " + std::to_string(options["MultiPV"]) + " min 1 max " +
 		 std::to_string(MAX_MULTIPV));
+	emit("option name nodestime type spin default " + std::to_string(options["nodestime"]) + " min 0 max 10000");
 	emit("option name BoardSize type spin default 15 min " + std::to_string(MIN_BOARD_SIZE) + " max " +
 		 std::to_string(MAX_BOARD_SIZE));
 	const SearchParams& defaults = defaultSearchParams(engine_.rule());

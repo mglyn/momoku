@@ -149,4 +149,24 @@ python3 scripts/momoku_tune.py pr-check --base-ref origin/master \
   --output /tmp/exp/pr_body.md
 ```
 
+### 节点时间模式（`--nodestime`）与异构设备 SPSA
+
+当在笔记本、手机（Termux）或混合算力集群上运行 SPSA（含 `--group time` 动态时间管理参数）或等节点对照实验时，可开启 Stockfish 风格的 `--nodestime`（`auto` 默认取 `450` nodes/ms = `450k` 虚拟 NPS，经典模式 `1280`）：
+
+```bash
+# 本地单机（笔记本 / 手机 Termux）确定性虚拟棋钟 SPSA（支持 --group time）
+python3 scripts/momoku_tune.py spsa \
+  --engine build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
+  --group time --mode clock --tc 20+0.2 --nodestime auto \
+  --iterations 60 --pairs-per-iter 4 --workers 2 --output /tmp/spsa_nodestime
+
+# 集群提交 nodestime 异步 SPSA，并在收敛后自动衔接真实挂钟 STC -> LTC 门禁
+python3 scripts/momoku_cluster.py submit-spsa \
+  --server http://<coordinator>:8765 --engine-ref origin/master \
+  --group time --tc 30+0.3 --nodestime auto --total-pairs 5000 \
+  --auto-stc --auto-ltc
+```
+
+> **注意**：`--nodestime` 会屏蔽每节点真实 CPU 耗时差异，因此非常适合 SPSA 调参与等节点消融，但**不可替代最终 PR 门禁**（`pr-check` 会自动拒绝 `nodestime` 报告，要求最终 STC/LTC 门禁使用真实挂钟 `--mode clock`）。
+
 完整历史案例与逐代 Elo 账本（PR #4 → #165）请参见 [ARCHITECTURE.md 第三节](ARCHITECTURE.md)。

@@ -39,6 +39,8 @@ def check(engine, weight=None):
                 raise AssertionError("EOF waiting for b'uciok'")
             if "option name Rule type combo default freestyle var freestyle var standard var renju" not in uci_lines:
                 raise AssertionError(f"missing Rule combo option in uci output: {uci_lines!r}")
+            if "option name nodestime type spin default 0 min 0 max 10000" not in uci_lines:
+                raise AssertionError(f"missing nodestime spin option in uci output: {uci_lines!r}")
             if "option name NNUEBlackFile type string default <internal>" not in uci_lines:
                 raise AssertionError(f"missing NNUEBlackFile option in uci output: {uci_lines!r}")
             if "option name NNUEWhiteFile type string default <internal>" not in uci_lines:
@@ -235,6 +237,47 @@ def check(engine, weight=None):
             if not {1, 2}.issubset(seen_mpv):
                 raise AssertionError(f"expected multipv 1 and 2 in search output, got {sorted(seen_mpv)}")
             send("setoption name MultiPV value 1")
+            send("isready")
+            receive(b"readyok")
+
+            # nodestime UCI option validation and deterministic virtual-clock search.
+            send("setoption name nodestime value 10001")
+            send("isready")
+            seen_nt_err = False
+            for line in iter(proc.stdout.readline, b""):
+                if line.startswith(b"info string "):
+                    seen_nt_err = True
+                elif line.startswith(b"readyok"):
+                    break
+            if not seen_nt_err:
+                raise AssertionError("expected diagnostic info string for out-of-range nodestime=10001")
+            send("setoption name nodestime value 50")
+            send("isready")
+            receive(b"readyok")
+            nt_runs = []
+            for _ in range(2):
+                send("ucinewgame")
+                send("isready")
+                receive(b"readyok")
+                send("position startpos moves 7,7 8,8 6,7 7,8")
+                send("go btime 800 wtime 800 binc 10 winc 10")
+                last_nodes = None
+                bm_line = None
+                for line in iter(proc.stdout.readline, b""):
+                    text = line.decode(errors="replace").strip()
+                    if text.startswith("info nodes "):
+                        last_nodes = int(text.split()[2])
+                    elif text.startswith("bestmove "):
+                        bm_line = text
+                        break
+                    elif text.startswith("info string "):
+                        raise AssertionError(f"unexpected engine diagnostic under nodestime: {text!r}")
+                if bm_line is None or bm_line == "bestmove none" or not last_nodes or last_nodes <= 0:
+                    raise AssertionError(f"invalid nodestime search output: bm={bm_line!r}, nodes={last_nodes!r}")
+                nt_runs.append((bm_line, last_nodes))
+            if nt_runs[0] != nt_runs[1]:
+                raise AssertionError(f"nodestime searches must be deterministic across fresh runs: {nt_runs!r}")
+            send("setoption name nodestime value 0")
             send("isready")
             receive(b"readyok")
 

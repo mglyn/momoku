@@ -126,6 +126,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["MultiPV"] = 1;
 	options["nodes_limit"] = 0;
 	options["depth_limit"] = 0;
+	options["nodestime"] = 0;
 	options["clock_p1"] = 0;
 	options["clock_p2"] = 0;
 	options["inc_p1"] = 0;
@@ -189,6 +190,8 @@ bool Engine::set_options(std::string option, size_t value) {
 			std::string ignoredError;
 			return set_database_readonly(value != 0, ignoredError);
 		}
+		if (key == "nodestime" && value > 10000)
+			return false;
 		wait_for_search_finished();
 		if (key == "Threads")
 			value = std::max<size_t>(1, value);
@@ -472,7 +475,9 @@ void Engine::go(int gameSize, std::vector<Square> seq) {
 	}
 
 	LimitsType limits;
-	limits.movetime = search_time_budget(options["timeout_turn"]);
+	const int nodesTime = static_cast<int>(options["nodestime"]);
+	limits.nodestime = nodesTime;
+	limits.movetime = nodesTime > 0 ? options["timeout_turn"] : search_time_budget(options["timeout_turn"]);
 	limits.nodes = options["nodes_limit"];
 	limits.depth = static_cast<int>(options["depth_limit"]);
 	limits.time[P1] = options["clock_p1"];

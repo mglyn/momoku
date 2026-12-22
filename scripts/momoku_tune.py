@@ -1219,6 +1219,41 @@ def measure_concurrent_nps(
     }
 
 
+MAX_NODESTIME = 10_000
+
+
+def parse_nodestime(raw: Any, *, use_nnue: bool = True, context: str = "--nodestime") -> int:
+    """Parse Stockfish-style nodestime (nodes per virtual ms): 0 (disabled), 1..10000, or 'auto'."""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError(f"{context} must be an integer in [0, {MAX_NODESTIME}] or 'auto', got {raw!r}")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("", "0", "off", "false", "none"):
+            return 0
+        if text == "auto":
+            ref = REFERENCE_NPS["nnue" if use_nnue else "classical"]
+            return max(1, min(MAX_NODESTIME, int(ref) // 1000))
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError(f"{context} must be an integer in [0, {MAX_NODESTIME}] or 'auto', got {raw!r}")
+        val = int(text)
+    else:
+        raise ValueError(f"{context} must be an integer in [0, {MAX_NODESTIME}] or 'auto', got {raw!r}")
+    if not 0 <= val <= MAX_NODESTIME:
+        raise ValueError(f"{context} must be in [0, {MAX_NODESTIME}], got {val}")
+    return val
+
+
+def reject_nodestime_in_opts(opts: dict[str, Any] | None, context: str) -> None:
+    """Reject raw nodestime in per-engine UCI option maps so both sides always share --nodestime."""
+    for raw_key in opts or {}:
+        if str(raw_key).strip().lower() == "nodestime":
+            raise ValueError(f"{context}: set nodestime via --nodestime instead of raw UCI options")
+
+
 def supports_game_clock(binary: Path, options: dict[str, str | int]) -> bool:
     """Only the legacy parser's explicit rejection of btime proves lack of clock support."""
     with closing(UciEngine(binary, timeout=30.0)) as eng:
@@ -1239,9 +1274,37 @@ def probe_clock_support(binary: Path, options: dict[str, str | int]) -> None:
         raise SystemExit(f"{binary} rejects btime; use simplify --mode movetime for the legacy baseline")
 
 
+def supports_nodestime(binary: Path, options: dict[str, str | int], nodestime: int = 450) -> bool:
+    """Check that the engine advertises and accepts UCI option `nodestime`."""
+    if not (isinstance(nodestime, int) and not isinstance(nodestime, bool) and 1 <= nodestime <= MAX_NODESTIME):
+        raise ValueError(f"nodestime must be in [1, {MAX_NODESTIME}], got {nodestime!r}")
+    with closing(UciEngine(binary, timeout=30.0)) as eng:
+        eng.send("uci")
+        uci_lines = eng.wait("uciok")
+        if not any(ln.startswith("option name nodestime ") for ln in uci_lines):
+            return False
+        probe_opts = {k: v for k, v in (options or {}).items() if str(k).strip().lower() != "nodestime"}
+        probe_opts["nodestime"] = nodestime
+        try:
+            eng.configure(probe_opts)
+        except RuntimeError:
+            return False
+    return True
+
+
+def probe_nodestime_support(binary: Path, options: dict[str, str | int], nodestime: int) -> None:
+    if not supports_nodestime(binary, options, nodestime):
+        raise SystemExit(
+            f"{binary} does not support UCI option 'nodestime={nodestime}'; rebuild from a revision with nodestime support"
+        )
+
+
 def budget_label(report: dict[str, Any]) -> str:
     mode = report.get("mode")
     if mode == "clock":
+        nt = int(report.get("nodestime") or 0)
+        if nt > 0:
+            return f"clock {report['tc']} (nodestime={nt} nodes/ms, {nt * 1000:,} virtual NPS)"
         base_ms, inc_ms = report["tc_ms"]
         scaled = f"{base_ms / 1000:.3g}+{inc_ms / 1000:.3g}s"
         return f"clock {report['tc']} (scaled x{report.get('tc_scale', 1.0):.3f} -> {scaled})"
@@ -1953,24 +2016,36 @@ def play_single_game(
     draw_adj: dict[str, int] | None = None,
     rule: str = DEFAULT_RULE,
     win_adj: dict[str, int] | None = None,
+    nodestime: int = 0,
 ) -> dict[str, Any]:
     """Plays one 15x15 Gomoku game (freestyle or standard) with strict legality, timeout, and node-budget checks.
 
     mode="clock" plays a sudden-death game clock (`tc_ms` = (base, increment) in ms) exactly like
     cutechess/fishtest: the harness owns both clocks, charges the full wall time of every `go`
     (including protocol latency), adds the increment after each move, and forfeits a side whose
-    clock drops below zero.
+    clock drops below zero. When `nodestime > 0`, both engines run Stockfish-style nodes-as-time
+    (`setoption name nodestime value <N>`) and the harness deducts `nodes / nodestime` virtual ms
+    instead of wall-clock time for deterministic, hardware-independent clock play.
 
     Every engine move is recorded with its search telemetry so the game can be replayed,
     audited (`verify-games`) and visualised (`report.html`) after the fact.
     """
     eff_rule = normalize_rule(rule, context="play_single_game rule")
+    if isinstance(nodestime, bool) or not isinstance(nodestime, int) or not 0 <= nodestime <= MAX_NODESTIME:
+        raise ValueError(f"nodestime must be an integer in [0, {MAX_NODESTIME}], got {nodestime!r}")
+    if nodestime > 0 and mode != "clock":
+        raise ValueError(f"nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
     if draw_adj is not None and len(opening_moves) > draw_adj["max_ply"]:
         raise ValueError(f"opening exceeds draw cap of {draw_adj['max_ply']} plies")
+    reject_nodestime_in_opts(black_opts, "black engine options")
+    reject_nodestime_in_opts(white_opts, "white engine options")
     validate_options_for_rule(black_opts, eff_rule, "black engine options")
     validate_options_for_rule(white_opts, eff_rule, "white engine options")
     eff_black_opts = options_with_rule(black_opts, eff_rule)
     eff_white_opts = options_with_rule(white_opts, eff_rule)
+    if nodestime > 0:
+        eff_black_opts["nodestime"] = nodestime
+        eff_white_opts["nodestime"] = nodestime
     moves = list(opening_moves)
     occupied: set[tuple[int, int]] = set()
     owner: dict[tuple[int, int], int] = {}
@@ -2035,11 +2110,22 @@ def play_single_game(
             # Finish the response before the next turn. Extra replies are protocol faults.
             eng.send("isready")
             eng.wait("readyok")
+            info = parse_search_info(lines)
+            clock_spent_ms = elapsed * 1000.0
             if mode == "clock":
                 clock_before = clock[side]
-                clock[side] -= elapsed * 1000.0
+                if nodestime > 0:
+                    if info["nodes"] is None or info["nodes"] < 0:
+                        raise RuntimeError(f"{side} omitted valid node count in nodestime mode (ply {len(moves)})")
+                    clock_spent_ms = info["nodes"] / float(nodestime)
+                clock[side] -= clock_spent_ms
                 if clock[side] < 0:
-                    forfeit = {"side": side, "ms": elapsed * 1000.0, "clock_before": clock_before}
+                    forfeit = {
+                        "side": side,
+                        "ms": round(clock_spent_ms, 4) if nodestime > 0 else elapsed * 1000.0,
+                        "clock_before": clock_before,
+                        **({"nodes": info["nodes"], "nodestime": nodestime} if nodestime > 0 else {}),
+                    }
                     break
                 clock[side] += inc_ms
 
@@ -2053,7 +2139,6 @@ def play_single_game(
             if eff_rule == "renju" and side == "black" and is_renju_forbidden(owner, move[0], move[1]):
                 raise RuntimeError(f"black played Renju forbidden move {move} at ply {len(moves)}")
 
-            info = parse_search_info(lines)
             if mode == "nodes":
                 if info["nodes"] is None or info["nodes"] > nodes_budget:
                     raise RuntimeError(f"{side} node budget violated: {info['nodes']} > {nodes_budget}")
@@ -2068,6 +2153,7 @@ def play_single_game(
                     "bound": info["bound"],
                     "nodes": info["nodes"],
                     "ms": round(elapsed * 1000.0, 4),
+                    **({"virtual_ms": round(clock_spent_ms, 4)} if (mode == "clock" and nodestime > 0) else {}),
                     "dispatch_ms": round(dispatch_ms, 4),
                     "pv": info["pv"][:10],
                     "clock": round(clock[side], 4) if mode == "clock" else None,
@@ -2134,10 +2220,11 @@ def play_opening_pair(
     draw_adj: dict[str, int] | None = None,
     rule: str = DEFAULT_RULE,
     win_adj: dict[str, int] | None = None,
+    nodestime: int = 0,
 ) -> dict[str, Any]:
     eff_rule = normalize_rule(rule, context="play_opening_pair rule")
     coords = [tuple(map(int, m.split(","))) for m in opening["moves"]]
-    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms, draw_adj, eff_rule, win_adj)
+    limits = (mode, nodes_budget, movetime_ms, watchdog_s, tc_ms, draw_adj, eff_rule, win_adj, nodestime)
 
     # Alternate which color assignment runs first, keeping result keys stable.
     games = {}
@@ -2907,12 +2994,19 @@ def render_pr_match_markdown(report: dict[str, Any]) -> str:
         f"- **Openings**: `{Path(report['openings']).name}` (`sha256:{report['openings_sha256'][:12]}`)",
         *(
             [
-                f"- **Speed probe**: base `{report['nps_probe']['median_nps']:,}` NPS x{report['nps_probe']['concurrency']} concurrent "
-                f"vs reference `{report['reference_nps']:,}` -> TC scale `{report['tc_scale']:.3f}`; "
-                f"time forfeits: `{report.get('time_forfeits', 0)}`"
+                f"- **Nodes-as-time**: `nodestime={int(report['nodestime'])}` nodes/ms "
+                f"(`{int(report['nodestime']) * 1000:,}` virtual NPS); time forfeits: `{report.get('time_forfeits', 0)}`"
             ]
-            if report.get("nps_probe")
-            else []
+            if int(report.get("nodestime") or 0) > 0
+            else (
+                [
+                    f"- **Speed probe**: base `{report['nps_probe']['median_nps']:,}` NPS x{report['nps_probe']['concurrency']} concurrent "
+                    f"vs reference `{report['reference_nps']:,}` -> TC scale `{report['tc_scale']:.3f}`; "
+                    f"time forfeits: `{report.get('time_forfeits', 0)}`"
+                ]
+                if report.get("nps_probe")
+                else []
+            )
         ),
         *(
             [
@@ -3139,6 +3233,9 @@ def gate_configuration(
             errors.append(f"report rule {report_rule!r} != expected {exp_rule!r}")
     is_v3_or_non_fs = report.get("schema") == "momoku-sprt-match-v3" or (report_rule is not None and report_rule != "freestyle")
     fixed_legacy = preset == "simplify" and report["mode"] == "movetime"
+    raw_nodestime = report.get("nodestime")
+    if raw_nodestime not in (None, 0):
+        errors.append("nodestime matches cannot be used as official wall-clock PR gates")
     if report["preset"] != preset or (not fixed_legacy and (report["mode"] != "clock" or report.get("tc") != expected["tc"])):
         errors.append("incorrect preset, mode or clock")
     if any(report[k] != expected[k] for k in ("elo0", "elo1", "alpha", "beta")):
@@ -3220,6 +3317,8 @@ def gate_configuration(
                     errors.append(str(exc))
                 break
     for side_key, co in zip(("base_options", "cand_options"), canonical_opts):
+        if "nodestime" in co:
+            errors.append(f"{side_key}: raw nodestime option is forbidden in official PR gates")
         for db_err in _validate_database_opts(co, side_key, forbid_database=True):
             if db_err not in errors:
                 errors.append(db_err)
@@ -3299,6 +3398,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     for side, extra in (("base", raw_base_extra), ("cand", raw_cand_extra)):
         try:
             reject_rule_in_opts(extra, f"--{side}-opt")
+            reject_nodestime_in_opts(extra, f"--{side}-opt")
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -3315,11 +3415,14 @@ def cmd_match(args: argparse.Namespace) -> int:
     if not (math.isfinite(elo0) and math.isfinite(elo1) and elo0 < elo1 and 0 < alpha < 1 - beta < 1):
         raise ValueError("invalid SPRT hypotheses or error probabilities")
     use_nnue = (nnue is not None or (nnue_black is not None and nnue_white is not None)) and not args.no_nnue
+    nodestime = parse_nodestime(getattr(args, "nodestime", 0), use_nnue=use_nnue, context="--nodestime")
+    if nodestime > 0 and mode != "clock":
+        raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {mode})")
     tc_nominal = getattr(args, "tc", None) or preset_cfg["tc"]
     tc_ms: tuple[float, float] | None = None
     tc_scale = 1.0
     nps_probe: dict[str, Any] | None = None
-    reference_nps = REFERENCE_NPS["nnue" if use_nnue else "classical"]
+    reference_nps = nodestime * 1000 if nodestime > 0 else REFERENCE_NPS["nnue" if use_nnue else "classical"]
     watchdog = args.watchdog
     if not math.isfinite(watchdog) or watchdog <= 0:
         raise ValueError("watchdog must be finite and positive")
@@ -3328,7 +3431,7 @@ def cmd_match(args: argparse.Namespace) -> int:
     openings = load_match_openings(openings_path, draw_adj, rule=rule)
     if mode == "clock":
         base_ms, inc_ms = parse_tc(tc_nominal)
-        if not getattr(args, "no_tc_scaling", False):
+        if nodestime == 0 and not getattr(args, "no_tc_scaling", False):
             print(f"[match] measuring base NPS ({rule}) with {args.workers} concurrent bench runs...", flush=True)
             nps_probe = measure_concurrent_nps(
                 base_bin,
@@ -3344,13 +3447,16 @@ def cmd_match(args: argparse.Namespace) -> int:
         if not all(math.isfinite(v) for v in tc_ms) or tc_ms[0] < 1:
             raise ValueError("invalid scaled clock")
         watchdog = max(args.watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+        if nodestime > 0:
+            watchdog = max(watchdog, 300.0)
 
     rng = random.Random(args.seed)
     rng.shuffle(openings)
     if max_pairs > len(openings):
-        if mode == "nodes":
+        if mode == "nodes" or (mode == "clock" and nodestime > 0):
+            mode_desc = "fixed-node mode" if mode == "nodes" else f"deterministic nodestime={nodestime} mode"
             print(
-                f"Warning: max_pairs ({max_pairs}) > unique openings ({len(openings)}); capping at {len(openings)} for fixed-node mode to avoid duplicate deterministic games.",
+                f"Warning: max_pairs ({max_pairs}) > unique openings ({len(openings)}); capping at {len(openings)} for {mode_desc} to avoid duplicate deterministic games.",
                 file=sys.stderr,
             )
             max_pairs = len(openings)
@@ -3404,6 +3510,10 @@ def cmd_match(args: argparse.Namespace) -> int:
             probe_clock_support(base_bin, run_base_opts)
             if cand_bin != base_bin or run_cand_opts != run_base_opts:
                 probe_clock_support(cand_bin, run_cand_opts)
+            if nodestime > 0:
+                probe_nodestime_support(base_bin, run_base_opts, nodestime)
+                if cand_bin != base_bin or run_cand_opts != run_base_opts:
+                    probe_nodestime_support(cand_bin, run_cand_opts, nodestime)
 
         out_dir = Path(args.output).resolve() if args.output else None
         meta: dict[str, Any] = {
@@ -3412,6 +3522,7 @@ def cmd_match(args: argparse.Namespace) -> int:
             "preset": args.preset,
             "rule": rule,
             "mode": mode,
+            **({"nodestime": nodestime} if nodestime > 0 else {}),
             "nodes": nodes_budget,
             "movetime": movetime_ms,
             "tc": tc_nominal if mode == "clock" else None,
@@ -3493,9 +3604,10 @@ def cmd_match(args: argparse.Namespace) -> int:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
                 while pending or (not stopped and next_idx < len(openings)):
                     while not stopped and len(pending) < args.workers and next_idx < len(openings):
+                        pair_kwargs = {"nodestime": nodestime} if nodestime > 0 else {}
                         future = pool.submit(play_opening_pair, next_idx, openings[next_idx], base_bin, cand_bin,
                                              run_base_opts, run_cand_opts, mode, nodes_budget, movetime_ms, watchdog, tc_ms,
-                                             draw_adj, rule, win_adj)
+                                             draw_adj, rule, win_adj, **pair_kwargs)
                         pending.append((next_idx, future))
                         next_idx += 1
                     idx, future = pending.popleft()
@@ -3925,10 +4037,19 @@ def _replay_one(
     base_opts = _resolve_replay_opts("base", meta["base_options"], meta)
     cand_opts = _resolve_replay_opts("cand", meta["cand_options"], meta)
     black_opts, white_opts = (cand_opts, base_opts) if cand_black else (base_opts, cand_opts)
-    fresh = play_single_game(
-        opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog,
-        draw_adj=draw_adj, rule=rule, win_adj=win_adj,
-    )
+    replay_nodestime = int(meta.get("nodestime") or 0)
+    if meta.get("mode") == "clock" and replay_nodestime > 0:
+        tc_raw = meta.get("tc_ms") or [0.0, 0.0]
+        replay_tc_ms = (float(tc_raw[0]), float(tc_raw[1]))
+        fresh = play_single_game(
+            opening, black_bin, white_bin, black_opts, white_opts, "clock", 0, 0, max(watchdog, 300.0),
+            tc_ms=replay_tc_ms, draw_adj=draw_adj, rule=rule, win_adj=win_adj, nodestime=replay_nodestime,
+        )
+    else:
+        fresh = play_single_game(
+            opening, black_bin, white_bin, black_opts, white_opts, "nodes", meta["nodes"], 0, watchdog,
+            draw_adj=draw_adj, rule=rule, win_adj=win_adj,
+        )
     return fresh["moves"], fresh["end"], fresh["winner"]
 
 
@@ -4297,6 +4418,15 @@ def audit_match_dir(
     forfeits: list[str] = []
     nodes_mode = meta.get("mode") == "nodes"
     clock_mode = meta.get("mode") == "clock"
+    raw_meta_nodestime = meta.get("nodestime")
+    nodestime_val = 0
+    if raw_meta_nodestime is not None:
+        if isinstance(raw_meta_nodestime, bool) or not isinstance(raw_meta_nodestime, int) or not 0 <= raw_meta_nodestime <= MAX_NODESTIME:
+            budget_errors.append(f"invalid nodestime metadata {raw_meta_nodestime!r}")
+        else:
+            nodestime_val = raw_meta_nodestime
+            if nodestime_val > 0 and not clock_mode:
+                budget_errors.append(f"nodestime={nodestime_val} requires clock mode")
     tc_base, tc_inc = (meta.get("tc_ms") or [0.0, 0.0])
     limit_ms = movetime_limit_s(int(meta.get("movetime") or 0)) * 1000.0
     draw_config_error = None
@@ -4362,7 +4492,25 @@ def audit_match_dir(
                             budget_errors.append(f"pair {pr['pair_idx']} {key}: invalid clock")
                             continue
                         side = "black" if (len(pr["opening_moves"]) + k) % 2 == 0 else "white"
-                        clk[side] -= float(s.get("ms") or 0.0)
+                        if nodestime_val > 0:
+                            node_val = s.get("nodes")
+                            if type(node_val) is not int or node_val < 0:
+                                budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: missing valid nodes in nodestime mode")
+                                continue
+                            spent_ms = float(node_val) / float(nodestime_val)
+                            vms = s.get("virtual_ms")
+                            if vms is not None and (
+                                isinstance(vms, bool)
+                                or not isinstance(vms, (int, float))
+                                or not math.isfinite(float(vms))
+                                or not math.isclose(float(vms), spent_ms, rel_tol=0, abs_tol=0.001)
+                            ):
+                                budget_errors.append(
+                                    f"pair {pr['pair_idx']} {key} move {k + 1}: logged virtual_ms {vms!r} != {spent_ms:.4f}"
+                                )
+                            clk[side] -= spent_ms
+                        else:
+                            clk[side] -= float(s.get("ms") or 0.0)
                         if clk[side] < -tolerance:
                             budget_errors.append(f"pair {pr['pair_idx']} {key} move {k + 1}: clock below zero but no forfeit called")
                         clk[side] += tc_inc
@@ -4406,7 +4554,13 @@ def audit_match_dir(
         add("search_budget", "fail", f"{len(budget_errors)} violations: " + "; ".join(budget_errors[:5]))
     elif telemetry_games:
         if clock_mode:
-            budget = f"the {meta.get('tc')} clock (scaled {tc_base / 1000:.3g}+{tc_inc / 1000:.3g}s), replayed move by move"
+            if nodestime_val > 0:
+                budget = (
+                    f"the {meta.get('tc')} virtual clock (nodestime={nodestime_val} nodes/ms, "
+                    f"{tc_base / 1000:.3g}+{tc_inc / 1000:.3g}s), replayed move by move from node counts"
+                )
+            else:
+                budget = f"the {meta.get('tc')} clock (scaled {tc_base / 1000:.3g}+{tc_inc / 1000:.3g}s), replayed move by move"
         else:
             budget = f"nodes <= {meta['nodes']}" if nodes_mode else f"wall time <= {limit_ms:.0f} ms"
         add("search_budget", "pass", f"every engine move in {telemetry_games} games respected {budget}")
@@ -4505,8 +4659,8 @@ def audit_match_dir(
             and not mismatched
             and required_verified.issubset(verified_keys)
         )
-        if not nodes_mode:
-            add("determinism_replay", "skip", "only fixed-node matches are deterministic")
+        if not (nodes_mode or (clock_mode and nodestime_val > 0)):
+            add("determinism_replay", "skip", "only fixed-node or nodestime matches are deterministic")
         elif draw_config_error or win_config_error:
             add("determinism_replay", "skip", draw_config_error or win_config_error)
         elif not artifacts_ok:
@@ -4809,6 +4963,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         raise ValueError("SPSA requires positive iterations, pairs and workers")
     fixed_opts = parse_kv_options(args.fixed_opt or [])
     reject_rule_in_opts(fixed_opts, "SPSA --fixed-opt")
+    reject_nodestime_in_opts(fixed_opts, "SPSA --fixed-opt")
     fixed_canon = canonicalize_uci_options(fixed_opts, "SPSA --fixed-opt")
     reserved_spsa = {"threads", "hash"} | {o.lower() for o in WEIGHT_ASSET_OPTIONS} | DATABASE_OPTION_NAMES
     for kl, (orig_k, _) in fixed_canon.items():
@@ -4817,6 +4972,11 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 f"SPSA --fixed-opt must not override reserved option {orig_k!r}; "
                 "use dedicated flags (--hash-mb / --nnue / --no-nnue)"
             )
+    nodestime = parse_nodestime(getattr(args, "nodestime", 0), use_nnue=use_nnue, context="--nodestime")
+    tc_arg = getattr(args, "tc", None)
+    mode = getattr(args, "mode", None) or ("clock" if (nodestime > 0 or tc_arg) else "nodes")
+    if nodestime > 0 and mode != "clock":
+        raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {mode})")
     all_params = query_tuneparams(engine_bin, rule=rule)
     by_name = {p["name"]: p for p in all_params}
     nnue_policy_disabled = any(
@@ -4829,8 +4989,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         group = str(entry.get("group") or entry["category"]).strip().lower()
         if scope == "fixed":
             return False
-        if scope == "clock":
-            # Local cmd_spsa only supports nodes/movetime (not real clock time management).
+        if scope == "clock" and mode != "clock":
             return False
         if scope == "classical" and use_nnue:
             return False
@@ -4847,8 +5006,8 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         group = str(entry.get("group") or entry["category"]).strip().lower()
         if scope == "clock":
             raise ValueError(
-                f"Parameter {entry['name']!r} has scope='clock' and is inactive in local "
-                f"mode={args.mode!r}; tune clock parameters via cluster submit-spsa --mode clock"
+                f"Parameter {entry['name']!r} has scope='clock' and is inactive in "
+                f"mode={mode!r}; pass --mode clock (optionally with --nodestime auto)"
             )
         if nnue_policy_disabled and group == "policy_lmr":
             raise ValueError(
@@ -4887,7 +5046,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         for g in groups:
             if g not in known_groups:
                 raise ValueError(
-                    f"Unknown tune group {g!r}. Available: {sorted(x for x in known_groups if x not in ('fixed', 'time'))}"
+                    f"Unknown tune group {g!r}. Available: {sorted(x for x in known_groups if x != 'fixed')}"
                 )
             matched = [p for p in all_params if str(p.get("group") or p["category"]).lower() == g]
             eligible = [p for p in matched if _scope_ok(p)]
@@ -4918,6 +5077,38 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     if str(common_opts["Threads"]) != "1":
         raise ValueError("SPSA requires Threads=1")
 
+    tc_nominal: str | None = None
+    tc_ms: tuple[float, float] | None = None
+    tc_scale = 1.0
+    watchdog = float(args.watchdog)
+    if not math.isfinite(watchdog) or watchdog <= 0:
+        raise ValueError("watchdog must be finite and positive")
+    if mode == "clock":
+        tc_nominal = tc_arg or PRESETS["stc"]["tc"]
+        base_ms, inc_ms = parse_tc(tc_nominal)
+        probe_clock_support(engine_bin, common_opts)
+        if nodestime > 0:
+            probe_nodestime_support(engine_bin, common_opts, nodestime)
+        elif not getattr(args, "no_tc_scaling", False):
+            ref_nps = REFERENCE_NPS["nnue" if use_nnue else "classical"]
+            print(f"[spsa] measuring base NPS ({rule}) with {args.workers} concurrent bench runs...", flush=True)
+            nps_probe = measure_concurrent_nps(
+                engine_bin,
+                nnue if use_nnue else None,
+                args.workers,
+                rule=rule,
+                nnue_black=nnue_black if use_nnue else None,
+                nnue_white=nnue_white if use_nnue else None,
+            )
+            if ref_nps > 0:
+                tc_scale = ref_nps / max(1, nps_probe["median_nps"])
+        tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
+        if not all(math.isfinite(v) for v in tc_ms) or tc_ms[0] < 1:
+            raise ValueError("invalid scaled clock")
+        watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+        if nodestime > 0:
+            watchdog = max(watchdog, 300.0)
+
     theta = {p["name"]: float(fixed_opts.get(p["name"], p["default"])) for p in tuned_defs}
     out_dir = Path(args.output).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4928,9 +5119,19 @@ def cmd_spsa(args: argparse.Namespace) -> int:
     alpha_exp = 0.602
     gamma_exp = 0.101
 
+    if mode == "clock":
+        budget_desc = (
+            f"tc={tc_nominal}, nodestime={nodestime} ({nodestime * 1000:,} virtual NPS)"
+            if nodestime > 0
+            else f"tc={tc_nominal} (scaled x{tc_scale:.3f})"
+        )
+    elif mode == "nodes":
+        budget_desc = str(args.nodes)
+    else:
+        budget_desc = f"{args.movetime}ms"
     print(
         f"[spsa:{rule}] tuning {len(tuned_defs)} params over {args.iterations} iters "
-        f"({args.pairs_per_iter} pairs/iter, mode={args.mode}, budget={args.nodes if args.mode == 'nodes' else f'{args.movetime}ms'})",
+        f"({args.pairs_per_iter} pairs/iter, mode={mode}, budget={budget_desc})",
         flush=True,
     )
     print("  params:", ", ".join(f"{p['name']}={int(theta[p['name']])}[{p['min']}..{p['max']}]" for p in tuned_defs), flush=True)
@@ -4957,6 +5158,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 minus_opts[name] = v_minus
 
             batch_openings = rng.sample(openings, k=min(args.pairs_per_iter, len(openings)))
+            pair_kwargs = {"nodestime": nodestime} if nodestime > 0 else {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futs = [
                     pool.submit(
@@ -4967,14 +5169,15 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                         engine_bin,
                         minus_opts,  # base = theta-
                         plus_opts,   # cand = theta+
-                        args.mode,
+                        mode,
                         args.nodes,
                         args.movetime,
-                        args.watchdog,
-                        None,
+                        watchdog,
+                        tc_ms,
                         draw_adj,
                         rule,
                         win_adj,
+                        **pair_kwargs,
                     )
                     for idx, op in enumerate(batch_openings)
                 ]
@@ -4983,6 +5186,10 @@ def cmd_spsa(args: argparse.Namespace) -> int:
             wins = sum(r["cand_wins"] for r in results)
             losses = sum(r["cand_losses"] for r in results)
             draws = sum(r["draws"] for r in results)
+            forfeits = sum(
+                int(bool(r["game_cand_black"].get("forfeit"))) + int(bool(r["game_cand_white"].get("forfeit")))
+                for r in results
+            )
             total_games = wins + draws + losses
             # Normalized score diff in [-1, +1]
             diff = (wins - losses) / max(1, total_games)
@@ -4999,6 +5206,7 @@ def cmd_spsa(args: argparse.Namespace) -> int:
                 "wins": wins,
                 "draws": draws,
                 "losses": losses,
+                **({"forfeits": forfeits} if forfeits > 0 else {}),
                 "diff": round(diff, 4),
                 "theta": rounded,
             }
@@ -5071,6 +5279,9 @@ def cmd_spsa(args: argparse.Namespace) -> int:
         "schema": "momoku-spsa-v1",
         "git_rev": git_rev_short(),
         "rule": rule,
+        "mode": mode,
+        **({"tc": tc_nominal, "tc_ms": list(tc_ms), "tc_scale": round(tc_scale, 4)} if mode == "clock" and tc_ms else {}),
+        **({"nodestime": nodestime} if nodestime > 0 else {}),
         "engine": str(engine_bin),
         "hash_mb": args.hash_mb,
         "nnue": str(nnue) if (nnue and use_nnue) else None,
@@ -6321,6 +6532,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="clock = fishtest-style BASE+INC game clock (default); nodes = fixed nodes/move (deterministic); movetime = fixed ms/move",
     )
     pm.add_argument("--tc", default=None, help="Game clock BASE+INC in seconds (default: preset, e.g. stc 20+0.2, ltc 60+0.6, vltc 180+1.8)")
+    pm.add_argument(
+        "--nodestime",
+        default="0",
+        help="Stockfish-style nodes-as-time for --mode clock: N nodes per virtual ms (1..10000), 'auto' (450 NNUE / 1280 classical), or 0 for real wall-clock",
+    )
     pm.add_argument("--no-tc-scaling", action="store_true", help="Use the nominal TC without NPS-based scaling")
     pm.add_argument("--nodes", type=int, default=None)
     pm.add_argument("--movetime", type=int, default=None)
@@ -6471,11 +6687,23 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument(
         "--group",
         default=None,
-        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,singular,ordering,aspiration,scale,discrete,classical (time requires cluster --mode clock)",
+        help="Comma-separated orthogonal tune groups: policy_lmr,forward_pruning,singular,ordering,time,aspiration,scale,discrete,classical (time requires --mode clock or --nodestime)",
     )
-    ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,all")
+    ps.add_argument("--category", default=None, help="Comma-separated legacy categories: nnue,pruning,ordering,aspiration,time,all")
     ps.add_argument("--fixed-opt", action="append", help="Fixed UCI options (KEY=VALUE)")
-    ps.add_argument("--mode", choices=("nodes", "movetime"), default="nodes")
+    ps.add_argument(
+        "--mode",
+        choices=("clock", "nodes", "movetime"),
+        default=None,
+        help="Budget mode (default: clock if --nodestime/--tc is set, else nodes)",
+    )
+    ps.add_argument("--tc", default=None, help="Game clock BASE+INC in seconds when --mode clock (default: 20+0.2)")
+    ps.add_argument(
+        "--nodestime",
+        default="0",
+        help="Stockfish-style nodes-as-time for --mode clock: N nodes per virtual ms (1..10000), 'auto' (450 NNUE / 1280 classical), or 0 for wall-clock",
+    )
+    ps.add_argument("--no-tc-scaling", action="store_true", help="Use the nominal TC without NPS-based scaling (real clock mode)")
     ps.add_argument("--nodes", type=int, default=8_000)
     ps.add_argument("--movetime", type=int, default=80)
     ps.add_argument("--iterations", type=int, default=40)
