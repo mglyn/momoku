@@ -899,7 +899,7 @@ void Worker::iterative_deepening() {
 			} else {
 				const int64_t spread = std::abs(rootMoves[pvIdx].meanSquaredScore);
 				const int div = std::max(1, params.aspirationDeltaDiv);
-				delta = params.aspirationDeltaBase + static_cast<int>(spread / div);
+				delta = params.aspirationDeltaBase + static_cast<int>(threadIdx % 8) + static_cast<int>(spread / div);
 				int avg = rootMoves[pvIdx].averageScore;
 				alpha = std::max(avg - delta, -VALUE_INFINITE);
 				beta = std::min(avg + delta, VALUE_INFINITE);
@@ -1589,9 +1589,10 @@ moves_loop:
 										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
 																		   mainHistory[us][move][HIST_QUIET], depth)
 										   : 0.0f;
+			const float smpParityPly = (threads.size() > 1 && (threadIdx & 1)) ? -0.125f : 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
+									  cutNode, improving || opT, givesThreat, params, histDeltaPly + smpParityPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
