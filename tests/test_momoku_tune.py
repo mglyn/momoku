@@ -3831,6 +3831,57 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(summary["nodestime"], mt.REFERENCE_NPS["classical"] // 1000)
             self.assertNotIn("--nodestime", summary["validate_ltc_command"])
 
+            # 6. [Astra R1 P1-02] Local clock SPSA MUST abort with non-zero exit code and write NO best_params.json
+            #    when any game suffers a time forfeit (zero-fault policy).
+            ff_out = out_dir / "spsa_forfeit_abort"
+            ff_pair = {
+                "pair_idx": 0,
+                "opening_id": "op-0",
+                "opening_moves": ["7,7", "7,8"],
+                "pair_bin": 4,
+                "cand_wins": 2,
+                "draws": 0,
+                "cand_losses": 0,
+                "game_cand_black": ff_game,
+                "game_cand_white": ff_game,
+            }
+            ff_args = mt.build_parser().parse_args(
+                [
+                    "spsa",
+                    "--engine",
+                    str(fake_bin),
+                    "--no-nnue",
+                    "--openings",
+                    str(book_p),
+                    "--group",
+                    "time",
+                    "--mode",
+                    "clock",
+                    "--tc",
+                    "10+0.1",
+                    "--no-tc-scaling",
+                    "--iterations",
+                    "2",
+                    "--pairs-per-iter",
+                    "1",
+                    "--workers",
+                    "1",
+                    "--output",
+                    str(ff_out),
+                ]
+            )
+            with (
+                patch.object(mt, "query_tuneparams", return_value=fake_params),
+                patch.object(mt, "probe_clock_support"),
+                patch.object(mt, "play_opening_pair", return_value=ff_pair),
+            ):
+                ff_rc = mt.cmd_spsa(ff_args)
+            self.assertEqual(ff_rc, 1)
+            self.assertFalse((ff_out / "best_params.json").exists())
+            hist_lines = [json.loads(ln) for ln in (ff_out / "spsa_history.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(hist_lines), 1)
+            self.assertEqual(hist_lines[0]["status"], "aborted_time_forfeit")
+
 
 if __name__ == "__main__":
     unittest.main()
