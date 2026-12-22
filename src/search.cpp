@@ -26,6 +26,7 @@
 
 #include <bitset>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 static int checkMate(const Stack* ss, const Position& pos) {
@@ -135,6 +136,27 @@ SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool
 		prevUsMove == Square::NONE)
 		return 0.0f;
 	return Square::distance(prevUsMove, move) <= 4 ? 1.0f : 0.0f;
+}
+
+uint64_t compute_mt_node_check_mask(size_t nodeLimit, size_t threadCount) {
+	if (threadCount <= 1 || nodeLimit == 0)
+		return 0;
+	const uint64_t t = static_cast<uint64_t>(threadCount);
+	if (t > std::numeric_limits<uint64_t>::max() / 32ULL)
+		return 0;
+	const uint64_t perThreadBudget = static_cast<uint64_t>(nodeLimit) / (32ULL * t);
+	uint64_t stride = 1;
+	while (stride < 256 && (stride << 1) <= perThreadBudget)
+		stride <<= 1;
+	return stride - 1;
+}
+
+int compute_check_time_interval(int nodesTime, size_t threadCount) {
+	if (nodesTime <= 0)
+		return 512;
+	const uint64_t t = std::max<size_t>(1, threadCount);
+	const uint64_t scaled = static_cast<uint64_t>(nodesTime) / t;
+	return static_cast<int>(std::clamp<uint64_t>(scaled, 16ULL, 512ULL));
 }
 
 float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth) {
@@ -1055,6 +1077,7 @@ void Worker::iterative_deepening() {
 
 // Reset histories, usually before a new game
 void Worker::clear() {
+	nodeCheckMask = 0;
 	for (auto& i : mainHistory) {
 		for (auto& j : i) {
 			for (auto& k : j) {
@@ -1075,6 +1098,18 @@ void Worker::clear() {
 		for (auto& row : sideTbl)
 			for (auto& entry : row)
 				entry = 0;
+}
+
+inline bool Worker::reached_node_limit() {
+	if (!limits.nodes)
+		return false;
+	const uint64_t localNodes = nodes.load(std::memory_order_relaxed);
+	if (localNodes >= limits.nodes ||
+		(threads.size() > 1 && (localNodes & nodeCheckMask) == 0 && threads.nodes_searched() >= limits.nodes)) {
+		threads.stop = threads.abortedSearch = true;
+		return true;
+	}
+	return false;
 }
 
 template <bool UseDb>
@@ -1322,7 +1357,6 @@ moves_loop:
 	int unblockedMoveCount = 0;
 	int nonMatedCount = 0;
 	bool skippedBlockedRootMove = false;
-	const bool singleThread = threads.size() == 1;
 	if (rootNode)
 		thisThread->iterSingularRoot = false;
 
@@ -1515,17 +1549,11 @@ moves_loop:
 		}
 
 		// Step 15. Make the move
-		if (limits.nodes) {
-			const uint64_t searched =
-				singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
-			if (searched >= limits.nodes) {
-				threads.stop = threads.abortedSearch = true;
-				return VALUE_ZERO;
-			}
-		}
+		if (thisThread->reached_node_limit())
+			return VALUE_ZERO;
 		pos.make_move(move);
-		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
-		const uint64_t nodeCount = rootNode ? uint64_t(nodes) : 0;
+		const uint64_t curNodes = thisThread->increment_nodes();
+		const uint64_t nodeCount = rootNode ? curNodes : 0;
 
 		if (!PvNode || bestValue > -VALUE_INFINITE) {
 			// Probe late alternatives at reduced depth; if the probe beats alpha, adjust the
@@ -1601,7 +1629,7 @@ moves_loop:
 
 			RootMove& rm = *rootMovePtr;
 
-			rm.effort += nodes - nodeCount;
+			rm.effort += thisThread->nodes.load(std::memory_order_relaxed) - nodeCount;
 
 			rm.averageScore = rm.averageScore != -VALUE_INFINITE ? (2 * value + rm.averageScore) / 3 : value;
 
@@ -1882,19 +1910,6 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 			alpha = bestValue;
 	}
 
-	const bool singleThread = threads.size() == 1;
-	auto reachedNodeLimit = [&]() {
-		if (!limits.nodes)
-			return false;
-		const uint64_t searched =
-			singleThread ? thisThread->nodes.load(std::memory_order_relaxed) : threads.nodes_searched();
-		if (searched >= limits.nodes) {
-			threads.stop = threads.abortedSearch = true;
-			return true;
-		}
-		return false;
-	};
-
 	// Forced single-reply fast path for opponent four (opT5 == 1, ~26% of qsearch nodes):
 	// `checkMate()` already handled `cntT[T5][us] > 0` and `opT5 >= 2`, and `bestValue` is
 	// `-VALUE_INFINITE` (so `qsearchQuietLimit` cannot prune the reply). Guarding
@@ -1908,11 +1923,11 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		move = st.T5Square;
 		ss->moveFT[P1] = pos.type(P1, move);
 		ss->moveFT[P2] = pos.type(P2, move);
-		if (reachedNodeLimit())
+		if (thisThread->reached_node_limit())
 			return VALUE_ZERO;
 
 		pos.make_move(move);
-		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
+		thisThread->increment_nodes();
 		value = -qsearch(NT, pos, ss + 1, -beta, -alpha);
 		pos.undo();
 		if (threads.stop.load(std::memory_order_relaxed))
@@ -1944,10 +1959,10 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				continue;
 		}
 
-		if (reachedNodeLimit())
+		if (thisThread->reached_node_limit())
 			return VALUE_ZERO;
 		pos.make_move(move);
-		thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
+		thisThread->increment_nodes();
 
 		value = -qsearch(NT, pos, ss + 1, -beta, -alpha);
 
@@ -1998,7 +2013,7 @@ void SearchManager::check_time(Worker& worker) {
 		return;
 
 	const int nodesTime = worker.limits.nodestime;
-	callsCnt = nodesTime > 0 ? std::clamp(nodesTime, 16, 512) : 512;
+	callsCnt = compute_check_time_interval(nodesTime, worker.threads.size());
 
 	TimePoint elapsed = nodesTime > 0 ? worker.elapsed_time() : tm.elapsed_time() + 5;
 

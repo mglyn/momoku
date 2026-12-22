@@ -1184,11 +1184,63 @@ void test_strict_node_budget(SearchHarness& harness) {
 }
 
 void test_multithread_search_smoke(SearchHarness& harness) {
+	// Pure contracts for multi-thread node-limit stride and nodestime check_time scaling.
+	check(compute_mt_node_check_mask(0, 4) == 0, "unlimited nodes must keep check mask 0");
+	check(compute_mt_node_check_mask(100'000, 1) == 0, "single-thread search must keep check mask 0");
+	check(compute_mt_node_check_mask(1, 4) == 0 && compute_mt_node_check_mask(100, 4) == 0,
+		  "tiny multi-thread node budgets must check every node");
+	check(compute_mt_node_check_mask(2'048, 4) == 15, "2048 nodes on 4 threads must use stride 16 (mask 15)");
+	check(compute_mt_node_check_mask(1'000'000, 16) == 255,
+		  "large multi-thread node budgets must cap check stride at 256 (mask 255)");
+	check(compute_check_time_interval(0, 1) == 512 && compute_check_time_interval(0, 16) == 512,
+		  "wall-clock check_time interval must stay 512 regardless of thread count");
+	check(compute_check_time_interval(450, 1) == 450, "1T nodestime check_time interval must remain exact");
+	check(compute_check_time_interval(450, 4) == 112 && compute_check_time_interval(450, 16) == 28 &&
+			  compute_check_time_interval(450, 32) == 16 && compute_check_time_interval(10'000, 16) == 512,
+		  "multi-thread nodestime check_time interval must scale inversely with thread count and clamp to [16, 512]");
+
 	const std::vector<Square> moves{Square(7, 7), Square(7, 8), Square(8, 7), Square(6, 7)};
 	for (size_t threads : {size_t(2), size_t(4)}) {
 		harness.configure("Threads", threads);
 		const auto result = harness.run(moves, 2'048, true);
 		check_legal_bestmove(moves, result, "multithread search");
+		check(result.nodes > 0 && result.nodes <= 4'096,
+			  "multi-thread fixed-node search must stop within bounded overshoot");
+	}
+
+	// Larger fixed-node budget on 4 threads exercises strided node checking (mask > 0).
+	{
+		harness.configure("Threads", 4);
+		const auto result = harness.run(moves, 16'384, true);
+		check_legal_bestmove(moves, result, "multithread strided node budget");
+		check(result.nodes > 0 && result.nodes <= 20'480, "multi-thread strided node budget must stay tightly bounded");
+	}
+
+	// Multi-thread nodestime virtual clock and MultiPV=4 concurrency smoke (also exercised under TSan).
+	{
+		Engine& eng = harness.raw_engine();
+		struct MtOptionResetGuard {
+			Engine& e;
+			~MtOptionResetGuard() {
+				e.set_options("nodestime", 0);
+				e.set_options("MultiPV", 1);
+				e.set_options("timeout_turn", 0);
+				e.set_options("Threads", 1);
+			}
+		} guard{eng};
+
+		check(eng.set_options("Threads", 4), "set Threads=4 for nodestime/MultiPV smoke failed");
+		check(eng.set_options("nodestime", 200), "set nodestime=200 for MT smoke failed");
+		const SearchResult ntRes = harness.run_clock(moves, 200, 200, 10, 10, true);
+		check_legal_bestmove(moves, ntRes, "multithread nodestime clock");
+		check(ntRes.nodes > 0 && ntRes.nodes < 60'000,
+			  "multithread nodestime=200 with 200ms clock must respect scaled virtual node budget");
+		check(eng.set_options("nodestime", 0), "restore nodestime=0 failed");
+
+		check(eng.set_options("MultiPV", 4), "set MultiPV=4 for MT smoke failed");
+		const SearchResult mpvRes = harness.run_clock(moves, 0, 0, 0, 0, true, 40);
+		check_legal_bestmove(moves, mpvRes, "multithread MultiPV=4");
+		check(eng.set_options("MultiPV", 1), "restore MultiPV=1 failed");
 	}
 
 	// Regression: back-to-back go() + set_options() while 4 threads are active

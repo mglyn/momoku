@@ -262,13 +262,17 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		snapshotParams.*(desc.field) = static_cast<int>(main_thread()->worker->options[desc.name]);
 	});
 
+	const uint64_t nodeCheckMask = compute_mt_node_check_mask(limits.nodes, threads.size());
+
 	for (auto&& th : threads) {
 		Thread* thread = th.get();
 		thread->run_custom_job([&, thread]() {
 			thread->worker->limits = limits;
 			thread->worker->params = snapshotParams;
-			thread->worker->nodes = thread->worker->bestMoveChanges = 0;
+			thread->worker->nodes.store(0, std::memory_order_relaxed);
+			thread->worker->bestMoveChanges.store(0, std::memory_order_relaxed);
 			thread->worker->qnodes = 0;
+			thread->worker->nodeCheckMask = nodeCheckMask;
 			thread->worker->rootDepth = 0;
 			thread->worker->completedDepth.store(0, std::memory_order_relaxed);
 			thread->worker->completedRootScore = VALUE_NONE;

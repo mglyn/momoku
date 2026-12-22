@@ -98,3 +98,20 @@ jobs:
           cmake --preset linux-asan
           cmake --build --preset linux-asan-build -j "$(nproc)"
           ctest --test-dir build/cmake/linux-asan --output-on-failure
+
+  linux-tsan:
+    name: Linux TSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja and Clang
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - name: Build & Test under ThreadSanitizer
+        env:
+          CC: clang
+          CXX: clang++
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          cmake --preset linux-tsan
+          cmake --build --preset linux-tsan-build -j "$(nproc)"
+          setarch "$(uname -m)" -R ctest --test-dir build/cmake/linux-tsan --output-on-failure

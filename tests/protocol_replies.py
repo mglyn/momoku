@@ -1345,12 +1345,22 @@ def check_piskvork_protocol(engine, weight=None):
         if hash_mb > 26:
             raise AssertionError(f"MAX_MEMORY 64 MiB must reserve NNUE headroom and cap HASH_SIZE, got {hash_msg!r}")
 
-        # P1-03: 350 MiB budget reserves more headroom under Renju dual-network than Freestyle.
+        # P1-03: 350 MiB budget reserves more headroom under Renju dual-network than Freestyle,
+        # and scales per-thread headroom for dual-perspective NNUE Evaluators at high thread counts.
         cli.send("INFO MAX_MEMORY 367001600", "INFO HASH_SIZE 524288", "YXSHOWHASHUSAGE")
         fs_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
         fs_mb = int(fs_msg.split("Transposition table size:")[1].strip().split()[0])
         if fs_mb > 312:
             raise AssertionError(f"350 MiB Freestyle budget exceeded safe TT cap: {fs_msg!r}")
+
+        cli.send("INFO THREAD_NUM 16", "YXSHOWHASHUSAGE")
+        mt16_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+        mt16_mb = int(mt16_msg.split("Transposition table size:")[1].strip().split()[0])
+        if mt16_mb > 188 or mt16_mb >= fs_mb:
+            raise AssertionError(
+                f"350 MiB 16-thread NNUE budget must reserve >=8 MiB/thread Evaluator headroom: {mt16_msg!r} vs 1T {fs_msg!r}"
+            )
+        cli.send("INFO THREAD_NUM 1")
 
         cli.send(
             "INFO TIMEOUT_TURN 500",
@@ -1495,6 +1505,30 @@ def check_piskvork_protocol(engine, weight=None):
         if not any(ln.startswith("MESSAGE depth 9-") for ln in fresh_msgs):
             raise AssertionError(f"RESTART inherited stale consumed match clock: fresh={fresh_msgs!r} low={low_msgs!r}")
 
+        # Multi-thread Piskvork: 4-thread MAX_NODE search and async YXSTOP interruption (also exercises TSan).
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed before MT Piskvork test")
+        cli.send("INFO THREAD_NUM 4", "INFO MAX_DEPTH 0", "INFO MAX_NODE 4000", "INFO TIMEOUT_TURN 2000", "TURN 7,7")
+        mt_node_mv, _ = cli.recv_reply()
+        if "," not in mt_node_mv or mt_node_mv == "7,7":
+            raise AssertionError(f"4-thread Piskvork MAX_NODE search returned invalid move: {mt_node_mv!r}")
+
+        cli.send("RESTART")
+        if cli.recv_reply()[0] != "OK":
+            raise AssertionError("RESTART failed before MT YXSTOP test")
+        cli.send("INFO MAX_NODE -1", "INFO MAX_DEPTH 0", "INFO TIMEOUT_MATCH 0", "INFO TIMEOUT_TURN 3000", "TURN 7,7")
+        cli.recv_message_matching(lambda ln: ln.startswith("MESSAGE depth "))
+        t_mt_stop = time.monotonic()
+        cli.send("YXSTOP")
+        mt_stop_mv, _ = cli.recv_reply()
+        mt_stop_elapsed = time.monotonic() - t_mt_stop
+        if mt_stop_elapsed > 1.2 or "," not in mt_stop_mv:
+            raise AssertionError(
+                f"4-thread YXSTOP failed to interrupt search promptly: move={mt_stop_mv!r} elapsed={mt_stop_elapsed:.3f}s"
+            )
+        cli.send("INFO THREAD_NUM 1")
+
         # Verify END interrupts a long search immediately.
         cli.send("RESTART")
         if cli.recv_reply()[0] != "OK":
@@ -1550,6 +1584,14 @@ def check_piskvork_protocol(engine, weight=None):
             r, msgs = cli.recv_reply()
             if r != "OK" or any("Loaded Mix9SVQ NNUE" in m for m in msgs) or not any("Using classical evaluation (<internal>)" in m for m in msgs):
                 raise AssertionError(f"--nnue <internal> must report classical mode without loading dir weights: r={r!r} msgs={msgs!r}")
+            # Explicit classical mode skips NNUE Evaluator headroom so 16T gets more TT than NNUE mode.
+            cli.send("INFO MAX_MEMORY 367001600", "INFO HASH_SIZE 524288", "INFO THREAD_NUM 16", "YXSHOWHASHUSAGE")
+            cls16_msg = cli.recv_message_matching(lambda ln: "Transposition table size:" in ln)
+            cls16_mb = int(cls16_msg.split("Transposition table size:")[1].strip().split()[0])
+            if cls16_mb <= 188 or cls16_mb > 274:
+                raise AssertionError(
+                    f"350 MiB 16-thread classical budget should allocate (188, 274] MB TT, got {cls16_msg!r}"
+                )
             cli.finish()
 
         with PiskvorkClient(["--piskvork", "--rule", "renju", "--nnue", missing_w]) as cli:
