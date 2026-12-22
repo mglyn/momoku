@@ -257,7 +257,7 @@ class Worker {
 	bool dbSearchActive = false;
 	uint16_t dbMaxStones = 0;
 	size_t activeMultiPV = 0;
-	Value rootDelta;
+	Value rootDelta = VALUE_INFINITE;
 
 	size_t threadIdx;
 

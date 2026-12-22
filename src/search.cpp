@@ -1539,9 +1539,14 @@ moves_loop:
 										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
 																		   mainHistory[us][move][HIST_QUIET], depth)
 										   : 0.0f;
+			const float rootDeltaPly =
+				(applyPolicyLmr && PvNode && thisThread->rootDelta > 0)
+					? -0.5f * std::clamp(static_cast<float>(beta - alpha) / static_cast<float>(thisThread->rootDelta),
+										 0.0f, 1.0f)
+					: 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
+									  cutNode, improving || opT, givesThreat, params, histDeltaPly + rootDeltaPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
