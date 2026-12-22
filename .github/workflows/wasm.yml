@@ -116,6 +116,7 @@ jobs:
         env:
           ASSET_VER: ${{ github.sha }}
           CF_PAGES_URL: ${{ vars.CLOUDFLARE_PAGES_URL }}
+          CF_WEB_ANALYTICS_TOKEN: ${{ vars.CLOUDFLARE_WEB_ANALYTICS_TOKEN }}
         run: |
           mkdir -p _site/wasm _site/assets
           cp web/index.html web/style.css web/search_params_meta.js web/app.js web/worker.js web/coi-serviceworker.js web/_headers _site/
@@ -126,9 +127,10 @@ jobs:
           cp build/wasm/single-simd128/wasm/momoku-single-simd128.* _site/wasm/
           cp build/wasm/single-scalar/wasm/momoku-single.* _site/wasm/
           python3 - <<'PYEOF'
-          import os, pathlib
+          import json, os, pathlib, re
           ver = os.environ["ASSET_VER"][:8]
           cf_url = os.environ.get("CF_PAGES_URL", "").strip().rstrip("/")
+          cf_analytics_token = os.environ.get("CF_WEB_ANALYTICS_TOKEN", "").strip()
           idx = pathlib.Path("_site/index.html")
           html = idx.read_text(encoding="utf-8")
           for asset in ("./style.css", "./coi-serviceworker.js", "./search_params_meta.js", "./app.js"):
@@ -139,8 +141,22 @@ jobs:
           if cf_url:
               meta = f'  <meta name="momoku-weight-mirror-base" content="{cf_url}/weights">\n'
               html = html.replace("</head>", meta + "</head>", 1)
+          if cf_analytics_token:
+              assert re.fullmatch(r"[0-9a-fA-F]{16,64}", cf_analytics_token), "Invalid CLOUDFLARE_WEB_ANALYTICS_TOKEN format"
+              assert "</body>" in html, "Expected </body> in index.html"
+              beacon_cfg = json.dumps({"token": cf_analytics_token, "spa": False})
+              tag = (
+                  f'<script defer crossorigin="anonymous" '
+                  f'src="https://static.cloudflareinsights.com/beacon.min.js" '
+                  f"data-cf-beacon='{beacon_cfg}'></script>\n"
+              )
+              html = html.replace("</body>", tag + "</body>", 1)
           idx.write_text(html, encoding="utf-8")
-          print(f"Stamped cache-busting ?v={ver}; weight mirror={'enabled' if cf_url else 'none'}")
+          print(
+              f"Stamped cache-busting ?v={ver}; "
+              f"weight mirror={'enabled' if cf_url else 'none'}; "
+              f"web analytics={'enabled' if cf_analytics_token else 'none'}"
+          )
           PYEOF
           touch _site/.nojekyll
           ls -lh _site _site/wasm
