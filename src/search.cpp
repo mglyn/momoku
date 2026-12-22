@@ -138,17 +138,14 @@ SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool
 	return Square::distance(prevUsMove, move) <= 4 ? 1.0f : 0.0f;
 }
 
-uint64_t compute_mt_node_check_mask(size_t nodeLimit, size_t threadCount) {
+uint64_t compute_mt_node_batch_size(size_t nodeLimit, size_t threadCount) {
 	if (threadCount <= 1 || nodeLimit == 0)
-		return 0;
+		return 1;
 	const uint64_t t = static_cast<uint64_t>(threadCount);
-	if (t > std::numeric_limits<uint64_t>::max() / 32ULL)
-		return 0;
-	const uint64_t perThreadBudget = static_cast<uint64_t>(nodeLimit) / (32ULL * t);
-	uint64_t stride = 1;
-	while (stride < 256 && (stride << 1) <= perThreadBudget)
-		stride <<= 1;
-	return stride - 1;
+	if (t > std::numeric_limits<uint64_t>::max() / 16ULL)
+		return 1;
+	const uint64_t perThreadChunk = static_cast<uint64_t>(nodeLimit) / (16ULL * t);
+	return std::clamp<uint64_t>(perThreadChunk, 1ULL, 256ULL);
 }
 
 int compute_check_time_interval(int nodesTime, size_t threadCount) {
@@ -1066,10 +1063,18 @@ void Worker::iterative_deepening() {
 										  TimePoint(1), mainThread->tm.maximum());
 				softTimeUp = elapsed_time() > softTarget;
 			}
+			const bool nodeLimitDone =
+				limits.nodes &&
+				(threads.nodes_searched() >= limits.nodes ||
+				 (threads.size() > 1 && localNodeAllowance == 0 && threads.node_budget_remaining() == 0));
 			if (provenWin || singularRootStop || softTimeUp || (limits.movetime && elapsed_time() > limits.movetime) ||
-				(limits.nodes && threads.nodes_searched() >= limits.nodes))
+				nodeLimitDone)
 				threads.stop = true;
 		}
+	}
+	if (limits.nodes && threads.size() > 1 && localNodeAllowance > 0) {
+		threads.release_node_budget(localNodeAllowance);
+		localNodeAllowance = 0;
 	}
 	if (mainThread && limits.use_time_management())
 		mainThread->previousTimeReduction = timeReduction;
@@ -1077,7 +1082,8 @@ void Worker::iterative_deepening() {
 
 // Reset histories, usually before a new game
 void Worker::clear() {
-	nodeCheckMask = 0;
+	localNodeAllowance = 0;
+	nodeBatchSize = 1;
 	for (auto& i : mainHistory) {
 		for (auto& j : i) {
 			for (auto& k : j) {
@@ -1100,16 +1106,32 @@ void Worker::clear() {
 				entry = 0;
 }
 
-inline bool Worker::reached_node_limit() {
+// Consume one unit of the explicit `limits.nodes` budget before executing a move.
+// Returns true if searching this move is permitted, or false (stopping the search)
+// once the budget is exhausted. Under Threads > 1, workers lease adaptive chunks from
+// `ThreadPool::nodeBudgetRemaining` so total nodes across all threads can never exceed
+// `limits.nodes` while avoiding per-node O(T^2) cross-core atomic sweeps.
+inline bool Worker::try_consume_node_budget() {
 	if (!limits.nodes)
-		return false;
-	const uint64_t localNodes = nodes.load(std::memory_order_relaxed);
-	if (localNodes >= limits.nodes ||
-		(threads.size() > 1 && (localNodes & nodeCheckMask) == 0 && threads.nodes_searched() >= limits.nodes)) {
-		threads.stop = threads.abortedSearch = true;
+		return true;
+	if (threads.size() == 1) {
+		if (nodes.load(std::memory_order_relaxed) >= limits.nodes) {
+			threads.stop = threads.abortedSearch = true;
+			return false;
+		}
 		return true;
 	}
-	return false;
+	if (localNodeAllowance > 0) {
+		--localNodeAllowance;
+		return true;
+	}
+	const uint64_t granted = threads.claim_node_budget(nodeBatchSize);
+	if (granted == 0) {
+		threads.stop = threads.abortedSearch = true;
+		return false;
+	}
+	localNodeAllowance = granted - 1;
+	return true;
 }
 
 template <bool UseDb>
@@ -1549,7 +1571,7 @@ moves_loop:
 		}
 
 		// Step 15. Make the move
-		if (thisThread->reached_node_limit())
+		if (!thisThread->try_consume_node_budget())
 			return VALUE_ZERO;
 		pos.make_move(move);
 		const uint64_t curNodes = thisThread->increment_nodes();
@@ -1923,7 +1945,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 		move = st.T5Square;
 		ss->moveFT[P1] = pos.type(P1, move);
 		ss->moveFT[P2] = pos.type(P2, move);
-		if (thisThread->reached_node_limit())
+		if (!thisThread->try_consume_node_budget())
 			return VALUE_ZERO;
 
 		pos.make_move(move);
@@ -1959,7 +1981,7 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 				continue;
 		}
 
-		if (thisThread->reached_node_limit())
+		if (!thisThread->try_consume_node_budget())
 			return VALUE_ZERO;
 		pos.make_move(move);
 		thisThread->increment_nodes();

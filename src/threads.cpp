@@ -157,6 +157,23 @@ uint64_t ThreadPool::nodes_searched() const {
 	return accumulate(&Worker::nodes);
 }
 
+uint64_t ThreadPool::claim_node_budget(uint64_t maxChunk) {
+	const uint64_t denom = 4ULL * std::max<uint64_t>(1ULL, static_cast<uint64_t>(threads.size()));
+	uint64_t rem = nodeBudgetRemaining.load(std::memory_order_relaxed);
+	while (rem > 0) {
+		const uint64_t scaled = std::max<uint64_t>(1ULL, rem / denom);
+		const uint64_t take = std::min({rem, std::max<uint64_t>(1ULL, maxChunk), scaled});
+		if (nodeBudgetRemaining.compare_exchange_weak(rem, rem - take, std::memory_order_relaxed))
+			return take;
+	}
+	return 0;
+}
+
+void ThreadPool::release_node_budget(uint64_t unused) {
+	if (unused > 0)
+		nodeBudgetRemaining.fetch_add(unused, std::memory_order_relaxed);
+}
+
 // Creates/destroys threads to match the requested number.
 // Created and launched threads will immediately go to sleep in idle_loop.
 // Upon resizing, threads are recreated to allow for binding if necessary.
@@ -262,7 +279,8 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 		snapshotParams.*(desc.field) = static_cast<int>(main_thread()->worker->options[desc.name]);
 	});
 
-	const uint64_t nodeCheckMask = compute_mt_node_check_mask(limits.nodes, threads.size());
+	const uint64_t nodeBatchSize = compute_mt_node_batch_size(limits.nodes, threads.size());
+	nodeBudgetRemaining.store(limits.nodes, std::memory_order_relaxed);
 
 	for (auto&& th : threads) {
 		Thread* thread = th.get();
@@ -272,7 +290,8 @@ void ThreadPool::start_thinking(const Position& pos, LimitsType limits) {
 			thread->worker->nodes.store(0, std::memory_order_relaxed);
 			thread->worker->bestMoveChanges.store(0, std::memory_order_relaxed);
 			thread->worker->qnodes = 0;
-			thread->worker->nodeCheckMask = nodeCheckMask;
+			thread->worker->localNodeAllowance = 0;
+			thread->worker->nodeBatchSize = nodeBatchSize;
 			thread->worker->rootDepth = 0;
 			thread->worker->completedDepth.store(0, std::memory_order_relaxed);
 			thread->worker->completedRootScore = VALUE_NONE;

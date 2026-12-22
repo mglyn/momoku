@@ -1505,14 +1505,28 @@ def check_piskvork_protocol(engine, weight=None):
         if not any(ln.startswith("MESSAGE depth 9-") for ln in fresh_msgs):
             raise AssertionError(f"RESTART inherited stale consumed match clock: fresh={fresh_msgs!r} low={low_msgs!r}")
 
-        # Multi-thread Piskvork: 4-thread MAX_NODE search and async YXSTOP interruption (also exercises TSan).
+        # Multi-thread Piskvork: 4-thread MAX_NODE search (strict zero overshoot) and async YXSTOP (exercises TSan).
         cli.send("RESTART")
         if cli.recv_reply()[0] != "OK":
             raise AssertionError("RESTART failed before MT Piskvork test")
         cli.send("INFO THREAD_NUM 4", "INFO MAX_DEPTH 0", "INFO MAX_NODE 4000", "INFO TIMEOUT_TURN 2000", "TURN 7,7")
-        mt_node_mv, _ = cli.recv_reply()
+        mt_node_mv, mt_node_msgs = cli.recv_reply()
         if "," not in mt_node_mv or mt_node_mv == "7,7":
             raise AssertionError(f"4-thread Piskvork MAX_NODE search returned invalid move: {mt_node_mv!r}")
+        mt_reported_nodes = []
+        for ln in mt_node_msgs:
+            if ln.startswith("MESSAGE depth ") and " n " in ln:
+                tok = ln.split(" n ", 1)[1].split()[0]
+                if tok.endswith("M"):
+                    mt_reported_nodes.append(int(float(tok[:-1]) * 1_000_000))
+                elif tok.endswith("K"):
+                    mt_reported_nodes.append(int(tok[:-1]) * 1_000)
+                elif tok.isdigit():
+                    mt_reported_nodes.append(int(tok))
+        if not mt_reported_nodes or max(mt_reported_nodes) > 4000:
+            raise AssertionError(
+                f"4-thread Piskvork MAX_NODE 4000 must report nodes <= 4000: nodes={mt_reported_nodes!r} msgs={mt_node_msgs!r}"
+            )
 
         cli.send("RESTART")
         if cli.recv_reply()[0] != "OK":

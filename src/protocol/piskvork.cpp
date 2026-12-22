@@ -198,7 +198,7 @@ void PiskvorkSession::emit(const std::string& line) const {
 
 size_t PiskvorkSession::reserved_memory_mb() const {
 	// Reserve realistic headroom for process image, per-thread search stacks/histories,
-	// per-thread dual-perspective NNUE Evaluators (~5.4 MiB for 2x Accumulator),
+	// per-thread dual-perspective NNUE Evaluators (~6.5 MiB for 2x Accumulator),
 	// and shared Mix9SVQ weights (codebook 16 MiB + mapping_index 1.69 MiB + FC layers:
 	// ~22 MiB single network, ~40 MiB dual Renju pair).
 	const size_t threads = std::max<size_t>(1, static_cast<size_t>(engine_.get_options()["Threads"]));

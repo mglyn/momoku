@@ -241,7 +241,8 @@ class Worker {
 	size_t pvIdx = 0, pvLast = 0;
 	std::atomic<uint64_t> nodes, bestMoveChanges;
 	uint64_t qnodes = 0;
-	uint64_t nodeCheckMask = 0;
+	uint64_t localNodeAllowance = 0;
+	uint64_t nodeBatchSize = 1;
 	int selDepth;
 
 	// Only the owning Worker thread mutates `nodes`; other threads only read it
@@ -254,7 +255,7 @@ class Worker {
 		return next;
 	}
 
-	bool reached_node_limit();
+	bool try_consume_node_budget();
 
 	SearchParams params;
 	Position rootPos;
@@ -310,7 +311,7 @@ class Worker {
 	Database::SearchConfig dbConfig;
 };
 
-uint64_t compute_mt_node_check_mask(size_t nodeLimit, size_t threadCount);
+uint64_t compute_mt_node_batch_size(size_t nodeLimit, size_t threadCount);
 
 int compute_check_time_interval(int nodesTime, size_t threadCount);
 
