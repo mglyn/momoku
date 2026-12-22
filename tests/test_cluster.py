@@ -8075,6 +8075,192 @@ const runCase = async (job, moves) => {
         )
         self.store.cancel_job(jid_mix)
 
+    def test_nodestime_capability_spsa_and_followup_e2e(self) -> None:
+        """Verify nodestime capability gating, SPSA + auto-STC wall-clock handoff, worker skipping NPS probe, and CLI ergonomics."""
+        # 1. /api/health advertises 'nodestime'.
+        health = mc.http_json(self.url, "/api/health", "GET", None, self.token)
+        self.assertIn("nodestime", health["capabilities"])
+
+        stc_book = write_tiny_openings(self.tmp_path / "nt_stc_book.json", 6)
+
+        # 2. Reject invalid nodestime configurations (non-clock mode, raw base_opts, tuning nodestime itself).
+        with self.assertRaisesRegex(ValueError, "requires mode='clock'"):
+            self.store.create_spsa_job({
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "movetime",
+                "nodestime": 450,
+                "openings": str(stc_book),
+                "params": [{"name": "TimeMovesToGo", "initial": 28, "min": 10, "max": 60, "step": 4}],
+                "total_batches": 1,
+                "pairs_per_batch": 1,
+            })
+        with self.assertRaisesRegex(ValueError, "nodestime"):
+            self.store.create_spsa_job({
+                "engine_ref": COMMIT_A,
+                "no_nnue": True,
+                "mode": "clock",
+                "tc": "10+0.1",
+                "base_opts": {"nodestime": 450},
+                "openings": str(stc_book),
+                "params": [{"name": "TimeMovesToGo", "initial": 28, "min": 10, "max": 60, "step": 4}],
+                "total_batches": 1,
+                "pairs_per_batch": 1,
+            })
+        with self.assertRaisesRegex(ValueError, "forbidden"):
+            mc.normalize_spsa_params([{"name": "nodestime", "initial": 450, "min": 100, "max": 1000, "step": 50}])
+
+        # 3. Create nodestime SPSA job via CLI submit-spsa WITHOUT explicit --mode clock (auto-inferred!).
+        cli_args = mc.build_parser().parse_args([
+            "submit-spsa",
+            "--server", self.url,
+            "--token", self.token,
+            "--repo", str(REPO_ROOT),
+            "--name", "cli-nodestime-time-spsa",
+            "--engine-ref", COMMIT_A,
+            "--no-nnue",
+            "--group", "time",
+            "--nodestime", "500",
+            "--tc", "10+0.1",
+            "--openings", str(stc_book),
+            "--total-batches", "2",
+            "--pairs-per-batch", "1",
+            "--auto-stc",
+            "--stc-openings", str(stc_book),
+            "--stc-max-pairs", "4",
+        ])
+        with patch("builtins.print"):
+            rc = mc.cmd_submit_spsa(cli_args)
+        self.assertEqual(rc, 0)
+        ov = mc.http_json(self.url, "/api/overview")
+        spsa_job = next(j for j in ov["jobs"] if j["name"] == "cli-nodestime-time-spsa")
+        spsa_jid = spsa_job["job_id"]
+        det0 = self.store.get_job_detail(spsa_jid)
+        self.assertEqual(det0["config"]["mode"], "clock")
+        self.assertEqual(det0["config"]["nodestime"], 500)
+        self.assertNotIn("reference_nps", det0["config"])
+        self.assertIn("nodestime=500", mc.format_budget_label(det0["config"]))
+
+        # Re-opening DB must NOT backfill LEGACY_REFERENCE_NPS onto nodestime jobs!
+        reopened = mc.ClusterStore(self.store.db_path, repo_dir=REPO_ROOT)
+        try:
+            det_re = reopened.get_job_detail(spsa_jid)
+            self.assertNotIn("reference_nps", det_re["config"])
+            self.assertEqual(det_re["config"]["nodestime"], 500)
+        finally:
+            reopened.close()
+
+        # 4. Capability gating: worker lacking 'nodestime' cannot claim it.
+        legacy_caps = [c for c in mc.WORKER_CAPABILITIES if c != "nodestime"]
+        cl_leg = self.store.claim_tasks(
+            "w-no-nt", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=legacy_caps
+        )
+        self.assertIsNone(cl_leg["job"])
+
+        # 5. Result identity check: missing or wrong nodestime in submitted result is rejected.
+        cl_chk = self.store.claim_tasks(
+            "w-nt-chk", max_tasks=1, max_threads=1, has_nnue=False, worker_capabilities=list(mc.WORKER_CAPABILITIES)
+        )
+        self.assertEqual(cl_chk["job"]["job_id"], spsa_jid)
+        t0 = cl_chk["tasks"][0]
+        bad_res = {
+            "task_idx": t0["task_idx"],
+            "lease_epoch": t0["lease_epoch"],
+            "pair_idx": t0["pair_idx"],
+            "matchup_id": 0,
+            "opening_id": t0["opening_id"],
+            "rule": "freestyle",
+            "spsa_pairs": 1,
+            "wins": 1,
+            "draws": 0,
+            "losses": 1,
+            "win_adjudication": dict(mt.DEFAULT_WIN_ADJUDICATION),
+            "forfeit": None,
+            "base_sha256": "a" * 64,
+            "cand_sha256": "a" * 64,
+            "base_source": f"git:{COMMIT_A}",
+            "cand_source": f"git:{COMMIT_A}",
+            "base_nnue_mode": "classical",
+            "cand_nnue_mode": "classical",
+        }
+        with self.assertRaisesRegex(ValueError, "nodestime"):
+            self.store.submit_results("w-nt-chk", spsa_jid, [bad_res])
+        self.store.release_tasks("w-nt-chk", spsa_jid)
+
+        # 6. ClusterWorker E2E: skips NPS probe, checks supports_nodestime, passes nodestime=500 & watchdog>=300s,
+        #    completes SPSA, and auto-spawned STC follow-up runs in real wall-clock (nodestime absent, reference_nps set)!
+        dummy_bin = self.tmp_path / "dummy_nt_bin"
+        dummy_bin.write_bytes(b"nt-bin")
+        dummy_sha = mt.sha256_file(dummy_bin).lower()
+        seen_play: list[dict[str, Any]] = []
+        probe_nt_calls: list[int] = []
+
+        def fake_play_nt(**kwargs: Any) -> dict[str, Any]:
+            seen_play.append(dict(kwargs))
+            op = kwargs["opening"]
+            seq = list(op["moves"]) + ["10,10", "11,11", "10,11"]
+            g = {
+                "winner": "black",
+                "end": "five",
+                "forfeit": None,
+                "plies": len(seq),
+                "opening_plies": len(op["moves"]),
+                "moves": seq,
+                "search": [{"depth": 8, "nodes": 500, "ms": 2.0, "virtual_ms": 1.0, "clock": 10099.0}],
+            }
+            return {
+                "pair_idx": kwargs["pair_idx"],
+                "opening_id": op["id"],
+                "opening_moves": op["moves"],
+                "game_cand_black": g,
+                "game_cand_white": g,
+                "cand_wins": 1,
+                "draws": 0,
+                "cand_losses": 1,
+                "pair_bin": 2,
+            }
+
+        w_args = mc.build_parser().parse_args([
+            "worker", "--server", self.url, "--token", self.token,
+            "--name", "laptop-nt-worker", "--worker-id", "w-laptop-nt",
+            "--work-dir", str(self.tmp_path / "w_nt_work"),
+            "--nnue", "<internal>", "--no-tc-scaling",
+            "--max-threads", "1", "--slots", "1", "--poll", "0.02",
+            "--idle-exit-seconds", "0.15",
+        ])
+        worker = mc.ClusterWorker(w_args)
+        self.assertIn("nodestime", worker.capabilities)
+        worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+        worker._probe_worker_nps = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("nodestime must skip wall-clock NPS probe"))  # type: ignore[assignment]
+
+        def fake_supports_nt(_b, _o, nt):
+            probe_nt_calls.append(nt)
+            return True
+
+        with (
+            patch.object(mt, "supports_nodestime", side_effect=fake_supports_nt),
+            patch.object(mt, "play_opening_pair", side_effect=fake_play_nt),
+        ):
+            worker.run()
+
+        self.assertEqual(len(seen_play), 2)
+        self.assertTrue(probe_nt_calls and all(v == 500 for v in probe_nt_calls))
+        for call_kw in seen_play:
+            self.assertEqual(call_kw["mode"], "clock")
+            self.assertEqual(call_kw["nodestime"], 500)
+            self.assertEqual(call_kw["tc_ms"], (10000.0, 100.0))
+            self.assertGreaterEqual(call_kw["watchdog_s"], 300.0)
+
+        det_done = self.store.get_job_detail(spsa_jid)
+        self.assertEqual(det_done["status"], "COMPLETED")
+        spawned_stc_id = det_done["spawned_job_id"]
+        self.assertTrue(spawned_stc_id)
+        stc_det = self.store.get_job_detail(spawned_stc_id)
+        self.assertEqual(stc_det["config"]["mode"], "clock")
+        self.assertNotIn("nodestime", stc_det["config"])
+        self.assertEqual(stc_det["config"]["reference_nps"], mt.REFERENCE_NPS["classical"])
+        self.store.cancel_job(spawned_stc_id)
+
 
 if __name__ == "__main__":
     unittest.main()

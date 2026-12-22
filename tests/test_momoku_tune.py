@@ -3588,6 +3588,249 @@ class TestMomokuTune(unittest.TestCase):
                     f"UHO book {u_lbl} overlaps with {other} on {len(overlap)} D4-equivalent openings!",
                 )
 
+    def test_nodestime_parsing_clock_accounting_audit_and_pr_guard(self):
+        # 1. parse_nodestime & reject_nodestime_in_opts contracts.
+        self.assertEqual(mt.parse_nodestime(None), 0)
+        self.assertEqual(mt.parse_nodestime("0"), 0)
+        self.assertEqual(mt.parse_nodestime("off"), 0)
+        self.assertEqual(mt.parse_nodestime("auto", use_nnue=True), mt.REFERENCE_NPS["nnue"] // 1000)
+        self.assertEqual(mt.parse_nodestime("auto", use_nnue=False), mt.REFERENCE_NPS["classical"] // 1000)
+        self.assertEqual(mt.parse_nodestime("450"), 450)
+        self.assertEqual(mt.parse_nodestime(10000), 10000)
+        for bad in (True, -1, 10001, "10001", "abc", 1.5):
+            with self.assertRaises(ValueError):
+                mt.parse_nodestime(bad)
+        with self.assertRaises(ValueError):
+            mt.reject_nodestime_in_opts({"NodesTime": 450}, "test")
+
+        # 2. play_single_game deducts nodes / nodestime (ignoring wall time), logs virtual_ms, and detects virtual forfeits.
+        configured_opts: list[dict] = []
+        black_moves = iter(["0,0", "1,0", "2,0", "3,0", "4,0"])
+        white_moves = iter(["0,14", "1,14", "2,14", "3,14"])
+
+        class FakeNodesTimeEngine:
+            idx = 0
+
+            def __init__(self, _binary, timeout=30.0):
+                self.side = "black" if FakeNodesTimeEngine.idx % 2 == 0 else "white"
+                FakeNodesTimeEngine.idx += 1
+                self.received_at = 0.0
+                self._next_nodes = 1000
+
+            def configure(self, opts):
+                configured_opts.append(dict(opts))
+
+            def send(self, cmd):
+                self._last_cmd = cmd
+
+            def wait(self, prefix):
+                if prefix == "readyok":
+                    return ["readyok"]
+                self.received_at = mt.time.monotonic()
+                mv = next(black_moves if self.side == "black" else white_moves)
+                return [
+                    f"info depth 6 seldepth 8 score cp 10 nodes {self._next_nodes} nps 50000 time 20 pv {mv}",
+                    f"info nodes {self._next_nodes}",
+                    f"bestmove {mv}",
+                ]
+
+            def close(self):
+                pass
+
+        with patch.object(mt, "UciEngine", FakeNodesTimeEngine):
+            game = mt.play_single_game(
+                [(7, 7), (7, 8)],
+                Path("dummy_b"),
+                Path("dummy_w"),
+                {"Threads": 1, "Hash": 16},
+                {"Threads": 1, "Hash": 16},
+                "clock",
+                0,
+                0,
+                300.0,
+                tc_ms=(1000.0, 50.0),
+                draw_adj=None,
+                win_adj=None,
+                nodestime=500,
+            )
+        self.assertEqual(game["winner"], "black")
+        self.assertEqual(game["end"], "five")
+        self.assertEqual(configured_opts[0]["nodestime"], 500)
+        self.assertEqual(configured_opts[1]["nodestime"], 500)
+        # First move spends 1000 / 500 = 2.0 virtual ms -> remaining 1000 - 2 + 50 = 1048.0 virtual ms.
+        self.assertAlmostEqual(game["search"][0]["virtual_ms"], 2.0, places=4)
+        self.assertAlmostEqual(game["search"][0]["clock"], 1048.0, places=4)
+
+        # Virtual forfeit when nodes / nodestime exceeds remaining virtual clock.
+        class ForfeitNodesTimeEngine(FakeNodesTimeEngine):
+            def wait(self, prefix):
+                if prefix == "readyok":
+                    return ["readyok"]
+                self.received_at = mt.time.monotonic()
+                return ["info nodes 600000", "bestmove 0,0"]
+
+        with patch.object(mt, "UciEngine", ForfeitNodesTimeEngine):
+            ff_game = mt.play_single_game(
+                [(7, 7), (7, 8)],
+                Path("dummy_b"),
+                Path("dummy_w"),
+                {"Threads": 1, "Hash": 16},
+                {"Threads": 1, "Hash": 16},
+                "clock",
+                0,
+                0,
+                300.0,
+                tc_ms=(1000.0, 50.0),
+                draw_adj=None,
+                win_adj=None,
+                nodestime=500,
+            )
+        self.assertEqual(ff_game["end"], "time_forfeit")
+        self.assertEqual(ff_game["winner"], "white")
+        self.assertEqual(ff_game["forfeit"]["nodes"], 600000)
+        self.assertAlmostEqual(ff_game["forfeit"]["ms"], 1200.0, places=4)
+
+        # 3. audit_match_dir replays nodestime clocks from nodes / nodestime (decoupled from wall-clock ms).
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            book_p = out_dir / "book.json"
+            book_p.write_text(
+                json.dumps({"schema": "momoku-opening-book-v1", "openings": [{"id": "op-0", "moves": ["7,7", "7,8"]}]}),
+                encoding="utf-8",
+            )
+            fake_bin = out_dir / "eng"
+            fake_bin.write_bytes(b"fake-eng")
+            bin_sha = mt.sha256_file(fake_bin)
+            book_sha = mt.sha256_file(book_p)
+            # Deliberately set huge wall-clock ms (99999.0) that would flag under wall-clock,
+            # while nodes=1000 / nodestime=500 = 2.0 virtual ms matches logged clock!
+            for entry in game["search"]:
+                entry["ms"] = 99999.0
+            pair = {
+                "pair_idx": 0,
+                "seq": 1,
+                "opening_id": "op-0",
+                "opening_moves": ["7,7", "7,8"],
+                "pair_bin": 2,
+                "cand_wins": 1,
+                "draws": 0,
+                "cand_losses": 1,
+                "game_cand_black": game,
+                "game_cand_white": game,
+            }
+            sprt = mt.dataclasses.asdict(mt.compute_pentanomial_sprt([0, 0, 1, 0, 0], 1, 0, 1, 0.0, 4.0, 0.05, 0.05))
+            sprt["status"] = "INCONCLUSIVE"
+            meta = {
+                "schema": "momoku-sprt-match-v3",
+                "preset": "stc",
+                "rule": "freestyle",
+                "mode": "clock",
+                "nodestime": 500,
+                "tc": "1+0.05",
+                "tc_ms": [1000.0, 50.0],
+                "tc_scale": 1.0,
+                "reference_nps": 500000,
+                "nps_probe": None,
+                "draw_adjudication": None,
+                "win_adjudication": None,
+                "hash_mb": 16,
+                "elo0": 0.0,
+                "elo1": 4.0,
+                "alpha": 0.05,
+                "beta": 0.05,
+                "seed": 42,
+                "min_pairs": 1,
+                "planned_pairs": 1,
+                "workers": 1,
+                "base": str(fake_bin),
+                "base_sha256": bin_sha,
+                "cand": str(fake_bin),
+                "cand_sha256": bin_sha,
+                "openings": str(book_p),
+                "openings_sha256": book_sha,
+                "base_options": {"Threads": 1, "Hash": 16},
+                "cand_options": {"Threads": 1, "Hash": 16},
+                "time_forfeits": 0,
+                "run_errors": [],
+                "sprt": sprt,
+            }
+            games_path = out_dir / "games.jsonl"
+            games_path.write_text(json.dumps(pair) + "\n", encoding="utf-8")
+            (out_dir / "match_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            report_meta = {**meta, "games_sha256": mt.sha256_file(games_path)}
+            (out_dir / "report.json").write_text(json.dumps(report_meta), encoding="utf-8")
+
+            audit = mt.audit_match_dir(out_dir)
+            self.assertEqual(audit["status"], "PASS", audit)
+            chk_map = {c["name"]: c for c in audit["checks"]}
+            self.assertEqual(chk_map["search_budget"]["status"], "pass")
+            self.assertIn("nodestime=500", chk_map["search_budget"]["detail"])
+
+            # 4. gate_configuration MUST reject nodestime reports as official wall-clock PR gates!
+            gate_errs = mt.gate_configuration(meta, "stc", book_p)
+            self.assertTrue(any("nodestime" in e.lower() for e in gate_errs), gate_errs)
+
+            # 5. cmd_spsa with --group time --nodestime auto enables clock-scoped params and passes nodestime.
+            spsa_out = out_dir / "spsa_out"
+            fake_params = [
+                {
+                    "name": "TimeMovesToGo",
+                    "default": 28,
+                    "min": 10,
+                    "max": 60,
+                    "step": 4,
+                    "category": "time",
+                    "group": "time",
+                    "scope": "clock",
+                    "value": 28,
+                }
+            ]
+            seen_spsa_calls: list[tuple] = []
+
+            def fake_play_pair(*pargs, **pkwargs):
+                seen_spsa_calls.append((pargs, pkwargs))
+                return pair
+
+            spsa_args = mt.build_parser().parse_args(
+                [
+                    "spsa",
+                    "--engine",
+                    str(fake_bin),
+                    "--no-nnue",
+                    "--openings",
+                    str(book_p),
+                    "--group",
+                    "time",
+                    "--nodestime",
+                    "auto",
+                    "--iterations",
+                    "1",
+                    "--pairs-per-iter",
+                    "1",
+                    "--workers",
+                    "1",
+                    "--output",
+                    str(spsa_out),
+                ]
+            )
+            with (
+                patch.object(mt, "query_tuneparams", return_value=fake_params),
+                patch.object(mt, "probe_clock_support"),
+                patch.object(mt, "probe_nodestime_support"),
+                patch.object(mt, "play_opening_pair", side_effect=fake_play_pair),
+            ):
+                rc = mt.cmd_spsa(spsa_args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_spsa_calls), 1)
+            call_args, call_kwargs = seen_spsa_calls[0]
+            self.assertEqual(call_args[6], "clock")
+            self.assertEqual(call_args[10], (20000.0, 200.0))
+            self.assertEqual(call_kwargs["nodestime"], mt.REFERENCE_NPS["classical"] // 1000)
+            summary = json.loads((spsa_out / "best_params.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["mode"], "clock")
+            self.assertEqual(summary["nodestime"], mt.REFERENCE_NPS["classical"] // 1000)
+            self.assertNotIn("--nodestime", summary["validate_ltc_command"])
+
 
 if __name__ == "__main__":
     unittest.main()

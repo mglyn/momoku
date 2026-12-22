@@ -1985,6 +1985,8 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 }
 
 TimePoint Worker::elapsed_time() const {
+	if (limits.nodestime > 0)
+		return static_cast<TimePoint>(threads.nodes_searched() / static_cast<uint64_t>(limits.nodestime));
 	return main_manager()->tm.elapsed_time();
 }
 
@@ -1995,9 +1997,10 @@ void SearchManager::check_time(Worker& worker) {
 	if (--callsCnt > 0)
 		return;
 
-	callsCnt = 512;
+	const int nodesTime = worker.limits.nodestime;
+	callsCnt = nodesTime > 0 ? std::clamp(nodesTime, 16, 512) : 512;
 
-	TimePoint elapsed = tm.elapsed_time() + 5;
+	TimePoint elapsed = nodesTime > 0 ? worker.elapsed_time() : tm.elapsed_time() + 5;
 
 	const bool nodeLimitReached = worker.limits.nodes && worker.threads.nodes_searched() >= worker.limits.nodes;
 

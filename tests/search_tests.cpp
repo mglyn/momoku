@@ -1668,6 +1668,44 @@ void test_dynamic_time_management_continuity(SearchHarness& harness) {
 		  "unrelated position search must replace recorded root move history");
 }
 
+void test_nodestime_deterministic_clock(SearchHarness& harness) {
+	Engine& engine = harness.raw_engine();
+	struct NodesTimeResetGuard {
+		Engine& eng;
+		~NodesTimeResetGuard() {
+			eng.set_options("nodestime", 0);
+		}
+	} resetGuard{engine};
+
+	check(!engine.set_options("nodestime", 10001), "nodestime > 10000 must be rejected");
+	check(engine.set_options("nodestime", 50), "nodestime=50 must be accepted");
+
+	const std::vector<Square> pos{Square(7, 7), Square(8, 8), Square(6, 7), Square(7, 8)};
+	const SearchResult run1 = harness.run_clock(pos, 1000, 1000, 10, 10, true);
+	const SearchResult run2 = harness.run_clock(pos, 1000, 1000, 10, 10, true);
+	check_legal_bestmove(pos, run1, "nodestime_run1");
+	check_legal_bestmove(pos, run2, "nodestime_run2");
+	check(run1.bestMove == run2.bestMove && run1.score == run2.score && run1.nodes == run2.nodes &&
+			  run1.lastInfoDepth == run2.lastInfoDepth,
+		  "nodestime clock search with Threads=1 must be bit-exact deterministic across fresh runs");
+	check(run1.nodes > 0 && run1.nodes < 50'000,
+		  "nodestime=50 with 1000ms virtual clock must respect virtual node budget");
+
+	// Scaling nodestime up increases virtual node budget on the same virtual clock.
+	check(engine.set_options("nodestime", 250), "nodestime=250 must be accepted");
+	const SearchResult runScaled = harness.run_clock(pos, 1000, 1000, 10, 10, true);
+	check_legal_bestmove(pos, runScaled, "nodestime_scaled");
+	check(runScaled.nodes > run1.nodes, "larger nodestime must allocate proportionally more nodes on the same clock");
+
+	// Movetime under nodestime must also be deterministic and bounded by movetime * nodestime.
+	check(engine.set_options("nodestime", 50), "nodestime=50 must be accepted for movetime");
+	const SearchResult mt1 = harness.run_clock(pos, 0, 0, 0, 0, true, 40);
+	const SearchResult mt2 = harness.run_clock(pos, 0, 0, 0, 0, true, 40);
+	check_legal_bestmove(pos, mt1, "nodestime_movetime_1");
+	check(mt1.bestMove == mt2.bestMove && mt1.nodes == mt2.nodes && mt1.nodes > 0,
+		  "nodestime movetime search must be deterministic");
+}
+
 constexpr bool matches_nnue_isa(std::string_view expected, std::string_view actual) {
 	if (expected == "AVX2")
 		expected = "AVX2/FMA";
@@ -3854,6 +3892,7 @@ int main(int argc, char** argv) {
 		run_test("renju_search_tactics", [&] { test_renju_search_tactics(harness); });
 		run_test("clock_time_management_budget", test_clock_time_management_budget);
 		run_test("dynamic_time_management_continuity", [&] { test_dynamic_time_management_continuity(harness); });
+		run_test("nodestime_deterministic_clock", [&] { test_nodestime_deterministic_clock(harness); });
 		run_test("policy_lmr_contracts", test_policy_lmr_contracts);
 		run_test("policy_pruning_contracts", test_policy_pruning_contracts);
 		run_test("useless_defend_lmr_contracts", test_useless_defend_lmr_contracts);

@@ -15,6 +15,7 @@ isready
 setoption name Rule value freestyle
 setoption name Threads value 1
 setoption name Hash value 64
+setoption name nodestime value 0
 setoption name NNUEFile value /path/to/mix9svqfreestyle_bsmix.bin.lz4
 setoption name NNUEBlackFile value /path/to/mix9svqrenju_bs15_black.bin.lz4
 setoption name NNUEWhiteFile value /path/to/mix9svqrenju_bs15_white.bin.lz4
@@ -54,6 +55,7 @@ quit
   - **棋钟时间管理**（`time` + `fixed`）：`MoveOverhead`、`TimeMovesToGo`、`TimeOptimumPct`、`TimeMaximumPct`、`TimeIterStopPct`、`TimePhaseAmpPct`、`TimePhaseCenter`、`TimePhaseWidth`、`TimeFallSlope`、`TimeStableSlope`、`TimeInstabPct`（配合 `go btime/wtime/binc/winc` 生效）。
 - **YXDB 压缩开局库**：通过 `DatabaseFile` 挂载 LZ4 压缩 YXDB（搭配 `DatabaseReadonly`、`DatabaseCompress`、`DatabaseQueryPly`、`DatabaseBookMinDepth`、`DatabaseWritePly`、`DatabaseWriteMinDepth`、`DatabaseBackups`），未挂载时主搜索走零开销 `search<false>` 路径。
 - **Swap1 一手交换**：先发 `setoption name Swap1 value true`，空盘 `go depth 1` 返回规则感知平衡首手（Freestyle/Standard 为 `7,1`，Renju 为 `7,2`）；第二手发 `go depth 12 swapable` 允许引擎评估并返回 `bestmove swap`。
+- **`nodestime`**（`0..10000`，默认 `0`）：Stockfish 风格的节点时间模式（Nodes-as-Time）。设为 `0` 时使用真实挂钟毫秒；设为正整数 `N`（例如 `450` 对应 `450k` 虚拟 NPS）时，引擎在 `go btime/wtime/binc/winc` 与 `go movetime` 下以 `nodes_searched / N` 计算虚拟已用毫秒数，使动态时间管理与 SPSA 在笔记本、手机（Termux）及异构集群上完全确定性、无降频抖动与超时判负（`info` 行仍报告真实 `time` / `nps` 与精确 `nodes`）。
 - **`NNUEHugePages`**（`auto` / `on` / `off`，默认 `auto`）：控制 Linux 透明大页（THP `madvise`）。`auto` 为共享权重启用大页，仅在单线程（`Threads=1`）时为每线程 `Evaluator` 启用大页；`on` 强制均启用；`off` 不主动请求 THP。
 - 切换权重、规则或参数会自动清空置换表与搜索历史。
 

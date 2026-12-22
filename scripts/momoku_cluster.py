@@ -89,6 +89,7 @@ COORDINATOR_CAPABILITIES = (
     "worker_auth_roles",
     "contributor_keys",
     "weight_artifacts",
+    "nodestime",
 )
 WORKER_CAPABILITIES = (
     "draw_grace",
@@ -98,6 +99,7 @@ WORKER_CAPABILITIES = (
     "async_spsa",
     "win_adjudication",
     "pause_resume",
+    "nodestime",
 )
 
 
@@ -886,6 +888,7 @@ _FORBIDDEN_SPSA_PARAM_NAMES = frozenset(
         "threads",
         "hash",
         "rule",
+        "nodestime",
         "nnuefile",
         "nnueblackfile",
         "nnuewhitefile",
@@ -1261,6 +1264,8 @@ def load_and_schedule_openings(
     mode: str,
     draw_adj: dict[str, int] | None,
     rule: str = mt.DEFAULT_RULE,
+    *,
+    deterministic_cap: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """Read an opening book once, hashing and validating the exact bytes used to schedule tasks."""
     raw_bytes = openings_path.read_bytes()
@@ -1270,7 +1275,7 @@ def load_and_schedule_openings(
     rng = random.Random(seed)
     rng.shuffle(openings)
     if count > len(openings):
-        if mode == "nodes":
+        if mode == "nodes" or deterministic_cap:
             return openings, digest
         return (openings * ((count // len(openings)) + 1))[:count], digest
     return openings[:count], digest
@@ -1279,6 +1284,9 @@ def load_and_schedule_openings(
 def format_budget_label(cfg: dict[str, Any]) -> str:
     mode = cfg["mode"]
     if mode == "clock":
+        nt = int(cfg.get("nodestime") or 0)
+        if nt > 0:
+            return f"clock {cfg['tc']} (nodestime={nt})"
         return f"clock {cfg['tc']}"
     if mode == "nodes":
         return f"{int(cfg['nodes']):,} nodes"
@@ -1484,8 +1492,8 @@ def analyze_cluster_job_anomalies(
             p1_idx, p2_idx = -1, -1
             cand_lbl, base_lbl = cand_default, base_default
 
-        # Worker effective NPS tracking (clock mode with TC scaling enabled)
-        if cfg.get("mode") == "clock" and not cfg.get("no_tc_scaling", False):
+        # Worker effective NPS tracking (wall-clock mode with TC scaling enabled; skip nodestime)
+        if cfg.get("mode") == "clock" and not cfg.get("no_tc_scaling", False) and not int(cfg.get("nodestime") or 0):
             wid = str(res.get("worker_id") or "")
             tc_sc = res.get("tc_scale")
             n_a, n_b = res.get("avg_nps_a"), res.get("avg_nps_b")
@@ -2654,6 +2662,7 @@ class ClusterStore:
                     isinstance(bcfg, dict)
                     and bcfg.get("mode") == "clock"
                     and not bcfg.get("no_tc_scaling", False)
+                    and not int(bcfg.get("nodestime") or 0)
                     and bcfg.get("reference_nps") is None
                 ):
                     bcfg["reference_nps"] = int(
@@ -3243,7 +3252,7 @@ class ClusterStore:
     # -- Job Creation & Pipelines --
 
     def _normalize_follow_up_spec(
-        self, raw: Any, *, parent_kind: str, rule: str
+        self, raw: Any, *, parent_kind: str, rule: str, use_nnue: bool = True
     ) -> dict[str, Any] | None:
         if raw is None:
             return None
@@ -3276,6 +3285,9 @@ class ClusterStore:
         tc = str(raw["tc"]) if raw.get("tc") else None
         if mode == "clock" and tc is not None:
             mt.parse_tc(tc)
+        fu_nodestime = mt.parse_nodestime(raw.get("nodestime"), use_nnue=use_nnue, context="follow_up.nodestime")
+        if fu_nodestime > 0 and mode != "clock":
+            raise ValueError(f"follow_up.nodestime={fu_nodestime} requires follow_up mode='clock' (got {mode!r})")
         openings_spec = str(raw.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         # Fail fast if target opening book does not exist or fails rule/format validation on coordinator.
         fu_openings_path = resolve_openings_file(openings_spec, rule=rule)
@@ -3283,7 +3295,7 @@ class ClusterStore:
         priority_delta = int(raw.get("priority_delta", 1))
         nested_raw = raw.get("follow_up")
         nested = (
-            self._normalize_follow_up_spec(nested_raw, parent_kind="sprt", rule=rule)
+            self._normalize_follow_up_spec(nested_raw, parent_kind="sprt", rule=rule, use_nnue=use_nnue)
             if nested_raw is not None
             else None
         )
@@ -3292,6 +3304,7 @@ class ClusterStore:
             "preset": preset,
             "mode": mode,
             "tc": tc,
+            **({"nodestime": fu_nodestime} if fu_nodestime > 0 else {}),
             "elo0": elo0,
             "elo1": elo1,
             "max_pairs": max_pairs,
@@ -3353,6 +3366,9 @@ class ClusterStore:
         if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
+        nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="SPRT nodestime")
+        if nodestime > 0 and mode != "clock":
+            raise ValueError(f"SPRT nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -3368,6 +3384,8 @@ class ClusterStore:
         )
         reject_nnue_file_in_opts(base_opts, "SPRT base_opts")
         reject_nnue_file_in_opts(cand_opts, "SPRT cand_opts")
+        mt.reject_nodestime_in_opts(base_opts, "SPRT base_opts")
+        mt.reject_nodestime_in_opts(cand_opts, "SPRT cand_opts")
 
         base_ref = str(spec["base_ref"]).strip()
         cand_ref = str(spec["cand_ref"]).strip()
@@ -3394,9 +3412,17 @@ class ClusterStore:
             raise RuntimeError("SQLite JSON1 support is required to create win-adjudicated jobs")
         openings_spec = str(spec.get("openings") or ("ltc" if preset in ("ltc", "vltc", "simplify") else "stc"))
         openings_path = resolve_openings_file(openings_spec, rule=rule)
-        scheduled, openings_sha256 = load_and_schedule_openings(openings_path, max_pairs, seed, mode, draw_adj, rule=rule)
+        scheduled, openings_sha256 = load_and_schedule_openings(
+            openings_path,
+            max_pairs,
+            seed,
+            mode,
+            draw_adj,
+            rule=rule,
+            deterministic_cap=(mode == "clock" and nodestime > 0 and threads == 1),
+        )
         max_pairs = len(scheduled)
-        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="sprt", rule=rule)
+        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="sprt", rule=rule, use_nnue=use_nnue)
 
         job_id = str(spec.get("job_id") or make_job_id("sprt"))
         name = str(spec.get("name") or f"{cand_ref} vs {base_ref} ({preset.upper()})")
@@ -3416,12 +3442,13 @@ class ClusterStore:
             "cand_opts": cand_opts,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
+            **({"nodestime": nodestime} if nodestime > 0 else {}),
             "nodes": nodes,
             "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             **(
                 {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
-                if mode == "clock" and not bool(spec.get("no_tc_scaling", False))
+                if mode == "clock" and nodestime == 0 and not bool(spec.get("no_tc_scaling", False))
                 else {}
             ),
             "threads": threads,
@@ -3585,6 +3612,9 @@ class ClusterStore:
         batch_size = _require_positive_int(1 if spec.get("batch_size") is None else spec["batch_size"], "batch_size")
 
         use_nnue = not bool(spec.get("no_nnue", False))
+        nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="SPSA nodestime")
+        if nodestime > 0 and mode != "clock":
+            raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -3595,6 +3625,7 @@ class ClusterStore:
             spec.get("base_opts"), threads, "SPSA base_opts", expected_hash_mb=hash_mb
         )
         reject_nnue_file_in_opts(base_opts, "SPSA base_opts")
+        mt.reject_nodestime_in_opts(base_opts, "SPSA base_opts")
 
         engine_ref = str(spec.get("engine_ref") or spec.get("base_ref") or "").strip()
         if not engine_ref:
@@ -3632,7 +3663,7 @@ class ClusterStore:
         if len(scheduled) < total_pairs:
             scheduled = (scheduled * ((total_pairs // max(1, len(scheduled))) + 1))[:total_pairs]
 
-        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="spsa", rule=rule)
+        follow_up = self._normalize_follow_up_spec(spec.get("follow_up"), parent_kind="spsa", rule=rule, use_nnue=use_nnue)
         job_id = str(spec.get("job_id") or make_job_id("spsa"))
         name = str(spec.get("name") or f"SPSA {rule} {len(params)}p ({engine_ref})")
         priority = int(spec.get("priority", 0))
@@ -3649,12 +3680,13 @@ class ClusterStore:
             "params": params,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
+            **({"nodestime": nodestime} if nodestime > 0 else {}),
             "nodes": nodes,
             "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             **(
                 {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
-                if (mode == "clock" and not bool(spec.get("no_tc_scaling", False)))
+                if (mode == "clock" and nodestime == 0 and not bool(spec.get("no_tc_scaling", False)))
                 else {}
             ),
             "threads": threads,
@@ -3846,6 +3878,7 @@ class ClusterStore:
                 "cand_opts": dict(cfg.get("cand_opts") or {}),
                 "mode": fu.get("mode") or cfg.get("mode") or "clock",
                 "tc": fu.get("tc"),
+                **({"nodestime": int(fu["nodestime"])} if int(fu.get("nodestime") or 0) > 0 else {}),
                 "nodes": fu.get("nodes"),
                 "movetime": fu.get("movetime"),
                 "no_tc_scaling": cfg.get("no_tc_scaling", False),
@@ -3894,6 +3927,7 @@ class ClusterStore:
                 "cand_opts": cand_opts,
                 "mode": fu.get("mode") or "clock",
                 "tc": fu.get("tc"),
+                **({"nodestime": int(fu["nodestime"])} if int(fu.get("nodestime") or 0) > 0 else {}),
                 "nodes": fu.get("nodes"),
                 "movetime": fu.get("movetime"),
                 "no_tc_scaling": cfg.get("no_tc_scaling", False),
@@ -3978,6 +4012,7 @@ class ClusterStore:
             threads = _require_positive_int(1 if p.get("threads") is None else p["threads"], f"participant[{idx}] threads")
             clean_opts = sanitize_and_validate_threads(p.get("opts"), threads, f"participant[{idx}] {label!r}")
             reject_nnue_file_in_opts(clean_opts, f"participant[{idx}] {label!r}")
+            mt.reject_nodestime_in_opts(clean_opts, f"participant[{idx}] {label!r}")
             p_kind, p_commit, p_allowed_sha = normalize_engine_spec(
                 ref=ref,
                 commit=p.get("commit"),
@@ -4004,6 +4039,9 @@ class ClusterStore:
         tc = str(spec.get("tc") or "10+0.1")
         if mode == "clock":
             mt.parse_tc(tc)
+        nodestime = mt.parse_nodestime(spec.get("nodestime"), use_nnue=use_nnue, context="tournament nodestime")
+        if nodestime > 0 and mode != "clock":
+            raise ValueError(f"tournament nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         pairs_per_matchup = _require_positive_int(
             50 if spec.get("pairs_per_matchup") is None else spec["pairs_per_matchup"], "pairs_per_matchup"
         )
@@ -4026,7 +4064,16 @@ class ClusterStore:
             raise RuntimeError("SQLite JSON1 support is required to create win-adjudicated jobs")
         openings_spec = str(spec.get("openings") or "stc")
         openings_path = resolve_openings_file(openings_spec, rule=rule)
-        scheduled, openings_sha256 = load_and_schedule_openings(openings_path, pairs_per_matchup, seed, mode, draw_adj, rule=rule)
+        all_single_thread = all(int(p["threads"]) == 1 for p in participants)
+        scheduled, openings_sha256 = load_and_schedule_openings(
+            openings_path,
+            pairs_per_matchup,
+            seed,
+            mode,
+            draw_adj,
+            rule=rule,
+            deterministic_cap=(mode == "clock" and nodestime > 0 and all_single_thread),
+        )
         pairs_per_matchup = len(scheduled)
 
         matchups: list[dict[str, Any]] = []
@@ -4049,12 +4096,13 @@ class ClusterStore:
             "pairs_per_matchup": pairs_per_matchup,
             "mode": mode,
             "tc": tc if mode == "clock" else None,
+            **({"nodestime": nodestime} if nodestime > 0 else {}),
             "nodes": nodes,
             "movetime": movetime,
             "no_tc_scaling": bool(spec.get("no_tc_scaling", False)),
             **(
                 {"reference_nps": int(mt.REFERENCE_NPS["nnue" if use_nnue else "classical"])}
-                if mode == "clock" and not bool(spec.get("no_tc_scaling", False))
+                if mode == "clock" and nodestime == 0 and not bool(spec.get("no_tc_scaling", False))
                 else {}
             ),
             "hash_mb": hash_mb,
@@ -4462,6 +4510,8 @@ class ClusterStore:
             and cfg.get("reference_nps") is not None
         ):
             req_caps.append("pinned_reference_nps")
+        if int(cfg.get("nodestime") or 0) > 0:
+            req_caps.append("nodestime")
         if job_kind == "spsa":
             req_caps.append("async_spsa")
         if cfg.get("win_adjudication") is not None:
@@ -5387,7 +5437,14 @@ class ClusterStore:
                     reported_win_adj=res.get("win_adjudication"),
                     context=f"task {tidx} win_adjudication",
                 )
-                if (
+                job_nodestime = int(cfg.get("nodestime") or 0)
+                if job_nodestime > 0:
+                    got_nt = res.get("nodestime")
+                    if not is_exact_int(got_nt) or int(got_nt) != job_nodestime:
+                        raise ValueError(
+                            f"task {tidx}: reported nodestime={got_nt!r} != job nodestime={job_nodestime}"
+                        )
+                elif (
                     cfg.get("mode") == "clock"
                     and not cfg.get("no_tc_scaling", False)
                     and cfg.get("reference_nps") is not None
@@ -7962,10 +8019,13 @@ class ClusterWorker:
         try:
             opening = {"id": task["opening_id"], "moves": task["opening_moves"]}
             mode = cfg["mode"]
+            job_nodestime = int(cfg.get("nodestime") or 0)
             job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             watchdog = float(cfg.get("watchdog_s", 60.0))
             if tc_ms is not None:
                 watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+            if job_nodestime > 0:
+                watchdog = max(watchdog, 300.0)
             self._verify_binary_digest(bin_a, sha_a, "pre-play base")
             if bin_b != bin_a or sha_b != sha_a:
                 self._verify_binary_digest(bin_b, sha_b, "pre-play cand")
@@ -7984,6 +8044,7 @@ class ClusterWorker:
                 draw_adj=cfg.get("draw_adjudication"),
                 rule=job_rule,
                 win_adj=cfg.get("win_adjudication"),
+                nodestime=job_nodestime,
             )
             self._verify_binary_digest(bin_a, sha_a, "post-play base")
             if bin_b != bin_a or sha_b != sha_a:
@@ -8044,6 +8105,7 @@ class ClusterWorker:
                 "tc_scale": round(tc_scale, 4),
                 "worker_nps": worker_nps,
                 **({"reference_nps": int(reference_nps)} if reference_nps is not None else {}),
+                **({"nodestime": job_nodestime} if job_nodestime > 0 else {}),
                 "base_sha256": sha_a,
                 "cand_sha256": sha_b,
                 "base_source": src_a,
@@ -8141,10 +8203,13 @@ class ClusterWorker:
                 minus_opts[str(k)] = int(v)
 
             mode = cfg["mode"]
+            job_nodestime = int(cfg.get("nodestime") or 0)
             job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
             watchdog = float(cfg.get("watchdog_s", 60.0))
             if tc_ms is not None:
                 watchdog = max(watchdog, tc_ms[0] / 1000.0 * 1.5 + 30.0)
+            if job_nodestime > 0:
+                watchdog = max(watchdog, 300.0)
 
             self._verify_binary_digest(bin_a, sha_a, "pre-play spsa")
             total_wins = 0
@@ -8177,6 +8242,7 @@ class ClusterWorker:
                     draw_adj=cfg.get("draw_adjudication"),
                     rule=job_rule,
                     win_adj=cfg.get("win_adjudication"),
+                    nodestime=job_nodestime,
                 )
                 g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
                 total_wins += int(pair["cand_wins"])
@@ -8254,6 +8320,7 @@ class ClusterWorker:
                 "tc_scale": round(tc_scale, 4),
                 "worker_nps": worker_nps,
                 **({"reference_nps": int(reference_nps)} if reference_nps is not None else {}),
+                **({"nodestime": job_nodestime} if job_nodestime > 0 else {}),
                 "base_sha256": sha_a,
                 "cand_sha256": sha_a,
                 "base_source": src_a,
@@ -8586,31 +8653,53 @@ class ClusterWorker:
             tc_scale = 1.0
             worker_nps = 0
             eff_reference_nps: int | None = None
+            job_nodestime = int(cfg.get("nodestime") or 0)
             if cfg["mode"] == "clock":
                 base_ms, inc_ms = mt.parse_tc(cfg["tc"])
-                if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
-                    self._verify_binary_digest(probe_bin, probe_sha, "NPS probe")
-                    worker_nps = self._probe_worker_nps(
-                        probe_bin,
-                        probe_sha,
-                        use_nnue,
-                        probe_concurrency,
-                        nnue_path=run_nnue_path,
-                        nnue_sha256=eff_nnue_sha,
-                        nnue_black_path=run_nnue_black_path,
-                        nnue_white_path=run_nnue_white_path,
-                        nnue_black_sha256=eff_nnue_black_sha,
-                        nnue_white_sha256=eff_nnue_white_sha,
-                        rule=job_rule,
-                    )
-                    ref_nps = (
-                        int(cfg["reference_nps"])
-                        if cfg.get("reference_nps") is not None
-                        else int(LEGACY_REFERENCE_NPS["nnue" if use_nnue else "classical"])
-                    )
-                    eff_reference_nps = ref_nps
-                    tc_scale = ref_nps / max(1, worker_nps)
-                tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
+                if job_nodestime > 0:
+                    probed_bins: set[Path] = set()
+                    if is_spsa and spsa_engine_bundle is not None:
+                        eb, _, _, _, _, eopts = spsa_engine_bundle
+                        if not mt.supports_nodestime(eb, eopts, job_nodestime):
+                            raise RuntimeError(
+                                f"engine binary {eb} does not support UCI option nodestime={job_nodestime}"
+                            )
+                        probed_bins.add(eb)
+                    else:
+                        for ba, _, _, _, _, bb, _, _, _, _, oa, ob in resolved_matchups.values():
+                            for b_path, b_opts in ((ba, oa), (bb, ob)):
+                                if b_path not in probed_bins:
+                                    if not mt.supports_nodestime(b_path, b_opts, job_nodestime):
+                                        raise RuntimeError(
+                                            f"engine binary {b_path} does not support UCI option nodestime={job_nodestime}"
+                                        )
+                                    probed_bins.add(b_path)
+                    tc_scale = 1.0
+                    tc_ms = (base_ms, inc_ms)
+                else:
+                    if not self.no_tc_scaling and not cfg.get("no_tc_scaling", False) and probe_bin is not None:
+                        self._verify_binary_digest(probe_bin, probe_sha, "NPS probe")
+                        worker_nps = self._probe_worker_nps(
+                            probe_bin,
+                            probe_sha,
+                            use_nnue,
+                            probe_concurrency,
+                            nnue_path=run_nnue_path,
+                            nnue_sha256=eff_nnue_sha,
+                            nnue_black_path=run_nnue_black_path,
+                            nnue_white_path=run_nnue_white_path,
+                            nnue_black_sha256=eff_nnue_black_sha,
+                            nnue_white_sha256=eff_nnue_white_sha,
+                            rule=job_rule,
+                        )
+                        ref_nps = (
+                            int(cfg["reference_nps"])
+                            if cfg.get("reference_nps") is not None
+                            else int(LEGACY_REFERENCE_NPS["nnue" if use_nnue else "classical"])
+                        )
+                        eff_reference_nps = ref_nps
+                        tc_scale = ref_nps / max(1, worker_nps)
+                    tc_ms = (base_ms * tc_scale, inc_ms * tc_scale)
 
             setup_complete = True
 
@@ -9429,9 +9518,18 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
             "priority_delta": 1,
         }
     win_adj = mt.resolve_win_adjudication(args)
-    sprt_caps = ["pinned_reference_nps"]
+    nodestime = mt.parse_nodestime(getattr(args, "nodestime", 0), use_nnue=not bool(args.no_nnue), context="--nodestime")
+    if nodestime > 0 and args.mode != "clock":
+        raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {args.mode})")
+    sprt_caps = []
+    if nodestime > 0:
+        sprt_caps.append("nodestime")
+    elif args.mode == "clock" and not args.no_tc_scaling:
+        sprt_caps.append("pinned_reference_nps")
     if follow_up is not None:
         sprt_caps.append("pipelines")
+        if "pinned_reference_nps" not in sprt_caps:
+            sprt_caps.append("pinned_reference_nps")
     if win_adj is not None:
         sprt_caps.append("win_adjudication")
     req_draining_policy = getattr(args, "draining_policy", None)
@@ -9466,6 +9564,8 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     cand_opts = sanitize_and_validate_threads(parse_kv_pairs(args.cand_opt), args.threads, "--cand-opt")
     reject_nnue_file_in_opts(base_opts, "--base-opt")
     reject_nnue_file_in_opts(cand_opts, "--cand-opt")
+    mt.reject_nodestime_in_opts(base_opts, "--base-opt")
+    mt.reject_nodestime_in_opts(cand_opts, "--cand-opt")
     draw_adj = mt.resolve_draw_adjudication(args)
     payload = {
         "kind": "sprt",
@@ -9484,6 +9584,7 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "cand_opts": cand_opts,
         "mode": args.mode,
         "tc": args.tc,
+        **({"nodestime": nodestime} if nodestime > 0 else {}),
         "nodes": args.nodes,
         "movetime": args.movetime,
         "no_tc_scaling": args.no_tc_scaling,
@@ -9555,6 +9656,11 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         follow_up = ltc_fu
 
     win_adj = mt.resolve_win_adjudication(args)
+    nodestime = mt.parse_nodestime(getattr(args, "nodestime", 0), use_nnue=not bool(args.no_nnue), context="--nodestime")
+    eff_mode = args.mode or ("clock" if (nodestime > 0 or args.tc) else "movetime")
+    if nodestime > 0 and eff_mode != "clock":
+        raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {eff_mode})")
+    eff_tc = args.tc or (mt.PRESETS["stc"]["tc"] if eff_mode == "clock" else None)
     sched_input = {
         "schedule": getattr(args, "schedule", None),
         "c_mult": getattr(args, "c_mult", None),
@@ -9567,7 +9673,11 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         extra_caps_list.append("spsa_fishtest")
     if follow_up is not None:
         extra_caps_list.append("pipelines")
-    if args.mode == "clock" and not args.no_tc_scaling:
+        if "pinned_reference_nps" not in extra_caps_list:
+            extra_caps_list.append("pinned_reference_nps")
+    if nodestime > 0:
+        extra_caps_list.append("nodestime")
+    elif eff_mode == "clock" and not args.no_tc_scaling and "pinned_reference_nps" not in extra_caps_list:
         extra_caps_list.append("pinned_reference_nps")
     if win_adj is not None:
         extra_caps_list.append("win_adjudication")
@@ -9592,6 +9702,7 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
     )
     base_opts = sanitize_and_validate_threads(parse_kv_pairs(args.base_opt), 1, "--base-opt")
     reject_nnue_file_in_opts(base_opts, "--base-opt")
+    mt.reject_nodestime_in_opts(base_opts, "--base-opt")
     params = _resolve_spsa_cli_params(
         repo_dir,
         rule,
@@ -9600,7 +9711,7 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         params_csv=args.params,
         param_specs=args.param_spec,
         no_nnue=bool(args.no_nnue),
-        mode=str(args.mode or "movetime"),
+        mode=eff_mode,
         base_opts=base_opts,
     )
     draw_adj = mt.resolve_draw_adjudication(args)
@@ -9614,8 +9725,9 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "engine_allowed_sha256": eng_allowed,
         "base_opts": base_opts,
         "params": params,
-        "mode": args.mode,
-        "tc": args.tc,
+        "mode": eff_mode,
+        "tc": eff_tc,
+        **({"nodestime": nodestime} if nodestime > 0 else {}),
         "nodes": args.nodes,
         "movetime": args.movetime,
         "no_tc_scaling": args.no_tc_scaling,
@@ -9708,6 +9820,18 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             spec.pop("nnue_black_sha256", None)
             spec.pop("nnue_white_sha256", None)
 
+        batch_nodestime = mt.parse_nodestime(
+            spec.get("nodestime"),
+            use_nnue=not bool(spec.get("no_nnue", False)),
+            context=f"manifest jobs[{idx}].nodestime",
+        )
+        if batch_nodestime > 0:
+            spec["nodestime"] = batch_nodestime
+            if spec.get("mode") is None:
+                spec["mode"] = "clock"
+        elif kind == "spsa" and spec.get("mode") is None and spec.get("tc"):
+            spec["mode"] = "clock"
+
         if kind == "sprt":
             bk, bc, ba = normalize_engine_spec(
                 ref=str(spec["base_ref"]),
@@ -9793,7 +9917,11 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
         eff_mode = str(spec.get("mode") or ("movetime" if kind == "spsa" else "clock")).strip().lower()
-        if eff_mode == "clock" and not bool(spec.get("no_tc_scaling", False)):
+        if batch_nodestime > 0:
+            if eff_mode != "clock":
+                raise ValueError(f"manifest jobs[{idx}]: nodestime={batch_nodestime} requires mode='clock'")
+            extra_caps.append("nodestime")
+        elif eff_mode == "clock" and not bool(spec.get("no_tc_scaling", False)):
             extra_caps.append("pinned_reference_nps")
         if not bool(spec.get("no_win_adjudication", False)) and spec.get("win_adjudication") is not None:
             mt.normalize_win_adjudication(spec.get("win_adjudication"))
@@ -9831,7 +9959,14 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
     win_adj = mt.resolve_win_adjudication(args)
-    tour_caps = ["pinned_reference_nps"]
+    nodestime = mt.parse_nodestime(getattr(args, "nodestime", 0), use_nnue=not bool(args.no_nnue), context="--nodestime")
+    if nodestime > 0 and args.mode != "clock":
+        raise ValueError(f"--nodestime={nodestime} requires --mode clock (got --mode {args.mode})")
+    tour_caps = []
+    if nodestime > 0:
+        tour_caps.append("nodestime")
+    elif args.mode == "clock" and not args.no_tc_scaling:
+        tour_caps.append("pinned_reference_nps")
     if win_adj is not None:
         tour_caps.append("win_adjudication")
     req_draining_policy = getattr(args, "draining_policy", None)
@@ -9848,6 +9983,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
     for s in args.participant:
         p = parse_participant_spec(s)
         reject_nnue_file_in_opts(p.get("opts"), f"participant {p['label']!r}")
+        mt.reject_nodestime_in_opts(p.get("opts"), f"participant {p['label']!r}")
         p_kind, p_commit, p_allowed = normalize_engine_spec(
             ref=p["ref"],
             commit=p.get("commit"),
@@ -9870,6 +10006,7 @@ def cmd_submit_tournament(args: argparse.Namespace) -> int:
         "pairs_per_matchup": args.pairs_per_matchup,
         "mode": args.mode,
         "tc": args.tc,
+        **({"nodestime": nodestime} if nodestime > 0 else {}),
         "nodes": args.nodes,
         "movetime": args.movetime,
         "no_tc_scaling": args.no_tc_scaling,
@@ -10119,6 +10256,11 @@ def add_common_match_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--rule", choices=mt.SUPPORTED_RULES, default=mt.DEFAULT_RULE, help="Game rule (freestyle, standard, or renju)")
     p.add_argument("--mode", choices=("clock", "movetime", "nodes"), default="clock")
     p.add_argument("--tc", default=None, help="Nominal clock BASE+INC in seconds, e.g. 10+0.1 or 60+0.6")
+    p.add_argument(
+        "--nodestime",
+        default="0",
+        help="Stockfish-style nodes-as-time for --mode clock: N nodes per virtual ms (1..10000), 'auto' (450 NNUE / 1280 classical), or 0 for real wall-clock",
+    )
     p.add_argument("--nodes", type=int, default=None, help="Node budget per move in --mode nodes (default: preset or 10000)")
     p.add_argument("--movetime", type=int, default=None, help="Milliseconds per move in --mode movetime (default: preset or 250)")
     p.add_argument("--no-tc-scaling", action="store_true")
@@ -10262,7 +10404,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_spsa = sub.add_parser("submit-spsa", help="Submit a distributed asynchronous SPSA parameter tuning job")
     add_common_match_args(p_spsa)
-    p_spsa.set_defaults(mode="movetime", movetime=150, hash_mb=16, batch_size=1, openings="stc")
+    p_spsa.set_defaults(mode=None, movetime=150, hash_mb=16, batch_size=1, openings="stc")
     p_spsa.add_argument("--engine-ref", required=True, help="Git ref/commit (or external label with --engine-sha256)")
     p_spsa.add_argument(
         "--engine-sha256",
