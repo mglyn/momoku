@@ -1082,7 +1082,14 @@ svg { stroke-linecap: round; stroke-linejoin: round; }
   display: flex;
   align-items: center;
   gap: 7px;
+  flex: 1;
   min-width: 0;
+  overflow: hidden;
+}
+.notation-title-row .state-tag {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .notation-label {
   font-size: 0.78rem;
