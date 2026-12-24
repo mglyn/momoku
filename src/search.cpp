@@ -1925,6 +1925,9 @@ int Worker::qsearch(NType NT, Position& pos, Stack* ss, Value alpha, Value beta)
 			if (!ttHit)
 				ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), false, BOUND_LOWER, DEPTH_UNSEARCHED,
 							   Square::NONE, ss->staticEval, tt.generation());
+			// Temper unsearched static cutoffs for non-PV scouts while storing the full TT lower bound.
+			if (!PvNode && (!ttHit || !is_valid(ttData.value)) && !is_loss(beta) && !is_win(bestValue))
+				return beta + (bestValue - beta) / 2;
 			return bestValue;
 		}
 
