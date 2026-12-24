@@ -155,10 +155,9 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 			   std::array<int16_t, FeatDWConvDim>* mapConv, ValueSumType& valueSum0);
 
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew);
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew);
 
 int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
 					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
@@ -179,10 +178,9 @@ void preprocessWeights(Weight& w);
 void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::array<int16_t, FeatureDim>* mapSum,
 			   std::array<int16_t, FeatDWConvDim>* mapConv, ValueSumType& valueSum0);
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew);
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew);
 int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
 					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
 					  ValueSumType& valueSumNew);

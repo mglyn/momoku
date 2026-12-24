@@ -1110,10 +1110,9 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 }
 
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew) {
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
 	const __m256i zero = _mm256_setzero_si256();
 	for (int gi = 0; gi < ValueGroupGrid; ++gi)
 		for (int gj = 0; gj < ValueGroupGrid; ++gj)
@@ -1123,21 +1122,19 @@ void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldI
 					_mm256_load_si256(reinterpret_cast<const __m256i*>(valueSumOld.group[gi][gj].data() + off)));
 
 	{
+		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
+		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
+		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
+		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
 		__m256i oldFeats[4], newFeats[4];
 		for (int b = 0; b < 4; ++b) {
 			const int off = b * 16;
 			oldFeats[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(mapSum[centerOldIdx].data() + off));
-			__m256i cur = oldFeats[b];
-			for (int dir = 0; dir < 4; ++dir) {
-				if (centerOldCb[dir] != centerNewCb[dir]) {
-					const int m = dir / 2;
-					const __m256i oldM =
-						_mm256_load_si256(reinterpret_cast<const __m256i*>(w.codebook[m][centerOldCb[dir]] + off));
-					const __m256i newM =
-						_mm256_load_si256(reinterpret_cast<const __m256i*>(w.codebook[m][centerNewCb[dir]] + off));
-					cur = _mm256_add_epi16(_mm256_sub_epi16(cur, oldM), newM);
-				}
-			}
+			const __m256i sum01 = _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(cb0 + off)),
+												   _mm256_load_si256(reinterpret_cast<const __m256i*>(cb1 + off)));
+			const __m256i sum23 = _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(cb2 + off)),
+												   _mm256_load_si256(reinterpret_cast<const __m256i*>(cb3 + off)));
+			const __m256i cur = _mm256_add_epi16(sum01, sum23);
 			_mm256_store_si256(reinterpret_cast<__m256i*>(mapSum[centerNewIdx].data() + off), cur);
 			oldFeats[b] = _mm256_max_epi16(oldFeats[b], zero);
 			newFeats[b] = _mm256_max_epi16(cur, zero);
