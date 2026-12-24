@@ -4051,6 +4051,7 @@ int main(int argc, char** argv) {
 			run_test("nnue_dual_slot_and_rule_mask", [&] { test_nnue_dual_slot_and_rule_mask(argv[1]); });
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
 			run_test("rfp_skips_opponent_t4h3_nnue", [&] { test_rfp_skips_opponent_t4h3(harness); });
+			run_test("qsearch_nonpv_standpat_softening_nnue", [&] { test_qsearch_nonpv_standpat_softening(harness); });
 			run_test("wide_fallback_single_move_policy_consistency", test_wide_fallback_single_move_policy_consistency);
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
