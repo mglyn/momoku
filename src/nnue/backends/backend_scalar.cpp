@@ -414,12 +414,11 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 	scalar::accumInit(w, indexTable, mapSum, mapConv, valueSum0);
 }
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew) {
-	scalar::accumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changes,
-							  changeCount, mapSum, deltaConv, valueSumOld, valueSumNew);
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	scalar::accumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount,
+							  mapSum, deltaConv, valueSumOld, valueSumNew);
 }
 int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
 					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
