@@ -178,15 +178,13 @@ struct DualState {
 		const int centerInnerIdx = nnue::BoardDim * y + x;
 		const int centerOldIdx = verInnerRef[inBase + centerInnerIdx];
 		const int centerNewIdx = newMapIdx++;
-		uint16_t centerOldCb[4], centerNewCb[4];
+		uint16_t centerNewCb[4];
 		indexTable[centerNewIdx] = indexTable[centerOldIdx];
 		for (int dir = 0; dir < 4; ++dir) {
 			const uint32_t oldShape = indexTable[centerOldIdx][dir];
 			const uint32_t newShape = oldShape + dPower3 * nnue::Power3[5];
 			indexTable[centerNewIdx][dir] = newShape;
-			const int m = dir / 2;
-			centerOldCb[dir] = wRef.mapping_index[m][oldShape];
-			centerNewCb[dir] = wRef.mapping_index[m][newShape];
+			centerNewCb[dir] = wRef.mapping_index[dir / 2][newShape];
 		}
 		verInnerRef[inBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
 
@@ -218,10 +216,10 @@ struct DualState {
 			}
 		}
 
-		ref::accumApplyChanges(wRef, x, y, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changes, changeCount,
-							   mapSumRef, deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
-		act::accumApplyChanges(wAct, x, y, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changes, changeCount,
-							   mapSumAct, deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
+		ref::accumApplyChanges(wRef, x, y, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount, mapSumRef,
+							   deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
+		act::accumApplyChanges(wAct, x, y, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount, mapSumAct,
+							   deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
 
 		const int newOuterRef =
 			ref::accumCommitGroups(centerInnerIdx, outerCnt[ver], verOuterRef + outBasePrev, verOuterRef + outBase,

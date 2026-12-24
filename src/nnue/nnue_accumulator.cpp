@@ -112,20 +112,21 @@ void Accumulator::move(const Weight& w, int pieceColor, int x, int y) {
 	int newMapIdx = changeNum.inner;
 
 	// Update center cell (x, y) once across all 4 directions.
+	// Placing a stone replaces all four directional shapes at (x, y), so the new
+	// feature sum is built directly from the four replacement codebook rows
+	// without looking up or subtracting the old center codebook rows.
 	const int centerInnerIdx = boardSize * y + x;
 	const int centerOldIdx = versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx];
 	const int centerNewIdx = newMapIdx++;
-	uint16_t centerOldCb[4];
-	uint16_t centerNewCb[4];
+	uint32_t centerNewShapes[4];
 	indexTable[centerNewIdx] = indexTable[centerOldIdx];
 	for (int dir = 0; dir < 4; dir++) {
 		const uint32_t oldShape = indexTable[centerOldIdx][dir];
 		const uint32_t newShape = oldShape + dPower3 * Power3[5];
 		assert(newShape < ShapeNum);
 		indexTable[centerNewIdx][dir] = newShape;
-		const int mappingIdx = dir / 2;
-		centerOldCb[dir] = w.mapping_index[mappingIdx][oldShape];
-		centerNewCb[dir] = w.mapping_index[mappingIdx][newShape];
+		centerNewShapes[dir] = newShape;
+		prefetchLine(&w.mapping_index[dir / 2][newShape]);
 	}
 	versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx] = centerNewIdx;
 
@@ -168,6 +169,9 @@ void Accumulator::move(const Weight& w, int pieceColor, int x, int y) {
 			c.newMapIdx = static_cast<int16_t>(newMapIdx++);
 		}
 	}
+	uint16_t centerNewCb[4];
+	for (int dir = 0; dir < 4; dir++)
+		centerNewCb[dir] = w.mapping_index[dir / 2][centerNewShapes[dir]];
 	for (int i = 0; i < changeCount; i++) {
 		OnePointChange& c = changeTable[i];
 		c.oldCodebookIdx = w.mapping_index[c.mappingIdx][rayShapes[i].oldShape];
@@ -177,8 +181,8 @@ void Accumulator::move(const Weight& w, int pieceColor, int x, int y) {
 	auto& valueSumOld = valueSumTable[currentVersion];
 	auto& valueSumNew = valueSumTable[currentVersion + 1];
 
-	backend::accumApplyChanges(w, x, y, centerOldIdx, centerNewIdx, centerOldCb, centerNewCb, changeTable, changeCount,
-							   mapSum, deltaConv, valueSumOld, valueSumNew);
+	backend::accumApplyChanges(w, x, y, centerOldIdx, centerNewIdx, centerNewCb, changeTable, changeCount, mapSum,
+							   deltaConv, valueSumOld, valueSumNew);
 
 	const int newMapConvIdx =
 		backend::accumCommitGroups(centerInnerIdx, changeNum.outer, versionOuterIndexTable + outerVersionIdxBasePrev,

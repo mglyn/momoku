@@ -215,27 +215,23 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 }
 
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew) {
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
 	valueSumNew = valueSumOld;
 
-	// Center cell merged across all 4 directions.
+	// Center cell built directly from all 4 replacement codebook rows.
 	{
 		int16_t oldFeats[FeatureDim];
 		int16_t newFeats[FeatureDim];
 		const int16_t* oldSrc = mapSum[centerOldIdx].data();
 		int16_t* newDst = mapSum[centerNewIdx].data();
+		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
+		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
+		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
+		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
 		for (int c = 0; c < FeatureDim; ++c) {
-			int16_t cur = oldSrc[c];
-			for (int dir = 0; dir < 4; ++dir) {
-				if (centerOldCb[dir] != centerNewCb[dir]) {
-					const int m = dir / 2;
-					cur = wrapAdd16(wrapSub16(cur, w.codebook[m][centerOldCb[dir]][c]),
-									w.codebook[m][centerNewCb[dir]][c]);
-				}
-			}
+			const int16_t cur = wrapAdd16(wrapAdd16(cb0[c], cb1[c]), wrapAdd16(cb2[c], cb3[c]));
 			newDst[c] = cur;
 			oldFeats[c] = oldSrc[c] > 0 ? oldSrc[c] : int16_t(0);
 			newFeats[c] = cur > 0 ? cur : int16_t(0);

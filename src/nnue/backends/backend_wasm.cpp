@@ -592,10 +592,9 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 }
 
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew) {
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
 	const v128_t zero = wasm_i32x4_splat(0);
 	std::memcpy(&valueSumNew, &valueSumOld, sizeof(ValueSumType));
 
@@ -603,17 +602,16 @@ void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldI
 		v128_t oldS[4], newS[4];
 		const int16_t* oldRow = mapSum[centerOldIdx].data();
 		int16_t* newRow = mapSum[centerNewIdx].data();
+		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
+		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
+		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
+		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
 		for (int b = 0; b < 4; ++b) {
 			const int off = b * 8;
 			const v128_t oldV = wasm_v128_load(oldRow + off);
-			v128_t cur = oldV;
-			for (int dir = 0; dir < 4; ++dir) {
-				if (centerOldCb[dir] != centerNewCb[dir]) {
-					const int m = dir / 2;
-					cur = wasm_i16x8_add(wasm_i16x8_sub(cur, wasm_v128_load(w.codebook[m][centerOldCb[dir]] + off)),
-										 wasm_v128_load(w.codebook[m][centerNewCb[dir]] + off));
-				}
-			}
+			const v128_t sum01 = wasm_i16x8_add(wasm_v128_load(cb0 + off), wasm_v128_load(cb1 + off));
+			const v128_t sum23 = wasm_i16x8_add(wasm_v128_load(cb2 + off), wasm_v128_load(cb3 + off));
+			const v128_t cur = wasm_i16x8_add(sum01, sum23);
 			wasm_v128_store(newRow + off, cur);
 			oldS[b] = wasm_i16x8_shl(wasm_i16x8_max(oldV, zero), 2);
 			newS[b] = wasm_i16x8_shl(wasm_i16x8_max(cur, zero), 2);
@@ -622,14 +620,9 @@ void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldI
 		for (int b = 4; b < 8; ++b) {
 			const int off = b * 8;
 			const v128_t oldV = wasm_v128_load(oldRow + off);
-			v128_t cur = oldV;
-			for (int dir = 0; dir < 4; ++dir) {
-				if (centerOldCb[dir] != centerNewCb[dir]) {
-					const int m = dir / 2;
-					cur = wasm_i16x8_add(wasm_i16x8_sub(cur, wasm_v128_load(w.codebook[m][centerOldCb[dir]] + off)),
-										 wasm_v128_load(w.codebook[m][centerNewCb[dir]] + off));
-				}
-			}
+			const v128_t sum01 = wasm_i16x8_add(wasm_v128_load(cb0 + off), wasm_v128_load(cb1 + off));
+			const v128_t sum23 = wasm_i16x8_add(wasm_v128_load(cb2 + off), wasm_v128_load(cb3 + off));
+			const v128_t cur = wasm_i16x8_add(sum01, sum23);
 			wasm_v128_store(newRow + off, cur);
 			const v128_t diff = wasm_i16x8_sub(wasm_i16x8_max(cur, zero), wasm_i16x8_max(oldV, zero));
 			const int off0 = (2 * b + 0) * 4;

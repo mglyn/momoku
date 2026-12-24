@@ -772,10 +772,9 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 }
 
 void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerOldCb[4], const uint16_t centerNewCb[4], const OnePointChange* changes,
-					   int changeCount, std::array<int16_t, FeatureDim>* mapSum,
-					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
-					   ValueSumType& valueSumNew) {
+					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
+					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
 	const int16x8_t zero = vdupq_n_s16(0);
 	for (int gi = 0; gi < ValueGroupGrid; ++gi)
 		for (int gj = 0; gj < ValueGroupGrid; ++gj)
@@ -783,18 +782,17 @@ void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldI
 				vst1q_s32(valueSumNew.group[gi][gj].data() + off, vld1q_s32(valueSumOld.group[gi][gj].data() + off));
 
 	{
+		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
+		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
+		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
+		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
 		int16x8_t oldFeats[8], newFeats[8];
 		for (int b = 0; b < 8; ++b) {
 			const int off = b * 8;
 			oldFeats[b] = vld1q_s16(mapSum[centerOldIdx].data() + off);
-			int16x8_t cur = oldFeats[b];
-			for (int dir = 0; dir < 4; ++dir) {
-				if (centerOldCb[dir] != centerNewCb[dir]) {
-					const int m = dir / 2;
-					cur = vaddq_s16(vsubq_s16(cur, vld1q_s16(w.codebook[m][centerOldCb[dir]] + off)),
-									vld1q_s16(w.codebook[m][centerNewCb[dir]] + off));
-				}
-			}
+			const int16x8_t sum01 = vaddq_s16(vld1q_s16(cb0 + off), vld1q_s16(cb1 + off));
+			const int16x8_t sum23 = vaddq_s16(vld1q_s16(cb2 + off), vld1q_s16(cb3 + off));
+			const int16x8_t cur = vaddq_s16(sum01, sum23);
 			vst1q_s16(mapSum[centerNewIdx].data() + off, cur);
 			oldFeats[b] = vmaxq_s16(oldFeats[b], zero);
 			newFeats[b] = vmaxq_s16(cur, zero);
