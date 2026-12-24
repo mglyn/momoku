@@ -37,8 +37,10 @@ class EngineTestAccess {
 		return Engine::search_time_budget(turnLimit);
 	}
 
-	static Value qsearch(Engine& engine, const std::vector<Square>& moves, Value alpha, Value beta) {
-		engine.search_clear();
+	static Value qsearch(Engine& engine, const std::vector<Square>& moves, Value alpha, Value beta, NType nodeType = PV,
+						 bool clearSearch = true) {
+		if (clearSearch)
+			engine.search_clear();
 
 		Value result = VALUE_NONE;
 		engine.threads.run_on_thread(0, [&] {
@@ -61,7 +63,7 @@ class EngineTestAccess {
 			worker->params = SearchParams{};
 			engine.threads.stop = false;
 			engine.threads.abortedSearch = false;
-			result = worker->qsearch(PV, position, ss, alpha, beta);
+			result = worker->qsearch(nodeType, position, ss, alpha, beta);
 			testData[qn] = worker->qnodes;
 		});
 		engine.threads.wait_on_thread(0);
@@ -187,6 +189,10 @@ class EngineTestAccess {
 		(void)data;
 		(void)writer;
 		return hit;
+	}
+
+	static std::pair<bool, TTData> probe_tt_readonly(Engine& engine, Key key) {
+		return engine.tt.probe_readonly(key);
 	}
 
 	static void write_tt(Engine& engine, Key key, Value value, Bound bound, int depth, Square move) {
@@ -1064,6 +1070,61 @@ void test_qsearch_terminal_and_forcing_paths(SearchHarness& harness) {
 	const Value defenseValue = harness.qsearch(singleDefense, -VALUE_INFINITE, VALUE_INFINITE);
 	check(is_valid(defenseValue), "qsearch single-T5 defense returned an invalid score");
 	check(testData[qn] >= 2, "qsearch did not search the required single-T5 defense");
+}
+
+void test_qsearch_nonpv_standpat_softening(SearchHarness& harness) {
+	// Scattered 6-stone position with no fours or open threes (guaranteed static stand-pat).
+	const std::vector<Square> quietPos{
+		Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 6), Square(6, 8), Square(8, 6),
+	};
+	Position pos(RULE_BOARD_SIZE);
+	play(pos, quietPos);
+	const Key key = pos.key();
+	Engine& engine = harness.raw_engine();
+
+	// Baseline PV stand-pat captures the exact un-tempered static evaluation
+	// (alpha/beta stay strictly inside mate-distance bounds at ply 0).
+	const Value rawEval = EngineTestAccess::qsearch(engine, quietPos, -10001, -10000, PV, true);
+	check(testData[qn] == 1, "baseline PV stand-pat unexpectedly searched a child node");
+	check(is_valid(rawEval) && !is_win(rawEval) && !is_loss(rawEval),
+		  "quiet midgame stand-pat fixture did not produce a finite non-mate eval");
+
+	const Value beta = rawEval - 200;
+	check(!is_loss(beta), "test beta unexpectedly fell into loss mate range");
+	const Value expectedSoftened = beta + (rawEval - beta) / 2;
+
+	// 1. Cold TT NonPV stand-pat softens the returned score while storing the full lower bound in TT.
+	const Value coldNonPv = EngineTestAccess::qsearch(engine, quietPos, beta - 1, beta, NonPV, true);
+	check(testData[qn] == 1, "cold-TT NonPV stand-pat unexpectedly searched a child node");
+	check(coldNonPv == expectedSoftened && coldNonPv >= beta && coldNonPv < rawEval,
+		  "cold-TT NonPV stand-pat did not soften return value to beta + (bestValue - beta) / 2");
+	const auto [ttHit, ttData] = EngineTestAccess::probe_tt_readonly(engine, key);
+	check(ttHit && ttData.bound == BOUND_LOWER && ttData.depth == static_cast<SearchDepth>(DEPTH_UNSEARCHED) &&
+			  ttData.value == rawEval,
+		  "cold-TT NonPV stand-pat did not preserve full un-tempered lower bound in TT");
+
+	// 2. Subsequent NonPV probe with a valid cached TT score must NOT re-soften.
+	const Value warmValidNonPv = EngineTestAccess::qsearch(engine, quietPos, beta - 1, beta, NonPV, false);
+	check(warmValidNonPv == rawEval, "warm-TT NonPV stand-pat with valid TT score must return full value");
+
+	// 3. Cold TT PV stand-pat must return the full un-tempered static evaluation.
+	const Value coldPv = EngineTestAccess::qsearch(engine, quietPos, beta - 1, beta, PV, true);
+	check(coldPv == rawEval, "PV qsearch stand-pat must not soften return value");
+
+	// 4. Cold TT NonPV with beta in loss mate range must bypass softening.
+	const Value lossBeta = mated_in(10);
+	check(is_loss(lossBeta), "mated_in(10) must satisfy is_loss");
+	const Value lossGuardNonPv = EngineTestAccess::qsearch(engine, quietPos, lossBeta - 1, lossBeta, NonPV, true);
+	check(lossGuardNonPv == rawEval, "NonPV stand-pat must skip softening when is_loss(beta)");
+
+	// 5. Warm TT hit without a valid ttData.value still softens NonPV stand-pat.
+	engine.search_clear();
+	EngineTestAccess::write_tt(engine, key, VALUE_NONE, BOUND_NONE, DEPTH_UNSEARCHED, Square::NONE);
+	const auto [seededHit, seededData] = EngineTestAccess::probe_tt_readonly(engine, key);
+	check(seededHit && !is_valid(seededData.value), "seeded TT entry did not register as hit with VALUE_NONE");
+	const Value warmInvalidValNonPv = EngineTestAccess::qsearch(engine, quietPos, beta - 1, beta, NonPV, false);
+	check(warmInvalidValNonPv == expectedSoftened,
+		  "warm-TT NonPV stand-pat with VALUE_NONE TT score must still soften");
 }
 
 void test_qsearch_respects_time_limit(SearchHarness& harness) {
@@ -3945,6 +4006,7 @@ int main(int argc, char** argv) {
 		run_test("search_warm_tt_repeat", [&] { test_warm_tt_search_repeat(harness); });
 		run_test("search_full_board_terminal_result", [&] { test_full_board_terminal_result(harness); });
 		run_test("qsearch_terminal_and_forcing_paths", [&] { test_qsearch_terminal_and_forcing_paths(harness); });
+		run_test("qsearch_nonpv_standpat_softening", [&] { test_qsearch_nonpv_standpat_softening(harness); });
 		run_test("qsearch_respects_time_limit", [&] { test_qsearch_respects_time_limit(harness); });
 		run_test("qsearch_four_counterthreats", [&] { test_qsearch_four_counterthreats(harness); });
 		run_test("razoring_skips_opponent_t4h3", [&] { test_razoring_skips_opponent_t4h3(harness); });
