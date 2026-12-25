@@ -1608,6 +1608,40 @@ void test_search_params_metadata_and_rule_isolation() {
 			check(!repTt.probe_readonly(ks[4]).first,
 				  "Current-gen UNSEARCHED entry must be evicted before 1-gen-old QS");
 		}
+		// Sub-ply same-key save protection: 0.25 half-ply shallower non-PV must preserve deeper entry & refresh move;
+		// equal-depth non-PV and PV within 1.0 half-ply slack may update.
+		{
+			TranspositionTable protTt;
+			protTt.resize(1ULL << 16);
+			constexpr Key pk = 0x55AA123456789ABCULL;
+			{
+				auto [h, td, w] = protTt.probe(pk);
+				(void)h;
+				(void)td;
+				w.write(pk, 120, false, BOUND_LOWER, 8.0f, Square(7, 7), 15, protTt.generation());
+			}
+			{
+				auto [h, td, w] = protTt.probe(pk);
+				check(h && td.depth == 8.0f, "initial 8.0f entry must hit");
+				w.write(pk, 50, false, BOUND_UPPER, 7.75f, Square(7, 8), 5, protTt.generation());
+			}
+			{
+				auto [h, td] = protTt.probe_readonly(pk);
+				check(h && td.depth == 8.0f && td.value == 120 && td.bound == BOUND_LOWER && td.move == Square(7, 8),
+					  "0.25 half-ply shallower non-PV write must preserve deeper entry while refreshing move");
+			}
+			{
+				auto [h, td, w] = protTt.probe(pk);
+				(void)h;
+				(void)td;
+				w.write(pk, 130, true, BOUND_LOWER, 7.0f, Square(8, 8), 20, protTt.generation());
+			}
+			{
+				auto [h, td] = protTt.probe_readonly(pk);
+				check(h && td.depth == 7.0f && td.value == 130 && td.is_pv && td.move == Square(8, 8),
+					  "PV write within 1.0 half-ply slack must update same-key entry");
+			}
+		}
 	}
 
 	// Useless-defend, LMR re-search, singular double-ext, and history high-fail margin hooks.

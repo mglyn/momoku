@@ -176,9 +176,11 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth
 	const uint32_t newKey = uint32_t(key);
 	const bool sameKey = previous.occupied() && previous.key() == newKey;
 
-	// Keep a substantially deeper non-exact entry for the same position,
-	// updating only its move if a new non-empty move was discovered.
-	if (bound != BOUND_EXACT && sameKey && depth + 2.0f < previous.depth()) {
+	// With lossless 0.25 half-ply (1/8 full ply) TT depth, protect strictly deeper same-key
+	// non-exact entries from being clobbered by shallower LMR non-PV searches, while giving
+	// fresh PV entries a 1.0 half-ply (0.5 full ply) slack and always refreshing an available move.
+	const SearchDepth overwriteSlack = pv ? 1.0f : 0.0f;
+	if (bound != BOUND_EXACT && sameKey && depth + overwriteSlack < previous.depth()) {
 		if (move != Square::NONE && move != previous.move()) {
 			assert(move._sq >= 0 && move._sq <= TT_MOVE_MASK);
 			TTEntrySnapshot updated = previous;
