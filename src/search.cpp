@@ -1788,6 +1788,20 @@ moves_loop:
 		// Update counter move history keyed by opponent's last move
 		if (Square lastMove = st.move; lastMove != Square::NONE)
 			counterMoveHistory[op][lastMove.moveIndex()] = std::make_pair(bestMove, pos.type(us, bestMove));
+	} else if (!rootNode && ss->ply >= 1 && excludedMove == Square::NONE && depth >= 4.0f && st.move != Square::NONE &&
+			   pos.cntMove() >= 1) {
+		// All-node fail-low bonus: reward the opponent move that caused every reply to fail low.
+		Square lastMove = st.move;
+		const FType parentFT = (ss - 1)->moveFT[op];
+		const bool parentWasThreat = pos.isThreatType(op, parentFT);
+		const bool parentForcedT5 = pos.prevst().cntT[T5][us] > 0;
+		if (parentWasThreat || !parentForcedT5) {
+			const int parentBonus = statBonus(depth, params) / 2;
+			const int bucket = parentWasThreat ? HIST_THREAT : HIST_QUIET;
+			mainHistory[op][lastMove][bucket] << parentBonus;
+			if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+				cont1History[op][pos.prevst().move.moveIndex()][lastMove.moveIndex()] << parentBonus;
+		}
 	}
 
 	// If no good move is found and the previous position was ttPv, then the previous
