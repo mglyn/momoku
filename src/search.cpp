@@ -1340,7 +1340,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		if (!PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) &&
 			!ss->ttPv && !contB4 && depth < static_cast<float>(params.futilityMaxDepth) && !is_loss(beta) &&
 			!is_win(eval) && eval - futMargin >= beta) {
-			return (eval + beta) / 2;
+			return beta + (eval - futMargin - beta) / 2;
 		}
 	}
 
