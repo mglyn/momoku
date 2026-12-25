@@ -1380,13 +1380,19 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores) {
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge,
+					float* outGaugeOffset) {
 	alignas(64) int8_t layer0[FeatureDim];
 	sumValueGroupsCrelu8(layer0, valueSum);
 
 	alignas(64) int8_t layer1[PolicyDim * 2];
 	linearI8Crelu64<FeatureDim, 7, false>(layer1, layer0, bucket.policy_pwconv_layer_l1.weight,
 										  bucket.policy_pwconv_layer_l1.bias);
+
+	if (gauge && outGaugeOffset) {
+		*outGaugeOffset = evalPolicyGaugePermuted(
+			*gauge, layer0, layer1, [](int i) noexcept { return (((i >> 2) & 3) << 4) + ((i >> 4) << 2) + (i & 3); });
+	}
 
 	constexpr int NumChunks = (PolicyDim * 2) / 4; // 16
 	constexpr int Tile0Out = 256;

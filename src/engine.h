@@ -120,6 +120,7 @@ class Engine {
 	bool load_nnue_side(Piece side, const std::filesystem::path& path, std::string& error);
 	bool load_nnue_pair(const std::filesystem::path& blackPath, const std::filesystem::path& whitePath,
 						std::string& error);
+	bool load_nnue_policy_gauge(const std::filesystem::path& path, std::string& error);
 	void set_nnue_huge_pages(Nnue::HugePageMode mode);
 
 	bool load_database(const std::filesystem::path& path, std::string& error);

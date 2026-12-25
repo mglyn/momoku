@@ -1312,13 +1312,22 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores) {
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge,
+					float* outGaugeOffset) {
 	alignas(32) int8_t layer0[FeatureDim];
 	sumValueGroupsCrelu8(layer0, valueSum);
 
 	alignas(32) int8_t layer1[PolicyDim * 2];
 	linearI8Crelu64<FeatureDim, 7, false>(layer1, layer0, bucket.policy_pwconv_layer_l1.weight,
 										  bucket.policy_pwconv_layer_l1.bias);
+
+	if (gauge && outGaugeOffset) {
+		*outGaugeOffset = evalPolicyGaugePermuted(*gauge, layer0, layer1, [](int i) noexcept {
+			const int blk = i & ~31;
+			const int s = i & 31;
+			return blk + (((s >> 2) & 1) << 4) + ((s >> 3) << 2) + (s & 3);
+		});
+	}
 
 	// Fused tile-major L2 hyper-layer: 8 contiguous 64-output tiles packed directly to int16 pwconvW,
 	// plus 16-output tail tile directly into bLo/bHi (zero 2.1 KB layer2i32 stack buffer).
