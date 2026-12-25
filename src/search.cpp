@@ -1370,6 +1370,8 @@ moves_loop:
 	// (plus lazy expansion on losing-defense fallback), while keeping compact SQUARE2_LINE3
 	// on routine interior nodes to avoid MovePicker/NNUE policy O(N) overhead.
 	const bool wideRange = rootNode || (PvNode && depth >= 10.0f);
+	const bool ttThreat = ttHit && ttData.depth >= 2.0f && ttData.move.is_ok() && pos[ttData.move] == Empty &&
+						  pos.isThreatType(us, pos.type(us, ttData.move));
 	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
 				  &cont2History, wideRange);
 
@@ -1589,9 +1591,12 @@ moves_loop:
 										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
 																		   mainHistory[us][move][HIST_QUIET], depth)
 										   : 0.0f;
+			// Stockfish ttCapture analog: when a searched TT move (depth >= 2 half-plies) is a tactical
+			// threat, reduce subsequent non-threat alternatives by an extra 0.25 full ply (0.5 half-ply).
+			const float ttThreatDeltaPly = (applyPolicyLmr && ttThreat && !givesThreat) ? 0.25f : 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
+									  cutNode, improving || opT, givesThreat, params, histDeltaPly + ttThreatDeltaPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
