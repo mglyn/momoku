@@ -746,13 +746,29 @@ class UciEngine:
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()
 
+    def _reap_returncode(self, timeout: float = 1.0) -> int | None:
+        rc = self.proc.poll()
+        if rc is None:
+            try:
+                rc = self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                rc = self.proc.poll()
+        return rc
+
     def send(self, command: str) -> None:
         validate_uci_line(command)
-        if self.proc.poll() is not None:
-            raise RuntimeError(f"engine exited unexpectedly ({self.proc.returncode}): {self._stderr_lines[-5:]}")
+        rc = self.proc.poll()
+        if rc is not None:
+            raise RuntimeError(f"engine exited unexpectedly ({rc}): {self._stderr_lines[-5:]}")
         assert self.proc.stdin is not None
-        self.proc.stdin.write(command + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(command + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            rc = self._reap_returncode(timeout=1.0)
+            if rc is not None:
+                raise RuntimeError(f"engine exited unexpectedly ({rc}): {self._stderr_lines[-5:]}") from exc
+            raise
 
     def wait(self, prefix: str, allow_info_string: bool = False) -> list[str]:
         collected: list[str] = []
@@ -766,7 +782,8 @@ class UciEngine:
             except queue.Empty as exc:
                 raise TimeoutError(f"engine watchdog expired ({self.timeout}s) waiting for '{prefix}'") from exc
             if line is None:
-                raise RuntimeError(f"engine terminated with code {self.proc.poll()}: {self._stderr_lines[-5:]}")
+                rc = self._reap_returncode(timeout=1.0)
+                raise RuntimeError(f"engine terminated with code {rc}: {self._stderr_lines[-5:]}")
             if line.startswith("info string ") and not allow_info_string:
                 # Non-diagnostic errors are reported as info string
                 if not line.startswith("info string nnue_isa "):

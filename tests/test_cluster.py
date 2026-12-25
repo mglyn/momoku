@@ -7011,6 +7011,98 @@ const runCase = async (job, moves) => {
         self.assertEqual(det_sprt["status"], "INVALID")
         self.assertIn("game 1 already forfeited", det_sprt["fault_reason"] or "")
 
+        # 4. _is_shutdown_engine_abort discrimination: covers wait()/send() + Windows CTRL-C, rejects crashes/None/exit(1).
+        for clean_msg in (
+            "engine terminated with code -15: []",
+            "engine terminated with code -2: []",
+            "engine terminated with code 143: []",
+            "engine terminated with code 130: []",
+            "engine terminated with code -1073741510: []",
+            "engine terminated with code 3221225786: []",
+            "engine exited unexpectedly (-15): []",
+            "engine exited unexpectedly (-2): []",
+            "engine exited unexpectedly (143): []",
+            "engine exited unexpectedly (3221225786): []",
+        ):
+            self.assertTrue(mc._is_shutdown_engine_abort(RuntimeError(clean_msg)), clean_msg)
+        for non_clean_msg in (
+            "engine terminated with code None: []",
+            "engine terminated with code 1: []",
+            "engine terminated with code -11: ['segfault']",
+            "engine terminated with code -9: []",
+            "engine terminated with code -6: []",
+            "engine terminated with code 3221225477: []",
+            "engine exited unexpectedly (-11): []",
+            "engine exited unexpectedly (None): []",
+            "engine exited unexpectedly (1): []",
+            "pair game 1 already forfeited ({'side': 'black'}) before game 2 aborted (RuntimeError)",
+        ):
+            self.assertFalse(mc._is_shutdown_engine_abort(RuntimeError(non_clean_msg)), non_clean_msg)
+
+        # 5. Cgroup simultaneous SIGTERM race: child dies with -15 BEFORE _stop_event is set, then _stop_event
+        #    fires within the grace window -> task released cleanly (NOT INVALID).
+        race_jid = self.store.create_sprt_job(
+            {
+                "name": "sigterm-cgroup-race",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 500,
+                "max_pairs": 4,
+                "openings": str(stc_book),
+            }
+        )["job_id"]
+        w_race = make_worker("w-sigterm-race")
+        w_race._shutdown_abort_grace_s = 0.5
+
+        def simulate_cgroup_race(**kwargs: Any) -> dict[str, Any]:
+            # Schedule _stop_event 50ms AFTER the child engine raises SIGTERM (simulating KillMode=control-group).
+            threading.Timer(0.05, w_race._stop_event.set).start()
+            raise RuntimeError("engine exited unexpectedly (-15): []")
+
+        mt.play_opening_pair = simulate_cgroup_race  # type: ignore[assignment]
+        try:
+            w_race.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        det_race = mc.http_json(self.url, f"/api/jobs/{race_jid}")
+        self.assertNotEqual(det_race["status"], "INVALID")
+        self.assertIsNone(det_race["fault_reason"])
+        self.store.cancel_job(race_jid)
+
+        # 6. Unprompted external SIGTERM while worker is NOT stopping STILL faults & invalidates after grace expires!
+        unprompted_jid = self.store.create_sprt_job(
+            {
+                "name": "sigterm-unprompted-kill",
+                "preset": "stc",
+                "base_ref": COMMIT_A,
+                "cand_ref": COMMIT_B,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 500,
+                "max_pairs": 4,
+                "openings": str(stc_book),
+            }
+        )["job_id"]
+        w_unprompted = make_worker("w-sigterm-unprompted")
+        w_unprompted._shutdown_abort_grace_s = 0.05
+
+        def simulate_unprompted_sigterm(**kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("engine terminated with code -15: []")
+
+        mt.play_opening_pair = simulate_unprompted_sigterm  # type: ignore[assignment]
+        try:
+            w_unprompted.run()
+        finally:
+            mt.play_opening_pair = orig_play  # type: ignore[assignment]
+
+        det_unprompted = mc.http_json(self.url, f"/api/jobs/{unprompted_jid}")
+        self.assertEqual(det_unprompted["status"], "INVALID")
+        self.assertIn("code -15", det_unprompted["fault_reason"] or "")
+
     def test_pause_resume_and_auto_waiting_cpu_lifecycle(self) -> None:
         """Auto-pause (waiting_cpu) with 0/incompatible CPUs, manual pause/resume, active_seconds freeze, and in-flight finish."""
         book = write_tiny_openings(self.tmp_path / "elastic_pause.json", 16)

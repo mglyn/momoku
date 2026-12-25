@@ -1193,11 +1193,14 @@ def normalize_spsa_schedule(
     return schedule, c_mult, r_end, lr
 
 
-_SHUTDOWN_ENGINE_ABORT_RE = re.compile(r"^engine terminated with code (?:-15|-2|143|130):")
+_SHUTDOWN_ABORT_CODES = r"(?:-15|-2|143|130|-1073741510|3221225786)"
+_SHUTDOWN_ENGINE_ABORT_RE = re.compile(
+    rf"^(?:engine terminated with code {_SHUTDOWN_ABORT_CODES}|engine exited unexpectedly \({_SHUTDOWN_ABORT_CODES}\)):"
+)
 
 
 def _is_shutdown_engine_abort(exc: BaseException) -> bool:
-    """Return True ONLY for clean child-engine SIGTERM/SIGINT aborts (never real crashes/illegal moves/forfeits)."""
+    """Return True ONLY for clean child-engine SIGTERM/SIGINT/CTRL-C aborts (never real crashes/illegal moves/forfeits)."""
     return isinstance(exc, RuntimeError) and bool(_SHUTDOWN_ENGINE_ABORT_RE.match(str(exc).strip()))
 
 
@@ -7776,6 +7779,7 @@ class ClusterWorker:
         self._nps_cache: dict[tuple[str, str, str, int], int] = {}
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._shutdown_abort_grace_s = 1.0
         self._cancel_jobs: set[str] = set()
         self._paused_jobs: set[str] = set()
         self._job_skip_until: dict[str, float] = {}
@@ -8252,6 +8256,24 @@ class ClusterWorker:
         while not self._stop_event.wait(DEFAULT_HEARTBEAT_S):
             self._send_heartbeat()
 
+    def _should_drop_shutdown_abort(self, jid: str, exc: BaseException) -> bool:
+        """Drop a clean SIGTERM/SIGINT/CTRL-C engine abort ONLY if worker shutdown or job cancel is active.
+
+        Under systemd KillMode=control-group (or process-group SIGINT/SIGTERM), child engines can die
+        microseconds before Python's main thread dispatches its signal handler and sets _stop_event.
+        Wait briefly on _stop_event so a simultaneous shutdown never becomes a spurious job fault,
+        while still faulting unprompted external kills when the worker itself is NOT stopping.
+        """
+        if not _is_shutdown_engine_abort(exc):
+            return False
+        with self._state_lock:
+            if self._stop_event.is_set() or jid in self._cancel_jobs:
+                return True
+        if self._shutdown_abort_grace_s > 0.0 and self._stop_event.wait(self._shutdown_abort_grace_s):
+            return True
+        with self._state_lock:
+            return self._stop_event.is_set() or jid in self._cancel_jobs
+
     def _play_one_task(
         self,
         job: dict[str, Any],
@@ -8407,9 +8429,7 @@ class ClusterWorker:
                     result_rec["anomaly_moves_b"] = list(g2["moves"])
             return result_rec
         except Exception as e:
-            with self._state_lock:
-                stopping_or_cancelled = self._stop_event.is_set() or jid in self._cancel_jobs
-            if stopping_or_cancelled and _is_shutdown_engine_abort(e):
+            if self._should_drop_shutdown_abort(jid, e):
                 return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__
@@ -8615,9 +8635,7 @@ class ClusterWorker:
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
             }
         except Exception as e:
-            with self._state_lock:
-                stopping_or_cancelled = self._stop_event.is_set() or jid in self._cancel_jobs
-            if stopping_or_cancelled and _is_shutdown_engine_abort(e):
+            if self._should_drop_shutdown_abort(jid, e):
                 return None
             err_txt = str(e).strip()
             fault_str = f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__

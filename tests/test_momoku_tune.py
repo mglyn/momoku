@@ -3882,6 +3882,83 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(len(hist_lines), 1)
             self.assertEqual(hist_lines[0]["status"], "aborted_time_forfeit")
 
+    def test_uci_engine_reaps_exit_code_on_eof_and_broken_pipe(self) -> None:
+        """UciEngine.wait() and send() reap exit status when pipe EOF/BrokenPipe races ahead of poll()."""
+        import queue as _queue
+
+        class DelayedReapProc:
+            def __init__(self, exit_code: int | None, timeout_wait: bool = False, fail_stdin: bool = False) -> None:
+                self._exit_code = exit_code
+                self._timeout_wait = timeout_wait
+                self.returncode: int | None = None
+                self.wait_calls = 0
+                self.stdin = self if fail_stdin else io.StringIO()
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls += 1
+                if self._timeout_wait:
+                    raise mt.subprocess.TimeoutExpired(cmd=["momoku"], timeout=timeout or 1.0)
+                self.returncode = self._exit_code
+                assert self.returncode is not None
+                return self.returncode
+
+            def write(self, _data: str) -> int:
+                raise BrokenPipeError("child terminated mid-write")
+
+            def flush(self) -> None:
+                pass
+
+        # 1. wait() EOF race: poll() initially returns None, wait(timeout=1.0) reaps -15 (never reports 'code None').
+        eng_eof = mt.UciEngine.__new__(mt.UciEngine)
+        eng_eof.timeout = 5.0
+        eng_eof.proc = DelayedReapProc(exit_code=-15)
+        eng_eof._lines = _queue.Queue()
+        eng_eof._lines.put((None, 0.0))
+        eng_eof._stderr_lines = []
+        with self.assertRaises(RuntimeError) as eof_ctx:
+            eng_eof.wait("bestmove ")
+        self.assertIn("engine terminated with code -15:", str(eof_ctx.exception))
+        self.assertEqual(eng_eof.proc.wait_calls, 1)
+
+        # 2. wait() timeout while reaping (child closed stdout without exiting) still surfaces code None.
+        eng_hang = mt.UciEngine.__new__(mt.UciEngine)
+        eng_hang.timeout = 5.0
+        eng_hang.proc = DelayedReapProc(exit_code=None, timeout_wait=True)
+        eng_hang._lines = _queue.Queue()
+        eng_hang._lines.put((None, 0.0))
+        eng_hang._stderr_lines = ["hung"]
+        with self.assertRaises(RuntimeError) as hang_ctx:
+            eng_hang.wait("readyok")
+        self.assertIn("engine terminated with code None:", str(hang_ctx.exception))
+        self.assertEqual(eng_hang.proc.wait_calls, 1)
+
+        # 3. send() BrokenPipeError race: reaps -15 and raises RuntimeError('engine exited unexpectedly (-15): ...').
+        eng_pipe_term = mt.UciEngine.__new__(mt.UciEngine)
+        eng_pipe_term.proc = DelayedReapProc(exit_code=-15, fail_stdin=True)
+        eng_pipe_term._stderr_lines = []
+        with self.assertRaises(RuntimeError) as pipe_ctx:
+            eng_pipe_term.send("isready")
+        self.assertIn("engine exited unexpectedly (-15):", str(pipe_ctx.exception))
+        self.assertIsInstance(pipe_ctx.exception.__cause__, BrokenPipeError)
+
+        # 4. send() BrokenPipeError on real crash (-11) reaps and surfaces -11 (never hides crashes).
+        eng_pipe_crash = mt.UciEngine.__new__(mt.UciEngine)
+        eng_pipe_crash.proc = DelayedReapProc(exit_code=-11, fail_stdin=True)
+        eng_pipe_crash._stderr_lines = ["segfault"]
+        with self.assertRaises(RuntimeError) as crash_ctx:
+            eng_pipe_crash.send("go movetime 100")
+        self.assertIn("engine exited unexpectedly (-11):", str(crash_ctx.exception))
+
+        # 5. send() OSError when child did NOT exit preserves the original OSError.
+        eng_pipe_alive = mt.UciEngine.__new__(mt.UciEngine)
+        eng_pipe_alive.proc = DelayedReapProc(exit_code=None, timeout_wait=True, fail_stdin=True)
+        eng_pipe_alive._stderr_lines = []
+        with self.assertRaises(BrokenPipeError):
+            eng_pipe_alive.send("isready")
+
 
 if __name__ == "__main__":
     unittest.main()
