@@ -271,6 +271,14 @@ bool Engine::load_nnue_pair(const std::filesystem::path& blackPath, const std::f
 	return true;
 }
 
+bool Engine::load_nnue_policy_gauge(const std::filesystem::path& path, std::string& error) {
+	wait_for_search_finished();
+	if (!Nnue::loadPolicyGauge(path.string(), error))
+		return false;
+	search_clear();
+	return true;
+}
+
 void Engine::set_nnue_huge_pages(Nnue::HugePageMode mode) {
 	wait_for_search_finished();
 	Nnue::setHugePages(mode);

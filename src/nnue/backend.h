@@ -141,6 +141,35 @@ inline void prefetchFeature(const int16_t* row) noexcept {
 		prefetchLine(reinterpret_cast<const char*>(row) + offset);
 }
 
+// Canonical-order per-position scalar policy gauge evaluator shared across all SIMD backends.
+// `permIdx(i)` maps canonical channel index `i` into the backend's local `layer0`/`layer1`
+// storage slot so every ISA executes identical float32 additions in identical order (0 ULP).
+template <typename IdxFn>
+inline float evalPolicyGaugePermuted(const PolicyGaugeCalibration& g, const int8_t layer0[FeatureDim],
+									 const int8_t layer1[PolicyDim * 2], IdxFn&& permIdx) noexcept {
+	constexpr float Inv128 = 1.0f / 128.0f;
+	float acc = 0.0f;
+	switch (g.source) {
+	case PolicyGaugeCalibration::FeatureSource::Layer0I8Div128:
+		for (int i = 0; i < FeatureDim; ++i)
+			acc += (static_cast<float>(static_cast<uint8_t>(layer0[permIdx(i)])) * Inv128) * g.weights[i];
+		break;
+	case PolicyGaugeCalibration::FeatureSource::Layer1I8Div128:
+		for (int i = 0; i < PolicyDim * 2; ++i)
+			acc += (static_cast<float>(static_cast<uint8_t>(layer1[permIdx(i)])) * Inv128) * g.weights[i];
+		break;
+	case PolicyGaugeCalibration::FeatureSource::Layer0Layer1I8Div128:
+		for (int i = 0; i < FeatureDim; ++i)
+			acc += (static_cast<float>(static_cast<uint8_t>(layer0[permIdx(i)])) * Inv128) * g.weights[i];
+		for (int i = 0; i < PolicyDim * 2; ++i)
+			acc += (static_cast<float>(static_cast<uint8_t>(layer1[permIdx(i)])) * Inv128) * g.weights[FeatureDim + i];
+		break;
+	default:
+		return 0.0f;
+	}
+	return acc + g.bias;
+}
+
 // Per-ISA operator kernel contract. Exactly one backend_*.cpp implements the
 // active Momoku::NNUE::backend namespace at build time (zero dispatch overhead).
 // Every backend shares the same mathematical contract and bit-exact IEEE-754
@@ -167,7 +196,8 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores);
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge = nullptr,
+					float* outGaugeOffset = nullptr);
 
 // Pure C++ scalar reference implementation (linked into backend cross-checks
 // and used as the active backend for SCALAR builds).
@@ -187,7 +217,8 @@ int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* pre
 std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket);
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores);
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge = nullptr,
+					float* outGaugeOffset = nullptr);
 
 } // namespace scalar
 

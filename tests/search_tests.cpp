@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -3990,7 +3991,199 @@ void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[       OK ] " << name << '\n';
 }
 
+struct ScopedGaugeTempDir {
+	std::filesystem::path dir;
+	explicit ScopedGaugeTempDir(const std::string& tag) {
+		const auto nonce = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+		const auto addr = reinterpret_cast<uintptr_t>(this);
+		dir = std::filesystem::temp_directory_path() /
+			  ("momoku_gauge_" + tag + "_" + std::to_string(nonce) + "_" + std::to_string(addr));
+		std::filesystem::create_directories(dir);
+	}
+	~ScopedGaugeTempDir() {
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+	std::filesystem::path write(const std::string& name, const std::string& content) const {
+		const auto p = dir / (name + ".json");
+		std::ofstream out(p, std::ios::binary | std::ios::trunc);
+		out << content;
+		out.flush();
+		check(out.good(), "Failed writing temporary gauge test file: " + p.string());
+		return p;
+	}
+};
+
 } // namespace
+
+void test_policy_gauge_json_parser() {
+	ScopedGaugeTempDir tmp("parser");
+	auto makeWeights = [](size_t n) {
+		std::string s = "[";
+		for (size_t i = 0; i < n; ++i) {
+			if (i)
+				s += ",";
+			s += std::to_string(static_cast<double>(static_cast<int>(i) - 31) * 0.01);
+		}
+		s += "]";
+		return s;
+	};
+	const std::string validSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+	// Valid layer1 sidecar with extra metadata keys and uppercase hex normalized to lowercase.
+	{
+		const std::string upperSha = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+		const auto p =
+			tmp.write("valid_l1", "{\"schema_version\":1,\"base_weight_sha256\":\"" + upperSha +
+									  "\",\"feature_source\":\"layer1_i8_div128\",\"input_dim\":64,"
+									  "\"param_count\":65,\"weights\":" +
+									  makeWeights(64) + ",\"bias\":-0.75,\"extra\":{\"nested\":[true,null,\"ok\"]}}");
+		auto g = Momoku::NNUE::loadPolicyGaugeCalibration(p.string().c_str());
+		check(g->source == Momoku::NNUE::PolicyGaugeCalibration::FeatureSource::Layer1I8Div128,
+			  "Expected Layer1I8Div128 source");
+		check(g->expectedWeightSha256 == validSha, "Expected lowercase normalized SHA-256");
+		check(std::fabs(g->bias + 0.75f) < 1e-6f, "Expected bias == -0.75");
+	}
+	// Valid layer0+layer1 sidecar (128 weights).
+	{
+		const auto p = tmp.write("valid_l01", "{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+												  "\",\"feature_source\":\"layer0_layer1_i8_div128\",\"weights\":" +
+												  makeWeights(128) + ",\"bias\":0.25}");
+		auto g = Momoku::NNUE::loadPolicyGaugeCalibration(p.string().c_str());
+		check(g->source == Momoku::NNUE::PolicyGaugeCalibration::FeatureSource::Layer0Layer1I8Div128,
+			  "Expected Layer0Layer1I8Div128 source");
+	}
+	// Reject malformed / mismatched length / bad schema / overflow int / duplicate dim / bad SHA / trailing garbage.
+	const std::vector<std::pair<std::string, std::string>> badPayloads{
+		{"{\"schema_version\":2,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + makeWeights(64) + ",\"bias\":0.0}",
+		 "schema_version"},
+		{"{\"schema_version\":1e20,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + makeWeights(64) + ",\"bias\":0.0}",
+		 "schema_version"},
+		{"{\"schema_version\":1,\"base_weight_sha256\":\"deadbeef\",\"feature_source\":\"layer1_i8_div128\","
+		 "\"weights\":" +
+			 makeWeights(64) + ",\"bias\":0.0}",
+		 "base_weight_sha256"},
+		{"{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + makeWeights(63) + ",\"bias\":0.0}",
+		 "weights length"},
+		{"{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"layer1_i8_div128\",\"input_dim\":64,\"input_dim\":64,\"weights\":" +
+			 makeWeights(64) + ",\"bias\":0.0}",
+		 "Duplicate input_dim"},
+		{"{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"unknown_feat\",\"weights\":" + makeWeights(64) + ",\"bias\":0.0}",
+		 "Unsupported policy gauge feature_source"},
+		{"{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+			 "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + makeWeights(64) + ",\"bias\":0.0} trailing",
+		 "trailing characters"},
+	};
+	for (size_t i = 0; i < badPayloads.size(); ++i) {
+		const auto p = tmp.write("bad_" + std::to_string(i), badPayloads[i].first);
+		std::string caught;
+		try {
+			(void)Momoku::NNUE::loadPolicyGaugeCalibration(p.string().c_str());
+		} catch (const std::exception& e) {
+			caught = e.what();
+		}
+		check(!caught.empty() && caught.find(badPayloads[i].second) != std::string::npos,
+			  "Expected gauge JSON payload #" + std::to_string(i) + " error containing '" + badPayloads[i].second +
+				  "', got '" + caught + "'");
+	}
+	// Fail closed if NNUEFile is not loaded yet.
+	{
+		Nnue::ScopedState guard;
+		Nnue::unload();
+		const auto p =
+			tmp.write("no_nnue", "{\"schema_version\":1,\"base_weight_sha256\":\"" + validSha +
+									 "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + makeWeights(64) +
+									 ",\"bias\":0.5}");
+		std::string err;
+		const bool ok = Nnue::loadPolicyGauge(p.string(), err);
+		check(!ok && err.find("NNUEFile") != std::string::npos && !Nnue::hasPolicyGauge(),
+			  "loadPolicyGauge must fail closed when NNUEFile is not loaded");
+	}
+}
+
+void test_nnue_policy_gauge_binding_and_wb6_invariance(SearchHarness& harness, const char* weightPath) {
+	Nnue::ScopedState guard;
+	ScopedGaugeTempDir tmp("nnue");
+	std::string err;
+	check(Nnue::load(weightPath, err), err);
+	const auto loaded = Momoku::NNUE::loadNetwork(weightPath, ruleMaskBit(Rule::Freestyle), false);
+	check(loaded.sha256.size() == 64, "LoadedNetwork must populate 64-char hex sha256");
+
+	auto writeGauge = [&](const std::string& name, const std::string& sha, float bias) {
+		std::string ws = "[";
+		for (int i = 0; i < 64; ++i) {
+			if (i)
+				ws += ",";
+			ws += std::to_string((i % 2 == 0 ? 0.05 : -0.02));
+		}
+		ws += "]";
+		return tmp.write("gauge_" + name, "{\"schema_version\":1,\"base_weight_sha256\":\"" + sha +
+											  "\",\"feature_source\":\"layer1_i8_div128\",\"weights\":" + ws +
+											  ",\"bias\":" + std::to_string(bias) + "}");
+	};
+
+	// 1. Mismatched SHA-256 must fail closed.
+	std::string wrongSha = loaded.sha256;
+	wrongSha[0] = (wrongSha[0] == '0') ? '1' : '0';
+	const auto badPath = writeGauge("wrong_sha", wrongSha, 2.0f);
+	check(!Nnue::loadPolicyGauge(badPath.string(), err) && !Nnue::hasPolicyGauge(),
+		  "Mismatched base_weight_sha256 must be rejected fail-closed");
+
+	// 2. Valid SHA-256 loads cleanly, preserves MovePicker ordering bit-for-bit, and shifts Group A score.
+	const auto okPath = writeGauge("ok", loaded.sha256, 2.5f);
+	Position pos(RULE_BOARD_SIZE);
+	const std::vector<Square> seq{Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 6), Square(8, 7)};
+	play(pos, seq);
+	const SearchParams params{};
+
+	auto collectPicker = [&](std::vector<Square>& moves, std::vector<int>& orderScores, std::vector<int>& pruneScores) {
+		MovePicker mp(P_main, pos, nullptr, nullptr, Square::NONE, &params, 8, nullptr, nullptr, false);
+		for (Square m = mp.nextMove(); m != Square::NONE; m = mp.nextMove()) {
+			moves.push_back(m);
+			orderScores.push_back(mp.curMoveScore());
+			pruneScores.push_back(mp.curPolicyPruneScore());
+		}
+	};
+
+	std::vector<Square> mBase, mGauge;
+	std::vector<int> oBase, oGauge, pBase, pGauge;
+	collectPicker(mBase, oBase, pBase);
+	check(!mBase.empty() && oBase == pBase, "Without gauge sidecar, curPolicyPruneScore must equal curMoveScore");
+
+	// Baseline WB6 search (PolicyLmrMax=0, PolicyPruneMaxDepth=0)
+	const SearchParams defaults{};
+	harness.configure("NNUEPolicyWeight", 52);
+	harness.configure("PolicyLmrMax", 0);
+	harness.configure("PolicyPruneMaxDepth", 0);
+	const SearchResult wb6Base = harness.run_depth(seq, 6, true);
+
+	check(Nnue::loadPolicyGauge(okPath.string(), err), err);
+	check(Nnue::hasPolicyGauge(), "Expected hasPolicyGauge() == true after valid load");
+	collectPicker(mGauge, oGauge, pGauge);
+	check(mGauge == mBase, "Policy gauge sidecar must not alter MovePicker move ordering");
+	check(oGauge == oBase, "Policy gauge sidecar must not alter MovePicker curMoveScore()");
+	const int delta = pGauge[0] - oGauge[0];
+	check(delta > 50, "Expected substantial positive Group-A gauge delta for bias=+2.5f");
+	for (size_t i = 0; i < oGauge.size(); ++i)
+		check(pGauge[i] - oGauge[i] == delta, "Gauge delta must be strictly uniform across all candidates");
+
+	// WB6 search must remain 100% bit-identical (bestmove, nodes, score, PV) with sidecar active!
+	const SearchResult wb6Gauge = harness.run_depth(seq, 6, true);
+	check(wb6Gauge.bestMove == wb6Base.bestMove && wb6Gauge.nodes == wb6Base.nodes && wb6Gauge.score == wb6Base.score &&
+			  wb6Gauge.pv == wb6Base.pv,
+		  "WB6 (PolicyLmrMax=0, PolicyPruneMaxDepth=0) must be bit-identical with NNUEPolicyGaugeFile active");
+
+	// Restore default options and verify auto-clear on unload.
+	harness.configure("PolicyLmrMax", static_cast<size_t>(defaults.policyLmrMax));
+	harness.configure("PolicyPruneMaxDepth", static_cast<size_t>(defaults.policyPruneMaxDepth));
+	Nnue::unload();
+	check(!Nnue::hasPolicyGauge(), "Nnue::unload() must automatically clear active policy gauge");
+}
 
 int main(int argc, char** argv) {
 	try {
@@ -4044,10 +4237,13 @@ int main(int argc, char** argv) {
 		run_test("swap1_opening_and_decision_classical", [&] { test_swap1_opening_and_decision(harness, false); });
 		run_test("border_opening_candidates_without_swap1_classical",
 				 [&] { test_border_opening_candidates_without_swap1(harness, false); });
+		run_test("policy_gauge_json_parser", test_policy_gauge_json_parser);
 
 		if (argc > 1) {
 			std::string error;
 			check(Nnue::load(argv[1], error), error);
+			run_test("nnue_policy_gauge_binding_and_wb6_invariance",
+					 [&] { test_nnue_policy_gauge_binding_and_wb6_invariance(harness, argv[1]); });
 			run_test("nnue_dual_slot_and_rule_mask", [&] { test_nnue_dual_slot_and_rule_mask(argv[1]); });
 			run_test("nnue_branch_and_sparse_policy", [&] { test_nnue_branch_and_sparse_policy(argv[1]); });
 			run_test("rfp_skips_opponent_t4h3_nnue", [&] { test_rfp_skips_opponent_t4h3(harness); });

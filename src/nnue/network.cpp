@@ -13,10 +13,11 @@ std::tuple<float, float, float> Accumulator::evaluateValue(const Weight& w) cons
 	return backend::evalValueHead(valueSumTable[currentVersion], w.buckets[0]);
 }
 
-void Accumulator::evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores) const {
+void Accumulator::evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores,
+								 const PolicyGaugeCalibration* gauge, float* outGaugeOffset) const {
 	const uint16_t* curOuterTbl = versionOuterIndexTable + currentVersion * outerCells;
 	backend::evalPolicyHead(valueSumTable[currentVersion], w.buckets[0], mapConv, curOuterTbl, candidates, count,
-							scores);
+							scores, gauge, outGaugeOffset);
 }
 
 } // namespace Momoku::NNUE

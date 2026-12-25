@@ -22,24 +22,32 @@ namespace {
 using Momoku::NNUE::Accumulator;
 using Momoku::NNUE::LargePageDeleter;
 using Momoku::NNUE::loadNetwork;
+using Momoku::NNUE::loadPolicyGaugeCalibration;
 using Momoku::NNUE::makeLargeSharedIf;
 using Momoku::NNUE::makeLargeUniqueIf;
+using Momoku::NNUE::PolicyGaugeCalibration;
 using Momoku::NNUE::Weight;
 
 bool isInternalToken(const std::string& path) {
 	return path == "<internal>" || path == "default";
 }
 
+bool isClearGaugeToken(const std::string& path) {
+	return path.empty() || path == "<none>" || path == "none" || path == "<internal>" || path == "default";
+}
+
 // Each perspective remembers the position it last evaluated and owns a pointer to
 // its side-to-move weight (shared for symmetric rules, distinct for Renju).
 struct Evaluator {
 	std::array<std::shared_ptr<const Weight>, SIDE_NUM> weights;
+	std::shared_ptr<const PolicyGaugeCalibration> policyGauge;
 	Accumulator accumulators[SIDE_NUM];
 	Square moves[SIDE_NUM][MAX_MOVE];
 	int lengths[SIDE_NUM]{};
 
-	Evaluator(std::shared_ptr<const Weight> blackWeight, std::shared_ptr<const Weight> whiteWeight)
-		: weights{std::move(blackWeight), std::move(whiteWeight)},
+	Evaluator(std::shared_ptr<const Weight> blackWeight, std::shared_ptr<const Weight> whiteWeight,
+			  std::shared_ptr<const PolicyGaugeCalibration> gauge)
+		: weights{std::move(blackWeight), std::move(whiteWeight)}, policyGauge(std::move(gauge)),
 		  accumulators{Accumulator(*weights[P1]), Accumulator(*weights[P2])} {}
 
 	Accumulator& sync(const Position& pos) {
@@ -66,6 +74,8 @@ struct Evaluator {
 std::mutex loadMutex;
 std::array<std::shared_ptr<const Weight>, SIDE_NUM> activeWeights{};
 std::array<uint32_t, SIDE_NUM> activeWeightRuleMasks{};
+std::array<std::string, SIDE_NUM> activeWeightSha256s{};
+std::shared_ptr<const PolicyGaugeCalibration> activePolicyGauge;
 Nnue::HugePageMode hugePageMode = Nnue::HugePageMode::Auto;
 size_t configuredThreads = 1;
 std::atomic<size_t> generation{0};
@@ -80,7 +90,18 @@ bool useEvaluatorHugePagesFor(Nnue::HugePageMode mode, size_t threads) {
 	return mode == Nnue::HugePageMode::On || (mode == Nnue::HugePageMode::Auto && threads <= 1);
 }
 
+void reconcilePolicyGaugeLocked() {
+	if (!activePolicyGauge)
+		return;
+	const bool ready = activeWeights[P1] != nullptr && activeWeights[P2] != nullptr;
+	if (!ready || activeWeightSha256s[P1] != activePolicyGauge->expectedWeightSha256 ||
+		activeWeightSha256s[P2] != activePolicyGauge->expectedWeightSha256) {
+		activePolicyGauge.reset();
+	}
+}
+
 void refreshActiveStateLocked() {
+	reconcilePolicyGaugeLocked();
 	const bool ready = activeWeights[P1] != nullptr && activeWeights[P2] != nullptr;
 	const uint32_t mask = ready ? (activeWeightRuleMasks[P1] & activeWeightRuleMasks[P2]) : 0u;
 	activeRuleMask.store(mask, std::memory_order_release);
@@ -95,16 +116,19 @@ Evaluator& threadEvaluator() {
 	const size_t currentGen = generation.load(std::memory_order_acquire);
 	if (loadedGeneration != currentGen || !evaluator) {
 		std::array<std::shared_ptr<const Weight>, SIDE_NUM> localWeights{};
+		std::shared_ptr<const PolicyGaugeCalibration> localGauge;
 		bool useEvalHp = false;
 		{
 			std::lock_guard<std::mutex> lock(loadMutex);
 			if (!activeWeights[P1] || !activeWeights[P2])
 				throw std::runtime_error("NNUE weights are not loaded");
 			localWeights = activeWeights;
+			localGauge = activePolicyGauge;
 			useEvalHp = useEvaluatorHugePagesFor(hugePageMode, configuredThreads);
 		}
 		evaluator.reset();
-		evaluator = makeLargeUniqueIf<Evaluator>(useEvalHp, std::move(localWeights[P1]), std::move(localWeights[P2]));
+		evaluator = makeLargeUniqueIf<Evaluator>(useEvalHp, std::move(localWeights[P1]), std::move(localWeights[P2]),
+												 std::move(localGauge));
 		loadedGeneration = currentGen;
 	}
 	return *evaluator;
@@ -187,12 +211,15 @@ bool Nnue::load(const std::string& path, std::string& error, Rule rule) {
 		if (isInternalToken(path)) {
 			activeWeights = {};
 			activeWeightRuleMasks = {};
+			activeWeightSha256s = {};
 		} else {
 			auto loaded = loadNetwork(path.c_str(), ruleMaskBit(rule), useWeightHugePagesFor(hugePageMode));
 			activeWeights[P1] = loaded.weight;
 			activeWeights[P2] = std::move(loaded.weight);
 			activeWeightRuleMasks[P1] = loaded.ruleMask;
 			activeWeightRuleMasks[P2] = loaded.ruleMask;
+			activeWeightSha256s[P1] = loaded.sha256;
+			activeWeightSha256s[P2] = std::move(loaded.sha256);
 		}
 		refreshActiveStateLocked();
 		error.clear();
@@ -213,6 +240,7 @@ bool Nnue::loadSide(Piece side, const std::string& path, std::string& error, Rul
 		if (isInternalToken(path)) {
 			activeWeights[side].reset();
 			activeWeightRuleMasks[side] = 0;
+			activeWeightSha256s[side].clear();
 		} else {
 			const uint32_t requiredBit = ruleMaskBit(rule);
 			auto loaded = loadNetwork(path.c_str(), requiredBit, useWeightHugePagesFor(hugePageMode));
@@ -220,9 +248,11 @@ bool Nnue::loadSide(Piece side, const std::string& path, std::string& error, Rul
 			if (activeWeights[other] && (activeWeightRuleMasks[other] & requiredBit) == 0) {
 				activeWeights[other].reset();
 				activeWeightRuleMasks[other] = 0;
+				activeWeightSha256s[other].clear();
 			}
 			activeWeights[side] = std::move(loaded.weight);
 			activeWeightRuleMasks[side] = loaded.ruleMask;
+			activeWeightSha256s[side] = std::move(loaded.sha256);
 		}
 		refreshActiveStateLocked();
 		error.clear();
@@ -241,6 +271,7 @@ bool Nnue::loadPair(const std::string& blackPath, const std::string& whitePath, 
 		if (blackInternal && whiteInternal) {
 			activeWeights = {};
 			activeWeightRuleMasks = {};
+			activeWeightSha256s = {};
 			refreshActiveStateLocked();
 			error.clear();
 			return true;
@@ -257,6 +288,8 @@ bool Nnue::loadPair(const std::string& blackPath, const std::string& whitePath, 
 		activeWeights[P2] = std::move(loadedWhite.weight);
 		activeWeightRuleMasks[P1] = loadedBlack.ruleMask;
 		activeWeightRuleMasks[P2] = loadedWhite.ruleMask;
+		activeWeightSha256s[P1] = std::move(loadedBlack.sha256);
+		activeWeightSha256s[P2] = std::move(loadedWhite.sha256);
 		refreshActiveStateLocked();
 		error.clear();
 		return true;
@@ -266,12 +299,63 @@ bool Nnue::loadPair(const std::string& blackPath, const std::string& whitePath, 
 	}
 }
 
+bool Nnue::loadPolicyGauge(const std::string& path, std::string& error) {
+	try {
+		std::lock_guard<std::mutex> lock(loadMutex);
+		if (isClearGaugeToken(path)) {
+			if (activePolicyGauge) {
+				activePolicyGauge.reset();
+				refreshActiveStateLocked();
+			}
+			error.clear();
+			return true;
+		}
+		if (!activeWeights[P1] || !activeWeights[P2]) {
+			error = "NNUEPolicyGaugeFile requires NNUEFile to be loaded first";
+			return false;
+		}
+		auto gauge = loadPolicyGaugeCalibration(path.c_str());
+		if (activeWeightSha256s[P1] != gauge->expectedWeightSha256) {
+			error = "NNUEPolicyGaugeFile base_weight_sha256 (" + gauge->expectedWeightSha256.substr(0, 12) +
+					") does not match loaded Black NNUE weight (" + activeWeightSha256s[P1].substr(0, 12) + ")";
+			return false;
+		}
+		if (activeWeightSha256s[P2] != gauge->expectedWeightSha256) {
+			error = "NNUEPolicyGaugeFile base_weight_sha256 (" + gauge->expectedWeightSha256.substr(0, 12) +
+					") does not match loaded White NNUE weight (" + activeWeightSha256s[P2].substr(0, 12) + ")";
+			return false;
+		}
+		activePolicyGauge = std::move(gauge);
+		refreshActiveStateLocked();
+		error.clear();
+		return true;
+	} catch (const std::exception& e) {
+		error = e.what();
+		return false;
+	}
+}
+
+void Nnue::clearPolicyGauge() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	if (!activePolicyGauge)
+		return;
+	activePolicyGauge.reset();
+	refreshActiveStateLocked();
+}
+
+bool Nnue::hasPolicyGauge() {
+	std::lock_guard<std::mutex> lock(loadMutex);
+	return activePolicyGauge != nullptr;
+}
+
 void Nnue::unload() {
 	std::lock_guard<std::mutex> lock(loadMutex);
-	if (!activeWeights[P1] && !activeWeights[P2])
+	if (!activeWeights[P1] && !activeWeights[P2] && !activePolicyGauge)
 		return;
 	activeWeights = {};
 	activeWeightRuleMasks = {};
+	activeWeightSha256s = {};
+	activePolicyGauge.reset();
 	refreshActiveStateLocked();
 }
 
@@ -283,6 +367,7 @@ bool Nnue::unloadIfIncompatible(Rule rule) {
 		if (activeWeights[s] && (activeWeightRuleMasks[s] & requiredBit) == 0) {
 			activeWeights[s].reset();
 			activeWeightRuleMasks[s] = 0;
+			activeWeightSha256s[s].clear();
 			unloaded = true;
 		}
 	}
@@ -294,6 +379,8 @@ bool Nnue::unloadIfIncompatible(Rule rule) {
 struct Nnue::ScopedState::Impl {
 	std::array<std::shared_ptr<const Weight>, SIDE_NUM> weights{};
 	std::array<uint32_t, SIDE_NUM> ruleMasks{};
+	std::array<std::string, SIDE_NUM> weightSha256s{};
+	std::shared_ptr<const PolicyGaugeCalibration> policyGauge;
 	Nnue::HugePageMode hugePages = Nnue::HugePageMode::Auto;
 	size_t threads = 1;
 };
@@ -302,6 +389,8 @@ Nnue::ScopedState::ScopedState() : impl_(std::make_unique<Impl>()) {
 	std::lock_guard<std::mutex> lock(loadMutex);
 	impl_->weights = activeWeights;
 	impl_->ruleMasks = activeWeightRuleMasks;
+	impl_->weightSha256s = activeWeightSha256s;
+	impl_->policyGauge = activePolicyGauge;
 	impl_->hugePages = hugePageMode;
 	impl_->threads = configuredThreads;
 }
@@ -311,11 +400,14 @@ Nnue::ScopedState::~ScopedState() noexcept {
 		return;
 	std::lock_guard<std::mutex> lock(loadMutex);
 	const bool changed = activeWeights != impl_->weights || activeWeightRuleMasks != impl_->ruleMasks ||
+						 activeWeightSha256s != impl_->weightSha256s || activePolicyGauge != impl_->policyGauge ||
 						 hugePageMode != impl_->hugePages || configuredThreads != impl_->threads;
 	if (!changed)
 		return;
 	activeWeights = std::move(impl_->weights);
 	activeWeightRuleMasks = impl_->ruleMasks;
+	activeWeightSha256s = std::move(impl_->weightSha256s);
+	activePolicyGauge = std::move(impl_->policyGauge);
 	hugePageMode = impl_->hugePages;
 	configuredThreads = impl_->threads;
 	refreshActiveStateLocked();
@@ -343,7 +435,10 @@ int Nnue::evaluate(const Position& pos, float* wdl) {
 	return std::clamp(raw, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
 }
 
-bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int count, float* outScores) {
+bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int count, float* outScores,
+						  float* outGaugeOffset) {
+	if (outGaugeOffset)
+		*outGaugeOffset = 0.0f;
 	if (!enabled() || count <= 0)
 		return false;
 	int candIndices[MAX_MOVE];
@@ -351,6 +446,7 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 		candIndices[i] = candidates[i].y() * RULE_BOARD_SIZE + candidates[i].x();
 	auto& evaluator = threadEvaluator();
 	const int side = pos.cntMove() & 1;
-	evaluator.sync(pos).evaluatePolicy(*evaluator.weights[side], candIndices, count, outScores);
+	const PolicyGaugeCalibration* gauge = evaluator.policyGauge.get();
+	evaluator.sync(pos).evaluatePolicy(*evaluator.weights[side], candIndices, count, outScores, gauge, outGaugeOffset);
 	return true;
 }
