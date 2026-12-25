@@ -562,8 +562,8 @@ std::shared_ptr<const PolicyGaugeCalibration> loadPolicyGaugeCalibration(const c
 				if (hasSchema)
 					throw std::runtime_error("Duplicate schema_version in policy gauge JSON");
 				const double v = parser.parseNumber();
-				if (v != std::floor(v))
-					throw std::runtime_error("Policy gauge schema_version must be an integer");
+				if (v < 0.0 || v > 1e6 || v != std::floor(v))
+					throw std::runtime_error("Policy gauge schema_version must be a valid non-negative integer");
 				schemaVersion = static_cast<int>(v);
 				hasSchema = true;
 			} else if (key == "base_weight_sha256") {
@@ -590,15 +590,19 @@ std::shared_ptr<const PolicyGaugeCalibration> loadPolicyGaugeCalibration(const c
 					throw std::runtime_error("Policy gauge bias overflows float32");
 				hasBias = true;
 			} else if (key == "input_dim") {
+				if (hasInputDim)
+					throw std::runtime_error("Duplicate input_dim in policy gauge JSON");
 				const double v = parser.parseNumber();
-				if (v != std::floor(v))
-					throw std::runtime_error("Policy gauge input_dim must be an integer");
+				if (v < 0.0 || v > 1e6 || v != std::floor(v))
+					throw std::runtime_error("Policy gauge input_dim must be a valid non-negative integer");
 				inputDim = static_cast<int>(v);
 				hasInputDim = true;
 			} else if (key == "param_count") {
+				if (hasParamCount)
+					throw std::runtime_error("Duplicate param_count in policy gauge JSON");
 				const double v = parser.parseNumber();
-				if (v != std::floor(v))
-					throw std::runtime_error("Policy gauge param_count must be an integer");
+				if (v < 0.0 || v > 1e6 || v != std::floor(v))
+					throw std::runtime_error("Policy gauge param_count must be a valid non-negative integer");
 				paramCount = static_cast<int>(v);
 				hasParamCount = true;
 			} else {

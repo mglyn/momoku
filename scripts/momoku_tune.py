@@ -3108,7 +3108,15 @@ def load_match_openings(
     )
 
 
-WEIGHT_ASSET_OPTIONS = ("NNUEFile", "NNUEBlackFile", "NNUEWhiteFile", "EvalFile", "PolicyFile", "DatabaseFile")
+WEIGHT_ASSET_OPTIONS = (
+    "NNUEFile",
+    "NNUEBlackFile",
+    "NNUEWhiteFile",
+    "NNUEPolicyGaugeFile",
+    "EvalFile",
+    "PolicyFile",
+    "DatabaseFile",
+)
 DATABASE_OPTION_NAMES = frozenset(
     {
         "databasefile",
@@ -3171,6 +3179,8 @@ def _is_asset_option_unset(opt_name: str, val: Any) -> bool:
         return True
     if opt_name == "DatabaseFile":
         return _is_unloaded_database_value(s)
+    if opt_name == "NNUEPolicyGaugeFile":
+        return s.lower() in ("<none>", "none", "<internal>", "default")
     return _is_internal_nnue_value(s)
 
 
@@ -6477,6 +6487,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             "nnue_sha256",
             "nnue_black_sha256",
             "nnue_white_sha256",
+            "base_NNUEPolicyGaugeFile_sha256",
+            "cand_NNUEPolicyGaugeFile_sha256",
             "base_EvalFile_sha256",
             "cand_EvalFile_sha256",
             "base_PolicyFile_sha256",

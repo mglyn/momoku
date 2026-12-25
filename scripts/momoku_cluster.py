@@ -507,7 +507,7 @@ def verify_reported_engine_identity(
 
 
 CLASSICAL_NNUE_VALUES = {"", "<internal>", "none", "off"}
-NNUE_FILE_OPTION_NAMES = frozenset({"nnuefile", "nnueblackfile", "nnuewhitefile"})
+NNUE_FILE_OPTION_NAMES = frozenset({"nnuefile", "nnueblackfile", "nnuewhitefile", "nnuepolicygaugefile"})
 
 
 def reject_nnue_file_in_opts(opts: dict[str, Any] | None, context: str) -> None:

@@ -315,10 +315,14 @@ bool Nnue::loadPolicyGauge(const std::string& path, std::string& error) {
 			return false;
 		}
 		auto gauge = loadPolicyGaugeCalibration(path.c_str());
-		if (activeWeightSha256s[P1] != gauge->expectedWeightSha256 ||
-			activeWeightSha256s[P2] != gauge->expectedWeightSha256) {
+		if (activeWeightSha256s[P1] != gauge->expectedWeightSha256) {
 			error = "NNUEPolicyGaugeFile base_weight_sha256 (" + gauge->expectedWeightSha256.substr(0, 12) +
-					") does not match loaded NNUEFile (" + activeWeightSha256s[P1].substr(0, 12) + ")";
+					") does not match loaded Black NNUE weight (" + activeWeightSha256s[P1].substr(0, 12) + ")";
+			return false;
+		}
+		if (activeWeightSha256s[P2] != gauge->expectedWeightSha256) {
+			error = "NNUEPolicyGaugeFile base_weight_sha256 (" + gauge->expectedWeightSha256.substr(0, 12) +
+					") does not match loaded White NNUE weight (" + activeWeightSha256s[P2].substr(0, 12) + ")";
 			return false;
 		}
 		activePolicyGauge = std::move(gauge);

@@ -2758,3 +2758,56 @@ console.log('REPORT_TPL_OK');
             self.assertEqual(mt.cmd_spsa(args_ok), 0)
         summary = json.loads((out_ok / "best_params.json").read_text(encoding="utf-8"))
         self.assertEqual(sorted(summary["best_params"].keys()), ["RazorBase"])
+
+    def test_nnue_policy_gauge_asset_digest_and_cluster_guard(self):
+        """Regression test for PR #175 P1-01: NNUEPolicyGaugeFile must be SHA-256 audited and rejected in cluster opts."""
+        import momoku_cluster as mc
+
+        self.assertIn("NNUEPolicyGaugeFile", mt.WEIGHT_ASSET_OPTIONS)
+        for unset in ("", "<none>", "none", "<internal>", "default", "  <NONE>  "):
+            self.assertTrue(mt._is_asset_option_unset("NNUEPolicyGaugeFile", unset))
+        self.assertFalse(mt._is_asset_option_unset("NNUEPolicyGaugeFile", "gauge.json"))
+
+        # Cluster jobs do not distribute separate gauge sidecars yet -> must reject fail-closed.
+        with self.assertRaises(ValueError):
+            mc.reject_nnue_file_in_opts({"NNUEPolicyGaugeFile": "gauge.json"}, "cand_opts")
+
+        # End-to-end match records cand_NNUEPolicyGaugeFile_sha256 and catches mid/post-run overwrite
+        # even when the underlying base NNUE weight stays identical.
+        gauge_file = self.root / "gauge.json"
+        gauge_file.write_bytes(b'{"schema_version":1,"bias":-2.5}')
+        expected_sha = mt.sha256_file(gauge_file)
+
+        rc, out = self.match(
+            "gauge_audit",
+            winning_pair,
+            "--min-pairs",
+            "2",
+            "--max-pairs",
+            "2",
+            "--cand-opt",
+            f"NNUEPolicyGaugeFile={gauge_file}",
+        )
+        self.assertEqual(rc, 0)
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report.get("cand_NNUEPolicyGaugeFile_sha256"), expected_sha)
+        self.assertEqual(report.get("cand_NNUEPolicyGaugeFile"), str(gauge_file.resolve()))
+        ok_audit = mt.audit_match_dir(out)
+        self.assertEqual(ok_audit["status"], "PASS", ok_audit)
+
+        # Overwrite gauge.json with different content (same base weight) -> artifact_hashes must fail.
+        gauge_file.write_bytes(b'{"schema_version":1,"bias":2.5}')
+        bad_audit = mt.audit_match_dir(out)
+        self.assertEqual(bad_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in bad_audit["checks"]}["artifact_hashes"], "fail")
+
+        # Missing cand_NNUEPolicyGaugeFile_sha256 in metadata must also fail artifact_hashes.
+        gauge_file.write_bytes(b'{"schema_version":1,"bias":-2.5}')
+        for fn in ("match_meta.json", "report.json"):
+            p = out / fn
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d.pop("cand_NNUEPolicyGaugeFile_sha256", None)
+            p.write_text(json.dumps(d), encoding="utf-8")
+        missing_audit = mt.audit_match_dir(out)
+        self.assertEqual(missing_audit["status"], "FAIL")
+        self.assertEqual({c["name"]: c["status"] for c in missing_audit["checks"]}["artifact_hashes"], "fail")
