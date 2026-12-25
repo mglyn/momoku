@@ -333,6 +333,9 @@ SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAnd
 SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth depth, bool ttHit, Square ttMove,
 										SearchDepth ttDepth);
 
+SearchDepth compute_cut_tt_lag_reduction(bool rootNode, bool pvNode, bool cutNode, SearchDepth depth, Depth iirCutDepth,
+										 Depth iirReduction, bool ttHit, Square ttMove, SearchDepth ttDepth);
+
 SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase = 45,
 									   int deeperSlope = 2);
 

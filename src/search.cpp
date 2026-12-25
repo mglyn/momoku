@@ -130,6 +130,21 @@ SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth 
 	return static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0f + 0.5f)) * 0.25f;
 }
 
+SearchDepth compute_cut_tt_lag_reduction(bool rootNode, bool pvNode, bool cutNode, SearchDepth depth, Depth iirCutDepth,
+										 Depth iirReduction, bool ttHit, Square ttMove, SearchDepth ttDepth) {
+	if (rootNode || pvNode || !cutNode || iirReduction <= 0 || depth < static_cast<SearchDepth>(iirCutDepth) ||
+		!ttHit || ttMove == Square::NONE)
+		return 0.0f;
+	const float lag = depth - std::max<SearchDepth>(0.0f, ttDepth);
+	if (lag <= 4.0f)
+		return 0.0f;
+	// Gentle continuous 0.25 half-ply IIR on deep cutNodes whose TT entry lags > 2 full plies,
+	// capped at min(2.0, iirReduction) so a stale TT move never reduces more than a missing TT move.
+	const float cap = std::min<float>(2.0f, static_cast<float>(iirReduction));
+	const float rawHalfPlies = std::min(cap, (lag - 4.0f) * 0.19f);
+	return static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0f + 0.5f)) * 0.25f;
+}
+
 SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
 									 bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
 	if (!useNnue || rootNode || opT5 || !isTtMove || ply >= rootDepth * 2 || !isThreat || moveThreat < T4 ||
@@ -1357,11 +1372,13 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	} else if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
 			   params.iirReduction > 0) {
 		const SearchDepth ttLagRed =
-			compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move, ttData.depth);
+			PvNode ? compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move, ttData.depth)
+				   : compute_cut_tt_lag_reduction(rootNode, PvNode, cutNode, depth, params.iirCutDepth,
+												  params.iirReduction, ttHit, ttData.move, ttData.depth);
 		if (ttLagRed > 0.0f) {
 			depth -= ttLagRed;
 			if (depth < 0.5f)
-				return qsearch(PV, pos, ss, alpha, beta);
+				return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
 		}
 	}
 

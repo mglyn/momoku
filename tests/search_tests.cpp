@@ -1628,6 +1628,21 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "PV TT-lag IIR lag=2 half-plies must quantize to 0.5 half-ply (1/4 ply)");
 	check(compute_pv_tt_lag_reduction(false, true, 60.0f, true, Square(7, 7), 4.0f) == 7.25f,
 		  "PV TT-lag IIR must cap at 7.25 half-plies");
+	// Continuous 1/8-ply CutNode stale TT-lag IIR reduction.
+	check(compute_cut_tt_lag_reduction(false, true, true, 12.0f, 7, 2, true, Square(7, 7), 0.0f) == 0.0f,
+		  "CutNode TT-lag IIR must not apply on PV nodes");
+	check(compute_cut_tt_lag_reduction(false, false, false, 12.0f, 7, 2, true, Square(7, 7), 0.0f) == 0.0f,
+		  "CutNode TT-lag IIR must not apply on non-cut nodes");
+	check(compute_cut_tt_lag_reduction(false, false, true, 6.0f, 7, 2, true, Square(7, 7), 0.0f) == 0.0f,
+		  "CutNode TT-lag IIR must require depth >= iirCutDepth");
+	check(compute_cut_tt_lag_reduction(false, false, true, 10.0f, 7, 2, true, Square(7, 7), 6.0f) == 0.0f,
+		  "CutNode TT-lag IIR must be zero when TT lag <= 4 half-plies");
+	check(compute_cut_tt_lag_reduction(false, false, true, 10.0f, 7, 2, true, Square(7, 7), 0.0f) == 1.25f,
+		  "CutNode TT-lag IIR lag=10 half-plies must quantize to 1.25 half-plies");
+	check(compute_cut_tt_lag_reduction(false, false, true, 24.0f, 7, 2, true, Square(7, 7), 0.0f) == 2.0f,
+		  "CutNode TT-lag IIR must cap at 2.0 half-plies (iirReduction)");
+	check(compute_cut_tt_lag_reduction(false, false, true, 24.0f, 7, 1, true, Square(7, 7), 0.0f) == 1.0f,
+		  "CutNode TT-lag IIR must respect iirReduction=1 cap");
 	// Continuous 1/8-ply mainHistory statScore LMR adjustment.
 	{
 		const float goodDelta = compute_history_lmr_delta_ply(6000, 4000, 8.0f);
