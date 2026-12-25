@@ -156,10 +156,11 @@ int compute_check_time_interval(int nodesTime, size_t threadCount) {
 	return static_cast<int>(std::clamp<uint64_t>(scaled, 16ULL, 512ULL));
 }
 
-float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth) {
+float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth, int cont1Hist, int cont2Hist) {
 	// Rapfi statScore = mainHistory[ATTACK] + mainHistory[QUIET] * 778 / 1024 - 3323,
-	// scaled from Rapfi's [-10692, 10692] range to Momoku's [-10000, 10000] range.
-	const int statScore = threatHist + quietHist * 778 / 1024 - 3108;
+	// scaled from Rapfi's [-10692, 10692] range to Momoku's [-10000, 10000] range,
+	// augmented with 1-ply and 2-ply continuation history.
+	const int statScore = threatHist + quietHist * 778 / 1024 + cont1Hist / 2 + cont2Hist / 4 - 3108;
 	// Rapfi extensionFromStatScore: divisor increases above 5.3 plies (10.6 half-plies).
 	const float denom = depth > 10.6f ? 15568.0f : 11472.0f;
 	return -static_cast<float>(statScore) / denom;
@@ -1370,6 +1371,9 @@ moves_loop:
 	// (plus lazy expansion on losing-defense fallback), while keeping compact SQUARE2_LINE3
 	// on routine interior nodes to avoid MovePicker/NNUE policy O(N) overhead.
 	const bool wideRange = rootNode || (PvNode && depth >= 10.0f);
+	const int lmrPrev1Idx = st.move != Square::NONE ? st.move.moveIndex() : -1;
+	const int lmrPrev2Idx =
+		(pos.cntMove() >= 2 && pos.prevst().move != Square::NONE) ? pos.prevst().move.moveIndex() : -1;
 	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
 				  &cont2History, wideRange);
 
@@ -1585,10 +1589,13 @@ moves_loop:
 			const bool applyPolicyLmr = should_apply_policy_lmr(moveFromPicker, mp.hasPolicyScore(), depth, moveCount,
 																rootNode, opT5, newDepth);
 			const bool givesThreat = pos.isThreatType(us, ss->moveFT[us]);
-			const float histDeltaPly = applyPolicyLmr
-										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
-																		   mainHistory[us][move][HIST_QUIET], depth)
-										   : 0.0f;
+			const float histDeltaPly =
+				applyPolicyLmr
+					? compute_history_lmr_delta_ply(
+						  mainHistory[us][move][HIST_THREAT], mainHistory[us][move][HIST_QUIET], depth,
+						  lmrPrev1Idx >= 0 ? static_cast<int>(cont1History[us][lmrPrev1Idx][move.moveIndex()]) : 0,
+						  lmrPrev2Idx >= 0 ? static_cast<int>(cont2History[us][lmrPrev2Idx][move.moveIndex()]) : 0)
+					: 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
 									  cutNode, improving || opT, givesThreat, params, histDeltaPly);

@@ -315,7 +315,8 @@ uint64_t compute_mt_node_batch_size(size_t nodeLimit, size_t threadCount);
 
 int compute_check_time_interval(int nodesTime, size_t threadCount);
 
-float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth);
+float compute_history_lmr_delta_ply(int threatHist, int quietHist, SearchDepth depth, int cont1Hist = 0,
+									int cont2Hist = 0);
 
 SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth baseReduction, bool applyPolicyLmr,
 								  int moveScore, bool ttPv, bool cutNode, bool improving, bool givesThreat,
