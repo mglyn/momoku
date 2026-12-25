@@ -7056,8 +7056,10 @@ const runCase = async (job, moves) => {
         )["job_id"]
         w_race = make_worker("w-sigterm-race")
         w_race._shutdown_abort_grace_s = 0.5
+        race_calls = {"n": 0}
 
         def simulate_cgroup_race(**kwargs: Any) -> dict[str, Any]:
+            race_calls["n"] += 1
             # Schedule _stop_event 50ms AFTER the child engine raises SIGTERM (simulating KillMode=control-group).
             threading.Timer(0.05, w_race._stop_event.set).start()
             raise RuntimeError("engine exited unexpectedly (-15): []")
@@ -7068,9 +7070,14 @@ const runCase = async (job, moves) => {
         finally:
             mt.play_opening_pair = orig_play  # type: ignore[assignment]
 
+        self.assertGreaterEqual(race_calls["n"], 1)
         det_race = mc.http_json(self.url, f"/api/jobs/{race_jid}")
         self.assertNotEqual(det_race["status"], "INVALID")
         self.assertIsNone(det_race["fault_reason"])
+        race_pending_cnt = self.store.conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE job_id=? AND state='pending'", (race_jid,)
+        ).fetchone()[0]
+        self.assertEqual(race_pending_cnt, 4)
         self.store.cancel_job(race_jid)
 
         # 6. Unprompted external SIGTERM while worker is NOT stopping STILL faults & invalidates after grace expires!
