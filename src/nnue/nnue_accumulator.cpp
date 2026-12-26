@@ -27,60 +27,7 @@ namespace Momoku::NNUE {
 
 /// Init the line-shape codes of all cells for an empty board (version 0).
 void Accumulator::initIndexTable() {
-	constexpr int length = 11; // length of line shape
-	constexpr int half = length / 2;
-
-	auto get_border_encoding = [=](int left, int right) -> uint32_t {
-		assert(0 <= left && left <= half);
-		assert(0 <= right && right <= half);
-
-		if (left == half && right == half)
-			return 0;
-		else if (right == half) {
-			uint32_t code = 2 * Power3[length];
-			int left_dist = half - left;
-			for (int i = 1; i < left_dist; i++)
-				code += 1 * Power3[length - i];
-			return code;
-		} else {
-			uint32_t code = 1 * Power3[length];
-			int left_dist = half - left;
-			int right_dist = half - right;
-			int right_twos = std::min(left_dist, right_dist);
-			int left_twos = std::min(left_dist, right_dist - 1);
-
-			for (int i = 0; i < right_twos; i++)
-				code += 2 * Power3[i];
-			for (int i = 0; i < left_twos; i++)
-				code += 2 * Power3[length - 1 - i];
-
-			for (int i = right_twos; i < right_dist - 1; i++)
-				code += 1 * Power3[i];
-			for (int i = left_twos; i < left_dist - 1; i++)
-				code += 1 * Power3[length - 1 - i];
-
-			return code;
-		}
-	};
-
-	for (int y = 0; y < boardSize; y++)
-		for (int x = 0; x < boardSize; x++) {
-			auto& idxs = indexTable[y * boardSize + x];
-			int distx0 = std::min(x, half);
-			int distx1 = std::min(boardSize - 1 - x, half);
-			int disty0 = std::min(y, half);
-			int disty1 = std::min(boardSize - 1 - y, half);
-
-			idxs[0] = get_border_encoding(distx0, distx1);
-			idxs[1] = get_border_encoding(disty0, disty1);
-			idxs[2] = get_border_encoding(std::min(distx0, disty1), std::min(distx1, disty0));
-			idxs[3] = get_border_encoding(std::min(distx0, disty0), std::min(distx1, disty1));
-
-			assert(idxs[0] < ShapeNum);
-			assert(idxs[1] < ShapeNum);
-			assert(idxs[2] < ShapeNum);
-			assert(idxs[3] < ShapeNum);
-		}
+	initEmptyLineIndexTable(indexTable);
 }
 
 Accumulator::Accumulator(const Weight& w) {
