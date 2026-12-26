@@ -138,8 +138,8 @@ python3 scripts/momoku_tune.py match --preset ltc \
   --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --workers 32 --output /tmp/exp/ltc
 
-# 4. 独立审计与交互式报告（固定节点或 nodestime 模式下可加 --replay 16 做逐局重放校验；浏览器打开 report.html 查看 LLR/Elo 曲线与 WW/LL 回放）
-python3 scripts/momoku_tune.py verify-games --dir /tmp/exp/ltc --replay 16
+# 4. 独立审计与交互式报告（真实棋钟逐局重判与统计核验；固定节点 / nodestime 模式可另加 --replay 16 抽样重放；浏览器打开 report.html 查看 LLR/Elo 曲线与 WW/LL 回放）
+python3 scripts/momoku_tune.py verify-games --dir /tmp/exp/ltc
 
 # 5. 红线审计并生成标准 PR 描述
 python3 scripts/momoku_tune.py pr-check --base-ref origin/master \

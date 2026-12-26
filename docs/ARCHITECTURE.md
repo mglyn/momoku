@@ -253,8 +253,8 @@ flowchart LR
 ### 4.2 非功能性性能优化（`[perf]` NFC）
 | 方向 | 实测结果 | 否决根因 |
 |---|---|---|
-| 子节点 TT 预取（`make_move` 前预取子表） | `-1.46%` NPS | 额外指令与缓存带宽竞争高于命中收益（9 组交替 1s 成对测速） |
-| `search`/`qsearch`/`MovePicker` 模板特化 | `-0.66%` / `-0.77%` NPS | 额外特化代码膨胀增加指令缓存压力（9 组交替 1s 成对测速） |
+| 子节点 TT 预取（`make_move` 前预取子表） | `-1.46%` NPS | 早期 32B 3-entry TT 下覆盖主搜索与 `qsearch`（9 组交替 1s 成对测速），额外指令与缓存带宽竞争高于命中收益 |
+| `search`/`qsearch`/`MovePicker` 模板特化 | `-0.66%` / `-0.77%` NPS | `NodeType` 模板（相对 `portable-lto`）与 `MovePicker` `P_main`/`P_VCF` 拆分（相对 `SearchManager final`）均因代码膨胀增加指令缓存压力 |
 | 禁用便携 Release LTO（MSVC 19.44 对照） | `-6.13%` NPS | 关闭 LTO 吞吐显著回退，故发布构建与基准默认开启 LTO |
 | `_candRow[15]` 增量行位棋盘（H13） | `-2.69%` NPS | 内层 32 邻居分支开销大于枚举节省（后由 `candCol[16]` 取代） |
 | `make_move_impl` 绕过 `COMB_TABLE` / 拆单边分支（H30 / P2） | `-0.17%` / `-0.70%` NPS | EPYC L2 下无条件查表快于高误预测分支 |

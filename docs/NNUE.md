@@ -1,6 +1,6 @@
 # NNUE 使用与性能优化指南
 
-Momoku 内置移植自 [Rapfi](https://github.com/dhbloo/rapfi) 的 **Mix9SVQ**（15×15 无禁手五子棋）双头 NNUE 推理引擎，同时提供局面价值评估（Value Head）与候选点先验排序（Policy Head）。本文档涵盖 NNUE 的构建、运行配置、Linux 透明大页内存控制、核心推理优化架构以及性能剖析与验证规范。
+Momoku 内置移植并重构自 [Rapfi 1387d11](https://github.com/dhbloo/rapfi/tree/1387d11312190ec66665d361ff07a7c70221b78a/Rapfi/eval) 的 **Mix9SVQ**（15×15 五子棋）双头 NNUE 推理引擎（配套 LZ4 源码来自同一上游版本，许可证随源码保留），同时提供局面价值评估（Value Head）与候选点先验排序（Policy Head）。本文档涵盖 NNUE 的构建、运行配置、Linux 透明大页内存控制、核心推理优化架构以及性能剖析与验证规范。
 
 ---
 
