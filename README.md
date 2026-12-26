@@ -7,8 +7,9 @@
 <p align="center">
   <a href="docs/BUILD.md">构建与运行</a> ·
   <a href="docs/PROTOCOL.md">引擎协议</a> ·
-  <a href="docs/TUNING_GUIDE.md">调优指南</a> ·
-  <a href="docs/TESTING.md">对局与验证</a>
+  <a href="docs/NNUE.md">NNUE 指南</a> ·
+  <a href="docs/TUNING_GUIDE.md">调优与验证</a> ·
+  <a href="docs/CLUSTER.md">集群评测</a>
 </p>
 
 Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程序通信。搜索支持经典棋型评估和 Rapfi Mix9SVQ NNUE，可以分析指定局面的最佳着法和后续变化。
@@ -67,8 +68,8 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 
 欢迎人类贡献者与 Coding Agent 参与搜索算法、NNUE 算子、时间管理、Web 界面及测试基础设施优化。
 
-- **了解架构与避坑**：先查阅 [架构与优化历史](docs/ARCHITECTURE.md) 与 [已证伪方案档案](docs/EXPERIMENTS.md)，避免重复验证已淘汰思路；优化方向与切入点见 [调优指南](docs/TUNING_GUIDE.md)。
-- **代码导航与构建**：模块划分见 [开发说明](docs/DEVELOPMENT.md)，Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)。
+- **架构、代码地图与避坑**：先查阅 [架构与优化历史](docs/ARCHITECTURE.md)（含模块划分、演进历史与完整已证伪方案档案），避免重复验证已淘汰思路。
+- **构建、调优与验证**：Linux / Windows MinGW / WASM 构建方式见 [构建与运行](docs/BUILD.md)，优化方向、SPRT/SPSA 验证、裁决规则与提交规范见 [调优与验证指南](docs/TUNING_GUIDE.md)，多机评测见 [分布式集群指南](docs/CLUSTER.md)。
 - **Coding Agent 入口**：直接遵循 [AGENTS.md](AGENTS.md)，可通过零依赖 CLI [scripts/momoku_tune.py](scripts/momoku_tune.py) 完成端到端编译、基准、SPRT 对局、审计与 PR 报告生成。
 - **交流与反馈**：欢迎加入 QQ 交流群 **`873375521`**（对弈交流、问题反馈与开发讨论），或提交 GitHub Issue / PR。
 

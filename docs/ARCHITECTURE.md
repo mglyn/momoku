@@ -253,12 +253,15 @@ flowchart LR
 ### 4.2 非功能性性能优化（`[perf]` NFC）
 | 方向 | 实测结果 | 否决根因 |
 |---|---|---|
-| 子节点 TT 预取（`docs/EXPERIMENTS.md`） | `-1.46%` NPS | 额外指令与缓存带宽竞争高于命中收益 |
-| `search`/`qsearch`/`MovePicker` 模板特化（`docs/EXPERIMENTS.md`） | `-0.66%` / `-0.77%` NPS | 代码膨胀增加指令缓存压力 |
+| 子节点 TT 预取（`make_move` 前预取子表） | `-1.46%` NPS | 额外指令与缓存带宽竞争高于命中收益（9 组交替 1s 成对测速） |
+| `search`/`qsearch`/`MovePicker` 模板特化 | `-0.66%` / `-0.77%` NPS | 额外特化代码膨胀增加指令缓存压力（9 组交替 1s 成对测速） |
+| 禁用便携 Release LTO（MSVC 19.44 对照） | `-6.13%` NPS | 关闭 LTO 吞吐显著回退，故发布构建与基准默认开启 LTO |
 | `_candRow[15]` 增量行位棋盘（H13） | `-2.69%` NPS | 内层 32 邻居分支开销大于枚举节省（后由 `candCol[16]` 取代） |
 | `make_move_impl` 绕过 `COMB_TABLE` / 拆单边分支（H30 / P2） | `-0.17%` / `-0.70%` NPS | EPYC L2 下无条件查表快于高误预测分支 |
 | `Accumulator::move` 跳过未变 codebook（H16/H39a） | `-0.04%` / `-1.39%` NPS | 射线上 codebook 几乎每格都变，分支误预测负收益 |
 | `starBlock4` 融合 `linearBatchCrelu`（H42） | `-1.77%` NPS | 寄存器压力上升引发溢出 |
+
+> 注：早期本地微基准中已保留的零行为变更项包括默认开启便携 Release LTO 以及 `SearchManager final`（9 组配对中位数 `+1.48%`，噪声区间内主要为封闭类型层次与去虚化而保留）。
 
 ---
 

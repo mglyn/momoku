@@ -32,9 +32,8 @@ python3 scripts/momoku_tune.py bench --engine <engine_bin> --depth 12 --nnue /pa
 python3 scripts/momoku_tune.py bench-ab --base <base_bin> --cand <cand_bin> --rounds 9 --depth 14 --nnue /path/to/mix9svqfreestyle_bsmix.bin.lz4
 ```
 
-Rejected and accepted local experiments are recorded in [docs/EXPERIMENTS.md](../docs/EXPERIMENTS.md) (see
-also [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) for the full search and
-NNUE optimization archive).
+Accepted and rejected search, NNUE, and local performance experiments are
+archived in [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) (Section 4).
 
 The deterministic per-workload signatures and final `bench_signature` catch
 accidental functional drift. Throughput is only a local performance signal;
