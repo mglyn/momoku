@@ -1385,7 +1385,8 @@ moves_loop:
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
-	const float lmpLimit = computeLmpLimit(depth, improving, params);
+	const SearchDepth originalDepth = depth;
+	float lmpLimit = computeLmpLimit(depth, improving, params);
 	const bool canPruneLoop = !rootNode && !ruleGuards.blockReductionAndLmp;
 	[[maybe_unused]] std::conditional_t<UseDb, DbSearch::RootMoveCursor, DbSearch::EmptyState> dbCursor{};
 	if constexpr (UseDb) {
@@ -1715,6 +1716,13 @@ moves_loop:
 					break;
 				} else {
 					alpha = value; // Update alpha! Always alpha < beta
+					// Rapfi/Stockfish alpha-improvement reduction: after raising alpha at a non-root PV node,
+					// reduce remaining moves once by 1.0 half-ply (0.5 full ply, lossless in 1/8-ply TT).
+					if (!rootNode && depth == originalDepth && depth > 4.0f && depth < 24.0f &&
+						std::abs(value) < 2000) {
+						depth -= 1.0f;
+						lmpLimit = computeLmpLimit(depth, improving, params);
+					}
 				}
 			}
 		}
@@ -1797,7 +1805,7 @@ moves_loop:
 
 	Bound bound = bestValue >= beta ? BOUND_LOWER : (PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER);
 
-	const Depth dbWriteDepth = static_cast<Depth>(std::floor(depth));
+	const Depth dbWriteDepth = static_cast<Depth>(std::floor(originalDepth));
 
 	if constexpr (UseDb) {
 		if (!dbConfig.readonly && !threads.stop.load(std::memory_order_relaxed) && !(rootNode && thisThread->pvIdx))
@@ -1819,7 +1827,7 @@ moves_loop:
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && !skipTtForBlock) {
 		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttEval,
+		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, originalDepth, bestMove, ttEval,
 					   tt.generation());
 	}
 
