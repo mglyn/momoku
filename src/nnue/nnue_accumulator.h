@@ -49,7 +49,8 @@ class Accumulator {
 		--currentVersion;
 	}
 	std::tuple<float, float, float> evaluateValue(const Weight& w) const;
-	void evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores) const;
+	void evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores,
+						const PolicyGaugeCalibration* gauge = nullptr, float* outGaugeOffset = nullptr) const;
 
   private:
 	static constexpr int boardSize = BoardDim;

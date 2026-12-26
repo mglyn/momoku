@@ -276,6 +276,27 @@ struct DualState {
 															  " idx=" + std::to_string(i));
 			}
 		}
+
+		// Verify per-position scalar PolicyGaugeCalibration matches scalar oracle bit-for-bit across all 3 sources.
+		constexpr std::array<nnue::PolicyGaugeCalibration::FeatureSource, 3> sources{
+			nnue::PolicyGaugeCalibration::FeatureSource::Layer0I8Div128,
+			nnue::PolicyGaugeCalibration::FeatureSource::Layer1I8Div128,
+			nnue::PolicyGaugeCalibration::FeatureSource::Layer0Layer1I8Div128,
+		};
+		for (auto src : sources) {
+			nnue::PolicyGaugeCalibration g;
+			g.source = src;
+			for (size_t i = 0; i < g.weights.size(); ++i)
+				g.weights[i] = static_cast<float>(static_cast<int>(i) - 63) * 0.0137f;
+			g.bias = -0.421875f;
+			float offRef = 0.0f, offAct = 0.0f;
+			ref::evalPolicyHead(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), 4, scRef.data(), &g,
+								&offRef);
+			act::evalPolicyHead(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), 4, scAct.data(), &g,
+								&offAct);
+			check(floatBitsEqual(offRef, offAct), std::string("evalPolicyHead gauge offset mismatch in ") + label +
+													  " source=" + std::to_string(static_cast<int>(src)));
+		}
 	}
 };
 

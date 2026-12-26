@@ -48,6 +48,7 @@ class MovePicker {
 	bool wideExpanded;
 	bool usedCompactCandidates;
 	int16_t curScore;
+	int policyGaugeDelta;
 	int curIdx;
 	int endIdx;
 
@@ -95,6 +96,9 @@ class MovePicker {
 	}
 	int curMoveScore() const {
 		return curScore;
+	}
+	int curPolicyPruneScore() const {
+		return static_cast<int>(curScore) + policyGaugeDelta;
 	}
 };
 

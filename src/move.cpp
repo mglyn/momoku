@@ -26,6 +26,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cmath>
 
 enum MoveStage {
 	M_main_tt,
@@ -327,7 +328,7 @@ MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh
 					   const ContinuationHistory* c2, bool wideRange)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
 	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange), wideExpanded(wideRange),
-	  usedCompactCandidates(false), curScore(0), curIdx(0), endIdx(0) {
+	  usedCompactCandidates(false), curScore(0), policyGaugeDelta(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -741,6 +742,7 @@ void MovePicker::genVCFMove() {
 void MovePicker::extraScore() {
 	const int count = endIdx - curIdx;
 	hasPolicy = false;
+	policyGaugeDelta = 0;
 	if (count <= 0)
 		return;
 
@@ -761,8 +763,14 @@ void MovePicker::extraScore() {
 	const StateInfo& st = pos.st();
 
 	float nnueLogits[MAX_MOVE];
+	float gaugeOffset = 0.0f;
 	if (useNnuePolicy)
-		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
+		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits, &gaugeOffset);
+	if (hasPolicy && gaugeOffset != 0.0f) {
+		const double scaled = static_cast<double>(gaugeOffset) * static_cast<double>(params->nnuePolicyWeight);
+		if (std::isfinite(scaled))
+			policyGaugeDelta = static_cast<int>(std::llround(std::clamp(scaled, -30000.0, 30000.0)));
+	}
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;

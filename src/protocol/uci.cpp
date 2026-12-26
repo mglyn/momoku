@@ -240,6 +240,13 @@ bool set_option(Engine& engine, const UciSession::Limits& limits, int& boardSize
 		const Piece side = name == "NNUEBlackFile" ? P1 : P2;
 		return engine.load_nnue_side(side, value, error);
 	}
+	if (name == "NNUEPolicyGaugeFile") {
+		if (boardSize != 15) {
+			error = "Rapfi NNUE requires BoardSize 15";
+			return false;
+		}
+		return engine.load_nnue_policy_gauge(value, error);
+	}
 	if (name == "NNUEHugePages") {
 		auto mode = parse_huge_page_mode(value);
 		if (!mode) {
@@ -531,6 +538,7 @@ void UciSession::print_uci_options() const {
 	emit("option name NNUEFile type string default <internal>");
 	emit("option name NNUEBlackFile type string default <internal>");
 	emit("option name NNUEWhiteFile type string default <internal>");
+	emit("option name NNUEPolicyGaugeFile type string default <none>");
 	emit("option name NNUEHugePages type combo default auto var auto var on var off");
 	emit("option name EvalFile type string default <internal>");
 	emit("option name PolicyFile type string default <internal>");

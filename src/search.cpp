@@ -1499,9 +1499,10 @@ moves_loop:
 				continue;
 
 			// Direct shallow policy pruning: MovePicker yields NNUE-scored moves in descending
-			// score order, so once curMoveScore() falls below the depth threshold, all remaining
-			// moves in the picker also fall below it and we can break cleanly.
-			if (should_policy_prune(moveFromPicker, mp.hasPolicyScore(), opT5, depth, mp.curMoveScore(), params))
+			// score order, so once curMoveScore() (+ uniform per-position gaugeDelta) falls
+			// below the depth threshold, all remaining moves in the picker also fall below it
+			// and we can break cleanly without altering MovePicker ordering.
+			if (should_policy_prune(moveFromPicker, mp.hasPolicyScore(), opT5, depth, mp.curPolicyPruneScore(), params))
 				break;
 		}
 
@@ -1590,8 +1591,8 @@ moves_loop:
 																		   mainHistory[us][move][HIST_QUIET], depth)
 										   : 0.0f;
 			SearchDepth reduction =
-				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
+				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curPolicyPruneScore(),
+									  ss->ttPv, cutNode, improving || opT, givesThreat, params, histDeltaPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],

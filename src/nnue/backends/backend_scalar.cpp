@@ -355,7 +355,8 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores) {
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge,
+					float* outGaugeOffset) {
 	int32_t globalSum[FeatureDim];
 	sumValueGroups(globalSum, valueSum);
 
@@ -367,6 +368,9 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 	linearI8<PolicyDim * 2, FeatureDim, false>(layer1i32, layer0, bucket.policy_pwconv_layer_l1.weight,
 											   bucket.policy_pwconv_layer_l1.bias);
 	creluI32ToI8<PolicyDim * 2, 7, false>(layer1, layer1i32);
+
+	if (gauge && outGaugeOffset)
+		*outGaugeOffset = evalPolicyGaugePermuted(*gauge, layer0, layer1, [](int i) noexcept { return i; });
 
 	constexpr int DynWSize = PolicyPWConvDim * PolicyDim;
 	int32_t layer2i32[DynWSize + PolicyPWConvDim];
@@ -431,8 +435,9 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 }
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-					const int* candidates, int count, float* scores) {
-	scalar::evalPolicyHead(valueSum, bucket, mapConv, curOuterTbl, candidates, count, scores);
+					const int* candidates, int count, float* scores, const PolicyGaugeCalibration* gauge,
+					float* outGaugeOffset) {
+	scalar::evalPolicyHead(valueSum, bucket, mapConv, curOuterTbl, candidates, count, scores, gauge, outGaugeOffset);
 }
 
 } // namespace Momoku::NNUE::backend

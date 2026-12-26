@@ -35,6 +35,13 @@ bool loadSide(Piece side, const std::string& path, std::string& error, Rule rule
 // for both unloads NNUE.
 bool loadPair(const std::string& blackPath, const std::string& whitePath, std::string& error,
 			  Rule rule = Rule::Freestyle);
+// Load or clear an optional per-position scalar policy gauge sidecar JSON bound by
+// SHA-256 to the currently loaded NNUE weight(s). Passing "<none>", "<internal>", or ""
+// clears the active gauge. Automatically cleared if weights are unloaded or switched
+// to a different SHA-256.
+bool loadPolicyGauge(const std::string& path, std::string& error);
+void clearPolicyGauge();
+bool hasPolicyGauge();
 void unload();
 // Unload any loaded or staged weights that do not support `rule`.
 bool unloadIfIncompatible(Rule rule);
@@ -63,7 +70,10 @@ bool isDualWeight();
 const char* isa();
 int evaluate(const Position& position, float* wdl = nullptr);
 // Evaluates Rapfi NNUE policy logits for the given candidate squares (outScores
-// receives raw float logits, one per candidate). Returns false if NNUE is off.
-bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores);
+// receives raw float logits, one per candidate). When an NNUEPolicyGaugeFile is active
+// and outGaugeOffset is non-null, writes the per-position scalar gauge offset c(x)
+// (0.0f when no gauge sidecar is active). Returns false if NNUE is off.
+bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores,
+					float* outGaugeOffset = nullptr);
 
 } // namespace Nnue

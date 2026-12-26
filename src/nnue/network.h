@@ -18,11 +18,13 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <string>
 #include <utility>
 
 #if defined(__linux__)
@@ -180,6 +182,19 @@ static_assert(offsetof(Weight::HeadBucket, value_l1) % 64 == 0);
 static_assert(offsetof(Weight::HeadBucket, policy_output_weight) % 16 == 0);
 static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
 
+struct PolicyGaugeCalibration {
+	enum class FeatureSource : uint8_t {
+		None = 0,
+		Layer0I8Div128 = 1,
+		Layer1I8Div128 = 2,
+		Layer0Layer1I8Div128 = 3,
+	};
+	FeatureSource source = FeatureSource::None;
+	std::string expectedWeightSha256;
+	std::array<float, FeatureDim + PolicyDim * 2> weights{};
+	float bias = 0.0f;
+};
+
 struct NetworkHeader {
 	uint32_t archHash = 0;
 	uint32_t ruleMask = 0;
@@ -190,9 +205,11 @@ struct LoadedNetwork {
 	std::shared_ptr<const Weight> weight;
 	uint32_t ruleMask = 0;
 	uint32_t boardSizeMask = 0;
+	std::string sha256;
 };
 
 NetworkHeader inspectNetworkHeader(const char* path);
 LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask = 0, bool useHugePages = true);
+std::shared_ptr<const PolicyGaugeCalibration> loadPolicyGaugeCalibration(const char* path);
 
 } // namespace Momoku::NNUE
