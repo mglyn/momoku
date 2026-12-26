@@ -911,9 +911,12 @@ void Worker::iterative_deepening() {
 			int failedHighCnt = 0;
 			bool remainingBlocked = false;
 			while (true) {
-				// Adjust the effective depth searched, but ensure at least one
-				// effective increment for every four searchAgain steps (see issue #2717).
-				int adjustedDepth = std::max(1, rootDepth - failedHighCnt / 4);
+				// Stockfish-style fail-high depth reduction: above shallow tactical depths
+				// (rootDepth >= 10 half-plies = 5 full plies), drop 1.0 half-ply per
+				// consecutive non-decisive fail-high, capped at 3 half-plies.
+				const SearchDepth fhRed = rootDepth >= 10 ? static_cast<SearchDepth>(std::min(failedHighCnt, 3)) : 0.0f;
+				const SearchDepth adjustedDepth =
+					std::max<SearchDepth>(1.0f, static_cast<SearchDepth>(rootDepth) - fhRed);
 				rootDelta = beta - alpha;
 
 				bestValue = dbSearchActive ? search<true>(Root, rootPos, ss, alpha, beta, adjustedDepth, false)
@@ -952,7 +955,8 @@ void Worker::iterative_deepening() {
 					failedHighCnt = 0;
 				} else if (bestValue >= beta) {
 					beta = std::min(bestValue + delta, VALUE_INFINITE);
-					++failedHighCnt;
+					if (!is_decisive(bestValue))
+						++failedHighCnt;
 				} else {
 					break;
 				}
