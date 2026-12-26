@@ -75,4 +75,4 @@ Momoku 使用 C++20 编写，通过标准输入输出与棋盘界面或对局程
 
 ## 开源协议与致谢
 
-Momoku 以 [GPL-3.0-only](LICENSE) 发布。搜索与调优借鉴了 [Stockfish](https://github.com/official-stockfish/Stockfish)，NNUE 推理移植自 [Rapfi](https://github.com/dhbloo/rapfi)。
+Momoku 以 [GPL-3.0-only](LICENSE) 发布（二次分发二进制或衍生版本时请遵循协议提供源码并保留版权与许可声明）。搜索与调优借鉴了 [Stockfish](https://github.com/official-stockfish/Stockfish)，NNUE 推理移植自 [Rapfi](https://github.com/dhbloo/rapfi)。
