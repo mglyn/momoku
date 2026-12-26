@@ -232,9 +232,11 @@ SingularDecision compute_singular_decision(Value singularValue, Value singularBe
 	return {0.0f, false};
 }
 
-int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, const SearchParams& params) {
+int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, const SearchParams& params,
+					   bool opponentWorsening) {
 	const float perHalfPly = static_cast<float>(hasTtMove ? params.futilityTtSlope : params.futilitySlope);
-	const float effDepth = std::max(0.0f, depth - (improving ? 3.0f : 2.0f));
+	const float effDepth =
+		std::max(0.0f, depth - 2.0f - (improving ? 1.0f : 0.0f) - (opponentWorsening ? 0.25f : 0.0f));
 	return static_cast<int>(static_cast<float>(params.futilityBase) + perHalfPly * effDepth);
 }
 
@@ -1332,10 +1334,14 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 
 	// Step 7. Reverse futility pruning (static null move pruning)
 	// Allow pruning even when a TT move exists, tightening the margin when improving
-	// and adding a safety buffer when a TT move is present.
+	// or when the opponent's last free reply worsened their position (Stockfish 17 opponentWorsening).
 	{
 		const bool improving = !opT && is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
-		const int futMargin = compute_rfp_margin(depth, improving, ttData.move != Square::NONE, params);
+		const bool oppHadForcedReply = ss->ply >= 2 && (ss - 2)->moveFT[us] >= TH3;
+		const bool opponentWorsening = !opT && !oppHadForcedReply && is_valid((ss - 1)->staticEval) &&
+									   (ss->staticEval + (ss - 1)->staticEval > 12);
+		const int futMargin =
+			compute_rfp_margin(depth, improving, ttData.move != Square::NONE, params, opponentWorsening);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
 		if (!PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) &&
 			!ss->ttPv && !contB4 && depth < static_cast<float>(params.futilityMaxDepth) && !is_loss(beta) &&
@@ -1385,6 +1391,9 @@ moves_loop:
 	// Step 12. Loop through all pseudo-legal moves until no moves remain
 	// or a beta cutoff occurs.
 	const bool improving = is_valid((ss - 2)->staticEval) && ss->staticEval > (ss - 2)->staticEval;
+	const bool oppHadForcedReply = ss->ply >= 2 && (ss - 2)->moveFT[us] >= TH3;
+	const bool opponentWorsening =
+		!opT && !oppHadForcedReply && is_valid((ss - 1)->staticEval) && (ss->staticEval + (ss - 1)->staticEval > 12);
 	const float lmpLimit = computeLmpLimit(depth, improving, params);
 	const bool canPruneLoop = !rootNode && !ruleGuards.blockReductionAndLmp;
 	[[maybe_unused]] std::conditional_t<UseDb, DbSearch::RootMoveCursor, DbSearch::EmptyState> dbCursor{};
@@ -1589,9 +1598,11 @@ moves_loop:
 										   ? compute_history_lmr_delta_ply(mainHistory[us][move][HIST_THREAT],
 																		   mainHistory[us][move][HIST_QUIET], depth)
 										   : 0.0f;
+			const float oppWorseDeltaPly =
+				(applyPolicyLmr && !opT && !oppHadForcedReply && !improving && !opponentWorsening) ? 0.125f : 0.0f;
 			SearchDepth reduction =
 				compute_lmr_reduction(depth, moveCount, baseReduction, applyPolicyLmr, mp.curMoveScore(), ss->ttPv,
-									  cutNode, improving || opT, givesThreat, params, histDeltaPly);
+									  cutNode, improving || opT, givesThreat, params, histDeltaPly + oppWorseDeltaPly);
 			// Rapfi-style useless-defend LMR: under opT, reduce distant non-blocking defense moves
 			// (distance > 4 from opponent's last move) by `policyLmrUselessDefend` half-plies.
 			reduction += useless_defend_lmr_bonus(applyPolicyLmr, ruleGuards.blockReductionAndLmp, opT, ss->moveFT[op],
