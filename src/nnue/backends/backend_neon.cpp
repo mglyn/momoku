@@ -1085,6 +1085,676 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 	}
 }
 
+namespace {
+
+template <int F> inline void sumMix10ValueGroups(int32_t global[F], const mix10::ValueSumType<F>& valueSum) {
+	for (int off = 0; off < F; off += 4) {
+		int32x4_t acc = vld1q_s32(valueSum.group[0][0].data() + off);
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[0][1].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[0][2].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[1][0].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[1][1].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[1][2].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[2][0].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[2][1].data() + off));
+		acc = vaddq_s32(acc, vld1q_s32(valueSum.group[2][2].data() + off));
+		vst1q_s32(global + off, acc);
+	}
+}
+
+// Exact unsigned-byte x signed-byte pairwise dot product with int16 saturation,
+// >> 7 shift, and int8 saturation (bit-exact with scalar and x86 maddubs_epi16).
+template <int OutSize>
+NNUE_FORCE_INLINE void dot2U8I8Neon(int8_t out[OutSize], const int8_t u8[OutSize * 2], const int8_t i8[OutSize * 2]) {
+	static_assert(OutSize % 8 == 0);
+	for (int i = 0; i < OutSize; i += 8) {
+		const uint8x16_t uv = vld1q_u8(reinterpret_cast<const uint8_t*>(u8 + 2 * i));
+		const int8x16_t sv = vld1q_s8(i8 + 2 * i);
+		const int16x8_t uLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(uv)));
+		const int16x8_t uHi = vreinterpretq_s16_u16(vmovl_high_u8(uv));
+		const int16x8_t sLo = vmovl_s8(vget_low_s8(sv));
+		const int16x8_t sHi = vmovl_high_s8(sv);
+
+		const int32x4_t p0 = vmull_s16(vget_low_s16(uLo), vget_low_s16(sLo));
+		const int32x4_t p1 = vmull_high_s16(uLo, sLo);
+		const int32x4_t p2 = vmull_s16(vget_low_s16(uHi), vget_low_s16(sHi));
+		const int32x4_t p3 = vmull_high_s16(uHi, sHi);
+
+		const int32x4_t sumLo = vpaddq_s32(p0, p1);
+		const int32x4_t sumHi = vpaddq_s32(p2, p3);
+		const int16x8_t sat16 = vshrq_n_s16(vqmovn_high_s32(vqmovn_s32(sumLo), sumHi), 7);
+		vst1_s8(out + i, vqmovn_s16(sat16));
+	}
+}
+
+template <int F>
+NNUE_FORCE_INLINE void accumulateMix10ConvAndValue(const mix10::Weight<F>& w, int cx, int cy, int16x8_t oldFeats[F / 8],
+												   int16x8_t newFeats[F / 8],
+												   std::array<int16_t, mix10::FeatDWConvDim>* deltaConv,
+												   mix10::ValueSumType<F>& valueSumNew) {
+	constexpr int NumVecs = F / 8;
+	for (int b = 0; b < 4; ++b) {
+		oldFeats[b] = slli16<2>(oldFeats[b]);
+		newFeats[b] = slli16<2>(newFeats[b]);
+	}
+	const int outerBase = cy * OuterBoardDim + cx;
+	for (int dy = 0, rowOff = outerBase; dy <= 2; ++dy, rowOff += OuterBoardDim) {
+		for (int dx = 0; dx <= 2; ++dx) {
+			const int16_t* convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+			int16_t* convPtr = deltaConv[rowOff + dx].data();
+			for (int b = 0; b < 4; ++b) {
+				const int16x8_t convW = vld1q_s16(convWeightBase + b * 8);
+				const int16x8_t delta = vsubq_s16(mulhi16(convW, newFeats[b]), mulhi16(convW, oldFeats[b]));
+				vst1q_s16(convPtr + b * 8, vaddq_s16(vld1q_s16(convPtr + b * 8), delta));
+			}
+		}
+	}
+
+	int32_t* vGroup = valueSumNew.group[GroupIndex15[cy]][GroupIndex15[cx]].data();
+	for (int b = 4; b < NumVecs; ++b) {
+		const int16x8_t diff = vsubq_s16(newFeats[b], oldFeats[b]);
+		const int32x4_t d0 = vmovl_s16(vget_low_s16(diff));
+		const int32x4_t d1 = vmovl_high_s16(diff);
+		vst1q_s32(vGroup + (2 * b + 0) * 4, vaddq_s32(vld1q_s32(vGroup + (2 * b + 0) * 4), d0));
+		vst1q_s32(vGroup + (2 * b + 1) * 4, vaddq_s32(vld1q_s32(vGroup + (2 * b + 1) * 4), d1));
+	}
+}
+
+template <int F>
+inline void updateMix10SharedSmall(mix10::ValueSumType<F>& valueSum, const mix10::HeadBucket<F>& bucket) {
+	if (valueSum.small_valid)
+		return;
+
+	alignas(16) int32_t globalSum[F];
+	sumMix10ValueGroups<F>(globalSum, valueSum);
+
+	alignas(16) int8_t layer0[F];
+	creluI32ToI8<F, 8, true>(layer0, globalSum);
+
+	alignas(16) int8_t layer1[mix10::ValueDim];
+	linearI8Crelu<mix10::ValueDim, F, false, 7, false>(layer1, layer0, bucket.value_small_l1.weight,
+													   bucket.value_small_l1.bias);
+	linearI8Crelu<mix10::ValueDim, mix10::ValueDim, false, 7, false>(
+		valueSum.small_value_feature.data(), layer1, bucket.value_small_l2.weight, bucket.value_small_l2.bias);
+	valueSum.small_valid = true;
+}
+
+template <int F>
+inline void updateMix10SharedLarge(mix10::ValueSumType<F>& valueSum, const mix10::HeadBucket<F>& bucket) {
+	if (valueSum.large_valid)
+		return;
+
+	updateMix10SharedSmall<F>(valueSum, bucket);
+
+	alignas(16) int8_t group0In[ValueGroupGrid][ValueGroupGrid][F];
+	for (int i = 0; i < ValueGroupGrid; ++i)
+		for (int j = 0; j < ValueGroupGrid; ++j)
+			creluI32ToI8<F, 5, true>(group0In[i][j], valueSum.group[i][j].data());
+
+	alignas(16) int8_t gate[F * 2];
+	linearI8Crelu<F * 2, mix10::ValueDim, false, 7, true>(gate, valueSum.small_value_feature.data(),
+														  bucket.value_gate.weight, bucket.value_gate.bias);
+
+	alignas(16) int8_t group0[ValueGroupGrid][ValueGroupGrid][F];
+	for (int i = 0; i < ValueGroupGrid; ++i) {
+		for (int j = 0; j < ValueGroupGrid; ++j) {
+			dot2U8I8Neon<F / 2>(group0[i][j], group0In[i][j], gate);
+			dot2U8I8Neon<F / 2>(group0[i][j] + F / 2, group0In[i][j], gate + F);
+		}
+	}
+
+	alignas(16) int8_t group1[ValueGroupGrid][ValueGroupGrid][mix10::ValueDim];
+	linearI8CreluBatch4<mix10::ValueDim, F, true, 7, false>(group1[0][0], group1[0][2], group1[2][0], group1[2][2],
+															group0[0][0], group0[0][2], group0[2][0], group0[2][2],
+															bucket.value_corner.weight, bucket.value_corner.bias);
+	linearI8CreluBatch4<mix10::ValueDim, F, true, 7, false>(group1[0][1], group1[1][0], group1[1][2], group1[2][1],
+															group0[0][1], group0[1][0], group0[1][2], group0[2][1],
+															bucket.value_edge.weight, bucket.value_edge.bias);
+	linearI8Crelu<mix10::ValueDim, F, true, 7, false>(group1[1][1], group0[1][1], bucket.value_center.weight,
+													  bucket.value_center.bias);
+
+	alignas(16) int8_t group2[2][2][mix10::ValueDim];
+	for (int off = 0; off < mix10::ValueDim; off += 16) {
+		const int8x16_t v00 = vld1q_s8(group1[0][0] + off);
+		const int8x16_t v01 = vld1q_s8(group1[0][1] + off);
+		const int8x16_t v02 = vld1q_s8(group1[0][2] + off);
+		const int8x16_t v10 = vld1q_s8(group1[1][0] + off);
+		const int8x16_t v11 = vld1q_s8(group1[1][1] + off);
+		const int8x16_t v12 = vld1q_s8(group1[1][2] + off);
+		const int8x16_t v20 = vld1q_s8(group1[2][0] + off);
+		const int8x16_t v21 = vld1q_s8(group1[2][1] + off);
+		const int8x16_t v22 = vld1q_s8(group1[2][2] + off);
+
+		const int8x16_t a01 = avgU8(v00, v01);
+		const int8x16_t a11 = avgU8(v10, v11);
+		const int8x16_t b01 = avgU8(v01, v02);
+		const int8x16_t b11 = avgU8(v11, v12);
+		vst1q_s8(group2[0][0] + off, avgU8(a01, a11));
+		vst1q_s8(group2[0][1] + off, avgU8(b01, b11));
+		vst1q_s8(group2[1][0] + off, avgU8(a11, avgU8(v20, v21)));
+		vst1q_s8(group2[1][1] + off, avgU8(b11, avgU8(v21, v22)));
+	}
+
+	alignas(16) int8_t layer0[mix10::ValueDim * 5];
+	std::memcpy(layer0, valueSum.small_value_feature.data(), mix10::ValueDim);
+	linearI8CreluBatch4<mix10::ValueDim, mix10::ValueDim, false, 7, false>(
+		layer0 + 1 * mix10::ValueDim, layer0 + 2 * mix10::ValueDim, layer0 + 3 * mix10::ValueDim,
+		layer0 + 4 * mix10::ValueDim, group2[0][0], group2[0][1], group2[1][0], group2[1][1], bucket.value_quad.weight,
+		bucket.value_quad.bias);
+
+	alignas(16) int8_t layer1[mix10::ValueDim];
+	linearI8Crelu<mix10::ValueDim, mix10::ValueDim * 5, false, 7, false>(layer1, layer0, bucket.value_l1.weight,
+																		 bucket.value_l1.bias);
+	linearI8Crelu<mix10::ValueDim, mix10::ValueDim, false, 7, false>(valueSum.large_value_feature.data(), layer1,
+																	 bucket.value_l2.weight, bucket.value_l2.bias);
+	valueSum.large_valid = true;
+}
+
+template <int DynOut, int DynIn>
+void computeMix10DynamicWeightsNeon(int16_t pwW[DynOut * DynIn], int32_t pwB[DynOut],
+									const int8_t layer1[mix10::ValueDim],
+									const FCWeight<DynOut*(DynIn + 1), mix10::ValueDim>& fc) {
+	constexpr int DynWSize = DynOut * DynIn;
+	constexpr int TileOut = 64;
+	constexpr int TileBatches = TileOut / 4;
+	for (int o0 = 0; o0 < DynWSize; o0 += TileOut) {
+		int32x4_t acc[TileBatches];
+		for (int t = 0; t < TileBatches; ++t)
+			acc[t] = vld1q_s32(fc.bias + o0 + t * 4);
+		accumLinearTile<TileBatches, mix10::ValueDim, false>(acc, layer1, fc.weight + o0 * mix10::ValueDim);
+		for (int t = 0; t < TileBatches; t += 2) {
+			const int16x8_t packed16 = vqmovn_high_s32(vqmovn_s32(acc[t]), acc[t + 1]);
+			vst1q_s16(pwW + o0 + t * 4, packed16);
+		}
+	}
+	int32x4_t bAcc[4];
+	for (int t = 0; t < 4; ++t)
+		bAcc[t] = vld1q_s32(fc.bias + DynWSize + t * 4);
+	accumLinearTile<4, mix10::ValueDim, false>(bAcc, layer1, fc.weight + DynWSize * mix10::ValueDim);
+	for (int t = 0; t < 4; ++t)
+		vst1q_s32(pwB + t * 4, slli32<7>(bAcc[t]));
+}
+
+} // namespace
+
+template <int F> void preprocessMix10Weights(mix10::Weight<F>& w) {
+	constexpr int LinearChunk = HasDotProd ? 4 : 2;
+	constexpr int Batch4Chunk = HasI8mm ? 8 : LinearChunk;
+	for (int bucketIdx = 0; bucketIdx < mix10::NumHeadBucket; ++bucketIdx) {
+		auto& b = w.buckets[bucketIdx];
+
+		transposeTiles<mix10::ValueDim, mix10::ValueDim, LinearChunk, 64>(b.policy_small_pwconv_weight_1.weight);
+		transposeDynamicWeightRowsChunk1<mix10::PolicySOutDim, mix10::PolicySInDim, mix10::ValueDim>(
+			b.policy_small_pwconv_weight_2.weight, b.policy_small_pwconv_weight_2.bias);
+		transposeTiles<mix10::PolicySOutDim*(mix10::PolicySInDim + 1), mix10::ValueDim, LinearChunk, 64>(
+			b.policy_small_pwconv_weight_2.weight);
+
+		transposeTiles<mix10::ValueDim, mix10::ValueDim, LinearChunk, 64>(b.policy_large_pwconv_weight_0.weight);
+		transposeDynamicWeightRowsChunk1<mix10::PolicyLMidDim, mix10::PolicyLInDim, mix10::ValueDim>(
+			b.policy_large_pwconv_weight_1.weight, b.policy_large_pwconv_weight_1.bias);
+		transposeTiles<mix10::PolicyLMidDim*(mix10::PolicyLInDim + 1), mix10::ValueDim, LinearChunk, 64>(
+			b.policy_large_pwconv_weight_1.weight);
+
+		transposeDynamicWeightRowsChunk1<mix10::PolicyLOutDim, mix10::PolicyLMidDim, mix10::ValueDim>(
+			b.policy_large_pwconv_weight_2.weight, b.policy_large_pwconv_weight_2.bias);
+		transposeTiles<mix10::PolicyLOutDim*(mix10::PolicyLMidDim + 1), mix10::ValueDim, LinearChunk, 64>(
+			b.policy_large_pwconv_weight_2.weight);
+
+		transposeTiles<mix10::ValueDim, F, LinearChunk, 64>(b.value_small_l1.weight);
+		transposeTiles<mix10::ValueDim, mix10::ValueDim, LinearChunk, 64>(b.value_small_l2.weight);
+
+		transposeTiles<F * 2, mix10::ValueDim, LinearChunk, 64>(b.value_gate.weight);
+		transposeTiles<mix10::ValueDim, F, Batch4Chunk, 16>(b.value_corner.weight);
+		transposeTiles<mix10::ValueDim, F, Batch4Chunk, 16>(b.value_edge.weight);
+		transposeTiles<mix10::ValueDim, F, LinearChunk, 64>(b.value_center.weight);
+		transposeTiles<mix10::ValueDim, mix10::ValueDim, Batch4Chunk, 16>(b.value_quad.weight);
+
+		transposeTiles<mix10::ValueDim, mix10::ValueDim * 5, LinearChunk, 64>(b.value_l1.weight);
+		transposeTiles<mix10::ValueDim, mix10::ValueDim, LinearChunk, 64>(b.value_l2.weight);
+		if constexpr (!HasDotProd) {
+			transposeTiles<4, mix10::ValueDim, 2, 4>(b.value_small_l3.weight);
+			transposeTiles<4, mix10::ValueDim, 2, 4>(b.value_l3.weight);
+		}
+	}
+}
+
+template <int F>
+void mix10AccumInit(const mix10::Weight<F>& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, F>* mapSum, std::array<int16_t, mix10::FeatDWConvDim>* mapConv,
+					mix10::ValueSumType<F>& valueSum0) {
+	constexpr int NumVecs = F / 8;
+	const int16x8_t zero = vdupq_n_s16(0);
+	for (int i = 0; i < OuterCells; ++i)
+		std::memcpy(mapConv[i].data(), w.feature_dwconv_bias, sizeof(w.feature_dwconv_bias));
+	std::memset(&valueSum0, 0, sizeof(valueSum0));
+
+	for (int y = 0, innerIdx = 0; y < BoardDim; ++y) {
+		for (int x = 0; x < BoardDim; ++x, ++innerIdx) {
+			int16_t* ms = mapSum[innerIdx].data();
+			const int16_t* r0 = w.rowPtr(0, w.rowIndex(0, indexTable[innerIdx][0]));
+			const int16_t* r1 = w.rowPtr(0, w.rowIndex(0, indexTable[innerIdx][1]));
+			const int16_t* r2 = w.rowPtr(1, w.rowIndex(1, indexTable[innerIdx][2]));
+			const int16_t* r3 = w.rowPtr(1, w.rowIndex(1, indexTable[innerIdx][3]));
+
+			int16x8_t feat[NumVecs];
+			for (int b = 0; b < NumVecs; ++b) {
+				int16x8_t s = vaddq_s16(vld1q_s16(r0 + b * 8), vld1q_s16(r1 + b * 8));
+				int16x8_t t = vaddq_s16(vld1q_s16(r2 + b * 8), vld1q_s16(r3 + b * 8));
+				s = vaddq_s16(s, t);
+				vst1q_s16(ms + b * 8, s);
+				feat[b] = vmaxq_s16(s, zero);
+			}
+
+			for (int b = 0; b < 4; ++b) {
+				const int16x8_t convIn = slli16<2>(feat[b]);
+				for (int dy = 0; dy <= 2; ++dy) {
+					for (int dx = 0; dx <= 2; ++dx) {
+						const int outerIdx = (y + dy) * OuterBoardDim + (x + dx);
+						const int16x8_t convW = vld1q_s16(w.feature_dwconv_weight[8 - dy * 3 - dx] + b * 8);
+						int16_t* dst = mapConv[outerIdx].data() + b * 8;
+						vst1q_s16(dst, vaddq_s16(vld1q_s16(dst), mulhi16(convW, convIn)));
+					}
+				}
+			}
+
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			for (int b = 4; b < NumVecs; ++b) {
+				vst1q_s32(vGroup + (2 * b + 0) * 4,
+						  vaddq_s32(vld1q_s32(vGroup + (2 * b + 0) * 4), vmovl_s16(vget_low_s16(feat[b]))));
+				vst1q_s32(vGroup + (2 * b + 1) * 4,
+						  vaddq_s32(vld1q_s32(vGroup + (2 * b + 1) * 4), vmovl_high_s16(feat[b])));
+			}
+		}
+	}
+
+	for (int y = 0, outerIdx = OuterBoardDim + 1; y < BoardDim; ++y, outerIdx += 2) {
+		for (int x = 0; x < BoardDim; ++x, ++outerIdx) {
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			const int16_t* mc = mapConv[outerIdx].data();
+			for (int b = 0; b < 4; ++b) {
+				const int16x8_t r = vmaxq_s16(vld1q_s16(mc + b * 8), zero);
+				vst1q_s32(vGroup + (2 * b + 0) * 4,
+						  vaddq_s32(vld1q_s32(vGroup + (2 * b + 0) * 4), vmovl_s16(vget_low_s16(r))));
+				vst1q_s32(vGroup + (2 * b + 1) * 4, vaddq_s32(vld1q_s32(vGroup + (2 * b + 1) * 4), vmovl_high_s16(r)));
+			}
+		}
+	}
+}
+
+template <int F>
+void mix10AccumApplyChanges(const mix10::Weight<F>& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerOldRow[4], const uint32_t centerNewRow[4],
+							const mix10::OnePointChange* changes, int changeCount, std::array<int16_t, F>* mapSum,
+							std::array<int16_t, mix10::FeatDWConvDim>* deltaConv,
+							const mix10::ValueSumType<F>& valueSumOld, mix10::ValueSumType<F>& valueSumNew) {
+	constexpr int NumVecs = F / 8;
+	const int16x8_t zero = vdupq_n_s16(0);
+	std::memcpy(valueSumNew.group, valueSumOld.group, sizeof(valueSumNew.group));
+	valueSumNew.small_valid = false;
+	valueSumNew.large_valid = false;
+
+	{
+		int16x8_t oldFeats[NumVecs];
+		int16x8_t newFeats[NumVecs];
+		const int16_t* oldSrc = mapSum[centerOldIdx].data();
+		int16_t* newDst = mapSum[centerNewIdx].data();
+		for (int b = 0; b < NumVecs; ++b) {
+			const int16x8_t oldV = vld1q_s16(oldSrc + b * 8);
+			int16x8_t cur = oldV;
+			for (int dir = 0; dir < 4; ++dir) {
+				if (centerOldRow[dir] != centerNewRow[dir]) {
+					const int m = dir / 2;
+					cur = vaddq_s16(vsubq_s16(cur, vld1q_s16(w.rowPtr(m, centerOldRow[dir]) + b * 8)),
+									vld1q_s16(w.rowPtr(m, centerNewRow[dir]) + b * 8));
+				}
+			}
+			vst1q_s16(newDst + b * 8, cur);
+			oldFeats[b] = vmaxq_s16(oldV, zero);
+			newFeats[b] = vmaxq_s16(cur, zero);
+		}
+		accumulateMix10ConvAndValue<F>(w, centerX, centerY, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+
+	for (int i = 0; i < changeCount; ++i) {
+		const mix10::OnePointChange& ch = changes[i];
+		const int16_t* oldRow = w.rowPtr(ch.mappingIdx, ch.oldRowIdx);
+		const int16_t* newRow = w.rowPtr(ch.mappingIdx, ch.newRowIdx);
+		const int16_t* oldSrc = mapSum[ch.oldMapIdx].data();
+		int16_t* newDst = mapSum[ch.newMapIdx].data();
+		int16x8_t oldFeats[NumVecs];
+		int16x8_t newFeats[NumVecs];
+		for (int b = 0; b < NumVecs; ++b) {
+			const int16x8_t oldV = vld1q_s16(oldSrc + b * 8);
+			const int16x8_t newV = vaddq_s16(vsubq_s16(oldV, vld1q_s16(oldRow + b * 8)), vld1q_s16(newRow + b * 8));
+			vst1q_s16(newDst + b * 8, newV);
+			oldFeats[b] = vmaxq_s16(oldV, zero);
+			newFeats[b] = vmaxq_s16(newV, zero);
+		}
+		accumulateMix10ConvAndValue<F>(w, ch.x, ch.y, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+}
+
+template <int F>
+int mix10AccumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
+						   std::array<int16_t, mix10::FeatDWConvDim>* mapConv,
+						   std::array<int16_t, mix10::FeatDWConvDim>* deltaConv, mix10::ValueSumType<F>& valueSumNew) {
+	const int16x8_t zero = vdupq_n_s16(0);
+	const auto& gMasks = TouchedGroupMasks[centerInnerIdx];
+	for (int g = 0; g < NumValueGroups; ++g) {
+		uint32_t mask = gMasks[g];
+		if (!mask)
+			continue;
+		int32_t* vGroup = valueSumNew.group[g / ValueGroupGrid][g % ValueGroupGrid].data();
+		const int baseOuter = GroupBaseOuter[g];
+		while (mask) {
+			const int bit = std::countr_zero(mask);
+			mask &= mask - 1;
+			const int outerIdx = baseOuter + GroupBitToOuterOff[bit];
+			const int oldMapConvIdx = prevOuterTbl[outerIdx];
+			curOuterTbl[outerIdx] = static_cast<uint16_t>(newMapConvIdx);
+
+			const int16_t* oldRow = mapConv[oldMapConvIdx].data();
+			int16_t* delRow = deltaConv[outerIdx].data();
+			int16_t* newRow = mapConv[newMapConvIdx].data();
+			for (int b = 0; b < 4; ++b) {
+				const int16x8_t oldV = vld1q_s16(oldRow + b * 8);
+				const int16x8_t delV = vld1q_s16(delRow + b * 8);
+				vst1q_s16(delRow + b * 8, zero);
+				const int16x8_t newV = vaddq_s16(oldV, delV);
+				vst1q_s16(newRow + b * 8, newV);
+				const int16x8_t diff = vsubq_s16(vmaxq_s16(newV, zero), vmaxq_s16(oldV, zero));
+				vst1q_s32(vGroup + (2 * b + 0) * 4,
+						  vaddq_s32(vld1q_s32(vGroup + (2 * b + 0) * 4), vmovl_s16(vget_low_s16(diff))));
+				vst1q_s32(vGroup + (2 * b + 1) * 4,
+						  vaddq_s32(vld1q_s32(vGroup + (2 * b + 1) * 4), vmovl_high_s16(diff)));
+			}
+			++newMapConvIdx;
+		}
+	}
+	return newMapConvIdx;
+}
+
+template <int F>
+std::tuple<float, float, float> mix10EvalValueSmall(mix10::ValueSumType<F>& valueSum,
+													const mix10::HeadBucket<F>& bucket) {
+	updateMix10SharedSmall<F>(valueSum, bucket);
+	alignas(16) int32_t layer3i32[4];
+	linearI8Out4(layer3i32, valueSum.small_value_feature.data(), bucket.value_small_l3.weight,
+				 bucket.value_small_l3.bias);
+	constexpr float scale = 1.0f / (128 * 128);
+	return {layer3i32[0] * scale, layer3i32[1] * scale, layer3i32[2] * scale};
+}
+
+template <int F>
+std::tuple<float, float, float> mix10EvalValueLarge(mix10::ValueSumType<F>& valueSum,
+													const mix10::HeadBucket<F>& bucket) {
+	updateMix10SharedLarge<F>(valueSum, bucket);
+	alignas(16) int32_t layer3i32[4];
+	linearI8Out4(layer3i32, valueSum.large_value_feature.data(), bucket.value_l3.weight, bucket.value_l3.bias);
+	constexpr float scale = 1.0f / (128 * 128);
+	return {layer3i32[0] * scale, layer3i32[1] * scale, layer3i32[2] * scale};
+}
+
+template <int F>
+void mix10EvalPolicySmall(mix10::ValueSumType<F>& valueSum, const mix10::HeadBucket<F>& bucket,
+						  const std::array<int16_t, mix10::FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						  const int* candidates, int count, float* scores) {
+	updateMix10SharedSmall<F>(valueSum, bucket);
+
+	alignas(16) int8_t layer1[mix10::ValueDim];
+	linearI8Crelu<mix10::ValueDim, mix10::ValueDim, false, 7, false>(layer1, valueSum.small_value_feature.data(),
+																	 bucket.policy_small_pwconv_weight_1.weight,
+																	 bucket.policy_small_pwconv_weight_1.bias);
+
+	alignas(16) int16_t pwW[mix10::PolicySOutDim * mix10::PolicySInDim];
+	alignas(16) int32_t pwB[mix10::PolicySOutDim];
+	computeMix10DynamicWeightsNeon<mix10::PolicySOutDim, mix10::PolicySInDim>(pwW, pwB, layer1,
+																			  bucket.policy_small_pwconv_weight_2);
+
+	const int16x8_t zero = vdupq_n_s16(0);
+	const int32x4_t b0 = vld1q_s32(pwB + 0);
+	const int32x4_t b1 = vld1q_s32(pwB + 4);
+	const int32x4_t b2 = vld1q_s32(pwB + 8);
+	const int32x4_t b3 = vld1q_s32(pwB + 12);
+
+	for (int i = 0; i < count; i += 4) {
+		const int rem = std::min(4, count - i);
+		const int16_t* p[4] = {
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + 0]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 1 ? 1 : 0)]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 2 ? 2 : 0)]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 3 ? 3 : 0)]]]].data(),
+		};
+		int32x4_t a[4][4];
+		for (int k = 0; k < 4; ++k) {
+			a[k][0] = b0;
+			a[k][1] = b1;
+			a[k][2] = b2;
+			a[k][3] = b3;
+		}
+		for (int c8 = 0; c8 < mix10::PolicySInDim; c8 += 8) {
+			const int16x8_t in0 = vmaxq_s16(vld1q_s16(p[0] + c8), zero);
+			const int16x8_t in1 = vmaxq_s16(vld1q_s16(p[1] + c8), zero);
+			const int16x8_t in2 = vmaxq_s16(vld1q_s16(p[2] + c8), zero);
+			const int16x8_t in3 = vmaxq_s16(vld1q_s16(p[3] + c8), zero);
+			auto step = [&](int c, auto laneTag) {
+				constexpr int Lane = decltype(laneTag)::value;
+				const int16_t* wRow = pwW + c * mix10::PolicySOutDim;
+				const int16x8_t wLo = vld1q_s16(wRow + 0);
+				const int16x8_t wHi = vld1q_s16(wRow + 8);
+				const int16x4_t wLoLow = vget_low_s16(wLo);
+				const int16x4_t wHiLow = vget_low_s16(wHi);
+				a[0][0] = vmlal_laneq_s16(a[0][0], wLoLow, in0, Lane);
+				a[0][1] = vmlal_high_laneq_s16(a[0][1], wLo, in0, Lane);
+				a[0][2] = vmlal_laneq_s16(a[0][2], wHiLow, in0, Lane);
+				a[0][3] = vmlal_high_laneq_s16(a[0][3], wHi, in0, Lane);
+				a[1][0] = vmlal_laneq_s16(a[1][0], wLoLow, in1, Lane);
+				a[1][1] = vmlal_high_laneq_s16(a[1][1], wLo, in1, Lane);
+				a[1][2] = vmlal_laneq_s16(a[1][2], wHiLow, in1, Lane);
+				a[1][3] = vmlal_high_laneq_s16(a[1][3], wHi, in1, Lane);
+				a[2][0] = vmlal_laneq_s16(a[2][0], wLoLow, in2, Lane);
+				a[2][1] = vmlal_high_laneq_s16(a[2][1], wLo, in2, Lane);
+				a[2][2] = vmlal_laneq_s16(a[2][2], wHiLow, in2, Lane);
+				a[2][3] = vmlal_high_laneq_s16(a[2][3], wHi, in2, Lane);
+				a[3][0] = vmlal_laneq_s16(a[3][0], wLoLow, in3, Lane);
+				a[3][1] = vmlal_high_laneq_s16(a[3][1], wLo, in3, Lane);
+				a[3][2] = vmlal_laneq_s16(a[3][2], wHiLow, in3, Lane);
+				a[3][3] = vmlal_high_laneq_s16(a[3][3], wHi, in3, Lane);
+			};
+			step(c8 + 0, std::integral_constant<int, 0>{});
+			step(c8 + 1, std::integral_constant<int, 1>{});
+			step(c8 + 2, std::integral_constant<int, 2>{});
+			step(c8 + 3, std::integral_constant<int, 3>{});
+			step(c8 + 4, std::integral_constant<int, 4>{});
+			step(c8 + 5, std::integral_constant<int, 5>{});
+			step(c8 + 6, std::integral_constant<int, 6>{});
+			step(c8 + 7, std::integral_constant<int, 7>{});
+		}
+		if (rem == 4) {
+			scorePolicy4(scores + i, a, bucket.policy_small_output_weight, bucket.policy_small_output_bias);
+		} else {
+			alignas(16) float tmp[4];
+			scorePolicy4(tmp, a, bucket.policy_small_output_weight, bucket.policy_small_output_bias);
+			for (int k = 0; k < rem; ++k)
+				scores[i + k] = tmp[k];
+		}
+	}
+}
+
+template <int F>
+void mix10EvalPolicyLarge(mix10::ValueSumType<F>& valueSum, const mix10::HeadBucket<F>& bucket,
+						  const std::array<int16_t, mix10::FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						  const int* candidates, int count, float* scores) {
+	updateMix10SharedLarge<F>(valueSum, bucket);
+
+	alignas(16) int8_t layer1[mix10::ValueDim];
+	linearI8Crelu<mix10::ValueDim, mix10::ValueDim, false, 7, false>(layer1, valueSum.large_value_feature.data(),
+																	 bucket.policy_large_pwconv_weight_0.weight,
+																	 bucket.policy_large_pwconv_weight_0.bias);
+
+	alignas(16) int16_t pw1W[mix10::PolicyLMidDim * mix10::PolicyLInDim];
+	alignas(16) int32_t pw1B[mix10::PolicyLMidDim];
+	computeMix10DynamicWeightsNeon<mix10::PolicyLMidDim, mix10::PolicyLInDim>(pw1W, pw1B, layer1,
+																			  bucket.policy_large_pwconv_weight_1);
+
+	alignas(16) int16_t pw2W[mix10::PolicyLOutDim * mix10::PolicyLMidDim];
+	alignas(16) int32_t pw2B[mix10::PolicyLOutDim];
+	computeMix10DynamicWeightsNeon<mix10::PolicyLOutDim, mix10::PolicyLMidDim>(pw2W, pw2B, layer1,
+																			   bucket.policy_large_pwconv_weight_2);
+
+	const int16x8_t zero = vdupq_n_s16(0);
+	const int32x4_t b10 = vld1q_s32(pw1B + 0);
+	const int32x4_t b11 = vld1q_s32(pw1B + 4);
+	const int32x4_t b12 = vld1q_s32(pw1B + 8);
+	const int32x4_t b13 = vld1q_s32(pw1B + 12);
+	const int32x4_t b20 = vld1q_s32(pw2B + 0);
+	const int32x4_t b21 = vld1q_s32(pw2B + 4);
+	const int32x4_t b22 = vld1q_s32(pw2B + 8);
+	const int32x4_t b23 = vld1q_s32(pw2B + 12);
+
+	for (int i = 0; i < count; i += 4) {
+		const int rem = std::min(4, count - i);
+		const int16_t* p[4] = {
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + 0]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 1 ? 1 : 0)]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 2 ? 2 : 0)]]]].data(),
+			mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 3 ? 3 : 0)]]]].data(),
+		};
+
+		int32x4_t m[4][4];
+		for (int k = 0; k < 4; ++k) {
+			m[k][0] = b10;
+			m[k][1] = b11;
+			m[k][2] = b12;
+			m[k][3] = b13;
+		}
+		for (int c8 = 0; c8 < mix10::PolicyLInDim; c8 += 8) {
+			const int16x8_t in0 = vmaxq_s16(vld1q_s16(p[0] + c8), zero);
+			const int16x8_t in1 = vmaxq_s16(vld1q_s16(p[1] + c8), zero);
+			const int16x8_t in2 = vmaxq_s16(vld1q_s16(p[2] + c8), zero);
+			const int16x8_t in3 = vmaxq_s16(vld1q_s16(p[3] + c8), zero);
+			auto step1 = [&](int c, auto laneTag) {
+				constexpr int Lane = decltype(laneTag)::value;
+				const int16_t* wRow = pw1W + c * mix10::PolicyLMidDim;
+				const int16x8_t wLo = vld1q_s16(wRow + 0);
+				const int16x8_t wHi = vld1q_s16(wRow + 8);
+				const int16x4_t wLoLow = vget_low_s16(wLo);
+				const int16x4_t wHiLow = vget_low_s16(wHi);
+				m[0][0] = vmlal_laneq_s16(m[0][0], wLoLow, in0, Lane);
+				m[0][1] = vmlal_high_laneq_s16(m[0][1], wLo, in0, Lane);
+				m[0][2] = vmlal_laneq_s16(m[0][2], wHiLow, in0, Lane);
+				m[0][3] = vmlal_high_laneq_s16(m[0][3], wHi, in0, Lane);
+				m[1][0] = vmlal_laneq_s16(m[1][0], wLoLow, in1, Lane);
+				m[1][1] = vmlal_high_laneq_s16(m[1][1], wLo, in1, Lane);
+				m[1][2] = vmlal_laneq_s16(m[1][2], wHiLow, in1, Lane);
+				m[1][3] = vmlal_high_laneq_s16(m[1][3], wHi, in1, Lane);
+				m[2][0] = vmlal_laneq_s16(m[2][0], wLoLow, in2, Lane);
+				m[2][1] = vmlal_high_laneq_s16(m[2][1], wLo, in2, Lane);
+				m[2][2] = vmlal_laneq_s16(m[2][2], wHiLow, in2, Lane);
+				m[2][3] = vmlal_high_laneq_s16(m[2][3], wHi, in2, Lane);
+				m[3][0] = vmlal_laneq_s16(m[3][0], wLoLow, in3, Lane);
+				m[3][1] = vmlal_high_laneq_s16(m[3][1], wLo, in3, Lane);
+				m[3][2] = vmlal_laneq_s16(m[3][2], wHiLow, in3, Lane);
+				m[3][3] = vmlal_high_laneq_s16(m[3][3], wHi, in3, Lane);
+			};
+			step1(c8 + 0, std::integral_constant<int, 0>{});
+			step1(c8 + 1, std::integral_constant<int, 1>{});
+			step1(c8 + 2, std::integral_constant<int, 2>{});
+			step1(c8 + 3, std::integral_constant<int, 3>{});
+			step1(c8 + 4, std::integral_constant<int, 4>{});
+			step1(c8 + 5, std::integral_constant<int, 5>{});
+			step1(c8 + 6, std::integral_constant<int, 6>{});
+			step1(c8 + 7, std::integral_constant<int, 7>{});
+		}
+
+		int16x8_t mid[4][2];
+		for (int k = 0; k < 4; ++k) {
+			mid[k][0] =
+				vmaxq_s16(vqmovn_high_s32(vqmovn_s32(vshrq_n_s32(m[k][0], 14)), vshrq_n_s32(m[k][1], 14)), zero);
+			mid[k][1] =
+				vmaxq_s16(vqmovn_high_s32(vqmovn_s32(vshrq_n_s32(m[k][2], 14)), vshrq_n_s32(m[k][3], 14)), zero);
+		}
+
+		int32x4_t a[4][4];
+		for (int k = 0; k < 4; ++k) {
+			a[k][0] = b20;
+			a[k][1] = b21;
+			a[k][2] = b22;
+			a[k][3] = b23;
+		}
+		for (int half = 0; half < 2; ++half) {
+			auto step2 = [&](int c, auto laneTag) {
+				constexpr int Lane = decltype(laneTag)::value;
+				const int16_t* wRow = pw2W + c * mix10::PolicyLOutDim;
+				const int16x8_t wLo = vld1q_s16(wRow + 0);
+				const int16x8_t wHi = vld1q_s16(wRow + 8);
+				const int16x4_t wLoLow = vget_low_s16(wLo);
+				const int16x4_t wHiLow = vget_low_s16(wHi);
+				a[0][0] = vmlal_laneq_s16(a[0][0], wLoLow, mid[0][half], Lane);
+				a[0][1] = vmlal_high_laneq_s16(a[0][1], wLo, mid[0][half], Lane);
+				a[0][2] = vmlal_laneq_s16(a[0][2], wHiLow, mid[0][half], Lane);
+				a[0][3] = vmlal_high_laneq_s16(a[0][3], wHi, mid[0][half], Lane);
+				a[1][0] = vmlal_laneq_s16(a[1][0], wLoLow, mid[1][half], Lane);
+				a[1][1] = vmlal_high_laneq_s16(a[1][1], wLo, mid[1][half], Lane);
+				a[1][2] = vmlal_laneq_s16(a[1][2], wHiLow, mid[1][half], Lane);
+				a[1][3] = vmlal_high_laneq_s16(a[1][3], wHi, mid[1][half], Lane);
+				a[2][0] = vmlal_laneq_s16(a[2][0], wLoLow, mid[2][half], Lane);
+				a[2][1] = vmlal_high_laneq_s16(a[2][1], wLo, mid[2][half], Lane);
+				a[2][2] = vmlal_laneq_s16(a[2][2], wHiLow, mid[2][half], Lane);
+				a[2][3] = vmlal_high_laneq_s16(a[2][3], wHi, mid[2][half], Lane);
+				a[3][0] = vmlal_laneq_s16(a[3][0], wLoLow, mid[3][half], Lane);
+				a[3][1] = vmlal_high_laneq_s16(a[3][1], wLo, mid[3][half], Lane);
+				a[3][2] = vmlal_laneq_s16(a[3][2], wHiLow, mid[3][half], Lane);
+				a[3][3] = vmlal_high_laneq_s16(a[3][3], wHi, mid[3][half], Lane);
+			};
+			const int base = half * 8;
+			step2(base + 0, std::integral_constant<int, 0>{});
+			step2(base + 1, std::integral_constant<int, 1>{});
+			step2(base + 2, std::integral_constant<int, 2>{});
+			step2(base + 3, std::integral_constant<int, 3>{});
+			step2(base + 4, std::integral_constant<int, 4>{});
+			step2(base + 5, std::integral_constant<int, 5>{});
+			step2(base + 6, std::integral_constant<int, 6>{});
+			step2(base + 7, std::integral_constant<int, 7>{});
+		}
+
+		if (rem == 4) {
+			scorePolicy4(scores + i, a, bucket.policy_large_output_weight, bucket.policy_large_output_bias);
+		} else {
+			alignas(16) float tmp[4];
+			scorePolicy4(tmp, a, bucket.policy_large_output_weight, bucket.policy_large_output_bias);
+			for (int k = 0; k < rem; ++k)
+				scores[i + k] = tmp[k];
+		}
+	}
+}
+
+#define MOMOKU_INSTANTIATE_MIX10_NEON(F)                                                                               \
+	template void preprocessMix10Weights<F>(mix10::Weight<F>&);                                                        \
+	template void mix10AccumInit<F>(const mix10::Weight<F>&, const std::array<uint32_t, 4>*, std::array<int16_t, F>*,  \
+									std::array<int16_t, mix10::FeatDWConvDim>*, mix10::ValueSumType<F>&);              \
+	template void mix10AccumApplyChanges<F>(const mix10::Weight<F>&, int, int, int, int, const uint32_t[4],            \
+											const uint32_t[4], const mix10::OnePointChange*, int,                      \
+											std::array<int16_t, F>*, std::array<int16_t, mix10::FeatDWConvDim>*,       \
+											const mix10::ValueSumType<F>&, mix10::ValueSumType<F>&);                   \
+	template int mix10AccumCommitGroups<F>(int, int, const uint16_t*, uint16_t*,                                       \
+										   std::array<int16_t, mix10::FeatDWConvDim>*,                                 \
+										   std::array<int16_t, mix10::FeatDWConvDim>*, mix10::ValueSumType<F>&);       \
+	template std::tuple<float, float, float> mix10EvalValueSmall<F>(mix10::ValueSumType<F>&,                           \
+																	const mix10::HeadBucket<F>&);                      \
+	template std::tuple<float, float, float> mix10EvalValueLarge<F>(mix10::ValueSumType<F>&,                           \
+																	const mix10::HeadBucket<F>&);                      \
+	template void mix10EvalPolicySmall<F>(mix10::ValueSumType<F>&, const mix10::HeadBucket<F>&,                        \
+										  const std::array<int16_t, mix10::FeatDWConvDim>*, const uint16_t*,           \
+										  const int*, int, float*);                                                    \
+	template void mix10EvalPolicyLarge<F>(mix10::ValueSumType<F>&, const mix10::HeadBucket<F>&,                        \
+										  const std::array<int16_t, mix10::FeatDWConvDim>*, const uint16_t*,           \
+										  const int*, int, float*);
+
+MOMOKU_INSTANTIATE_MIX10_NEON(64)
+MOMOKU_INSTANTIATE_MIX10_NEON(96)
+#undef MOMOKU_INSTANTIATE_MIX10_NEON
+
 #undef NNUE_FORCE_INLINE
 
 } // namespace Momoku::NNUE::backend

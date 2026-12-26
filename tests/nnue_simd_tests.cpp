@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -359,6 +360,325 @@ void testMulhi16MinMinBoundary() {
 	state->verifyEval(*wRef, *wAct, "mulhi16 INT16_MIN boundary");
 }
 
+// ---- Mix10 / Mix10VQ (64f and 96f) cross-backend bit-exact suite ----
+
+template <int F>
+std::shared_ptr<nnue::mix10::Weight<F>> makeSyntheticMix10Weight(uint64_t seed, bool extreme, bool isVQ,
+																 size_t codebookSize = 16384) {
+	auto w = std::make_shared<nnue::mix10::Weight<F>>();
+	w->isVQ = isVQ;
+	w->tableRows = isVQ ? codebookSize : static_cast<size_t>(nnue::ShapeNum);
+	if constexpr (F == 64) {
+		w->archKind = isVQ ? (codebookSize == 16384 ? nnue::ArchKind::Mix10VQ_64_16k : nnue::ArchKind::Mix10VQ_64_64k)
+						   : nnue::ArchKind::Mix10_64;
+	} else {
+		w->archKind = isVQ ? (codebookSize == 16384 ? nnue::ArchKind::Mix10VQ_96_16k : nnue::ArchKind::Mix10VQ_96_64k)
+						   : nnue::ArchKind::Mix10_96;
+	}
+	SplitMix64 rng(seed);
+
+	constexpr size_t ActiveRows = 512;
+	std::vector<uint16_t> boundaryRows;
+	if (isVQ) {
+		boundaryRows.push_back(0);
+		if (codebookSize > 16383)
+			boundaryRows.push_back(16383);
+		if (codebookSize > 16384) {
+			boundaryRows.push_back(16384);
+			boundaryRows.push_back(32767);
+			boundaryRows.push_back(32768);
+			boundaryRows.push_back(static_cast<uint16_t>(codebookSize - 1));
+		}
+	}
+	for (int m = 0; m < 2; ++m) {
+		w->mappingTable[m] = nnue::makeLargeAlignedArray<std::array<int16_t, F>>(w->tableRows, false);
+		std::memset(w->mappingTable[m].get(), 0, w->tableRows * sizeof(std::array<int16_t, F>));
+		const size_t fillRows = isVQ ? std::min(ActiveRows, w->tableRows) : w->tableRows;
+		for (size_t r = 0; r < fillRows; ++r) {
+			if (!isVQ && r > 120000 && (r & 15) != 0)
+				continue;
+			for (int c = 0; c < F; ++c)
+				w->mappingTable[m][r][c] = static_cast<int16_t>(rng.range(-512, 511));
+		}
+		if (isVQ) {
+			for (uint16_t br : boundaryRows) {
+				for (int c = 0; c < F; ++c)
+					w->mappingTable[m][br][c] = static_cast<int16_t>(rng.range(-512, 511));
+			}
+			w->mappingIndex[m] = std::make_unique<uint16_t[]>(nnue::ShapeNum);
+			for (int s = 0; s < nnue::ShapeNum; ++s) {
+				if (!boundaryRows.empty() && (s & 7) == 0) {
+					w->mappingIndex[m][s] = boundaryRows[static_cast<size_t>((s >> 3) % boundaryRows.size())];
+				} else {
+					w->mappingIndex[m][s] = static_cast<uint16_t>(rng.range(0, static_cast<int32_t>(ActiveRows - 1)));
+				}
+			}
+		}
+	}
+
+	for (int k = 0; k < 9; ++k)
+		for (int c = 0; c < nnue::mix10::FeatDWConvDim; ++c)
+			w->feature_dwconv_weight[k][c] = static_cast<int16_t>(rng.range(-16384, 16384));
+	for (int c = 0; c < nnue::mix10::FeatDWConvDim; ++c)
+		w->feature_dwconv_bias[c] = static_cast<int16_t>(rng.range(-2048, 2048));
+
+	auto& b = w->buckets[0];
+	fillFC(b.policy_small_pwconv_weight_1, rng, extreme);
+	fillFC(b.policy_small_pwconv_weight_2, rng, extreme);
+	fillFC(b.policy_large_pwconv_weight_0, rng, extreme);
+	fillFC(b.policy_large_pwconv_weight_1, rng, extreme);
+	fillFC(b.policy_large_pwconv_weight_2, rng, extreme);
+	fillFC(b.value_small_l1, rng, extreme);
+	fillFC(b.value_small_l2, rng, extreme);
+	fillFC(b.value_small_l3, rng, extreme);
+	fillFC(b.value_gate, rng, extreme);
+	fillFC(b.value_corner, rng, extreme);
+	fillFC(b.value_edge, rng, extreme);
+	fillFC(b.value_center, rng, extreme);
+	fillFC(b.value_quad, rng, extreme);
+	fillFC(b.value_l1, rng, extreme);
+	fillFC(b.value_l2, rng, extreme);
+	fillFC(b.value_l3, rng, extreme);
+	for (int i = 0; i < nnue::mix10::PolicySOutDim; ++i)
+		b.policy_small_output_weight[i] = static_cast<float>(rng.range(-500, 500)) * 0.001f;
+	for (int i = 0; i < nnue::mix10::PolicyLOutDim; ++i)
+		b.policy_large_output_weight[i] = static_cast<float>(rng.range(-500, 500)) * 0.001f;
+	b.policy_small_output_bias = static_cast<float>(rng.range(-200, 200)) * 0.01f;
+	b.policy_large_output_bias = static_cast<float>(rng.range(-200, 200)) * 0.01f;
+	return w;
+}
+
+template <int F> struct Mix10DualState {
+	std::array<uint32_t, 4> indexTable[7646];
+	uint16_t verInnerRef[(nnue::BoardCells + 1) * nnue::BoardCells];
+	uint16_t verOuterRef[(nnue::BoardCells + 1) * nnue::OuterCells];
+	uint16_t verOuterAct[(nnue::BoardCells + 1) * nnue::OuterCells];
+	uint16_t innerCnt[nnue::BoardCells + 1];
+	uint16_t outerCnt[nnue::BoardCells + 1];
+
+	alignas(64) std::array<int16_t, F> mapSumRef[7646];
+	alignas(64) std::array<int16_t, F> mapSumAct[7646];
+	alignas(64) std::array<int16_t, nnue::mix10::FeatDWConvDim> mapConvRef[23699];
+	alignas(64) std::array<int16_t, nnue::mix10::FeatDWConvDim> mapConvAct[23699];
+	alignas(64) std::array<int16_t, nnue::mix10::FeatDWConvDim> deltaConvRef[nnue::OuterCells];
+	alignas(64) std::array<int16_t, nnue::mix10::FeatDWConvDim> deltaConvAct[nnue::OuterCells];
+	nnue::mix10::ValueSumType<F> valSumRef[nnue::BoardCells + 1];
+	nnue::mix10::ValueSumType<F> valSumAct[nnue::BoardCells + 1];
+	int ver = 0;
+
+	void init(const nnue::mix10::Weight<F>& wRef, const nnue::mix10::Weight<F>& wAct) {
+		ver = 0;
+		innerCnt[0] = nnue::BoardCells;
+		outerCnt[0] = nnue::OuterCells;
+		std::iota(verInnerRef, verInnerRef + nnue::BoardCells, uint16_t(0));
+		std::iota(verOuterRef, verOuterRef + nnue::OuterCells, uint16_t(0));
+		std::iota(verOuterAct, verOuterAct + nnue::OuterCells, uint16_t(0));
+		std::memset(deltaConvRef, 0, sizeof(deltaConvRef));
+		std::memset(deltaConvAct, 0, sizeof(deltaConvAct));
+
+		nnue::initEmptyLineIndexTable(indexTable);
+
+		ref::mix10AccumInit<F>(wRef, indexTable, mapSumRef, mapConvRef, valSumRef[0]);
+		act::mix10AccumInit<F>(wAct, indexTable, mapSumAct, mapConvAct, valSumAct[0]);
+
+		check(std::memcmp(mapSumRef, mapSumAct, nnue::BoardCells * sizeof(mapSumRef[0])) == 0,
+			  "mix10AccumInit mapSum mismatch");
+		check(std::memcmp(mapConvRef, mapConvAct, nnue::OuterCells * sizeof(mapConvRef[0])) == 0,
+			  "mix10AccumInit mapConv mismatch");
+		check(std::memcmp(valSumRef[0].group, valSumAct[0].group, sizeof(valSumRef[0].group)) == 0,
+			  "mix10AccumInit valueSum mismatch");
+	}
+
+	void move(const nnue::mix10::Weight<F>& wRef, const nnue::mix10::Weight<F>& wAct, int pieceColor, int x, int y) {
+		const int prevInBase = ver * nnue::BoardCells;
+		const int curInBase = prevInBase + nnue::BoardCells;
+		const int prevOutBase = ver * nnue::OuterCells;
+		const int curOutBase = prevOutBase + nnue::OuterCells;
+		std::copy_n(verInnerRef + prevInBase, nnue::BoardCells, verInnerRef + curInBase);
+		std::copy_n(verOuterRef + prevOutBase, nnue::OuterCells, verOuterRef + curOutBase);
+		std::copy_n(verOuterAct + prevOutBase, nnue::OuterCells, verOuterAct + curOutBase);
+
+		const int dPower3 = pieceColor + 1;
+		int newMapIdx = innerCnt[ver];
+		const int centerInnerIdx = nnue::BoardDim * y + x;
+		const int centerOldIdx = verInnerRef[curInBase + centerInnerIdx];
+		const int centerNewIdx = newMapIdx++;
+		uint32_t centerOldRow[4], centerNewRow[4];
+		indexTable[centerNewIdx] = indexTable[centerOldIdx];
+		for (int dir = 0; dir < 4; ++dir) {
+			const uint32_t oldShape = indexTable[centerOldIdx][dir];
+			const uint32_t newShape = oldShape + dPower3 * nnue::Power3[5];
+			indexTable[centerNewIdx][dir] = newShape;
+			const int m = dir / 2;
+			centerOldRow[dir] = wRef.rowIndex(m, oldShape);
+			centerNewRow[dir] = wRef.rowIndex(m, newShape);
+		}
+		verInnerRef[curInBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
+
+		nnue::mix10::OnePointChange changes[4 * 10];
+		int changeCount = 0;
+		for (int dist = -nnue::RayRadius; dist <= nnue::RayRadius; ++dist) {
+			if (dist == 0)
+				continue;
+			for (int dir = 0; dir < 4; ++dir) {
+				const int xi = x + dist * nnue::DX[dir];
+				const int yi = y + dist * nnue::DY[dir];
+				if (xi < 0 || xi >= nnue::BoardDim || yi < 0 || yi >= nnue::BoardDim)
+					continue;
+				const int innerIdx = nnue::BoardDim * yi + xi;
+				const int oldIdx = verInnerRef[curInBase + innerIdx];
+				const uint32_t oldShape = indexTable[oldIdx][dir];
+				indexTable[newMapIdx] = indexTable[oldIdx];
+				const uint32_t newShape = indexTable[newMapIdx][dir] =
+					oldShape + dPower3 * nnue::Power3[dist + nnue::RayRadius];
+				verInnerRef[curInBase + innerIdx] = static_cast<uint16_t>(newMapIdx);
+				const int m = dir / 2;
+				auto& c = changes[changeCount++];
+				c.x = static_cast<int8_t>(xi);
+				c.y = static_cast<int8_t>(yi);
+				c.mappingIdx = static_cast<int16_t>(m);
+				c.oldMapIdx = static_cast<int16_t>(oldIdx);
+				c.newMapIdx = static_cast<int16_t>(newMapIdx++);
+				c.oldRowIdx = wRef.rowIndex(m, oldShape);
+				c.newRowIdx = wRef.rowIndex(m, newShape);
+			}
+		}
+
+		ref::mix10AccumApplyChanges<F>(wRef, x, y, centerOldIdx, centerNewIdx, centerOldRow, centerNewRow, changes,
+									   changeCount, mapSumRef, deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
+		act::mix10AccumApplyChanges<F>(wAct, x, y, centerOldIdx, centerNewIdx, centerOldRow, centerNewRow, changes,
+									   changeCount, mapSumAct, deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
+
+		const int newOuterRef =
+			ref::mix10AccumCommitGroups<F>(centerInnerIdx, outerCnt[ver], verOuterRef + prevOutBase,
+										   verOuterRef + curOutBase, mapConvRef, deltaConvRef, valSumRef[ver + 1]);
+		const int newOuterAct =
+			act::mix10AccumCommitGroups<F>(centerInnerIdx, outerCnt[ver], verOuterAct + prevOutBase,
+										   verOuterAct + curOutBase, mapConvAct, deltaConvAct, valSumAct[ver + 1]);
+
+		check(newOuterRef == newOuterAct, "mix10AccumCommitGroups newMapConvIdx mismatch");
+		check(std::memcmp(mapSumRef + innerCnt[ver], mapSumAct + innerCnt[ver],
+						  static_cast<size_t>(newMapIdx - innerCnt[ver]) * sizeof(mapSumRef[0])) == 0,
+			  "mix10AccumApplyChanges mapSum mismatch");
+		check(std::memcmp(mapConvRef + outerCnt[ver], mapConvAct + outerCnt[ver],
+						  static_cast<size_t>(newOuterRef - outerCnt[ver]) * sizeof(mapConvRef[0])) == 0,
+			  "mix10AccumCommitGroups mapConv mismatch");
+		check(std::memcmp(valSumRef[ver + 1].group, valSumAct[ver + 1].group, sizeof(valSumRef[ver + 1].group)) == 0,
+			  "mix10AccumCommitGroups valueSum mismatch");
+		for (int yy = 0; yy < nnue::BoardDim; ++yy) {
+			for (int xx = 0; xx < nnue::BoardDim; ++xx) {
+				const int o = (yy + 1) * nnue::OuterBoardDim + (xx + 1);
+				for (int c = 0; c < nnue::mix10::FeatDWConvDim; ++c)
+					check(deltaConvAct[o][c] == 0, "mix10 active backend leaked non-zero interior deltaConv");
+			}
+		}
+
+		++ver;
+		innerCnt[ver] = static_cast<uint16_t>(newMapIdx);
+		outerCnt[ver] = static_cast<uint16_t>(newOuterRef);
+	}
+
+	void verifyEval(const nnue::mix10::Weight<F>& wRef, const nnue::mix10::Weight<F>& wAct, const char* label) {
+		const auto [sw0, sl0, sd0] = ref::mix10EvalValueSmall<F>(valSumRef[ver], wRef.buckets[0]);
+		const auto [sw1, sl1, sd1] = act::mix10EvalValueSmall<F>(valSumAct[ver], wAct.buckets[0]);
+		check(floatBitsEqual(sw0, sw1) && floatBitsEqual(sl0, sl1) && floatBitsEqual(sd0, sd1),
+			  std::string("mix10EvalValueSmall mismatch in ") + label);
+
+		const auto [lw0, ll0, ld0] = ref::mix10EvalValueLarge<F>(valSumRef[ver], wRef.buckets[0]);
+		const auto [lw1, ll1, ld1] = act::mix10EvalValueLarge<F>(valSumAct[ver], wAct.buckets[0]);
+		check(floatBitsEqual(lw0, lw1) && floatBitsEqual(ll0, ll1) && floatBitsEqual(ld0, ld1),
+			  std::string("mix10EvalValueLarge mismatch in ") + label);
+
+		const uint16_t* tblRef = verOuterRef + ver * nnue::OuterCells;
+		const uint16_t* tblAct = verOuterAct + ver * nnue::OuterCells;
+		constexpr std::array<int, 8> counts{1, 2, 3, 4, 5, 7, 17, 225};
+		std::array<int, 225> cands;
+		for (int i = 0; i < 225; ++i)
+			cands[i] = (i * 37 + ver * 13) % 225;
+		std::array<float, 225> scRef{}, scAct{};
+		std::array<float, 17> hotLargeRef{};
+		for (int cnt : counts) {
+			ref::mix10EvalPolicySmall<F>(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), cnt,
+										 scRef.data());
+			act::mix10EvalPolicySmall<F>(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), cnt,
+										 scAct.data());
+			for (int i = 0; i < cnt; ++i) {
+				check(floatBitsEqual(scRef[i], scAct[i]), std::string("mix10EvalPolicySmall mismatch in ") + label +
+															  " count=" + std::to_string(cnt) +
+															  " idx=" + std::to_string(i));
+			}
+
+			ref::mix10EvalPolicyLarge<F>(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), cnt,
+										 scRef.data());
+			act::mix10EvalPolicyLarge<F>(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), cnt,
+										 scAct.data());
+			for (int i = 0; i < cnt; ++i) {
+				check(floatBitsEqual(scRef[i], scAct[i]), std::string("mix10EvalPolicyLarge mismatch in ") + label +
+															  " count=" + std::to_string(cnt) +
+															  " idx=" + std::to_string(i));
+			}
+			if (cnt == 17)
+				std::copy_n(scRef.data(), 17, hotLargeRef.data());
+		}
+
+		// Cold-cache invariance: poison cached feature arrays with sentinel bytes,
+		// clear valid flags, and confirm cold PolicyLarge matches both hot cache and scalar.
+		valSumRef[ver].small_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumRef[ver].large_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumAct[ver].small_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumAct[ver].large_value_feature.fill(static_cast<int8_t>(0x5A));
+		valSumRef[ver].small_valid = false;
+		valSumRef[ver].large_valid = false;
+		valSumAct[ver].small_valid = false;
+		valSumAct[ver].large_valid = false;
+		std::array<float, 17> coldRef{}, coldAct{};
+		ref::mix10EvalPolicyLarge<F>(valSumRef[ver], wRef.buckets[0], mapConvRef, tblRef, cands.data(), 17,
+									 coldRef.data());
+		act::mix10EvalPolicyLarge<F>(valSumAct[ver], wAct.buckets[0], mapConvAct, tblAct, cands.data(), 17,
+									 coldAct.data());
+		for (int i = 0; i < 17; ++i) {
+			check(floatBitsEqual(coldRef[i], hotLargeRef[i]),
+				  std::string("mix10 cold PolicyLarge drifted from hot cache in ") + label);
+			check(floatBitsEqual(coldRef[i], coldAct[i]), std::string("mix10 cold PolicyLarge mismatch in ") + label);
+		}
+	}
+};
+
+template <int F> void runMix10Fixture(uint64_t seed, bool extreme, bool isVQ, size_t codebookSize, const char* label) {
+	auto wRef = makeSyntheticMix10Weight<F>(seed, extreme, isVQ, codebookSize);
+	auto wAct = wRef->clone(false);
+	ref::preprocessMix10Weights<F>(*wRef);
+	act::preprocessMix10Weights<F>(*wAct);
+
+	auto state = std::make_unique<Mix10DualState<F>>();
+	state->init(*wRef, *wAct);
+	state->verifyEval(*wRef, *wAct, label);
+
+	constexpr std::array<std::pair<int, int>, 16> moves{{
+		{7, 7},
+		{0, 0},
+		{14, 14},
+		{0, 14},
+		{14, 0},
+		{7, 0},
+		{0, 7},
+		{14, 7},
+		{7, 14},
+		{6, 6},
+		{8, 8},
+		{6, 8},
+		{8, 6},
+		{5, 5},
+		{9, 9},
+		{4, 5},
+	}};
+	for (size_t i = 0; i < moves.size(); ++i) {
+		state->move(*wRef, *wAct, static_cast<int>(i & 1), moves[i].first, moves[i].second);
+		if (i == 0 || i == 4 || i == moves.size() - 1)
+			state->verifyEval(*wRef, *wAct, label);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -369,7 +689,13 @@ int main() {
 		testMulhi16MinMinBoundary();
 		runFixture(0x1122334455667788ULL, false, "realistic-random");
 		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
-		std::cout << "NNUE backend [" << name << "] matches scalar oracle bit-for-bit across all 6 operators\n";
+		runMix10Fixture<64>(0x1064AAAABBBBCCCCULL, false, true, 16384, "mix10vq-64f-16k-random");
+		runMix10Fixture<64>(0x1064DDDDEEEEFFFFULL, true, false, 0, "mix10-64f-extreme");
+		runMix10Fixture<96>(0x1096AAAABBBBCCCCULL, false, true, 16384, "mix10vq-96f-16k-random");
+		runMix10Fixture<96>(0x1096655361234567ULL, false, true, 65536, "mix10vq-96f-64k-high-index");
+		runMix10Fixture<96>(0x1096DDDDEEEEFFFFULL, true, false, 0, "mix10-96f-extreme");
+		std::cout << "NNUE backend [" << name
+				  << "] matches scalar oracle bit-for-bit across Mix9SVQ and Mix10 (64f/96f) operators\n";
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';
