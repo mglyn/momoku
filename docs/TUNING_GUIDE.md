@@ -1,6 +1,6 @@
-# Momoku 引擎调优与优化指南
+# Momoku 引擎调优、对局与 PR 验证指南
 
-本指南面向人类贡献者与 Coding Agent，梳理 Momoku（15×15 Freestyle / Standard / Renju 五子棋 C++20 + Rapfi Mix9SVQ NNUE 引擎）的 **六大优化方向**、**代码切入点**、**实证验证流程** 以及 **避坑索引**。
+本指南面向人类贡献者与 Coding Agent，梳理 Momoku（15×15 Freestyle / Standard / Renju 五子棋 C++20 + Rapfi Mix9SVQ NNUE 引擎）的 **六大优化方向**、**代码切入点**、**标准对局/审计与 PR 验证规范** 以及 **避坑索引**。
 
 > **核心原则（对齐 Stockfish / Fishtest）**：每次只验证**一个可归因的假设**，先固定干净 `master` 基线再改代码，一切结论以 **真实棋钟 Pentanomial SPRT（STC `20+0.2` `[0,+4]` → 留出 LTC `60+0.6` `[0,+4]`，深度缩放可选 VLTC `180+1.8`）** 和 **`verify-games` 独立审计** 为准，绝不凭直觉或单次浅搜拍板。  
 > **动工前必读**：[架构、设计取舍与优化历史](ARCHITECTURE.md)（含全部组件源码定位、PR #4 → #165 演进与**完整已证伪方案清单**，避免重复踩坑）。
@@ -18,7 +18,7 @@
   - [src/nnue/network.cpp](../src/nnue/network.cpp) / [src/nnue/backends/](../src/nnue/backends/)：`starBlock4` / `evalValueHead` / `evalPolicyHead` 按 ISA 独立的零 SIMDe 原生 SIMD 算子内核（含 PR #106 ARM64 NEON 与 PR #143 Fused Tiled AVX2/AVX512 `M=2/M=4`）。
   - [src/position.cpp](../src/position.cpp) / [src/rules/renju.cpp](../src/rules/renju.cpp)：`make_move_impl<false>` 四方向单线棋型更新、`PackedUnit` 日志悔棋、`candCol[16]` 与 Renju 禁手热路径。
   - [src/move.cpp](../src/move.cpp)：SoA `MovePicker::nextMove()`、`extraScore()` 与向量化 `popBestMove()`。
-  - [src/tt.cpp](../src/tt.cpp)：64B 5-slot 无锁原子置换表与 10-bit `1/8-ply` 深度编码（已验证子表预取无效，详见 [EXPERIMENTS.md](EXPERIMENTS.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+  - [src/tt.cpp](../src/tt.cpp)：64B 5-slot 无锁原子置换表与 10-bit `1/8-ply` 深度编码（已验证子表预取无效，详见 [ARCHITECTURE.md 第四节](ARCHITECTURE.md)）。
 - **验证标准**：
   ```bash
   # 绑核交替成对测速（要求 non_functional_identical == true 且中位 NPS 增益 >= +1.5%）
@@ -138,8 +138,8 @@ python3 scripts/momoku_tune.py match --preset ltc \
   --cand build/cmake/linux-nnue-avx2/bin/release/momok_0.0.9_nnue_release \
   --workers 32 --output /tmp/exp/ltc
 
-# 4. 独立审计与交互式报告（浏览器打开 report.html 查看 LLR/Elo 曲线与 WW/LL 回放）
-python3 scripts/momoku_tune.py verify-games --dir /tmp/exp/ltc
+# 4. 独立审计与交互式报告（固定节点或 nodestime 模式下可加 --replay 16 做逐局重放校验；浏览器打开 report.html 查看 LLR/Elo 曲线与 WW/LL 回放）
+python3 scripts/momoku_tune.py verify-games --dir /tmp/exp/ltc --replay 16
 
 # 5. 红线审计并生成标准 PR 描述
 python3 scripts/momoku_tune.py pr-check --base-ref origin/master \
@@ -147,6 +147,9 @@ python3 scripts/momoku_tune.py pr-check --base-ref origin/master \
   --stc-report /tmp/exp/stc/report.json \
   --ltc-report /tmp/exp/ltc/report.json \
   --output /tmp/exp/pr_body.md
+
+# 6. 维护者权威复验（在隔离 worktree 中用私有盲测集复跑 bench-ab + LTC SPRT，可加 --comment 回帖到 PR）
+python3 scripts/momoku_tune.py review-pr --pr <PR编号> --workers 16 --comment
 ```
 
 ### 节点时间模式（`--nodestime`）与异构设备 SPSA
@@ -168,5 +171,34 @@ python3 scripts/momoku_cluster.py submit-spsa \
 ```
 
 > **注意**：`--nodestime` 会屏蔽每节点真实 CPU 耗时差异，因此非常适合 SPSA 调参与等节点消融，但**不可替代最终 PR 门禁**（`pr-check` 会自动拒绝 `nodestime` 报告，要求最终 STC/LTC 门禁使用真实挂钟 `--mode clock`）。
+
+---
+
+## 三、对局产物、裁决规则、冻结开局库与提交规范
+
+### 1. 可审计对局产物与交互式报告
+
+每次 `match --output <dir>` 都会生成可审计证据：`games.jsonl`（每盘完整落子 + 每手深度/评分/节点/耗时/PV）、`report.json`、`audit.json`，以及**单文件交互式 `report.html`**（浏览器直接打开，无需联网）：包含 LLR 轨迹与 Elo ± 95% CI 收敛曲线、Pentanomial 与分执色战绩、双方搜索遥测对比、**战术与统计异常告警**（短步漏杀 `blunder_to_mate`、深层视野跳变 `deep_blunder_to_mate`、虚报必胜 `phantom_win`、评估断崖 `eval_cliff` 与按有效时控缩放的低时钟预警 `low_clock`）、审计清单、可复现哈希，以及参考 [momolab](https://github.com/mglyn/momolab) 画法的 15×15 棋盘逐手回放（PV 预测、评分曲线点击跳转、按 WW/LL 筛选）。正式比赛期间写逐局日志与配对进度，结束后生成全量回放；需要边下边看时，可给 `match` 加 `--live-report`（独立进程最多每 5 秒刷新一次，与引擎共享 CPU 配额）。
+
+### 2. 计时、采样与判和规则
+
+- **计时与排程**：真实棋钟从裁判发送 `go` 计到读管道线程观察到 `bestmove`，每步另记队列派发延迟 `dispatch_ms`。同一开局换色两盘，先后手顺序按配对编号交替；v3 按预排编号连续入样，首次满足最小样本数且触界时停止计分。在途完成的额外配对保存在 `unscored.jsonl`，其中的故障同样会使整场无效；超时或审计失败返回非零退出码（调查时请保留原目录并核对 `audit.json`，复测使用新目录）。
+- **胜负与和棋裁决**：先检查本手是否成五获胜；对局仍在进行时，从第 100 手起，只要最近连续 8 手实际着法都带有精确评分且 `|score| <= 20 cp`，即按评分判和（缺分、`upperbound`、`lowerbound` 或超阈值均清零计数）。第 140 手为非决胜局面的软判和上限；若进入确证杀棋或确认大优（默认 `--draw-grace-cp 300`），自动延缓判和（确证杀棋持续至终局，非杀棋大优最高宽限至 `--draw-grace-max-ply 180`）。`verify-games` 按开赛规则逐局独立核验。
+
+### 3. 冻结开局库来源与隔离规范
+
+仓库内置的平衡开局库均由 [scripts/openings/build_books.py](../scripts/openings/build_books.py) 从五类公开来源构建（Gomocup 2016–2025 官方开局、26 标准开局 + 第五手打点、Swap1 一手交换平衡点、Rapfi 深搜均势集 `rapfi-balanced-29-v1` 及 Rapfi `opengen` 均势补全），全部经 D4 对称去重与 **Rapfi Mix9SVQ 100 万 + 400 万节点双档复核**（评分 `±60` 以内、漂移 `≤45`）后按相同配比互斥切分：
+- `bench/openings/stc_tune_256.json`（**2,048 个开局**，文件名沿用旧称以保持兼容，仅用于 STC 初筛与 SPSA 调参）；
+- `bench/openings/ltc_validate_256.json`（**1,024 个留出开局**，文件名沿用旧称以保持兼容，仅用于最终 LTC / `simplify` 验收，严禁用于调参）；
+- 仓库外另配同源互斥的私有盲测开局库（默认读取 `MOMOKU_PRIVATE_OPENINGS` 或 `../data/momoku-private/blind_review_256.json`，由 `build_books.py` 或 `make-private-book` 生成），配合 `.github/CODEOWNERS` 与 `review-pr` 把关最终合入。
+
+### 4. 提交前缀与 PR 规范
+
+- `[perf]`：非功能性性能优化（须保持 `bench` 节点数与签名逐比特一致，且 `bench-ab` 中位 NPS 增益 `>= +1.5%`）；
+- `[tune]`：参数或权重调优（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[feature]`：新搜索机制、剪枝策略或协议能力（须通过 STC → 留出 LTC Pentanomial SPRT）；
+- `[refactor]`：代码简化或重构（须通过留出 LTC `simplify` 非退化 SPRT 或零功能变更校验）；
+- `[bugfix]`：正确性或稳定性修复（须附回归测试）。
+- 普通贡献 PR **严禁修改 `VERSION`**（版本号由维护者发版时统一递增）。
 
 完整历史案例与逐代 Elo 账本（PR #4 → #165）请参见 [ARCHITECTURE.md 第三节](ARCHITECTURE.md)。
