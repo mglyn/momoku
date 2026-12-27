@@ -505,6 +505,14 @@ const WAIT_REASON_CN = {
 let selectedJobId = sessionStorage.getItem('momoku-cluster-job') || null;
 let livePaused = false;
 let pollTimer = null;
+let weightArtifactNames = {};
+
+function fmtWeightPin(sha) {
+  if (!sha) return '—';
+  const norm = String(sha).toLowerCase();
+  const fname = weightArtifactNames[norm];
+  return fname ? `${fname} (${norm.slice(0, 12)})` : norm.slice(0, 12);
+}
 
 function getToken() { return localStorage.getItem('momoku-cluster-token') || ''; }
 function formatWriteError(err) {
@@ -616,6 +624,10 @@ function renderStrip(tiles) {
 }
 
 function renderOverview(ov) {
+  weightArtifactNames = {};
+  (ov.weight_artifacts || []).forEach(w => {
+    if (w && w.sha256 && w.filename) weightArtifactNames[String(w.sha256).toLowerCase()] = String(w.filename);
+  });
   $('hdr-sub').textContent = `${ov.server_host || 'coordinator'} · Py${ov.python_version}`;
   $('updated-at').textContent = ov.server_time;
   const st = ov.stats;
@@ -1073,7 +1085,11 @@ function renderSprtJob(job) {
   $('sprt-title').textContent = `SPRT · ${job.name} (${job.job_id})`;
   $('sprt-badge').textContent = STATUS_CN[job.status] || job.status;
   $('sprt-badge').className = `badge st-${job.status}`;
-  $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref} · 规则 ${jobRule} · ${job.budget_label} · ${cfg.threads}T Hash=${cfg.hash_mb}M · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
+  const hasCandNnue = Boolean(cfg.cand_nnue_sha256 || cfg.cand_nnue_black_sha256 || cfg.cand_nnue_white_sha256);
+  const nnueSubTag = hasCandNnue
+    ? ` · NNUE ${String(cfg.nnue_sha256 || cfg.nnue_black_sha256 || '').slice(0,8)}→${String(cfg.cand_nnue_sha256 || cfg.cand_nnue_black_sha256 || '').slice(0,8)}`
+    : '';
+  $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref}${nnueSubTag} · 规则 ${jobRule} · ${job.budget_label} · ${cfg.threads}T Hash=${cfg.hash_mb}M · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
   if (job.fault_reason) { $('sprt-fault').textContent = `故障终止：${job.fault_reason}`; $('sprt-fault').classList.remove('hidden'); }
   else { $('sprt-fault').classList.add('hidden'); }
 
@@ -1141,8 +1157,25 @@ function renderSprtJob(job) {
     );
   }
   else if (cfg.follow_up && cfg.follow_up.preset) pipeParts.push(`H1 自动晋级：<code>${esc(String(cfg.follow_up.preset).toUpperCase())}</code>`);
+  let nnueHtml = '<code>classical (&lt;internal&gt;)</code>';
+  if (cfg.use_nnue !== false) {
+    if (cfg.nnue_black_sha256 && cfg.nnue_white_sha256) {
+      const bTxt = `黑 <code>${esc(fmtWeightPin(cfg.nnue_black_sha256))}</code> / 白 <code>${esc(fmtWeightPin(cfg.nnue_white_sha256))}</code>`;
+      if (cfg.cand_nnue_black_sha256 && cfg.cand_nnue_white_sha256) {
+        const cTxt = `黑 <code>${esc(fmtWeightPin(cfg.cand_nnue_black_sha256))}</code> / 白 <code>${esc(fmtWeightPin(cfg.cand_nnue_white_sha256))}</code>`;
+        nnueHtml = `Base: ${bTxt}<br>Cand: ${cTxt}`;
+      } else {
+        nnueHtml = bTxt;
+      }
+    } else if (cfg.cand_nnue_sha256) {
+      nnueHtml = `B: <code>${esc(fmtWeightPin(cfg.nnue_sha256))}</code> vs C: <code>${esc(fmtWeightPin(cfg.cand_nnue_sha256))}</code>`;
+    } else if (cfg.nnue_sha256) {
+      nnueHtml = `<code>${esc(fmtWeightPin(cfg.nnue_sha256))}</code>`;
+    }
+  }
   let html = `<table><tr><th>规则</th><td><code>${esc(jobRule)}</code></td></tr>
     <tr><th>Base / Cand</th><td><code>${esc(cfg.base_ref)}</code> vs <code>${esc(cfg.cand_ref)}</code></td></tr>
+    <tr><th>NNUE 权重</th><td>${nnueHtml}</td></tr>
     <tr><th>选项</th><td><code>B: ${esc(JSON.stringify(cfg.base_opts || {}))}</code> · <code>C: ${esc(JSON.stringify(cfg.cand_opts || {}))}</code></td></tr>
     <tr><th>判和 / 种子</th><td><code>${esc(job.draw_label)}</code> · seed <code>${cfg.seed}</code></td></tr>
     <tr><th>判胜</th><td><code>${esc(job.win_label || 'disabled')}</code></td></tr>

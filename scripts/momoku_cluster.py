@@ -89,6 +89,8 @@ COORDINATOR_CAPABILITIES = (
     "worker_auth_roles",
     "contributor_keys",
     "weight_artifacts",
+    "weight_upload",
+    "cand_nnue",
     "nodestime",
 )
 WORKER_CAPABILITIES = (
@@ -99,8 +101,10 @@ WORKER_CAPABILITIES = (
     "async_spsa",
     "win_adjudication",
     "pause_resume",
+    "cand_nnue",
     "nodestime",
 )
+MAX_WEIGHT_ARTIFACT_BYTES = 128 * 1024 * 1024
 
 
 def required_capability_for_rule(rule: str) -> str | None:
@@ -219,6 +223,10 @@ class WorkerActiveError(RuntimeError):
 
 class JobActiveError(RuntimeError):
     """Raised when refusing to delete an active job or one with active leased tasks."""
+
+
+class WeightUploadDisabledError(RuntimeError):
+    """Raised when POST /api/artifacts/weights is called without a configured --weights-dir."""
 
 
 def _coerce_uci_value(v: str) -> str | int:
@@ -605,6 +613,64 @@ def normalize_job_nnue_pins(
     return digest, None, None
 
 
+def normalize_job_cand_nnue_pins(
+    use_nnue: bool,
+    *,
+    base_sha256: str | None = None,
+    base_black_sha256: str | None = None,
+    base_white_sha256: str | None = None,
+    cand_nnue_sha256_raw: Any = None,
+    cand_nnue_black_sha256_raw: Any = None,
+    cand_nnue_white_sha256_raw: Any = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate optional per-side candidate NNUE pin(s) for SPRT weight A/B comparison.
+
+    Returns `(None, None, None)` when candidate weights are omitted or identical to base weights,
+    keeping single-weight jobs 100% compatible with pre-upgrade workers.
+    """
+    has_single = cand_nnue_sha256_raw is not None and str(cand_nnue_sha256_raw).strip() != ""
+    has_black = cand_nnue_black_sha256_raw is not None and str(cand_nnue_black_sha256_raw).strip() != ""
+    has_white = cand_nnue_white_sha256_raw is not None and str(cand_nnue_white_sha256_raw).strip() != ""
+    if not (has_single or has_black or has_white):
+        return None, None, None
+    if not use_nnue:
+        raise ValueError(
+            "cannot specify cand_nnue_sha256 / cand_nnue_black_sha256 / cand_nnue_white_sha256 "
+            "on a classical (--no-nnue) job"
+        )
+    if has_single and (has_black or has_white):
+        raise ValueError("cannot combine cand_nnue_sha256 with cand_nnue_black_sha256 / cand_nnue_white_sha256")
+    if has_black != has_white:
+        raise ValueError("both cand_nnue_black_sha256 and cand_nnue_white_sha256 must be specified together")
+
+    base_is_dual = bool(base_black_sha256 or base_white_sha256)
+    if base_is_dual:
+        if has_single:
+            raise ValueError(
+                "cannot specify single cand_nnue_sha256 when base uses dual black/white NNUE weights"
+            )
+        cb = str(cand_nnue_black_sha256_raw).strip().lower()
+        cw = str(cand_nnue_white_sha256_raw).strip().lower()
+        if not SHA256_RE.fullmatch(cb):
+            raise ValueError(f"invalid cand_nnue_black_sha256: {cand_nnue_black_sha256_raw!r}")
+        if not SHA256_RE.fullmatch(cw):
+            raise ValueError(f"invalid cand_nnue_white_sha256: {cand_nnue_white_sha256_raw!r}")
+        if cb == (base_black_sha256 or "").lower() and cw == (base_white_sha256 or "").lower():
+            return None, None, None
+        return None, cb, cw
+
+    if has_black or has_white:
+        raise ValueError(
+            "cannot specify dual cand_nnue_black_sha256 / cand_nnue_white_sha256 when base uses single NNUE weight"
+        )
+    cs = str(cand_nnue_sha256_raw).strip().lower()
+    if not SHA256_RE.fullmatch(cs):
+        raise ValueError(f"invalid cand_nnue_sha256: {cand_nnue_sha256_raw!r}")
+    if cs == (base_sha256 or "").lower():
+        return None, None, None
+    return cs, None, None
+
+
 def verify_reported_nnue_identity(
     *,
     use_nnue: bool,
@@ -616,6 +682,9 @@ def verify_reported_nnue_identity(
     context: str,
     required_black_sha256: str | None = None,
     required_white_sha256: str | None = None,
+    required_cand_sha256: str | None = None,
+    required_cand_black_sha256: str | None = None,
+    required_cand_white_sha256: str | None = None,
     base_black_sha256: Any = None,
     base_white_sha256: Any = None,
     cand_black_sha256: Any = None,
@@ -655,6 +724,11 @@ def verify_reported_nnue_identity(
                 f"{context}: malformed dual-weight job pin "
                 f"(single={required_sha256!r}, black={required_black_sha256!r}, white={required_white_sha256!r})"
             )
+        if required_cand_sha256 is not None or bool(required_cand_black_sha256) != bool(required_cand_white_sha256):
+            raise ValueError(
+                f"{context}: malformed dual-weight candidate pin "
+                f"(single={required_cand_sha256!r}, black={required_cand_black_sha256!r}, white={required_cand_white_sha256!r})"
+            )
         if bs is not None or cs is not None:
             raise ValueError(
                 f"{context}: dual-weight NNUE job forbids single-weight sha256 fields, got base={bs!r}, cand={cs!r}"
@@ -662,17 +736,25 @@ def verify_reported_nnue_identity(
         for lbl, dig in (("base_black", bbs), ("base_white", bws), ("cand_black", cbs), ("cand_white", cws)):
             if not dig or not SHA256_RE.fullmatch(dig):
                 raise ValueError(f"{context}: dual-weight NNUE job requires valid 64-char SHA-256 for {lbl}, got {dig!r}")
-        if bbs != cbs or bws != cws:
+        exp_base_b = required_black_sha256.lower()
+        exp_base_w = required_white_sha256.lower()
+        exp_cand_b = required_cand_black_sha256.lower() if required_cand_black_sha256 else exp_base_b
+        exp_cand_w = required_cand_white_sha256.lower() if required_cand_white_sha256 else exp_base_w
+        if bbs != exp_base_b or bws != exp_base_w:
             raise ValueError(
-                f"{context}: base dual NNUE ({bbs}, {bws}) != cand dual NNUE ({cbs}, {cws})"
+                f"{context}: reported base dual NNUE ({bbs}, {bws}) != job pinned ({exp_base_b}, {exp_base_w})"
             )
-        if bbs != required_black_sha256.lower() or bws != required_white_sha256.lower():
+        if cbs != exp_cand_b or cws != exp_cand_w:
             raise ValueError(
-                f"{context}: reported dual NNUE ({bbs}, {bws}) != job pinned "
-                f"({required_black_sha256.lower()}, {required_white_sha256.lower()})"
+                f"{context}: reported cand dual NNUE ({cbs}, {cws}) != job pinned ({exp_cand_b}, {exp_cand_w})"
             )
         return
 
+    if required_cand_black_sha256 is not None or required_cand_white_sha256 is not None:
+        raise ValueError(
+            f"{context}: single-weight job forbids dual candidate pin "
+            f"(black={required_cand_black_sha256!r}, white={required_cand_white_sha256!r})"
+        )
     if any(x is not None for x in (bbs, bws, cbs, cws)):
         raise ValueError(
             f"{context}: single-weight NNUE job forbids dual-weight sha256 fields, "
@@ -682,11 +764,19 @@ def verify_reported_nnue_identity(
         raise ValueError(
             f"{context}: NNUE job requires valid 64-char SHA-256 for both sides, got base={bs!r}, cand={cs!r}"
         )
-    if bs != cs:
+    if not required_sha256:
+        raise ValueError(f"{context}: NNUE job missing pinned required_sha256")
+    exp_base = required_sha256.lower()
+    exp_cand = required_cand_sha256.lower() if required_cand_sha256 else exp_base
+    if required_cand_sha256 is None and bs != cs:
         raise ValueError(f"{context}: base NNUE sha256 {bs} != cand NNUE sha256 {cs}")
-    if not required_sha256 or bs != required_sha256.lower():
+    if bs != exp_base:
         raise ValueError(
-            f"{context}: reported NNUE sha256 {bs} != job pinned {required_sha256!r}"
+            f"{context}: reported base NNUE sha256 {bs} != job pinned {exp_base!r}"
+        )
+    if cs != exp_cand:
+        raise ValueError(
+            f"{context}: reported cand NNUE sha256 {cs} != job pinned {exp_cand!r}"
         )
 
 
@@ -2179,6 +2269,8 @@ class ClusterStore:
         self.notifier = notifier
         self.heartbeat_reclaim_s = max(0.0, float(heartbeat_reclaim_s))
         self.draining_policy = normalize_draining_policy(draining_policy, default=DEFAULT_DRAINING_POLICY)
+        self._weights_lock = threading.RLock()
+        self._weights_dirs: list[Path] = []
         self._weight_artifacts: dict[str, dict[str, Any]] = {}
         self._index_weight_artifacts(weights_dirs or [])
         self._pending_notifications: list[tuple[str, str, str, dict[str, Any]]] = []
@@ -2193,11 +2285,13 @@ class ClusterStore:
             self._migrate_schema_locked()
 
     def _index_weight_artifacts(self, dirs: list[Path]) -> None:
+        resolved_dirs: list[Path] = []
         indexed: dict[str, dict[str, Any]] = {}
         for raw_dir in dirs:
             d = Path(raw_dir).expanduser().resolve()
             if not d.is_dir():
                 raise FileNotFoundError(f"weights directory not found: {d}")
+            resolved_dirs.append(d)
             for p in sorted(d.iterdir()):
                 if not p.is_file():
                     continue
@@ -2213,12 +2307,15 @@ class ClusterStore:
                         "size_bytes": int(p.stat().st_size),
                     },
                 )
-        self._weight_artifacts = indexed
+        with self._weights_lock:
+            self._weights_dirs = resolved_dirs
+            self._weight_artifacts = indexed
 
     def list_weight_artifacts(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for sha in sorted(self._weight_artifacts):
-            info = self._weight_artifacts[sha]
+        with self._weights_lock:
+            items = sorted(self._weight_artifacts.items())
+        for _, info in items:
             p = info["path"]
             if p.is_file():
                 out.append(
@@ -2234,10 +2331,123 @@ class ClusterStore:
         norm = str(sha256 or "").strip().lower()
         if not SHA256_RE.fullmatch(norm):
             return None
-        info = self._weight_artifacts.get(norm)
+        with self._weights_lock:
+            info = self._weight_artifacts.get(norm)
         if not info or not info["path"].is_file():
             return None
         return info
+
+    def register_weight_artifact(
+        self,
+        *,
+        filename: str,
+        data: bytes,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Store an admin-uploaded NNUE weight file atomically in the primary --weights-dir."""
+        with self._weights_lock:
+            if not self._weights_dirs:
+                raise WeightUploadDisabledError(
+                    "Coordinator was not started with --weights-dir; weight upload is disabled"
+                )
+            dst_dir = self._weights_dirs[0]
+
+        raw_name = str(filename or "").strip()
+        if (
+            not raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or "\x00" in raw_name
+            or ".." in raw_name
+            or raw_name.startswith(".")
+        ):
+            raise ValueError(f"invalid weight filename: {filename!r}")
+        if raw_name.endswith(".bin.lz4"):
+            suffix = ".bin.lz4"
+            raw_stem = raw_name[:-len(suffix)]
+        elif raw_name.endswith(".bin"):
+            suffix = ".bin"
+            raw_stem = raw_name[:-len(suffix)]
+        else:
+            raise ValueError(f"weight filename must end with .bin.lz4 or .bin, got {filename!r}")
+        if not data:
+            raise ValueError("weight artifact body must be non-empty")
+        if len(data) > MAX_WEIGHT_ARTIFACT_BYTES:
+            raise ValueError(f"weight artifact exceeds max size ({MAX_WEIGHT_ARTIFACT_BYTES} bytes)")
+
+        sha = hashlib.sha256(data).hexdigest().lower()
+        if expected_sha256 is not None and str(expected_sha256).strip() != "":
+            exp = str(expected_sha256).strip().lower()
+            if not SHA256_RE.fullmatch(exp):
+                raise ValueError(f"invalid X-Content-SHA256 header: {expected_sha256!r}")
+            if exp != sha:
+                raise ValueError(f"uploaded weight SHA-256 mismatch: header={exp} != actual={sha}")
+
+        clean_stem = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_" for ch in raw_stem).strip("._-")
+        if not clean_stem:
+            clean_stem = sha[:16]
+        safe_name = f"{clean_stem}{suffix}"
+
+        with self._weights_lock:
+            existing = self._weight_artifacts.get(sha)
+            if existing is not None:
+                ep: Path = existing["path"]
+                if ep.is_file() and mt.sha256_file(ep).lower() == sha:
+                    return {
+                        "sha256": sha,
+                        "filename": existing["filename"],
+                        "size_bytes": existing["size_bytes"],
+                        "already_present": True,
+                    }
+
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            target = dst_dir / safe_name
+            if target.exists():
+                if target.is_file() and mt.sha256_file(target).lower() == sha:
+                    info = {
+                        "sha256": sha,
+                        "filename": target.name,
+                        "path": target,
+                        "size_bytes": int(target.stat().st_size),
+                    }
+                    self._weight_artifacts[sha] = info
+                    return {
+                        "sha256": sha,
+                        "filename": info["filename"],
+                        "size_bytes": info["size_bytes"],
+                        "already_present": True,
+                    }
+                target = dst_dir / f"{clean_stem}_{sha[:12]}{suffix}"
+                if target.exists() and not (target.is_file() and mt.sha256_file(target).lower() == sha):
+                    target = dst_dir / f"{sha}{suffix}"
+
+            tmp_path = dst_dir / f".upload.{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with tmp_path.open("wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, target)
+            finally:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+
+            info = {
+                "sha256": sha,
+                "filename": target.name,
+                "path": target,
+                "size_bytes": len(data),
+            }
+            self._weight_artifacts[sha] = info
+            return {
+                "sha256": sha,
+                "filename": info["filename"],
+                "size_bytes": info["size_bytes"],
+                "already_present": False,
+            }
 
     def _migrate_schema_locked(self) -> None:
         now = utc_now()
@@ -2438,6 +2648,7 @@ class ClusterStore:
             self._has_win_adjudication_trigger = False
             self._has_spsa_fishtest_trigger = False
             self._has_nodestime_trigger = False
+            self._has_cand_nnue_trigger = False
             try:
                 self.conn.execute("SELECT json_extract('{\"a\":1}', '$.a')").fetchone()
                 self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_non_freestyle_rule_result")
@@ -2628,11 +2839,92 @@ class ClusterStore:
                     """
                 )
                 self._has_nodestime_trigger = True
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_cand_nnue_result")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_tasks_require_cand_nnue_result
+                    BEFORE UPDATE OF state, result_json ON tasks
+                    WHEN NEW.state = 'done'
+                     AND NEW.result_json IS NOT NULL
+                     AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs j
+                         WHERE j.job_id = NEW.job_id
+                           AND (
+                               (
+                                   json_extract(j.config_json, '$.cand_nnue_sha256') IS NOT NULL
+                                   AND (
+                                       LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.base_nnue_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.nnue_sha256') AS TEXT), ''))
+                                       OR LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.cand_nnue_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.cand_nnue_sha256') AS TEXT), ''))
+                                   )
+                               )
+                               OR (
+                                   (
+                                       json_extract(j.config_json, '$.cand_nnue_black_sha256') IS NOT NULL
+                                       OR json_extract(j.config_json, '$.cand_nnue_white_sha256') IS NOT NULL
+                                   )
+                                   AND (
+                                       LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.base_nnue_black_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.nnue_black_sha256') AS TEXT), ''))
+                                       OR LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.base_nnue_white_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.nnue_white_sha256') AS TEXT), ''))
+                                       OR LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.cand_nnue_black_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.cand_nnue_black_sha256') AS TEXT), ''))
+                                       OR LOWER(COALESCE(CAST(json_extract(NEW.result_json, '$.cand_nnue_white_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(j.config_json, '$.cand_nnue_white_sha256') AS TEXT), ''))
+                                   )
+                               )
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'cand_nnue task result missing or mismatched NNUE weight identity (upgrade Coordinator)');
+                    END
+                    """
+                )
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_jobs_require_followup_cand_nnue_match")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_jobs_require_followup_cand_nnue_match
+                    BEFORE INSERT ON jobs
+                    WHEN json_extract(NEW.config_json, '$.parent_job_id') IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM jobs p
+                         WHERE p.job_id = CAST(json_extract(NEW.config_json, '$.parent_job_id') AS TEXT)
+                           AND (
+                               (
+                                   json_extract(p.config_json, '$.cand_nnue_sha256') IS NOT NULL
+                                   AND LOWER(COALESCE(CAST(json_extract(NEW.config_json, '$.cand_nnue_sha256') AS TEXT), ''))
+                                       != LOWER(CAST(json_extract(p.config_json, '$.cand_nnue_sha256') AS TEXT))
+                               )
+                               OR (
+                                   (
+                                       json_extract(p.config_json, '$.cand_nnue_black_sha256') IS NOT NULL
+                                       OR json_extract(p.config_json, '$.cand_nnue_white_sha256') IS NOT NULL
+                                   )
+                                   AND (
+                                       LOWER(COALESCE(CAST(json_extract(NEW.config_json, '$.cand_nnue_black_sha256') AS TEXT), ''))
+                                           != LOWER(CAST(json_extract(p.config_json, '$.cand_nnue_black_sha256') AS TEXT))
+                                       OR LOWER(COALESCE(CAST(json_extract(NEW.config_json, '$.cand_nnue_white_sha256') AS TEXT), ''))
+                                           != LOWER(COALESCE(CAST(json_extract(p.config_json, '$.cand_nnue_white_sha256') AS TEXT), ''))
+                                   )
+                               )
+                           )
+                     )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'follow-up job missing or mismatched parent cand_nnue weight pins');
+                    END
+                    """
+                )
+                self._has_cand_nnue_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
                 self._has_win_adjudication_trigger = False
                 self._has_spsa_fishtest_trigger = False
                 self._has_nodestime_trigger = False
+                self._has_cand_nnue_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
@@ -3452,6 +3744,7 @@ class ClusterStore:
             "server_time": now,
             "cancel_jobs": sorted(cancel_jobs),
             "pause_jobs": sorted(pause_jobs),
+            "weight_artifacts_count": len(self.list_weight_artifacts()),
         }
 
     def delete_worker(self, worker_id: str) -> dict[str, Any]:
@@ -3647,6 +3940,19 @@ class ClusterStore:
             spec.get("nnue_black_sha256"),
             spec.get("nnue_white_sha256"),
         )
+        cand_nnue_sha256, cand_nnue_black_sha256, cand_nnue_white_sha256 = normalize_job_cand_nnue_pins(
+            use_nnue,
+            base_sha256=nnue_sha256,
+            base_black_sha256=nnue_black_sha256,
+            base_white_sha256=nnue_white_sha256,
+            cand_nnue_sha256_raw=spec.get("cand_nnue_sha256"),
+            cand_nnue_black_sha256_raw=spec.get("cand_nnue_black_sha256"),
+            cand_nnue_white_sha256_raw=spec.get("cand_nnue_white_sha256"),
+        )
+        if (cand_nnue_sha256 or cand_nnue_black_sha256 or cand_nnue_white_sha256) and not getattr(
+            self, "_has_cand_nnue_trigger", False
+        ):
+            raise RuntimeError("SQLite JSON1 support is required to create per-side candidate NNUE jobs")
 
         base_opts = sanitize_and_validate_threads(
             spec.get("base_opts"), threads, "SPRT base_opts", expected_hash_mb=hash_mb
@@ -3732,6 +4038,15 @@ class ClusterStore:
                 if nnue_black_sha256 is not None and nnue_white_sha256 is not None
                 else {}
             ),
+            **({"cand_nnue_sha256": cand_nnue_sha256} if cand_nnue_sha256 is not None else {}),
+            **(
+                {
+                    "cand_nnue_black_sha256": cand_nnue_black_sha256,
+                    "cand_nnue_white_sha256": cand_nnue_white_sha256,
+                }
+                if cand_nnue_black_sha256 is not None and cand_nnue_white_sha256 is not None
+                else {}
+            ),
             "elo0": elo0,
             "elo1": elo1,
             "alpha": alpha,
@@ -3780,6 +4095,15 @@ class ClusterStore:
             "base_commit": base_commit,
             "cand_kind": cand_kind,
             "cand_commit": cand_commit,
+            **({"cand_nnue_sha256": cand_nnue_sha256} if cand_nnue_sha256 is not None else {}),
+            **(
+                {
+                    "cand_nnue_black_sha256": cand_nnue_black_sha256,
+                    "cand_nnue_white_sha256": cand_nnue_white_sha256,
+                }
+                if cand_nnue_black_sha256 is not None and cand_nnue_white_sha256 is not None
+                else {}
+            ),
             "draining_policy": self._effective_draining_policy(cfg),
         }
         return job_id, name, priority, threads, cfg, summary, scheduled, meta_resp
@@ -3889,6 +4213,8 @@ class ClusterStore:
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
+        if any(spec.get(k) not in (None, "") for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
+            raise ValueError("SPSA jobs do not support cand_nnue_* (both +/- perturbations share one NNUE weight)")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -4162,6 +4488,15 @@ class ClusterStore:
                 "nnue_sha256": cfg.get("nnue_sha256"),
                 "nnue_black_sha256": cfg.get("nnue_black_sha256"),
                 "nnue_white_sha256": cfg.get("nnue_white_sha256"),
+                **({"cand_nnue_sha256": cfg.get("cand_nnue_sha256")} if cfg.get("cand_nnue_sha256") else {}),
+                **(
+                    {
+                        "cand_nnue_black_sha256": cfg.get("cand_nnue_black_sha256"),
+                        "cand_nnue_white_sha256": cfg.get("cand_nnue_white_sha256"),
+                    }
+                    if cfg.get("cand_nnue_black_sha256") and cfg.get("cand_nnue_white_sha256")
+                    else {}
+                ),
                 "elo0": fu.get("elo0"),
                 "elo1": fu.get("elo1"),
                 "min_pairs": fu.get("min_pairs"),
@@ -4264,6 +4599,8 @@ class ClusterStore:
         if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
+        if any(spec.get(k) not in (None, "") for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
+            raise ValueError("tournament jobs do not support cand_nnue_* (use SPRT for per-side NNUE comparison)")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -4772,7 +5109,15 @@ class ClusterStore:
             return False
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
         has_dual_nnue = bool(
-            (cfg.get("nnue_black_sha256") or "").strip() or (cfg.get("nnue_white_sha256") or "").strip()
+            (cfg.get("nnue_black_sha256") or "").strip()
+            or (cfg.get("nnue_white_sha256") or "").strip()
+            or (cfg.get("cand_nnue_black_sha256") or "").strip()
+            or (cfg.get("cand_nnue_white_sha256") or "").strip()
+        )
+        has_cand_nnue = bool(
+            (cfg.get("cand_nnue_sha256") or "").strip()
+            or (cfg.get("cand_nnue_black_sha256") or "").strip()
+            or (cfg.get("cand_nnue_white_sha256") or "").strip()
         )
         req_caps: list[str] = []
         rule_cap = required_capability_for_rule(job_rule)
@@ -4780,6 +5125,8 @@ class ClusterStore:
             req_caps.append(rule_cap)
         if has_dual_nnue and "renju_rule" not in req_caps:
             req_caps.append("renju_rule")
+        if has_cand_nnue:
+            req_caps.append("cand_nnue")
         if (
             cfg.get("mode") == "clock"
             and not cfg.get("no_tc_scaling", False)
@@ -4815,11 +5162,14 @@ class ClusterStore:
                     (cfg.get("nnue_sha256") or "").strip().lower(),
                     (cfg.get("nnue_black_sha256") or "").strip().lower(),
                     (cfg.get("nnue_white_sha256") or "").strip().lower(),
+                    (cfg.get("cand_nnue_sha256") or "").strip().lower(),
+                    (cfg.get("cand_nnue_black_sha256") or "").strip().lower(),
+                    (cfg.get("cand_nnue_white_sha256") or "").strip().lower(),
                 )
                 if s
             ]
             if req_shas and (
-                has_dual_nnue or has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None
+                has_dual_nnue or has_cand_nnue or has_nnue is not None or nnue_sha256 is not None or nnue_sha256s is not None
             ):
                 worker_shas: set[str] = set()
                 if nnue_sha256:
@@ -5395,6 +5745,9 @@ class ClusterStore:
             pinned_nnue_sha: str | None = cfg.get("nnue_sha256")
             pinned_nnue_black_sha: str | None = cfg.get("nnue_black_sha256")
             pinned_nnue_white_sha: str | None = cfg.get("nnue_white_sha256")
+            pinned_cand_nnue_sha: str | None = cfg.get("cand_nnue_sha256")
+            pinned_cand_nnue_black_sha: str | None = cfg.get("cand_nnue_black_sha256")
+            pinned_cand_nnue_white_sha: str | None = cfg.get("cand_nnue_white_sha256")
             was_paused = job["status"] == "paused"
             job_active = job["status"] in ("running", "queued", "paused", "draining")
 
@@ -5693,6 +6046,9 @@ class ClusterStore:
                     required_sha256=pinned_nnue_sha,
                     required_black_sha256=pinned_nnue_black_sha,
                     required_white_sha256=pinned_nnue_white_sha,
+                    required_cand_sha256=pinned_cand_nnue_sha,
+                    required_cand_black_sha256=pinned_cand_nnue_black_sha,
+                    required_cand_white_sha256=pinned_cand_nnue_white_sha,
                     base_mode=res.get("base_nnue_mode"),
                     base_sha256=res.get("base_nnue_sha256"),
                     base_black_sha256=res.get("base_nnue_black_sha256"),
@@ -7248,6 +7604,44 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         if auth is None:
             return
         try:
+            if path == "/api/artifacts/weights":
+                raw_len = self.headers.get("Content-Length", "")
+                try:
+                    length = int(raw_len)
+                except ValueError as exc:
+                    raise ValueError(f"invalid Content-Length: {raw_len!r}") from exc
+                if length <= 0:
+                    raise ValueError("weight artifact upload requires positive Content-Length")
+                if length > MAX_WEIGHT_ARTIFACT_BYTES:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": f"weight artifact exceeds max size ({MAX_WEIGHT_ARTIFACT_BYTES} bytes)"},
+                    )
+                    return
+                chunks: list[bytes] = []
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw_bytes = b"".join(chunks)
+                if len(raw_bytes) != length:
+                    raise ValueError(f"truncated weight upload: expected {length} bytes, got {len(raw_bytes)}")
+                qs = urlparse.parse_qs(parsed.query)
+                raw_fname = self.headers.get("X-Weight-Filename") or (qs.get("filename", [""])[0])
+                fname = urlparse.unquote(str(raw_fname))
+                expected_sha = self.headers.get("X-Content-SHA256")
+                out = self.server.store.register_weight_artifact(
+                    filename=fname,
+                    data=raw_bytes,
+                    expected_sha256=expected_sha,
+                )
+                status = HTTPStatus.OK if out.get("already_present") else HTTPStatus.CREATED
+                self._send_json(status, out)
+                return
+
             payload = self._read_json()
             if path == "/api/jobs":
                 kind = str(payload.get("kind") or "sprt")
@@ -7356,7 +7750,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(e)})
         except (JobNotFoundError, WorkerNotFoundError, KeyNotFoundError) as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
-        except (ValueError, KeyError, TypeError, FileNotFoundError) as e:
+        except (ValueError, KeyError, TypeError, FileNotFoundError, WeightUploadDisabledError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
         except (sqlite3.IntegrityError, WorkerActiveError, JobActiveError) as e:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
@@ -7424,6 +7818,46 @@ def http_json(
     except urlerror.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         raise HTTPClientError(e.code, f"{method} {path} failed ({e.code}): {body}", body) from e
+
+
+def http_upload_weight(
+    server_url: str,
+    weight_path: Path,
+    token: str | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Upload a verified .bin/.bin.lz4 NNUE weight to Coordinator POST /api/artifacts/weights."""
+    p = weight_path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"NNUE weight file not found: {p}")
+    size = int(p.stat().st_size)
+    if size <= 0:
+        raise ValueError(f"NNUE weight file is empty: {p}")
+    if size > MAX_WEIGHT_ARTIFACT_BYTES:
+        raise ValueError(f"NNUE weight file {p} exceeds max upload size ({MAX_WEIGHT_ARTIFACT_BYTES} bytes)")
+    raw = p.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest().lower()
+    url = server_url.rstrip("/") + "/api/artifacts/weights"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(raw)),
+        "X-Weight-Filename": urlparse.quote(p.name, safe=""),
+        "X-Content-SHA256": sha,
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urlrequest.Request(url, data=raw, headers=headers, method="POST")
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+    except urlerror.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise HTTPClientError(e.code, f"POST /api/artifacts/weights failed ({e.code}): {body}", body) from e
+    got_sha = str(out.get("sha256") or "").strip().lower()
+    if got_sha != sha:
+        raise RuntimeError(f"Coordinator returned unexpected sha256 {got_sha!r} for uploaded weight {p.name} ({sha})")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -7665,7 +8099,13 @@ class ClusterWorker:
         self.name = args.name or socket.gethostname()
         self.contributor = (getattr(args, "contributor", None) or "").strip() or self.name
         self.low_priority = bool(getattr(args, "low_priority", False))
-        self.sync_weights = bool(getattr(args, "sync_weights", False))
+        self.sync_weights = (
+            bool(getattr(args, "sync_weights", False))
+            or str(os.environ.get("MOMOKU_SYNC_WEIGHTS", "")).strip().lower() in ("1", "true", "yes", "on")
+        )
+        self._last_known_weight_count: int | None = None
+        self._weights_need_sync = False
+        self._last_weight_sync_mono = 0.0
         self.worker_id = args.worker_id or f"{self.name}-{hashlib.sha256(f'{self.name}-{os.getpid()}'.encode()).hexdigest()[:6]}"
         self.cpu_count = mt.available_cpus()
         self.max_threads = max(1, int(args.max_threads)) if args.max_threads else max(1, self.cpu_count // 2)
@@ -8118,9 +8558,10 @@ class ClusterWorker:
         return median_nps
 
     def _sync_weights_from_coordinator(self) -> int:
-        """Opt-in (--sync-weights): fetch missing NNUE weights hosted by this Coordinator with SHA-256 verification."""
+        """Opt-in (--sync-weights / MOMOKU_SYNC_WEIGHTS=1): fetch missing NNUE weights hosted by this Coordinator."""
         if not self.sync_weights:
             return 0
+        self._last_weight_sync_mono = time.monotonic()
         try:
             manifest = http_json(self.server_url, "/api/artifacts/weights", "GET", None, self.token, timeout=15.0)
         except Exception as e:
@@ -8130,6 +8571,7 @@ class ClusterWorker:
         if not isinstance(items, list):
             return 0
         synced = 0
+        had_download_error = False
         self.nnue_cache_dir.mkdir(parents=True, exist_ok=True)
         for item in items:
             if not isinstance(item, dict):
@@ -8138,16 +8580,19 @@ class ClusterWorker:
             fname = str(item.get("filename") or f"{sha}.bin.lz4")
             if not SHA256_RE.fullmatch(sha):
                 continue
-            existing = self.nnue_by_sha.get(sha)
+            with self._state_lock:
+                existing = self.nnue_by_sha.get(sha)
             if existing is not None and existing.is_file():
                 continue
             suffix = ".bin.lz4" if fname.endswith(".bin.lz4") else ".bin"
             dst = self.nnue_cache_dir / f"{sha}{suffix}"
             if dst.is_file() and mt.sha256_file(dst).lower() == sha:
-                self.nnue_by_sha[sha] = dst
-                if self.nnue_path is None:
-                    self.nnue_path = dst
-                    self.nnue_sha256 = sha
+                with self._state_lock:
+                    self.nnue_by_sha[sha] = dst
+                    if self.nnue_path is None:
+                        self.nnue_path = dst
+                        self.nnue_sha256 = sha
+                synced += 1
                 continue
             tmp_dst = self.nnue_cache_dir / f"{sha}.{os.getpid()}.{threading.get_ident()}.dl.tmp"
             url = self.server_url + f"/api/artifacts/weights/{urlparse.quote(sha)}"
@@ -8167,6 +8612,7 @@ class ClusterWorker:
                 got_sha = h.hexdigest().lower()
                 if got_sha != sha:
                     tmp_dst.unlink(missing_ok=True)
+                    had_download_error = True
                     print(
                         f"[worker:{self.name}] weight sync SHA-256 mismatch for {fname}: expected {sha}, got {got_sha}",
                         file=sys.stderr,
@@ -8174,10 +8620,11 @@ class ClusterWorker:
                     )
                     continue
                 os.replace(tmp_dst, dst)
-                self.nnue_by_sha[sha] = dst
-                if self.nnue_path is None:
-                    self.nnue_path = dst
-                    self.nnue_sha256 = sha
+                with self._state_lock:
+                    self.nnue_by_sha[sha] = dst
+                    if self.nnue_path is None:
+                        self.nnue_path = dst
+                        self.nnue_sha256 = sha
                 synced += 1
                 print(
                     f"[worker:{self.name}] synced verified weight {fname} ({sha[:12]}...)",
@@ -8185,7 +8632,12 @@ class ClusterWorker:
                 )
             except Exception as e:
                 tmp_dst.unlink(missing_ok=True)
+                had_download_error = True
                 print(f"[worker:{self.name}] failed to sync weight {fname}: {e}", file=sys.stderr, flush=True)
+        with self._state_lock:
+            if not had_download_error:
+                self._last_known_weight_count = len(items)
+                self._weights_need_sync = False
         return synced
 
     def _send_heartbeat(self) -> None:
@@ -8226,6 +8678,11 @@ class ClusterWorker:
                     self._paused_jobs.add(jid)
                 if self._current_job_id and self._current_job_id not in paused_now:
                     self._paused_jobs.discard(self._current_job_id)
+                w_cnt = resp.get("weight_artifacts_count")
+                if self.sync_weights and isinstance(w_cnt, int) and not isinstance(w_cnt, bool):
+                    if self._last_known_weight_count is not None and w_cnt != self._last_known_weight_count:
+                        self._weights_need_sync = True
+                    self._last_known_weight_count = w_cnt
         except Exception as e:
             print(f"[worker:{self.name}] heartbeat failed: {e}", file=sys.stderr, flush=True)
 
@@ -8301,6 +8758,9 @@ class ClusterWorker:
         nnue_white_sha_a: str | None = None,
         nnue_black_sha_b: str | None = None,
         nnue_white_sha_b: str | None = None,
+        staged_cand_nnue_path: Path | None = None,
+        staged_cand_nnue_black_path: Path | None = None,
+        staged_cand_nnue_white_path: Path | None = None,
     ) -> dict[str, Any] | None:
         jid = job["job_id"]
         tidx = int(task["task_idx"])
@@ -8361,6 +8821,32 @@ class ClusterWorker:
                 if post_w_sha != nnue_white_sha_a.lower():
                     raise RuntimeError(
                         f"staged white NNUE weight mutated during pair ({nnue_white_sha_a} -> {post_w_sha})"
+                    )
+            if staged_cand_nnue_path is not None and staged_cand_nnue_path != staged_nnue_path and nnue_sha_b:
+                post_c_sha = mt.sha256_file(staged_cand_nnue_path).lower()
+                if post_c_sha != nnue_sha_b.lower():
+                    raise RuntimeError(
+                        f"staged candidate NNUE weight mutated during pair ({nnue_sha_b} -> {post_c_sha})"
+                    )
+            if (
+                staged_cand_nnue_black_path is not None
+                and staged_cand_nnue_black_path != staged_nnue_black_path
+                and nnue_black_sha_b
+            ):
+                post_cb_sha = mt.sha256_file(staged_cand_nnue_black_path).lower()
+                if post_cb_sha != nnue_black_sha_b.lower():
+                    raise RuntimeError(
+                        f"staged candidate black NNUE weight mutated during pair ({nnue_black_sha_b} -> {post_cb_sha})"
+                    )
+            if (
+                staged_cand_nnue_white_path is not None
+                and staged_cand_nnue_white_path != staged_nnue_white_path
+                and nnue_white_sha_b
+            ):
+                post_cw_sha = mt.sha256_file(staged_cand_nnue_white_path).lower()
+                if post_cw_sha != nnue_white_sha_b.lower():
+                    raise RuntimeError(
+                        f"staged candidate white NNUE weight mutated during pair ({nnue_white_sha_b} -> {post_cw_sha})"
                     )
             g1, g2 = pair["game_cand_black"], pair["game_cand_white"]
             forfeit = g1.get("forfeit") or g2.get("forfeit")
@@ -8800,25 +9286,35 @@ class ClusterWorker:
             required_nnue_sha = (cfg.get("nnue_sha256") or "").strip().lower() or None
             required_black_sha = (cfg.get("nnue_black_sha256") or "").strip().lower() or None
             required_white_sha = (cfg.get("nnue_white_sha256") or "").strip().lower() or None
+            required_cand_nnue_sha = (cfg.get("cand_nnue_sha256") or "").strip().lower() or None
+            required_cand_black_sha = (cfg.get("cand_nnue_black_sha256") or "").strip().lower() or None
+            required_cand_white_sha = (cfg.get("cand_nnue_white_sha256") or "").strip().lower() or None
             run_nnue_path: Path | None = None
             run_nnue_black_path: Path | None = None
             run_nnue_white_path: Path | None = None
+            run_cand_nnue_path: Path | None = None
+            run_cand_nnue_black_path: Path | None = None
+            run_cand_nnue_white_path: Path | None = None
             eff_nnue_sha: str | None = None
             eff_nnue_black_sha: str | None = None
             eff_nnue_white_sha: str | None = None
+            eff_cand_nnue_sha: str | None = None
+            eff_cand_nnue_black_sha: str | None = None
+            eff_cand_nnue_white_sha: str | None = None
 
             def resolve_worker_weight(req_sha: str, role_label: str) -> tuple[Path, str]:
-                cand_path = self.nnue_by_sha.get(req_sha)
-                if cand_path is None and self.nnue_sha256 == req_sha and self.nnue_path:
-                    cand_path = self.nnue_path
+                with self._state_lock:
+                    cand_path = self.nnue_by_sha.get(req_sha)
+                    if cand_path is None and self.nnue_sha256 == req_sha and self.nnue_path:
+                        cand_path = self.nnue_path
+                    have_snapshot = sorted(self.nnue_by_sha.keys()) or ([self.nnue_sha256] if self.nnue_sha256 else [])
                 if not cand_path or not cand_path.is_file():
-                    if not self.nnue_by_sha and not self.nnue_path:
+                    if not have_snapshot:
                         raise RuntimeError(
                             f"job requires {role_label} NNUE weight, but worker has no --nnue / --nnue-dir weights"
                         )
-                    have = sorted(self.nnue_by_sha.keys()) or ([self.nnue_sha256] if self.nnue_sha256 else [])
                     raise RuntimeError(
-                        f"{role_label} NNUE weight sha256 mismatch: worker={have} does not have job={req_sha}"
+                        f"{role_label} NNUE weight sha256 mismatch: worker={have_snapshot} does not have job={req_sha}"
                     )
                 return self._stage_verified_nnue(cand_path, expected_sha256=req_sha)
 
@@ -8829,15 +9325,41 @@ class ClusterWorker:
                         raise RuntimeError("malformed dual-weight NNUE job config")
                     run_nnue_black_path, eff_nnue_black_sha = resolve_worker_weight(required_black_sha, "black")
                     run_nnue_white_path, eff_nnue_white_sha = resolve_worker_weight(required_white_sha, "white")
+                    if required_cand_black_sha or required_cand_white_sha:
+                        if required_cand_nnue_sha or not required_cand_black_sha or not required_cand_white_sha:
+                            raise RuntimeError("malformed dual-weight candidate NNUE job config")
+                        run_cand_nnue_black_path, eff_cand_nnue_black_sha = resolve_worker_weight(
+                            required_cand_black_sha, "cand_black"
+                        )
+                        run_cand_nnue_white_path, eff_cand_nnue_white_sha = resolve_worker_weight(
+                            required_cand_white_sha, "cand_white"
+                        )
+                    else:
+                        run_cand_nnue_black_path, eff_cand_nnue_black_sha = run_nnue_black_path, eff_nnue_black_sha
+                        run_cand_nnue_white_path, eff_cand_nnue_white_sha = run_nnue_white_path, eff_nnue_white_sha
                 else:
                     if not required_nnue_sha:
                         raise RuntimeError("NNUE job missing pinned nnue_sha256")
+                    if required_cand_black_sha or required_cand_white_sha:
+                        raise RuntimeError("malformed single-weight candidate NNUE job config")
                     run_nnue_path, eff_nnue_sha = resolve_worker_weight(required_nnue_sha, "single")
+                    if required_cand_nnue_sha:
+                        run_cand_nnue_path, eff_cand_nnue_sha = resolve_worker_weight(required_cand_nnue_sha, "cand")
+                    else:
+                        run_cand_nnue_path, eff_cand_nnue_sha = run_nnue_path, eff_nnue_sha
                 eff_nnue_mode = "nnue"
             else:
                 eff_nnue_mode = "classical"
 
-            def build_common_opts(threads: int, extra: dict[str, Any] | None, ctx: str) -> dict[str, str | int]:
+            def build_common_opts(
+                threads: int,
+                extra: dict[str, Any] | None,
+                ctx: str,
+                *,
+                nnue_path: Path | None = None,
+                nnue_black_path: Path | None = None,
+                nnue_white_path: Path | None = None,
+            ) -> dict[str, str | int]:
                 job_hash_mb = int(cfg.get("hash_mb", 32))
                 clean_extra = sanitize_and_validate_threads(
                     extra,
@@ -8854,11 +9376,14 @@ class ClusterWorker:
                 # Omit Rule for Freestyle to preserve compatibility with pre-PR#115 binaries.
                 if job_rule != "freestyle":
                     opts["Rule"] = job_rule
-                if use_nnue and run_nnue_black_path is not None and run_nnue_white_path is not None:
-                    opts["NNUEBlackFile"] = str(run_nnue_black_path)
-                    opts["NNUEWhiteFile"] = str(run_nnue_white_path)
+                eff_b_path = nnue_black_path if nnue_black_path is not None else run_nnue_black_path
+                eff_w_path = nnue_white_path if nnue_white_path is not None else run_nnue_white_path
+                eff_s_path = nnue_path if nnue_path is not None else run_nnue_path
+                if use_nnue and eff_b_path is not None and eff_w_path is not None:
+                    opts["NNUEBlackFile"] = str(eff_b_path)
+                    opts["NNUEWhiteFile"] = str(eff_w_path)
                 else:
-                    opts["NNUEFile"] = str(run_nnue_path) if (use_nnue and run_nnue_path) else "<internal>"
+                    opts["NNUEFile"] = str(eff_s_path) if (use_nnue and eff_s_path) else "<internal>"
                 opts.update(clean_extra)
                 return opts
 
@@ -8876,8 +9401,22 @@ class ClusterWorker:
             spsa_engine_bundle: tuple[Path, str, str, str, str | None, dict[str, str | int]] | None = None
             if job["kind"] == "sprt":
                 job_threads = max(1, int(cfg.get("threads", 1)))
-                base_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
-                cand_opts = build_common_opts(job_threads, cfg.get("cand_opts"), "cand_opts")
+                base_opts = build_common_opts(
+                    job_threads,
+                    cfg.get("base_opts"),
+                    "base_opts",
+                    nnue_path=run_nnue_path,
+                    nnue_black_path=run_nnue_black_path,
+                    nnue_white_path=run_nnue_white_path,
+                )
+                cand_opts = build_common_opts(
+                    job_threads,
+                    cfg.get("cand_opts"),
+                    "cand_opts",
+                    nnue_path=run_cand_nnue_path,
+                    nnue_black_path=run_cand_nnue_black_path,
+                    nnue_white_path=run_cand_nnue_white_path,
+                )
                 base_bin, base_sha, base_src = self.engine_mgr.resolve(
                     cfg["base_ref"],
                     cfg.get("base_commit"),
@@ -8894,7 +9433,7 @@ class ClusterWorker:
                 )
                 resolved_matchups[0] = (
                     base_bin, base_sha, base_src, eff_nnue_mode, eff_nnue_sha,
-                    cand_bin, cand_sha, cand_src, eff_nnue_mode, eff_nnue_sha,
+                    cand_bin, cand_sha, cand_src, eff_nnue_mode, eff_cand_nnue_sha,
                     base_opts, cand_opts,
                 )
                 probe_bin, probe_sha = base_bin, base_sha
@@ -9210,8 +9749,11 @@ class ClusterWorker:
                                 run_nnue_white_path if use_nnue else None,
                                 eff_nnue_black_sha,
                                 eff_nnue_white_sha,
-                                eff_nnue_black_sha,
-                                eff_nnue_white_sha,
+                                eff_cand_nnue_black_sha if job["kind"] == "sprt" else eff_nnue_black_sha,
+                                eff_cand_nnue_white_sha if job["kind"] == "sprt" else eff_nnue_white_sha,
+                                run_cand_nnue_path if (use_nnue and job["kind"] == "sprt") else None,
+                                run_cand_nnue_black_path if (use_nnue and job["kind"] == "sprt") else None,
+                                run_cand_nnue_white_path if (use_nnue and job["kind"] == "sprt") else None,
                             )
                         in_flight[fut] = t_key
 
@@ -9331,6 +9873,19 @@ class ClusterWorker:
                 with self._state_lock:
                     self._job_skip_until = {j: u for j, u in self._job_skip_until.items() if u > now_mono}
                     skip_ids = sorted(self._job_skip_until.keys())
+                    need_w_sync = self.sync_weights and self._weights_need_sync
+                if need_w_sync:
+                    if self._sync_weights_from_coordinator() > 0:
+                        self._send_heartbeat()
+
+                with self._state_lock:
+                    claim_nnue_shas = (
+                        sorted(self.nnue_by_sha.keys())
+                        if self.nnue_by_sha
+                        else ([self.nnue_sha256] if self.nnue_sha256 else [])
+                    )
+                    claim_has_nnue = bool(claim_nnue_shas) or bool(self.nnue_path and self.nnue_path.is_file())
+                    claim_nnue_sha = self.nnue_sha256
 
                 try:
                     claim = http_json(
@@ -9343,9 +9898,9 @@ class ClusterWorker:
                             "max_threads": self.max_threads,
                             "slots": self.slots,
                             "worker_platform": f"{platform.system()}/{platform.machine()}",
-                            "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
-                            "nnue_sha256": self.nnue_sha256,
-                            "nnue_sha256s": sorted(self.nnue_by_sha.keys()) if self.nnue_by_sha else ([self.nnue_sha256] if self.nnue_sha256 else []),
+                            "has_nnue": claim_has_nnue,
+                            "nnue_sha256": claim_nnue_sha,
+                            "nnue_sha256s": claim_nnue_shas,
                             "local_bin_digests": self.local_bin_digests,
                             "skip_job_ids": skip_ids,
                             "capabilities": list(self.capabilities),
@@ -9361,6 +9916,10 @@ class ClusterWorker:
                 job = claim.get("job")
                 tasks = claim.get("tasks") or []
                 if not job or not tasks:
+                    if self.sync_weights and (time.monotonic() - self._last_weight_sync_mono >= 30.0):
+                        if self._sync_weights_from_coordinator() > 0:
+                            self._send_heartbeat()
+                            continue
                     if self.idle_exit_s > 0.0:
                         if self._idle_since is None:
                             self._idle_since = time.monotonic()
@@ -9550,6 +10109,124 @@ def resolve_cli_nnue_pins(args: argparse.Namespace) -> tuple[str | None, str | N
         f"NNUE jobs ({rule}) require pinned weight digest(s) at submission: pass --nnue-sha256 / --nnue PATH "
         f"(or --nnue-black + --nnue-white), set {env_hint}, or pass --no-nnue for classical"
     )
+
+
+def resolve_cli_cand_nnue_pins(
+    args: argparse.Namespace,
+    *,
+    base_sha256: str | None,
+    base_black_sha256: str | None,
+    base_white_sha256: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve optional --cand-nnue* CLI flags into normalized candidate SHA-256 pin(s)."""
+    raw_single = getattr(args, "cand_nnue", None)
+    raw_single_sha = getattr(args, "cand_nnue_sha256", None)
+    raw_black = getattr(args, "cand_nnue_black", None)
+    raw_white = getattr(args, "cand_nnue_white", None)
+    raw_black_sha = getattr(args, "cand_nnue_black_sha256", None)
+    raw_white_sha = getattr(args, "cand_nnue_white_sha256", None)
+
+    has_any_single = bool(raw_single or raw_single_sha)
+    has_any_black = bool(raw_black or raw_black_sha)
+    has_any_white = bool(raw_white or raw_white_sha)
+    has_any_dual = has_any_black or has_any_white
+    if not (has_any_single or has_any_dual):
+        return None, None, None
+    if getattr(args, "no_nnue", False):
+        raise ValueError(
+            "cannot combine --no-nnue with --cand-nnue / --cand-nnue-sha256 / --cand-nnue-black / --cand-nnue-white"
+        )
+    if has_any_single and has_any_dual:
+        raise ValueError("cannot combine --cand-nnue / --cand-nnue-sha256 with --cand-nnue-black / --cand-nnue-white")
+    if has_any_black != has_any_white:
+        raise ValueError(
+            "both candidate black (--cand-nnue-black/--cand-nnue-black-sha256) and "
+            "white (--cand-nnue-white/--cand-nnue-white-sha256) must be specified together"
+        )
+
+    def _resolve_one(path_val: Any, sha_val: Any, label: str) -> str:
+        resolved_sha: str | None = None
+        if sha_val:
+            resolved_sha = str(sha_val).strip().lower()
+            if not SHA256_RE.fullmatch(resolved_sha):
+                raise ValueError(f"invalid {label} sha256: {sha_val!r}")
+        if path_val:
+            p = Path(str(path_val)).expanduser().resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"{label} NNUE weight file not found: {p}")
+            file_sha = mt.sha256_file(p).lower()
+            if resolved_sha is not None and file_sha != resolved_sha:
+                raise ValueError(f"{label} NNUE file sha256 {file_sha} != pinned {resolved_sha}")
+            return file_sha
+        assert resolved_sha is not None
+        return resolved_sha
+
+    if has_any_dual:
+        cb = _resolve_one(raw_black, raw_black_sha, "cand_black")
+        cw = _resolve_one(raw_white, raw_white_sha, "cand_white")
+        return normalize_job_cand_nnue_pins(
+            True,
+            base_sha256=base_sha256,
+            base_black_sha256=base_black_sha256,
+            base_white_sha256=base_white_sha256,
+            cand_nnue_black_sha256_raw=cb,
+            cand_nnue_white_sha256_raw=cw,
+        )
+    cs = _resolve_one(raw_single, raw_single_sha, "cand")
+    return normalize_job_cand_nnue_pins(
+        True,
+        base_sha256=base_sha256,
+        base_black_sha256=base_black_sha256,
+        base_white_sha256=base_white_sha256,
+        cand_nnue_sha256_raw=cs,
+    )
+
+
+def verify_job_creation_cand_nnue(
+    resp: dict[str, Any],
+    cand_sha256: str | None,
+    cand_black_sha256: str | None = None,
+    cand_white_sha256: str | None = None,
+) -> None:
+    if cand_sha256:
+        got = str(resp.get("cand_nnue_sha256") or "").strip().lower()
+        if got != cand_sha256.lower():
+            raise RuntimeError(
+                f"Coordinator response did not confirm cand_nnue_sha256={cand_sha256!r} (got {got!r}); "
+                "job may have been silently downgraded on an older Coordinator"
+            )
+    if cand_black_sha256 or cand_white_sha256:
+        got_b = str(resp.get("cand_nnue_black_sha256") or "").strip().lower()
+        got_w = str(resp.get("cand_nnue_white_sha256") or "").strip().lower()
+        if got_b != (cand_black_sha256 or "").lower() or got_w != (cand_white_sha256 or "").lower():
+            raise RuntimeError(
+                f"Coordinator response did not confirm cand dual NNUE=({cand_black_sha256!r}, {cand_white_sha256!r}) "
+                f"(got ({got_b!r}, {got_w!r}))"
+            )
+
+
+def _upload_cli_weight_files(server_url: str, paths: list[Path], token: str | None) -> list[dict[str, Any]]:
+    seen: set[Path] = set()
+    unique_paths: list[Path] = []
+    for p in paths:
+        rp = p.expanduser().resolve()
+        if rp not in seen:
+            seen.add(rp)
+            unique_paths.append(rp)
+    if not unique_paths:
+        return []
+    ensure_coordinator_supports_rule(server_url, mt.DEFAULT_RULE, token, extra_caps=("weight_upload",))
+    uploaded: list[dict[str, Any]] = []
+    for p in unique_paths:
+        res = http_upload_weight(server_url, p, token=token)
+        status_tag = "already present" if res.get("already_present") else "uploaded"
+        print(
+            f"[cluster] weight {status_tag}: {res.get('filename')} ({str(res.get('sha256') or '')[:12]}...)",
+            file=sys.stderr,
+            flush=True,
+        )
+        uploaded.append(res)
+    return uploaded
 
 
 def ensure_coordinator_supports_rule(
@@ -9794,6 +10471,12 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo)
     rule = mt.normalize_rule(getattr(args, "rule", mt.DEFAULT_RULE), context="--rule")
     nnue_sha256, nnue_black_sha256, nnue_white_sha256 = resolve_cli_nnue_pins(args)
+    cand_nnue_sha256, cand_nnue_black_sha256, cand_nnue_white_sha256 = resolve_cli_cand_nnue_pins(
+        args,
+        base_sha256=nnue_sha256,
+        base_black_sha256=nnue_black_sha256,
+        base_white_sha256=nnue_white_sha256,
+    )
     follow_up: dict[str, Any] | None = None
     if getattr(args, "auto_ltc", False):
         ltc_preset = str(getattr(args, "ltc_preset", None) or "ltc")
@@ -9823,16 +10506,32 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
             sprt_caps.append("pinned_reference_nps")
     if win_adj is not None:
         sprt_caps.append("win_adjudication")
+    if cand_nnue_sha256 or cand_nnue_black_sha256 or cand_nnue_white_sha256:
+        sprt_caps.append("cand_nnue")
     req_draining_policy = getattr(args, "draining_policy", None)
     if req_draining_policy:
         sprt_caps.append("elastic_draining")
+    if getattr(args, "upload_weights", False):
+        sprt_caps.append("weight_upload")
     ensure_coordinator_supports_rule(
         args.server,
         rule,
         token,
-        dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256),
+        dual_nnue=bool(nnue_black_sha256 or nnue_white_sha256 or cand_nnue_black_sha256 or cand_nnue_white_sha256),
         extra_caps=tuple(sprt_caps),
     )
+    if getattr(args, "upload_weights", False) and not args.no_nnue:
+        to_upload: list[Path] = []
+        for attr in ("nnue", "nnue_black", "nnue_white", "cand_nnue", "cand_nnue_black", "cand_nnue_white"):
+            val = getattr(args, attr, None)
+            if val:
+                to_upload.append(Path(str(val)))
+        if not any(getattr(args, a, None) for a in ("nnue", "nnue_sha256", "nnue_black", "nnue_white", "nnue_black_sha256", "nnue_white_sha256")):
+            def_s, def_b, def_w = mt.find_default_nnue_resolved(rule)
+            for p_def in (def_s, def_b, def_w):
+                if p_def is not None and p_def.is_file():
+                    to_upload.append(p_def)
+        _upload_cli_weight_files(args.server, to_upload, token)
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
     base_kind, base_commit, base_allowed = normalize_engine_spec(
@@ -9885,6 +10584,15 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         "nnue_sha256": nnue_sha256,
         "nnue_black_sha256": nnue_black_sha256,
         "nnue_white_sha256": nnue_white_sha256,
+        **({"cand_nnue_sha256": cand_nnue_sha256} if cand_nnue_sha256 is not None else {}),
+        **(
+            {
+                "cand_nnue_black_sha256": cand_nnue_black_sha256,
+                "cand_nnue_white_sha256": cand_nnue_white_sha256,
+            }
+            if cand_nnue_black_sha256 is not None and cand_nnue_white_sha256 is not None
+            else {}
+        ),
         "elo0": args.elo0,
         "elo1": args.elo1,
         "alpha": args.alpha,
@@ -9906,7 +10614,18 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
     resp = http_json(args.server, "/api/jobs", "POST", payload, token)
     verify_job_creation_rule(resp, rule)
     verify_job_creation_draining_policy(resp, req_draining_policy)
+    verify_job_creation_cand_nnue(resp, cand_nnue_sha256, cand_nnue_black_sha256, cand_nnue_white_sha256)
     print(json.dumps(resp, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_upload_weight(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    paths = [Path(p) for p in (args.nnue or [])]
+    if not paths:
+        raise ValueError("upload-weight requires at least one --nnue PATH")
+    uploaded = _upload_cli_weight_files(args.server, paths, token)
+    print(json.dumps({"uploaded": uploaded}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -10078,6 +10797,7 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         raise ValueError("batch manifest contains no jobs")
 
     prepared: list[tuple[str, dict[str, Any], bool, tuple[str, ...]]] = []
+    batch_upload_paths: list[Path] = []
     for idx, entry in enumerate(raw_jobs):
         if not isinstance(entry, dict):
             raise ValueError(f"manifest jobs[{idx}] must be a JSON object")
@@ -10092,15 +10812,25 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
 
         # Strictly validate & resolve NNUE pins (same rules as resolve_cli_nnue_pins:
         # catches file/sha mismatch, dual-weight conflicts, and no_nnue conflicts).
+        raw_nnue_paths = {
+            k: spec.pop(k, None)
+            for k in ("nnue", "nnue_black", "nnue_white", "cand_nnue", "cand_nnue_black", "cand_nnue_white")
+        }
         nnue_ns = argparse.Namespace(
             rule=rule,
             no_nnue=bool(spec.get("no_nnue", False)),
-            nnue=spec.pop("nnue", None),
+            nnue=raw_nnue_paths["nnue"],
             nnue_sha256=spec.get("nnue_sha256"),
-            nnue_black=spec.pop("nnue_black", None),
-            nnue_white=spec.pop("nnue_white", None),
+            nnue_black=raw_nnue_paths["nnue_black"],
+            nnue_white=raw_nnue_paths["nnue_white"],
             nnue_black_sha256=spec.get("nnue_black_sha256"),
             nnue_white_sha256=spec.get("nnue_white_sha256"),
+            cand_nnue=raw_nnue_paths["cand_nnue"],
+            cand_nnue_sha256=spec.get("cand_nnue_sha256"),
+            cand_nnue_black=raw_nnue_paths["cand_nnue_black"],
+            cand_nnue_white=raw_nnue_paths["cand_nnue_white"],
+            cand_nnue_black_sha256=spec.get("cand_nnue_black_sha256"),
+            cand_nnue_white_sha256=spec.get("cand_nnue_white_sha256"),
         )
         s_sha, b_sha, w_sha = resolve_cli_nnue_pins(nnue_ns)
         spec["nnue_sha256"] = s_sha
@@ -10110,6 +10840,29 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         else:
             spec.pop("nnue_black_sha256", None)
             spec.pop("nnue_white_sha256", None)
+
+        cs_sha, cb_sha, cw_sha = resolve_cli_cand_nnue_pins(
+            nnue_ns,
+            base_sha256=s_sha,
+            base_black_sha256=b_sha,
+            base_white_sha256=w_sha,
+        )
+        if (cs_sha or cb_sha or cw_sha) and kind != "sprt":
+            raise ValueError(f"manifest jobs[{idx}]: cand_nnue_* is only supported for 'sprt' jobs (got kind={kind!r})")
+        if cs_sha is not None:
+            spec["cand_nnue_sha256"] = cs_sha
+        else:
+            spec.pop("cand_nnue_sha256", None)
+        if cb_sha is not None and cw_sha is not None:
+            spec["cand_nnue_black_sha256"] = cb_sha
+            spec["cand_nnue_white_sha256"] = cw_sha
+        else:
+            spec.pop("cand_nnue_black_sha256", None)
+            spec.pop("cand_nnue_white_sha256", None)
+        if getattr(args, "upload_weights", False) and not bool(spec.get("no_nnue", False)):
+            for p_val in raw_nnue_paths.values():
+                if p_val:
+                    batch_upload_paths.append(Path(str(p_val)))
 
         batch_nodestime = mt.parse_nodestime(
             spec.get("nodestime"),
@@ -10198,8 +10951,15 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
                 ps_out.append(p_copy)
             spec["participants"] = ps_out
 
-        dual_nnue = bool(spec.get("nnue_black_sha256") or spec.get("nnue_white_sha256"))
+        dual_nnue = bool(
+            spec.get("nnue_black_sha256")
+            or spec.get("nnue_white_sha256")
+            or spec.get("cand_nnue_black_sha256")
+            or spec.get("cand_nnue_white_sha256")
+        )
         extra_caps: list[str] = []
+        if spec.get("cand_nnue_sha256") or spec.get("cand_nnue_black_sha256") or spec.get("cand_nnue_white_sha256"):
+            extra_caps.append("cand_nnue")
         if kind == "spsa":
             extra_caps.append("async_spsa")
             eff_sched, eff_cm, eff_r_end, _ = normalize_spsa_schedule(spec, context=f"manifest jobs[{idx}]")
@@ -10243,11 +11003,20 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             ensure_coordinator_supports_rule(args.server, rule, token, dual_nnue=dual_nnue, extra_caps=extra_caps)
             checked_pairs.add(key)
 
+    if getattr(args, "upload_weights", False) and batch_upload_paths:
+        _upload_cli_weight_files(args.server, batch_upload_paths, token)
+
     submitted: list[dict[str, Any]] = []
     for rule, spec, _, _ in prepared:
         resp = http_json(args.server, "/api/jobs", "POST", spec, token)
         verify_job_creation_rule(resp, rule)
         verify_job_creation_draining_policy(resp, spec.get("draining_policy"))
+        verify_job_creation_cand_nnue(
+            resp,
+            spec.get("cand_nnue_sha256"),
+            spec.get("cand_nnue_black_sha256"),
+            spec.get("cand_nnue_white_sha256"),
+        )
         submitted.append(resp)
     print(json.dumps({"submitted": len(submitted), "jobs": submitted}, ensure_ascii=False, indent=2))
     return 0
@@ -10682,6 +11451,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sprt.add_argument("--base-opt", action="append", default=[], help="Extra base UCI option KEY=VALUE")
     p_sprt.add_argument("--cand-opt", action="append", default=[], help="Extra cand UCI option KEY=VALUE")
+    p_sprt.add_argument("--cand-nnue", default=None, help="Optional candidate Mix9SVQ weight file for per-side NNUE SPRT")
+    p_sprt.add_argument("--cand-nnue-sha256", default=None, help="Optional candidate single NNUE weight SHA-256")
+    p_sprt.add_argument("--cand-nnue-black", default=None, help="Optional candidate Black Mix9SVQ weight file (paired with --cand-nnue-white)")
+    p_sprt.add_argument("--cand-nnue-white", default=None, help="Optional candidate White Mix9SVQ weight file (paired with --cand-nnue-black)")
+    p_sprt.add_argument("--cand-nnue-black-sha256", default=None, help="Optional candidate Black NNUE weight SHA-256")
+    p_sprt.add_argument("--cand-nnue-white-sha256", default=None, help="Optional candidate White NNUE weight SHA-256")
+    p_sprt.add_argument(
+        "--upload-weights",
+        action="store_true",
+        help="Upload local --nnue / --cand-nnue weight files to Coordinator POST /api/artifacts/weights before submitting",
+    )
     p_sprt.add_argument("--threads", type=int, default=1, help="Threads per engine (supports >1 for SMP testing)")
     p_sprt.add_argument("--elo0", type=float, default=None)
     p_sprt.add_argument("--elo1", type=float, default=None)
@@ -10767,7 +11547,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository for commit pinning & SearchParams lookup")
     p_batch.add_argument("--manifest", required=True, help="Path to JSON batch manifest file")
     p_batch.add_argument("--dry-run", action="store_true", help="Validate and print resolved job payloads without submitting")
+    p_batch.add_argument(
+        "--upload-weights",
+        action="store_true",
+        help="Upload local NNUE weight files referenced in the manifest before submitting",
+    )
     p_batch.set_defaults(func=cmd_submit_batch)
+
+    p_uw = sub.add_parser("upload-weight", help="Upload verified .bin/.bin.lz4 NNUE weight file(s) to Coordinator --weights-dir")
+    p_uw.add_argument("--server", required=True, help="Coordinator URL")
+    p_uw.add_argument("--token", default=None, help="Admin Bearer token (or MOMOKU_CLUSTER_TOKEN)")
+    p_uw.add_argument("--nnue", action="append", required=True, help="Path to local .bin/.bin.lz4 weight file (repeatable)")
+    p_uw.set_defaults(func=cmd_upload_weight)
 
     p_tour = sub.add_parser("submit-tournament", help="Submit a distributed multi-version tournament")
     add_common_match_args(p_tour)
