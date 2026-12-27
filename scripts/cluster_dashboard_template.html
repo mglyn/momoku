@@ -1086,9 +1086,17 @@ function renderSprtJob(job) {
   $('sprt-badge').textContent = STATUS_CN[job.status] || job.status;
   $('sprt-badge').className = `badge st-${job.status}`;
   const hasCandNnue = Boolean(cfg.cand_nnue_sha256 || cfg.cand_nnue_black_sha256 || cfg.cand_nnue_white_sha256);
-  const nnueSubTag = hasCandNnue
-    ? ` · NNUE ${String(cfg.nnue_sha256 || cfg.nnue_black_sha256 || '').slice(0,8)}→${String(cfg.cand_nnue_sha256 || cfg.cand_nnue_black_sha256 || '').slice(0,8)}`
-    : '';
+  let nnueSubTag = '';
+  if (cfg.cand_nnue_sha256) {
+    nnueSubTag = ` · NNUE ${String(cfg.nnue_sha256 || '').slice(0,8)}→${String(cfg.cand_nnue_sha256).slice(0,8)}`;
+  } else if (hasCandNnue) {
+    const parts = [];
+    const bb = String(cfg.nnue_black_sha256 || ''), cb = String(cfg.cand_nnue_black_sha256 || '');
+    const bw = String(cfg.nnue_white_sha256 || ''), cw = String(cfg.cand_nnue_white_sha256 || '');
+    if (cb && cb !== bb) parts.push(`B:${bb.slice(0,8)}→${cb.slice(0,8)}`);
+    if (cw && cw !== bw) parts.push(`W:${bw.slice(0,8)}→${cw.slice(0,8)}`);
+    nnueSubTag = parts.length ? ` · NNUE ${parts.join(' ')}` : ` · NNUE ${bb.slice(0,8)}/${bw.slice(0,8)}`;
+  }
   $('sprt-sub').textContent = `${cfg.cand_ref} vs ${cfg.base_ref}${nnueSubTag} · 规则 ${jobRule} · ${job.budget_label} · ${cfg.threads}T Hash=${cfg.hash_mb}M · [${fmt(cfg.elo0,1,true)}, ${fmt(cfg.elo1,1,true)}] · ${cfg.openings_name} · 前缀 ${job.prefix_pairs} / 已完 ${job.done_tasks} / 上限 ${cfg.max_pairs}`;
   if (job.fault_reason) { $('sprt-fault').textContent = `故障终止：${job.fault_reason}`; $('sprt-fault').classList.remove('hidden'); }
   else { $('sprt-fault').classList.add('hidden'); }

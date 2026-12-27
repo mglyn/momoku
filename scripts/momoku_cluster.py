@@ -613,6 +613,16 @@ def normalize_job_nnue_pins(
     return digest, None, None
 
 
+def reject_unresolved_cand_nnue_paths(spec: dict[str, Any], context: str) -> None:
+    """Reject unresolved client-side cand_nnue* path fields on POST /api/jobs to prevent silent downgrade."""
+    for field in ("cand_nnue", "cand_nnue_black", "cand_nnue_white"):
+        if field in spec and spec.get(field) is not None:
+            raise ValueError(
+                f"{context}: unresolved client weight path field {field!r} is not accepted by Coordinator; "
+                f"upgrade submit client and pass {field}_sha256"
+            )
+
+
 def normalize_job_cand_nnue_pins(
     use_nnue: bool,
     *,
@@ -628,9 +638,16 @@ def normalize_job_cand_nnue_pins(
     Returns `(None, None, None)` when candidate weights are omitted or identical to base weights,
     keeping single-weight jobs 100% compatible with pre-upgrade workers.
     """
-    has_single = cand_nnue_sha256_raw is not None and str(cand_nnue_sha256_raw).strip() != ""
-    has_black = cand_nnue_black_sha256_raw is not None and str(cand_nnue_black_sha256_raw).strip() != ""
-    has_white = cand_nnue_white_sha256_raw is not None and str(cand_nnue_white_sha256_raw).strip() != ""
+    for field_name, raw_val in (
+        ("cand_nnue_sha256", cand_nnue_sha256_raw),
+        ("cand_nnue_black_sha256", cand_nnue_black_sha256_raw),
+        ("cand_nnue_white_sha256", cand_nnue_white_sha256_raw),
+    ):
+        if raw_val is not None and str(raw_val).strip() == "":
+            raise ValueError(f"{field_name} cannot be empty/blank")
+    has_single = cand_nnue_sha256_raw is not None
+    has_black = cand_nnue_black_sha256_raw is not None
+    has_white = cand_nnue_white_sha256_raw is not None
     if not (has_single or has_black or has_white):
         return None, None, None
     if not use_nnue:
@@ -2846,8 +2863,20 @@ class ClusterStore:
                     BEFORE UPDATE OF state, result_json ON tasks
                     WHEN NEW.state = 'done'
                      AND NEW.result_json IS NOT NULL
-                     AND json_extract(NEW.result_json, '$.fault') IS NULL
-                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
+                     AND NOT (
+                         COALESCE(json_type(NEW.result_json, '$.fault'), '') = 'text'
+                         AND LENGTH(TRIM(COALESCE(CAST(json_extract(NEW.result_json, '$.fault') AS TEXT), ''))) > 0
+                     )
+                     AND NOT (
+                         (
+                             COALESCE(json_type(NEW.result_json, '$.forfeit'), '') = 'text'
+                             AND LENGTH(TRIM(COALESCE(CAST(json_extract(NEW.result_json, '$.forfeit') AS TEXT), ''))) > 0
+                         )
+                         OR (
+                             COALESCE(json_type(NEW.result_json, '$.forfeit'), '') = 'object'
+                             AND COALESCE(CAST(json_extract(NEW.result_json, '$.forfeit') AS TEXT), '{}') != '{}'
+                         )
+                     )
                      AND EXISTS (
                          SELECT 1 FROM jobs j
                          WHERE j.job_id = NEW.job_id
@@ -3934,6 +3963,7 @@ class ClusterStore:
             raise ValueError(f"SPRT nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
+        reject_unresolved_cand_nnue_paths(spec, "SPRT")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
             spec.get("nnue_sha256"),
@@ -4213,7 +4243,8 @@ class ClusterStore:
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
-        if any(spec.get(k) not in (None, "") for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
+        reject_unresolved_cand_nnue_paths(spec, "SPSA")
+        if any(spec.get(k) is not None for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
             raise ValueError("SPSA jobs do not support cand_nnue_* (both +/- perturbations share one NNUE weight)")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
@@ -4599,7 +4630,8 @@ class ClusterStore:
         if rule != "freestyle" and not getattr(self, "_has_non_freestyle_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create non-freestyle jobs")
         use_nnue = not bool(spec.get("no_nnue", False))
-        if any(spec.get(k) not in (None, "") for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
+        reject_unresolved_cand_nnue_paths(spec, "tournament")
+        if any(spec.get(k) is not None for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
             raise ValueError("tournament jobs do not support cand_nnue_* (use SPRT for per-side NNUE comparison)")
         nnue_sha256, nnue_black_sha256, nnue_white_sha256 = normalize_job_nnue_pins(
             use_nnue,
@@ -7824,6 +7856,8 @@ def http_upload_weight(
     server_url: str,
     weight_path: Path,
     token: str | None = None,
+    *,
+    expected_sha256: str | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Upload a verified .bin/.bin.lz4 NNUE weight to Coordinator POST /api/artifacts/weights."""
@@ -7837,6 +7871,14 @@ def http_upload_weight(
         raise ValueError(f"NNUE weight file {p} exceeds max upload size ({MAX_WEIGHT_ARTIFACT_BYTES} bytes)")
     raw = p.read_bytes()
     sha = hashlib.sha256(raw).hexdigest().lower()
+    if expected_sha256 is not None:
+        exp = str(expected_sha256).strip().lower()
+        if not SHA256_RE.fullmatch(exp):
+            raise ValueError(f"invalid expected_sha256 for upload {p.name}: {expected_sha256!r}")
+        if sha != exp:
+            raise ValueError(
+                f"NNUE weight file {p} changed before upload (pinned {exp}, actual {sha}); aborting job submission"
+            )
     url = server_url.rstrip("/") + "/api/artifacts/weights"
     headers = {
         "Accept": "application/json",
@@ -10126,9 +10168,20 @@ def resolve_cli_cand_nnue_pins(
     raw_black_sha = getattr(args, "cand_nnue_black_sha256", None)
     raw_white_sha = getattr(args, "cand_nnue_white_sha256", None)
 
-    has_any_single = bool(raw_single or raw_single_sha)
-    has_any_black = bool(raw_black or raw_black_sha)
-    has_any_white = bool(raw_white or raw_white_sha)
+    for flag_name, raw_val in (
+        ("--cand-nnue", raw_single),
+        ("--cand-nnue-sha256", raw_single_sha),
+        ("--cand-nnue-black", raw_black),
+        ("--cand-nnue-white", raw_white),
+        ("--cand-nnue-black-sha256", raw_black_sha),
+        ("--cand-nnue-white-sha256", raw_white_sha),
+    ):
+        if raw_val is not None and str(raw_val).strip() == "":
+            raise ValueError(f"{flag_name} cannot be empty/blank")
+
+    has_any_single = raw_single is not None or raw_single_sha is not None
+    has_any_black = raw_black is not None or raw_black_sha is not None
+    has_any_white = raw_white is not None or raw_white_sha is not None
     has_any_dual = has_any_black or has_any_white
     if not (has_any_single or has_any_dual):
         return None, None, None
@@ -10146,11 +10199,11 @@ def resolve_cli_cand_nnue_pins(
 
     def _resolve_one(path_val: Any, sha_val: Any, label: str) -> str:
         resolved_sha: str | None = None
-        if sha_val:
+        if sha_val is not None:
             resolved_sha = str(sha_val).strip().lower()
             if not SHA256_RE.fullmatch(resolved_sha):
                 raise ValueError(f"invalid {label} sha256: {sha_val!r}")
-        if path_val:
+        if path_val is not None:
             p = Path(str(path_val)).expanduser().resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"{label} NNUE weight file not found: {p}")
@@ -10205,20 +10258,79 @@ def verify_job_creation_cand_nnue(
             )
 
 
-def _upload_cli_weight_files(server_url: str, paths: list[Path], token: str | None) -> list[dict[str, Any]]:
-    seen: set[Path] = set()
-    unique_paths: list[Path] = []
-    for p in paths:
-        rp = p.expanduser().resolve()
-        if rp not in seen:
-            seen.add(rp)
-            unique_paths.append(rp)
-    if not unique_paths:
+def _collect_cli_upload_weight_items(
+    rule: str,
+    ns: argparse.Namespace,
+    *,
+    base_sha256: str | None,
+    base_black_sha256: str | None,
+    base_white_sha256: str | None,
+    cand_sha256: str | None = None,
+    cand_black_sha256: str | None = None,
+    cand_white_sha256: str | None = None,
+) -> list[tuple[Path, str | None]]:
+    """Collect local (path, expected_sha256) upload pairs consistently across submit-sprt and submit-batch."""
+    if getattr(ns, "no_nnue", False):
+        return []
+    items: list[tuple[Path, str | None]] = []
+    explicit_pairs = (
+        ("nnue", base_sha256),
+        ("nnue_black", base_black_sha256),
+        ("nnue_white", base_white_sha256),
+        ("cand_nnue", cand_sha256 or base_sha256),
+        ("cand_nnue_black", cand_black_sha256 or base_black_sha256),
+        ("cand_nnue_white", cand_white_sha256 or base_white_sha256),
+    )
+    for attr, pin_sha in explicit_pairs:
+        val = getattr(ns, attr, None)
+        if val is not None and str(val).strip() != "":
+            items.append((Path(str(val)), pin_sha))
+    has_explicit_base = any(
+        getattr(ns, a, None) is not None and str(getattr(ns, a, "")).strip() != ""
+        for a in ("nnue", "nnue_sha256", "nnue_black", "nnue_white", "nnue_black_sha256", "nnue_white_sha256")
+    )
+    if not has_explicit_base:
+        def_s, def_b, def_w = mt.find_default_nnue_resolved(rule)
+        if def_b is not None and def_w is not None and def_b.is_file() and def_w.is_file():
+            items.append((def_b, base_black_sha256))
+            items.append((def_w, base_white_sha256))
+        elif def_s is not None and def_s.is_file():
+            items.append((def_s, base_sha256))
+    return items
+
+
+def _upload_cli_weight_files(
+    server_url: str,
+    items: list[Path | tuple[Path, str | None]],
+    token: str | None,
+) -> list[dict[str, Any]]:
+    seen_sha_by_path: dict[Path, str | None] = {}
+    unique_items: list[tuple[Path, str | None]] = []
+    for entry in items:
+        if isinstance(entry, tuple):
+            raw_p, exp_sha = entry
+        else:
+            raw_p, exp_sha = entry, None
+        rp = raw_p.expanduser().resolve()
+        norm_sha = exp_sha.strip().lower() if isinstance(exp_sha, str) and exp_sha.strip() else None
+        if rp in seen_sha_by_path:
+            prev_sha = seen_sha_by_path[rp]
+            if prev_sha is not None and norm_sha is not None and prev_sha != norm_sha:
+                raise ValueError(
+                    f"NNUE weight file {rp} resolved to conflicting digests ({prev_sha} vs {norm_sha}); aborting upload"
+                )
+            if prev_sha is None and norm_sha is not None:
+                seen_sha_by_path[rp] = norm_sha
+                unique_items = [(p, norm_sha if p == rp else s) for p, s in unique_items]
+            continue
+        seen_sha_by_path[rp] = norm_sha
+        unique_items.append((rp, norm_sha))
+    if not unique_items:
         return []
     ensure_coordinator_supports_rule(server_url, mt.DEFAULT_RULE, token, extra_caps=("weight_upload",))
     uploaded: list[dict[str, Any]] = []
-    for p in unique_paths:
-        res = http_upload_weight(server_url, p, token=token)
+    for p, exp_sha in unique_items:
+        res = http_upload_weight(server_url, p, token=token, expected_sha256=exp_sha)
         status_tag = "already present" if res.get("already_present") else "uploaded"
         print(
             f"[cluster] weight {status_tag}: {res.get('filename')} ({str(res.get('sha256') or '')[:12]}...)",
@@ -10521,16 +10633,16 @@ def cmd_submit_sprt(args: argparse.Namespace) -> int:
         extra_caps=tuple(sprt_caps),
     )
     if getattr(args, "upload_weights", False) and not args.no_nnue:
-        to_upload: list[Path] = []
-        for attr in ("nnue", "nnue_black", "nnue_white", "cand_nnue", "cand_nnue_black", "cand_nnue_white"):
-            val = getattr(args, attr, None)
-            if val:
-                to_upload.append(Path(str(val)))
-        if not any(getattr(args, a, None) for a in ("nnue", "nnue_sha256", "nnue_black", "nnue_white", "nnue_black_sha256", "nnue_white_sha256")):
-            def_s, def_b, def_w = mt.find_default_nnue_resolved(rule)
-            for p_def in (def_s, def_b, def_w):
-                if p_def is not None and p_def.is_file():
-                    to_upload.append(p_def)
+        to_upload = _collect_cli_upload_weight_items(
+            rule,
+            args,
+            base_sha256=nnue_sha256,
+            base_black_sha256=nnue_black_sha256,
+            base_white_sha256=nnue_white_sha256,
+            cand_sha256=cand_nnue_sha256,
+            cand_black_sha256=cand_nnue_black_sha256,
+            cand_white_sha256=cand_nnue_white_sha256,
+        )
         _upload_cli_weight_files(args.server, to_upload, token)
     base_allowed = normalize_allowed_sha256(args.base_sha256, "--base-sha256") if args.base_sha256 else None
     cand_allowed = normalize_allowed_sha256(args.cand_sha256, "--cand-sha256") if args.cand_sha256 else None
@@ -10797,7 +10909,7 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
         raise ValueError("batch manifest contains no jobs")
 
     prepared: list[tuple[str, dict[str, Any], bool, tuple[str, ...]]] = []
-    batch_upload_paths: list[Path] = []
+    batch_upload_items: list[tuple[Path, str | None]] = []
     for idx, entry in enumerate(raw_jobs):
         if not isinstance(entry, dict):
             raise ValueError(f"manifest jobs[{idx}] must be a JSON object")
@@ -10860,9 +10972,18 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             spec.pop("cand_nnue_black_sha256", None)
             spec.pop("cand_nnue_white_sha256", None)
         if getattr(args, "upload_weights", False) and not bool(spec.get("no_nnue", False)):
-            for p_val in raw_nnue_paths.values():
-                if p_val:
-                    batch_upload_paths.append(Path(str(p_val)))
+            batch_upload_items.extend(
+                _collect_cli_upload_weight_items(
+                    rule,
+                    nnue_ns,
+                    base_sha256=s_sha,
+                    base_black_sha256=b_sha,
+                    base_white_sha256=w_sha,
+                    cand_sha256=cs_sha,
+                    cand_black_sha256=cb_sha,
+                    cand_white_sha256=cw_sha,
+                )
+            )
 
         batch_nodestime = mt.parse_nodestime(
             spec.get("nodestime"),
@@ -11003,8 +11124,8 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             ensure_coordinator_supports_rule(args.server, rule, token, dual_nnue=dual_nnue, extra_caps=extra_caps)
             checked_pairs.add(key)
 
-    if getattr(args, "upload_weights", False) and batch_upload_paths:
-        _upload_cli_weight_files(args.server, batch_upload_paths, token)
+    if getattr(args, "upload_weights", False) and batch_upload_items:
+        _upload_cli_weight_files(args.server, batch_upload_items, token)
 
     submitted: list[dict[str, Any]] = []
     for rule, spec, _, _ in prepared:
