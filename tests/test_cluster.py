@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import io
@@ -8648,6 +8649,50 @@ const runCase = async (job, moves) => {
             mc.normalize_job_cand_nnue_pins(True, base_black_sha256=base_b, base_white_sha256=base_w, cand_nnue_black_sha256_raw=cand_b)
         with self.assertRaises(ValueError):
             mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_sha256_raw="not-a-sha")
+        # P2-01: explicit empty/blank candidate pin must fail closed (never silently drop A/B comparison).
+        for empty_val in ("", "   "):
+            with self.assertRaises(ValueError):
+                mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_sha256_raw=empty_val)
+            with self.assertRaises(ValueError):
+                mc.resolve_cli_cand_nnue_pins(
+                    argparse.Namespace(no_nnue=False, cand_nnue=empty_val),
+                    base_sha256=base_sha,
+                    base_black_sha256=None,
+                    base_white_sha256=None,
+                )
+            with self.assertRaises(ValueError):
+                mc.resolve_cli_cand_nnue_pins(
+                    argparse.Namespace(no_nnue=False, cand_nnue_sha256=empty_val),
+                    base_sha256=base_sha,
+                    base_black_sha256=None,
+                    base_white_sha256=None,
+                )
+
+        # P1-01: Coordinator must reject unresolved client-side cand_nnue* path fields (old submit-batch).
+        jobs_before = self.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        for raw_field in ("cand_nnue", "cand_nnue_black", "cand_nnue_white"):
+            with self.assertRaises(mc.HTTPClientError) as ctx_unres:
+                mc.http_json(
+                    self.url,
+                    "/api/jobs",
+                    "POST",
+                    {
+                        "kind": "sprt",
+                        "name": "legacy-submit-batch-downgrade-guard",
+                        "base_ref": COMMIT_A,
+                        "cand_ref": COMMIT_A,
+                        "mode": "movetime",
+                        "openings": str(self.book),
+                        "max_pairs": 4,
+                        "nnue_sha256": base_sha,
+                        raw_field: "candidate.bin.lz4",
+                    },
+                    token=self.token,
+                )
+            self.assertEqual(ctx_unres.exception.status_code, 400)
+            self.assertIn(raw_field, ctx_unres.exception.body)
+        jobs_after = self.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        self.assertEqual(jobs_after, jobs_before)
 
         # SPSA and Tournament must reject cand_nnue_*.
         with self.assertRaises(ValueError):
@@ -8747,17 +8792,20 @@ const runCase = async (job, moves) => {
         })
         jid = job_out["job_id"]
         self.assertEqual(job_out.get("cand_nnue_sha256"), cand_sha)
-        bad_res_json = json.dumps({
-            "base_nnue_mode": "nnue",
-            "base_nnue_sha256": base_sha,
-            "cand_nnue_mode": "nnue",
-            "cand_nnue_sha256": base_sha,  # wrong! should be cand_sha
-        })
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.store.conn.execute(
-                "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=0",
-                (bad_res_json, jid),
-            )
+        # P3-01: SQLite trigger must reject mismatched cand_nnue even with empty "" or {} forfeit!
+        for forfeit_val in (None, "", {}):
+            bad_res_json = json.dumps({
+                "base_nnue_mode": "nnue",
+                "base_nnue_sha256": base_sha,
+                "cand_nnue_mode": "nnue",
+                "cand_nnue_sha256": base_sha,  # wrong! should be cand_sha
+                **({"forfeit": forfeit_val} if forfeit_val is not None else {}),
+            })
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.conn.execute(
+                    "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=0",
+                    (bad_res_json, jid),
+                )
         # Follow-up trigger: inserting a child job referencing this parent without cand_nnue_sha256 must abort.
         bad_child_cfg = json.dumps({
             "parent_job_id": jid,
@@ -8856,6 +8904,16 @@ const runCase = async (job, moves) => {
             w._send_heartbeat()
             self.assertFalse(w._weights_need_sync)
 
+            # P2-02: if weight file mutates between pinning and upload, abort before creating job!
+            mutating_w = self.tmp_path / "latest_ckpt.bin.lz4"
+            mutating_w.write_bytes(b"CKPT_V1_" * 128)
+            pinned_v1_sha = mt.sha256_file(mutating_w).lower()
+            mutating_w.write_bytes(b"CKPT_V2_MUTATED_" * 128)
+            with self.assertRaises(ValueError) as ctx_mut:
+                mc.http_upload_weight(url2, mutating_w, token=admin_tok, expected_sha256=pinned_v1_sha)
+            self.assertIn("changed before upload", str(ctx_mut.exception))
+            self.assertNotIn(mt.sha256_file(mutating_w).lower(), {x["sha256"] for x in store2.list_weight_artifacts()})
+
             # Upload a 3rd weight while worker is alive -> next heartbeat marks _weights_need_sync = True!
             w_file_v3 = self.tmp_path / "cand_v3.bin.lz4"
             w_file_v3.write_bytes(b"MOMOKU_TEST_WEIGHT_V3_LIVE_" * 128)
@@ -8950,26 +9008,56 @@ const runCase = async (job, moves) => {
             def fake_play_pair(**kwargs: Any) -> dict[str, Any]:
                 seen_opts.append((dict(kwargs["base_opts"]), dict(kwargs["cand_opts"])))
                 op = kwargs["opening"]
-                g = {
+                op_mvs = list(op["moves"])
+                # Legal 5-in-a-row win for Black (row 0 vs row 14, 9 plies after 2-ply opening -> 11 plies).
+                win_tail = ["0,0", "0,14", "1,0", "1,14", "2,0", "2,14", "3,0", "3,14", "4,0"]
+                win_seq = op_mvs + win_tail
+                g_black_win = {
                     "winner": "black",
                     "end": "five",
                     "forfeit": None,
-                    "plies": len(op["moves"]) + 5,
-                    "opening_plies": len(op["moves"]),
-                    "moves": list(op["moves"]),
+                    "plies": len(win_seq),
+                    "opening_plies": len(op_mvs),
+                    "moves": win_seq,
+                    "search": [{"depth": 10, "nodes": 5000, "ms": 20.0}],
+                }
+                # Legal 5-in-a-row win for White (row 14 vs row 0, 10 plies after 2-ply opening -> 12 plies).
+                # Use 0,5 (row 0, col 5) for Black's 5th move so it never overlaps any 1..13 opening coordinate!
+                wwin_tail = ["0,0", "0,14", "1,0", "1,14", "2,0", "2,14", "3,0", "3,14", "0,5", "4,14"]
+                wwin_seq = op_mvs + wwin_tail
+                g_white_win = {
+                    "winner": "white",
+                    "end": "five",
+                    "forfeit": None,
+                    "plies": len(wwin_seq),
+                    "opening_plies": len(op_mvs),
+                    "moves": wwin_seq,
+                    "search": [{"depth": 10, "nodes": 5000, "ms": 20.0}],
+                }
+                g_draw = {
+                    "winner": None,
+                    "end": "draw_adjudicated",
+                    "forfeit": None,
+                    "plies": len(op_mvs) + 4,
+                    "opening_plies": len(op_mvs),
+                    "moves": op_mvs + ["0,0", "0,14", "1,0", "1,14"],
                     "search": [{"depth": 10, "nodes": 5000, "ms": 20.0}],
                 }
                 is_wd = int(kwargs["pair_idx"]) == 0
+                g1 = g_black_win
+                g2 = g_draw if is_wd else g_white_win
+                p1 = mt.cand_points(g1, "black")
+                p2 = mt.cand_points(g2, "white")
                 return {
                     "pair_idx": kwargs["pair_idx"],
                     "opening_id": op["id"],
-                    "opening_moves": list(op["moves"]),
-                    "game_cand_black": g,
-                    "game_cand_white": {**g, "winner": "draw" if is_wd else "white"},
-                    "cand_wins": 1 if is_wd else 2,
-                    "draws": 1 if is_wd else 0,
-                    "cand_losses": 0,
-                    "pair_bin": 3 if is_wd else 4,
+                    "opening_moves": op_mvs,
+                    "game_cand_black": g1,
+                    "game_cand_white": g2,
+                    "cand_wins": int(p1 == 2) + int(p2 == 2),
+                    "draws": int(p1 == 1) + int(p2 == 1),
+                    "cand_losses": int(p1 == 0) + int(p2 == 0),
+                    "pair_bin": p1 + p2,
                 }
 
             w_args = mc.build_parser().parse_args([
@@ -9093,13 +9181,52 @@ const runCase = async (job, moves) => {
             self.assertEqual(j0["cand_nnue_white_sha256"], mt.sha256_file(cw).lower())
             self.assertEqual(len(store2.list_weight_artifacts()), 4)
 
-            # Older coordinator without 'cand_nnue' capability must fail fast before POST /api/jobs!
+            # P2-03: submit-batch --upload-weights must also upload base weight resolved via MOMOKU_NNUE_WEIGHT!
+            env_base = self.tmp_path / "env_official.bin.lz4"
+            env_cand = self.tmp_path / "env_cand.bin.lz4"
+            env_base.write_bytes(b"ENV_BASE_" * 200)
+            env_cand.write_bytes(b"ENV_CAND_" * 200)
+            mpath_env = self.tmp_path / "batch_env_base.json"
+            mpath_env.write_text(json.dumps({
+                "jobs": [{
+                    "kind": "sprt",
+                    "name": "env-base-cand-batch",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_A,
+                    "cand_nnue": str(env_cand),
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "max_pairs": 2,
+                }]
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"MOMOKU_NNUE_WEIGHT": str(env_base)}):
+                b_env_args = mc.build_parser().parse_args([
+                    "submit-batch", "--server", url2, "--token", self.token,
+                    "--manifest", str(mpath_env), "--upload-weights",
+                ])
+                buf_env = io.StringIO()
+                with contextlib.redirect_stdout(buf_env):
+                    self.assertEqual(mc.cmd_submit_batch(b_env_args), 0)
+            hosted_after_env = {x["sha256"] for x in store2.list_weight_artifacts()}
+            self.assertIn(mt.sha256_file(env_base).lower(), hosted_after_env)
+            self.assertIn(mt.sha256_file(env_cand).lower(), hosted_after_env)
+
+            # P3-03: Older coordinator without 'cand_nnue' capability must fail fast on GET /api/health
+            # BEFORE any POST /api/jobs is ever sent!
             old_health = {
                 "ok": True,
                 "protocol_version": mc.COORDINATOR_PROTOCOL_VERSION,
                 "capabilities": [c for c in mc.COORDINATOR_CAPABILITIES if c != "cand_nnue"],
             }
-            with patch.object(mc, "http_json", return_value=old_health):
+            seen_http_calls: list[tuple[str, str]] = []
+
+            def strict_old_http(srv: str, path: str, method: str = "GET", *a: Any, **kw: Any) -> dict[str, Any]:
+                seen_http_calls.append((method, path))
+                if method != "GET" or path != "/api/health":
+                    raise AssertionError(f"unexpected HTTP call before capability check: {method} {path}")
+                return old_health
+
+            with patch.object(mc, "http_json", side_effect=strict_old_http):
                 old_args = mc.build_parser().parse_args([
                     "submit-sprt", "--server", url2, "--token", self.token,
                     "--base-ref", COMMIT_A, "--cand-ref", COMMIT_A,
@@ -9109,6 +9236,7 @@ const runCase = async (job, moves) => {
                 with self.assertRaises(RuntimeError) as ctx_old:
                     mc.cmd_submit_sprt(old_args)
                 self.assertIn("cand_nnue", str(ctx_old.exception))
+            self.assertEqual(seen_http_calls, [("GET", "/api/health")])
         finally:
             srv2.shutdown()
             srv2.server_close()
