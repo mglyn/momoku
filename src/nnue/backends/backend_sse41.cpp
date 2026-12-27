@@ -679,6 +679,463 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 	}
 }
 
+namespace {
+
+NNUE_FORCE_INLINE void mix10AccumulateConvAndValue(const Mix10Weight& w, int cx, int cy, __m128i oldFeats[8],
+												   __m128i newFeats[8], std::array<int16_t, FeatDWConvDim>* deltaConv,
+												   ValueSumType& valueSumNew) {
+	for (int b = 0; b < 4; ++b) {
+		oldFeats[b] = _mm_slli_epi16(oldFeats[b], 2);
+		newFeats[b] = _mm_slli_epi16(newFeats[b], 2);
+	}
+	const int outerBase = cy * OuterBoardDim + cx;
+	for (int dy = 0, rowOff = outerBase; dy <= 2; ++dy, rowOff += OuterBoardDim) {
+		for (int dx = 0; dx <= 2; ++dx) {
+			const int16_t* convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+			int16_t* convPtr = deltaConv[rowOff + dx].data();
+			for (int b = 0; b < 4; ++b) {
+				const __m128i convW = _mm_load_si128(reinterpret_cast<const __m128i*>(convWeightBase + b * 8));
+				const __m128i delta =
+					_mm_sub_epi16(_mm_mulhi_epi16(convW, newFeats[b]), _mm_mulhi_epi16(convW, oldFeats[b]));
+				__m128i* dst = reinterpret_cast<__m128i*>(convPtr + b * 8);
+				_mm_store_si128(dst, _mm_add_epi16(_mm_load_si128(dst), delta));
+			}
+		}
+	}
+
+	int32_t* vGroup = valueSumNew.group[GroupIndex15[cy]][GroupIndex15[cx]].data();
+	for (int b = 4; b < 8; ++b) {
+		const __m128i diff = _mm_sub_epi16(newFeats[b], oldFeats[b]);
+		const __m128i d0 = _mm_cvtepi16_epi32(diff);
+		const __m128i d1 = _mm_cvtepi16_epi32(_mm_srli_si128(diff, 8));
+		__m128i* p0 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 0) * 4);
+		__m128i* p1 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 1) * 4);
+		_mm_store_si128(p0, _mm_add_epi32(_mm_load_si128(p0), d0));
+		_mm_store_si128(p1, _mm_add_epi32(_mm_load_si128(p1), d1));
+	}
+}
+
+} // namespace
+
+void mix10PreprocessWeights(Mix10Weight& w) {
+	for (int bucketIdx = 0; bucketIdx < w.numBuckets; ++bucketIdx) {
+		auto& b = w.buckets[bucketIdx];
+		transposeChunks<ValueDim, FeatureDim, 4>(b.value_small_l1.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_small_l2.weight);
+		transposeChunks<FeatureDim * 2, ValueDim, 4>(b.value_gate.weight);
+		transposeChunks<ValueDim, FeatureDim, 4>(b.value_corner.weight);
+		transposeChunks<ValueDim, FeatureDim, 4>(b.value_edge.weight);
+		transposeChunks<ValueDim, FeatureDim, 4>(b.value_center.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_quad.weight);
+		transposeChunks<ValueDim, ValueDim * 5, 4>(b.value_l1.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_l2.weight);
+		transposeChunks<4, ValueDim, 4>(b.value_l3.weight);
+
+		transposeChunks<ValueDim, ValueDim, 4>(b.policy_large_pwconv_weight_0.weight);
+		transposeDynamicWeightRows<Mix10PolicyLMidDim, Mix10PolicyLInDim, 2, ValueDim>(
+			b.policy_large_pwconv_weight_1.weight, b.policy_large_pwconv_weight_1.bias);
+		transposeChunks<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim, 4>(b.policy_large_pwconv_weight_1.weight);
+		transposeDynamicWeightRows<Mix10PolicyLOutDim, Mix10PolicyLMidDim, 2, ValueDim>(
+			b.policy_large_pwconv_weight_2.weight, b.policy_large_pwconv_weight_2.bias);
+		transposeChunks<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim, 4>(
+			b.policy_large_pwconv_weight_2.weight);
+	}
+}
+
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0) {
+	const __m128i zero = _mm_setzero_si128();
+	for (int i = 0; i < OuterCells; ++i)
+		std::memcpy(mapConv[i].data(), w.feature_dwconv_bias, sizeof(w.feature_dwconv_bias));
+	std::memset(&valueSum0, 0, sizeof(valueSum0));
+
+	for (int y = 0, innerIdx = 0; y < BoardDim; ++y) {
+		for (int x = 0; x < BoardDim; ++x, ++innerIdx) {
+			int16_t* ms = mapSum[innerIdx].data();
+			for (int b = 0; b < 8; ++b) {
+				__m128i sum = zero;
+				for (int dir = 0; dir < 4; ++dir) {
+					const int16_t* src = w.mapping[dir / 2][indexTable[innerIdx][dir]] + b * 8;
+					sum = _mm_add_epi16(sum, _mm_load_si128(reinterpret_cast<const __m128i*>(src)));
+				}
+				_mm_store_si128(reinterpret_cast<__m128i*>(ms + b * 8), sum);
+			}
+
+			for (int b = 0; b < 4; ++b) {
+				__m128i feat = _mm_slli_epi16(
+					_mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(ms + b * 8)), zero), 2);
+				for (int dy = 0; dy <= 2; ++dy) {
+					for (int dx = 0; dx <= 2; ++dx) {
+						const int outerIdx = (y + dy) * OuterBoardDim + (x + dx);
+						const __m128i convW = _mm_load_si128(
+							reinterpret_cast<const __m128i*>(w.feature_dwconv_weight[8 - dy * 3 - dx] + b * 8));
+						__m128i* dst = reinterpret_cast<__m128i*>(mapConv[outerIdx].data() + b * 8);
+						_mm_store_si128(dst, _mm_add_epi16(_mm_load_si128(dst), _mm_mulhi_epi16(convW, feat)));
+					}
+				}
+			}
+
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			for (int b = 4; b < 8; ++b) {
+				const __m128i feat = _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(ms + b * 8)), zero);
+				__m128i* p0 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 0) * 4);
+				__m128i* p1 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 1) * 4);
+				_mm_store_si128(p0, _mm_add_epi32(_mm_load_si128(p0), _mm_cvtepi16_epi32(feat)));
+				_mm_store_si128(p1, _mm_add_epi32(_mm_load_si128(p1), _mm_cvtepi16_epi32(_mm_srli_si128(feat, 8))));
+			}
+		}
+	}
+
+	for (int y = 0, outerIdx = OuterBoardDim + 1; y < BoardDim; ++y, outerIdx += 2) {
+		for (int x = 0; x < BoardDim; ++x, ++outerIdx) {
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			for (int b = 0; b < 4; ++b) {
+				const __m128i feat = _mm_max_epi16(
+					_mm_load_si128(reinterpret_cast<const __m128i*>(mapConv[outerIdx].data() + b * 8)), zero);
+				__m128i* p0 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 0) * 4);
+				__m128i* p1 = reinterpret_cast<__m128i*>(vGroup + (2 * b + 1) * 4);
+				_mm_store_si128(p0, _mm_add_epi32(_mm_load_si128(p0), _mm_cvtepi16_epi32(feat)));
+				_mm_store_si128(p1, _mm_add_epi32(_mm_load_si128(p1), _mm_cvtepi16_epi32(_mm_srli_si128(feat, 8))));
+			}
+		}
+	}
+}
+
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	const __m128i zero = _mm_setzero_si128();
+	for (int gi = 0; gi < ValueGroupGrid; ++gi)
+		for (int gj = 0; gj < ValueGroupGrid; ++gj)
+			for (int off = 0; off < FeatureDim; off += 4)
+				_mm_store_si128(
+					reinterpret_cast<__m128i*>(valueSumNew.group[gi][gj].data() + off),
+					_mm_load_si128(reinterpret_cast<const __m128i*>(valueSumOld.group[gi][gj].data() + off)));
+
+	{
+		const int16_t* m0 = w.mapping[0][centerNewShapes[0]];
+		const int16_t* m1 = w.mapping[0][centerNewShapes[1]];
+		const int16_t* m2 = w.mapping[1][centerNewShapes[2]];
+		const int16_t* m3 = w.mapping[1][centerNewShapes[3]];
+		__m128i oldFeats[8], newFeats[8];
+		for (int b = 0; b < 8; ++b) {
+			const int off = b * 8;
+			oldFeats[b] = _mm_load_si128(reinterpret_cast<const __m128i*>(mapSum[centerOldIdx].data() + off));
+			const __m128i sum01 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(m0 + off)),
+												_mm_load_si128(reinterpret_cast<const __m128i*>(m1 + off)));
+			const __m128i sum23 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(m2 + off)),
+												_mm_load_si128(reinterpret_cast<const __m128i*>(m3 + off)));
+			const __m128i cur = _mm_add_epi16(sum01, sum23);
+			_mm_store_si128(reinterpret_cast<__m128i*>(mapSum[centerNewIdx].data() + off), cur);
+			oldFeats[b] = _mm_max_epi16(oldFeats[b], zero);
+			newFeats[b] = _mm_max_epi16(cur, zero);
+		}
+		mix10AccumulateConvAndValue(w, centerX, centerY, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+
+	constexpr int PrefetchAhead = 6;
+	for (int p = 0; p < std::min(changeCount, PrefetchAhead); ++p) {
+		const auto& c = changes[p];
+		prefetchFeature(w.mapping[c.mappingIdx][c.oldShape]);
+		prefetchFeature(w.mapping[c.mappingIdx][c.newShape]);
+		prefetchFeature(mapSum[c.oldMapIdx].data());
+	}
+
+	for (int i = 0; i < changeCount; ++i) {
+		const Mix10OnePointChange& c = changes[i];
+		if (i + PrefetchAhead < changeCount) {
+			const auto& next = changes[i + PrefetchAhead];
+			prefetchFeature(w.mapping[next.mappingIdx][next.oldShape]);
+			prefetchFeature(w.mapping[next.mappingIdx][next.newShape]);
+			prefetchFeature(mapSum[next.oldMapIdx].data());
+		}
+		__m128i oldFeats[8], newFeats[8];
+		for (int b = 0; b < 8; ++b) {
+			const int off = b * 8;
+			const __m128i oldM =
+				_mm_load_si128(reinterpret_cast<const __m128i*>(w.mapping[c.mappingIdx][c.oldShape] + off));
+			const __m128i newM =
+				_mm_load_si128(reinterpret_cast<const __m128i*>(w.mapping[c.mappingIdx][c.newShape] + off));
+			oldFeats[b] = _mm_load_si128(reinterpret_cast<const __m128i*>(mapSum[c.oldMapIdx].data() + off));
+			newFeats[b] = _mm_add_epi16(_mm_sub_epi16(oldFeats[b], oldM), newM);
+			_mm_store_si128(reinterpret_cast<__m128i*>(mapSum[c.newMapIdx].data() + off), newFeats[b]);
+			oldFeats[b] = _mm_max_epi16(oldFeats[b], zero);
+			newFeats[b] = _mm_max_epi16(newFeats[b], zero);
+		}
+		mix10AccumulateConvAndValue(w, c.x, c.y, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+}
+
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	alignas(16) int32_t globalSum[FeatureDim];
+	sumValueGroups(globalSum, valueSum);
+
+	alignas(16) int8_t smallIn[FeatureDim];
+	creluI32ToI8<FeatureDim, 8, true>(smallIn, globalSum);
+
+	alignas(16) int32_t tmp64[ValueDim];
+	alignas(16) int8_t smallL1[ValueDim];
+	linearI8<ValueDim, FeatureDim, false>(tmp64, smallIn, bucket.value_small_l1.weight, bucket.value_small_l1.bias);
+	creluI32ToI8<ValueDim, 7, false>(smallL1, tmp64);
+
+	alignas(16) int8_t smallFeat[ValueDim];
+	linearI8<ValueDim, ValueDim, false>(tmp64, smallL1, bucket.value_small_l2.weight, bucket.value_small_l2.bias);
+	creluI32ToI8<ValueDim, 7, false>(smallFeat, tmp64);
+
+	alignas(16) int32_t gateI32[FeatureDim * 2];
+	alignas(16) int8_t gate[FeatureDim * 2];
+	linearI8<FeatureDim * 2, ValueDim, false>(gateI32, smallFeat, bucket.value_gate.weight, bucket.value_gate.bias);
+	creluI32ToI8<FeatureDim * 2, 7, true>(gate, gateI32);
+
+	alignas(16) int8_t group0In[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+	alignas(16) int8_t group0[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+	for (int i = 0; i < ValueGroupGrid; ++i) {
+		for (int j = 0; j < ValueGroupGrid; ++j) {
+			creluI32ToI8<FeatureDim, 5, true>(group0In[i][j], valueSum.group[i][j].data());
+			dot2U7I8<FeatureDim / 2>(group0[i][j], group0In[i][j], gate);
+			dot2U7I8<FeatureDim / 2>(group0[i][j] + FeatureDim / 2, group0In[i][j], gate + FeatureDim);
+		}
+	}
+
+	auto runSignedGroup = [&](int8_t out[ValueDim], const int8_t in[FeatureDim],
+							  const FCWeight<ValueDim, FeatureDim>& fc) {
+		alignas(16) int32_t acc[ValueDim];
+		linearI8<ValueDim, FeatureDim, true>(acc, in, fc.weight, fc.bias);
+		creluI32ToI8<ValueDim, 7, false>(out, acc);
+	};
+
+	alignas(16) int8_t group1[ValueGroupGrid][ValueGroupGrid][ValueDim];
+	runSignedGroup(group1[0][0], group0[0][0], bucket.value_corner);
+	runSignedGroup(group1[0][2], group0[0][2], bucket.value_corner);
+	runSignedGroup(group1[2][0], group0[2][0], bucket.value_corner);
+	runSignedGroup(group1[2][2], group0[2][2], bucket.value_corner);
+	runSignedGroup(group1[0][1], group0[0][1], bucket.value_edge);
+	runSignedGroup(group1[1][0], group0[1][0], bucket.value_edge);
+	runSignedGroup(group1[1][2], group0[1][2], bucket.value_edge);
+	runSignedGroup(group1[2][1], group0[2][1], bucket.value_edge);
+	runSignedGroup(group1[1][1], group0[1][1], bucket.value_center);
+
+	alignas(16) int8_t group2[2][2][ValueDim];
+	for (int off = 0; off < ValueDim; off += 16) {
+		const __m128i v00 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][0] + off));
+		const __m128i v01 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][1] + off));
+		const __m128i v02 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][2] + off));
+		const __m128i v10 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][0] + off));
+		const __m128i v11 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][1] + off));
+		const __m128i v12 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][2] + off));
+		const __m128i v20 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][0] + off));
+		const __m128i v21 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][1] + off));
+		const __m128i v22 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][2] + off));
+
+		const __m128i a01 = _mm_avg_epu8(v00, v01);
+		const __m128i a11 = _mm_avg_epu8(v10, v11);
+		const __m128i b01 = _mm_avg_epu8(v01, v02);
+		const __m128i b11 = _mm_avg_epu8(v11, v12);
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[0][0] + off), _mm_avg_epu8(a01, a11));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[0][1] + off), _mm_avg_epu8(b01, b11));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[1][0] + off), _mm_avg_epu8(a11, _mm_avg_epu8(v20, v21)));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[1][1] + off), _mm_avg_epu8(b11, _mm_avg_epu8(v21, v22)));
+	}
+
+	alignas(16) int8_t layer0[ValueDim * 5];
+	std::memcpy(layer0, smallFeat, ValueDim);
+	auto runQuad = [&](int8_t out[ValueDim], const int8_t in[ValueDim]) {
+		alignas(16) int32_t acc[ValueDim];
+		linearI8<ValueDim, ValueDim, false>(acc, in, bucket.value_quad.weight, bucket.value_quad.bias);
+		creluI32ToI8<ValueDim, 7, false>(out, acc);
+	};
+	runQuad(layer0 + 1 * ValueDim, group2[0][0]);
+	runQuad(layer0 + 2 * ValueDim, group2[0][1]);
+	runQuad(layer0 + 3 * ValueDim, group2[1][0]);
+	runQuad(layer0 + 4 * ValueDim, group2[1][1]);
+
+	alignas(16) int8_t layer1[ValueDim];
+	linearI8<ValueDim, ValueDim * 5, false>(tmp64, layer0, bucket.value_l1.weight, bucket.value_l1.bias);
+	creluI32ToI8<ValueDim, 7, false>(layer1, tmp64);
+
+	linearI8<ValueDim, ValueDim, false>(tmp64, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
+	creluI32ToI8<ValueDim, 7, false>(outLargeFeature, tmp64);
+
+	linearI8<4, ValueDim, false>(outValueL3, outLargeFeature, bucket.value_l3.weight, bucket.value_l3.bias);
+}
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	alignas(16) int32_t p0i32[ValueDim];
+	alignas(16) int8_t p0[ValueDim];
+	linearI8<ValueDim, ValueDim, false>(p0i32, largeFeature, bucket.policy_large_pwconv_weight_0.weight,
+										bucket.policy_large_pwconv_weight_0.bias);
+	creluI32ToI8<ValueDim, 7, false>(p0, p0i32);
+
+	constexpr int Pw1WSize = Mix10PolicyLMidDim * Mix10PolicyLInDim;
+	alignas(16) int32_t pw1Raw[Pw1WSize + Mix10PolicyLMidDim];
+	alignas(16) int16_t pw1W[Pw1WSize];
+	linearI8<Pw1WSize + Mix10PolicyLMidDim, ValueDim, false>(pw1Raw, p0, bucket.policy_large_pwconv_weight_1.weight,
+															 bucket.policy_large_pwconv_weight_1.bias);
+	for (int i = 0; i < Pw1WSize; i += 8) {
+		__m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + i + 0));
+		__m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + i + 4));
+		_mm_store_si128(reinterpret_cast<__m128i*>(pw1W + i), _mm_packs_epi32(lo, hi));
+	}
+	const AccOp::R b1_0 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + Pw1WSize + 0)), 7));
+	const AccOp::R b1_1 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + Pw1WSize + 4)), 7));
+	const AccOp::R b1_2 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + Pw1WSize + 8)), 7));
+	const AccOp::R b1_3 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + Pw1WSize + 12)), 7));
+
+	constexpr int Pw2WSize = Mix10PolicyLOutDim * Mix10PolicyLMidDim;
+	alignas(16) int32_t pw2Raw[Pw2WSize + Mix10PolicyLOutDim];
+	alignas(16) int16_t pw2W[Pw2WSize];
+	linearI8<Pw2WSize + Mix10PolicyLOutDim, ValueDim, false>(pw2Raw, p0, bucket.policy_large_pwconv_weight_2.weight,
+															 bucket.policy_large_pwconv_weight_2.bias);
+	for (int i = 0; i < Pw2WSize; i += 8) {
+		__m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + i + 0));
+		__m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + i + 4));
+		_mm_store_si128(reinterpret_cast<__m128i*>(pw2W + i), _mm_packs_epi32(lo, hi));
+	}
+	const AccOp::R b2_0 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + Pw2WSize + 0)), 7));
+	const AccOp::R b2_1 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + Pw2WSize + 4)), 7));
+	const AccOp::R b2_2 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + Pw2WSize + 8)), 7));
+	const AccOp::R b2_3 =
+		AccOp::fromI32(_mm_slli_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + Pw2WSize + 12)), 7));
+
+	__m128 outW[4];
+	for (int t = 0; t < 4; ++t)
+		outW[t] = _mm_loadu_ps(bucket.policy_large_output_weight + t * 4);
+	const float outBias = bucket.policy_large_output_bias;
+	const __m128i zero = _mm_setzero_si128();
+
+	int i = 0;
+	for (; i + 1 < count; i += 2) {
+		const int16_t* p0Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + 0]]]].data();
+		const int16_t* p1Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + 1]]]].data();
+
+		AccOp::R a00 = b1_0, a01 = b1_1, a02 = b1_2, a03 = b1_3;
+		AccOp::R a10 = b1_0, a11 = b1_1, a12 = b1_2, a13 = b1_3;
+		for (int c = 0; c < Mix10PolicyLInDim / 2; ++c) {
+			int32_t v0, v1;
+			std::memcpy(&v0, p0Ptr + c * 2, 4);
+			std::memcpy(&v1, p1Ptr + c * 2, 4);
+			const __m128i in0 = _mm_max_epi16(_mm_set1_epi32(v0), zero);
+			const __m128i in1 = _mm_max_epi16(_mm_set1_epi32(v1), zero);
+			const int16_t* wBase = pw1W + c * Mix10PolicyLMidDim * 2;
+			const __m128i w0 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 0));
+			const __m128i w1 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 8));
+			const __m128i w2 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 16));
+			const __m128i w3 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 24));
+			AccOp::dot2_i16(a00, in0, w0);
+			AccOp::dot2_i16(a10, in1, w0);
+			AccOp::dot2_i16(a01, in0, w1);
+			AccOp::dot2_i16(a11, in1, w1);
+			AccOp::dot2_i16(a02, in0, w2);
+			AccOp::dot2_i16(a12, in1, w2);
+			AccOp::dot2_i16(a03, in0, w3);
+			AccOp::dot2_i16(a13, in1, w3);
+		}
+
+		alignas(16) int16_t mid0[Mix10PolicyLMidDim];
+		alignas(16) int16_t mid1[Mix10PolicyLMidDim];
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid0 + 0),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a00), 14), _mm_srai_epi32(AccOp::toI32(a01), 14)),
+						  zero));
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid0 + 8),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a02), 14), _mm_srai_epi32(AccOp::toI32(a03), 14)),
+						  zero));
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid1 + 0),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a10), 14), _mm_srai_epi32(AccOp::toI32(a11), 14)),
+						  zero));
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid1 + 8),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a12), 14), _mm_srai_epi32(AccOp::toI32(a13), 14)),
+						  zero));
+
+		a00 = b2_0;
+		a01 = b2_1;
+		a02 = b2_2;
+		a03 = b2_3;
+		a10 = b2_0;
+		a11 = b2_1;
+		a12 = b2_2;
+		a13 = b2_3;
+		for (int c = 0; c < Mix10PolicyLMidDim / 2; ++c) {
+			int32_t v0, v1;
+			std::memcpy(&v0, mid0 + c * 2, 4);
+			std::memcpy(&v1, mid1 + c * 2, 4);
+			const __m128i in0 = _mm_set1_epi32(v0);
+			const __m128i in1 = _mm_set1_epi32(v1);
+			const int16_t* wBase = pw2W + c * Mix10PolicyLOutDim * 2;
+			const __m128i w0 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 0));
+			const __m128i w1 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 8));
+			const __m128i w2 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 16));
+			const __m128i w3 = _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 24));
+			AccOp::dot2_i16(a00, in0, w0);
+			AccOp::dot2_i16(a10, in1, w0);
+			AccOp::dot2_i16(a01, in0, w1);
+			AccOp::dot2_i16(a11, in1, w1);
+			AccOp::dot2_i16(a02, in0, w2);
+			AccOp::dot2_i16(a12, in1, w2);
+			AccOp::dot2_i16(a03, in0, w3);
+			AccOp::dot2_i16(a13, in1, w3);
+		}
+		scores[i + 0] =
+			scorePolicy16(AccOp::toI32(a00), AccOp::toI32(a01), AccOp::toI32(a02), AccOp::toI32(a03), outW, outBias);
+		scores[i + 1] =
+			scorePolicy16(AccOp::toI32(a10), AccOp::toI32(a11), AccOp::toI32(a12), AccOp::toI32(a13), outW, outBias);
+	}
+	if (i < count) {
+		const int16_t* p0Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i]]]].data();
+		AccOp::R a0 = b1_0, a1 = b1_1, a2 = b1_2, a3 = b1_3;
+		for (int c = 0; c < Mix10PolicyLInDim / 2; ++c) {
+			int32_t v0;
+			std::memcpy(&v0, p0Ptr + c * 2, 4);
+			const __m128i in0 = _mm_max_epi16(_mm_set1_epi32(v0), zero);
+			const int16_t* wBase = pw1W + c * Mix10PolicyLMidDim * 2;
+			AccOp::dot2_i16(a0, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 0)));
+			AccOp::dot2_i16(a1, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 8)));
+			AccOp::dot2_i16(a2, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 16)));
+			AccOp::dot2_i16(a3, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 24)));
+		}
+		alignas(16) int16_t mid0[Mix10PolicyLMidDim];
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid0 + 0),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a0), 14), _mm_srai_epi32(AccOp::toI32(a1), 14)),
+						  zero));
+		_mm_store_si128(
+			reinterpret_cast<__m128i*>(mid0 + 8),
+			_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(AccOp::toI32(a2), 14), _mm_srai_epi32(AccOp::toI32(a3), 14)),
+						  zero));
+		a0 = b2_0;
+		a1 = b2_1;
+		a2 = b2_2;
+		a3 = b2_3;
+		for (int c = 0; c < Mix10PolicyLMidDim / 2; ++c) {
+			int32_t v0;
+			std::memcpy(&v0, mid0 + c * 2, 4);
+			const __m128i in0 = _mm_set1_epi32(v0);
+			const int16_t* wBase = pw2W + c * Mix10PolicyLOutDim * 2;
+			AccOp::dot2_i16(a0, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 0)));
+			AccOp::dot2_i16(a1, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 8)));
+			AccOp::dot2_i16(a2, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 16)));
+			AccOp::dot2_i16(a3, in0, _mm_load_si128(reinterpret_cast<const __m128i*>(wBase + 24)));
+		}
+		scores[i] =
+			scorePolicy16(AccOp::toI32(a0), AccOp::toI32(a1), AccOp::toI32(a2), AccOp::toI32(a3), outW, outBias);
+	}
+}
+
 #undef NNUE_FORCE_INLINE
 
 } // namespace Momoku::NNUE::backend

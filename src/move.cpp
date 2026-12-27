@@ -762,7 +762,7 @@ void MovePicker::extraScore() {
 
 	float nnueLogits[MAX_MOVE];
 	if (useNnuePolicy)
-		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
+		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits, ttMove);
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;

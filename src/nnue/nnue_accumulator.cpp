@@ -25,8 +25,8 @@
 
 namespace Momoku::NNUE {
 
-/// Init the line-shape codes of all cells for an empty board (version 0).
-void Accumulator::initIndexTable() {
+namespace {
+void initLineIndexTable(std::array<uint32_t, 4>* indexTable) {
 	constexpr int length = 11; // length of line shape
 	constexpr int half = length / 2;
 
@@ -63,13 +63,13 @@ void Accumulator::initIndexTable() {
 		}
 	};
 
-	for (int y = 0; y < boardSize; y++)
-		for (int x = 0; x < boardSize; x++) {
-			auto& idxs = indexTable[y * boardSize + x];
+	for (int y = 0; y < BoardDim; y++)
+		for (int x = 0; x < BoardDim; x++) {
+			auto& idxs = indexTable[y * BoardDim + x];
 			int distx0 = std::min(x, half);
-			int distx1 = std::min(boardSize - 1 - x, half);
+			int distx1 = std::min(BoardDim - 1 - x, half);
 			int disty0 = std::min(y, half);
-			int disty1 = std::min(boardSize - 1 - y, half);
+			int disty1 = std::min(BoardDim - 1 - y, half);
 
 			idxs[0] = get_border_encoding(distx0, distx1);
 			idxs[1] = get_border_encoding(disty0, disty1);
@@ -82,8 +82,19 @@ void Accumulator::initIndexTable() {
 			assert(idxs[3] < ShapeNum);
 		}
 }
+} // namespace
+
+/// Init the line-shape codes of all cells for an empty board (version 0).
+void Accumulator::initIndexTable() {
+	initLineIndexTable(indexTable);
+}
 
 Accumulator::Accumulator(const Weight& w) {
+	init(w);
+}
+
+void Accumulator::init(const Weight& w) {
+	currentVersion = 0;
 	versionChangeNumTable[0] = {cells, outerCells};
 	std::iota(versionInnerIndexTable, versionInnerIndexTable + cells, 0);
 	std::iota(versionOuterIndexTable, versionOuterIndexTable + outerCells, 0);
@@ -190,6 +201,108 @@ void Accumulator::move(const Weight& w, int pieceColor, int x, int y) {
 
 	currentVersion++;
 	versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
+}
+
+Mix10Accumulator::Mix10Accumulator(const Mix10Weight& w) {
+	init(w);
+}
+
+void Mix10Accumulator::init(const Mix10Weight& w) {
+	currentVersion = 0;
+	versionChangeNumTable[0] = {cells, outerCells};
+	std::iota(versionInnerIndexTable, versionInnerIndexTable + cells, 0);
+	std::iota(versionOuterIndexTable, versionOuterIndexTable + outerCells, 0);
+	initLineIndexTable(indexTable);
+	std::memset(deltaConv, 0, sizeof(deltaConv));
+	headCache[0].valid = false;
+	headCache[0].weight = nullptr;
+	backend::mix10AccumInit(w, indexTable, mapSum, mapConv, valueSumTable[0]);
+}
+
+void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) {
+	assert(pieceColor == 0 || pieceColor == 1);
+
+	const int innerVersionIdxBasePrev = currentVersion * cells;
+	const int outerVersionIdxBasePrev = currentVersion * outerCells;
+	const int innerVersionIdxBase = innerVersionIdxBasePrev + cells;
+	const int outerVersionIdxBase = outerVersionIdxBasePrev + outerCells;
+	const ChangeNum changeNum = versionChangeNumTable[currentVersion];
+	std::copy_n(versionInnerIndexTable + innerVersionIdxBasePrev, cells, versionInnerIndexTable + innerVersionIdxBase);
+	std::copy_n(versionOuterIndexTable + outerVersionIdxBasePrev, outerCells,
+				versionOuterIndexTable + outerVersionIdxBase);
+
+	Mix10OnePointChange changeTable[4 * 10];
+	int changeCount = 0;
+	const int dPower3 = pieceColor + 1;
+	const int boardSizeSub1 = boardSize - 1;
+	int newMapIdx = changeNum.inner;
+
+	// Direct 4-direction replacement at center cell (x, y).
+	const int centerInnerIdx = boardSize * y + x;
+	const int centerOldIdx = versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx];
+	const int centerNewIdx = newMapIdx++;
+	uint32_t centerNewShapes[4];
+	indexTable[centerNewIdx] = indexTable[centerOldIdx];
+	for (int dir = 0; dir < 4; dir++) {
+		const uint32_t oldShape = indexTable[centerOldIdx][dir];
+		const uint32_t newShape = oldShape + dPower3 * Power3[5];
+		assert(newShape < ShapeNum);
+		indexTable[centerNewIdx][dir] = newShape;
+		centerNewShapes[dir] = newShape;
+		prefetchFeature(w.mapping[dir / 2][newShape]);
+	}
+	versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
+
+	// Interleave the four ray directions by distance to reduce overlapping 3x3
+	// deltaConv patches and valueSum groups between consecutive updates.
+	for (int dist = -RayRadius; dist <= RayRadius; dist++) {
+		if (dist == 0)
+			continue;
+		for (int dir = 0; dir < 4; dir++) {
+			const int mappingIdx = dir / 2;
+			const int xi = x + dist * DX[dir];
+			const int yi = y + dist * DY[dir];
+			if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
+				continue;
+
+			const int innerIdx = boardSize * yi + xi;
+			const int oldIdx = versionInnerIndexTable[innerVersionIdxBase + innerIdx];
+			const uint32_t oldShape = indexTable[oldIdx][dir];
+			indexTable[newMapIdx] = indexTable[oldIdx];
+			const uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + RayRadius];
+			assert(newShape < ShapeNum);
+
+			if (changeCount < 4) {
+				prefetchFeature(w.mapping[mappingIdx][oldShape]);
+				prefetchFeature(w.mapping[mappingIdx][newShape]);
+			}
+
+			versionInnerIndexTable[innerVersionIdxBase + innerIdx] = static_cast<uint16_t>(newMapIdx);
+			Mix10OnePointChange& c = changeTable[changeCount++];
+			c.x = static_cast<int8_t>(xi);
+			c.y = static_cast<int8_t>(yi);
+			c.mappingIdx = static_cast<int16_t>(mappingIdx);
+			c.oldMapIdx = static_cast<int16_t>(oldIdx);
+			c.newMapIdx = static_cast<int16_t>(newMapIdx++);
+			c.oldShape = oldShape;
+			c.newShape = newShape;
+		}
+	}
+
+	auto& valueSumOld = valueSumTable[currentVersion];
+	auto& valueSumNew = valueSumTable[currentVersion + 1];
+
+	backend::mix10AccumApplyChanges(w, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changeTable, changeCount,
+									mapSum, deltaConv, valueSumOld, valueSumNew);
+
+	const int newMapConvIdx =
+		backend::accumCommitGroups(centerInnerIdx, changeNum.outer, versionOuterIndexTable + outerVersionIdxBasePrev,
+								   versionOuterIndexTable + outerVersionIdxBase, mapConv, deltaConv, valueSumNew);
+
+	currentVersion++;
+	versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
+	headCache[currentVersion].valid = false;
+	headCache[currentVersion].weight = nullptr;
 }
 
 } // namespace Momoku::NNUE

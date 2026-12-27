@@ -62,8 +62,14 @@ bool supportsRule(Rule rule);
 bool isDualWeight();
 const char* isa();
 int evaluate(const Position& position, float* wdl = nullptr);
+// Evaluates NNUE raw value logits [win, loss, draw, gauge] (gauge is 0 when unused)
+// alongside softmax WDL [win, draw, loss] and centipawn score.
+int evaluateRaw(const Position& position, float rawLogits[4], float* wdl = nullptr);
 // Evaluates Rapfi NNUE policy logits for the given candidate squares (outScores
-// receives raw float logits, one per candidate). Returns false if NNUE is off.
-bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores);
+// receives float logits, one per candidate; when detached policy gauge is enabled,
+// ttMove is included in the candidate set for logsumexp normalization and ignored otherwise).
+// Returns false if NNUE is off.
+bool evaluatePolicy(const Position& position, const Square* candidates, int count, float* outScores,
+					Square ttMove = Square::NONE);
 
 } // namespace Nnue

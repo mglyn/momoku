@@ -9,6 +9,7 @@
 // golden numerical oracle for cross-checking every SIMD backend in unit tests.
 
 #include "../backend.h"
+#include "mix10_scalar_impl.h"
 
 #include <algorithm>
 #include <bit>
@@ -398,6 +399,35 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 	}
 }
 
+void mix10PreprocessWeights(Mix10Weight& w) {
+	mix10_scalar_detail::preprocessWeights(w);
+}
+
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0) {
+	mix10_scalar_detail::accumInit(w, indexTable, mapSum, mapConv, valueSum0);
+}
+
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	mix10_scalar_detail::accumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerNewShapes, changes,
+										   changeCount, mapSum, deltaConv, valueSumOld, valueSumNew);
+}
+
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	mix10_scalar_detail::evalLargeHead(valueSum, bucket, outLargeFeature, outValueL3);
+}
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	mix10_scalar_detail::evalPolicyHead(largeFeature, bucket, mapConv, curOuterTbl, candidates, count, scores);
+}
+
 } // namespace Momoku::NNUE::backend::scalar
 
 #ifdef MOMOKU_NNUE_ACTIVE_BACKEND_SCALAR
@@ -433,6 +463,30 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 					const int* candidates, int count, float* scores) {
 	scalar::evalPolicyHead(valueSum, bucket, mapConv, curOuterTbl, candidates, count, scores);
+}
+void mix10PreprocessWeights(Mix10Weight& w) {
+	scalar::mix10PreprocessWeights(w);
+}
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0) {
+	scalar::mix10AccumInit(w, indexTable, mapSum, mapConv, valueSum0);
+}
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	scalar::mix10AccumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerNewShapes, changes,
+								   changeCount, mapSum, deltaConv, valueSumOld, valueSumNew);
+}
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	scalar::mix10EvalLargeHead(valueSum, bucket, outLargeFeature, outValueL3);
+}
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	scalar::mix10EvalPolicyHead(largeFeature, bucket, mapConv, curOuterTbl, candidates, count, scores);
 }
 
 } // namespace Momoku::NNUE::backend

@@ -8,6 +8,7 @@
 // Preserves exact bit-identical integer and IEEE-754 float results across x86 and ARM64 hosts.
 
 #include "../backend.h"
+#include "mix10_scalar_impl.h"
 
 #if !defined(__wasm_simd128__)
 #error "backend_wasm.cpp requires WebAssembly SIMD128 (-msimd128)"
@@ -899,6 +900,35 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 		}
 		scores[i] = scorePolicy16(a0, a1, a2, a3, outW, outBias);
 	}
+}
+
+void mix10PreprocessWeights(Mix10Weight& w) {
+	mix10_scalar_detail::preprocessWeights(w);
+}
+
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0) {
+	mix10_scalar_detail::accumInit(w, indexTable, mapSum, mapConv, valueSum0);
+}
+
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	mix10_scalar_detail::accumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerNewShapes, changes,
+										   changeCount, mapSum, deltaConv, valueSumOld, valueSumNew);
+}
+
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	mix10_scalar_detail::evalLargeHead(valueSum, bucket, outLargeFeature, outValueL3);
+}
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	mix10_scalar_detail::evalPolicyHead(largeFeature, bucket, mapConv, curOuterTbl, candidates, count, scores);
 }
 
 #undef NNUE_FORCE_INLINE

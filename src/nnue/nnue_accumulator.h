@@ -42,7 +42,9 @@ inline constexpr int DY[4] = {0, 1, -1, 1};
 // rewinds the version. Capacities are Rapfi's bounds for a full 15x15 board.
 class Accumulator {
   public:
+	Accumulator() = default;
 	explicit Accumulator(const Weight& w);
+	void init(const Weight& w);
 	void move(const Weight& w, int pieceColor, int x, int y);
 	void undo() {
 		assert(currentVersion > 0);
@@ -71,6 +73,53 @@ class Accumulator {
 	alignas(64) std::array<int16_t, FeatDWConvDim> deltaConv[outerCells];
 
 	void initIndexTable();
+};
+
+class Mix10Accumulator {
+  public:
+	Mix10Accumulator() = default;
+	explicit Mix10Accumulator(const Mix10Weight& w);
+	void init(const Mix10Weight& w);
+	void move(const Mix10Weight& w, int pieceColor, int x, int y);
+	void undo() {
+		assert(currentVersion > 0);
+		--currentVersion;
+	}
+	int version() const noexcept {
+		return currentVersion;
+	}
+	std::tuple<float, float, float> evaluateValue(const Mix10Weight& w) const;
+	std::array<float, 4> evaluateValueWithGauge(const Mix10Weight& w) const;
+	void evaluatePolicy(const Mix10Weight& w, const int* candidates, int count, float* scores,
+						int ttCandidate = -1) const;
+
+  private:
+	static constexpr int boardSize = BoardDim;
+	static constexpr int outerBoardSize = OuterBoardDim;
+	static constexpr int cells = BoardCells;
+	static constexpr int outerCells = OuterCells;
+	struct ChangeNum {
+		uint16_t inner, outer;
+	};
+	struct alignas(64) HeadCache {
+		alignas(64) int8_t largeFeature[ValueDim];
+		alignas(16) int32_t valueL3[4];
+		const Mix10Weight* weight = nullptr;
+		bool valid = false;
+	};
+
+	const HeadCache& ensureLargeHead(const Mix10Weight& w) const;
+
+	int currentVersion = 0;
+	ChangeNum versionChangeNumTable[cells + 1];
+	uint16_t versionInnerIndexTable[(cells + 1) * cells];
+	uint16_t versionOuterIndexTable[(cells + 1) * outerCells];
+	std::array<uint32_t, 4> indexTable[7646];
+	alignas(64) std::array<int16_t, FeatureDim> mapSum[7646];
+	alignas(64) std::array<int16_t, FeatDWConvDim> mapConv[23699];
+	ValueSumType valueSumTable[cells + 1];
+	mutable HeadCache headCache[cells + 1];
+	alignas(64) std::array<int16_t, FeatDWConvDim> deltaConv[outerCells];
 };
 
 } // namespace Momoku::NNUE

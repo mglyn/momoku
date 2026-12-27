@@ -1600,6 +1600,612 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 	}
 }
 
+namespace {
+
+NNUE_FORCE_INLINE void mix10Linear4U7(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int8_t* in0,
+									  const int8_t* in1, const int8_t* in2, const int8_t* in3,
+									  const FCWeight<ValueDim, ValueDim>& fc) {
+	AccOp::R acc[4][4];
+#if !defined(USE_VNNI)
+	const int mode = checkM2M4Safe4x64(in0, in1, in2, in3);
+	if (mode == 2) [[likely]] {
+		accumTile4U7_M4<ValueDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+	} else if (mode == 1) {
+		accumTile4U7_M2<ValueDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+	} else {
+		accumTile4U7<ValueDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+	}
+#else
+	accumTile4U7<ValueDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+#endif
+	_mm512_store_si512(out0, pack4I32ToI8NoPerm(AccOp::toI32(acc[0][0]), AccOp::toI32(acc[0][1]),
+												AccOp::toI32(acc[0][2]), AccOp::toI32(acc[0][3]), true));
+	_mm512_store_si512(out1, pack4I32ToI8NoPerm(AccOp::toI32(acc[1][0]), AccOp::toI32(acc[1][1]),
+												AccOp::toI32(acc[1][2]), AccOp::toI32(acc[1][3]), true));
+	_mm512_store_si512(out2, pack4I32ToI8NoPerm(AccOp::toI32(acc[2][0]), AccOp::toI32(acc[2][1]),
+												AccOp::toI32(acc[2][2]), AccOp::toI32(acc[2][3]), true));
+	_mm512_store_si512(out3, pack4I32ToI8NoPerm(AccOp::toI32(acc[3][0]), AccOp::toI32(acc[3][1]),
+												AccOp::toI32(acc[3][2]), AccOp::toI32(acc[3][3]), true));
+}
+
+NNUE_FORCE_INLINE void mix10Linear4Signed(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int8_t* in0,
+										  const int8_t* in1, const int8_t* in2, const int8_t* in3,
+										  const FCWeight<ValueDim, FeatureDim>& fc
+#if !defined(USE_VNNI)
+										  ,
+										  const int8_t cPos[4][FeatureDim], const int8_t cNeg[4][FeatureDim],
+										  const uint32_t chunkMask[4]
+#endif
+) {
+	AccOp::R acc[4][4];
+#if !defined(USE_VNNI)
+	accumTile4U7_M2<FeatureDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+	if ((chunkMask[0] | chunkMask[1] | chunkMask[2] | chunkMask[3]) != 0) [[unlikely]]
+		applySparseCorr64_4x64(acc, cPos, cNeg, chunkMask, fc.weight);
+#else
+	accumTile4U7<FeatureDim>(acc, in0, in1, in2, in3, fc.weight, fc.bias);
+#endif
+	_mm512_store_si512(out0, pack4I32ToI8NoPerm(AccOp::toI32(acc[0][0]), AccOp::toI32(acc[0][1]),
+												AccOp::toI32(acc[0][2]), AccOp::toI32(acc[0][3]), true));
+	_mm512_store_si512(out1, pack4I32ToI8NoPerm(AccOp::toI32(acc[1][0]), AccOp::toI32(acc[1][1]),
+												AccOp::toI32(acc[1][2]), AccOp::toI32(acc[1][3]), true));
+	_mm512_store_si512(out2, pack4I32ToI8NoPerm(AccOp::toI32(acc[2][0]), AccOp::toI32(acc[2][1]),
+												AccOp::toI32(acc[2][2]), AccOp::toI32(acc[2][3]), true));
+	_mm512_store_si512(out3, pack4I32ToI8NoPerm(AccOp::toI32(acc[3][0]), AccOp::toI32(acc[3][1]),
+												AccOp::toI32(acc[3][2]), AccOp::toI32(acc[3][3]), true));
+}
+
+NNUE_FORCE_INLINE void mix10Linear1Signed(int8_t out[ValueDim], const int8_t in[FeatureDim],
+										  const FCWeight<ValueDim, FeatureDim>& fc
+#if !defined(USE_VNNI)
+										  ,
+										  const int8_t cPos[FeatureDim], const int8_t cNeg[FeatureDim],
+										  uint32_t chunkMask
+#endif
+) {
+	if constexpr (UsePrebiasedSigned) {
+		linearI8Crelu64<FeatureDim, 7, false>(out, in, fc.weight, fc.bias);
+	} else {
+#if !defined(USE_VNNI)
+		AccOp::R acc[4];
+		NNUE_UNROLL
+		for (int t = 0; t < 4; ++t)
+			acc[t] = AccOp::fromI32(_mm512_load_si512(fc.bias + t * 16));
+		accum64Block_M2(acc, in, fc.weight);
+		if (chunkMask != 0) [[unlikely]]
+			applySparseCorr64_1x64(acc, cPos, cNeg, chunkMask, fc.weight);
+		_mm512_store_si512(out, pack4I32ToI8NoPerm(AccOp::toI32(acc[0]), AccOp::toI32(acc[1]), AccOp::toI32(acc[2]),
+												   AccOp::toI32(acc[3]), true));
+#endif
+	}
+}
+
+} // namespace
+
+void mix10PreprocessWeights(Mix10Weight& w) {
+	for (int bucketIdx = 0; bucketIdx < w.numBuckets; ++bucketIdx) {
+		auto& b = w.buckets[bucketIdx];
+		preprocessCreluInputCols<ValueDim, FeatureDim>(b.value_small_l1.weight);
+		transposeChunks<ValueDim, FeatureDim, 4>(b.value_small_l1.weight);
+
+		preprocessCreluInputCols<ValueDim, ValueDim>(b.value_small_l2.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_small_l2.weight);
+
+		preprocessCreluInputCols<FeatureDim * 2, ValueDim>(b.value_gate.weight);
+		transposeTiles<FeatureDim * 2, ValueDim, 64, 4>(b.value_gate.weight);
+
+		auto prepSignedGroup = [](FCWeight<ValueDim, FeatureDim>& fc) {
+			preprocessDot2InputCols<ValueDim, FeatureDim>(fc.weight);
+			foldSignedPrebias<ValueDim, FeatureDim>(fc.weight, fc.bias);
+			transposeChunks<ValueDim, FeatureDim, 4>(fc.weight);
+		};
+		prepSignedGroup(b.value_corner);
+		prepSignedGroup(b.value_edge);
+		prepSignedGroup(b.value_center);
+
+		preprocessCreluInputCols<ValueDim, ValueDim>(b.value_quad.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_quad.weight);
+
+		preprocessCreluInputCols<ValueDim, ValueDim * 5>(b.value_l1.weight);
+		transposeChunks<ValueDim, ValueDim * 5, 4>(b.value_l1.weight);
+
+		preprocessCreluInputCols<ValueDim, ValueDim>(b.value_l2.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.value_l2.weight);
+
+		preprocessCreluInputCols<4, ValueDim>(b.value_l3.weight);
+
+		preprocessCreluInputCols<ValueDim, ValueDim>(b.policy_large_pwconv_weight_0.weight);
+		transposeChunks<ValueDim, ValueDim, 4>(b.policy_large_pwconv_weight_0.weight);
+
+		preprocessCreluInputCols<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim>(
+			b.policy_large_pwconv_weight_1.weight);
+		transposeDynamicWeightRows<Mix10PolicyLMidDim, Mix10PolicyLInDim, 2, ValueDim>(
+			b.policy_large_pwconv_weight_1.weight, b.policy_large_pwconv_weight_1.bias);
+		preprocessDynamicPack32<Mix10PolicyLMidDim * Mix10PolicyLInDim, ValueDim>(b.policy_large_pwconv_weight_1.weight,
+																				  b.policy_large_pwconv_weight_1.bias);
+		transposePolicyL2TwoTiles<ValueDim>(b.policy_large_pwconv_weight_1.weight);
+
+		preprocessCreluInputCols<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim>(
+			b.policy_large_pwconv_weight_2.weight);
+		transposeDynamicWeightRows<Mix10PolicyLOutDim, Mix10PolicyLMidDim, 2, ValueDim>(
+			b.policy_large_pwconv_weight_2.weight, b.policy_large_pwconv_weight_2.bias);
+		preprocessDynamicPack32<Mix10PolicyLOutDim * Mix10PolicyLMidDim, ValueDim>(
+			b.policy_large_pwconv_weight_2.weight, b.policy_large_pwconv_weight_2.bias);
+		transposeChunks<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim, 4>(
+			b.policy_large_pwconv_weight_2.weight);
+	}
+}
+
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0) {
+	const __m512i zero = _mm512_setzero_si512();
+	for (int i = 0; i < OuterCells; ++i)
+		std::memcpy(mapConv[i].data(), w.feature_dwconv_bias, sizeof(w.feature_dwconv_bias));
+	std::memset(&valueSum0, 0, sizeof(valueSum0));
+
+	__m512i convWReg[9];
+	for (int k = 0; k < 9; ++k)
+		convWReg[k] = _mm512_load_si512(w.feature_dwconv_weight[k]);
+
+	for (int y = 0, innerIdx = 0; y < BoardDim; ++y) {
+		for (int x = 0; x < BoardDim; ++x, ++innerIdx) {
+			int16_t* ms = mapSum[innerIdx].data();
+			__m512i sumLo = zero, sumHi = zero;
+			for (int dir = 0; dir < 4; ++dir) {
+				const int16_t* src = w.mapping[dir / 2][indexTable[innerIdx][dir]];
+				sumLo = _mm512_add_epi16(sumLo, _mm512_load_si512(src + 0));
+				sumHi = _mm512_add_epi16(sumHi, _mm512_load_si512(src + 32));
+			}
+			_mm512_store_si512(ms + 0, sumLo);
+			_mm512_store_si512(ms + 32, sumHi);
+
+			const __m512i convIn = _mm512_slli_epi16(_mm512_max_epi16(sumLo, zero), 2);
+			for (int dy = 0; dy <= 2; ++dy) {
+				for (int dx = 0; dx <= 2; ++dx) {
+					const int outerIdx = (y + dy) * OuterBoardDim + (x + dx);
+					int16_t* dst = mapConv[outerIdx].data();
+					_mm512_store_si512(dst, _mm512_add_epi16(_mm512_load_si512(dst),
+															 _mm512_mulhi_epi16(convWReg[8 - dy * 3 - dx], convIn)));
+				}
+			}
+
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			const __m512i featHi = _mm512_max_epi16(sumHi, zero);
+			_mm512_store_si512(vGroup + 32, _mm512_add_epi32(_mm512_load_si512(vGroup + 32),
+															 _mm512_cvtepi16_epi32(_mm512_castsi512_si256(featHi))));
+			_mm512_store_si512(vGroup + 48,
+							   _mm512_add_epi32(_mm512_load_si512(vGroup + 48),
+												_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(featHi, 1))));
+		}
+	}
+
+	for (int y = 0, outerIdx = OuterBoardDim + 1; y < BoardDim; ++y, outerIdx += 2) {
+		for (int x = 0; x < BoardDim; ++x, ++outerIdx) {
+			int32_t* vGroup = valueSum0.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			const __m512i feat = _mm512_max_epi16(_mm512_load_si512(mapConv[outerIdx].data()), zero);
+			_mm512_store_si512(vGroup + 0, _mm512_add_epi32(_mm512_load_si512(vGroup + 0),
+															_mm512_cvtepi16_epi32(_mm512_castsi512_si256(feat))));
+			_mm512_store_si512(vGroup + 16,
+							   _mm512_add_epi32(_mm512_load_si512(vGroup + 16),
+												_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(feat, 1))));
+		}
+	}
+}
+
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+	const __m512i zero = _mm512_setzero_si512();
+	for (int gi = 0; gi < ValueGroupGrid; ++gi)
+		for (int gj = 0; gj < ValueGroupGrid; ++gj)
+			for (int off = 0; off < FeatureDim; off += 16)
+				_mm512_store_si512(valueSumNew.group[gi][gj].data() + off,
+								   _mm512_load_si512(valueSumOld.group[gi][gj].data() + off));
+
+	__m512i convWReg[9];
+	for (int k = 0; k < 9; ++k)
+		convWReg[k] = _mm512_load_si512(w.feature_dwconv_weight[k]);
+
+	{
+		const int16_t* m0 = w.mapping[0][centerNewShapes[0]];
+		const int16_t* m1 = w.mapping[0][centerNewShapes[1]];
+		const int16_t* m2 = w.mapping[1][centerNewShapes[2]];
+		const int16_t* m3 = w.mapping[1][centerNewShapes[3]];
+		__m512i oldFeats[2], newFeats[2];
+		for (int b = 0; b < 2; ++b) {
+			const int off = b * 32;
+			oldFeats[b] = _mm512_load_si512(mapSum[centerOldIdx].data() + off);
+			const __m512i sum01 = _mm512_add_epi16(_mm512_load_si512(m0 + off), _mm512_load_si512(m1 + off));
+			const __m512i sum23 = _mm512_add_epi16(_mm512_load_si512(m2 + off), _mm512_load_si512(m3 + off));
+			const __m512i cur = _mm512_add_epi16(sum01, sum23);
+			_mm512_store_si512(mapSum[centerNewIdx].data() + off, cur);
+			oldFeats[b] = _mm512_max_epi16(oldFeats[b], zero);
+			newFeats[b] = _mm512_max_epi16(cur, zero);
+		}
+		accumulateConvAndValue(convWReg, centerX, centerY, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+
+	constexpr int PrefetchAhead = 6;
+	for (int p = 0; p < std::min(changeCount, PrefetchAhead); ++p) {
+		const auto& c = changes[p];
+		prefetchFeature(w.mapping[c.mappingIdx][c.oldShape]);
+		prefetchFeature(w.mapping[c.mappingIdx][c.newShape]);
+		prefetchFeature(mapSum[c.oldMapIdx].data());
+	}
+
+	for (int i = 0; i < changeCount; ++i) {
+		const Mix10OnePointChange& c = changes[i];
+		if (i + PrefetchAhead < changeCount) {
+			const auto& next = changes[i + PrefetchAhead];
+			prefetchFeature(w.mapping[next.mappingIdx][next.oldShape]);
+			prefetchFeature(w.mapping[next.mappingIdx][next.newShape]);
+			prefetchFeature(mapSum[next.oldMapIdx].data());
+		}
+		__m512i oldFeats[2], newFeats[2];
+		for (int b = 0; b < 2; ++b) {
+			const int off = b * 32;
+			const __m512i oldM = _mm512_load_si512(w.mapping[c.mappingIdx][c.oldShape] + off);
+			const __m512i newM = _mm512_load_si512(w.mapping[c.mappingIdx][c.newShape] + off);
+			oldFeats[b] = _mm512_load_si512(mapSum[c.oldMapIdx].data() + off);
+			newFeats[b] = _mm512_add_epi16(_mm512_sub_epi16(oldFeats[b], oldM), newM);
+			_mm512_store_si512(mapSum[c.newMapIdx].data() + off, newFeats[b]);
+			oldFeats[b] = _mm512_max_epi16(oldFeats[b], zero);
+			newFeats[b] = _mm512_max_epi16(newFeats[b], zero);
+		}
+		accumulateConvAndValue(convWReg, c.x, c.y, oldFeats, newFeats, deltaConv, valueSumNew);
+	}
+}
+
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	alignas(64) int8_t smallIn[FeatureDim];
+	sumValueGroupsCrelu8(smallIn, valueSum);
+
+	alignas(64) int8_t smallL1[ValueDim];
+	linearI8Crelu64<FeatureDim, 7, false>(smallL1, smallIn, bucket.value_small_l1.weight, bucket.value_small_l1.bias);
+
+	alignas(64) int8_t smallFeat[ValueDim];
+	linearI8Crelu64<ValueDim, 7, false>(smallFeat, smallL1, bucket.value_small_l2.weight, bucket.value_small_l2.bias);
+
+	alignas(64) int8_t gate[FeatureDim * 2];
+	constexpr int GateTileBytes = 64 * ValueDim;
+	linearI8Crelu64<ValueDim, 7, true>(gate + 0, smallFeat, bucket.value_gate.weight + 0 * GateTileBytes,
+									   bucket.value_gate.bias + 0);
+	linearI8Crelu64<ValueDim, 7, true>(gate + 64, smallFeat, bucket.value_gate.weight + 1 * GateTileBytes,
+									   bucket.value_gate.bias + 64);
+
+	const __m512i gateLo = _mm512_load_si512(gate + 0);
+	const __m512i gateHi = _mm512_load_si512(gate + 64);
+
+	alignas(64) int8_t group0[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+#if !defined(USE_VNNI)
+	alignas(64) int8_t cPosAll[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+	alignas(64) int8_t cNegAll[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+	uint32_t maskAll[ValueGroupGrid][ValueGroupGrid]{};
+	const __m512i bias32 = _mm512_set1_epi8(32);
+	const __m512i bias32_16 = _mm512_set1_epi16(32);
+	const __m512i mask3f = _mm512_set1_epi8(0x3f);
+	const __m512i maskC0 = _mm512_set1_epi8(static_cast<char>(0xc0));
+	const __m512i zero = _mm512_setzero_si512();
+#endif
+	[[maybe_unused]] const __m512i signFlip = _mm512_set1_epi8(static_cast<char>(0x80));
+
+	for (int i = 0; i < ValueGroupGrid; ++i) {
+		for (int j = 0; j < ValueGroupGrid; ++j) {
+			alignas(64) int8_t gin[FeatureDim];
+			creluI32ToI8NoPerm<FeatureDim, 5, true>(gin, valueSum.group[i][j].data());
+			const __m512i inV = _mm512_load_si512(gin);
+			const __m512i d0 = _mm512_srai_epi16(_mm512_maddubs_epi16(inV, gateLo), 7);
+			const __m512i d1 = _mm512_srai_epi16(_mm512_maddubs_epi16(inV, gateHi), 7);
+			__m512i ds = _mm512_packs_epi16(d0, d1);
+			if constexpr (UsePrebiasedSigned) {
+				_mm512_store_si512(group0[i][j], _mm512_xor_si512(ds, signFlip));
+			} else {
+#if !defined(USE_VNNI)
+				const __m512i sh = _mm512_add_epi8(ds, bias32);
+				_mm512_store_si512(group0[i][j], _mm512_and_si512(sh, mask3f));
+				const uint32_t m16 = static_cast<uint32_t>(_mm512_test_epi32_mask(sh, maskC0));
+				maskAll[i][j] = m16;
+				if (m16 != 0) [[unlikely]] {
+					const __m512i s0 = _mm512_srai_epi16(
+						_mm512_add_epi16(_mm512_cvtepi8_epi16(_mm512_castsi512_si256(ds)), bias32_16), 6);
+					const __m512i s1 = _mm512_srai_epi16(
+						_mm512_add_epi16(_mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(ds, 1)), bias32_16), 6);
+					const __m512i c = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi16_epi8(s0)),
+														 _mm512_cvtepi16_epi8(s1), 1);
+					const __m512i cp = _mm512_max_epi8(c, zero);
+					const __m512i cn = _mm512_sub_epi8(cp, c);
+					_mm512_store_si512(cPosAll[i][j], cp);
+					_mm512_store_si512(cNegAll[i][j], cn);
+				}
+#endif
+			}
+		}
+	}
+
+	alignas(64) int8_t group1[ValueGroupGrid][ValueGroupGrid][ValueDim];
+#if !defined(USE_VNNI)
+	{
+		alignas(64) int8_t cPos4[4][FeatureDim];
+		alignas(64) int8_t cNeg4[4][FeatureDim];
+		uint32_t cm4[4] = {maskAll[0][0], maskAll[0][2], maskAll[2][0], maskAll[2][2]};
+		if (cm4[0])
+			std::memcpy(cPos4[0], cPosAll[0][0], FeatureDim), std::memcpy(cNeg4[0], cNegAll[0][0], FeatureDim);
+		if (cm4[1])
+			std::memcpy(cPos4[1], cPosAll[0][2], FeatureDim), std::memcpy(cNeg4[1], cNegAll[0][2], FeatureDim);
+		if (cm4[2])
+			std::memcpy(cPos4[2], cPosAll[2][0], FeatureDim), std::memcpy(cNeg4[2], cNegAll[2][0], FeatureDim);
+		if (cm4[3])
+			std::memcpy(cPos4[3], cPosAll[2][2], FeatureDim), std::memcpy(cNeg4[3], cNegAll[2][2], FeatureDim);
+		mix10Linear4Signed(group1[0][0], group1[0][2], group1[2][0], group1[2][2], group0[0][0], group0[0][2],
+						   group0[2][0], group0[2][2], bucket.value_corner, cPos4, cNeg4, cm4);
+
+		uint32_t em4[4] = {maskAll[0][1], maskAll[1][0], maskAll[1][2], maskAll[2][1]};
+		if (em4[0])
+			std::memcpy(cPos4[0], cPosAll[0][1], FeatureDim), std::memcpy(cNeg4[0], cNegAll[0][1], FeatureDim);
+		if (em4[1])
+			std::memcpy(cPos4[1], cPosAll[1][0], FeatureDim), std::memcpy(cNeg4[1], cNegAll[1][0], FeatureDim);
+		if (em4[2])
+			std::memcpy(cPos4[2], cPosAll[1][2], FeatureDim), std::memcpy(cNeg4[2], cNegAll[1][2], FeatureDim);
+		if (em4[3])
+			std::memcpy(cPos4[3], cPosAll[2][1], FeatureDim), std::memcpy(cNeg4[3], cNegAll[2][1], FeatureDim);
+		mix10Linear4Signed(group1[0][1], group1[1][0], group1[1][2], group1[2][1], group0[0][1], group0[1][0],
+						   group0[1][2], group0[2][1], bucket.value_edge, cPos4, cNeg4, em4);
+
+		mix10Linear1Signed(group1[1][1], group0[1][1], bucket.value_center, cPosAll[1][1], cNegAll[1][1],
+						   maskAll[1][1]);
+	}
+#else
+	mix10Linear4Signed(group1[0][0], group1[0][2], group1[2][0], group1[2][2], group0[0][0], group0[0][2], group0[2][0],
+					   group0[2][2], bucket.value_corner);
+	mix10Linear4Signed(group1[0][1], group1[1][0], group1[1][2], group1[2][1], group0[0][1], group0[1][0], group0[1][2],
+					   group0[2][1], bucket.value_edge);
+	mix10Linear1Signed(group1[1][1], group0[1][1], bucket.value_center);
+#endif
+
+	alignas(64) int8_t group2[2][2][ValueDim];
+	{
+		const __m512i v00 = _mm512_load_si512(group1[0][0]);
+		const __m512i v01 = _mm512_load_si512(group1[0][1]);
+		const __m512i v02 = _mm512_load_si512(group1[0][2]);
+		const __m512i v10 = _mm512_load_si512(group1[1][0]);
+		const __m512i v11 = _mm512_load_si512(group1[1][1]);
+		const __m512i v12 = _mm512_load_si512(group1[1][2]);
+		const __m512i v20 = _mm512_load_si512(group1[2][0]);
+		const __m512i v21 = _mm512_load_si512(group1[2][1]);
+		const __m512i v22 = _mm512_load_si512(group1[2][2]);
+
+		const __m512i a01 = _mm512_avg_epu8(v00, v01);
+		const __m512i a11 = _mm512_avg_epu8(v10, v11);
+		const __m512i b01 = _mm512_avg_epu8(v01, v02);
+		const __m512i b11 = _mm512_avg_epu8(v11, v12);
+		_mm512_store_si512(group2[0][0], _mm512_avg_epu8(a01, a11));
+		_mm512_store_si512(group2[0][1], _mm512_avg_epu8(b01, b11));
+		_mm512_store_si512(group2[1][0], _mm512_avg_epu8(a11, _mm512_avg_epu8(v20, v21)));
+		_mm512_store_si512(group2[1][1], _mm512_avg_epu8(b11, _mm512_avg_epu8(v21, v22)));
+	}
+
+	alignas(64) int8_t layer0[ValueDim * 5];
+	std::memcpy(layer0, smallFeat, ValueDim);
+	mix10Linear4U7(layer0 + 1 * ValueDim, layer0 + 2 * ValueDim, layer0 + 3 * ValueDim, layer0 + 4 * ValueDim,
+				   group2[0][0], group2[0][1], group2[1][0], group2[1][1], bucket.value_quad);
+
+	alignas(64) int8_t layer1[ValueDim];
+	linearI8Crelu64<ValueDim * 5, 7, false>(layer1, layer0, bucket.value_l1.weight, bucket.value_l1.bias);
+	linearI8Crelu64<ValueDim, 7, false>(outLargeFeature, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
+	linearI8Out4(outValueL3, outLargeFeature, bucket.value_l3.weight, bucket.value_l3.bias);
+}
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	alignas(64) int8_t p0[ValueDim];
+	linearI8Crelu64<ValueDim, 7, false>(p0, largeFeature, bucket.policy_large_pwconv_weight_0.weight,
+										bucket.policy_large_pwconv_weight_0.bias);
+
+	constexpr int NumChunks = ValueDim / 4; // 16
+#if !defined(USE_VNNI)
+	const int polMode = checkM2M4Safe64(p0);
+#endif
+
+	auto evalTileZmm = [&](auto tileCountTag, const int8_t* wTile, const int32_t* bTile, auto& acc) {
+		constexpr int TileZmms = decltype(tileCountTag)::value;
+		constexpr int TileOut = TileZmms * 16;
+		NNUE_UNROLL
+		for (int t = 0; t < TileZmms; ++t)
+			acc[t] = AccOp::fromI32(_mm512_load_si512(bTile + t * 16));
+		const int8_t* wp = wTile;
+#if !defined(USE_VNNI)
+		const __m512i one16 = _mm512_set1_epi16(1);
+		if (polMode == 2) {
+			for (int i = 0; i < 4; ++i) {
+				int32_t p0w, p1w, p2w, p3w;
+				std::memcpy(&p0w, p0 + i * 16 + 0, 4);
+				std::memcpy(&p1w, p0 + i * 16 + 4, 4);
+				std::memcpy(&p2w, p0 + i * 16 + 8, 4);
+				std::memcpy(&p3w, p0 + i * 16 + 12, 4);
+				const __m512i v0 = _mm512_set1_epi32(p0w), v1 = _mm512_set1_epi32(p1w);
+				const __m512i v2 = _mm512_set1_epi32(p2w), v3 = _mm512_set1_epi32(p3w);
+				NNUE_UNROLL
+				for (int t = 0; t < TileZmms; ++t) {
+					const __m512i s01 =
+						_mm512_add_epi16(_mm512_maddubs_epi16(v0, _mm512_load_si512(wp + 0 * TileOut * 4 + t * 64)),
+										 _mm512_maddubs_epi16(v1, _mm512_load_si512(wp + 1 * TileOut * 4 + t * 64)));
+					const __m512i s23 =
+						_mm512_add_epi16(_mm512_maddubs_epi16(v2, _mm512_load_si512(wp + 2 * TileOut * 4 + t * 64)),
+										 _mm512_maddubs_epi16(v3, _mm512_load_si512(wp + 3 * TileOut * 4 + t * 64)));
+					AccOp::addI32(acc[t], _mm512_madd_epi16(_mm512_add_epi16(s01, s23), one16));
+				}
+				wp += TileOut * 16;
+			}
+		} else if (polMode == 1) {
+			for (int i = 0; i < 8; ++i) {
+				int32_t pa, pb;
+				std::memcpy(&pa, p0 + i * 8 + 0, 4);
+				std::memcpy(&pb, p0 + i * 8 + 4, 4);
+				const __m512i va = _mm512_set1_epi32(pa), vb = _mm512_set1_epi32(pb);
+				NNUE_UNROLL
+				for (int t = 0; t < TileZmms; ++t) {
+					const __m512i s =
+						_mm512_add_epi16(_mm512_maddubs_epi16(va, _mm512_load_si512(wp + 0 * TileOut * 4 + t * 64)),
+										 _mm512_maddubs_epi16(vb, _mm512_load_si512(wp + 1 * TileOut * 4 + t * 64)));
+					AccOp::addI32(acc[t], _mm512_madd_epi16(s, one16));
+				}
+				wp += TileOut * 8;
+			}
+		} else
+#endif
+		{
+			for (int i = 0; i < NumChunks; ++i) {
+				int32_t packed;
+				std::memcpy(&packed, p0 + i * 4, sizeof(packed));
+				const __m512i in0 = _mm512_set1_epi32(packed);
+				NNUE_UNROLL
+				for (int t = 0; t < TileZmms; ++t)
+					AccOp::dot4_u7i8(acc[t], in0, _mm512_load_si512(wp + t * 64));
+				wp += TileOut * 4;
+			}
+		}
+	};
+
+	__m512i w1[16];
+	__m512i pw1Bias;
+	{
+		AccOp::R acc0[16];
+		evalTileZmm(std::integral_constant<int, 16>{}, bucket.policy_large_pwconv_weight_1.weight,
+					bucket.policy_large_pwconv_weight_1.bias, acc0);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			w1[t] = _mm512_packs_epi32(AccOp::toI32(acc0[2 * t]), AccOp::toI32(acc0[2 * t + 1]));
+
+		AccOp::R acc1[17];
+		evalTileZmm(std::integral_constant<int, 17>{}, bucket.policy_large_pwconv_weight_1.weight + 256 * ValueDim,
+					bucket.policy_large_pwconv_weight_1.bias + 256, acc1);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			w1[8 + t] = _mm512_packs_epi32(AccOp::toI32(acc1[2 * t]), AccOp::toI32(acc1[2 * t + 1]));
+		pw1Bias = _mm512_slli_epi32(AccOp::toI32(acc1[16]), 7);
+	}
+
+	__m512i w2[8];
+	__m512i pw2Bias;
+	{
+		AccOp::R acc2[17];
+		evalTileZmm(std::integral_constant<int, 17>{}, bucket.policy_large_pwconv_weight_2.weight,
+					bucket.policy_large_pwconv_weight_2.bias, acc2);
+		NNUE_UNROLL
+		for (int t = 0; t < 8; ++t)
+			w2[t] = _mm512_packs_epi32(AccOp::toI32(acc2[2 * t]), AccOp::toI32(acc2[2 * t + 1]));
+		pw2Bias = _mm512_slli_epi32(AccOp::toI32(acc2[16]), 7);
+	}
+
+	const __m512 outW = _mm512_loadu_ps(bucket.policy_large_output_weight);
+	const __m128 outBias4 = _mm_set1_ps(bucket.policy_large_output_bias);
+	const __m512i zero = _mm512_setzero_si512();
+	const __m256i zero256 = _mm256_setzero_si256();
+	const AccOp::R b1Acc = AccOp::fromI32(pw1Bias);
+	const AccOp::R b2Acc = AccOp::fromI32(pw2Bias);
+
+	for (int i = 0; i < count; i += 4) {
+		const int rem = std::min(4, count - i);
+		const int16_t* p0Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + 0]]]].data();
+		const int16_t* p1Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 1 ? 1 : 0)]]]].data();
+		const int16_t* p2Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 2 ? 2 : 0)]]]].data();
+		const int16_t* p3Ptr = mapConv[curOuterTbl[InnerToOuter[candidates[i + (rem > 3 ? 3 : 0)]]]].data();
+		if (i + 8 <= count) {
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 4]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 5]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 6]]]].data());
+			prefetchLine(mapConv[curOuterTbl[InnerToOuter[candidates[i + 7]]]].data());
+		}
+
+		AccOp::R a0 = b1Acc, a1 = b1Acc, a2 = b1Acc, a3 = b1Acc;
+		AccOp::R b0 = AccOp::fromI32(zero), b1 = b0, b2 = b0, b3 = b0;
+		auto step1 = [&](int c, __m512i wc, AccOp::R& r0, AccOp::R& r1, AccOp::R& r2, AccOp::R& r3) {
+			int32_t v0, v1, v2, v3;
+			std::memcpy(&v0, p0Ptr + c * 2, 4);
+			std::memcpy(&v1, p1Ptr + c * 2, 4);
+			std::memcpy(&v2, p2Ptr + c * 2, 4);
+			std::memcpy(&v3, p3Ptr + c * 2, 4);
+			AccOp::dot2_i16(r0, _mm512_max_epi16(_mm512_set1_epi32(v0), zero), wc);
+			AccOp::dot2_i16(r1, _mm512_max_epi16(_mm512_set1_epi32(v1), zero), wc);
+			AccOp::dot2_i16(r2, _mm512_max_epi16(_mm512_set1_epi32(v2), zero), wc);
+			AccOp::dot2_i16(r3, _mm512_max_epi16(_mm512_set1_epi32(v3), zero), wc);
+		};
+		for (int c = 0; c < 16; c += 2) {
+			step1(c + 0, w1[c + 0], a0, a1, a2, a3);
+			step1(c + 1, w1[c + 1], b0, b1, b2, b3);
+		}
+
+		const __m256i m0 = _mm256_max_epi16(
+			_mm512_cvtsepi32_epi16(_mm512_srai_epi32(_mm512_add_epi32(AccOp::toI32(a0), AccOp::toI32(b0)), 14)),
+			zero256);
+		const __m256i m1 = _mm256_max_epi16(
+			_mm512_cvtsepi32_epi16(_mm512_srai_epi32(_mm512_add_epi32(AccOp::toI32(a1), AccOp::toI32(b1)), 14)),
+			zero256);
+		const __m256i m2 = _mm256_max_epi16(
+			_mm512_cvtsepi32_epi16(_mm512_srai_epi32(_mm512_add_epi32(AccOp::toI32(a2), AccOp::toI32(b2)), 14)),
+			zero256);
+		const __m256i m3 = _mm256_max_epi16(
+			_mm512_cvtsepi32_epi16(_mm512_srai_epi32(_mm512_add_epi32(AccOp::toI32(a3), AccOp::toI32(b3)), 14)),
+			zero256);
+
+		a0 = b2Acc;
+		a1 = b2Acc;
+		a2 = b2Acc;
+		a3 = b2Acc;
+		b0 = AccOp::fromI32(zero);
+		b1 = b0;
+		b2 = b0;
+		b3 = b0;
+
+		auto runHalf = [&](__m512i h0, __m512i h1, __m512i h2, __m512i h3, int baseC) {
+			AccOp::dot2_i16(a0, _mm512_shuffle_epi32(h0, _MM_PERM_AAAA), w2[baseC + 0]);
+			AccOp::dot2_i16(a1, _mm512_shuffle_epi32(h1, _MM_PERM_AAAA), w2[baseC + 0]);
+			AccOp::dot2_i16(a2, _mm512_shuffle_epi32(h2, _MM_PERM_AAAA), w2[baseC + 0]);
+			AccOp::dot2_i16(a3, _mm512_shuffle_epi32(h3, _MM_PERM_AAAA), w2[baseC + 0]);
+
+			AccOp::dot2_i16(b0, _mm512_shuffle_epi32(h0, _MM_PERM_BBBB), w2[baseC + 1]);
+			AccOp::dot2_i16(b1, _mm512_shuffle_epi32(h1, _MM_PERM_BBBB), w2[baseC + 1]);
+			AccOp::dot2_i16(b2, _mm512_shuffle_epi32(h2, _MM_PERM_BBBB), w2[baseC + 1]);
+			AccOp::dot2_i16(b3, _mm512_shuffle_epi32(h3, _MM_PERM_BBBB), w2[baseC + 1]);
+
+			AccOp::dot2_i16(a0, _mm512_shuffle_epi32(h0, _MM_PERM_CCCC), w2[baseC + 2]);
+			AccOp::dot2_i16(a1, _mm512_shuffle_epi32(h1, _MM_PERM_CCCC), w2[baseC + 2]);
+			AccOp::dot2_i16(a2, _mm512_shuffle_epi32(h2, _MM_PERM_CCCC), w2[baseC + 2]);
+			AccOp::dot2_i16(a3, _mm512_shuffle_epi32(h3, _MM_PERM_CCCC), w2[baseC + 2]);
+
+			AccOp::dot2_i16(b0, _mm512_shuffle_epi32(h0, _MM_PERM_DDDD), w2[baseC + 3]);
+			AccOp::dot2_i16(b1, _mm512_shuffle_epi32(h1, _MM_PERM_DDDD), w2[baseC + 3]);
+			AccOp::dot2_i16(b2, _mm512_shuffle_epi32(h2, _MM_PERM_DDDD), w2[baseC + 3]);
+			AccOp::dot2_i16(b3, _mm512_shuffle_epi32(h3, _MM_PERM_DDDD), w2[baseC + 3]);
+		};
+		runHalf(_mm512_broadcast_i32x4(_mm256_castsi256_si128(m0)), _mm512_broadcast_i32x4(_mm256_castsi256_si128(m1)),
+				_mm512_broadcast_i32x4(_mm256_castsi256_si128(m2)), _mm512_broadcast_i32x4(_mm256_castsi256_si128(m3)),
+				0);
+		runHalf(_mm512_broadcast_i32x4(_mm256_extracti128_si256(m0, 1)),
+				_mm512_broadcast_i32x4(_mm256_extracti128_si256(m1, 1)),
+				_mm512_broadcast_i32x4(_mm256_extracti128_si256(m2, 1)),
+				_mm512_broadcast_i32x4(_mm256_extracti128_si256(m3, 1)), 4);
+
+		const __m512i s0 = _mm512_add_epi32(AccOp::toI32(a0), AccOp::toI32(b0));
+		const __m512i s1 = _mm512_add_epi32(AccOp::toI32(a1), AccOp::toI32(b1));
+		const __m512i s2 = _mm512_add_epi32(AccOp::toI32(a2), AccOp::toI32(b2));
+		const __m512i s3 = _mm512_add_epi32(AccOp::toI32(a3), AccOp::toI32(b3));
+
+		if (rem == 4) {
+			scorePolicy4(scores + i, s0, s1, s2, s3, outW, outBias4);
+		} else {
+			alignas(16) float tmp[4];
+			scorePolicy4(tmp, s0, s1, s2, s3, outW, outBias4);
+			for (int k = 0; k < rem; ++k)
+				scores[i + k] = tmp[k];
+		}
+	}
+}
+
 #undef NNUE_FORCE_INLINE
 #undef NNUE_UNROLL
 

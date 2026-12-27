@@ -128,6 +128,16 @@ struct OnePointChange {
 	uint16_t newCodebookIdx;
 };
 
+struct Mix10OnePointChange {
+	int8_t x;
+	int8_t y;
+	int16_t mappingIdx;
+	int16_t oldMapIdx;
+	int16_t newMapIdx;
+	uint32_t oldShape;
+	uint32_t newShape;
+};
+
 inline void prefetchLine(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
 	__builtin_prefetch(ptr, 0, 3);
@@ -169,6 +179,24 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 					const int* candidates, int count, float* scores);
 
+void mix10PreprocessWeights(Mix10Weight& w);
+
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0);
+
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew);
+
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]);
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores);
+
 // Pure C++ scalar reference implementation (linked into backend cross-checks
 // and used as the active backend for SCALAR builds).
 namespace scalar {
@@ -188,6 +216,20 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 					const int* candidates, int count, float* scores);
+
+void mix10PreprocessWeights(Mix10Weight& w);
+void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
+					ValueSumType& valueSum0);
+void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
+							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
+							const ValueSumType& valueSumOld, ValueSumType& valueSumNew);
+void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBucket& bucket,
+						int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]);
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores);
 
 } // namespace scalar
 

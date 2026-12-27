@@ -180,14 +180,111 @@ static_assert(offsetof(Weight::HeadBucket, value_l1) % 64 == 0);
 static_assert(offsetof(Weight::HeadBucket, policy_output_weight) % 16 == 0);
 static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
 
+enum class ArchKind : uint8_t {
+	Mix9sVQ,
+	Mix10,
+};
+
+constexpr uint32_t Mix10ArchHashBase = 0xb53b0258u;
+constexpr uint32_t Mix10DimBits = ((ValueDim / 8) << 16) | ((FeatDWConvDim / 8) << 8) | (FeatureDim / 8);
+constexpr uint32_t Mix10B1ArchHash = Mix10ArchHashBase ^ Mix10DimBits;
+constexpr uint32_t Mix10B1GArchHash = Mix10B1ArchHash ^ 0x80000000u;
+constexpr uint32_t Mix10B8ArchHash = Mix10B1ArchHash ^ 0x07000000u;
+constexpr uint32_t Mix10B8GArchHash = Mix10B1ArchHash ^ 0x87000000u;
+
+static_assert(Mix10B1ArchHash == 0xb5330650u);
+static_assert(Mix10B1GArchHash == 0x35330650u);
+static_assert(Mix10B8ArchHash == 0xb2330650u);
+static_assert(Mix10B8GArchHash == 0x32330650u);
+
+constexpr int Mix10PolicySInDim = 16;
+constexpr int Mix10PolicySOutDim = 16;
+constexpr int Mix10PolicyLInDim = 32;
+constexpr int Mix10PolicyLMidDim = 16;
+constexpr int Mix10PolicyLOutDim = 16;
+constexpr int Mix10MaxHeadBuckets = 8;
+
+inline int mix10BucketIndex(int numBuckets, int ply) noexcept {
+	if (numBuckets <= 1)
+		return 0;
+	static constexpr int Cutoffs[7] = {15, 25, 35, 47, 61, 81, 111};
+	int b = 0;
+	while (b < 7 && ply >= Cutoffs[b])
+		++b;
+	return b;
+}
+
+struct alignas(64) Mix10Weight {
+	// 1  mapping layer (10-bit signed packed on disk, unpacked int16 in RAM)
+	int16_t mapping[2][ShapeNum][FeatureDim];
+
+	// 2  Depthwise conv
+	int16_t feature_dwconv_weight[9][FeatDWConvDim];
+	int16_t feature_dwconv_bias[FeatDWConvDim];
+
+	struct HeadBucket {
+		// 3  Small Policy dynamic pointwise conv
+		FCWeight<ValueDim, ValueDim> policy_small_pwconv_weight_1;
+		FCWeight<Mix10PolicySOutDim*(Mix10PolicySInDim + 1), ValueDim> policy_small_pwconv_weight_2;
+
+		// 4  Large Policy dynamic pointwise conv
+		FCWeight<ValueDim, ValueDim> policy_large_pwconv_weight_0;
+		FCWeight<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim> policy_large_pwconv_weight_1;
+		FCWeight<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim> policy_large_pwconv_weight_2;
+
+		// 5  Small Value Head MLP (layer 1,2,3)
+		FCWeight<ValueDim, FeatureDim> value_small_l1;
+		FCWeight<ValueDim, ValueDim> value_small_l2;
+		FCWeight<4, ValueDim> value_small_l3;
+
+		// 6  Large Value Gate & Group MLP
+		char __padding_to_64bytes_0[48];
+		FCWeight<FeatureDim * 2, ValueDim> value_gate;
+		FCWeight<ValueDim, FeatureDim> value_corner;
+		FCWeight<ValueDim, FeatureDim> value_edge;
+		FCWeight<ValueDim, FeatureDim> value_center;
+		FCWeight<ValueDim, ValueDim> value_quad;
+
+		// 7  Large Value Head MLP (layer 1,2,3)
+		FCWeight<ValueDim, ValueDim * 5> value_l1;
+		FCWeight<ValueDim, ValueDim> value_l2;
+		FCWeight<4, ValueDim> value_l3;
+
+		// 8  Policy output linear
+		char __padding_to_64bytes_1[48];
+		float policy_small_output_weight[Mix10PolicySOutDim];
+		float policy_large_output_weight[Mix10PolicyLOutDim];
+		float policy_small_output_bias;
+		float policy_large_output_bias;
+
+		char __padding_to_64bytes_2[56];
+	} buckets[Mix10MaxHeadBuckets];
+
+	int numBuckets = 1;
+	bool hasPolicyGauge = false;
+};
+
+static_assert(offsetof(Mix10Weight, feature_dwconv_weight) % 64 == 0);
+static_assert(offsetof(Mix10Weight, buckets) % 64 == 0);
+static_assert(offsetof(Mix10Weight::HeadBucket, value_gate) % 64 == 0);
+static_assert(offsetof(Mix10Weight::HeadBucket, policy_small_output_weight) % 64 == 0);
+static_assert(offsetof(Mix10Weight::HeadBucket, policy_large_output_weight) % 64 == 0);
+static_assert(sizeof(Mix10Weight::HeadBucket) == 142336);
+static_assert(sizeof(Mix10Weight::HeadBucket) % 64 == 0);
+
 struct NetworkHeader {
 	uint32_t archHash = 0;
 	uint32_t ruleMask = 0;
 	uint32_t boardSizeMask = 0;
+	ArchKind arch = ArchKind::Mix9sVQ;
+	int numHeadBuckets = 1;
+	bool hasPolicyGauge = false;
 };
 
 struct LoadedNetwork {
+	ArchKind arch = ArchKind::Mix9sVQ;
 	std::shared_ptr<const Weight> weight;
+	std::shared_ptr<const Mix10Weight> mix10Weight;
 	uint32_t ruleMask = 0;
 	uint32_t boardSizeMask = 0;
 };
