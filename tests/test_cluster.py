@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -19,6 +20,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib import error as urlerror
 from urllib import request as urlrequest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -8596,6 +8598,521 @@ const runCase = async (job, moves) => {
         self.assertNotIn("nodestime", stc_det["config"])
         self.assertEqual(stc_det["config"]["reference_nps"], mt.REFERENCE_NPS["classical"])
         self.store.cancel_job(spawned_stc_id)
+
+    def test_cand_nnue_pin_validation_identity_and_sqlite_triggers(self) -> None:
+        base_sha = "1" * 64
+        cand_sha = "2" * 64
+        base_b = "3" * 64
+        base_w = "4" * 64
+        cand_b = "5" * 64
+        cand_w = "6" * 64
+
+        # Identical cand == base normalizes cleanly to None (keeps legacy worker compatibility).
+        self.assertEqual(
+            mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_sha256_raw=base_sha),
+            (None, None, None),
+        )
+        self.assertEqual(
+            mc.normalize_job_cand_nnue_pins(
+                True,
+                base_black_sha256=base_b,
+                base_white_sha256=base_w,
+                cand_nnue_black_sha256_raw=base_b,
+                cand_nnue_white_sha256_raw=base_w,
+            ),
+            (None, None, None),
+        )
+        # Distinct pins normalize cleanly.
+        self.assertEqual(
+            mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_sha256_raw=cand_sha.upper()),
+            (cand_sha, None, None),
+        )
+        self.assertEqual(
+            mc.normalize_job_cand_nnue_pins(
+                True,
+                base_black_sha256=base_b,
+                base_white_sha256=base_w,
+                cand_nnue_black_sha256_raw=cand_b,
+                cand_nnue_white_sha256_raw=cand_w,
+            ),
+            (None, cand_b, cand_w),
+        )
+        # Validation failures.
+        with self.assertRaises(ValueError):
+            mc.normalize_job_cand_nnue_pins(False, cand_nnue_sha256_raw=cand_sha)
+        with self.assertRaises(ValueError):
+            mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_black_sha256_raw=cand_b, cand_nnue_white_sha256_raw=cand_w)
+        with self.assertRaises(ValueError):
+            mc.normalize_job_cand_nnue_pins(True, base_black_sha256=base_b, base_white_sha256=base_w, cand_nnue_sha256_raw=cand_sha)
+        with self.assertRaises(ValueError):
+            mc.normalize_job_cand_nnue_pins(True, base_black_sha256=base_b, base_white_sha256=base_w, cand_nnue_black_sha256_raw=cand_b)
+        with self.assertRaises(ValueError):
+            mc.normalize_job_cand_nnue_pins(True, base_sha256=base_sha, cand_nnue_sha256_raw="not-a-sha")
+
+        # SPSA and Tournament must reject cand_nnue_*.
+        with self.assertRaises(ValueError):
+            self.store.create_spsa_job({
+                "name": "bad-spsa-cand-nnue",
+                "engine_ref": COMMIT_A,
+                "mode": "movetime",
+                "openings": str(self.book),
+                "nnue_sha256": base_sha,
+                "cand_nnue_sha256": cand_sha,
+                "params": [{"name": "RazorBase", "init": 300, "min": 100, "max": 500, "step": 20}],
+            })
+        with self.assertRaises(ValueError):
+            self.store.create_tournament_job({
+                "name": "bad-tour-cand-nnue",
+                "mode": "movetime",
+                "openings": str(self.book),
+                "nnue_sha256": base_sha,
+                "cand_nnue_sha256": cand_sha,
+                "participants": [
+                    {"label": "a", "ref": COMMIT_A},
+                    {"label": "b", "ref": COMMIT_B},
+                ],
+                "pairs_per_matchup": 2,
+            })
+
+        # verify_reported_nnue_identity: single & dual per-side checks.
+        mc.verify_reported_nnue_identity(
+            use_nnue=True,
+            required_sha256=base_sha,
+            required_cand_sha256=cand_sha,
+            base_mode="nnue",
+            base_sha256=base_sha,
+            cand_mode="nnue",
+            cand_sha256=cand_sha,
+            context="single-ok",
+        )
+        # Swapped or identical weights must fail!
+        for bad_b, bad_c in ((cand_sha, base_sha), (base_sha, base_sha), (cand_sha, cand_sha)):
+            with self.assertRaises(ValueError):
+                mc.verify_reported_nnue_identity(
+                    use_nnue=True,
+                    required_sha256=base_sha,
+                    required_cand_sha256=cand_sha,
+                    base_mode="nnue",
+                    base_sha256=bad_b,
+                    cand_mode="nnue",
+                    cand_sha256=bad_c,
+                    context="single-bad",
+                )
+        mc.verify_reported_nnue_identity(
+            use_nnue=True,
+            required_sha256=None,
+            required_black_sha256=base_b,
+            required_white_sha256=base_w,
+            required_cand_black_sha256=cand_b,
+            required_cand_white_sha256=cand_w,
+            base_mode="nnue",
+            base_sha256=None,
+            base_black_sha256=base_b,
+            base_white_sha256=base_w,
+            cand_mode="nnue",
+            cand_sha256=None,
+            cand_black_sha256=cand_b,
+            cand_white_sha256=cand_w,
+            context="dual-ok",
+        )
+        with self.assertRaises(ValueError):
+            mc.verify_reported_nnue_identity(
+                use_nnue=True,
+                required_sha256=None,
+                required_black_sha256=base_b,
+                required_white_sha256=base_w,
+                required_cand_black_sha256=cand_b,
+                required_cand_white_sha256=cand_w,
+                base_mode="nnue",
+                base_sha256=None,
+                base_black_sha256=base_b,
+                base_white_sha256=base_w,
+                cand_mode="nnue",
+                cand_sha256=None,
+                cand_black_sha256=base_b,
+                cand_white_sha256=cand_w,
+                context="dual-bad",
+            )
+
+        # Direct SQLite trigger enforcement: reject mismatched cand_nnue task result and broken follow-up insert.
+        job_out = self.store.create_sprt_job({
+            "name": "trigger-cand-nnue",
+            "base_ref": COMMIT_A,
+            "cand_ref": COMMIT_A,
+            "mode": "movetime",
+            "openings": str(self.book),
+            "max_pairs": 4,
+            "nnue_sha256": base_sha,
+            "cand_nnue_sha256": cand_sha,
+        })
+        jid = job_out["job_id"]
+        self.assertEqual(job_out.get("cand_nnue_sha256"), cand_sha)
+        bad_res_json = json.dumps({
+            "base_nnue_mode": "nnue",
+            "base_nnue_sha256": base_sha,
+            "cand_nnue_mode": "nnue",
+            "cand_nnue_sha256": base_sha,  # wrong! should be cand_sha
+        })
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=0",
+                (bad_res_json, jid),
+            )
+        # Follow-up trigger: inserting a child job referencing this parent without cand_nnue_sha256 must abort.
+        bad_child_cfg = json.dumps({
+            "parent_job_id": jid,
+            "nnue_sha256": base_sha,
+            "use_nnue": True,
+        })
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "INSERT INTO jobs (job_id, name, kind, status, priority, required_threads, created_at, config_json, summary_json) "
+                "VALUES ('sprt-bad-child', 'bad-child', 'sprt', 'queued', 1, 1, 1.0, ?, '{}')",
+                (bad_child_cfg,),
+            )
+
+    def test_weight_artifact_upload_security_idempotency_and_dynamic_worker_sync(self) -> None:
+        # 1. Server without --weights-dir rejects weight uploads cleanly with 400.
+        w_file = self.tmp_path / "cand_v1.bin.lz4"
+        w_file.write_bytes(b"MOMOKU_TEST_WEIGHT_V1_" * 128)
+        with self.assertRaises(mc.HTTPClientError) as ctx_no_dir:
+            mc.http_upload_weight(self.url, w_file, token=self.token)
+        self.assertEqual(ctx_no_dir.exception.status_code, 400)
+        self.assertIn("--weights-dir", ctx_no_dir.exception.body)
+
+        # 2. Server WITH --weights-dir + separated admin & worker tokens.
+        w_dir = self.tmp_path / "hosted_weights"
+        w_dir.mkdir()
+        admin_tok = "admin-upload-tok"
+        worker_tok = "worker-readonly-tok"
+        store2 = mc.ClusterStore(self.tmp_path / "upload_cluster.db", weights_dirs=[w_dir])
+        srv2 = mc.ClusterHTTPServer(("127.0.0.1", 0), store2, admin_tok, worker_token=worker_tok)
+        port2 = srv2.server_address[1]
+        url2 = f"http://127.0.0.1:{port2}"
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            health = mc.http_json(url2, "/api/health")
+            self.assertIn("cand_nnue", health["capabilities"])
+            self.assertIn("weight_upload", health["capabilities"])
+
+            # Worker token MUST NOT be allowed to upload weights (403 Forbidden).
+            with self.assertRaises(mc.HTTPClientError) as ctx_forbid:
+                mc.http_upload_weight(url2, w_file, token=worker_tok)
+            self.assertEqual(ctx_forbid.exception.status_code, 403)
+
+            # Path traversal / bad extension / SHA mismatch rejected (400).
+            for bad_name, bad_sha in (("../escape.bin.lz4", None), ("bad.txt", None), ("ok.bin.lz4", "0" * 64)):
+                req = urlrequest.Request(
+                    url2 + "/api/artifacts/weights",
+                    data=b"abc",
+                    headers={
+                        "Authorization": f"Bearer {admin_tok}",
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": "3",
+                        "X-Weight-Filename": bad_name,
+                        **({"X-Content-SHA256": bad_sha} if bad_sha else {}),
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urlerror.HTTPError) as ctx_bad:
+                    urlrequest.urlopen(req, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+            # Admin upload succeeds (created), second identical upload is idempotent (already_present=True).
+            up1 = mc.http_upload_weight(url2, w_file, token=admin_tok)
+            self.assertFalse(up1["already_present"])
+            self.assertEqual(up1["filename"], "cand_v1.bin.lz4")
+            sha1 = up1["sha256"]
+            up1_dup = mc.http_upload_weight(url2, w_file, token=admin_tok)
+            self.assertTrue(up1_dup["already_present"])
+            self.assertEqual(up1_dup["sha256"], sha1)
+
+            # Filename collision with DIFFERENT bytes must disambiguate instead of clobbering existing file!
+            w_file_v2_same_name = self.tmp_path / "subdir" / "cand_v1.bin.lz4"
+            w_file_v2_same_name.parent.mkdir()
+            w_file_v2_same_name.write_bytes(b"MOMOKU_TEST_WEIGHT_V2_DIFFERENT_" * 128)
+            up2 = mc.http_upload_weight(url2, w_file_v2_same_name, token=admin_tok)
+            self.assertFalse(up2["already_present"])
+            self.assertNotEqual(up2["sha256"], sha1)
+            self.assertNotEqual(up2["filename"], "cand_v1.bin.lz4")
+            self.assertTrue((w_dir / "cand_v1.bin.lz4").is_file())
+            self.assertEqual(mt.sha256_file(w_dir / "cand_v1.bin.lz4").lower(), sha1)
+
+            # Live worker with MOMOKU_SYNC_WEIGHTS=1 env (no --sync-weights CLI flag) detects new uploads via heartbeat!
+            with patch.dict(os.environ, {"MOMOKU_SYNC_WEIGHTS": "1"}):
+                w_args = mc.build_parser().parse_args([
+                    "worker", "--server", url2, "--token", worker_tok,
+                    "--name", "env-sync-w", "--worker-id", "w-env-sync",
+                    "--work-dir", str(self.tmp_path / "w_env_sync"),
+                    "--nnue", "<internal>", "--max-threads", "1", "--slots", "1",
+                ])
+                w = mc.ClusterWorker(w_args)
+            self.assertTrue(w.sync_weights)
+            self.assertIn("cand_nnue", w.capabilities)
+            self.assertEqual(w._sync_weights_from_coordinator(), 2)
+            self.assertIn(sha1, w.nnue_by_sha)
+            self.assertIn(up2["sha256"], w.nnue_by_sha)
+            w._send_heartbeat()
+            self.assertFalse(w._weights_need_sync)
+
+            # Upload a 3rd weight while worker is alive -> next heartbeat marks _weights_need_sync = True!
+            w_file_v3 = self.tmp_path / "cand_v3.bin.lz4"
+            w_file_v3.write_bytes(b"MOMOKU_TEST_WEIGHT_V3_LIVE_" * 128)
+            up3 = mc.http_upload_weight(url2, w_file_v3, token=admin_tok)
+            w._send_heartbeat()
+            self.assertTrue(w._weights_need_sync)
+            self.assertEqual(w._sync_weights_from_coordinator(), 1)
+            self.assertIn(up3["sha256"], w.nnue_by_sha)
+            self.assertFalse(w._weights_need_sync)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            store2.close()
+
+    def test_cand_nnue_sprt_gating_e2e_tamper_and_auto_ltc_propagation(self) -> None:
+        w_dir = self.tmp_path / "e2e_weights"
+        w_dir.mkdir()
+        store2 = mc.ClusterStore(self.tmp_path / "cand_e2e.db", weights_dirs=[w_dir])
+        srv2 = mc.ClusterHTTPServer(("127.0.0.1", 0), store2, self.token)
+        port2 = srv2.server_address[1]
+        url2 = f"http://127.0.0.1:{port2}"
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            base_w = self.tmp_path / "official.bin.lz4"
+            cand_w = self.tmp_path / "cf_m80_cf20.bin.lz4"
+            base_w.write_bytes(b"OFFICIAL_BASE_WEIGHT_PAYLOAD_" * 200)
+            cand_w.write_bytes(b"CANDIDATE_CF20_WEIGHT_PAYLOAD_" * 200)
+            base_sha = mt.sha256_file(base_w).lower()
+            cand_sha = mt.sha256_file(cand_w).lower()
+
+            # Submit SPRT via CLI with --cand-nnue, --upload-weights, and --auto-ltc!
+            submit_args = mc.build_parser().parse_args([
+                "submit-sprt", "--server", url2, "--token", self.token,
+                "--name", "cf20-vs-official",
+                "--base-ref", COMMIT_A, "--cand-ref", COMMIT_A,
+                "--nnue", str(base_w), "--cand-nnue", str(cand_w), "--upload-weights",
+                "--mode", "movetime", "--movetime", "50",
+                "--openings", str(self.book),
+                "--elo0", "-200", "--elo1", "200", "--alpha", "0.25", "--beta", "0.25",
+                "--min-pairs", "2", "--max-pairs", "6",
+                "--batch-size", "2",
+                "--auto-ltc", "--ltc-openings", str(self.book), "--ltc-max-pairs", "4",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mc.cmd_submit_sprt(submit_args)
+            self.assertEqual(rc, 0)
+            created = json.loads(buf.getvalue())
+            jid = created["job_id"]
+            self.assertEqual(created.get("cand_nnue_sha256"), cand_sha)
+            # Both weights are now hosted on Coordinator!
+            hosted_shas = {x["sha256"] for x in store2.list_weight_artifacts()}
+            self.assertEqual(hosted_shas, {base_sha, cand_sha})
+
+            # Pre-upgrade worker (missing 'cand_nnue' capability) MUST NOT claim even if it has both weights!
+            legacy_claim = store2.claim_tasks(
+                worker_id="w-legacy",
+                max_tasks=2,
+                max_threads=4,
+                worker_platform="Linux/x86_64",
+                has_nnue=True,
+                nnue_sha256=base_sha,
+                nnue_sha256s=[base_sha, cand_sha],
+                local_bin_digests={},
+                worker_capabilities=[c for c in mc.WORKER_CAPABILITIES if c != "cand_nnue"],
+            )
+            self.assertIsNone(legacy_claim["job"])
+            self.assertEqual(legacy_claim["tasks"], [])
+
+            # Capable worker missing cand_sha MUST NOT claim!
+            partial_claim = store2.claim_tasks(
+                worker_id="w-missing-cand",
+                max_tasks=2,
+                max_threads=4,
+                worker_platform="Linux/x86_64",
+                has_nnue=True,
+                nnue_sha256=base_sha,
+                nnue_sha256s=[base_sha],
+                local_bin_digests={},
+                worker_capabilities=list(mc.WORKER_CAPABILITIES),
+            )
+            self.assertIsNone(partial_claim["job"])
+
+            # Capable worker with --sync-weights pulls both weights, passes distinct NNUEFile per side,
+            # completes SPRT -> H1_ACCEPTED -> auto-spawns LTC inheriting BOTH nnue_sha256 & cand_nnue_sha256!
+            dummy_bin = self.tmp_path / "dummy_engine.exe"
+            dummy_bin.write_bytes(b"dummy-engine")
+            dummy_sha = mt.sha256_file(dummy_bin).lower()
+            seen_opts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+            def fake_play_pair(**kwargs: Any) -> dict[str, Any]:
+                seen_opts.append((dict(kwargs["base_opts"]), dict(kwargs["cand_opts"])))
+                op = kwargs["opening"]
+                g = {
+                    "winner": "black",
+                    "end": "five",
+                    "forfeit": None,
+                    "plies": len(op["moves"]) + 5,
+                    "opening_plies": len(op["moves"]),
+                    "moves": list(op["moves"]),
+                    "search": [{"depth": 10, "nodes": 5000, "ms": 20.0}],
+                }
+                is_wd = int(kwargs["pair_idx"]) == 0
+                return {
+                    "pair_idx": kwargs["pair_idx"],
+                    "opening_id": op["id"],
+                    "opening_moves": list(op["moves"]),
+                    "game_cand_black": g,
+                    "game_cand_white": {**g, "winner": "draw" if is_wd else "white"},
+                    "cand_wins": 1 if is_wd else 2,
+                    "draws": 1 if is_wd else 0,
+                    "cand_losses": 0,
+                    "pair_bin": 3 if is_wd else 4,
+                }
+
+            w_args = mc.build_parser().parse_args([
+                "worker", "--server", url2, "--token", self.token,
+                "--name", "cand-nnue-worker", "--worker-id", "w-cand-nnue",
+                "--work-dir", str(self.tmp_path / "w_cand_work"),
+                "--nnue", "<internal>", "--sync-weights",
+                "--max-threads", "1", "--slots", "1", "--poll", "0.02",
+                "--idle-exit-seconds", "0.2",
+            ])
+            worker = mc.ClusterWorker(w_args)
+            worker.engine_mgr.resolve = lambda ref, commit, label, **kw: (dummy_bin, dummy_sha, f"git:{commit}")  # type: ignore[assignment]
+            worker._probe_worker_nps = lambda *a, **kw: 250_000  # type: ignore[assignment]
+
+            # Stop after the parent job finishes (cancel follow-up on first spawn or limit max_loops=3).
+            worker._max_loops = 3
+            with patch.object(mt, "play_opening_pair", side_effect=fake_play_pair):
+                worker.run()
+
+            self.assertGreaterEqual(len(seen_opts), 2)
+            for b_opts, c_opts in seen_opts:
+                self.assertIn("NNUEFile", b_opts)
+                self.assertIn("NNUEFile", c_opts)
+                self.assertNotEqual(b_opts["NNUEFile"], c_opts["NNUEFile"])
+                self.assertEqual(mt.sha256_file(Path(str(b_opts["NNUEFile"]))).lower(), base_sha)
+                self.assertEqual(mt.sha256_file(Path(str(c_opts["NNUEFile"]))).lower(), cand_sha)
+
+            det = store2.get_job_detail(jid)
+            self.assertEqual(det["status"], "H1_ACCEPTED")
+            spawned = det.get("spawned_job_id")
+            self.assertTrue(spawned)
+            child_det = store2.get_job_detail(spawned)
+            self.assertEqual(child_det["config"]["nnue_sha256"], base_sha)
+            self.assertEqual(child_det["config"]["cand_nnue_sha256"], cand_sha)
+
+            # Verify post-play tamper detection on staged_cand_nnue_path!
+            worker._stop_event.clear()
+            def tamper_cand_play(**kwargs: Any) -> dict[str, Any]:
+                Path(str(kwargs["cand_opts"]["NNUEFile"])).write_bytes(b"CORRUPTED_CAND_WEIGHT")
+                return fake_play_pair(**kwargs)
+
+            tamper_task = {
+                "task_idx": 0, "lease_epoch": 1, "pair_idx": 0, "matchup_id": 0,
+                "opening_id": "op0", "opening_moves": ["7,7"],
+            }
+            staged_base = worker.nnue_by_sha[base_sha]
+            staged_cand = self.tmp_path / "tamper_cand.bin.lz4"
+            staged_cand.write_bytes(cand_w.read_bytes())
+            tamper_job = {
+                "job_id": "sprt-tamper-test",
+                "config": {"mode": "movetime", "movetime": 50, "rule": "freestyle"},
+            }
+            with patch.object(mt, "play_opening_pair", side_effect=tamper_cand_play):
+                res_t = worker._play_one_task(
+                    tamper_job, tamper_task,
+                    dummy_bin, dummy_sha, f"git:{COMMIT_A}", "nnue", base_sha,
+                    dummy_bin, dummy_sha, f"git:{COMMIT_A}", "nnue", cand_sha,
+                    {"Threads": 1, "Hash": 32, "NNUEFile": str(staged_base)},
+                    {"Threads": 1, "Hash": 32, "NNUEFile": str(staged_cand)},
+                    None, 1.0, 0, None,
+                    staged_base, None, None, None, None, None, None,
+                    staged_cand, None, None,
+                )
+            self.assertIsNotNone(res_t)
+            self.assertIn("staged candidate NNUE weight mutated", str(res_t.get("fault") or ""))
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            store2.close()
+
+    def test_cand_nnue_dual_renju_batch_and_older_coordinator_failfast(self) -> None:
+        w_dir = self.tmp_path / "renju_weights"
+        w_dir.mkdir()
+        store2 = mc.ClusterStore(self.tmp_path / "renju_cand.db", weights_dirs=[w_dir])
+        srv2 = mc.ClusterHTTPServer(("127.0.0.1", 0), store2, self.token)
+        port2 = srv2.server_address[1]
+        url2 = f"http://127.0.0.1:{port2}"
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            bb = self.tmp_path / "renju_base_b.bin.lz4"
+            bw = self.tmp_path / "renju_base_w.bin.lz4"
+            cb = self.tmp_path / "renju_cand_b.bin.lz4"
+            cw = self.tmp_path / "renju_cand_w.bin.lz4"
+            for p, tag in ((bb, b"BB"), (bw, b"BW"), (cb, b"CB"), (cw, b"CW")):
+                p.write_bytes(tag * 256)
+
+            manifest = {
+                "jobs": [
+                    {
+                        "kind": "sprt",
+                        "name": "renju-dual-cand-nnue",
+                        "rule": "renju",
+                        "base_ref": COMMIT_A,
+                        "cand_ref": COMMIT_A,
+                        "nnue_black": str(bb),
+                        "nnue_white": str(bw),
+                        "cand_nnue_black": str(cb),
+                        "cand_nnue_white": str(cw),
+                        "mode": "movetime",
+                        "openings": str(self.book),
+                        "max_pairs": 2,
+                    }
+                ]
+            }
+            mpath = self.tmp_path / "batch_renju.json"
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+
+            b_args = mc.build_parser().parse_args([
+                "submit-batch", "--server", url2, "--token", self.token,
+                "--manifest", str(mpath), "--upload-weights",
+            ])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mc.cmd_submit_batch(b_args)
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["submitted"], 1)
+            j0 = out["jobs"][0]
+            self.assertEqual(j0["cand_nnue_black_sha256"], mt.sha256_file(cb).lower())
+            self.assertEqual(j0["cand_nnue_white_sha256"], mt.sha256_file(cw).lower())
+            self.assertEqual(len(store2.list_weight_artifacts()), 4)
+
+            # Older coordinator without 'cand_nnue' capability must fail fast before POST /api/jobs!
+            old_health = {
+                "ok": True,
+                "protocol_version": mc.COORDINATOR_PROTOCOL_VERSION,
+                "capabilities": [c for c in mc.COORDINATOR_CAPABILITIES if c != "cand_nnue"],
+            }
+            with patch.object(mc, "http_json", return_value=old_health):
+                old_args = mc.build_parser().parse_args([
+                    "submit-sprt", "--server", url2, "--token", self.token,
+                    "--base-ref", COMMIT_A, "--cand-ref", COMMIT_A,
+                    "--nnue", str(bb), "--cand-nnue", str(cb),
+                    "--mode", "movetime", "--openings", str(self.book), "--max-pairs", "2",
+                ])
+                with self.assertRaises(RuntimeError) as ctx_old:
+                    mc.cmd_submit_sprt(old_args)
+                self.assertIn("cand_nnue", str(ctx_old.exception))
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            store2.close()
 
 
 if __name__ == "__main__":
