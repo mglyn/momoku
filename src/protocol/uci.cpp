@@ -602,6 +602,27 @@ void UciSession::print_eval() const {
 	emit(out.str());
 }
 
+void UciSession::print_eval_raw() const {
+	const bool useNnue = Nnue::supportsRule(engine_.rule());
+	Position pos(boardSize_, !useNnue, engine_.rule());
+	for (Square sq : moves_)
+		pos.make_move(sq);
+
+	std::ostringstream out;
+	out << std::setprecision(9);
+	if (useNnue) {
+		float raw[4]{};
+		float wdl[3] = {0.5f, 0.0f, 0.5f};
+		const int cp = Nnue::evaluateRaw(pos, raw, wdl);
+		out << "info evalraw nnue 1 cp " << cp << " raw " << raw[0] << ' ' << raw[1] << ' ' << raw[2] << " gauge "
+			<< raw[3] << " wdl " << wdl[0] << ' ' << wdl[1] << ' ' << wdl[2];
+	} else {
+		const int cp = pos.side_to_move() == P1 ? pos.st().valueP1 : -pos.st().valueP1;
+		out << "info evalraw nnue 0 cp " << cp;
+	}
+	emit(out.str());
+}
+
 void UciSession::print_policy() const {
 	const bool useNnue = Nnue::supportsRule(engine_.rule());
 	Position pos(boardSize_, !useNnue, engine_.rule());
@@ -675,6 +696,82 @@ void UciSession::print_policy() const {
 	emit(out.str());
 }
 
+void UciSession::print_policy_raw(const std::string& line) const {
+	std::istringstream input(line);
+	std::string cmd, sub;
+	input >> cmd >> sub;
+	Square ttMove = Square::NONE;
+	std::vector<Square> explicitMoves;
+	bool hasExplicitMoves = false;
+
+	std::string tok;
+	while (input >> tok) {
+		if (tok == "tt") {
+			std::string mv;
+			if (!(input >> mv) || !parse_move_token(mv, ttMove, boardSize_)) {
+				emit("info string invalid policy raw tt move");
+				return;
+			}
+		} else if (tok == "moves") {
+			hasExplicitMoves = true;
+			while (input >> tok) {
+				Square sq;
+				if (!parse_move_token(tok, sq, boardSize_)) {
+					emit("info string invalid policy raw move '" + tok + "'");
+					return;
+				}
+				explicitMoves.push_back(sq);
+			}
+			break;
+		} else {
+			emit("info string invalid policy raw argument '" + tok + "'");
+			return;
+		}
+	}
+
+	const bool useNnue = Nnue::supportsRule(engine_.rule());
+	Position pos(boardSize_, !useNnue, engine_.rule());
+	for (Square sq : moves_)
+		pos.make_move(sq);
+
+	std::vector<Square> squares;
+	if (hasExplicitMoves) {
+		squares = std::move(explicitMoves);
+	} else if (useNnue) {
+		squares.reserve(static_cast<size_t>(boardSize_ * boardSize_));
+		for (int y = 0; y < boardSize_; ++y) {
+			for (int x = 0; x < boardSize_; ++x) {
+				Square sq(x, y);
+				if (pos.isLegalMove(sq))
+					squares.push_back(sq);
+			}
+		}
+	} else {
+		Opening::expandBorderCandidates(pos, moves_);
+		squares = genRootMove(pos);
+	}
+
+	std::ostringstream out;
+	out << "info policyraw nnue " << (useNnue ? 1 : 0) << std::setprecision(9);
+	if (squares.empty()) {
+		emit(out.str());
+		return;
+	}
+
+	std::vector<float> logits(squares.size(), 0.0f);
+	if (useNnue) {
+		Nnue::evaluatePolicy(pos, squares.data(), static_cast<int>(squares.size()), logits.data(), ttMove);
+	} else {
+		const Piece stm = pos.side_to_move();
+		for (size_t i = 0; i < squares.size(); ++i)
+			logits[i] = static_cast<float>(pos.policyScore(stm, squares[i])) / 150.0f;
+	}
+
+	for (size_t i = 0; i < squares.size(); ++i)
+		out << ' ' << format_move(squares[i]) << ':' << logits[i];
+	emit(out.str());
+}
+
 bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 	std::string line = rawLine;
 	if (!line.empty() && line.back() == '\r')
@@ -691,8 +788,12 @@ bool UciSession::handle_line(const std::string& rawLine, bool blockingStop) {
 		engine_.search_clear();
 	} else if (line == "eval") {
 		print_eval();
+	} else if (line == "eval raw") {
+		print_eval_raw();
 	} else if (line == "policy") {
 		print_policy();
+	} else if (command_with_arguments(line, "policy raw")) {
+		print_policy_raw(line);
 	} else if (command_with_arguments(line, "bench")) {
 		std::istringstream input(line);
 		std::string cmd;

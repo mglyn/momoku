@@ -63,7 +63,9 @@ class UciSession {
 	void print_uci_options() const;
 	void print_tune_params_json() const;
 	void print_eval() const;
+	void print_eval_raw() const;
 	void print_policy() const;
+	void print_policy_raw(const std::string& line) const;
 
 	Engine engine_;
 	LineEmitter emitLine_;
