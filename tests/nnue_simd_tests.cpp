@@ -361,7 +361,6 @@ void testMulhi16MinMinBoundary() {
 
 std::unique_ptr<nnue::Mix10Weight> makeSyntheticMix10Weight(uint64_t seed, bool extreme, int numBuckets) {
 	auto w = std::make_unique<nnue::Mix10Weight>();
-	std::memset(w.get(), 0, sizeof(nnue::Mix10Weight));
 	w->numBuckets = numBuckets;
 	w->hasPolicyGauge = true;
 	SplitMix64 rng(seed);
@@ -431,7 +430,7 @@ struct Mix10DualState {
 	nnue::ValueSumType valSumAct[nnue::BoardCells + 1];
 	int ver = 0;
 
-	void init(const nnue::Mix10Weight& wRef, const nnue::Mix10Weight& wAct) {
+	void init(const nnue::Mix10TrunkView& tRef, const nnue::Mix10TrunkView& tAct) {
 		ver = 0;
 		innerCnt[0] = nnue::BoardCells;
 		outerCnt[0] = nnue::OuterCells;
@@ -446,8 +445,8 @@ struct Mix10DualState {
 			for (int d = 0; d < 4; ++d)
 				indexTable[i][d] = static_cast<uint32_t>(rng.range(0, 100000));
 
-		ref::mix10AccumInit(wRef, indexTable, mapSumRef, mapConvRef, valSumRef[0]);
-		act::mix10AccumInit(wAct, indexTable, mapSumAct, mapConvAct, valSumAct[0]);
+		ref::mix10AccumInit(tRef, indexTable, mapSumRef, mapConvRef, valSumRef[0]);
+		act::mix10AccumInit(tAct, indexTable, mapSumAct, mapConvAct, valSumAct[0]);
 
 		check(std::memcmp(mapSumRef, mapSumAct, nnue::BoardCells * sizeof(mapSumRef[0])) == 0,
 			  "mix10AccumInit mapSum mismatch");
@@ -457,7 +456,7 @@ struct Mix10DualState {
 			  "mix10AccumInit valueSum mismatch");
 	}
 
-	void move(const nnue::Mix10Weight& wRef, const nnue::Mix10Weight& wAct, int pieceColor, int x, int y) {
+	void move(const nnue::Mix10TrunkView& tRef, const nnue::Mix10TrunkView& tAct, int pieceColor, int x, int y) {
 		const int inBasePrev = ver * nnue::BoardCells;
 		const int outBasePrev = ver * nnue::OuterCells;
 		const int inBase = inBasePrev + nnue::BoardCells;
@@ -508,9 +507,9 @@ struct Mix10DualState {
 			}
 		}
 
-		ref::mix10AccumApplyChanges(wRef, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changes, changeCount,
+		ref::mix10AccumApplyChanges(tRef, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changes, changeCount,
 									mapSumRef, deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
-		act::mix10AccumApplyChanges(wAct, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changes, changeCount,
+		act::mix10AccumApplyChanges(tAct, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changes, changeCount,
 									mapSumAct, deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
 
 		const int newOuterRef =
@@ -578,6 +577,36 @@ struct Mix10DualState {
 			}
 		}
 	}
+
+	void verifyStarEval(const nnue::Mix10StarWeight& wRef, const nnue::Mix10StarWeight& wAct, const char* label) const {
+		const uint16_t* tblRef = verOuterRef + ver * nnue::OuterCells;
+		const uint16_t* tblAct = verOuterAct + ver * nnue::OuterCells;
+		constexpr std::array<int, 10> counts{1, 2, 3, 4, 5, 7, 8, 13, 17, 225};
+		std::array<int, 225> cands;
+		for (int i = 0; i < 225; ++i)
+			cands[i] = (i * 37 + ver * 13) % 225;
+		std::array<float, 225> scRef{}, scAct{};
+
+		alignas(64) int8_t featRef[nnue::ValueDim];
+		alignas(64) int8_t featAct[nnue::ValueDim];
+		alignas(16) int32_t vRef[4]{};
+		alignas(16) int32_t vAct[4]{};
+		ref::mix10StarEvalLargeHead(valSumRef[ver], wRef.buckets[0], featRef, vRef);
+		act::mix10StarEvalLargeHead(valSumAct[ver], wAct.buckets[0], featAct, vAct);
+		for (int k = 0; k < 4; ++k) {
+			check(vRef[k] == vAct[k],
+				  std::string("mix10StarEvalLargeHead mismatch in ") + label + " lane=" + std::to_string(k));
+		}
+		for (int cnt : counts) {
+			ref::mix10StarEvalPolicyHead(featRef, wRef.buckets[0], mapConvRef, tblRef, cands.data(), cnt, scRef.data());
+			act::mix10StarEvalPolicyHead(featAct, wAct.buckets[0], mapConvAct, tblAct, cands.data(), cnt, scAct.data());
+			for (int i = 0; i < cnt; ++i) {
+				check(floatBitsEqual(scRef[i], scAct[i]), std::string("mix10StarEvalPolicyHead mismatch in ") + label +
+															  " count=" + std::to_string(cnt) +
+															  " idx=" + std::to_string(i));
+			}
+		}
+	}
 };
 
 void runMix10Fixture(uint64_t seed, bool extreme, const char* label, int numBuckets) {
@@ -586,8 +615,10 @@ void runMix10Fixture(uint64_t seed, bool extreme, const char* label, int numBuck
 	ref::mix10PreprocessWeights(*wRef);
 	act::mix10PreprocessWeights(*wAct);
 
+	const auto tRef = nnue::mix10TrunkView(*wRef);
+	const auto tAct = nnue::mix10TrunkView(*wAct);
 	auto state = std::make_unique<Mix10DualState>();
-	state->init(*wRef, *wAct);
+	state->init(tRef, tAct);
 	state->verifyEval(*wRef, *wAct, label);
 
 	constexpr std::array<std::pair<int, int>, 24> moves{{
@@ -595,7 +626,7 @@ void runMix10Fixture(uint64_t seed, bool extreme, const char* label, int numBuck
 		{8, 6}, {5, 5}, {9, 9},	  {4, 5},  {10, 10}, {1, 1}, {13, 13}, {2, 12}, {12, 2}, {3, 7}, {11, 7}, {7, 3},
 	}};
 	for (size_t i = 0; i < moves.size(); ++i) {
-		state->move(*wRef, *wAct, static_cast<int>(i & 1), moves[i].first, moves[i].second);
+		state->move(tRef, tAct, static_cast<int>(i & 1), moves[i].first, moves[i].second);
 		if (i == 0 || i == 4 || i == 11 || i == moves.size() - 1)
 			state->verifyEval(*wRef, *wAct, label);
 	}
@@ -603,7 +634,6 @@ void runMix10Fixture(uint64_t seed, bool extreme, const char* label, int numBuck
 
 void testMix10ZeroAndImpulseEdges() {
 	auto wRef = std::make_unique<nnue::Mix10Weight>();
-	std::memset(wRef.get(), 0, sizeof(nnue::Mix10Weight));
 	wRef->numBuckets = 1;
 	wRef->hasPolicyGauge = true;
 	auto& b = wRef->buckets[0];
@@ -630,14 +660,15 @@ void testMix10ZeroAndImpulseEdges() {
 	ref::mix10PreprocessWeights(*wRef);
 	act::mix10PreprocessWeights(*wAct);
 
+	const auto tRef = nnue::mix10TrunkView(*wRef);
+	const auto tAct = nnue::mix10TrunkView(*wAct);
 	auto state = std::make_unique<Mix10DualState>();
-	state->init(*wRef, *wAct);
+	state->init(tRef, tAct);
 	state->verifyEval(*wRef, *wAct, "mix10 zero/impulse boundary");
 }
 
 void testMix10Mulhi16MinMinBoundary() {
 	auto wRef = std::make_unique<nnue::Mix10Weight>();
-	std::memset(wRef.get(), 0, sizeof(nnue::Mix10Weight));
 	wRef->numBuckets = 1;
 	wRef->hasPolicyGauge = false;
 
@@ -656,11 +687,108 @@ void testMix10Mulhi16MinMinBoundary() {
 	ref::mix10PreprocessWeights(*wRef);
 	act::mix10PreprocessWeights(*wAct);
 
+	const auto tRef = nnue::mix10TrunkView(*wRef);
+	const auto tAct = nnue::mix10TrunkView(*wAct);
 	auto state = std::make_unique<Mix10DualState>();
-	state->init(*wRef, *wAct);
-	state->move(*wRef, *wAct, 0, 7, 7);
-	state->move(*wRef, *wAct, 1, 7, 8);
+	state->init(tRef, tAct);
+	state->move(tRef, tAct, 0, 7, 7);
+	state->move(tRef, tAct, 1, 7, 8);
 	state->verifyEval(*wRef, *wAct, "mix10 mulhi16 INT16_MIN boundary");
+}
+
+std::unique_ptr<nnue::Mix10StarWeight> makeSyntheticMix10StarWeight(uint64_t seed, bool extreme) {
+	auto w = std::make_unique<nnue::Mix10StarWeight>();
+	std::memset(w.get(), 0, sizeof(nnue::Mix10StarWeight));
+	SplitMix64 rng(seed);
+
+	constexpr int PaletteRows = 512;
+	std::array<std::array<int16_t, nnue::FeatureDim>, PaletteRows> palette[2];
+	for (int m = 0; m < 2; ++m) {
+		for (int r = 0; r < PaletteRows; ++r) {
+			for (int c = 0; c < nnue::FeatureDim; ++c)
+				palette[m][r][c] = static_cast<int16_t>(extreme ? rng.range(-512, 511) : rng.range(-256, 255));
+		}
+		for (int s = 0; s < nnue::ShapeNum; ++s) {
+			const int pr = static_cast<int>((static_cast<uint32_t>(s) * 2654435761u) & (PaletteRows - 1));
+			std::memcpy(w->mapping[m][s], palette[m][pr].data(), sizeof(w->mapping[m][s]));
+		}
+	}
+
+	for (int k = 0; k < 9; ++k)
+		for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+			w->feature_dwconv_weight[k][c] = static_cast<int16_t>(rng.range(-16384, 16384));
+	for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+		w->feature_dwconv_bias[c] = static_cast<int16_t>(rng.range(-2048, 2048));
+
+	auto& b = w->buckets[0];
+	fillFC(b.policy_pwconv_weight_0, rng, extreme);
+	fillFC(b.policy_pwconv_weight_1, rng, extreme);
+	fillFC(b.policy_pwconv_weight_2, rng, extreme);
+	fillStar(b.value_corner, rng, extreme);
+	fillStar(b.value_edge, rng, extreme);
+	fillStar(b.value_center, rng, extreme);
+	fillStar(b.value_quad, rng, extreme);
+	fillFC(b.value_l1, rng, extreme);
+	fillFC(b.value_l2, rng, extreme);
+	fillFC(b.value_l3, rng, extreme);
+	for (int i = 0; i < nnue::Mix10PolicyLOutDim; ++i)
+		b.policy_output_weight[i] = static_cast<float>(rng.range(-500, 500)) * 0.001f;
+	b.policy_output_bias = static_cast<float>(rng.range(-200, 200)) * 0.01f;
+	return w;
+}
+
+void runMix10StarFixture(uint64_t seed, bool extreme, const char* label) {
+	auto wRef = makeSyntheticMix10StarWeight(seed, extreme);
+	auto wAct = std::make_unique<nnue::Mix10StarWeight>(*wRef);
+	ref::mix10StarPreprocessWeights(*wRef);
+	act::mix10StarPreprocessWeights(*wAct);
+
+	const auto tRef = nnue::mix10TrunkView(*wRef);
+	const auto tAct = nnue::mix10TrunkView(*wAct);
+	auto state = std::make_unique<Mix10DualState>();
+	state->init(tRef, tAct);
+	state->verifyStarEval(*wRef, *wAct, label);
+
+	constexpr std::array<std::pair<int, int>, 24> moves{{
+		{7, 7}, {0, 0}, {14, 14}, {0, 14}, {14, 0},	 {7, 0}, {0, 7},   {14, 7}, {7, 14}, {6, 6}, {8, 8},  {6, 8},
+		{8, 6}, {5, 5}, {9, 9},	  {4, 5},  {10, 10}, {1, 1}, {13, 13}, {2, 12}, {12, 2}, {3, 7}, {11, 7}, {7, 3},
+	}};
+	for (size_t i = 0; i < moves.size(); ++i) {
+		state->move(tRef, tAct, static_cast<int>(i & 1), moves[i].first, moves[i].second);
+		if (i == 0 || i == 4 || i == 11 || i == moves.size() - 1)
+			state->verifyStarEval(*wRef, *wAct, label);
+	}
+}
+
+void testMix10StarZeroAndImpulseEdges() {
+	auto wRef = std::make_unique<nnue::Mix10StarWeight>();
+	std::memset(wRef.get(), 0, sizeof(nnue::Mix10StarWeight));
+	auto& b = wRef->buckets[0];
+
+	for (int o = 0; o < nnue::ValueDim; ++o) {
+		b.value_corner.value_corner_down.weight[o * nnue::ValueDim + (o % nnue::ValueDim)] = (o & 1) ? -1 : 1;
+		b.value_corner.value_corner_down.bias[o] = (o & 1) ? INT32_MAX : INT32_MIN;
+	}
+	b.value_l3.weight[4] = 1;
+	b.value_l3.bias[0] = 1234;
+	b.value_l3.bias[1] = -5678;
+	b.value_l3.bias[2] = 9012;
+	b.policy_pwconv_weight_1.bias[0] = 17;
+	b.policy_pwconv_weight_1.bias[nnue::Mix10PolicyLMidDim * nnue::Mix10PolicyLInDim + 0] = 16384;
+	b.policy_pwconv_weight_2.bias[0] = 23;
+	b.policy_pwconv_weight_2.bias[nnue::Mix10PolicyLOutDim * nnue::Mix10PolicyLMidDim + 0] = 5;
+	b.policy_output_weight[0] = 0.25f;
+	b.policy_output_bias = -0.125f;
+
+	auto wAct = std::make_unique<nnue::Mix10StarWeight>(*wRef);
+	ref::mix10StarPreprocessWeights(*wRef);
+	act::mix10StarPreprocessWeights(*wAct);
+
+	const auto tRef = nnue::mix10TrunkView(*wRef);
+	const auto tAct = nnue::mix10TrunkView(*wAct);
+	auto state = std::make_unique<Mix10DualState>();
+	state->init(tRef, tAct);
+	state->verifyStarEval(*wRef, *wAct, "mix10star zero/impulse boundary");
 }
 
 } // namespace
@@ -677,8 +805,11 @@ int main() {
 		testMix10Mulhi16MinMinBoundary();
 		runMix10Fixture(0x2468ACE013579BDFULL, false, "mix10-realistic-random", 8);
 		runMix10Fixture(0xFDB975310ECA8642ULL, true, "mix10-extreme-signed-saturation", 8);
+		testMix10StarZeroAndImpulseEdges();
+		runMix10StarFixture(0x3141592653589793ULL, false, "mix10star-realistic-random");
+		runMix10StarFixture(0x2718281828459045ULL, true, "mix10star-extreme-signed-saturation");
 		std::cout << "NNUE backend [" << name
-				  << "] matches scalar oracle bit-for-bit across all Mix9SVQ and Mix10 operators\n";
+				  << "] matches scalar oracle bit-for-bit across all Mix9SVQ, Mix10, and Mix10Star operators\n";
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';

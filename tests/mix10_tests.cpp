@@ -69,9 +69,14 @@ template <int OutSize, int InSize> void fillFC(nnue::FCWeight<OutSize, InSize>& 
 		fc.bias[o] = rng.range(-4096, 4096);
 }
 
+template <int OutSize, int InSize> void fillStar(nnue::StarBlockWeight<OutSize, InSize>& sb, SplitMix64& rng) {
+	fillFC(sb.value_corner_up1, rng);
+	fillFC(sb.value_corner_up2, rng);
+	fillFC(sb.value_corner_down, rng);
+}
+
 std::unique_ptr<nnue::Mix10Weight> buildWeight(uint64_t seed, int numBuckets, bool hasGauge) {
 	auto w = std::make_unique<nnue::Mix10Weight>();
-	std::memset(w.get(), 0, sizeof(nnue::Mix10Weight));
 	w->numBuckets = numBuckets;
 	w->hasPolicyGauge = hasGauge;
 	SplitMix64 rng(seed);
@@ -573,6 +578,318 @@ void testPackUnpackAndHeaderDispatch(const std::filesystem::path& tmpDir) {
 	Nnue::unload();
 }
 
+std::unique_ptr<nnue::Mix10StarWeight> buildStarWeight(uint64_t seed) {
+	auto w = std::make_unique<nnue::Mix10StarWeight>();
+	std::memset(w.get(), 0, sizeof(nnue::Mix10StarWeight));
+	SplitMix64 rng(seed);
+
+	constexpr int PaletteRows = 256;
+	std::array<std::array<int16_t, nnue::FeatureDim>, PaletteRows> palette[2];
+	for (int m = 0; m < 2; ++m) {
+		for (int r = 0; r < PaletteRows; ++r) {
+			for (int c = 0; c < nnue::FeatureDim; ++c)
+				palette[m][r][c] = static_cast<int16_t>(rng.range(-128, 127));
+		}
+		for (int s = 0; s < nnue::ShapeNum; ++s) {
+			const int pr = static_cast<int>((static_cast<uint32_t>(s) * 2654435761u) & (PaletteRows - 1));
+			std::memcpy(w->mapping[m][s], palette[m][pr].data(), sizeof(w->mapping[m][s]));
+		}
+	}
+
+	constexpr int16_t BoundaryVals[8] = {-512, -511, -1, 0, 1, 255, 510, 511};
+	for (int c = 0; c < nnue::FeatureDim; ++c) {
+		w->mapping[0][0][c] = BoundaryVals[c & 7];
+		w->mapping[0][nnue::ShapeNum - 1][c] = BoundaryVals[(c + 3) & 7];
+		w->mapping[1][0][c] = BoundaryVals[(c + 5) & 7];
+		w->mapping[1][nnue::ShapeNum - 1][c] = BoundaryVals[(c + 7) & 7];
+	}
+
+	for (int k = 0; k < 9; ++k)
+		for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+			w->feature_dwconv_weight[k][c] = static_cast<int16_t>(rng.range(-4096, 4096));
+	for (int c = 0; c < nnue::FeatDWConvDim; ++c)
+		w->feature_dwconv_bias[c] = static_cast<int16_t>(rng.range(-512, 512));
+
+	auto& b = w->buckets[0];
+	fillFC(b.policy_pwconv_weight_0, rng);
+	fillFC(b.policy_pwconv_weight_1, rng);
+	fillFC(b.policy_pwconv_weight_2, rng);
+	fillStar(b.value_corner, rng);
+	fillStar(b.value_edge, rng);
+	fillStar(b.value_center, rng);
+	fillStar(b.value_quad, rng);
+	fillFC(b.value_l1, rng);
+	fillFC(b.value_l2, rng);
+	fillFC(b.value_l3, rng);
+	std::memset(b.value_l3.weight + 3 * nnue::ValueDim, 0, nnue::ValueDim);
+	b.value_l3.bias[3] = 0;
+	for (int i = 0; i < nnue::Mix10PolicyLOutDim; ++i)
+		b.policy_output_weight[i] = static_cast<float>(rng.range(-400, 400)) * 1e-4f;
+	b.policy_output_bias = static_cast<float>(rng.range(-100, 100)) * 1e-2f;
+	return w;
+}
+
+void writeMix10StarLz4(const std::filesystem::path& path, const nnue::Mix10StarWeight& w,
+					   uint32_t archHash = nnue::Mix10StarB1ArchHash, uint32_t ruleMask = 1u,
+					   uint32_t boardSizeMask = (1u << 14), const std::string& description = "synthetic-mix10star",
+					   bool appendExtraByte = false) {
+	constexpr size_t BytesPerRow = nnue::FeatureDim / 4 * 5;
+	constexpr size_t PackedMappingBytes = 2u * nnue::ShapeNum * BytesPerRow;
+	constexpr size_t BucketBytes = sizeof(nnue::Mix10StarWeight::HeadBucket);
+	const size_t totalBytes = 20u + description.size() + PackedMappingBytes + sizeof(w.feature_dwconv_weight) +
+							  sizeof(w.feature_dwconv_bias) + BucketBytes + (appendExtraByte ? 1u : 0u);
+	check(PackedMappingBytes + sizeof(w.feature_dwconv_weight) + sizeof(w.feature_dwconv_bias) + BucketBytes ==
+			  70972448u,
+		  "Mix10Star payload size constant mismatch");
+
+	std::vector<unsigned char> raw;
+	raw.reserve(totalBytes);
+	auto appendRaw = [&](const void* ptr, size_t n) {
+		const auto* p = static_cast<const unsigned char*>(ptr);
+		raw.insert(raw.end(), p, p + n);
+	};
+
+	const std::array<uint32_t, 5> header{0xacd8cc6au, archHash, ruleMask, boardSizeMask,
+										 static_cast<uint32_t>(description.size())};
+	appendRaw(header.data(), sizeof(header));
+	appendRaw(description.data(), description.size());
+
+	std::array<unsigned char, BytesPerRow> packedRow{};
+	for (int m = 0; m < 2; ++m) {
+		for (int s = 0; s < nnue::ShapeNum; ++s) {
+			const int16_t* row = w.mapping[m][s];
+			unsigned char* dst = packedRow.data();
+			for (int i = 0; i < nnue::FeatureDim; i += 4, dst += 5) {
+				const uint64_t b0 = static_cast<uint64_t>(row[i + 0]) & 0x3ffULL;
+				const uint64_t b1 = static_cast<uint64_t>(row[i + 1]) & 0x3ffULL;
+				const uint64_t b2 = static_cast<uint64_t>(row[i + 2]) & 0x3ffULL;
+				const uint64_t b3 = static_cast<uint64_t>(row[i + 3]) & 0x3ffULL;
+				const uint64_t bits = b0 | (b1 << 10) | (b2 << 20) | (b3 << 30);
+				dst[0] = static_cast<unsigned char>((bits >> 0) & 0xffu);
+				dst[1] = static_cast<unsigned char>((bits >> 8) & 0xffu);
+				dst[2] = static_cast<unsigned char>((bits >> 16) & 0xffu);
+				dst[3] = static_cast<unsigned char>((bits >> 24) & 0xffu);
+				dst[4] = static_cast<unsigned char>((bits >> 32) & 0xffu);
+			}
+			appendRaw(packedRow.data(), packedRow.size());
+		}
+	}
+
+	appendRaw(&w.feature_dwconv_weight, sizeof(w.feature_dwconv_weight));
+	appendRaw(&w.feature_dwconv_bias, sizeof(w.feature_dwconv_bias));
+	appendRaw(w.buckets, BucketBytes);
+	if (appendExtraByte) {
+		const unsigned char junk = 0x42;
+		appendRaw(&junk, 1);
+	}
+
+	const size_t bound = LZ4F_compressFrameBound(raw.size(), nullptr);
+	std::vector<char> compressed(bound);
+	const size_t compSize = LZ4F_compressFrame(compressed.data(), compressed.size(), raw.data(), raw.size(), nullptr);
+	check(!LZ4F_isError(compSize), std::string("LZ4F_compressFrame failed: ") + LZ4F_getErrorName(compSize));
+
+	std::ofstream out(path, std::ios::binary);
+	check(static_cast<bool>(out), "Cannot open temp Mix10Star file for writing");
+	out.write(compressed.data(), static_cast<std::streamsize>(compSize));
+	check(static_cast<bool>(out), "Failed writing temp Mix10Star file");
+}
+
+void testMix10StarEndToEnd(const std::filesystem::path& tmpDir) {
+	auto wStar = buildStarWeight(0x57A81001ULL);
+	const auto pStar = tmpDir / "mix10star_b1.bin.lz4";
+	const auto pStarBad = tmpDir / "mix10star_b1_trailing.bin.lz4";
+	writeMix10StarLz4(pStar, *wStar);
+	writeMix10StarLz4(pStarBad, *wStar, nnue::Mix10StarB1ArchHash, 1u, (1u << 14), "bad", true);
+
+	// 1. Header dispatch.
+	{
+		const auto hdr = nnue::inspectNetworkHeader(pStar.string().c_str());
+		check(hdr.arch == nnue::ArchKind::Mix10Star, "Mix10Star inspectNetworkHeader arch mismatch");
+		check(hdr.archHash == nnue::Mix10StarB1ArchHash, "Mix10Star inspectNetworkHeader hash mismatch");
+		check(hdr.numHeadBuckets == 1, "Mix10Star numHeadBuckets must be 1");
+		check(!hdr.hasPolicyGauge, "Mix10Star v1 hasPolicyGauge must be false");
+	}
+
+	// 2. Exact 10-bit mapping unpack check.
+	{
+		const auto loaded = nnue::loadNetwork(pStar.string().c_str(), 1u, false);
+		check(loaded.arch == nnue::ArchKind::Mix10Star && loaded.mix10StarWeight != nullptr,
+			  "loadNetwork Mix10Star failed");
+		check(std::memcmp(loaded.mix10StarWeight->mapping, wStar->mapping, sizeof(wStar->mapping)) == 0,
+			  "Mix10Star 10-bit mapping unpack mismatch");
+	}
+
+	// 3. Reject trailing byte and incompatible rule.
+	{
+		std::string err;
+		check(!Nnue::load(pStarBad.string(), err, Rule::Freestyle),
+			  "Mix10Star loader must reject trailing bytes in LZ4 stream");
+		check(!Nnue::load(pStar.string(), err, Rule::Standard) &&
+				  err.find("Mix10Star weights do not support rule 'standard'") != std::string::npos,
+			  "Mix10Star loader must reject incompatible rule: " + err);
+	}
+
+	// 4. Incremental move/undo across ply 0..125 vs fresh async replay + HeadCache order & ttMove ignore.
+	{
+		std::string err;
+		check(Nnue::load(pStar.string(), err, Rule::Freestyle), err);
+
+		std::vector<Square> seq;
+		seq.reserve(125);
+		for (int i = 0; i < 125; ++i) {
+			const int idx = (i * 41 + 112) % 225;
+			seq.emplace_back(idx % RULE_BOARD_SIZE, idx / RULE_BOARD_SIZE);
+		}
+
+		constexpr std::array<int, 15> visitOrder{0, 1, 7, 15, 34, 61, 95, 125, 80, 47, 15, 0, 111, 25, 4};
+		const std::array<Square, 6> probeCands{Square(0, 0),  Square(7, 7),	 Square(14, 14),
+											   Square(3, 11), Square(11, 3), Square(6, 8)};
+
+		for (size_t step = 0; step < visitOrder.size(); ++step) {
+			const int ply = visitOrder[step];
+			Position pos(RULE_BOARD_SIZE);
+			for (int i = 0; i < ply; ++i)
+				pos.make_move(seq[static_cast<size_t>(i)]);
+
+			float incRaw[4]{}, incWdl[3]{};
+			std::array<float, 6> incPol{}, incPolTt{};
+			int incCp = 0;
+			if (step & 1) {
+				check(Nnue::evaluatePolicy(pos, probeCands.data(), static_cast<int>(probeCands.size()), incPol.data()),
+					  "Mix10Star inc policy failed");
+				incCp = Nnue::evaluateRaw(pos, incRaw, incWdl);
+			} else {
+				incCp = Nnue::evaluateRaw(pos, incRaw, incWdl);
+				check(Nnue::evaluatePolicy(pos, probeCands.data(), static_cast<int>(probeCands.size()), incPol.data()),
+					  "Mix10Star inc policy failed");
+			}
+			check(incRaw[3] == 0.0f, "Mix10Star gauge logit must be 0");
+			check(Nnue::evaluatePolicy(pos, probeCands.data(), static_cast<int>(probeCands.size()), incPolTt.data(),
+									   Square(1, 2)),
+				  "Mix10Star policy with ttMove failed");
+			for (size_t k = 0; k < probeCands.size(); ++k)
+				check(floatBitsEqual(incPol[k], incPolTt[k]), "Mix10Star must ignore ttMove");
+
+			auto fresh =
+				std::async(std::launch::async, [&]() {
+					float r[4]{}, w[3]{};
+					std::array<float, 6> p{};
+					const int cp = Nnue::evaluateRaw(pos, r, w);
+					check(Nnue::evaluatePolicy(pos, probeCands.data(), static_cast<int>(probeCands.size()), p.data()),
+						  "Mix10Star fresh policy failed");
+					return std::make_tuple(cp, std::array<float, 4>{r[0], r[1], r[2], r[3]},
+										   std::array<float, 3>{w[0], w[1], w[2]}, p);
+				}).get();
+
+			check(incCp == std::get<0>(fresh), "Mix10Star incremental cp mismatch at ply " + std::to_string(ply));
+			for (int k = 0; k < 4; ++k)
+				check(floatBitsEqual(incRaw[k], std::get<1>(fresh)[static_cast<size_t>(k)]),
+					  "Mix10Star incremental raw logit mismatch at ply " + std::to_string(ply));
+			for (int k = 0; k < 3; ++k)
+				check(floatBitsEqual(incWdl[k], std::get<2>(fresh)[static_cast<size_t>(k)]),
+					  "Mix10Star incremental WDL mismatch at ply " + std::to_string(ply));
+			for (size_t k = 0; k < probeCands.size(); ++k)
+				check(floatBitsEqual(incPol[k], std::get<3>(fresh)[k]),
+					  "Mix10Star incremental policy mismatch at ply " + std::to_string(ply));
+		}
+	}
+
+	// 5. HugePages toggle after deleting weight file on disk + ScopedState restoration.
+	{
+		const auto pCopy = tmpDir / "mix10star_ephemeral.bin.lz4";
+		std::filesystem::copy_file(pStar, pCopy, std::filesystem::copy_options::overwrite_existing);
+		std::string err;
+		check(Nnue::load(pCopy.string(), err, Rule::Freestyle), err);
+		Position pos(RULE_BOARD_SIZE);
+		pos.make_move(Square(7, 7));
+		pos.make_move(Square(8, 8));
+		const int baseCp = Nnue::evaluate(pos);
+		std::filesystem::remove(pCopy);
+		for (auto mode : {Nnue::HugePageMode::Off, Nnue::HugePageMode::On, Nnue::HugePageMode::Auto}) {
+			Nnue::setHugePages(mode);
+			check(Nnue::evaluate(pos) == baseCp, "Mix10Star hugepages toggle altered eval");
+		}
+		{
+			const Nnue::ScopedState guard;
+			Nnue::unload();
+			check(!Nnue::enabled(), "Mix10Star unload inside ScopedState failed");
+		}
+		check(Nnue::enabled() && Nnue::evaluate(pos) == baseCp, "ScopedState failed to restore Mix10Star weight");
+	}
+
+	// 6. UCI eval/policy + depth-3 search smoke on Mix10Star-B1.
+	{
+		std::mutex linesMutex;
+		std::vector<std::string> lines;
+		UciSession session([&](const std::string& ln) {
+			std::lock_guard<std::mutex> lock(linesMutex);
+			lines.push_back(ln);
+		});
+		check(session.handle_line("setoption name NNUEFile value " + pStar.string()), "Mix10Star setoption failed");
+		check(session.handle_line("position startpos moves 7,7 8,8 6,7 7,8"), "Mix10Star position failed");
+
+		lines.clear();
+		session.handle_line("eval");
+		check(lines.size() == 1 && lines[0].rfind("info eval cp ", 0) == 0 &&
+				  lines[0].find(" nnue 1") != std::string::npos,
+			  "UCI eval failed on Mix10Star");
+
+		lines.clear();
+		session.handle_line("eval raw");
+		check(lines.size() == 1 && lines[0].rfind("info evalraw nnue 1 cp ", 0) == 0 &&
+				  lines[0].find(" gauge 0 ") != std::string::npos,
+			  "UCI eval raw failed on Mix10Star: " + (lines.empty() ? "<empty>" : lines[0]));
+
+		lines.clear();
+		session.handle_line("position startpos");
+		session.handle_line("policy raw");
+		check(lines.size() == 1 && lines[0].rfind("info policyraw nnue 1 ", 0) == 0,
+			  "UCI ply-0 policy raw failed on Mix10Star");
+		{
+			std::istringstream iss(lines[0]);
+			std::string tok;
+			iss >> tok >> tok >> tok >> tok;
+			int nTok = 0;
+			while (iss >> tok)
+				++nTok;
+			check(nTok == 225, "Mix10Star ply-0 policy raw must return 225 squares");
+		}
+
+		lines.clear();
+		session.handle_line("position startpos moves 7,7 8,8 6,7");
+		session.handle_line("go depth 3");
+		session.handle_line("ucinewgame");
+		bool sawBestmove = false;
+		{
+			std::lock_guard<std::mutex> lock(linesMutex);
+			for (const auto& ln : lines) {
+				if (ln.rfind("bestmove ", 0) == 0 && ln != "bestmove none")
+					sawBestmove = true;
+			}
+		}
+		check(sawBestmove, "Mix10Star depth-3 search did not produce a valid bestmove");
+		session.handle_line("quit");
+	}
+
+	// 7. Mixed-arch dual-side loadPair (P1 = Mix10-B1, P2 = Mix10Star-B1).
+	{
+		const auto pB1 = tmpDir / "mix10_b1.bin.lz4";
+		if (std::filesystem::exists(pB1)) {
+			std::string err;
+			check(Nnue::loadPair(pB1.string(), pStar.string(), err, Rule::Freestyle), err);
+			check(Nnue::isDualWeight(), "Mixed Mix10/Mix10Star pair must report isDualWeight");
+			Position pos(RULE_BOARD_SIZE);
+			const int cpP1 = Nnue::evaluate(pos);
+			pos.make_move(Square(7, 7));
+			const int cpP2 = Nnue::evaluate(pos);
+			check(cpP1 > -VALUE_MATE_IN_MAX_PLY && cpP1 < VALUE_MATE_IN_MAX_PLY, "Mixed P1 eval out of bounds");
+			check(cpP2 > -VALUE_MATE_IN_MAX_PLY && cpP2 < VALUE_MATE_IN_MAX_PLY, "Mixed P2 eval out of bounds");
+		}
+	}
+
+	Nnue::unload();
+}
+
 } // namespace
 
 int main() {
@@ -583,8 +900,10 @@ int main() {
 	try {
 		testBucketCutoffs();
 		testPackUnpackAndHeaderDispatch(tmpDir);
+		testMix10StarEndToEnd(tmpDir);
 		std::filesystem::remove_all(tmpDir, ec);
-		std::cout << "Mix10 B1/B1G/B8/B8G loader, accumulator, gauge, ttMove invariance, and UCI tests passed\n";
+		std::cout << "Mix10 (B1/B1G/B8/B8G) and Mix10Star-B1 loader, accumulator, gauge, ttMove invariance, and UCI "
+					 "tests passed\n";
 		return 0;
 	} catch (const std::exception& error) {
 		std::filesystem::remove_all(tmpDir, ec);
