@@ -183,6 +183,7 @@ static_assert(sizeof(Weight::HeadBucket) % 64 == 0);
 enum class ArchKind : uint8_t {
 	Mix9sVQ,
 	Mix10,
+	Mix10Star,
 };
 
 constexpr uint32_t Mix10ArchHashBase = 0xb53b0258u;
@@ -196,6 +197,10 @@ static_assert(Mix10B1ArchHash == 0xb5330650u);
 static_assert(Mix10B1GArchHash == 0x35330650u);
 static_assert(Mix10B8ArchHash == 0xb2330650u);
 static_assert(Mix10B8GArchHash == 0x32330650u);
+
+constexpr uint32_t Mix10StarArchHashBase = 0xb63b0258u;
+constexpr uint32_t Mix10StarB1ArchHash = Mix10StarArchHashBase ^ Mix10DimBits;
+static_assert(Mix10StarB1ArchHash == 0xb6330650u);
 
 constexpr int Mix10PolicySInDim = 16;
 constexpr int Mix10PolicySOutDim = 16;
@@ -272,6 +277,90 @@ static_assert(offsetof(Mix10Weight::HeadBucket, policy_large_output_weight) % 64
 static_assert(sizeof(Mix10Weight::HeadBucket) == 142336);
 static_assert(sizeof(Mix10Weight::HeadBucket) % 64 == 0);
 
+struct alignas(64) Mix10StarWeight {
+	// 1  mapping layer (10-bit signed packed on disk, unpacked int16 in RAM)
+	int16_t mapping[2][ShapeNum][FeatureDim];
+
+	// 2  Depthwise conv
+	int16_t feature_dwconv_weight[9][FeatDWConvDim];
+	int16_t feature_dwconv_bias[FeatDWConvDim];
+
+	struct HeadBucket {
+		// 3  Large Policy dynamic pointwise conv (exact Mix10)
+		FCWeight<ValueDim, ValueDim> policy_pwconv_weight_0;
+		FCWeight<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim> policy_pwconv_weight_1;
+		FCWeight<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim> policy_pwconv_weight_2;
+
+		// 4  Value Group MLP (exact Mix9s 4 x StarBlock)
+		StarBlockWeight<ValueDim, FeatureDim> value_corner;
+		StarBlockWeight<ValueDim, FeatureDim> value_edge;
+		StarBlockWeight<ValueDim, FeatureDim> value_center;
+		StarBlockWeight<ValueDim, ValueDim> value_quad;
+
+		// 5  Value Head MLP (exact Mix9s l1/l2/l3; l2 output = shared largeFeature[64])
+		FCWeight<ValueDim, FeatureDim + ValueDim * 4> value_l1;
+		FCWeight<ValueDim, ValueDim> value_l2;
+		FCWeight<4, ValueDim> value_l3;
+
+		// 6  Policy output linear (exact Mix10)
+		char __padding_to_64bytes_0[48];
+		float policy_output_weight[Mix10PolicyLOutDim];
+		float policy_output_bias;
+		char __padding_to_64bytes_1[60];
+	} buckets[1];
+};
+
+static_assert(offsetof(Mix10StarWeight, feature_dwconv_weight) % 64 == 0);
+static_assert(offsetof(Mix10StarWeight, buckets) % 64 == 0);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, policy_pwconv_weight_0) == 0);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, policy_pwconv_weight_1) == 4352);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, policy_pwconv_weight_2) == 40256);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_corner) == 58752);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_edge) == 80512);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_center) == 102272);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_quad) == 124032);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_l1) == 145792);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_l2) == 166528);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, value_l3) == 170880);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, policy_output_weight) == 171200);
+static_assert(offsetof(Mix10StarWeight::HeadBucket, policy_output_bias) == 171264);
+static_assert(sizeof(Mix10StarWeight::HeadBucket) == 171328);
+static_assert(sizeof(Mix10StarWeight::HeadBucket) % 64 == 0);
+
+// Non-owning view over the shared Mix10/Mix10Star mapping + DWConv trunk.
+struct Mix10TrunkView {
+	const int16_t (*mapping)[ShapeNum][FeatureDim];
+	const int16_t (*feature_dwconv_weight)[FeatDWConvDim];
+	const int16_t* feature_dwconv_bias;
+};
+
+inline Mix10TrunkView mix10TrunkView(const Mix10Weight& w) noexcept {
+	return {w.mapping, w.feature_dwconv_weight, w.feature_dwconv_bias};
+}
+
+inline Mix10TrunkView mix10TrunkView(const Mix10StarWeight& w) noexcept {
+	return {w.mapping, w.feature_dwconv_weight, w.feature_dwconv_bias};
+}
+
+// Non-owning view over the shared Mix10/Mix10Star 2-layer dynamic policy head.
+struct Mix10PolicyHeadView {
+	const FCWeight<ValueDim, ValueDim>& pw0;
+	const FCWeight<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim>& pw1;
+	const FCWeight<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim>& pw2;
+	const float* outputWeight;
+	float outputBias;
+};
+
+inline Mix10PolicyHeadView mix10PolicyHeadView(const Mix10Weight::HeadBucket& b) noexcept {
+	return {b.policy_large_pwconv_weight_0, b.policy_large_pwconv_weight_1, b.policy_large_pwconv_weight_2,
+			b.policy_large_output_weight, b.policy_large_output_bias};
+}
+
+inline Mix10PolicyHeadView mix10PolicyHeadView(const Mix10StarWeight::HeadBucket& b) noexcept {
+	return {b.policy_pwconv_weight_0, b.policy_pwconv_weight_1, b.policy_pwconv_weight_2, b.policy_output_weight,
+			b.policy_output_bias};
+}
+
 struct NetworkHeader {
 	uint32_t archHash = 0;
 	uint32_t ruleMask = 0;
@@ -285,6 +374,7 @@ struct LoadedNetwork {
 	ArchKind arch = ArchKind::Mix9sVQ;
 	std::shared_ptr<const Weight> weight;
 	std::shared_ptr<const Mix10Weight> mix10Weight;
+	std::shared_ptr<const Mix10StarWeight> mix10StarWeight;
 	uint32_t ruleMask = 0;
 	uint32_t boardSizeMask = 0;
 };

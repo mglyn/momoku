@@ -47,7 +47,11 @@ static_assert(Mix10PackedBytes == 70800480u);
 constexpr size_t Mix10MaxPayloadBytes = Mix10PackedBytes + sizeof(Mix10Weight::feature_dwconv_weight) +
 										sizeof(Mix10Weight::feature_dwconv_bias) +
 										Mix10MaxHeadBuckets * sizeof(Mix10Weight::HeadBucket);
-constexpr size_t MaxPayloadBytes = Mix10MaxPayloadBytes > Mix9PayloadBytes ? Mix10MaxPayloadBytes : Mix9PayloadBytes;
+constexpr size_t Mix10StarPayloadBytes = Mix10PackedBytes + sizeof(Mix10StarWeight::feature_dwconv_weight) +
+										 sizeof(Mix10StarWeight::feature_dwconv_bias) +
+										 sizeof(Mix10StarWeight::buckets);
+static_assert(Mix10StarPayloadBytes == 70972448u);
+constexpr size_t MaxPayloadBytes = std::max({Mix10MaxPayloadBytes, Mix10StarPayloadBytes, Mix9PayloadBytes});
 using Header = std::array<uint32_t, 5>;
 constexpr size_t MaxDescription = 1 << 20;
 
@@ -69,7 +73,9 @@ ArchDescriptor decodeArchHash(uint32_t arch) {
 		return {ArchKind::Mix10, 8, false, "Mix10"};
 	if (arch == Mix10B8GArchHash)
 		return {ArchKind::Mix10, 8, true, "Mix10"};
-	throw std::runtime_error("Expected Mix9SVQ or Mix10 weights with matching architecture");
+	if (arch == Mix10StarB1ArchHash)
+		return {ArchKind::Mix10Star, 1, false, "Mix10Star"};
+	throw std::runtime_error("Expected Mix9SVQ, Mix10, or Mix10Star weights with matching architecture");
 }
 
 std::string formatRuleBits(uint32_t mask) {
@@ -92,7 +98,8 @@ std::string formatRuleBits(uint32_t mask) {
 
 void validateRuleCompatibility(ArchKind arch, uint32_t weightRuleMask, uint32_t requiredRuleMask) {
 	if (requiredRuleMask != 0 && (weightRuleMask & requiredRuleMask) == 0) {
-		const char* archLabel = arch == ArchKind::Mix10 ? "Mix10" : "Mix9SVQ";
+		const char* archLabel =
+			arch == ArchKind::Mix10Star ? "Mix10Star" : (arch == ArchKind::Mix10 ? "Mix10" : "Mix9SVQ");
 		throw std::runtime_error(std::string(archLabel) + " weights do not support rule '" +
 								 formatRuleBits(requiredRuleMask) +
 								 "' (weight supports: " + formatRuleBits(weightRuleMask) + ")");
@@ -102,7 +109,7 @@ void validateRuleCompatibility(ArchKind arch, uint32_t weightRuleMask, uint32_t 
 ArchDescriptor validateHeaderFields(const Header& header, uint32_t requiredRuleMask) {
 	const auto [magic, arch, rules, sizes, description] = header;
 	if (magic != WeightMagic)
-		throw std::runtime_error("Expected Mix9SVQ or Mix10 weights with matching architecture");
+		throw std::runtime_error("Expected Mix9SVQ, Mix10, or Mix10Star weights with matching architecture");
 	const ArchDescriptor desc = decodeArchHash(arch);
 	if (!(sizes & BoardSize15Bit))
 		throw std::runtime_error(std::string("Expected 15x15 ") + desc.label + " weights");
@@ -187,6 +194,18 @@ LoadedNetwork readNetworkFromStream(std::istream& file, uint32_t requiredRuleMas
 	(void)arch;
 	reader.skip(description);
 
+	if (desc.arch == ArchKind::Mix10Star) {
+		auto w = makeLargeSharedIf<Mix10StarWeight>(useHugePages);
+		for (auto& table : w->mapping)
+			unpackSigned10BitRows(reader, table, ShapeNum);
+		reader.readExact(&w->feature_dwconv_weight, sizeof(w->feature_dwconv_weight));
+		reader.readExact(&w->feature_dwconv_bias, sizeof(w->feature_dwconv_bias));
+		reader.readExact(w->buckets, sizeof(w->buckets));
+		reader.finish();
+		backend::mix10StarPreprocessWeights(*w);
+		return {ArchKind::Mix10Star, nullptr, nullptr, std::move(w), rules, sizes};
+	}
+
 	if (desc.arch == ArchKind::Mix10) {
 		auto w = makeLargeSharedIf<Mix10Weight>(useHugePages);
 		for (auto& table : w->mapping)
@@ -198,7 +217,7 @@ LoadedNetwork readNetworkFromStream(std::istream& file, uint32_t requiredRuleMas
 		w->numBuckets = desc.numHeadBuckets;
 		w->hasPolicyGauge = desc.hasPolicyGauge;
 		backend::mix10PreprocessWeights(*w);
-		return {ArchKind::Mix10, nullptr, std::move(w), rules, sizes};
+		return {ArchKind::Mix10, nullptr, std::move(w), nullptr, rules, sizes};
 	}
 
 	// Keep the large allocation separate so weak cache entries cannot retain it.
@@ -213,17 +232,20 @@ LoadedNetwork readNetworkFromStream(std::istream& file, uint32_t requiredRuleMas
 	read(w->buckets);
 	reader.finish();
 	backend::preprocessWeights(*w);
-	return {ArchKind::Mix9sVQ, std::move(w), nullptr, rules, sizes};
+	return {ArchKind::Mix9sVQ, std::move(w), nullptr, nullptr, rules, sizes};
 }
 
 struct CachedNetwork {
 	ArchKind arch = ArchKind::Mix9sVQ;
 	std::weak_ptr<const Weight> weight;
 	std::weak_ptr<const Mix10Weight> mix10Weight;
+	std::weak_ptr<const Mix10StarWeight> mix10StarWeight;
 	uint32_t ruleMask = 0;
 	uint32_t boardSizeMask = 0;
 
 	bool expired() const noexcept {
+		if (arch == ArchKind::Mix10Star)
+			return mix10StarWeight.expired();
 		return arch == ArchKind::Mix10 ? mix10Weight.expired() : weight.expired();
 	}
 };
@@ -252,15 +274,23 @@ LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask, bool useH
 	std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
 	const auto key = std::make_pair(useHugePages, fp);
 	if (auto it = cache.find(key); it != cache.end()) {
-		if (it->second.arch == ArchKind::Mix10) {
+		if (it->second.arch == ArchKind::Mix10Star) {
+			if (auto existing = it->second.mix10StarWeight.lock()) {
+				validateRuleCompatibility(ArchKind::Mix10Star, it->second.ruleMask, requiredRuleMask);
+				return {ArchKind::Mix10Star,	 nullptr, nullptr, std::move(existing), it->second.ruleMask,
+						it->second.boardSizeMask};
+			}
+		} else if (it->second.arch == ArchKind::Mix10) {
 			if (auto existing = it->second.mix10Weight.lock()) {
 				validateRuleCompatibility(ArchKind::Mix10, it->second.ruleMask, requiredRuleMask);
-				return {ArchKind::Mix10, nullptr, std::move(existing), it->second.ruleMask, it->second.boardSizeMask};
+				return {ArchKind::Mix10,		 nullptr, std::move(existing), nullptr, it->second.ruleMask,
+						it->second.boardSizeMask};
 			}
 		} else {
 			if (auto existing = it->second.weight.lock()) {
 				validateRuleCompatibility(ArchKind::Mix9sVQ, it->second.ruleMask, requiredRuleMask);
-				return {ArchKind::Mix9sVQ, std::move(existing), nullptr, it->second.ruleMask, it->second.boardSizeMask};
+				return {ArchKind::Mix9sVQ, std::move(existing), nullptr,
+						nullptr,		   it->second.ruleMask, it->second.boardSizeMask};
 			}
 		}
 	}
@@ -269,7 +299,8 @@ LoadedNetwork loadNetwork(const char* path, uint32_t requiredRuleMask, bool useH
 	if (!file)
 		throw std::runtime_error(std::string("Cannot rewind NNUE weights: ") + path);
 	auto loaded = readNetworkFromStream(file, requiredRuleMask, useHugePages);
-	cache[key] = {loaded.arch, loaded.weight, loaded.mix10Weight, loaded.ruleMask, loaded.boardSizeMask};
+	cache[key] = {loaded.arch,	   loaded.weight,		loaded.mix10Weight, loaded.mix10StarWeight,
+				  loaded.ruleMask, loaded.boardSizeMask};
 	return loaded;
 }
 } // namespace Momoku::NNUE

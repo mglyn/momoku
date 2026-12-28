@@ -79,8 +79,11 @@ class Mix10Accumulator {
   public:
 	Mix10Accumulator() = default;
 	explicit Mix10Accumulator(const Mix10Weight& w);
+	explicit Mix10Accumulator(const Mix10StarWeight& w);
 	void init(const Mix10Weight& w);
+	void init(const Mix10StarWeight& w);
 	void move(const Mix10Weight& w, int pieceColor, int x, int y);
+	void move(const Mix10StarWeight& w, int pieceColor, int x, int y);
 	void undo() {
 		assert(currentVersion > 0);
 		--currentVersion;
@@ -91,6 +94,10 @@ class Mix10Accumulator {
 	std::tuple<float, float, float> evaluateValue(const Mix10Weight& w) const;
 	std::array<float, 4> evaluateValueWithGauge(const Mix10Weight& w) const;
 	void evaluatePolicy(const Mix10Weight& w, const int* candidates, int count, float* scores,
+						int ttCandidate = -1) const;
+	std::tuple<float, float, float> evaluateValue(const Mix10StarWeight& w) const;
+	std::array<float, 4> evaluateValueWithGauge(const Mix10StarWeight& w) const;
+	void evaluatePolicy(const Mix10StarWeight& w, const int* candidates, int count, float* scores,
 						int ttCandidate = -1) const;
 
   private:
@@ -104,11 +111,14 @@ class Mix10Accumulator {
 	struct alignas(64) HeadCache {
 		alignas(64) int8_t largeFeature[ValueDim];
 		alignas(16) int32_t valueL3[4];
-		const Mix10Weight* weight = nullptr;
+		const void* weight = nullptr;
 		bool valid = false;
 	};
 
+	void initTrunk(const Mix10TrunkView& trunk);
+	void moveTrunk(const Mix10TrunkView& trunk, int pieceColor, int x, int y);
 	const HeadCache& ensureLargeHead(const Mix10Weight& w) const;
+	const HeadCache& ensureStarLargeHead(const Mix10StarWeight& w) const;
 
 	int currentVersion = 0;
 	ChangeNum versionChangeNumTable[cells + 1];

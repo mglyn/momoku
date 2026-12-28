@@ -1090,13 +1090,13 @@ void mix10PreprocessWeights(Mix10Weight& w) {
 	mix10_scalar_detail::preprocessWeights(w);
 }
 
-void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+void mix10AccumInit(const Mix10TrunkView& w, const std::array<uint32_t, 4>* indexTable,
 					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
 					ValueSumType& valueSum0) {
 	mix10_scalar_detail::accumInit(w, indexTable, mapSum, mapConv, valueSum0);
 }
 
-void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+void mix10AccumApplyChanges(const Mix10TrunkView& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
 							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
 							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
 							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
@@ -1113,6 +1113,21 @@ void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight:
 						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 						 const int* candidates, int count, float* scores) {
 	mix10_scalar_detail::evalPolicyHead(largeFeature, bucket, mapConv, curOuterTbl, candidates, count, scores);
+}
+
+void mix10StarPreprocessWeights(Mix10StarWeight& w) {
+	mix10_scalar_detail::starPreprocessWeights(w);
+}
+
+void mix10StarEvalLargeHead(const ValueSumType& valueSum, const Mix10StarWeight::HeadBucket& bucket,
+							int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	mix10_scalar_detail::starEvalLargeHead(valueSum, bucket, outLargeFeature, outValueL3);
+}
+
+void mix10StarEvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10StarWeight::HeadBucket& bucket,
+							 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+							 const int* candidates, int count, float* scores) {
+	mix10_scalar_detail::starEvalPolicyHead(largeFeature, bucket, mapConv, curOuterTbl, candidates, count, scores);
 }
 
 #undef NNUE_FORCE_INLINE

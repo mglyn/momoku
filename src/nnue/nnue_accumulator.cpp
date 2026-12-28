@@ -207,7 +207,11 @@ Mix10Accumulator::Mix10Accumulator(const Mix10Weight& w) {
 	init(w);
 }
 
-void Mix10Accumulator::init(const Mix10Weight& w) {
+Mix10Accumulator::Mix10Accumulator(const Mix10StarWeight& w) {
+	init(w);
+}
+
+void Mix10Accumulator::initTrunk(const Mix10TrunkView& trunk) {
 	currentVersion = 0;
 	versionChangeNumTable[0] = {cells, outerCells};
 	std::iota(versionInnerIndexTable, versionInnerIndexTable + cells, 0);
@@ -216,10 +220,18 @@ void Mix10Accumulator::init(const Mix10Weight& w) {
 	std::memset(deltaConv, 0, sizeof(deltaConv));
 	headCache[0].valid = false;
 	headCache[0].weight = nullptr;
-	backend::mix10AccumInit(w, indexTable, mapSum, mapConv, valueSumTable[0]);
+	backend::mix10AccumInit(trunk, indexTable, mapSum, mapConv, valueSumTable[0]);
 }
 
-void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) {
+void Mix10Accumulator::init(const Mix10Weight& w) {
+	initTrunk(mix10TrunkView(w));
+}
+
+void Mix10Accumulator::init(const Mix10StarWeight& w) {
+	initTrunk(mix10TrunkView(w));
+}
+
+void Mix10Accumulator::moveTrunk(const Mix10TrunkView& trunk, int pieceColor, int x, int y) {
 	assert(pieceColor == 0 || pieceColor == 1);
 
 	const int innerVersionIdxBasePrev = currentVersion * cells;
@@ -249,7 +261,7 @@ void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) 
 		assert(newShape < ShapeNum);
 		indexTable[centerNewIdx][dir] = newShape;
 		centerNewShapes[dir] = newShape;
-		prefetchFeature(w.mapping[dir / 2][newShape]);
+		prefetchFeature(trunk.mapping[dir / 2][newShape]);
 	}
 	versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
 
@@ -273,8 +285,8 @@ void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) 
 			assert(newShape < ShapeNum);
 
 			if (changeCount < 4) {
-				prefetchFeature(w.mapping[mappingIdx][oldShape]);
-				prefetchFeature(w.mapping[mappingIdx][newShape]);
+				prefetchFeature(trunk.mapping[mappingIdx][oldShape]);
+				prefetchFeature(trunk.mapping[mappingIdx][newShape]);
 			}
 
 			versionInnerIndexTable[innerVersionIdxBase + innerIdx] = static_cast<uint16_t>(newMapIdx);
@@ -292,7 +304,7 @@ void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) 
 	auto& valueSumOld = valueSumTable[currentVersion];
 	auto& valueSumNew = valueSumTable[currentVersion + 1];
 
-	backend::mix10AccumApplyChanges(w, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changeTable, changeCount,
+	backend::mix10AccumApplyChanges(trunk, x, y, centerOldIdx, centerNewIdx, centerNewShapes, changeTable, changeCount,
 									mapSum, deltaConv, valueSumOld, valueSumNew);
 
 	const int newMapConvIdx =
@@ -303,6 +315,14 @@ void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) 
 	versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
 	headCache[currentVersion].valid = false;
 	headCache[currentVersion].weight = nullptr;
+}
+
+void Mix10Accumulator::move(const Mix10Weight& w, int pieceColor, int x, int y) {
+	moveTrunk(mix10TrunkView(w), pieceColor, x, y);
+}
+
+void Mix10Accumulator::move(const Mix10StarWeight& w, int pieceColor, int x, int y) {
+	moveTrunk(mix10TrunkView(w), pieceColor, x, y);
 }
 
 } // namespace Momoku::NNUE

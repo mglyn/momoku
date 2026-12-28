@@ -681,7 +681,7 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 
 namespace {
 
-NNUE_FORCE_INLINE void mix10AccumulateConvAndValue(const Mix10Weight& w, int cx, int cy, __m128i oldFeats[8],
+NNUE_FORCE_INLINE void mix10AccumulateConvAndValue(const Mix10TrunkView& w, int cx, int cy, __m128i oldFeats[8],
 												   __m128i newFeats[8], std::array<int16_t, FeatDWConvDim>* deltaConv,
 												   ValueSumType& valueSumNew) {
 	for (int b = 0; b < 4; ++b) {
@@ -742,12 +742,12 @@ void mix10PreprocessWeights(Mix10Weight& w) {
 	}
 }
 
-void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTable,
+void mix10AccumInit(const Mix10TrunkView& w, const std::array<uint32_t, 4>* indexTable,
 					std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* mapConv,
 					ValueSumType& valueSum0) {
 	const __m128i zero = _mm_setzero_si128();
 	for (int i = 0; i < OuterCells; ++i)
-		std::memcpy(mapConv[i].data(), w.feature_dwconv_bias, sizeof(w.feature_dwconv_bias));
+		std::memcpy(mapConv[i].data(), w.feature_dwconv_bias, FeatDWConvDim * sizeof(int16_t));
 	std::memset(&valueSum0, 0, sizeof(valueSum0));
 
 	for (int y = 0, innerIdx = 0; y < BoardDim; ++y) {
@@ -802,7 +802,7 @@ void mix10AccumInit(const Mix10Weight& w, const std::array<uint32_t, 4>* indexTa
 	}
 }
 
-void mix10AccumApplyChanges(const Mix10Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
+void mix10AccumApplyChanges(const Mix10TrunkView& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
 							const uint32_t centerNewShapes[4], const Mix10OnePointChange* changes, int changeCount,
 							std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
 							const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
@@ -962,20 +962,20 @@ void mix10EvalLargeHead(const ValueSumType& valueSum, const Mix10Weight::HeadBuc
 	linearI8<4, ValueDim, false>(outValueL3, outLargeFeature, bucket.value_l3.weight, bucket.value_l3.bias);
 }
 
-void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
-						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
-						 const int* candidates, int count, float* scores) {
+namespace {
+
+void evalMix10PolicyHeadImpl(const int8_t largeFeature[ValueDim], const Mix10PolicyHeadView& policy,
+							 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+							 const int* candidates, int count, float* scores) {
 	alignas(16) int32_t p0i32[ValueDim];
 	alignas(16) int8_t p0[ValueDim];
-	linearI8<ValueDim, ValueDim, false>(p0i32, largeFeature, bucket.policy_large_pwconv_weight_0.weight,
-										bucket.policy_large_pwconv_weight_0.bias);
+	linearI8<ValueDim, ValueDim, false>(p0i32, largeFeature, policy.pw0.weight, policy.pw0.bias);
 	creluI32ToI8<ValueDim, 7, false>(p0, p0i32);
 
 	constexpr int Pw1WSize = Mix10PolicyLMidDim * Mix10PolicyLInDim;
 	alignas(16) int32_t pw1Raw[Pw1WSize + Mix10PolicyLMidDim];
 	alignas(16) int16_t pw1W[Pw1WSize];
-	linearI8<Pw1WSize + Mix10PolicyLMidDim, ValueDim, false>(pw1Raw, p0, bucket.policy_large_pwconv_weight_1.weight,
-															 bucket.policy_large_pwconv_weight_1.bias);
+	linearI8<Pw1WSize + Mix10PolicyLMidDim, ValueDim, false>(pw1Raw, p0, policy.pw1.weight, policy.pw1.bias);
 	for (int i = 0; i < Pw1WSize; i += 8) {
 		__m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + i + 0));
 		__m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(pw1Raw + i + 4));
@@ -993,8 +993,7 @@ void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight:
 	constexpr int Pw2WSize = Mix10PolicyLOutDim * Mix10PolicyLMidDim;
 	alignas(16) int32_t pw2Raw[Pw2WSize + Mix10PolicyLOutDim];
 	alignas(16) int16_t pw2W[Pw2WSize];
-	linearI8<Pw2WSize + Mix10PolicyLOutDim, ValueDim, false>(pw2Raw, p0, bucket.policy_large_pwconv_weight_2.weight,
-															 bucket.policy_large_pwconv_weight_2.bias);
+	linearI8<Pw2WSize + Mix10PolicyLOutDim, ValueDim, false>(pw2Raw, p0, policy.pw2.weight, policy.pw2.bias);
 	for (int i = 0; i < Pw2WSize; i += 8) {
 		__m128i lo = _mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + i + 0));
 		__m128i hi = _mm_load_si128(reinterpret_cast<const __m128i*>(pw2Raw + i + 4));
@@ -1011,8 +1010,8 @@ void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight:
 
 	__m128 outW[4];
 	for (int t = 0; t < 4; ++t)
-		outW[t] = _mm_loadu_ps(bucket.policy_large_output_weight + t * 4);
-	const float outBias = bucket.policy_large_output_bias;
+		outW[t] = _mm_loadu_ps(policy.outputWeight + t * 4);
+	const float outBias = policy.outputBias;
 	const __m128i zero = _mm_setzero_si128();
 
 	int i = 0;
@@ -1134,6 +1133,111 @@ void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight:
 		scores[i] =
 			scorePolicy16(AccOp::toI32(a0), AccOp::toI32(a1), AccOp::toI32(a2), AccOp::toI32(a3), outW, outBias);
 	}
+}
+
+} // namespace
+
+void mix10EvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10Weight::HeadBucket& bucket,
+						 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+						 const int* candidates, int count, float* scores) {
+	evalMix10PolicyHeadImpl(largeFeature, mix10PolicyHeadView(bucket), mapConv, curOuterTbl, candidates, count, scores);
+}
+
+void mix10StarPreprocessWeights(Mix10StarWeight& w) {
+	auto& b = w.buckets[0];
+	auto prepStar = [](auto& sb) {
+		constexpr int Out = ValueDim;
+		constexpr int In = sizeof(sb.value_corner_up1.weight) / (Out * 2);
+		transposeChunks<Out * 2, In, 4>(sb.value_corner_up1.weight);
+		transposeChunks<Out * 2, In, 4>(sb.value_corner_up2.weight);
+		transposeChunks<Out, Out, 4>(sb.value_corner_down.weight);
+	};
+	prepStar(b.value_corner);
+	prepStar(b.value_edge);
+	prepStar(b.value_center);
+	prepStar(b.value_quad);
+
+	transposeChunks<ValueDim, FeatureDim + ValueDim * 4, 4>(b.value_l1.weight);
+	transposeChunks<ValueDim, ValueDim, 4>(b.value_l2.weight);
+	transposeChunks<4, ValueDim, 4>(b.value_l3.weight);
+
+	transposeChunks<ValueDim, ValueDim, 4>(b.policy_pwconv_weight_0.weight);
+	transposeDynamicWeightRows<Mix10PolicyLMidDim, Mix10PolicyLInDim, 2, ValueDim>(b.policy_pwconv_weight_1.weight,
+																				   b.policy_pwconv_weight_1.bias);
+	transposeChunks<Mix10PolicyLMidDim*(Mix10PolicyLInDim + 1), ValueDim, 4>(b.policy_pwconv_weight_1.weight);
+	transposeDynamicWeightRows<Mix10PolicyLOutDim, Mix10PolicyLMidDim, 2, ValueDim>(b.policy_pwconv_weight_2.weight,
+																					b.policy_pwconv_weight_2.bias);
+	transposeChunks<Mix10PolicyLOutDim*(Mix10PolicyLMidDim + 1), ValueDim, 4>(b.policy_pwconv_weight_2.weight);
+}
+
+void mix10StarEvalLargeHead(const ValueSumType& valueSum, const Mix10StarWeight::HeadBucket& bucket,
+							int8_t outLargeFeature[ValueDim], int32_t outValueL3[4]) {
+	alignas(16) int32_t globalSum[FeatureDim];
+	sumValueGroups(globalSum, valueSum);
+
+	alignas(16) int8_t layer0[FeatureDim + ValueDim * 4];
+	creluI32ToI8<FeatureDim, 8, true>(layer0, globalSum);
+
+	alignas(16) int8_t group0[ValueGroupGrid][ValueGroupGrid][FeatureDim];
+	for (int i = 0; i < ValueGroupGrid; ++i)
+		for (int j = 0; j < ValueGroupGrid; ++j)
+			creluI32ToI8<FeatureDim, 5, true>(group0[i][j], valueSum.group[i][j].data());
+
+	alignas(16) int8_t group1[ValueGroupGrid][ValueGroupGrid][ValueDim];
+	starBlock<ValueDim, FeatureDim>(group1[0][0], group0[0][0], bucket.value_corner);
+	starBlock<ValueDim, FeatureDim>(group1[0][2], group0[0][2], bucket.value_corner);
+	starBlock<ValueDim, FeatureDim>(group1[2][0], group0[2][0], bucket.value_corner);
+	starBlock<ValueDim, FeatureDim>(group1[2][2], group0[2][2], bucket.value_corner);
+
+	starBlock<ValueDim, FeatureDim>(group1[0][1], group0[0][1], bucket.value_edge);
+	starBlock<ValueDim, FeatureDim>(group1[1][0], group0[1][0], bucket.value_edge);
+	starBlock<ValueDim, FeatureDim>(group1[1][2], group0[1][2], bucket.value_edge);
+	starBlock<ValueDim, FeatureDim>(group1[2][1], group0[2][1], bucket.value_edge);
+
+	starBlock<ValueDim, FeatureDim>(group1[1][1], group0[1][1], bucket.value_center);
+
+	alignas(16) int8_t group2[2][2][ValueDim];
+	for (int off = 0; off < ValueDim; off += 16) {
+		const __m128i v00 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][0] + off));
+		const __m128i v01 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][1] + off));
+		const __m128i v02 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[0][2] + off));
+		const __m128i v10 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][0] + off));
+		const __m128i v11 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][1] + off));
+		const __m128i v12 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[1][2] + off));
+		const __m128i v20 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][0] + off));
+		const __m128i v21 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][1] + off));
+		const __m128i v22 = _mm_load_si128(reinterpret_cast<const __m128i*>(group1[2][2] + off));
+
+		const __m128i a01 = _mm_avg_epu8(v00, v01);
+		const __m128i a11 = _mm_avg_epu8(v10, v11);
+		const __m128i b01 = _mm_avg_epu8(v01, v02);
+		const __m128i b11 = _mm_avg_epu8(v11, v12);
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[0][0] + off), _mm_avg_epu8(a01, a11));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[0][1] + off), _mm_avg_epu8(b01, b11));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[1][0] + off), _mm_avg_epu8(a11, _mm_avg_epu8(v20, v21)));
+		_mm_store_si128(reinterpret_cast<__m128i*>(group2[1][1] + off), _mm_avg_epu8(b11, _mm_avg_epu8(v21, v22)));
+	}
+
+	starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 0 * ValueDim, group2[0][0], bucket.value_quad);
+	starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 1 * ValueDim, group2[0][1], bucket.value_quad);
+	starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 2 * ValueDim, group2[1][0], bucket.value_quad);
+	starBlock<ValueDim, ValueDim>(layer0 + FeatureDim + 3 * ValueDim, group2[1][1], bucket.value_quad);
+
+	alignas(16) int32_t tmp64[ValueDim];
+	alignas(16) int8_t layer1[ValueDim];
+	linearI8<ValueDim, FeatureDim + ValueDim * 4, false>(tmp64, layer0, bucket.value_l1.weight, bucket.value_l1.bias);
+	creluI32ToI8<ValueDim, 7, false>(layer1, tmp64);
+
+	linearI8<ValueDim, ValueDim, false>(tmp64, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
+	creluI32ToI8<ValueDim, 7, false>(outLargeFeature, tmp64);
+
+	linearI8<4, ValueDim, false>(outValueL3, outLargeFeature, bucket.value_l3.weight, bucket.value_l3.bias);
+}
+
+void mix10StarEvalPolicyHead(const int8_t largeFeature[ValueDim], const Mix10StarWeight::HeadBucket& bucket,
+							 const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
+							 const int* candidates, int count, float* scores) {
+	evalMix10PolicyHeadImpl(largeFeature, mix10PolicyHeadView(bucket), mapConv, curOuterTbl, candidates, count, scores);
 }
 
 #undef NNUE_FORCE_INLINE

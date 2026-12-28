@@ -113,4 +113,35 @@ void Mix10Accumulator::evaluatePolicy(const Mix10Weight& w, const int* candidate
 		scores[i] = rawScores[i] - lse + gauge;
 }
 
+const Mix10Accumulator::HeadCache& Mix10Accumulator::ensureStarLargeHead(const Mix10StarWeight& w) const {
+	HeadCache& cache = headCache[currentVersion];
+	if (!cache.valid || cache.weight != &w) {
+		backend::mix10StarEvalLargeHead(valueSumTable[currentVersion], w.buckets[0], cache.largeFeature, cache.valueL3);
+		cache.weight = &w;
+		cache.valid = true;
+	}
+	return cache;
+}
+
+std::tuple<float, float, float> Mix10Accumulator::evaluateValue(const Mix10StarWeight& w) const {
+	const HeadCache& cache = ensureStarLargeHead(w);
+	constexpr float scale = 1.0f / (128 * 128);
+	return {cache.valueL3[0] * scale, cache.valueL3[1] * scale, cache.valueL3[2] * scale};
+}
+
+std::array<float, 4> Mix10Accumulator::evaluateValueWithGauge(const Mix10StarWeight& w) const {
+	const HeadCache& cache = ensureStarLargeHead(w);
+	constexpr float scale = 1.0f / (128 * 128);
+	return {cache.valueL3[0] * scale, cache.valueL3[1] * scale, cache.valueL3[2] * scale, 0.0f};
+}
+
+void Mix10Accumulator::evaluatePolicy(const Mix10StarWeight& w, const int* candidates, int count, float* scores,
+									  int /*ttCandidate*/) const {
+	if (count <= 0)
+		return;
+	const HeadCache& cache = ensureStarLargeHead(w);
+	const uint16_t* curOuterTbl = versionOuterIndexTable + currentVersion * outerCells;
+	backend::mix10StarEvalPolicyHead(cache.largeFeature, w.buckets[0], mapConv, curOuterTbl, candidates, count, scores);
+}
+
 } // namespace Momoku::NNUE

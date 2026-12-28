@@ -28,6 +28,7 @@ using Momoku::NNUE::loadNetwork;
 using Momoku::NNUE::makeLargeSharedIf;
 using Momoku::NNUE::makeLargeUniqueIf;
 using Momoku::NNUE::Mix10Accumulator;
+using Momoku::NNUE::Mix10StarWeight;
 using Momoku::NNUE::Mix10Weight;
 using Momoku::NNUE::Weight;
 
@@ -39,17 +40,20 @@ struct WeightSlot {
 	ArchKind arch = ArchKind::Mix9sVQ;
 	std::shared_ptr<const Weight> mix9;
 	std::shared_ptr<const Mix10Weight> mix10;
+	std::shared_ptr<const Mix10StarWeight> mix10Star;
 
 	explicit operator bool() const noexcept {
-		return mix9 != nullptr || mix10 != nullptr;
+		return mix9 != nullptr || mix10 != nullptr || mix10Star != nullptr;
 	}
 	void reset() noexcept {
 		arch = ArchKind::Mix9sVQ;
 		mix9.reset();
 		mix10.reset();
+		mix10Star.reset();
 	}
 	bool sameAllocation(const WeightSlot& other) const noexcept {
-		return arch == other.arch && mix9.get() == other.mix9.get() && mix10.get() == other.mix10.get();
+		return arch == other.arch && mix9.get() == other.mix9.get() && mix10.get() == other.mix10.get() &&
+			   mix10Star.get() == other.mix10Star.get();
 	}
 	bool operator==(const WeightSlot& other) const noexcept = default;
 };
@@ -126,11 +130,48 @@ struct Mix10Evaluator {
 	}
 };
 
+struct Mix10StarEvaluator {
+	std::array<std::shared_ptr<const Mix10StarWeight>, SIDE_NUM> weights;
+	Mix10Accumulator accumulators[SIDE_NUM];
+	Square moves[SIDE_NUM][MAX_MOVE];
+	int lengths[SIDE_NUM]{};
+
+	Mix10StarEvaluator(std::shared_ptr<const Mix10StarWeight> blackWeight,
+					   std::shared_ptr<const Mix10StarWeight> whiteWeight)
+		: weights{std::move(blackWeight), std::move(whiteWeight)} {
+		if (weights[P1])
+			accumulators[P1].init(*weights[P1]);
+		if (weights[P2])
+			accumulators[P2].init(*weights[P2]);
+	}
+
+	Mix10Accumulator& sync(const Position& pos) {
+		const int count = pos.cntMove();
+		const int side = count & 1;
+		auto& acc = accumulators[side];
+		const Mix10StarWeight& weight = *weights[side];
+		const int limit = std::min(count, lengths[side]);
+		int common = 0;
+		while (common < limit && moves[side][common] == pos.moveAt(common))
+			++common;
+		for (int ply = lengths[side]; ply > common; --ply)
+			acc.undo();
+		for (int ply = common; ply < count; ++ply) {
+			const Square sq = pos.moveAt(ply);
+			acc.move(weight, (ply & 1) ^ side, sq.x(), sq.y());
+			moves[side][ply] = sq;
+		}
+		lengths[side] = count;
+		return acc;
+	}
+};
+
 struct ThreadEvaluatorState {
 	size_t loadedGeneration = 0;
 	std::array<ArchKind, SIDE_NUM> sideArch{ArchKind::Mix9sVQ, ArchKind::Mix9sVQ};
 	std::unique_ptr<Mix9Evaluator, LargePageDeleter<Mix9Evaluator>> mix9;
 	std::unique_ptr<Mix10Evaluator, LargePageDeleter<Mix10Evaluator>> mix10;
+	std::unique_ptr<Mix10StarEvaluator, LargePageDeleter<Mix10StarEvaluator>> mix10Star;
 };
 
 std::mutex loadMutex;
@@ -163,6 +204,8 @@ WeightSlot cloneSlot(const WeightSlot& slot, bool useHugePages) {
 	out.arch = slot.arch;
 	if (slot.arch == ArchKind::Mix10 && slot.mix10)
 		out.mix10 = makeLargeSharedIf<Mix10Weight>(useHugePages, *slot.mix10);
+	else if (slot.arch == ArchKind::Mix10Star && slot.mix10Star)
+		out.mix10Star = makeLargeSharedIf<Mix10StarWeight>(useHugePages, *slot.mix10Star);
 	else if (slot.mix9)
 		out.mix9 = makeLargeSharedIf<Weight>(useHugePages, *slot.mix9);
 	return out;
@@ -173,6 +216,7 @@ WeightSlot slotFromLoaded(const Momoku::NNUE::LoadedNetwork& loaded) {
 	slot.arch = loaded.arch;
 	slot.mix9 = loaded.weight;
 	slot.mix10 = loaded.mix10Weight;
+	slot.mix10Star = loaded.mix10StarWeight;
 	return slot;
 }
 
@@ -180,7 +224,7 @@ ThreadEvaluatorState& threadEvaluatorState() {
 	thread_local ThreadEvaluatorState state;
 
 	const size_t currentGen = generation.load(std::memory_order_acquire);
-	if (state.loadedGeneration != currentGen || (!state.mix9 && !state.mix10)) {
+	if (state.loadedGeneration != currentGen || (!state.mix9 && !state.mix10 && !state.mix10Star)) {
 		std::array<WeightSlot, SIDE_NUM> localWeights{};
 		bool useEvalHp = false;
 		{
@@ -192,6 +236,7 @@ ThreadEvaluatorState& threadEvaluatorState() {
 		}
 		state.mix9.reset();
 		state.mix10.reset();
+		state.mix10Star.reset();
 		state.sideArch = {localWeights[P1].arch, localWeights[P2].arch};
 		if (localWeights[P1].mix9 || localWeights[P2].mix9)
 			state.mix9 = makeLargeUniqueIf<Mix9Evaluator>(useEvalHp, std::move(localWeights[P1].mix9),
@@ -199,6 +244,9 @@ ThreadEvaluatorState& threadEvaluatorState() {
 		if (localWeights[P1].mix10 || localWeights[P2].mix10)
 			state.mix10 = makeLargeUniqueIf<Mix10Evaluator>(useEvalHp, std::move(localWeights[P1].mix10),
 															std::move(localWeights[P2].mix10));
+		if (localWeights[P1].mix10Star || localWeights[P2].mix10Star)
+			state.mix10Star = makeLargeUniqueIf<Mix10StarEvaluator>(useEvalHp, std::move(localWeights[P1].mix10Star),
+																	std::move(localWeights[P2].mix10Star));
 		state.loadedGeneration = currentGen;
 	}
 	return state;
@@ -442,8 +490,11 @@ int Nnue::evaluate(const Position& pos, float* wdl) {
 	if (state.sideArch[side] == ArchKind::Mix9sVQ) {
 		auto& eval = *state.mix9;
 		std::tie(win, loss, draw) = eval.sync(pos).evaluateValue(*eval.weights[side]);
-	} else {
+	} else if (state.sideArch[side] == ArchKind::Mix10) {
 		auto& eval = *state.mix10;
+		std::tie(win, loss, draw) = eval.sync(pos).evaluateValue(*eval.weights[side]);
+	} else {
+		auto& eval = *state.mix10Star;
 		std::tie(win, loss, draw) = eval.sync(pos).evaluateValue(*eval.weights[side]);
 	}
 	return logitsToCp(win, loss, draw, wdl);
@@ -456,8 +507,15 @@ int Nnue::evaluateRaw(const Position& pos, float rawLogits[4], float* wdl) {
 	if (state.sideArch[side] == ArchKind::Mix9sVQ) {
 		auto& eval = *state.mix9;
 		std::tie(win, loss, draw) = eval.sync(pos).evaluateValue(*eval.weights[side]);
-	} else {
+	} else if (state.sideArch[side] == ArchKind::Mix10) {
 		auto& eval = *state.mix10;
+		const auto vals = eval.sync(pos).evaluateValueWithGauge(*eval.weights[side]);
+		win = vals[0];
+		loss = vals[1];
+		draw = vals[2];
+		gauge = vals[3];
+	} else {
+		auto& eval = *state.mix10Star;
 		const auto vals = eval.sync(pos).evaluateValueWithGauge(*eval.weights[side]);
 		win = vals[0];
 		loss = vals[1];
@@ -490,7 +548,7 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 	if (state.sideArch[side] == ArchKind::Mix9sVQ) {
 		auto& eval = *state.mix9;
 		eval.sync(pos).evaluatePolicy(*eval.weights[side], candIndices, count, outScores);
-	} else {
+	} else if (state.sideArch[side] == ArchKind::Mix10) {
 		auto& eval = *state.mix10;
 		int ttIdx = -1;
 		if (ttMove != Square::NONE && ttMove.is_ok()) {
@@ -500,6 +558,9 @@ bool Nnue::evaluatePolicy(const Position& pos, const Square* candidates, int cou
 				ttIdx = ty * RULE_BOARD_SIZE + tx;
 		}
 		eval.sync(pos).evaluatePolicy(*eval.weights[side], candIndices, count, outScores, ttIdx);
+	} else {
+		auto& eval = *state.mix10Star;
+		eval.sync(pos).evaluatePolicy(*eval.weights[side], candIndices, count, outScores, -1);
 	}
 	return true;
 }
