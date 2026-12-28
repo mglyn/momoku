@@ -1427,21 +1427,21 @@ void test_search_params_metadata_and_rule_isolation() {
 		++groupCounts[desc.tuneGroup];
 		++scopeCounts[desc.tuneScope];
 	});
-	check(total == 63, "TUNE_PARAM_DESCS must contain all 63 UCI search parameters");
+	check(total == 71, "TUNE_PARAM_DESCS must contain all 71 UCI search parameters");
 	check(groupCounts["policy_lmr"] == 13, "policy_lmr group must hold 13 coupled Policy-LMR/PolicyPrune params");
-	check(groupCounts["forward_pruning"] == 10,
-		  "forward_pruning group must hold 10 continuous forward-pruning/LMR-research params");
-	check(groupCounts["singular"] == 5, "singular group must hold 5 singular-extension/multi-cut params");
+	check(groupCounts["forward_pruning"] == 16,
+		  "forward_pruning group must hold 16 continuous forward-pruning/IIR/LMR-research params");
+	check(groupCounts["singular"] == 9, "singular group must hold 9 singular-extension/near-B4/multi-cut params");
 	check(groupCounts["ordering"] == 11, "ordering group must hold 11 NNUE/history/continuation ordering params");
 	check(groupCounts["time"] == 10, "time group must hold 10 clock-management params (excluding MoveOverhead)");
 	check(groupCounts["aspiration"] == 3, "aspiration group must hold 3 window params");
-	check(groupCounts["discrete"] == 7, "discrete group must hold 7 small-step pruning thresholds");
+	check(groupCounts["discrete"] == 5, "discrete group must hold 5 shallow/leaf pruning thresholds");
 	check(groupCounts["scale"] == 1, "scale group must hold NNUEValueScale");
 	check(groupCounts["classical"] == 2, "classical group must hold PolicySelfWeight and PolicyOppWeight");
 	check(groupCounts["fixed"] == 1, "fixed group must hold MoveOverhead");
 	check(scopeCounts["fixed"] == 1 && scopeCounts["classical"] == 2 && scopeCounts["clock"] == 10 &&
-			  scopeCounts["nnue"] == 15 && scopeCounts["shared"] == 35,
-		  "tuneScope breakdown must be 1 fixed + 2 classical + 10 clock + 15 nnue + 35 shared");
+			  scopeCounts["nnue"] == 16 && scopeCounts["shared"] == 42,
+		  "tuneScope breakdown must be 1 fixed + 2 classical + 10 clock + 16 nnue + 42 shared");
 
 	const auto* overhead = findTuneParam("MoveOverhead");
 	const auto* selfW = findTuneParam("PolicySelfWeight");
@@ -1465,21 +1465,25 @@ void test_search_params_metadata_and_rule_isolation() {
 	const SearchParams& fs = defaultSearchParams(Rule::Freestyle);
 	const SearchParams& st = defaultSearchParams(Rule::Standard);
 	const SearchParams& rj = defaultSearchParams(Rule::Renju);
-	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyLmrUselessDefend == 4 &&
-			  fs.policyPruneMaxDepth == 16 && fs.timeMovesToGo == 19 && fs.timeOptimumPct == 106 &&
+	check(fs.nnueValueScale == 100 && fs.policyLmrMax == 500 && fs.policyLmrUselessDefend == 16 &&
+			  fs.policyPruneMaxDepth == 64 && fs.singularMinDepth == 40 && fs.singularTtDepthMargin == 24 &&
+			  fs.singularExt == 8 && fs.singularDoubleExt == 16 && fs.singularNegExt == 8 && fs.nearB4Ext == 4 &&
+			  fs.iirCutDepth == 28 && fs.iirReduction == 8 && fs.pvTtLagSlope == 19 && fs.pvTtLagMax == 29 &&
+			  fs.lmrDeeperExt == 8 && fs.lmrShallowerRed == 8 && fs.timeMovesToGo == 19 && fs.timeOptimumPct == 106 &&
 			  fs.timeMaximumPct == 409 && fs.timeIterStopPct == 63,
-		  "Freestyle defaults must match verified baseline and Fishtest-SPSA-tuned clock params");
-	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyPruneMaxDepth == 16 &&
+		  "Freestyle defaults must match verified 1/8-ply baseline and Fishtest-SPSA-tuned clock params");
+	check(st.nnueValueScale == 95 && st.policyLmrMax == 540 && st.policyLmrUselessDefend == 8 &&
+			  st.policyPruneMaxDepth == 64 && st.iirCutDepth == 32 && st.futilityMaxDepth == 92 &&
 			  st.policyPruneBias == 372 && st.policyPruneSlope == 24 && st.timeMovesToGo == 20 &&
 			  st.timeOptimumPct == 100 && st.timeMaximumPct == 400 && st.timeIterStopPct == 60,
-		  "Standard defaults must preserve tuned values and explicit policyPrune/clock baseline");
+		  "Standard defaults must preserve tuned values and explicit 1/8-ply baseline");
 	check(rj.nnueValueScale == 94 && rj.razorBase == 44 && rj.razorQuad == 12 && rj.futilityBase == 34 &&
 			  rj.futilitySlope == 33 && rj.futilityTtSlope == 45 && rj.lmpDepthCoeff == 12 &&
 			  rj.nnuePolicyWeight == 53 && rj.policyLmrBias == 482 && rj.policyLmrScale == 256 &&
-			  rj.policyLmrMax == 500 && rj.policyPruneMaxDepth == 16 && rj.policyPruneBias == 351 &&
-			  rj.policyPruneSlope == 25 && rj.timeMovesToGo == 20 && rj.timeOptimumPct == 100 &&
-			  rj.timeMaximumPct == 400 && rj.timeIterStopPct == 60,
-		  "Renju defaults must preserve Fishtest-SPSA-tuned values and explicit baseline");
+			  rj.policyLmrMax == 500 && rj.policyLmrUselessDefend == 8 && rj.policyPruneMaxDepth == 64 &&
+			  rj.policyPruneBias == 351 && rj.policyPruneSlope == 25 && rj.timeMovesToGo == 20 &&
+			  rj.timeOptimumPct == 100 && rj.timeMaximumPct == 400 && rj.timeIterStopPct == 60,
+		  "Renju defaults must preserve Fishtest-SPSA-tuned values and explicit 1/8-ply baseline");
 
 	// Verify newly exposed Tier-1 parameters take effect deterministically while defaults preserve legacy behavior.
 	const auto* singSlope = findTuneParam("SingularBetaSlope");
@@ -1610,12 +1614,14 @@ void test_search_params_metadata_and_rule_isolation() {
 		}
 	}
 
-	// Useless-defend, LMR re-search, singular double-ext, and history high-fail margin hooks.
-	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 4) == 4,
-		  "Custom PolicyLmrUselessDefend bonus must be returned");
-	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 0) == 0,
+	// Useless-defend, LMR re-search, singular ext/neg-ext, near-B4, PV TT-lag, and history high-fail hooks (1/8-ply).
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 16) == 4.0f,
+		  "Custom PolicyLmrUselessDefend=16 (4.00 half-plies) must be returned");
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 13) == 3.25f,
+		  "Sub-ply PolicyLmrUselessDefend=13 must return exact 3.25 half-plies");
+	check(useless_defend_lmr_bonus(true, false, 1, TH3, Square(7, 7), Square(7, 12), 0) == 0.0f,
 		  "PolicyLmrUselessDefend=0 must disable useless-defend bonus");
-	// Continuous 1/8-ply PV TT-lag IIR reduction.
+	// Continuous 1/8-ply PV TT-lag IIR reduction (default + parameterized slope/cap).
 	check(compute_pv_tt_lag_reduction(true, true, 12.0f, true, Square(7, 7), 4.0f) == 0.0f,
 		  "PV TT-lag IIR must not apply at root");
 	check(compute_pv_tt_lag_reduction(false, false, 12.0f, true, Square(7, 7), 4.0f) == 0.0f,
@@ -1628,6 +1634,14 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "PV TT-lag IIR lag=2 half-plies must quantize to 0.5 half-ply (1/4 ply)");
 	check(compute_pv_tt_lag_reduction(false, true, 60.0f, true, Square(7, 7), 4.0f) == 7.25f,
 		  "PV TT-lag IIR must cap at 7.25 half-plies");
+	check(compute_pv_tt_lag_reduction(false, true, 12.0f, true, Square(7, 7), 4.0f, 0, 29) == 0.0f,
+		  "PvTtLagSlope=0 must disable PV TT-lag IIR");
+	check(compute_pv_tt_lag_reduction(false, true, 60.0f, true, Square(7, 7), 4.0f, 25, 19) == 4.75f,
+		  "Custom PvTtLagMax=19 must cap PV TT-lag IIR at exact 4.75 half-plies");
+	check(near_b4_ttmove_extension(true, false, 0, true, 2, 10, true, T4, Square(7, 7), Square(7, 9), 3) == 0.75f,
+		  "Sub-ply NearB4Ext=3 must return exact 0.75 half-ply");
+	check(near_b4_ttmove_extension(true, false, 0, true, 2, 10, true, T4, Square(7, 7), Square(7, 9), 0) == 0.0f,
+		  "NearB4Ext=0 must disable near-B4 extension");
 	// Continuous 1/8-ply mainHistory statScore LMR adjustment.
 	{
 		const float goodDelta = compute_history_lmr_delta_ply(6000, 4000, 8.0f);
@@ -1647,6 +1661,10 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "Raising LmrDeeperBase must suppress deeper LMR re-search");
 	check(compute_lmr_research_depth(10, 120, 40, 20, 2) == 12,
 		  "Lowering LmrDeeperBase must trigger deeper LMR re-search");
+	check(compute_lmr_research_depth(10.0f, 120, 40, 20, 2, 5, 8) == 11.25f,
+		  "Sub-ply LmrDeeperExt=5 must add exact +1.25 half-plies");
+	check(compute_lmr_research_depth(10.0f, 45, 40, 45, 2, 8, 3) == 9.25f,
+		  "Sub-ply LmrShallowerRed=3 must subtract exact -0.75 half-ply");
 	// [P3-01] doDeeper takes precedence over doShallower when LmrDeeperSlope=0 overlaps bestValue + newDepth.
 	check(compute_lmr_research_depth(10, 47, 40, 5, 0) == 12,
 		  "doDeeper must take precedence over doShallower when thresholds overlap");
@@ -1654,6 +1672,14 @@ void test_search_params_metadata_and_rule_isolation() {
 		  "Raising SingularDoubleExtMargin must suppress double extension");
 	check(compute_singular_decision(120, 200, 220, 210, false, true, 50).extension == 4,
 		  "Default SingularDoubleExtMargin must allow double extension");
+	check(compute_singular_decision(160, 200, 220, 210, false, true, 50, 6, 14, 5).extension == 1.5f,
+		  "Sub-ply SingularExt=6 must return exact +1.50 half-plies");
+	check(compute_singular_decision(120, 200, 220, 210, false, true, 50, 6, 13, 5).extension == 3.25f,
+		  "Sub-ply SingularDoubleExt=13 must return exact +3.25 half-plies");
+	check(compute_singular_decision(205, 200, 220, 210, false, true, 50, 8, 16, 5).extension == -1.25f,
+		  "Sub-ply SingularNegExt=5 must return exact -1.25 half-plies");
+	check(compute_singular_decision(120, 200, 220, 210, false, true, 50, 12, 8, 8).extension == 3.0f,
+		  "Double extension must never be weaker than single extension when perturbed below SingularExt");
 	check(compute_history_bonus_depth(4, 250, 100, 200) == 4,
 		  "Raising HistoryHighFailMargin must suppress +2 bonus depth");
 	check(compute_history_bonus_depth(4, 250, 100, 100) == 6,
@@ -1864,7 +1890,7 @@ void test_nnue_isa_identity() {
 void test_policy_pruning_contracts() {
 	SearchParams params;
 	params.nnuePolicyWeight = 32;
-	params.policyPruneMaxDepth = 16;
+	params.policyPruneMaxDepth = 64; // 16.00 half-plies
 	params.policyPruneBias = 372;
 	params.policyPruneSlope = 24;
 
@@ -1875,9 +1901,13 @@ void test_policy_pruning_contracts() {
 	check(!should_policy_prune(true, true, 0, 8, 180, params),
 		  "move score equal to shallow policy pruning threshold must not prune");
 
-	// Depth ceiling (exclusive) and non-positive depth guard.
+	// Depth ceiling (exclusive, 1/8-ply exact) and non-positive depth guard.
 	check(should_policy_prune(true, true, 0, 15, 11, params), "depth=15 (threshold=12) should prune score=11");
 	check(!should_policy_prune(true, true, 0, 16, -5000, params), "depth >= policyPruneMaxDepth must not prune");
+	SearchParams fracCap = params;
+	fracCap.policyPruneMaxDepth = 61; // 15.25 half-plies
+	check(should_policy_prune(true, true, 0, 15.0f, 11, fracCap), "depth=15.0 < 15.25 must prune");
+	check(!should_policy_prune(true, true, 0, 15.25f, -5000, fracCap), "depth=15.25 >= 15.25 must not prune");
 	check(!should_policy_prune(true, true, 0, 0, -5000, params), "non-positive depth must not prune");
 
 	// Guards: disabled maxDepth, zero policy weight, opT5, non-picker, or missing NNUE policy score.

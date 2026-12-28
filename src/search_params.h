@@ -13,26 +13,36 @@
 #include <optional>
 #include <string_view>
 
+// Convert quarter-half-ply (1/8 full ply) fixed-point integer parameters into exact
+// dyadic half-ply floats: 1 = 0.25 half-ply (1/8 ply), 4 = 1.0 half-ply, 8 = 1 full ply.
+// Matches 10-bit uniform 1/8-ply TT depth quantization 1:1 with zero IEEE-754 rounding error.
+inline constexpr float QUARTER_HALF_PLY_SCALE = 0.25f;
+constexpr float quarterHalfPlies(int q) noexcept {
+	return static_cast<float>(q) * QUARTER_HALF_PLY_SCALE;
+}
+
 // Flat POD snapshot of all UCI-exposed search, pruning, ordering, and clock parameters.
 // Copied onto each Worker at search start so hot search paths never touch std::map.
 struct SearchParams {
 	// NNUE evaluation scale
 	int nnueValueScale = 100;
 
-	// Forward-pruning thresholds
-	int razorMaxDepth = 14;
+	// Forward-pruning, IIR & LMR re-search thresholds (depth/reduction fields in 1/8-ply = 0.25 half-ply units)
+	int razorMaxDepth = 56; // 14.00 half-plies (7.00 plies)
 	int razorBase = 43;
 	int razorQuad = 12;
-	int futilityMaxDepth = 24;
+	int futilityMaxDepth = 96; // 24.00 half-plies (12.00 plies)
 	int futilityBase = 35;
 	int futilitySlope = 34;
 	int futilityTtSlope = 42;
-	int iirCutDepth = 7;
-	int iirReduction = 2;
+	int iirCutDepth = 28;	// 7.00 half-plies (3.50 plies)
+	int iirReduction = 8;	// 2.00 half-plies (1.00 ply)
+	int pvTtLagSlope = 19;	// 0.19 half-ply per half-ply PV TT-depth lag
+	int pvTtLagMax = 29;	// 7.25 half-plies (3.625 plies) cap
 	int lmpDepthCoeff = 11; // tenths: 16 -> 1.6
 	int lmpBase = 1;
-	int trivialPruneDepth = 3;
-	int dispersedPruneDepth = 3;
+	int trivialPruneDepth = 12;	  // 3.00 half-plies (1.50 plies)
+	int dispersedPruneDepth = 12; // 3.00 half-plies (1.50 plies)
 	int dispersedDistance = 2;
 	int qsearchQuietLimit = 5;
 
@@ -60,19 +70,25 @@ struct SearchParams {
 	int policyLmrCutNode = 100;
 	int policyLmrNotImproving = 50;
 	int policyLmrGivesThreat = 100;
-	int policyLmrUselessDefend = 4;
-	int policyPruneMaxDepth = 16;
+	int policyLmrUselessDefend = 16; // 4.00 half-plies (2.00 plies)
+	int policyPruneMaxDepth = 64;	 // 16.00 half-plies (8.00 plies)
 	int policyPruneBias = 372;
 	int policyPruneSlope = 24;
 	int lmrDeeperBase = 45;
 	int lmrDeeperSlope = 2;
+	int lmrDeeperExt = 8;	 // +2.00 half-plies (+1.00 ply) on strong LMR fail-high
+	int lmrShallowerRed = 8; // -2.00 half-plies (-1.00 ply) on weak LMR fail-high
 
-	// Singular extension & multi-cut pruning
-	int singularMinDepth = 10;
-	int singularTtDepthMargin = 6;
+	// Singular extension, near-B4 extension & multi-cut pruning (depth/ext fields in 1/8-ply = 0.25 half-ply units)
+	int singularMinDepth = 40;		// 10.00 half-plies (5.00 plies)
+	int singularTtDepthMargin = 24; // 6.00 half-plies (3.00 plies)
 	int singularBetaSlope = 150;
 	int singularDepthPct = 50;
 	int singularDoubleExtMargin = 50;
+	int singularExt = 8;		// +2.00 half-plies (+1.00 ply)
+	int singularDoubleExt = 16; // +4.00 half-plies (+2.00 plies)
+	int singularNegExt = 8;		// -2.00 half-plies (-1.00 ply)
+	int nearB4Ext = 4;			// +1.00 half-ply (+0.50 ply)
 
 	// Continuation history & fail-high bonus/malus scaling
 	int cont1HistoryPct = 100;
@@ -103,14 +119,14 @@ struct SearchParams {
 // Descriptor for a UCI-exposed SearchParams field.
 //   category:  coarse legacy bucket ("nnue", "pruning", "aspiration", "ordering", "time")
 //   tuneGroup: orthogonal SPSA cluster:
-//     - "policy_lmr"      (13): Policy-LMR (2D/cap/node adjustments/useless-defend) + shallow Policy pruning
-//     - "forward_pruning" (10): Razoring, RFP/Futility, continuous LMP slope, LMR re-search margins
-//     - "singular"        (5):  Singular extension & multi-cut depth/beta/double-extension thresholds
+//     - "policy_lmr"      (13): Policy-LMR (2D/cap/node adjustments/1/8-ply useless-defend) + shallow Policy pruning
+//     - "forward_pruning" (16): Razoring, RFP/Futility, 1/8-ply IIR/PV-TT-lag, continuous LMP slope, LMR re-search
+//     - "singular"        (9):  1/8-ply Singular extension, near-B4 extension & multi-cut thresholds/deltas
 //     - "ordering"        (11): NNUE policy weight, history/cont1/cont2 scaling, bonuses/malus, countermove
 //     - "time"            (10): Clock allocation, phase curve, and per-iteration dynamic scaling (clock-only)
 //     - "aspiration"      (3):  Aspiration window depth/delta
 //     - "scale"           (1):  NNUE value scale
-//     - "discrete"        (7):  Small-step (step=1) discrete thresholds (prefer direct SPRT/grid)
+//     - "discrete"        (5):  Shallow/leaf discrete thresholds (LMPBase, Trivial/Dispersed, QSearchQuietLimit)
 //     - "classical"       (2):  Classical-only policy weights (inactive under NNUE)
 //     - "fixed"           (1):  Non-tunable safety/OS margins (MoveOverhead; never SPSA)
 //   tuneScope: runtime & SPSA eligibility:
@@ -132,36 +148,44 @@ struct TuneParamDesc {
 	const char* tuneScope;
 };
 
-inline constexpr std::array<TuneParamDesc, 63> TUNE_PARAM_DESCS{{
+inline constexpr std::array<TuneParamDesc, 71> TUNE_PARAM_DESCS{{
 	// NNUE evaluation scale
 	{"NNUEValueScale", 100, 25, 400, 10, &SearchParams::nnueValueScale, "nnue", "scale", "nnue"},
 
-	// Forward-pruning continuous cluster
-	{"RazorMaxDepth", 14, 0, 24, 1, &SearchParams::razorMaxDepth, "pruning", "forward_pruning", "shared"},
+	// Forward-pruning, IIR & LMR re-search continuous cluster (depth/reduction fields in 1/8-ply = 0.25 half-ply)
+	{"RazorMaxDepth", 56, 0, 96, 4, &SearchParams::razorMaxDepth, "pruning", "forward_pruning", "shared"},
 	{"RazorBase", 43, 0, 500, 12, &SearchParams::razorBase, "pruning", "forward_pruning", "shared"},
 	{"RazorQuad", 12, 0, 100, 2, &SearchParams::razorQuad, "pruning", "forward_pruning", "shared"},
-	{"FutilityMaxDepth", 24, 0, 32, 1, &SearchParams::futilityMaxDepth, "pruning", "forward_pruning", "shared"},
+	{"FutilityMaxDepth", 96, 0, 128, 4, &SearchParams::futilityMaxDepth, "pruning", "forward_pruning", "shared"},
 	{"FutilityBase", 35, 0, 600, 15, &SearchParams::futilityBase, "pruning", "forward_pruning", "shared"},
 	{"FutilitySlope", 34, 0, 100, 4, &SearchParams::futilitySlope, "pruning", "forward_pruning", "shared"},
 	{"FutilityTtSlope", 42, 0, 100, 4, &SearchParams::futilityTtSlope, "pruning", "forward_pruning", "shared"},
+	{"IIRCutDepth", 28, 8, 80, 4, &SearchParams::iirCutDepth, "pruning", "forward_pruning", "shared"},
+	{"IIRReduction", 8, 0, 16, 2, &SearchParams::iirReduction, "pruning", "forward_pruning", "shared"},
+	{"PvTtLagSlope", 19, 0, 50, 3, &SearchParams::pvTtLagSlope, "pruning", "forward_pruning", "shared"},
+	{"PvTtLagMax", 29, 4, 48, 4, &SearchParams::pvTtLagMax, "pruning", "forward_pruning", "shared"},
 	{"LMPDepthCoeff", 11, 4, 60, 2, &SearchParams::lmpDepthCoeff, "pruning", "forward_pruning", "shared"},
 	{"LmrDeeperBase", 45, 0, 200, 10, &SearchParams::lmrDeeperBase, "pruning", "forward_pruning", "shared"},
 	{"LmrDeeperSlope", 2, 0, 16, 1, &SearchParams::lmrDeeperSlope, "pruning", "forward_pruning", "shared"},
+	{"LmrDeeperExt", 8, 0, 16, 2, &SearchParams::lmrDeeperExt, "pruning", "forward_pruning", "shared"},
+	{"LmrShallowerRed", 8, 0, 16, 2, &SearchParams::lmrShallowerRed, "pruning", "forward_pruning", "shared"},
 
-	// Singular extension & multi-cut cluster
-	{"SingularMinDepth", 10, 4, 20, 1, &SearchParams::singularMinDepth, "pruning", "singular", "shared"},
-	{"SingularTtDepthMargin", 6, 2, 12, 1, &SearchParams::singularTtDepthMargin, "pruning", "singular", "shared"},
+	// Singular extension, near-B4 extension & multi-cut cluster (depth/ext fields in 1/8-ply = 0.25 half-ply)
+	{"SingularMinDepth", 40, 16, 80, 4, &SearchParams::singularMinDepth, "pruning", "singular", "shared"},
+	{"SingularTtDepthMargin", 24, 8, 48, 4, &SearchParams::singularTtDepthMargin, "pruning", "singular", "shared"},
 	{"SingularBetaSlope", 150, 50, 400, 15, &SearchParams::singularBetaSlope, "pruning", "singular", "shared"},
 	{"SingularDepthPct", 50, 25, 75, 5, &SearchParams::singularDepthPct, "pruning", "singular", "shared"},
 	{"SingularDoubleExtMargin", 50, 10, 200, 10, &SearchParams::singularDoubleExtMargin, "pruning", "singular",
 	 "shared"},
+	{"SingularExt", 8, 2, 16, 2, &SearchParams::singularExt, "pruning", "singular", "shared"},
+	{"SingularDoubleExt", 16, 4, 24, 2, &SearchParams::singularDoubleExt, "pruning", "singular", "shared"},
+	{"SingularNegExt", 8, 0, 16, 2, &SearchParams::singularNegExt, "pruning", "singular", "shared"},
+	{"NearB4Ext", 4, 0, 12, 2, &SearchParams::nearB4Ext, "pruning", "singular", "nnue"},
 
-	// Discrete small-integer pruning thresholds (step=1; prefer direct SPRT/grid over noisy SPSA)
-	{"IIRCutDepth", 7, 2, 20, 1, &SearchParams::iirCutDepth, "pruning", "discrete", "shared"},
-	{"IIRReduction", 2, 0, 4, 1, &SearchParams::iirReduction, "pruning", "discrete", "shared"},
+	// Discrete shallow/leaf pruning thresholds (depth fields in 1/8-ply = 0.25 half-ply)
 	{"LMPBase", 1, 1, 20, 1, &SearchParams::lmpBase, "pruning", "discrete", "shared"},
-	{"TrivialPruneDepth", 3, 0, 12, 1, &SearchParams::trivialPruneDepth, "pruning", "discrete", "shared"},
-	{"DispersedPruneDepth", 3, 0, 12, 1, &SearchParams::dispersedPruneDepth, "pruning", "discrete", "shared"},
+	{"TrivialPruneDepth", 12, 0, 48, 4, &SearchParams::trivialPruneDepth, "pruning", "discrete", "shared"},
+	{"DispersedPruneDepth", 12, 0, 48, 4, &SearchParams::dispersedPruneDepth, "pruning", "discrete", "shared"},
 	{"DispersedDistance", 2, 2, 10, 1, &SearchParams::dispersedDistance, "pruning", "discrete", "shared"},
 	{"QSearchQuietLimit", 5, 0, 16, 1, &SearchParams::qsearchQuietLimit, "pruning", "discrete", "shared"},
 
@@ -198,8 +222,8 @@ inline constexpr std::array<TuneParamDesc, 63> TUNE_PARAM_DESCS{{
 	{"PolicyLmrCutNode", 100, 0, 300, 15, &SearchParams::policyLmrCutNode, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrNotImproving", 50, 0, 250, 15, &SearchParams::policyLmrNotImproving, "pruning", "policy_lmr", "nnue"},
 	{"PolicyLmrGivesThreat", 100, 0, 300, 15, &SearchParams::policyLmrGivesThreat, "pruning", "policy_lmr", "nnue"},
-	{"PolicyLmrUselessDefend", 4, 0, 6, 1, &SearchParams::policyLmrUselessDefend, "pruning", "policy_lmr", "nnue"},
-	{"PolicyPruneMaxDepth", 16, 0, 32, 2, &SearchParams::policyPruneMaxDepth, "pruning", "policy_lmr", "nnue"},
+	{"PolicyLmrUselessDefend", 16, 0, 32, 2, &SearchParams::policyLmrUselessDefend, "pruning", "policy_lmr", "nnue"},
+	{"PolicyPruneMaxDepth", 64, 0, 128, 4, &SearchParams::policyPruneMaxDepth, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneBias", 372, 0, 600, 20, &SearchParams::policyPruneBias, "pruning", "policy_lmr", "nnue"},
 	{"PolicyPruneSlope", 24, 1, 80, 4, &SearchParams::policyPruneSlope, "pruning", "policy_lmr", "nnue"},
 
@@ -242,19 +266,21 @@ constexpr SearchParams makeFreestyleDefaultSearchParams() noexcept {
 constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	SearchParams p{};
 	p.nnueValueScale = 95;
-	p.razorMaxDepth = 14;
+	p.razorMaxDepth = 56;
 	p.razorBase = 64;
 	p.razorQuad = 14;
-	p.futilityMaxDepth = 23;
+	p.futilityMaxDepth = 92;
 	p.futilityBase = 1;
 	p.futilitySlope = 32;
 	p.futilityTtSlope = 53;
-	p.iirCutDepth = 8;
-	p.iirReduction = 2;
+	p.iirCutDepth = 32;
+	p.iirReduction = 8;
+	p.pvTtLagSlope = 19;
+	p.pvTtLagMax = 29;
 	p.lmpDepthCoeff = 12;
 	p.lmpBase = 1;
-	p.trivialPruneDepth = 3;
-	p.dispersedPruneDepth = 3;
+	p.trivialPruneDepth = 12;
+	p.dispersedPruneDepth = 12;
 	p.dispersedDistance = 2;
 	p.qsearchQuietLimit = 5;
 	p.aspirationMinDepth = 5;
@@ -278,17 +304,23 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 	p.policyLmrCutNode = 100;
 	p.policyLmrNotImproving = 50;
 	p.policyLmrGivesThreat = 100;
-	p.policyLmrUselessDefend = 2;
-	p.policyPruneMaxDepth = 16;
+	p.policyLmrUselessDefend = 8;
+	p.policyPruneMaxDepth = 64;
 	p.policyPruneBias = 372;
 	p.policyPruneSlope = 24;
 	p.lmrDeeperBase = 45;
 	p.lmrDeeperSlope = 2;
-	p.singularMinDepth = 10;
-	p.singularTtDepthMargin = 6;
+	p.lmrDeeperExt = 8;
+	p.lmrShallowerRed = 8;
+	p.singularMinDepth = 40;
+	p.singularTtDepthMargin = 24;
 	p.singularBetaSlope = 150;
 	p.singularDepthPct = 50;
 	p.singularDoubleExtMargin = 50;
+	p.singularExt = 8;
+	p.singularDoubleExt = 16;
+	p.singularNegExt = 8;
+	p.nearB4Ext = 4;
 	p.cont1HistoryPct = 100;
 	p.cont2HistoryPct = 100;
 	p.historyHighFailMargin = 100;
@@ -315,19 +347,21 @@ constexpr SearchParams makeStandardDefaultSearchParams() noexcept {
 constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	SearchParams p{};
 	p.nnueValueScale = 94;
-	p.razorMaxDepth = 14;
+	p.razorMaxDepth = 56;
 	p.razorBase = 44;
 	p.razorQuad = 12;
-	p.futilityMaxDepth = 24;
+	p.futilityMaxDepth = 96;
 	p.futilityBase = 34;
 	p.futilitySlope = 33;
 	p.futilityTtSlope = 45;
-	p.iirCutDepth = 7;
-	p.iirReduction = 2;
+	p.iirCutDepth = 28;
+	p.iirReduction = 8;
+	p.pvTtLagSlope = 19;
+	p.pvTtLagMax = 29;
 	p.lmpDepthCoeff = 12;
 	p.lmpBase = 1;
-	p.trivialPruneDepth = 3;
-	p.dispersedPruneDepth = 3;
+	p.trivialPruneDepth = 12;
+	p.dispersedPruneDepth = 12;
 	p.dispersedDistance = 2;
 	p.qsearchQuietLimit = 5;
 	p.aspirationMinDepth = 5;
@@ -351,17 +385,23 @@ constexpr SearchParams makeRenjuDefaultSearchParams() noexcept {
 	p.policyLmrCutNode = 100;
 	p.policyLmrNotImproving = 50;
 	p.policyLmrGivesThreat = 100;
-	p.policyLmrUselessDefend = 2;
-	p.policyPruneMaxDepth = 16;
+	p.policyLmrUselessDefend = 8;
+	p.policyPruneMaxDepth = 64;
 	p.policyPruneBias = 351;
 	p.policyPruneSlope = 25;
 	p.lmrDeeperBase = 45;
 	p.lmrDeeperSlope = 2;
-	p.singularMinDepth = 10;
-	p.singularTtDepthMargin = 6;
+	p.lmrDeeperExt = 8;
+	p.lmrShallowerRed = 8;
+	p.singularMinDepth = 40;
+	p.singularTtDepthMargin = 24;
 	p.singularBetaSlope = 150;
 	p.singularDepthPct = 50;
 	p.singularDoubleExtMargin = 50;
+	p.singularExt = 8;
+	p.singularDoubleExt = 16;
+	p.singularNegExt = 8;
+	p.nearB4Ext = 4;
 	p.cont1HistoryPct = 100;
 	p.cont2HistoryPct = 100;
 	p.historyHighFailMargin = 100;

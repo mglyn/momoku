@@ -328,13 +328,13 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, S
 						 const SearchParams& params);
 
 SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-									 Square lastOppMove, Square move, Depth bonus = 2);
+									 Square lastOppMove, Square move, int bonusQ = 8);
 
 SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth depth, bool ttHit, Square ttMove,
-										SearchDepth ttDepth);
+										SearchDepth ttDepth, int slopeHundredths = 19, int maxQuarterHalfPlies = 29);
 
 SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase = 45,
-									   int deeperSlope = 2);
+									   int deeperSlope = 2, int deeperExtQ = 8, int shallowerRedQ = 8);
 
 struct SingularDecision {
 	SearchDepth extension = 0.0f;
@@ -342,10 +342,11 @@ struct SingularDecision {
 };
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
-										   bool pvNode, bool allowDoubleExt, int doubleExtMargin = 50);
+										   bool pvNode, bool allowDoubleExt, int doubleExtMargin = 50, int extQ = 8,
+										   int doubleExtQ = 16, int negExtQ = 8);
 
 SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
-									 bool isThreat, FType moveThreat, Square prevUsMove, Square move);
+									 bool isThreat, FType moveThreat, Square prevUsMove, Square move, int extQ = 4);
 
 int compute_rfp_margin(SearchDepth depth, bool improving, bool hasTtMove, const SearchParams& params);
 

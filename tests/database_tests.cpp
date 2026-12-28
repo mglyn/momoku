@@ -1170,7 +1170,7 @@ void test_pr45_review_regressions() {
 				check(iirEng.db_put(RULE_BOARD_SIZE, blk, blockRec, iirErr), "put losingSeq sibling block failed");
 			}
 			iirEng.set_options("timeout_turn", 0);
-			for (int iirRed : {2, 0}) {
+			for (int iirRed : {defaultSearchParams(Rule::Freestyle).iirReduction, 0}) {
 				check(iirEng.set_options("IIRReduction", iirRed), "set IIRReduction for R12-P1-01 failed");
 				for (int d : {1, 2, 3, 4, 5, 6}) {
 					iirEng.set_options("depth_limit", d);

@@ -6443,7 +6443,7 @@ const runCase = async (job, moves) => {
     def test_spsa_orthogonal_groups_and_scope_guards(self) -> None:
         """SearchParams catalog exposes orthogonal tuneGroup/tuneScope and blocks fixed/inactive SPSA picks."""
         catalog = mc.load_tunable_params_from_source(REPO_ROOT, rule="freestyle")
-        self.assertEqual(len(catalog), 63)
+        self.assertEqual(len(catalog), 71)
         by_name = {p["name"]: p for p in catalog}
         self.assertEqual(by_name["MoveOverhead"]["scope"], "fixed")
         for removed in (
@@ -6462,12 +6462,12 @@ const runCase = async (job, moves) => {
         std_by_name = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="standard")}
         rj_by_name = {p["name"]: p for p in mc.load_tunable_params_from_source(REPO_ROOT, rule="renju")}
         self.assertEqual(std_by_name["NNUEValueScale"]["default"], 95)
-        self.assertEqual(std_by_name["PolicyPruneMaxDepth"]["default"], 16)
+        self.assertEqual(std_by_name["PolicyPruneMaxDepth"]["default"], 64)
         self.assertEqual(rj_by_name["NNUEValueScale"]["default"], 94)
         self.assertEqual(rj_by_name["FutilityTtSlope"]["default"], 45)
         self.assertEqual(rj_by_name["LMPDepthCoeff"]["default"], 12)
         self.assertEqual(rj_by_name["PolicyPruneBias"]["default"], 351)
-        self.assertEqual(rj_by_name["PolicyPruneMaxDepth"]["default"], 16)
+        self.assertEqual(rj_by_name["PolicyPruneMaxDepth"]["default"], 64)
 
         # Orthogonal groups resolve to exact expected sets.
         g_policy = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="policy_lmr")
@@ -6490,7 +6490,7 @@ const runCase = async (job, moves) => {
             },
         )
         g_fwd = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="forward_pruning")
-        self.assertEqual(len(g_fwd), 10)
+        self.assertEqual(len(g_fwd), 16)
         g_sing = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="singular")
         self.assertEqual(
             {p["name"] for p in g_sing},
@@ -6500,6 +6500,10 @@ const runCase = async (job, moves) => {
                 "SingularBetaSlope",
                 "SingularDepthPct",
                 "SingularDoubleExtMargin",
+                "SingularExt",
+                "SingularDoubleExt",
+                "SingularNegExt",
+                "NearB4Ext",
             },
         )
         g_ord = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", group="ordering")
@@ -6511,10 +6515,10 @@ const runCase = async (job, moves) => {
 
         # Legacy --category all excludes fixed, classical-only (under NNUE), and clock-only (under movetime/nodes).
         cat_all_clock = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False, mode="clock")
-        self.assertEqual(len(cat_all_clock), 60)
+        self.assertEqual(len(cat_all_clock), 68)
         cat_all_mt = mc._resolve_spsa_cli_params(REPO_ROOT, "freestyle", category="all", no_nnue=False, mode="movetime")
         cat_all_names = {p["name"] for p in cat_all_mt}
-        self.assertEqual(len(cat_all_names), 50)
+        self.assertEqual(len(cat_all_names), 58)
         for excluded in (
             "MoveOverhead",
             "PolicySelfWeight",

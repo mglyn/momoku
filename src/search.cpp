@@ -101,7 +101,7 @@ bool should_apply_policy_lmr(bool moveFromPicker, bool mpHasPolicyScore, SearchD
 bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, SearchDepth depth, int moveScore,
 						 const SearchParams& params) {
 	if (!moveFromPicker || !mpHasPolicyScore || opT5 || params.policyPruneMaxDepth <= 0 || depth <= 0.0f ||
-		depth >= static_cast<SearchDepth>(params.policyPruneMaxDepth) || params.nnuePolicyWeight <= 0)
+		depth >= quarterHalfPlies(params.policyPruneMaxDepth) || params.nnuePolicyWeight <= 0)
 		return false;
 	const float rhs =
 		(static_cast<float>(params.policyPruneBias) - static_cast<float>(params.policyPruneSlope) * depth) *
@@ -110,32 +110,36 @@ bool should_policy_prune(bool moveFromPicker, bool mpHasPolicyScore, int opT5, S
 }
 
 SearchDepth useless_defend_lmr_bonus(bool applyPolicyLmr, bool blockReductionAndLmp, int opT, FType oppMoveThreat,
-									 Square lastOppMove, Square move, Depth bonus) {
+									 Square lastOppMove, Square move, int bonusQ) {
 	if (!applyPolicyLmr || blockReductionAndLmp || !opT || oppMoveThreat >= T4 || lastOppMove == Square::NONE ||
-		bonus <= 0)
+		bonusQ <= 0)
 		return 0.0f;
-	return Square::distance(lastOppMove, move) > 4 ? static_cast<SearchDepth>(bonus) : 0.0f;
+	return Square::distance(lastOppMove, move) > 4 ? quarterHalfPlies(bonusQ) : 0.0f;
 }
 
 SearchDepth compute_pv_tt_lag_reduction(bool rootNode, bool pvNode, SearchDepth depth, bool ttHit, Square ttMove,
-										SearchDepth ttDepth) {
-	if (rootNode || !pvNode || depth <= 2.0f || !ttHit || ttMove == Square::NONE)
+										SearchDepth ttDepth, int slopeHundredths, int maxQuarterHalfPlies) {
+	static_assert(static_cast<float>(19) / 100.0f == 0.19f && quarterHalfPlies(29) == 7.25f,
+				  "Default PvTtLagSlope/PvTtLagMax must match legacy float literals bit-for-bit");
+	if (rootNode || !pvNode || depth <= 2.0f || !ttHit || ttMove == Square::NONE || slopeHundredths <= 0 ||
+		maxQuarterHalfPlies <= 0)
 		return 0.0f;
 	const float lag = depth - std::max<SearchDepth>(0.0f, ttDepth);
 	if (lag <= 0.0f)
 		return 0.0f;
-	// Rapfi IIR_REDUCTION_TT (~0.19) capped at 3.6 plies (7.25 half-plies), quantized to exact
-	// 0.25 half-ply (1/8 full ply) dyadic steps for lossless 10-bit TT round-trip.
-	const float rawHalfPlies = std::min(7.25f, lag * 0.19f);
+	// Rapfi IIR_REDUCTION_TT (~0.19) capped at maxQuarterHalfPlies * 0.25 half-plies (default 7.25),
+	// quantized to exact 0.25 half-ply (1/8 full ply) dyadic steps for lossless 10-bit TT round-trip.
+	const float rawHalfPlies =
+		std::min(quarterHalfPlies(maxQuarterHalfPlies), lag * (static_cast<float>(slopeHundredths) / 100.0f));
 	return static_cast<SearchDepth>(std::floor(rawHalfPlies * 4.0f + 0.5f)) * 0.25f;
 }
 
 SearchDepth near_b4_ttmove_extension(bool useNnue, bool rootNode, int opT5, bool isTtMove, int ply, Depth rootDepth,
-									 bool isThreat, FType moveThreat, Square prevUsMove, Square move) {
+									 bool isThreat, FType moveThreat, Square prevUsMove, Square move, int extQ) {
 	if (!useNnue || rootNode || opT5 || !isTtMove || ply >= rootDepth * 2 || !isThreat || moveThreat < T4 ||
-		prevUsMove == Square::NONE)
+		prevUsMove == Square::NONE || extQ <= 0)
 		return 0.0f;
-	return Square::distance(prevUsMove, move) <= 4 ? 1.0f : 0.0f;
+	return Square::distance(prevUsMove, move) <= 4 ? quarterHalfPlies(extQ) : 0.0f;
 }
 
 uint64_t compute_mt_node_batch_size(size_t nodeLimit, size_t threadCount) {
@@ -207,28 +211,30 @@ SearchDepth compute_lmr_reduction(SearchDepth depth, int moveCount, SearchDepth 
 }
 
 SearchDepth compute_lmr_research_depth(SearchDepth newDepth, Value value, Value bestValue, int deeperBase,
-									   int deeperSlope) {
+									   int deeperSlope, int deeperExtQ, int shallowerRedQ) {
 	if (!is_valid(bestValue) || is_decisive(bestValue) || is_decisive(value))
 		return newDepth;
 	const bool doDeeper = static_cast<float>(value) > static_cast<float>(bestValue) + static_cast<float>(deeperBase) +
 														  static_cast<float>(deeperSlope) * newDepth;
 	const bool doShallower = !doDeeper && static_cast<float>(value) < static_cast<float>(bestValue) + newDepth;
-	const SearchDepth researchDepth = newDepth + (doDeeper ? 2.0f : 0.0f) - (doShallower ? 2.0f : 0.0f);
+	const SearchDepth researchDepth = newDepth + (doDeeper ? quarterHalfPlies(std::max(0, deeperExtQ)) : 0.0f) -
+									  (doShallower ? quarterHalfPlies(std::max(0, shallowerRedQ)) : 0.0f);
 	return std::clamp<SearchDepth>(researchDepth, 1.0f, static_cast<SearchDepth>(MAX_PLY - 1));
 }
 
 SingularDecision compute_singular_decision(Value singularValue, Value singularBeta, Value ttValue, Value beta,
-										   bool pvNode, bool allowDoubleExt, int doubleExtMargin) {
+										   bool pvNode, bool allowDoubleExt, int doubleExtMargin, int extQ,
+										   int doubleExtQ, int negExtQ) {
 	if (singularValue < singularBeta) {
-		SearchDepth ext = 2.0f;
+		SearchDepth ext = quarterHalfPlies(std::max(0, extQ));
 		if (!pvNode && allowDoubleExt && singularValue < singularBeta - doubleExtMargin)
-			ext = 4.0f;
+			ext = std::max(ext, quarterHalfPlies(std::max(0, doubleExtQ)));
 		return {ext, false};
 	}
 	if (singularBeta >= beta)
 		return {0.0f, true};
 	if (ttValue >= beta)
-		return {-2.0f, false};
+		return {-quarterHalfPlies(std::max(0, negExtQ)), false};
 	return {0.0f, false};
 }
 
@@ -1323,7 +1329,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int razorMargin = static_cast<int>(static_cast<float>(params.razorQuad) * depth * depth +
 												 static_cast<float>(params.razorBase));
 		if (!opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) && !PvNode &&
-			depth < static_cast<float>(params.razorMaxDepth) && !is_win(alpha) && eval + razorMargin < alpha) {
+			depth < quarterHalfPlies(params.razorMaxDepth) && !is_win(alpha) && eval + razorMargin < alpha) {
 			value = qsearch(NonPV, pos, ss, alpha, alpha + 1);
 			if (value <= alpha || threads.stop.load(std::memory_order_relaxed))
 				return value;
@@ -1338,7 +1344,7 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 		const int futMargin = compute_rfp_margin(depth, improving, ttData.move != Square::NONE, params);
 		const bool contB4 = ss->ply >= 4 && (ss - 2)->moveFT[us] >= T4 && (ss - 4)->moveFT[us] >= T4;
 		if (!PvNode && !opT && !opHasT4H3 && !ruleGuards.blockStaticPruning && !DbSearch::has_determined_label(db) &&
-			!ss->ttPv && !contB4 && depth < static_cast<float>(params.futilityMaxDepth) && !is_loss(beta) &&
+			!ss->ttPv && !contB4 && depth < quarterHalfPlies(params.futilityMaxDepth) && !is_loss(beta) &&
 			!is_win(eval) && eval - futMargin >= beta) {
 			return (eval + beta) / 2;
 		}
@@ -1349,15 +1355,15 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 	// Skip IIR on nodes with a determined DB label (matching Razoring/RFP) so shallow PV searches
 	// never dive straight into raw qsearch() and drop an already-hit trusted LABEL_WIN/LABEL_LOSE.
 	if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
-		params.iirReduction > 0 && (PvNode || (cutNode && depth >= static_cast<SearchDepth>(params.iirCutDepth))) &&
+		params.iirReduction > 0 && (PvNode || (cutNode && depth >= quarterHalfPlies(params.iirCutDepth))) &&
 		!ttData.move) {
-		depth -= static_cast<SearchDepth>(params.iirReduction);
+		depth -= quarterHalfPlies(params.iirReduction);
 		if (depth < 0.5f)
 			return qsearch(PvNode ? PV : NonPV, pos, ss, alpha, beta);
 	} else if (!rootNode && !ruleGuards.blockReductionAndLmp && !DbSearch::has_determined_label(db) &&
 			   params.iirReduction > 0) {
-		const SearchDepth ttLagRed =
-			compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move, ttData.depth);
+		const SearchDepth ttLagRed = compute_pv_tt_lag_reduction(rootNode, PvNode, depth, ttHit, ttData.move,
+																 ttData.depth, params.pvTtLagSlope, params.pvTtLagMax);
 		if (ttLagRed > 0.0f) {
 			depth -= ttLagRed;
 			if (depth < 0.5f)
@@ -1487,7 +1493,7 @@ moves_loop:
 		if (canPruneLoop && !is_loss(bestValue)) {
 
 			// Prune distracted defence move which is likely to delay a winning line
-			if (opT && ss->moveFT[op] < T4 && depth <= params.dispersedPruneDepth) {
+			if (opT && ss->moveFT[op] < T4 && depth <= quarterHalfPlies(params.dispersedPruneDepth)) {
 				int disop = st.move != Square::NONE ? Square::distance(st.move, move) : 0;
 				int disus = pos.prevst().move != Square::NONE ? Square::distance(pos.prevst().move, move) : 0;
 				if (disus > params.dispersedDistance && disop > params.dispersedDistance)
@@ -1495,7 +1501,7 @@ moves_loop:
 			}
 
 			// Skip trivial moves at lower depth (continue instead of break so later tactical moves are never skipped)
-			if (trivialMove && depth <= params.trivialPruneDepth)
+			if (trivialMove && depth <= quarterHalfPlies(params.trivialPruneDepth))
 				continue;
 
 			// Direct shallow policy pruning: MovePicker yields NNUE-scored moves in descending
@@ -1508,10 +1514,9 @@ moves_loop:
 		newDepth = depth - (opT5 ? 0.0f : (opT ? 1.0f : 2.0f));
 
 		// Step 14. Singular extensions & multi-cut pruning
-		if (!rootNode && depth >= static_cast<SearchDepth>(params.singularMinDepth) && move == ttData.move &&
+		if (!rootNode && depth >= quarterHalfPlies(params.singularMinDepth) && move == ttData.move &&
 			excludedMove == Square::NONE && !opT5 && ttHit && is_valid(ttData.value) && !is_decisive(ttData.value) &&
-			(ttData.bound & BOUND_LOWER) &&
-			ttData.depth >= depth - static_cast<SearchDepth>(params.singularTtDepthMargin) &&
+			(ttData.bound & BOUND_LOWER) && ttData.depth >= depth - quarterHalfPlies(params.singularTtDepthMargin) &&
 			ss->ply < thisThread->rootDepth * 2) {
 			const Value singularBeta = std::max<Value>(
 				ttData.value - static_cast<Value>((depth * static_cast<float>(params.singularBetaSlope)) / 100.0f),
@@ -1545,7 +1550,8 @@ moves_loop:
 				} else {
 					const SingularDecision decision =
 						compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
-												  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
+												  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin,
+												  params.singularExt, params.singularDoubleExt, params.singularNegExt);
 					if (decision.multiCut)
 						return singularBeta;
 					if (decision.extension != 0.0f)
@@ -1555,7 +1561,8 @@ moves_loop:
 			} else {
 				const SingularDecision decision =
 					compute_singular_decision(value, singularBeta, ttData.value, beta, PvNode,
-											  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin);
+											  ss->ply < thisThread->rootDepth, params.singularDoubleExtMargin,
+											  params.singularExt, params.singularDoubleExt, params.singularNegExt);
 				if (decision.multiCut)
 					return singularBeta;
 				if (decision.extension != 0.0f)
@@ -1564,9 +1571,9 @@ moves_loop:
 			}
 		} else if (const SearchDepth ttExt = near_b4_ttmove_extension(
 					   useNnue, rootNode, opT5, move == ttData.move, ss->ply, thisThread->rootDepth,
-					   pos.isThreatType(us, ss->moveFT[us]), ss->moveFT[us], pos.prevst().move, move);
+					   pos.isThreatType(us, ss->moveFT[us]), ss->moveFT[us], pos.prevst().move, move, params.nearB4Ext);
 				   ttExt > 0.0f) {
-			// Rapfi-style near-B4 ttMove half-ply extension when singular extension did not run.
+			// Rapfi-style near-B4 ttMove sub-ply extension when singular extension did not run.
 			newDepth = std::min<SearchDepth>(newDepth + ttExt, static_cast<SearchDepth>(MAX_PLY - 1));
 		}
 
@@ -1602,7 +1609,8 @@ moves_loop:
 			value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, lmrDepth, childCutNode);
 			if (lmrDepth < newDepth && value > alpha && !threads.stop.load(std::memory_order_relaxed)) {
 				const SearchDepth researchDepth =
-					compute_lmr_research_depth(newDepth, value, bestValue, params.lmrDeeperBase, params.lmrDeeperSlope);
+					compute_lmr_research_depth(newDepth, value, bestValue, params.lmrDeeperBase, params.lmrDeeperSlope,
+											   params.lmrDeeperExt, params.lmrShallowerRed);
 				if (researchDepth > lmrDepth)
 					value = -search<UseDb>(NonPV, pos, ss + 1, -alpha - 1, -alpha, researchDepth, !cutNode);
 			}
