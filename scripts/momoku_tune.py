@@ -2289,8 +2289,13 @@ def play_opening_pair(
 ANOMALY_EVAL_SWING_CP = 1000
 ANOMALY_EVAL_REVERSAL_EDGE_CP = 200
 ANOMALY_BLUNDER_TO_MATE_PREV_CP = 150
+ANOMALY_SHORT_BLUNDER_MATE_PLIES = 4
+ANOMALY_SHORT_BLUNDER_MIN_WARN_COUNT = 3
 ANOMALY_HIGH_MATE_PLIES = 12
 ANOMALY_SHORT_MATE_PLIES = 16
+ANOMALY_ASYM_BLUNDER_MIN_DIFF = 6
+ANOMALY_ASYM_BLUNDER_MIN_RATIO = 1.8
+ANOMALY_ASYM_BLUNDER_ALPHA = 0.01
 ANOMALY_LOW_CLOCK_MS = 200.0
 ANOMALY_LOW_CLOCK_PRE_INC_MS = 20.0
 ANOMALY_FAST_FIVE_MAX_PLIES = 28
@@ -2300,6 +2305,12 @@ ANOMALY_COLOR_ASYM_MIN_PAIRS = 50
 ANOMALY_COLOR_ASYM_Z = 3.5
 ANOMALY_COLOR_ASYM_MIN_DIFF = 0.08
 
+_ANOMALY_SEVERITY_RANK = {
+    "high": 0,
+    "warn": 1,
+    "info": 2,
+}
+
 _ANOMALY_KIND_RANK = {
     "mate_flip": 0,
     "phantom_win": 1,
@@ -2308,6 +2319,43 @@ _ANOMALY_KIND_RANK = {
     "eval_cliff": 4,
     "low_clock": 5,
 }
+
+
+def _anomaly_event_rank(kind: str, severity: str) -> tuple[int, int]:
+    return (_ANOMALY_SEVERITY_RANK.get(severity, 9), _ANOMALY_KIND_RANK.get(kind, 99))
+
+
+def binomial_upper_tail_p(k: int, n: int) -> float:
+    """Exact one-sided P(Bin(n, 0.5) >= k) for asymmetric tactical regression checks."""
+    if n <= 0 or k <= 0:
+        return 1.0
+    if k > n:
+        return 0.0
+    log_half_n = -n * math.log(2.0)
+    lg_n1 = math.lgamma(n + 1)
+    total = 0.0
+    for i in range(k, n + 1):
+        total += math.exp(lg_n1 - math.lgamma(i + 1) - math.lgamma(n - i + 1) + log_half_n)
+    return min(1.0, max(0.0, total))
+
+
+def is_asymmetric_blunder_spike(cand_cnt: int, base_cnt: int) -> bool:
+    """True when cand's short-mate blunder count significantly exceeds base's (one-sided p < 0.01)."""
+    return (
+        cand_cnt >= base_cnt + ANOMALY_ASYM_BLUNDER_MIN_DIFF
+        and cand_cnt >= base_cnt * ANOMALY_ASYM_BLUNDER_MIN_RATIO
+        and binomial_upper_tail_p(cand_cnt, cand_cnt + base_cnt) < ANOMALY_ASYM_BLUNDER_ALPHA
+    )
+
+
+def is_asymmetric_tournament_blunder_spike(top_cnt: int, second_cnt: int, median_cnt: float) -> bool:
+    """True when one tournament participant's short-mate blunders significantly exceed all others."""
+    min_floor = ANOMALY_ASYM_BLUNDER_MIN_DIFF + 1
+    return (
+        top_cnt >= max(min_floor, second_cnt + ANOMALY_ASYM_BLUNDER_MIN_DIFF)
+        and top_cnt >= max(float(min_floor), median_cnt * ANOMALY_ASYM_BLUNDER_MIN_RATIO)
+        and binomial_upper_tail_p(top_cnt, top_cnt + second_cnt) < ANOMALY_ASYM_BLUNDER_ALPHA
+    )
 
 
 def _is_upper_bound(bound: Any) -> bool:
@@ -2366,13 +2414,17 @@ def effective_blunder_mate_plies(cur_cp: Any, prev_ply: Any, ply: Any) -> int | 
 def classify_blunder_to_mate(
     prev_cp: Any, cur_cp: Any, prev_ply: Any, ply: Any
 ) -> tuple[str, str] | None:
-    """Classify a non-losing/winning -> mated transition into high (short mate) vs warn (deep VCT).
+    """Classify a non-losing/winning -> mated transition by effective mate distance.
 
-    - Short mate (effective_mate_plies <= ANOMALY_HIGH_MATE_PLIES, prev_cp >= 0):
-      ("blunder_to_mate", "high") — likely a real tactical blunder or search/pruning blind spot.
+    - Immediate winning blunder (effective_mate_plies <= ANOMALY_SHORT_BLUNDER_MATE_PLIES
+      and prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP):
+      ("blunder_to_mate", "warn") — likely missed 1-2 turn winning/defensive tactic.
+    - Short tactical horizon (effective_mate_plies <= ANOMALY_HIGH_MATE_PLIES, prev_cp >= 0):
+      ("blunder_to_mate", "info") — normal fast-TC VCF/VCT horizon telemetry; never alerts
+      standalone on symmetric counts, but still feeds `asymmetric_blunders` regression checks.
     - Deep VCT horizon (effective_mate_plies > ANOMALY_HIGH_MATE_PLIES, with either
       prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or effective_mate_plies <= ANOMALY_SHORT_MATE_PLIES):
-      ("deep_blunder_to_mate", "warn") — kept for review without triggering false high alerts.
+      ("deep_blunder_to_mate", "info") — reference horizon telemetry only.
     """
     if not (isinstance(prev_cp, int) and not isinstance(prev_cp, bool)):
         return None
@@ -2381,10 +2433,12 @@ def classify_blunder_to_mate(
     eff_plies = effective_blunder_mate_plies(cur_cp, prev_ply, ply)
     if eff_plies is None:
         return None
+    if eff_plies <= ANOMALY_SHORT_BLUNDER_MATE_PLIES and prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP:
+        return ("blunder_to_mate", "warn")
     if eff_plies <= ANOMALY_HIGH_MATE_PLIES:
-        return ("blunder_to_mate", "high")
+        return ("blunder_to_mate", "info")
     if prev_cp >= ANOMALY_BLUNDER_TO_MATE_PREV_CP or eff_plies <= ANOMALY_SHORT_MATE_PLIES:
-        return ("deep_blunder_to_mate", "warn")
+        return ("deep_blunder_to_mate", "info")
     return None
 
 
@@ -2450,11 +2504,11 @@ def detect_game_anomalies(
     - `mate_flip` (high): same side claims a confirmed win (>= +30000, non-upperbound)
       and later flips to a confirmed loss (<= -30000, non-lowerbound).
     - `phantom_win` (high): same side claims an exact winning mate score yet fails to win.
-    - `blunder_to_mate` (high): same side drops from >= 0 cp to a short mate (effective distance
-      <= 12 plies from the next own turn, accounting for skipped forced single-moves).
-    - `deep_blunder_to_mate` (warn): same side drops from >= +150 cp to a deeper mate (> 12 plies),
+    - `blunder_to_mate` (warn when eff <= 4 plies and prev_cp >= +150; otherwise info for eff <= 12):
+      same side drops from >= 0 cp to a short mate (accounting for skipped forced single-moves).
+    - `deep_blunder_to_mate` (info): same side drops from >= +150 cp to a deeper mate (> 12 plies),
       or from >= 0 cp to a 13-16 ply mate (typical Freestyle VCT horizon jump).
-    - `eval_cliff` (warn): same side drops >= 1000 cp crossing from >= +200 to <= -200
+    - `eval_cliff` (info): same side drops >= 1000 cp crossing from >= +200 to <= -200
       in one turn (non-mate scores, aspiration-bound filtered).
     - `low_clock` (warn): remaining post-increment clock drops below the TC-scaled near-forfeit
       threshold (`low_clock_threshold_ms(tc_ms)`, pre-increment margin capped at 200 ms) without forfeiting.
@@ -2530,21 +2584,22 @@ def detect_game_anomalies(
         elif side in prev_entry and not had_mate_flip[side]:
             p_ply, p_move, p_score, p_bound, p_depth = prev_entry[side]
             # 2. blunder_to_mate / deep_blunder_to_mate: non-losing/winning -> suddenly mated.
-            #    Keep at most one event per side, but never let an earlier deep VCT warn
-            #    suppress a subsequent high-severity short-mate blunder.
+            #    Keep at most one event per side, preserving the highest-priority tier
+            #    (warn short blunder > info <=12p blunder > info deep VCT).
             prev_blunder = blunder_mate_event.get(side)
             blunder_cls = (
                 classify_blunder_to_mate(p_score, score, p_ply, ply)
                 if (
-                    (prev_blunder is None or prev_blunder["severity"] != "high")
-                    and not _is_upper_bound(p_bound)
+                    not _is_upper_bound(p_bound)
                     and not _is_lower_bound(bound)
                 )
                 else None
             )
             if blunder_cls is not None:
                 b_kind, b_sev = blunder_cls
-                if prev_blunder is None or b_sev == "high":
+                if prev_blunder is None or _anomaly_event_rank(b_kind, b_sev) < _anomaly_event_rank(
+                    prev_blunder["kind"], prev_blunder["severity"]
+                ):
                     blunder_mate_event[side] = {
                         "kind": b_kind,
                         "severity": b_sev,
@@ -2572,7 +2627,7 @@ def detect_game_anomalies(
             ):
                 cand_ev = {
                     "kind": "eval_cliff",
-                    "severity": "warn",
+                    "severity": "info",
                     "side": side,
                     "ply": ply,
                     "prev_ply": p_ply,
@@ -2654,7 +2709,7 @@ def detect_game_anomalies(
 
     events.sort(
         key=lambda e: (
-            0 if e["severity"] == "high" else 1,
+            _ANOMALY_SEVERITY_RANK.get(e["severity"], 9),
             _ANOMALY_KIND_RANK.get(e["kind"], 99),
             -abs(e["swing_cp"] or 0),
             e.get("ply", 0),
@@ -2738,6 +2793,9 @@ class MatchAnomalyTracker:
         self.kind_counts: dict[str, int] = {}
         self.kind_role_counts: dict[str, dict[str, int]] = {}
         self.role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
+        self.role_blunder_counts: dict[str, int] = {"cand": 0, "base": 0}
+        self.short_blunder_warn_counts: dict[str, int] = {"cand": 0, "base": 0}
+        self.info_event_count = 0
         self.game_events: list[dict[str, Any]] = []
 
     def add_pair(self, pair: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2775,12 +2833,19 @@ class MatchAnomalyTracker:
         )
         for ev in evs:
             k = ev["kind"]
+            sev = ev["severity"]
             self.kind_counts[k] = self.kind_counts.get(k, 0) + 1
             rc = self.kind_role_counts.setdefault(k, {"cand": 0, "base": 0})
             if ev["role"] in rc:
                 rc[ev["role"]] += 1
-            if ev["severity"] == "high" and ev["role"] in self.role_high_counts:
+            if sev == "high" and ev["role"] in self.role_high_counts:
                 self.role_high_counts[ev["role"]] += 1
+            if k == "blunder_to_mate" and ev["role"] in self.role_blunder_counts:
+                self.role_blunder_counts[ev["role"]] += 1
+                if sev == "warn":
+                    self.short_blunder_warn_counts[ev["role"]] += 1
+            if sev == "info":
+                self.info_event_count += 1
             rec = dict(ev)
             rec["seq"] = pair.get("seq", self.pairs)
             g_src = g1 if ev["game"] == "a" else g2
@@ -2794,7 +2859,7 @@ class MatchAnomalyTracker:
     def _trim_events(self) -> None:
         self.game_events.sort(
             key=lambda e: (
-                0 if e["severity"] == "high" else 1,
+                _ANOMALY_SEVERITY_RANK.get(e["severity"], 9),
                 _ANOMALY_KIND_RANK.get(e["kind"], 99),
                 -abs(e.get("swing_cp") or 0),
                 e.get("pair_idx", 0),
@@ -2806,11 +2871,10 @@ class MatchAnomalyTracker:
         self._trim_events()
         warnings: list[dict[str, Any]] = []
 
-        # 1. High-severity tactical anomalies
+        # 1. High-severity tactical bug anomalies (zero tolerance)
         for kind, title in (
             ("mate_flip", "正负杀反转 (Mate Flip)"),
             ("phantom_win", "虚报必胜未赢 (Phantom Win)"),
-            ("blunder_to_mate", "优势/均势突遭绝杀 (Blunder to Mate)"),
         ):
             cnt = self.kind_counts.get(kind, 0)
             if cnt > 0:
@@ -2825,51 +2889,56 @@ class MatchAnomalyTracker:
                         "count": cnt,
                         "detail": (
                             f"检测到 {cnt} 起 {kind}（{self.cand_label}: {c_cnt}, "
-                            f"{self.base_label}: {b_cnt}），疑似搜索/剪枝/着法生成存在战术盲区。"
+                            f"{self.base_label}: {b_cnt}），疑似搜索/剪枝/TT 存在战术逻辑错误。"
                         ),
                     }
                 )
 
-        # 2. Asymmetric high-severity blunders between cand & base
+        # 2. Asymmetric tactical regression between cand & base (high-bug concentration
+        #    or statistically significant short-mate blunder spike on cand, p < 0.01)
         ch, bh = self.role_high_counts["cand"], self.role_high_counts["base"]
+        cb, bb = self.role_blunder_counts["cand"], self.role_blunder_counts["base"]
         if ch >= bh + 3 and ch >= max(3, bh * 2):
             warnings.append(
                 {
                     "code": "asymmetric_blunders",
                     "severity": "high",
-                    "title": f"{self.cand_label} 战术漏杀显著偏多",
+                    "title": f"{self.cand_label} 高危战术异常显著偏多",
                     "count": ch,
                     "detail": f"{self.cand_label} 触发 {ch} 次高危战术异常，显著高于 {self.base_label} 的 {bh} 次。",
                 }
             )
-
-        # 3. Deep VCT horizon, non-mate eval cliff & low clock warnings
-        deep_cnt = self.kind_counts.get("deep_blunder_to_mate", 0)
-        if deep_cnt > 0:
-            rc = self.kind_role_counts.get("deep_blunder_to_mate", {})
-            c_cnt = int(rc.get("cand", 0))
-            b_cnt = int(rc.get("base", 0))
+        elif is_asymmetric_blunder_spike(cb, bb):
+            pval = binomial_upper_tail_p(cb, cb + bb)
             warnings.append(
                 {
-                    "code": "deep_blunder_to_mate",
-                    "severity": "warn",
-                    "title": "长 VCT 地平线被杀 (Deep Blunder to Mate)",
-                    "count": deep_cnt,
+                    "code": "asymmetric_blunders",
+                    "severity": "high",
+                    "title": f"{self.cand_label} 短杀漏算显著偏多",
+                    "count": cb,
                     "detail": (
-                        f"检测到 {deep_cnt} 起 deep_blunder_to_mate（{self.cand_label}: {c_cnt}, "
-                        f"{self.base_label}: {b_cnt}），属 > {ANOMALY_HIGH_MATE_PLIES} 步长杀地平线跳变。"
+                        f"{self.cand_label} 触发 {cb} 起 <= {ANOMALY_HIGH_MATE_PLIES} 步被杀，"
+                        f"显著高于 {self.base_label} 的 {bb} 起（单尾二项检验 p={pval:.4f} < {ANOMALY_ASYM_BLUNDER_ALPHA}），"
+                        "疑似新改动引入战术剪枝/着法生成盲区。"
                     ),
                 }
             )
-        cliff_cnt = self.kind_counts.get("eval_cliff", 0)
-        if cliff_cnt > 0:
+
+        # 3. Repeated ultra-short winning blunders (<= 4 eff plies from >= +150 cp) & low clock
+        sb_c, sb_b = self.short_blunder_warn_counts["cand"], self.short_blunder_warn_counts["base"]
+        sb_total = sb_c + sb_b
+        if sb_total >= ANOMALY_SHORT_BLUNDER_MIN_WARN_COUNT:
             warnings.append(
                 {
-                    "code": "eval_cliff",
+                    "code": "blunder_to_mate",
                     "severity": "warn",
-                    "title": "评估大幅反转跳变 (Eval Cliff)",
-                    "count": cliff_cnt,
-                    "detail": f"检测到 {cliff_cnt} 起单步跨零下跌 >= {ANOMALY_EVAL_SWING_CP} cp 的评估断崖。",
+                    "title": "超短必杀漏算 (Short Blunder to Mate)",
+                    "count": sb_total,
+                    "detail": (
+                        f"检测到 {sb_total} 起优势局面（>= +{ANOMALY_BLUNDER_TO_MATE_PREV_CP} cp）"
+                        f"在 <= {ANOMALY_SHORT_BLUNDER_MATE_PLIES} 步内突遭绝杀"
+                        f"（{self.cand_label}: {sb_c}, {self.base_label}: {sb_b}），建议排查直接威胁防守/剪枝。"
+                    ),
                 }
             )
         lc_cnt = self.kind_counts.get("low_clock", 0)
@@ -2953,6 +3022,7 @@ class MatchAnomalyTracker:
         return {
             "high_count": high_n,
             "warn_count": warn_n,
+            "info_event_count": self.info_event_count,
             "total_warnings": len(warnings),
             "kind_counts": dict(self.kind_counts),
             "warnings": warnings,
@@ -2974,14 +3044,20 @@ def summarize_match_anomalies(
 
 
 def _print_anomalies(anomalies: dict[str, Any]) -> None:
-    if not anomalies or (not anomalies.get("warnings") and not anomalies.get("game_events")):
+    if not anomalies:
         return
+    warns = anomalies.get("warnings") or []
+    act_evs = [e for e in (anomalies.get("game_events") or []) if e.get("severity") in ("high", "warn")]
+    if not warns and not act_evs:
+        return
+    info_n = int(anomalies.get("info_event_count", 0))
+    info_sfx = f", {info_n} horizon info" if info_n > 0 else ""
     print(
-        f"\n=== Anomaly warnings: {anomalies['high_count']} high, {anomalies['warn_count']} warn ==="
+        f"\n=== Anomaly warnings: {anomalies['high_count']} high, {anomalies['warn_count']} warn{info_sfx} ==="
     )
-    for w in anomalies.get("warnings", []):
+    for w in warns:
         print(f"  [{w['severity'].upper():>4}] {w['code']:<20} {w['detail']}")
-    for ev in anomalies.get("game_events", [])[:8]:
+    for ev in act_evs[:8]:
         print(f"    -> {format_anomaly_event(ev)}")
 
 
@@ -4841,6 +4917,7 @@ def render_match_html(out_dir: Path) -> Path:
     anoms_compact = {
         "high_count": anomalies["high_count"],
         "warn_count": anomalies["warn_count"],
+        "info_event_count": anomalies.get("info_event_count", 0),
         "total_warnings": anomalies["total_warnings"],
         "kind_counts": anomalies["kind_counts"],
         "warnings": anomalies["warnings"],
@@ -4849,7 +4926,8 @@ def render_match_html(out_dir: Path) -> Path:
     flagged_pairs: dict[int, int] = {}
     for ev in anomalies["game_events"]:
         pidx = int(ev.get("pair_idx", -1))
-        sev_rank = 2 if ev.get("severity") == "high" else 1
+        sev = ev.get("severity")
+        sev_rank = 2 if sev == "high" else (1 if sev == "warn" else 0)
         if sev_rank > flagged_pairs.get(pidx, 0):
             flagged_pairs[pidx] = sev_rank
 

@@ -72,7 +72,7 @@ VALID_DRAINING_POLICIES = ("strict", "elastic")
 VALID_TRUST_LEVELS = ("trusted", "community")
 COMMUNITY_FAULT_QUARANTINE_THRESHOLD = 5
 TOURNAMENT_PRIOR = 1e-4
-ANOMALY_SUMMARY_VERSION = 3
+ANOMALY_SUMMARY_VERSION = 4
 COORDINATOR_PROTOCOL_VERSION = 2
 LEGACY_REFERENCE_NPS = {"nnue": 218_000, "classical": 1_016_000}
 COORDINATOR_CAPABILITIES = (
@@ -980,7 +980,7 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
                 raise ValueError(f"task {res['task_idx']}: anomaly missing or invalid kind")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in ev["kind"]):
                 raise ValueError(f"task {res['task_idx']}: anomaly kind contains control characters")
-            if ev.get("severity") not in ("high", "warn"):
+            if ev.get("severity") not in ("high", "warn", "info"):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly severity {ev.get('severity')!r}")
             if ev.get("game") not in ("a", "b"):
                 raise ValueError(f"task {res['task_idx']}: invalid anomaly game {ev.get('game')!r}")
@@ -1628,6 +1628,9 @@ def analyze_cluster_job_anomalies(
 
     cand_default = _short_label(cfg.get("cand_ref") or "cand")
     base_default = _short_label(cfg.get("base_ref") or "base")
+    if not is_tour and cand_default == base_default:
+        cand_default = f"{cand_default} (cand)"
+        base_default = f"{base_default} (base)"
 
     op_ply_cache: dict[str, int] = {}
     op_moves_cache: dict[str, list[str]] = {}
@@ -1640,6 +1643,11 @@ def analyze_cluster_job_anomalies(
     kind_engine_counts: dict[str, dict[str, int]] = {}
     engine_high_counts: dict[str, int] = {}
     role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
+    engine_blunder_counts: dict[str, int] = {}
+    role_blunder_counts: dict[str, int] = {"cand": 0, "base": 0}
+    short_blunder_warn_engine_counts: dict[str, int] = {}
+    short_blunder_warn_role_counts: dict[str, int] = {"cand": 0, "base": 0}
+    info_event_count = 0
     game_events: list[dict[str, Any]] = []
     worker_eff_nps: dict[str, list[float]] = {}
     low_clock_thresholds: list[float] = []
@@ -1841,18 +1849,27 @@ def analyze_cluster_job_anomalies(
                         continue
                     low_clock_thresholds.append(row_lc_thresh)
                 sev = str(ev.get("severity") or "warn")
-                if k in ("blunder_to_mate", "deep_blunder_to_mate") and (
-                    isinstance(ev.get("prev_cp"), int)
-                    and not isinstance(ev.get("prev_cp"), bool)
-                    and isinstance(ev.get("cur_cp"), int)
-                    and not isinstance(ev.get("cur_cp"), bool)
-                ):
-                    reclass = mt.classify_blunder_to_mate(
-                        ev.get("prev_cp"), ev.get("cur_cp"), ev.get("prev_ply"), ev.get("ply")
-                    )
-                    if reclass is None:
-                        continue
-                    k, sev = reclass
+                if k in ("mate_flip", "phantom_win"):
+                    sev = "high"
+                elif k == "low_clock":
+                    sev = "warn"
+                elif k == "eval_cliff":
+                    sev = "info"
+                elif k in ("blunder_to_mate", "deep_blunder_to_mate"):
+                    if (
+                        isinstance(ev.get("prev_cp"), int)
+                        and not isinstance(ev.get("prev_cp"), bool)
+                        and isinstance(ev.get("cur_cp"), int)
+                        and not isinstance(ev.get("cur_cp"), bool)
+                    ):
+                        reclass = mt.classify_blunder_to_mate(
+                            ev.get("prev_cp"), ev.get("cur_cp"), ev.get("prev_ply"), ev.get("ply")
+                        )
+                        if reclass is None:
+                            continue
+                        k, sev = reclass
+                    else:
+                        sev = "info"
                 g_tag = str(ev.get("game") or "a")
                 side = str(ev.get("side") or "black")
                 is_cand = (side == "black") if g_tag == "a" else (side == "white")
@@ -1865,6 +1882,14 @@ def analyze_cluster_job_anomalies(
                 if sev == "high":
                     engine_high_counts[eng_lbl] = engine_high_counts.get(eng_lbl, 0) + 1
                     role_high_counts[role] = role_high_counts.get(role, 0) + 1
+                if k == "blunder_to_mate":
+                    engine_blunder_counts[eng_lbl] = engine_blunder_counts.get(eng_lbl, 0) + 1
+                    role_blunder_counts[role] = role_blunder_counts.get(role, 0) + 1
+                    if sev == "warn":
+                        short_blunder_warn_engine_counts[eng_lbl] = short_blunder_warn_engine_counts.get(eng_lbl, 0) + 1
+                        short_blunder_warn_role_counts[role] = short_blunder_warn_role_counts.get(role, 0) + 1
+                if sev == "info":
+                    info_event_count += 1
 
                 rec = dict(ev)
                 rec["kind"] = k
@@ -1883,7 +1908,7 @@ def analyze_cluster_job_anomalies(
 
     game_events.sort(
         key=lambda e: (
-            0 if e.get("severity") == "high" else 1,
+            mt._ANOMALY_SEVERITY_RANK.get(str(e.get("severity")), 9),
             mt._ANOMALY_KIND_RANK.get(str(e.get("kind")), 99),
             -abs(e.get("swing_cp") or 0),
             int(e.get("task_idx", 0)),
@@ -1893,11 +1918,10 @@ def analyze_cluster_job_anomalies(
 
     warnings: list[dict[str, Any]] = []
 
-    # 1. Tactical per-game alerts
+    # 1. High-severity tactical bug alerts (zero tolerance)
     for k, title in (
         ("mate_flip", "正负杀反转 (Mate Flip)"),
         ("phantom_win", "虚报必胜未赢 (Phantom Win)"),
-        ("blunder_to_mate", "优势/均势突遭绝杀 (Blunder to Mate)"),
     ):
         cnt = kind_counts.get(k, 0)
         if cnt > 0:
@@ -1909,73 +1933,105 @@ def analyze_cluster_job_anomalies(
                     "severity": "high",
                     "title": title,
                     "count": cnt,
-                    "detail": f"检测到 {cnt} 起 {k}（{eng_txt}），疑似存在战术搜索/剪枝/着法生成盲区。",
+                    "detail": f"检测到 {cnt} 起 {k}（{eng_txt}），疑似存在搜索/剪枝/TT 战术逻辑错误。",
                 }
             )
 
     if not is_tour:
         ch, bh = role_high_counts["cand"], role_high_counts["base"]
+        cb, bb = role_blunder_counts["cand"], role_blunder_counts["base"]
         if ch >= bh + 3 and ch >= max(3, bh * 2):
             warnings.append(
                 {
                     "code": "asymmetric_blunders",
                     "severity": "high",
-                    "title": f"{cand_default} 战术漏杀显著偏多",
+                    "title": f"{cand_default} 高危战术异常显著偏多",
                     "count": ch,
                     "detail": f"{cand_default} 触发 {ch} 次高危战术异常，显著高于 {base_default} 的 {bh} 次。",
                 }
             )
-    elif engine_high_counts:
-        all_labels = [str(p["label"]) for p in participants]
-        for lbl in engine_high_counts:
-            if lbl not in all_labels:
-                all_labels.append(lbl)
-        ranked = sorted(
-            ((engine_high_counts.get(lbl, 0), lbl) for lbl in all_labels),
-            key=lambda x: (-x[0], x[1]),
-        )
-        top_cnt, top_eng = ranked[0]
-        second_cnt = ranked[1][0] if len(ranked) >= 2 else 0
-        vals = sorted(c for c, _ in ranked)
-        mid_i = len(vals) // 2
-        med = float(vals[mid_i]) if len(vals) % 2 == 1 else (vals[mid_i - 1] + vals[mid_i]) / 2.0
-        if top_cnt >= 4 and top_cnt >= second_cnt + 3 and top_cnt >= max(4.0, med * 2.0):
+        elif mt.is_asymmetric_blunder_spike(cb, bb):
+            pval = mt.binomial_upper_tail_p(cb, cb + bb)
             warnings.append(
                 {
                     "code": "asymmetric_blunders",
                     "severity": "high",
-                    "title": f"{top_eng} 高危战术异常集中",
-                    "count": top_cnt,
-                    "detail": f"版本 {top_eng} 触发 {top_cnt} 次高危战术异常（显著高于其他参赛版本），建议重点复盘。",
+                    "title": f"{cand_default} 短杀漏算显著偏多",
+                    "count": cb,
+                    "detail": (
+                        f"{cand_default} 触发 {cb} 起 <= {mt.ANOMALY_HIGH_MATE_PLIES} 步被杀，"
+                        f"显著高于 {base_default} 的 {bb} 起（单尾二项检验 p={pval:.4f} < {mt.ANOMALY_ASYM_BLUNDER_ALPHA}），"
+                        "疑似新改动引入战术剪枝/着法生成盲区。"
+                    ),
                 }
             )
+    else:
+        all_labels = [str(p["label"]) for p in participants]
+        for lbl in (*engine_high_counts.keys(), *engine_blunder_counts.keys()):
+            if lbl not in all_labels:
+                all_labels.append(lbl)
+        emitted_asym = False
+        if engine_high_counts and all_labels:
+            ranked = sorted(
+                ((engine_high_counts.get(lbl, 0), lbl) for lbl in all_labels),
+                key=lambda x: (-x[0], x[1]),
+            )
+            top_cnt, top_eng = ranked[0]
+            second_cnt = ranked[1][0] if len(ranked) >= 2 else 0
+            vals = sorted(c for c, _ in ranked)
+            mid_i = len(vals) // 2
+            med = float(vals[mid_i]) if len(vals) % 2 == 1 else (vals[mid_i - 1] + vals[mid_i]) / 2.0
+            if top_cnt >= 4 and top_cnt >= second_cnt + 3 and top_cnt >= max(4.0, med * 2.0):
+                warnings.append(
+                    {
+                        "code": "asymmetric_blunders",
+                        "severity": "high",
+                        "title": f"{top_eng} 高危战术异常集中",
+                        "count": top_cnt,
+                        "detail": f"版本 {top_eng} 触发 {top_cnt} 次高危战术异常（显著高于其他参赛版本），建议重点复盘。",
+                    }
+                )
+                emitted_asym = True
+        if not emitted_asym and engine_blunder_counts and len(all_labels) >= 2:
+            ranked_b = sorted(
+                ((engine_blunder_counts.get(lbl, 0), lbl) for lbl in all_labels),
+                key=lambda x: (-x[0], x[1]),
+            )
+            top_b, top_b_eng = ranked_b[0]
+            sec_b = ranked_b[1][0]
+            vals_b = sorted(c for c, _ in ranked_b)
+            mid_b = len(vals_b) // 2
+            med_b = float(vals_b[mid_b]) if len(vals_b) % 2 == 1 else (vals_b[mid_b - 1] + vals_b[mid_b]) / 2.0
+            if mt.is_asymmetric_tournament_blunder_spike(top_b, sec_b, med_b):
+                pval = mt.binomial_upper_tail_p(top_b, top_b + sec_b)
+                warnings.append(
+                    {
+                        "code": "asymmetric_blunders",
+                        "severity": "high",
+                        "title": f"{top_b_eng} 短杀漏算集中",
+                        "count": top_b,
+                        "detail": (
+                            f"版本 {top_b_eng} 触发 {top_b} 起 <= {mt.ANOMALY_HIGH_MATE_PLIES} 步被杀"
+                            f"（显著高于次高版本 {sec_b} 起，p={pval:.4f} < {mt.ANOMALY_ASYM_BLUNDER_ALPHA}），建议重点复盘。"
+                        ),
+                    }
+                )
 
-    deep_cnt = kind_counts.get("deep_blunder_to_mate", 0)
-    if deep_cnt > 0:
-        by_eng = kind_engine_counts.get("deep_blunder_to_mate", {})
-        eng_txt = ", ".join(f"{el}: {c}" for el, c in sorted(by_eng.items(), key=lambda x: -x[1])[:4])
-        warnings.append(
-            {
-                "code": "deep_blunder_to_mate",
-                "severity": "warn",
-                "title": "长 VCT 地平线被杀 (Deep Blunder to Mate)",
-                "count": deep_cnt,
-                "detail": (
-                    f"检测到 {deep_cnt} 起 deep_blunder_to_mate（{eng_txt}），"
-                    f"属 > {mt.ANOMALY_HIGH_MATE_PLIES} 步长杀地平线跳变。"
-                ),
-            }
+    sb_total = sum(short_blunder_warn_engine_counts.values())
+    if sb_total >= mt.ANOMALY_SHORT_BLUNDER_MIN_WARN_COUNT:
+        eng_txt = ", ".join(
+            f"{el}: {c}" for el, c in sorted(short_blunder_warn_engine_counts.items(), key=lambda x: -x[1])[:4]
         )
-
-    cliff_cnt = kind_counts.get("eval_cliff", 0)
-    if cliff_cnt > 0:
         warnings.append(
             {
-                "code": "eval_cliff",
+                "code": "blunder_to_mate",
                 "severity": "warn",
-                "title": "评估大幅反转跳变 (Eval Cliff)",
-                "count": cliff_cnt,
-                "detail": f"检测到 {cliff_cnt} 起单步跨零下跌 >= {mt.ANOMALY_EVAL_SWING_CP} cp 的评估断崖。",
+                "title": "超短必杀漏算 (Short Blunder to Mate)",
+                "count": sb_total,
+                "detail": (
+                    f"检测到 {sb_total} 起优势局面（>= +{mt.ANOMALY_BLUNDER_TO_MATE_PREV_CP} cp）"
+                    f"在 <= {mt.ANOMALY_SHORT_BLUNDER_MATE_PLIES} 步内突遭绝杀（{eng_txt}），建议排查直接威胁防守/剪枝。"
+                ),
             }
         )
 
@@ -2129,6 +2185,7 @@ def analyze_cluster_job_anomalies(
     return {
         "high_count": high_n,
         "warn_count": warn_n,
+        "info_event_count": info_event_count,
         "total_warnings": len(warnings),
         "kind_counts": kind_counts,
         "warnings": warnings,
@@ -3282,7 +3339,7 @@ class ClusterStore:
             # classification predates ANOMALY_SUMMARY_VERSION so /api/overview stays in
             # sync with get_job_detail() without re-scanning tasks on subsequent restarts.
             backfill_jobs = self.conn.execute(
-                "SELECT job_id, kind, config_json, summary_json FROM jobs"
+                "SELECT job_id, kind, config_json, summary_json FROM jobs WHERE kind IN ('sprt', 'tournament')"
             ).fetchall()
             for brow in backfill_jobs:
                 try:
@@ -6274,7 +6331,13 @@ class ClusterStore:
                     new_status = self._finalize_draining_if_ready_locked(job_id, now)
                 elif applied_non_fault_count > 0 and job_active:
                     batch_has_anom = any(
-                        isinstance(r, dict) and bool(r.get("anomalies")) for r in results
+                        isinstance(r, dict)
+                        and isinstance(r.get("anomalies"), list)
+                        and any(
+                            isinstance(ev, dict) and ev.get("severity") in ("high", "warn")
+                            for ev in r["anomalies"]
+                        )
+                        for r in results
                     )
                     new_status = self._recompute_tournament_locked(
                         job_id,
@@ -6638,6 +6701,8 @@ class ClusterStore:
                         if sev in ("high", "warn"):
                             anom_ev_counts[sev] = int(anom_ev_counts.get(sev, 0)) + 1
                             saw_new_anom = True
+                        elif sev == "info":
+                            anom_ev_counts["info"] = int(anom_ev_counts.get("info", 0)) + 1
                 prefix += 1
 
                 last_stats = mt.compute_pentanomial_sprt(
@@ -7318,7 +7383,14 @@ class ClusterStore:
                 if r["result_json"]
             ]
             if j["kind"] == "spsa":
-                anomalies = {"high_count": 0, "warn_count": 0, "total_warnings": 0, "warnings": [], "game_events": []}
+                anomalies = {
+                    "high_count": 0,
+                    "warn_count": 0,
+                    "info_event_count": 0,
+                    "total_warnings": 0,
+                    "warnings": [],
+                    "game_events": [],
+                }
             else:
                 anomalies = analyze_cluster_job_anomalies(
                     str(j["kind"]), cfg, sm, parsed_done_rows, worker_names=w_names
@@ -11423,15 +11495,18 @@ def cmd_anomalies(args: argparse.Namespace) -> int:
             continue
         any_warn = any_warn or a.get("total_warnings", 0) > 0
         rule_tag = f" [{r['rule']}]" if r.get("rule") and r["rule"] != mt.DEFAULT_RULE else ""
+        info_n = int(a.get("info_event_count", 0))
+        info_sfx = f", {info_n} horizon info" if info_n > 0 else ""
         print(
             f"\n[{r['kind'].upper()}]{rule_tag} {r['job_id']} · {r['name']} ({r['status']}, {r['done_tasks']} pairs) "
-            f"=> {a['high_count']} high, {a['warn_count']} warn"
+            f"=> {a['high_count']} high, {a['warn_count']} warn{info_sfx}"
         )
         if not a.get("warnings"):
             print("  (no anomaly warnings)")
         for w in a.get("warnings", []):
             print(f"  [{w['severity'].upper():>4}] {w['code']:<20} {w['detail']}")
-        for ev in a.get("game_events", [])[:8]:
+        act_evs = [ev for ev in a.get("game_events", []) if ev.get("severity") in ("high", "warn")]
+        for ev in act_evs[:8]:
             print(f"    -> {mt.format_anomaly_event(ev)}")
     if not any_warn and not args.job_id:
         print(f"Checked {len(reports)} job(s): no anomaly warnings found.")
