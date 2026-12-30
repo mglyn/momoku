@@ -1,0 +1,1100 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Copyright (C) 2024-2026 Momoku contributors
+//
+// This file is part of Momoku.
+//
+// Browser-based Momoku SPSA volunteer contributor controller.
+// Works seamlessly over both HTTPS (Cloudflare/GitHub Pages + CORS) and plain HTTP pure-IP
+// (same-origin Coordinator --contribute-dir): uses single-thread WASM SIMD128, IndexedDB
+// weight caching, pure-JS SHA-256 fallback, and keepalive lease release on tab close.
+
+"use strict";
+
+// ---------------------------------------------------------------------------
+// Portable SHA-256 (crypto.subtle fast path + FIPS 180-4 pure-JS HTTP fallback)
+// ---------------------------------------------------------------------------
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexPureJs(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const len = bytes.length;
+  const bitLenHi = Math.floor(len / 0x20000000);
+  const bitLenLo = (len << 3) >>> 0;
+  const paddedLen = ((len + 9 + 63) & ~63);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes, 0);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 8, bitLenHi, false);
+  dv.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = dv.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = [h0, h1, h2, h3, h4, h5, h6, h7];
+  return out.map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+async function sha256Hex(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (typeof globalThis !== "undefined" && globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === "function") {
+    try {
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+      const view = new Uint8Array(digest);
+      let hex = "";
+      for (let i = 0; i < view.length; i += 1) {
+        hex += view[i].toString(16).padStart(2, "0");
+      }
+      return hex;
+    } catch {
+      // Fall through to pure-JS implementation.
+    }
+  }
+  return sha256HexPureJs(bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Browser UI Controller (guarded so Node.js can require() sha256HexPureJs)
+// ---------------------------------------------------------------------------
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  const $ = (id) => document.getElementById(id);
+  const esc = (t) =>
+    String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const BROWSER_CAPABILITIES = [
+    "browser_spsa",
+    "async_spsa",
+    "nodestime",
+    "draw_grace",
+    "standard_rule",
+    "renju_rule",
+    "win_adjudication",
+    "pause_resume",
+    "anomaly_info",
+  ];
+
+  const KNOWN_WEIGHT_FILES = {
+    "6bc0d1b0ff8e1d857f7f412923cd458f38f1a435087c91ae71fec3676c23ef62": "mix9svqfreestyle_bsmix.bin.lz4",
+    "84334f5db96f45b3e36ebdde06d2259d878ae1eb347b7cf74574ac908b8d9e7d": "mix9svqstandard_bs15.bin.lz4",
+    "7ab8c974c30da07717ce6a504616a62ac8c981500503f0ced0fadefd3f46c5ec": "mix9svqrenju_bs15_black.bin.lz4",
+    "a31f318518d3b5630489054d9eb013fd5353c553999640c2bcfd8d95e6fe4e4e": "mix9svqrenju_bs15_white.bin.lz4",
+  };
+
+  const WASM_SIMD_PROBE = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+  ]);
+  const WASM_RELAXED_SIMD_PROBE = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 8, 1, 96, 3, 123, 123, 123, 1, 123,
+    3, 2, 1, 0,
+    10, 20, 1, 18, 0,
+    0x20, 0, 0x20, 1, 0x20, 2, 0xfd, 0x85, 0x02,
+    0x20, 1, 0x20, 2, 0xfd, 0x93, 0x02,
+    0x0b,
+  ]);
+
+  function detectSimd128() {
+    try {
+      return typeof WebAssembly === "object" && WebAssembly.validate(WASM_SIMD_PROBE);
+    } catch {
+      return false;
+    }
+  }
+
+  function detectRelaxedSimd() {
+    try {
+      return typeof WebAssembly === "object" && WebAssembly.validate(WASM_RELAXED_SIMD_PROBE);
+    } catch {
+      return false;
+    }
+  }
+
+  function generateWorkerId() {
+    const arr = new Uint8Array(6);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i += 1) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return "web-" + Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function getOrCreateWorkerId() {
+    let wid = localStorage.getItem("momoku_contrib_worker_id");
+    if (!wid || !/^web-[0-9a-f]{8,24}$/.test(wid)) {
+      wid = generateWorkerId();
+      localStorage.setItem("momoku_contrib_worker_id", wid);
+    }
+    return wid;
+  }
+
+  // IndexedDB weight cache (persists 9.6 MiB Mix9SVQ weights across page reloads)
+  const IDB_NAME = "momoku_spsa_weights_v1";
+  const IDB_STORE = "weights";
+
+  function openWeightDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === "undefined") {
+        resolve(null);
+        return;
+      }
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbGetWeight(sha) {
+    try {
+      const db = await openWeightDb();
+      if (!db) return null;
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(sha);
+        req.onsuccess = () => resolve(req.result ? new Uint8Array(req.result) : null);
+        req.onerror = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function idbPutWeight(sha, bytes) {
+    try {
+      const db = await openWeightDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(bytes, sha);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {}
+  }
+
+  // Application state
+  const workerId = getOrCreateWorkerId();
+  const hwCores = Math.max(1, Number(navigator.hardwareConcurrency || 4));
+  const maxSlots = Math.min(16, Math.max(1, hwCores));
+  const defaultSlots = Math.min(4, Math.max(1, Math.floor(hwCores / 2)));
+
+  let running = false;
+  let wasmMeta = null;
+  let wasmBundle = null; // { variant, scriptText, wasmBytes, wasmSha256, wasmCommit, isa }
+  const weightCache = new Map(); // sha256 -> Uint8Array
+  const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, nps, label }
+  let hbTimer = null;
+  let pollTimer = null;
+  let lbTimer = null;
+  let claimInFlight = false;
+  let wakeLockSentinel = null;
+
+  let sessionPairs = 0;
+  let sessionBatches = 0;
+  let sessionNodes = 0;
+  let sessionFaults = 0;
+  let sessionStartMs = 0;
+  let lastPreview = null;
+  let latestLeaderboard = null;
+
+  const logLines = [];
+  function addLog(msg, level = "info") {
+    const ts = new Date().toTimeString().slice(0, 8);
+    logLines.push({ ts, msg, level });
+    if (logLines.length > 80) logLines.shift();
+    const box = $("log-box");
+    if (box) {
+      box.innerHTML = logLines
+        .map((e) => `<div class="log-ln log-${esc(e.level)}"><span class="log-ts">${esc(e.ts)}</span> ${esc(e.msg)}</div>`)
+        .join("");
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function setStatus(text, kind = "idle") {
+    const pill = $("status-pill");
+    if (pill) {
+      pill.textContent = text;
+      pill.className = `pill pill-${kind}`;
+    }
+  }
+
+  function getServerUrl() {
+    const raw = ($("input-server").value || window.location.origin).trim().replace(/\/+$/, "");
+    return raw || window.location.origin;
+  }
+
+  function getToken() {
+    return ($("input-key").value || "").trim();
+  }
+
+  function getNickname() {
+    const raw = ($("input-name").value || "").trim();
+    return (raw || workerId).slice(0, 48);
+  }
+
+  function getTargetSlots() {
+    const v = Number($("input-slots").value || defaultSlots);
+    return Math.max(1, Math.min(maxSlots, Math.round(v)));
+  }
+
+  async function apiRequest(path, { method = "GET", body = null, auth = false, keepalive = false } = {}) {
+    const url = `${getServerUrl()}${path}`;
+    const headers = { Accept: "application/json" };
+    if (auth) {
+      const tok = getToken();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+    }
+    const opts = { method, headers, cache: "no-store" };
+    if (keepalive) opts.keepalive = true;
+    if (body !== null) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(url, opts);
+    const text = await resp.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { error: text };
+    }
+    if (!resp.ok) {
+      const err = new Error(parsed && parsed.error ? parsed.error : `HTTP ${resp.status}`);
+      err.status = resp.status;
+      throw err;
+    }
+    return parsed;
+  }
+
+  // Parse #key=...&server=...&name=... from URL hash and scrub immediately from address bar
+  function initConfigFromHashAndStorage() {
+    const rawHash = window.location.hash ? window.location.hash.slice(1) : "";
+    if (rawHash) {
+      const params = new URLSearchParams(rawHash);
+      if (params.get("key")) localStorage.setItem("momoku_contrib_key", params.get("key").trim());
+      if (params.get("server")) localStorage.setItem("momoku_contrib_server", params.get("server").trim());
+      if (params.get("name")) localStorage.setItem("momoku_contrib_name", params.get("name").trim());
+      try {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch {}
+    }
+
+    $("input-name").value = localStorage.getItem("momoku_contrib_name") || workerId;
+    $("input-key").value = localStorage.getItem("momoku_contrib_key") || "";
+    $("input-server").value = localStorage.getItem("momoku_contrib_server") || window.location.origin;
+
+    const savedSlots = Number(localStorage.getItem("momoku_contrib_slots") || defaultSlots);
+    const clampedSlots = Math.max(1, Math.min(maxSlots, Number.isFinite(savedSlots) ? savedSlots : defaultSlots));
+    $("input-slots").max = String(maxSlots);
+    $("input-slots").value = String(clampedSlots);
+    $("slots-val").textContent = `${clampedSlots} 槽 (本机 ${hwCores} 线程)`;
+
+    $("worker-id-badge").textContent = workerId;
+
+    $("input-name").onchange = () => localStorage.setItem("momoku_contrib_name", getNickname());
+    $("input-key").onchange = () => localStorage.setItem("momoku_contrib_key", getToken());
+    $("input-server").onchange = () => {
+      localStorage.setItem("momoku_contrib_server", getServerUrl());
+      refreshLeaderboard();
+    };
+    $("input-slots").oninput = () => {
+      const v = getTargetSlots();
+      $("slots-val").textContent = `${v} 槽 (本机 ${hwCores} 线程)`;
+      localStorage.setItem("momoku_contrib_slots", String(v));
+    };
+
+    if (!window.isSecureContext) {
+      const hint = $("http-hint");
+      if (hint) hint.classList.remove("hidden");
+    }
+  }
+
+  async function loadWasmBundle() {
+    if (wasmBundle) return wasmBundle;
+    addLog("正在读取 ./wasm/meta.json …");
+    const metaResp = await fetch("./wasm/meta.json", { cache: "no-store" });
+    if (!metaResp.ok) {
+      throw new Error(`无法加载 ./wasm/meta.json (HTTP ${metaResp.status})，请联系管理员部署 WASM 构建包`);
+    }
+    wasmMeta = await metaResp.json();
+    const commit = String(wasmMeta.commit || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(commit)) {
+      throw new Error(`wasm/meta.json 中的 commit 无效: ${commit}`);
+    }
+
+    const simd = detectSimd128();
+    const relaxed = simd && detectRelaxedSimd();
+    const order = relaxed
+      ? ["single-relaxed-simd128", "single-simd128", "single"]
+      : simd
+      ? ["single-simd128", "single"]
+      : ["single"];
+
+    const variants = wasmMeta.variants || {};
+    let chosen = null;
+    for (const v of order) {
+      if (variants[v] && variants[v].js && variants[v].wasm) {
+        chosen = { variant: v, ...variants[v] };
+        break;
+      }
+    }
+    if (!chosen) {
+      throw new Error("wasm/meta.json 未包含可用的单线程 WASM 变体");
+    }
+
+    addLog(`正在下载 WASM 引擎 (${chosen.variant}, commit ${commit.slice(0, 7)})…`);
+    const verQ = `?v=${commit.slice(0, 8)}`;
+    const [jsResp, wasmResp] = await Promise.all([
+      fetch(`./wasm/${chosen.js}${verQ}`),
+      fetch(`./wasm/${chosen.wasm}${verQ}`),
+    ]);
+    if (!jsResp.ok) throw new Error(`下载 ${chosen.js} 失败 (HTTP ${jsResp.status})`);
+    if (!wasmResp.ok) throw new Error(`下载 ${chosen.wasm} 失败 (HTTP ${wasmResp.status})`);
+
+    const [scriptText, wasmBuf] = await Promise.all([jsResp.text(), wasmResp.arrayBuffer()]);
+    const wasmBytes = new Uint8Array(wasmBuf);
+    const actualSha = await sha256Hex(wasmBytes);
+    if (chosen.sha256 && chosen.sha256.toLowerCase() !== actualSha) {
+      throw new Error(`WASM SHA-256 校验失败: 期望 ${chosen.sha256.slice(0, 12)}, 实际 ${actualSha.slice(0, 12)}`);
+    }
+
+    wasmBundle = {
+      variant: chosen.variant,
+      scriptText,
+      wasmBytes,
+      wasmSha256: actualSha,
+      wasmCommit: commit,
+      isa: chosen.variant,
+    };
+    $("wasm-info").textContent = `${chosen.variant} · ${commit.slice(0, 7)}`;
+    addLog(`WASM 就绪 (${chosen.variant}, ${(wasmBytes.byteLength / 1024).toFixed(0)} KB, sha=${actualSha.slice(0, 12)})`, "ok");
+    return wasmBundle;
+  }
+
+  async function ensureWeightLoaded(sha256) {
+    const sha = String(sha256 || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha)) return null;
+    if (weightCache.has(sha)) return weightCache.get(sha);
+
+    const cached = await idbGetWeight(sha);
+    if (cached) {
+      const checkSha = await sha256Hex(cached);
+      if (checkSha === sha) {
+        weightCache.set(sha, cached);
+        addLog(`命中本地 IndexedDB 权重缓存 (${sha.slice(0, 12)}, ${(cached.byteLength / 1048576).toFixed(1)} MB)`, "ok");
+        return cached;
+      }
+    }
+
+    const urls = [];
+    const tok = getToken();
+    urls.push({
+      url: `${getServerUrl()}/api/artifacts/weights/${encodeURIComponent(sha)}`,
+      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+      label: "Coordinator",
+    });
+    if (KNOWN_WEIGHT_FILES[sha]) {
+      urls.push({
+        url: `./weights/${KNOWN_WEIGHT_FILES[sha]}`,
+        headers: {},
+        label: "静态镜像",
+      });
+    }
+
+    let lastErr = null;
+    for (const src of urls) {
+      try {
+        addLog(`正在下载 Mix9SVQ 权重 (${sha.slice(0, 12)}) ← ${src.label}…`);
+        const resp = await fetch(src.url, { headers: src.headers });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const buf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const gotSha = await sha256Hex(bytes);
+        if (gotSha !== sha) {
+          throw new Error(`SHA-256 不匹配 (${gotSha.slice(0, 12)})`);
+        }
+        weightCache.set(sha, bytes);
+        await idbPutWeight(sha, bytes);
+        addLog(`权重校验通过并已缓存 (${sha.slice(0, 12)}, ${(bytes.byteLength / 1048576).toFixed(1)} MB)`, "ok");
+        return bytes;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw new Error(`无法下载权重 ${sha.slice(0, 12)}: ${lastErr ? lastErr.message : "unknown"}`);
+  }
+
+  async function prefetchWeightsForBrowserJobs(lbData) {
+    if (!lbData || !Array.isArray(lbData.browser_jobs) || !wasmBundle) return;
+    const needed = new Set();
+    for (const j of lbData.browser_jobs) {
+      if (j.status !== "running" && j.status !== "queued") continue;
+      if (String(j.engine_commit || "").toLowerCase() !== wasmBundle.wasmCommit) continue;
+      if (!j.use_nnue) continue;
+      if (j.nnue_sha256) needed.add(String(j.nnue_sha256).toLowerCase());
+      if (j.nnue_black_sha256) needed.add(String(j.nnue_black_sha256).toLowerCase());
+      if (j.nnue_white_sha256) needed.add(String(j.nnue_white_sha256).toLowerCase());
+    }
+    for (const sha of needed) {
+      if (!weightCache.has(sha)) {
+        await ensureWeightLoaded(sha);
+      }
+    }
+  }
+
+  function getActiveTasksList() {
+    const out = [];
+    for (const s of slots) {
+      if (s.busy && s.jobId && s.taskIdx !== null && s.leaseEpoch !== null) {
+        out.push([s.jobId, s.taskIdx, s.leaseEpoch]);
+      }
+    }
+    return out;
+  }
+
+  function getAggregateNps() {
+    let total = 0;
+    let count = 0;
+    for (const s of slots) {
+      if (s.nps > 0) {
+        total += s.nps;
+        count += 1;
+      }
+    }
+    return { totalNps: total, avgPerSlot: count > 0 ? Math.round(total / count) : 0 };
+  }
+
+  async function sendHeartbeat() {
+    if (!running || !wasmBundle) return;
+    const active = getActiveTasksList();
+    const { avgPerSlot } = getAggregateNps();
+    const payload = {
+      worker_id: workerId,
+      name: getNickname(),
+      platform: "Browser",
+      arch: "WASM",
+      isa: wasmBundle.isa || wasmBundle.variant,
+      cpu_count: hwCores,
+      max_threads: 1,
+      slots: slots.length || getTargetSlots(),
+      busy_slots: active.length,
+      current_job_id: active.length > 0 ? active[0][0] : null,
+      last_nps: avgPerSlot,
+      lease_ttl_s: 600,
+      active_tasks: active,
+      capabilities: BROWSER_CAPABILITIES,
+      nnue_sha256s: Array.from(weightCache.keys()),
+      wasm_commit: wasmBundle.wasmCommit,
+    };
+    try {
+      const resp = await apiRequest("/api/workers/heartbeat", {
+        method: "POST",
+        body: payload,
+        auth: true,
+      });
+      const cancelSet = new Set(resp.cancel_jobs || []);
+      if (cancelSet.size > 0) {
+        for (const s of slots) {
+          if (s.busy && cancelSet.has(s.jobId)) {
+            s.worker.postMessage({ type: "cancel", taskKey: `${s.jobId}:${s.taskIdx}:${s.leaseEpoch}` });
+          }
+        }
+      }
+    } catch (err) {
+      addLog(`心跳失败: ${err.message}`, "warn");
+      if (err.status === 401 || err.status === 403) {
+        addLog("邀请 Key 无效或已被撤销，已自动停止", "err");
+        await stopContributing();
+      }
+    }
+  }
+
+  async function claimAndDispatch() {
+    if (!running || !wasmBundle || claimInFlight) return;
+    const idleSlots = slots.filter((s) => !s.busy);
+    if (idleSlots.length === 0) return;
+
+    claimInFlight = true;
+    try {
+      await prefetchWeightsForBrowserJobs(latestLeaderboard);
+      const claimPayload = {
+        worker_id: workerId,
+        max_tasks: idleSlots.length,
+        max_threads: 1,
+        slots: slots.length,
+        worker_platform: "Browser/WASM",
+        has_nnue: weightCache.size > 0,
+        nnue_sha256: weightCache.size > 0 ? Array.from(weightCache.keys())[0] : null,
+        nnue_sha256s: Array.from(weightCache.keys()),
+        capabilities: BROWSER_CAPABILITIES,
+        wasm_commit: wasmBundle.wasmCommit,
+      };
+      const resp = await apiRequest("/api/tasks/claim", {
+        method: "POST",
+        body: claimPayload,
+        auth: true,
+      });
+      if (resp.quarantined) {
+        addLog("当前节点因连续故障被自动隔离，已停止拉取任务", "err");
+        await stopContributing();
+        return;
+      }
+      const job = resp.job;
+      const tasks = resp.tasks || [];
+      if (!job || tasks.length === 0) {
+        setStatus("在线空闲 · 等待允许浏览器的 SPSA 任务", "idle");
+        return;
+      }
+
+      const releaseUnstarted = async (unstarted) => {
+        if (!unstarted || unstarted.length === 0) return;
+        try {
+          await apiRequest("/api/tasks/release", {
+            method: "POST",
+            body: {
+              worker_id: workerId,
+              job_id: job.job_id,
+              task_indices: unstarted.map((t) => t.task_idx),
+            },
+            auth: true,
+          });
+        } catch {}
+      };
+
+      const cfg = job.config || {};
+      const weights = {};
+      try {
+        if (cfg.use_nnue !== false) {
+          if (cfg.nnue_black_sha256 && cfg.nnue_white_sha256) {
+            weights.black = await ensureWeightLoaded(cfg.nnue_black_sha256);
+            weights.white = await ensureWeightLoaded(cfg.nnue_white_sha256);
+          } else if (cfg.nnue_sha256) {
+            weights.single = await ensureWeightLoaded(cfg.nnue_sha256);
+          }
+        }
+      } catch (wErr) {
+        await releaseUnstarted(tasks);
+        throw wErr;
+      }
+
+      if (!running) {
+        await releaseUnstarted(tasks);
+        return;
+      }
+
+      const freshIdle = slots.filter((s) => !s.busy);
+      const dispatchCount = Math.min(tasks.length, freshIdle.length);
+      if (dispatchCount < tasks.length) {
+        await releaseUnstarted(tasks.slice(dispatchCount));
+      }
+      if (dispatchCount === 0) return;
+
+      setStatus(`计算中 · ${job.name}`, "run");
+      for (let i = 0; i < dispatchCount; i += 1) {
+        const slot = freshIdle[i];
+        const task = tasks[i];
+        slot.busy = true;
+        slot.jobId = job.job_id;
+        slot.taskIdx = task.task_idx;
+        slot.leaseEpoch = task.lease_epoch;
+        slot.label = `${job.name} · batch #${task.task_idx}`;
+        slot.worker.postMessage({
+          type: "runTask",
+          job,
+          task,
+          weights,
+        });
+      }
+      updateSessionStatsUI();
+    } catch (err) {
+      addLog(`领取任务失败: ${err.message}`, "warn");
+      if (err.status === 401 || err.status === 403) {
+        addLog("认证失败，请检查群邀请 Key 是否正确", "err");
+        await stopContributing();
+      }
+    } finally {
+      claimInFlight = false;
+    }
+  }
+
+  async function submitTaskResult(slot, jobId, result, extraNodes) {
+    try {
+      const resp = await apiRequest("/api/tasks/submit", {
+        method: "POST",
+        body: {
+          worker_id: workerId,
+          job_id: jobId,
+          results: [result],
+        },
+        auth: true,
+      });
+      if (!result.fault && !result.forfeit && resp.accepted > 0) {
+        sessionBatches += 1;
+        sessionPairs += Number(result.spsa_pairs || 1);
+        sessionNodes += Number(extraNodes || 0);
+        addLog(
+          `槽 #${slot.id + 1} 提交成功: batch #${result.task_idx} (+${result.wins} / =${result.draws} / -${result.losses}, ${result.duration_s}s)`,
+          "ok"
+        );
+      } else if (result.fault || result.forfeit) {
+        sessionFaults += 1;
+        addLog(`槽 #${slot.id + 1} 上报异常已安全隔离重排: ${result.fault || "time_forfeit"}`, "warn");
+      } else {
+        addLog(`槽 #${slot.id + 1} batch #${result.task_idx} 未计入 (dup=${resp.duplicates}, rej=${resp.rejected})`, "warn");
+      }
+    } catch (err) {
+      sessionFaults += 1;
+      addLog(`提交结果失败: ${err.message}`, "err");
+    } finally {
+      slot.busy = false;
+      slot.jobId = null;
+      slot.taskIdx = null;
+      slot.leaseEpoch = null;
+      updateSessionStatsUI();
+      refreshLeaderboard();
+      if (running) {
+        setTimeout(() => claimAndDispatch(), 50);
+      }
+    }
+  }
+
+  async function createSlotWorker(id) {
+    return await new Promise((resolve, reject) => {
+      const w = new Worker(`./spsa_worker.js?v=${wasmBundle.wasmCommit.slice(0, 8)}`);
+      const slot = {
+        id,
+        worker: w,
+        busy: false,
+        jobId: null,
+        taskIdx: null,
+        leaseEpoch: null,
+        nps: 0,
+        label: "初始化中",
+      };
+      let initialized = false;
+      w.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "ready" && !initialized) {
+          initialized = true;
+          if (msg.isa) wasmBundle.isa = msg.isa;
+          slot.label = "空闲";
+          resolve(slot);
+          return;
+        }
+        if (msg.type === "progress") {
+          if (msg.nps > 0) slot.nps = msg.nps;
+          lastPreview = {
+            slotId: msg.slotId,
+            gameLabel: msg.gameLabel,
+            moves: msg.moves,
+            ply: msg.ply,
+            score: msg.score,
+            depth: msg.depth,
+            nps: msg.nps,
+          };
+          renderPreviewBoard(lastPreview);
+          updateSessionStatsUI();
+        } else if (msg.type === "taskDone") {
+          if (msg.avgNps > 0) slot.nps = msg.avgNps;
+          submitTaskResult(slot, msg.jobId, msg.result, msg.nodes);
+        } else if (msg.type === "taskFault") {
+          addLog(`槽 #${slot.id + 1} 执行异常: ${msg.error}`, "err");
+          submitTaskResult(
+            slot,
+            msg.jobId,
+            {
+              task_idx: msg.taskIdx,
+              lease_epoch: msg.leaseEpoch,
+              fault: `browser_wasm_error: ${msg.error}`,
+            },
+            0
+          );
+        } else if (msg.type === "taskCancelled") {
+          slot.busy = false;
+          slot.jobId = null;
+          slot.taskIdx = null;
+          slot.leaseEpoch = null;
+          updateSessionStatsUI();
+        } else if (msg.type === "error") {
+          if (!initialized) {
+            reject(new Error(msg.error || "Worker init error"));
+          } else {
+            addLog(`槽 #${slot.id + 1} 引擎错误: ${msg.error}`, "err");
+          }
+        }
+      };
+      w.onerror = (err) => {
+        const message = err && err.message ? err.message : "Worker crashed";
+        if (!initialized) reject(new Error(message));
+        else addLog(`槽 #${slot.id + 1} Worker 崩溃: ${message}`, "err");
+      };
+      w.postMessage({
+        type: "init",
+        slotId: id,
+        variant: wasmBundle.variant,
+        scriptText: wasmBundle.scriptText,
+        wasmBytes: wasmBundle.wasmBytes,
+        wasmSha256: wasmBundle.wasmSha256,
+        wasmCommit: wasmBundle.wasmCommit,
+      });
+    });
+  }
+
+  async function requestWakeLock() {
+    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request("screen");
+    } catch {}
+  }
+
+  function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      try { wakeLockSentinel.release(); } catch {}
+      wakeLockSentinel = null;
+    }
+  }
+
+  function releaseActiveTasksKeepalive() {
+    const byJob = new Map();
+    for (const s of slots) {
+      if (s.busy && s.jobId && s.taskIdx !== null) {
+        if (!byJob.has(s.jobId)) byJob.set(s.jobId, []);
+        byJob.get(s.jobId).push(s.taskIdx);
+      }
+    }
+    const tok = getToken();
+    if (!tok || byJob.size === 0) return;
+    for (const [jid, indices] of byJob.entries()) {
+      try {
+        fetch(`${getServerUrl()}/api/tasks/release`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${tok}`,
+          },
+          body: JSON.stringify({
+            worker_id: workerId,
+            job_id: jid,
+            task_indices: indices,
+          }),
+          keepalive: true,
+        });
+      } catch {}
+    }
+  }
+
+  async function startContributing() {
+    if (running) return;
+    if (!getToken()) {
+      addLog("请先填入群邀请 Key（或直接打开带 #key= 的邀请链接）", "err");
+      $("input-key").focus();
+      return;
+    }
+    localStorage.setItem("momoku_contrib_name", getNickname());
+    localStorage.setItem("momoku_contrib_key", getToken());
+    localStorage.setItem("momoku_contrib_server", getServerUrl());
+
+    $("btn-start").disabled = true;
+    setStatus("正在启动 WASM 引擎…", "busy");
+
+    try {
+      await loadWasmBundle();
+      await refreshLeaderboard();
+
+      const count = getTargetSlots();
+      addLog(`正在启动 ${count} 个并行 WASM 槽位（每槽含 +/- 双引擎）…`);
+      for (let i = 0; i < count; i += 1) {
+        const slot = await createSlotWorker(i);
+        slots.push(slot);
+      }
+
+      running = true;
+      sessionStartMs = Date.now();
+      $("btn-start").classList.add("hidden");
+      $("btn-stop").classList.remove("hidden");
+      $("input-slots").disabled = true;
+      $("input-server").disabled = true;
+      $("input-key").disabled = true;
+
+      await requestWakeLock();
+      addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
+      await sendHeartbeat();
+      await claimAndDispatch();
+
+      hbTimer = setInterval(() => sendHeartbeat(), 25000);
+      pollTimer = setInterval(() => claimAndDispatch(), 5000);
+    } catch (err) {
+      addLog(`启动失败: ${err.message}`, "err");
+      setStatus("启动失败", "err");
+      await stopContributing();
+    } finally {
+      $("btn-start").disabled = false;
+    }
+  }
+
+  async function stopContributing() {
+    running = false;
+    if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    releaseWakeLock();
+    releaseActiveTasksKeepalive();
+
+    while (slots.length > 0) {
+      const s = slots.pop();
+      try { s.worker.terminate(); } catch {}
+    }
+
+    $("btn-start").classList.remove("hidden");
+    $("btn-stop").classList.add("hidden");
+    $("input-slots").disabled = false;
+    $("input-server").disabled = false;
+    $("input-key").disabled = false;
+    setStatus("已停止", "idle");
+    updateSessionStatsUI();
+    addLog("已停止贡献，在途任务已归还队列");
+  }
+
+  function updateSessionStatsUI() {
+    const busyCnt = slots.filter((s) => s.busy).length;
+    const { totalNps } = getAggregateNps();
+    const elapsedMin = sessionStartMs > 0 ? Math.max(0.01, (Date.now() - sessionStartMs) / 60000) : 0;
+    $("stat-pairs").textContent = String(sessionPairs);
+    $("stat-batches").textContent = String(sessionBatches);
+    $("stat-nps").textContent = totalNps > 0 ? `${(totalNps / 1000).toFixed(1)} kN/s` : "—";
+    $("stat-slots").textContent = `${busyCnt} / ${slots.length || getTargetSlots()}`;
+    $("stat-nodes").textContent = sessionNodes >= 1e6 ? `${(sessionNodes / 1e6).toFixed(2)}M` : `${(sessionNodes / 1e3).toFixed(0)}k`;
+    $("stat-rate").textContent = running && elapsedMin > 0.2 ? `${(sessionPairs / elapsedMin).toFixed(1)} 对/分` : "—";
+  }
+
+  function renderPreviewBoard(pv) {
+    const canvas = $("board-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const W = canvas.width;
+    const pad = 18;
+    const step = (W - pad * 2) / 14;
+
+    ctx.fillStyle = "#c99b5b";
+    ctx.fillRect(0, 0, W, W);
+
+    ctx.strokeStyle = "#4a3319";
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 15; i += 1) {
+      const p = pad + i * step;
+      ctx.beginPath();
+      ctx.moveTo(pad, p);
+      ctx.lineTo(W - pad, p);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(p, pad);
+      ctx.lineTo(p, W - pad);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#4a3319";
+    for (const [sx, sy] of [[3, 3], [3, 11], [7, 7], [11, 3], [11, 11]]) {
+      ctx.beginPath();
+      ctx.arc(pad + sx * step, pad + sy * step, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (!pv || !Array.isArray(pv.moves)) return;
+    const r = step * 0.43;
+    for (let i = 0; i < pv.moves.length; i += 1) {
+      const parts = pv.moves[i].split(",");
+      const x = Number(parts[0]);
+      const y = Number(parts[1]);
+      const cx = pad + x * step;
+      const cy = pad + y * step;
+      const isBlack = i % 2 === 0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = isBlack ? "#181818" : "#f4f4f4";
+      ctx.fill();
+      ctx.strokeStyle = isBlack ? "#000" : "#777";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (i === pv.moves.length - 1) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+        ctx.fillStyle = "#e55358";
+        ctx.fill();
+      }
+    }
+    const evalStr = pv.score != null ? (pv.score > 0 ? `+${pv.score}` : String(pv.score)) : "—";
+    $("preview-meta").textContent = `槽 #${pv.slotId + 1} · ${pv.gameLabel} · 第 ${pv.ply} 手 · 深度 ${pv.depth ?? "—"} · 评分 ${evalStr} · ${pv.nps ? `${(pv.nps / 1000).toFixed(1)} kN/s` : ""}`;
+  }
+
+  function renderLeaderboard(data) {
+    latestLeaderboard = data;
+    const jobsBox = $("browser-jobs-list");
+    const jobs = data.browser_jobs || [];
+    const curCommit = wasmBundle ? wasmBundle.wasmCommit : wasmMeta ? String(wasmMeta.commit || "").toLowerCase() : "";
+
+    if (jobs.length === 0) {
+      jobsBox.innerHTML = `<div class="empty-hint">当前队列中没有开放浏览器参与的 SPSA 任务（原生任务仅由服务器/PC 节点运行）。</div>`;
+    } else {
+      jobsBox.innerHTML = jobs
+        .map((j) => {
+          const pct = j.total_pairs > 0 ? Math.min(100, (j.pairs_done / j.total_pairs) * 100) : 0;
+          const commitMatch = !curCommit || String(j.engine_commit || "").toLowerCase() === curCommit;
+          const commitTag = commitMatch
+            ? `<span class="tag tag-ok">${esc(String(j.engine_commit || "").slice(0, 7))}</span>`
+            : `<span class="tag tag-warn" title="当前页面 WASM 版本与任务提交不一致，需刷新或更新构建">${esc(String(j.engine_commit || "").slice(0, 7))} 版本不匹配</span>`;
+          return `<div class="job-item">
+            <div class="job-top">
+              <strong>${esc(j.name)}</strong>
+              <span><span class="tag">${esc(j.rule)}</span> ${commitTag} <span class="tag">${esc(j.status)}</span></span>
+            </div>
+            <div class="job-sub">${esc(j.budget_label)} · 进度 ${j.pairs_done} / ${j.total_pairs} 对 (${pct.toFixed(1)}%)</div>
+            <div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    $("cluster-summary").textContent = `全网在线 ${data.online_workers} 节点（浏览器 ${data.online_browser_workers} 人 / ${data.online_browser_slots} 槽）· 实时 ${data.pairs_per_min} 对/分`;
+
+    const tbody = $("lb-tbody");
+    const rows = data.leaderboard || [];
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-hint">暂无算力贡献记录</td></tr>`;
+    } else {
+      tbody.innerHTML = rows
+        .slice(0, 30)
+        .map((r, idx) => {
+          const typeTag = r.is_browser ? `<span class="tag tag-web">Web</span>` : `<span class="tag">PC</span>`;
+          const onlineDot = r.online ? `<span class="dot dot-on"></span>` : `<span class="dot"></span>`;
+          const hrs = (Number(r.compute_seconds || 0) / 3600).toFixed(2);
+          return `<tr>
+            <td>${idx + 1}</td>
+            <td>${onlineDot}<strong>${esc(r.name)}</strong> ${typeTag}</td>
+            <td>${r.pairs_done}</td>
+            <td>${hrs} h</td>
+            <td>${r.online ? `${r.busy_slots}/${r.online_slots} 槽` : "离线"}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
+
+  async function refreshLeaderboard() {
+    try {
+      const data = await apiRequest("/api/leaderboard", { method: "GET" });
+      renderLeaderboard(data);
+    } catch (err) {
+      $("cluster-summary").textContent = `连接调度中心失败: ${err.message}`;
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    initConfigFromHashAndStorage();
+    renderPreviewBoard(null);
+    $("btn-start").onclick = () => startContributing();
+    $("btn-stop").onclick = () => stopContributing();
+    $("btn-refresh-lb").onclick = () => refreshLeaderboard();
+
+    window.addEventListener("pagehide", () => {
+      if (running) releaseActiveTasksKeepalive();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (running && document.visibilityState === "visible") {
+        requestWakeLock();
+      }
+    });
+
+    fetch("./wasm/meta.json", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m) => {
+        if (m && m.commit) {
+          wasmMeta = m;
+          $("wasm-info").textContent = `就绪 · ${String(m.commit).slice(0, 7)}`;
+        }
+      })
+      .catch(() => {});
+
+    refreshLeaderboard();
+    lbTimer = setInterval(() => refreshLeaderboard(), 15000);
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { sha256HexPureJs, sha256Hex };
+}

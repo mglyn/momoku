@@ -93,6 +93,7 @@ COORDINATOR_CAPABILITIES = (
     "cand_nnue",
     "nodestime",
     "anomaly_info",
+    "browser_spsa",
 )
 WORKER_CAPABILITIES = (
     "draw_grace",
@@ -1028,6 +1029,125 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
             ):
                 raise ValueError(f"task {res['task_idx']}: invalid {mv_key}")
     return res
+
+
+def is_browser_spsa_worker(
+    worker_platform: str | None,
+    worker_capabilities: list[str] | set[str] | None = None,
+) -> bool:
+    """Return True if a worker identifies as a Browser/WASM SPSA contributor."""
+    if worker_capabilities and "browser_spsa" in worker_capabilities:
+        return True
+    plat = str(worker_platform or "").strip().lower()
+    return plat == "browser" or plat.startswith("browser/")
+
+
+def verify_spsa_games_payload(
+    res: dict[str, Any],
+    exp_spsa_ops: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    job_rule: str,
+    tidx: int,
+) -> None:
+    """Independently rejudge browser/audited SPSA pair games and verify W/D/L and node budgets."""
+    spsa_games = res.get("spsa_games")
+    if not isinstance(spsa_games, list) or len(spsa_games) != len(exp_spsa_ops):
+        raise ValueError(
+            f"task {tidx}: spsa_games must be a list of {len(exp_spsa_ops)} pair game records"
+        )
+    draw_adj = cfg.get("draw_adjudication")
+    win_adj = cfg.get("win_adjudication")
+    mode = str(cfg.get("mode") or "")
+    nodestime = int(cfg.get("nodestime") or 0)
+    nodes_budget = int(cfg.get("nodes") or 0)
+    tc_ms: tuple[float, float] | None = None
+    if mode == "clock" and nodestime > 0:
+        tc_ms = mt.parse_tc(str(cfg.get("tc") or "10+0.1"))
+
+    derived_w = 0
+    derived_d = 0
+    derived_l = 0
+    for idx, (entry, op) in enumerate(zip(spsa_games, exp_spsa_ops)):
+        if not isinstance(entry, dict):
+            raise ValueError(f"task {tidx}: spsa_games[{idx}] must be an object")
+        rep_oid = entry.get("opening_id")
+        exp_oid = str(op["id"])
+        if rep_oid is not None and str(rep_oid) != exp_oid:
+            raise ValueError(
+                f"task {tidx}: spsa_games[{idx}].opening_id={rep_oid!r} != expected {exp_oid!r}"
+            )
+        opening_moves = [str(m) for m in op["moves"]]
+        for key, plus_color in (("game_plus_black", "black"), ("game_plus_white", "white")):
+            game = entry.get(key)
+            if not isinstance(game, dict):
+                raise ValueError(f"task {tidx}: spsa_games[{idx}] missing {key}")
+            if game.get("end") == "time_forfeit":
+                raise ValueError(
+                    f"task {tidx}: spsa_games[{idx}].{key} recorded time_forfeit inside non-fault result"
+                )
+            winner, problems = mt.rejudge_game(
+                game,
+                opening_moves,
+                draw_adj=draw_adj,
+                rule=job_rule,
+                win_adj=win_adj,
+            )
+            if problems:
+                raise ValueError(
+                    f"task {tidx}: spsa_games[{idx}].{key} failed rejudge: {'; '.join(problems[:3])}"
+                )
+            if "winner" in game and game["winner"] != winner:
+                raise ValueError(
+                    f"task {tidx}: spsa_games[{idx}].{key} reported winner={game['winner']!r} != rejudged {winner!r}"
+                )
+            raw_moves = game.get("moves") or []
+            engine_plies = len(raw_moves) - len(opening_moves)
+            if mode == "nodes" or (mode == "clock" and nodestime > 0):
+                search = game.get("search")
+                if not isinstance(search, list) or len(search) != engine_plies:
+                    raise ValueError(
+                        f"task {tidx}: spsa_games[{idx}].{key} requires aligned search telemetry "
+                        f"({engine_plies} plies)"
+                    )
+                clock = {"black": float(tc_ms[0]), "white": float(tc_ms[0])} if tc_ms else None
+                inc_ms = float(tc_ms[1]) if tc_ms else 0.0
+                for s_idx, s_entry in enumerate(search):
+                    if not isinstance(s_entry, dict):
+                        raise ValueError(
+                            f"task {tidx}: spsa_games[{idx}].{key}.search[{s_idx}] must be an object"
+                        )
+                    n_val = s_entry.get("nodes")
+                    if not is_exact_int(n_val) or int(n_val) < 0:
+                        raise ValueError(
+                            f"task {tidx}: spsa_games[{idx}].{key}.search[{s_idx}] missing non-negative integer nodes"
+                        )
+                    n_int = int(n_val)
+                    if mode == "nodes" and n_int > nodes_budget:
+                        raise ValueError(
+                            f"task {tidx}: spsa_games[{idx}].{key}.search[{s_idx}] nodes={n_int} > budget {nodes_budget}"
+                        )
+                    if clock is not None:
+                        side = "black" if ((len(opening_moves) + s_idx) % 2 == 0) else "white"
+                        clock[side] -= n_int / float(nodestime)
+                        if clock[side] < 0.0:
+                            raise ValueError(
+                                f"task {tidx}: spsa_games[{idx}].{key}.search[{s_idx}] virtual clock forfeit "
+                                f"for {side} ({clock[side]:.3f}ms)"
+                            )
+                        clock[side] += inc_ms
+            if winner is None:
+                derived_d += 1
+            elif winner == plus_color:
+                derived_w += 1
+            else:
+                derived_l += 1
+
+    rep_wdl = (int(res["wins"]), int(res["draws"]), int(res["losses"]))
+    if (derived_w, derived_d, derived_l) != rep_wdl:
+        raise ValueError(
+            f"task {tidx}: reported W/D/L={rep_wdl[0]}/{rep_wdl[1]}/{rep_wdl[2]} "
+            f"!= rejudged W/D/L={derived_w}/{derived_d}/{derived_l}"
+        )
 
 
 def validate_spsa_result_record(res: Any) -> dict[str, Any]:
@@ -2232,7 +2352,8 @@ CREATE TABLE IF NOT EXISTS workers (
     consec_faults INTEGER NOT NULL DEFAULT 0,
     capabilities_json TEXT,
     nnue_sha256s_json TEXT,
-    local_bin_digests_json TEXT
+    local_bin_digests_json TEXT,
+    wasm_commit TEXT
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -2562,6 +2683,8 @@ class ClusterStore:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN nnue_sha256s_json TEXT")
             if "local_bin_digests_json" not in worker_cols:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN local_bin_digests_json TEXT")
+            if "wasm_commit" not in worker_cols:
+                self.conn.execute("ALTER TABLE workers ADD COLUMN wasm_commit TEXT")
             # Backfill draining_since for any job already in 'draining' from an older DB schema
             self.conn.execute(
                 "UPDATE jobs SET draining_since = COALESCE(started_at, created_at, ?) "
@@ -3735,6 +3858,8 @@ class ClusterStore:
         lbd_json: str | None = None
         if isinstance(raw_lbd, dict):
             lbd_json = json.dumps({str(k): str(v).strip().lower() for k, v in raw_lbd.items() if k and v})
+        raw_wasm_commit = str(payload.get("wasm_commit") or "").strip().lower()
+        wasm_commit = raw_wasm_commit if FULL_COMMIT_RE.fullmatch(raw_wasm_commit) else None
         status = "busy" if busy_slots > 0 else "online"
 
         with self._tx():
@@ -3761,8 +3886,8 @@ class ClusterStore:
                 INSERT INTO workers (worker_id, name, platform, arch, isa, cpu_count, max_threads,
                                      slots, busy_slots, current_job_id, last_nps, pairs_done, last_seen, status,
                                      contributor, compute_seconds, trust_level, fault_count, consec_faults,
-                                     capabilities_json, nnue_sha256s_json, local_bin_digests_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0.0, ?, 0, 0, ?, ?, ?)
+                                     capabilities_json, nnue_sha256s_json, local_bin_digests_json, wasm_commit)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0.0, ?, 0, 0, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     name=excluded.name,
                     platform=excluded.platform,
@@ -3780,10 +3905,11 @@ class ClusterStore:
                     trust_level=excluded.trust_level,
                     capabilities_json=COALESCE(excluded.capabilities_json, workers.capabilities_json),
                     nnue_sha256s_json=COALESCE(excluded.nnue_sha256s_json, workers.nnue_sha256s_json),
-                    local_bin_digests_json=COALESCE(excluded.local_bin_digests_json, workers.local_bin_digests_json)
+                    local_bin_digests_json=COALESCE(excluded.local_bin_digests_json, workers.local_bin_digests_json),
+                    wasm_commit=COALESCE(excluded.wasm_commit, workers.wasm_commit)
                 """,
                 (wid, name, plat, arch, isa, cpu_count, max_threads, slots, busy_slots,
-                 persisted_job_id, last_nps, now, status, contributor, trust_level, caps_json, shas_json, lbd_json),
+                 persisted_job_id, last_nps, now, status, contributor, trust_level, caps_json, shas_json, lbd_json, wasm_commit),
             )
             cancel_jobs: set[str] = set()
             pause_jobs: set[str] = set()
@@ -4308,6 +4434,12 @@ class ClusterStore:
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
+        allow_browser = bool(spec.get("allow_browser", False))
+        if allow_browser and not (mode == "nodes" or (mode == "clock" and nodestime > 0)):
+            raise ValueError(
+                "SPSA allow_browser requires a deterministic node budget "
+                "(mode='nodes' or mode='clock' with nodestime > 0)"
+            )
         reject_unresolved_cand_nnue_paths(spec, "SPSA")
         if any(spec.get(k) is not None for k in ("cand_nnue_sha256", "cand_nnue_black_sha256", "cand_nnue_white_sha256")):
             raise ValueError("SPSA jobs do not support cand_nnue_* (both +/- perturbations share one NNUE weight)")
@@ -4334,6 +4466,8 @@ class ClusterStore:
             context="SPSA engine",
             repo_dir=self.repo_dir,
         )
+        if allow_browser and engine_kind != "git":
+            raise ValueError("SPSA allow_browser requires a git-pinned engine_kind='git'")
 
         params = normalize_spsa_params(spec.get("params"))
         # Prevent conflicting fixed base_opts overriding a tuned SPSA parameter.
@@ -4414,6 +4548,7 @@ class ClusterStore:
             "openings_sha256": openings_sha256,
             "draw_adjudication": draw_adj,
             "win_adjudication": win_adj,
+            **({"allow_browser": True} if allow_browser else {}),
             **(
                 {"draining_policy": normalize_draining_policy(spec.get("draining_policy"))}
                 if spec.get("draining_policy") not in (None, "")
@@ -4483,6 +4618,7 @@ class ClusterStore:
             "total_pairs": total_pairs,
             "engine_kind": engine_kind,
             "engine_commit": engine_commit,
+            "allow_browser": allow_browser,
             "draining_policy": self._effective_draining_policy(cfg),
         }
 
@@ -5201,9 +5337,24 @@ class ClusterStore:
         nnue_sha256s: list[str] | set[str] | None = None,
         local_bin_digests: dict[str, str] | None,
         worker_capabilities: list[str] | set[str] | None = None,
+        wasm_commit: str | None = None,
     ) -> bool:
         if find_forbidden_database_opts_in_job_cfg(job_kind, cfg):
             return False
+        if is_browser_spsa_worker(worker_platform, worker_capabilities):
+            if job_kind != "spsa" or not bool(cfg.get("allow_browser", False)):
+                return False
+            if str(cfg.get("engine_kind") or "git") != "git":
+                return False
+            if int(cfg.get("threads", 1)) != 1:
+                return False
+            eff_mode = str(cfg.get("mode") or "")
+            if not (eff_mode == "nodes" or (eff_mode == "clock" and int(cfg.get("nodestime") or 0) > 0)):
+                return False
+            pinned_commit = str(cfg.get("engine_commit") or "").strip().lower()
+            got_wasm = str(wasm_commit or "").strip().lower()
+            if not pinned_commit or not FULL_COMMIT_RE.fullmatch(got_wasm) or got_wasm != pinned_commit:
+                return False
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
         has_dual_nnue = bool(
             (cfg.get("nnue_black_sha256") or "").strip()
@@ -5312,6 +5463,7 @@ class ClusterStore:
         worker_slots: int | None = None,
         auth_contributor: str | None = None,
         auth_trust_level: str | None = None,
+        wasm_commit: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
@@ -5322,7 +5474,8 @@ class ClusterStore:
         with self._tx():
             self._reclaim_expired_locked(now)
             w_guard = self.conn.execute(
-                "SELECT contributor, trust_level, consec_faults, capabilities_json FROM workers WHERE worker_id=?",
+                "SELECT contributor, trust_level, consec_faults, capabilities_json, platform, arch, wasm_commit "
+                "FROM workers WHERE worker_id=?",
                 (worker_id,),
             ).fetchone()
             if auth_contributor and w_guard is not None:
@@ -5336,6 +5489,38 @@ class ClusterStore:
                     "UPDATE workers SET capabilities_json=? WHERE worker_id=?",
                     (json.dumps(sorted({str(c) for c in worker_capabilities if c})), worker_id),
                 )
+            norm_wasm_commit = str(wasm_commit or "").strip().lower()
+            if not FULL_COMMIT_RE.fullmatch(norm_wasm_commit):
+                norm_wasm_commit = ""
+            if w_guard is not None and norm_wasm_commit and not (w_guard["wasm_commit"] or ""):
+                self.conn.execute(
+                    "UPDATE workers SET wasm_commit=? WHERE worker_id=?",
+                    (norm_wasm_commit, worker_id),
+                )
+            eff_platform = worker_platform
+            eff_caps: list[str] | set[str] | None = worker_capabilities
+            eff_wasm_commit = norm_wasm_commit or (
+                str(w_guard["wasm_commit"] or "").strip().lower() if w_guard is not None else ""
+            )
+            if w_guard is not None:
+                reg_plat = f"{w_guard['platform']}/{w_guard['arch']}"
+                reg_caps: list[str] | None = None
+                if w_guard["capabilities_json"]:
+                    try:
+                        parsed_rc = json.loads(w_guard["capabilities_json"])
+                        if isinstance(parsed_rc, list):
+                            reg_caps = [str(c) for c in parsed_rc]
+                    except Exception:
+                        reg_caps = None
+                if not eff_platform:
+                    eff_platform = reg_plat
+                if is_browser_spsa_worker(reg_plat, reg_caps):
+                    merged_caps = set(eff_caps or ())
+                    merged_caps.add("browser_spsa")
+                    eff_caps = merged_caps
+                    if not is_browser_spsa_worker(eff_platform, None):
+                        eff_platform = reg_plat
+            is_browser_claimer = is_browser_spsa_worker(eff_platform, eff_caps)
             lease_trust = normalize_trust_level(
                 auth_trust_level or (w_guard["trust_level"] if w_guard is not None else None),
                 default="trusted",
@@ -5393,12 +5578,13 @@ class ClusterStore:
                 if not self._worker_can_run_job(
                     job["kind"],
                     cfg,
-                    worker_platform=worker_platform,
+                    worker_platform=eff_platform,
                     has_nnue=has_nnue,
                     nnue_sha256=nnue_sha256,
                     nnue_sha256s=nnue_sha256s,
                     local_bin_digests=local_bin_digests,
-                    worker_capabilities=worker_capabilities,
+                    worker_capabilities=eff_caps,
+                    wasm_commit=eff_wasm_commit or None,
                 ):
                     continue
                 lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
@@ -5438,6 +5624,8 @@ class ClusterStore:
                     if is_spsa:
                         assert cur_summary is not None
                         spsa_payload = self._build_spsa_task_payload(cfg, cur_summary, int(r["task_idx"]), next_epoch)
+                        if is_browser_claimer:
+                            spsa_payload["browser_spsa"] = True
                         payload_str = json.dumps(spsa_payload)
                         updates.append((worker_id, next_epoch, now + lease_ttl, payload_str, jid, r["task_idx"]))
                         lease_log.append((jid, r["task_idx"], next_epoch, worker_id, now, "open", lease_trust, lease_contrib))
@@ -5818,6 +6006,7 @@ class ClusterStore:
                         f"worker_id {worker_id!r} is bound to contributor {prev_c!r}, not {auth_contributor!r}"
                     )
             worker_supports_pause = True
+            registered_caps: list[str] | None = None
             if wrow is not None:
                 caps_raw = wrow["capabilities_json"]
                 if caps_raw is None:
@@ -5825,10 +6014,15 @@ class ClusterStore:
                 else:
                     try:
                         w_caps_list = json.loads(caps_raw)
-                        worker_supports_pause = isinstance(w_caps_list, list) and "pause_resume" in w_caps_list
+                        if isinstance(w_caps_list, list):
+                            registered_caps = [str(c) for c in w_caps_list]
+                            worker_supports_pause = "pause_resume" in registered_caps
+                        else:
+                            worker_supports_pause = False
                     except Exception:
                         worker_supports_pause = False
             registered_platform = f"{wrow['platform']}/{wrow['arch']}" if wrow else None
+            registered_is_browser = is_browser_spsa_worker(registered_platform, registered_caps)
             fallback_trust = normalize_trust_level(
                 auth_trust_level or (wrow["trust_level"] if wrow else None),
                 default="trusted",
@@ -6066,6 +6260,23 @@ class ClusterStore:
                 wplat = registered_platform or (
                     str(res["worker_platform"]).strip() if res.get("worker_platform") else None
                 )
+                task_payload_obj: dict[str, Any] = {}
+                if trow["payload_json"]:
+                    try:
+                        parsed_tp = json.loads(trow["payload_json"])
+                        if isinstance(parsed_tp, dict):
+                            task_payload_obj = parsed_tp
+                    except Exception:
+                        task_payload_obj = {}
+                is_browser_res = (
+                    registered_is_browser
+                    or is_browser_spsa_worker(res.get("worker_platform"), None)
+                    or bool(task_payload_obj.get("browser_spsa"))
+                )
+                if is_browser_res and (job["kind"] != "spsa" or not bool(cfg.get("allow_browser", False))):
+                    raise ValueError(
+                        f"task {tidx}: browser worker may only submit results to allow_browser SPSA jobs"
+                    )
                 if job["kind"] == "sprt":
                     verify_reported_engine_identity(
                         engine_kind=str(cfg.get("base_kind") or "git"),
@@ -6113,6 +6324,8 @@ class ClusterStore:
                         raise ValueError(
                             f"task {tidx}: reported spsa_pairs={res['spsa_pairs']} != scheduled batch pairs={len(exp_spsa_ops)}"
                         )
+                    if is_browser_res or res.get("spsa_games") is not None:
+                        verify_spsa_games_payload(res, exp_spsa_ops, cfg, job_rule, tidx)
                 elif job["kind"] == "tournament":
                     m = matchup_by_id[mid]
                     ps = cfg["participants"]
@@ -6267,6 +6480,9 @@ class ClusterStore:
             job_threads_mult = max(1, int(job["required_threads"] or 1))
             for orig_idx, res, tidx, epoch in to_apply:
                 stored = dict(res)
+                if "spsa_games" in stored:
+                    stored.pop("spsa_games", None)
+                    stored["spsa_games_verified"] = True
                 stored["worker_id"] = worker_id
                 cur = self.conn.execute(
                     """
@@ -7028,6 +7244,7 @@ class ClusterStore:
                 except Exception:
                     w_lbd = None
                 w_plat = f"{w['platform']}/{w['arch']}"
+                w_wasm_commit = str(w["wasm_commit"] or "").strip().lower() or None
                 if not cls._worker_can_run_job(
                     job_kind,
                     cfg,
@@ -7037,11 +7254,13 @@ class ClusterStore:
                     nnue_sha256s=(w_shas if isinstance(w_shas, list) else None),
                     local_bin_digests=(w_lbd if isinstance(w_lbd, dict) else {}),
                     worker_capabilities=(w_caps if isinstance(w_caps, list) else None),
+                    wasm_commit=w_wasm_commit,
                 ):
                     continue
             else:
                 # Worker has no reported capability/binary metadata: still reject external-engine jobs
                 # unless matching local_bin_digests were reported.
+                w_wasm_commit = str(w["wasm_commit"] or "").strip().lower() or None
                 if not cls._worker_can_run_job(
                     job_kind,
                     cfg,
@@ -7051,6 +7270,7 @@ class ClusterStore:
                     nnue_sha256s=None,
                     local_bin_digests={},
                     worker_capabilities=None,
+                    wasm_commit=w_wasm_commit,
                 ):
                     continue
             compat += 1
@@ -7302,6 +7522,7 @@ class ClusterStore:
                         "param_count": p_cnt,
                         "params_count": p_cnt,
                         "avg_tail_count": int(sm.get("avg_tail_count", 0)),
+                        "allow_browser": bool(cfg.get("allow_browser", False)),
                     }
                 else:
                     rks = sm.get("rankings") or []
@@ -7338,6 +7559,158 @@ class ClusterStore:
             "jobs": jobs,
             "workers": workers,
             "contributors": contributors,
+        }
+
+    def get_leaderboard(self) -> dict[str, Any]:
+        """Public read-only snapshot of active browser-enabled SPSA jobs and volunteer leaderboard."""
+        now = utc_now()
+        with self._tx():
+            self._reclaim_expired_locked(now)
+            w_rows = self.conn.execute("SELECT * FROM workers ORDER BY last_seen DESC").fetchall()
+            online_workers = 0
+            online_browser_workers = 0
+            online_browser_slots = 0
+            agg: dict[tuple[bool, str, str], dict[str, Any]] = {}
+            for w in w_rows:
+                age = max(0.0, now - float(w["last_seen"]))
+                is_online = age <= DEFAULT_WORKER_STALE_S
+                contributor = (str(w["contributor"] or "").strip()) or str(w["name"])
+                w_name = str(w["name"] or contributor)
+                caps: list[str] | None = None
+                if w["capabilities_json"]:
+                    try:
+                        parsed_c = json.loads(w["capabilities_json"])
+                        if isinstance(parsed_c, list):
+                            caps = [str(c) for c in parsed_c]
+                    except Exception:
+                        caps = None
+                is_browser = is_browser_spsa_worker(f"{w['platform']}/{w['arch']}", caps)
+                if is_online:
+                    online_workers += 1
+                    if is_browser:
+                        online_browser_workers += 1
+                        online_browser_slots += int(w["slots"] or 1)
+                display_name = w_name if is_browser else contributor
+                agg_key = (is_browser, contributor if is_browser else "", display_name)
+                row_agg = agg.setdefault(
+                    agg_key,
+                    {
+                        "name": display_name,
+                        "contributor": contributor,
+                        "is_browser": is_browser,
+                        "trust_level": str(w["trust_level"] or "trusted"),
+                        "pairs_done": 0,
+                        "compute_seconds": 0.0,
+                        "online_slots": 0,
+                        "busy_slots": 0,
+                        "last_nps": 0,
+                        "online": False,
+                        "last_seen": 0.0,
+                    },
+                )
+                row_agg["pairs_done"] += int(w["pairs_done"] or 0)
+                row_agg["compute_seconds"] += max(0.0, float(w["compute_seconds"] or 0.0))
+                row_agg["last_seen"] = max(float(row_agg["last_seen"]), float(w["last_seen"]))
+                if is_online:
+                    row_agg["online"] = True
+                    row_agg["online_slots"] += int(w["slots"] or 1)
+                    row_agg["busy_slots"] += int(w["busy_slots"] or 0)
+                    row_agg["last_nps"] = max(int(row_agg["last_nps"]), int(w["last_nps"] or 0))
+
+            leaderboard = [
+                {
+                    "name": item["name"],
+                    "contributor": item["contributor"],
+                    "is_browser": item["is_browser"],
+                    "trust_level": item["trust_level"],
+                    "pairs_done": item["pairs_done"],
+                    "compute_seconds": round(item["compute_seconds"], 1),
+                    "online_slots": item["online_slots"],
+                    "busy_slots": item["busy_slots"],
+                    "last_nps": item["last_nps"],
+                    "online": item["online"],
+                    "age_s": round(max(0.0, now - float(item["last_seen"])), 1),
+                }
+                for item in agg.values()
+            ]
+            leaderboard.sort(
+                key=lambda x: (-int(x["pairs_done"]), -int(x["online_slots"]), not bool(x["online"]), x["name"])
+            )
+
+            recent_non_spsa = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
+                    "WHERE t.state='done' AND j.kind != 'spsa' AND t.completed_at >= ?",
+                    (now - 300.0,),
+                ).fetchone()["c"]
+            )
+            recent_spsa = int(
+                self.conn.execute(
+                    "SELECT COALESCE(SUM(pairs), 0) AS c FROM spsa_updates WHERE completed_at >= ?",
+                    (now - 300.0,),
+                ).fetchone()["c"]
+            )
+            total_non_spsa = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM tasks t JOIN jobs j ON j.job_id=t.job_id "
+                    "WHERE t.state='done' AND j.kind != 'spsa'"
+                ).fetchone()["c"]
+            )
+            total_spsa = int(
+                self.conn.execute("SELECT COALESCE(SUM(pairs), 0) AS c FROM spsa_updates").fetchone()["c"]
+            )
+
+            j_rows = self.conn.execute(
+                """
+                SELECT job_id, name, status, priority, created_at, config_json, summary_json
+                FROM jobs
+                WHERE kind='spsa' AND status IN ('running', 'queued', 'paused')
+                ORDER BY CASE WHEN status='running' THEN 0 WHEN status='queued' THEN 1 ELSE 2 END,
+                         priority DESC, created_at ASC
+                """
+            ).fetchall()
+            browser_jobs: list[dict[str, Any]] = []
+            for j in j_rows:
+                try:
+                    cfg = json.loads(j["config_json"])
+                    sm = json.loads(j["summary_json"])
+                except Exception:
+                    continue
+                if not bool(cfg.get("allow_browser", False)):
+                    continue
+                browser_jobs.append(
+                    {
+                        "job_id": j["job_id"],
+                        "name": j["name"],
+                        "status": j["status"],
+                        "rule": mt.normalize_rule(cfg.get("rule")),
+                        "mode": cfg.get("mode"),
+                        "tc": cfg.get("tc"),
+                        "nodestime": int(cfg.get("nodestime") or 0),
+                        "nodes": int(cfg.get("nodes") or 0),
+                        "hash_mb": int(cfg.get("hash_mb") or 16),
+                        "engine_commit": cfg.get("engine_commit"),
+                        "use_nnue": bool(cfg.get("use_nnue", True)),
+                        "nnue_sha256": cfg.get("nnue_sha256"),
+                        "nnue_black_sha256": cfg.get("nnue_black_sha256"),
+                        "nnue_white_sha256": cfg.get("nnue_white_sha256"),
+                        "updates_done": int(sm.get("updates_done", 0)),
+                        "total_batches": int(sm.get("total_batches", cfg.get("total_batches", 0))),
+                        "pairs_done": int(sm.get("pairs_done", 0)),
+                        "total_pairs": int(sm.get("total_pairs", cfg.get("total_pairs", 0))),
+                        "budget_label": format_budget_label(cfg),
+                    }
+                )
+
+        return {
+            "server_time": utc_iso(now),
+            "online_workers": online_workers,
+            "online_browser_workers": online_browser_workers,
+            "online_browser_slots": online_browser_slots,
+            "total_pairs_done": total_non_spsa + total_spsa,
+            "pairs_per_min": round((recent_non_spsa + recent_spsa) / 5.0, 2),
+            "browser_jobs": browser_jobs,
+            "leaderboard": leaderboard[:100],
         }
 
     def get_job_detail(self, job_id: str) -> dict[str, Any]:
@@ -7501,6 +7874,32 @@ class ClusterStore:
 # HTTP Coordinator Server
 # ---------------------------------------------------------------------------
 
+CONTRIBUTE_STATIC_MIME: dict[str, tuple[str, str]] = {
+    ".html": ("text/html; charset=utf-8", "no-cache"),
+    ".js": ("application/javascript; charset=utf-8", "no-cache"),
+    ".mjs": ("application/javascript; charset=utf-8", "no-cache"),
+    ".css": ("text/css; charset=utf-8", "no-cache"),
+    ".json": ("application/json; charset=utf-8", "no-cache"),
+    ".wasm": ("application/wasm", "public, max-age=3600"),
+    ".png": ("image/png", "public, max-age=86400"),
+    ".svg": ("image/svg+xml", "public, max-age=86400"),
+    ".bin": ("application/octet-stream", "public, max-age=31536000, immutable"),
+    ".lz4": ("application/octet-stream", "public, max-age=31536000, immutable"),
+}
+
+
+def normalize_cors_origins(raw_origins: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_origins or ():
+        for part in str(item).split(","):
+            norm = part.strip().rstrip("/")
+            if norm and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return tuple(out)
+
+
 class ClusterHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -7513,10 +7912,19 @@ class ClusterHTTPServer(ThreadingHTTPServer):
         token: str | None,
         *,
         worker_token: str | None = None,
+        contribute_dir: Path | None = None,
+        cors_origins: list[str] | tuple[str, ...] | None = None,
     ):
         self.store = store
         self.token = (token or "").strip()
         self.worker_token = (worker_token or "").strip()
+        self.cors_origins = normalize_cors_origins(cors_origins)
+        self.contribute_dir: Path | None = None
+        if contribute_dir is not None:
+            resolved_dir = Path(contribute_dir).expanduser().resolve()
+            if not resolved_dir.is_dir():
+                raise ValueError(f"--contribute-dir does not exist or is not a directory: {resolved_dir}")
+            self.contribute_dir = resolved_dir
         if not is_loopback_host(addr[0]) and not self.token:
             raise ValueError(
                 f"Refusing to bind non-loopback host {addr[0]!r} without a Bearer token "
@@ -7547,9 +7955,46 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         if os.environ.get("DEBUG_CLUSTER") == "1":
             super().log_message(fmt, *args)
 
+    def _cors_allow_origin(self) -> str | None:
+        if not self.server.cors_origins:
+            return None
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return None
+        if "*" in self.server.cors_origins:
+            return "*"
+        if origin.rstrip("/") in self.server.cors_origins:
+            return origin
+        return None
+
+    def _write_cors_headers(self) -> None:
+        allow = self._cors_allow_origin()
+        if allow is None:
+            return
+        self.send_header("Access-Control-Allow-Origin", allow)
+        if allow != "*":
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Expose-Headers", "X-Content-SHA256, Content-Length")
+
+    def do_OPTIONS(self) -> None:
+        allow = self._cors_allow_origin()
+        if allow is None:
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._write_cors_headers()
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_json(self, code: int, data: Any) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
+        self._write_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -7559,11 +8004,59 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
     def _send_html(self, html: str) -> None:
         body = html.encode("utf-8")
         self.send_response(HTTPStatus.OK)
+        self._write_cors_headers()
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_contribute_file(self, rel_path: str) -> None:
+        base = self.server.contribute_dir
+        if base is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        rel = urlparse.unquote(rel_path)
+        if not rel or rel == "index.html":
+            rel = "contribute.html"
+        if "\x00" in rel or "\\" in rel or rel.startswith("/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        parts = [p for p in rel.split("/") if p != ""]
+        if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        candidate = (base / Path(*parts)).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        if not candidate.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        mime_entry = CONTRIBUTE_STATIC_MIME.get(candidate.suffix.lower())
+        if mime_entry is None:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        content_type, cache_ctrl = mime_entry
+        try:
+            size = int(candidate.stat().st_size)
+            self.send_response(HTTPStatus.OK)
+            self._write_cors_headers()
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            with candidate.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"failed to read static asset: {exc}"})
 
     def _drain_small_body(self) -> None:
         # Drain small unread POST bodies before closing so Windows/TCP clients
@@ -7625,6 +8118,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 ascii_fname = f"{info['sha256']}{suffix}"
             encoded_fname = urlparse.quote(raw_fname, safe="")
             self.send_response(HTTPStatus.OK)
+            self._write_cors_headers()
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))
             self.send_header("X-Content-SHA256", info["sha256"])
@@ -7668,6 +8162,17 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 self._send_html(self.server.dashboard_html)
+            elif path == "/contribute":
+                if self.server.contribute_dir is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    self.send_response(HTTPStatus.FOUND)
+                    self._write_cors_headers()
+                    self.send_header("Location", "/contribute/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+            elif path.startswith("/contribute/"):
+                self._send_contribute_file(path[len("/contribute/"):])
             elif path == "/api/health":
                 self._send_json(
                     HTTPStatus.OK,
@@ -7679,10 +8184,15 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                         "draining_policy": self.server.store.draining_policy,
                         "auth_roles_enabled": bool(self.server.worker_token),
                         "weight_artifacts_count": len(self.server.store.list_weight_artifacts()),
+                        "contribute_enabled": self.server.contribute_dir is not None,
                     },
                 )
             elif path == "/api/overview":
-                self._send_json(HTTPStatus.OK, self.server.store.get_overview())
+                ov = self.server.store.get_overview()
+                ov["contribute_enabled"] = self.server.contribute_dir is not None
+                self._send_json(HTTPStatus.OK, ov)
+            elif path == "/api/leaderboard":
+                self._send_json(HTTPStatus.OK, self.server.store.get_leaderboard())
             elif path == "/api/keys":
                 if self._authenticate("admin") is None:
                     return
@@ -7839,6 +8349,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     worker_slots=(int(payload["slots"]) if is_exact_int(payload.get("slots")) else None),
                     auth_contributor=auth.get("contributor"),
                     auth_trust_level=auth.get("trust_level"),
+                    wasm_commit=payload.get("wasm_commit"),
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
@@ -10203,7 +10714,17 @@ def cmd_server(args: argparse.Namespace) -> int:
         draining_policy=draining_policy,
         weights_dirs=weights_dirs,
     )
-    srv = ClusterHTTPServer((args.host, args.port), store, token, worker_token=worker_token or None)
+    contribute_dir_arg = getattr(args, "contribute_dir", None)
+    contribute_dir = Path(contribute_dir_arg) if contribute_dir_arg else None
+    cors_origins = getattr(args, "cors_origin", None) or []
+    srv = ClusterHTTPServer(
+        (args.host, args.port),
+        store,
+        token,
+        worker_token=worker_token or None,
+        contribute_dir=contribute_dir,
+        cors_origins=cors_origins,
+    )
     auth_desc = (
         "admin+worker"
         if (token and worker_token)
@@ -10213,6 +10734,8 @@ def cmd_server(args: argparse.Namespace) -> int:
         f"[cluster] Coordinator listening on http://{args.host}:{args.port} "
         f"(db={args.db}, auth={auth_desc}, draining={draining_policy}, "
         f"hb_reclaim={hb_reclaim_s:.0f}s, weights={len(store.list_weight_artifacts())}, "
+        f"contribute={'on' if srv.contribute_dir else 'off'}, "
+        f"cors={len(srv.cors_origins)}, "
         f"webhook={'on:' + webhook_fmt if notifier else 'off'})",
         flush=True,
     )
@@ -10953,6 +11476,13 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
     req_draining_policy = getattr(args, "draining_policy", None)
     if req_draining_policy:
         extra_caps_list.append("elastic_draining")
+    allow_browser = bool(getattr(args, "allow_browser", False))
+    if allow_browser:
+        if not (eff_mode == "nodes" or (eff_mode == "clock" and nodestime > 0)):
+            raise ValueError(
+                "--allow-browser requires deterministic node budget (--mode nodes or --mode clock --nodestime N)"
+            )
+        extra_caps_list.append("browser_spsa")
     ensure_coordinator_supports_rule(
         args.server,
         rule,
@@ -11026,6 +11556,7 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "draw_adjudication": draw_adj,
         "no_win_adjudication": args.no_win_adjudication,
         "win_adjudication": win_adj,
+        **({"allow_browser": True} if allow_browser else {}),
         **({"draining_policy": args.draining_policy} if getattr(args, "draining_policy", None) else {}),
         **({"follow_up": follow_up} if follow_up is not None else {}),
     }
@@ -11233,6 +11764,8 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             eff_sched, eff_cm, eff_r_end, _ = normalize_spsa_schedule(spec, context=f"manifest jobs[{idx}]")
             if eff_sched == "fishtest" or eff_r_end is not None or eff_cm != 1.0:
                 extra_caps.append("spsa_fishtest")
+            if bool(spec.get("allow_browser", False)):
+                extra_caps.append("browser_spsa")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
             spec["follow_up"] = _normalize_and_collect_followup_caps(
@@ -11693,6 +12226,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Optional directory of verified .bin/.bin.lz4 NNUE weights to serve to authenticated workers (repeatable)",
     )
+    p_srv.add_argument(
+        "--contribute-dir",
+        default=None,
+        help="Optional static directory (contribute.html/js + wasm/) served same-origin at /contribute/",
+    )
+    p_srv.add_argument(
+        "--cors-origin",
+        action="append",
+        default=[],
+        help="Optional allowed CORS Origin (repeatable or comma-separated, e.g. https://momoku.pages.dev)",
+    )
     p_srv.add_argument("--notify-webhook", default=None, help="Optional webhook URL (or MOMOKU_CLUSTER_WEBHOOK) for JOB_FINISHED / FLEET_ALL_IDLE alerts")
     p_srv.add_argument("--notify-format", choices=("generic", "feishu", "dingtalk"), default="generic", help="Webhook payload format (default: generic)")
     p_srv.add_argument(
@@ -11788,6 +12332,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument("--gamma-exp", type=float, default=0.101, help="SPSA perturbation decay exponent gamma (default: 0.101)")
     p_spsa.add_argument("--A", type=float, default=None, help="SPSA stability constant A (default: max(10, 0.1 * total_batches))")
     p_spsa.add_argument("--tail-frac", type=float, default=0.25, help="Polyak-Ruppert tail averaging fraction in (0, 1] (default: 0.25)")
+    p_spsa.add_argument(
+        "--allow-browser",
+        action="store_true",
+        help="Allow Browser/WASM community volunteers to contribute SPSA batches (requires --mode nodes or --nodestime)",
+    )
     p_spsa.add_argument("--auto-stc", action="store_true", help="Automatically promote converged Polyak-Ruppert params to an STC SPRT on completion")
     p_spsa.add_argument("--stc-preset", choices=tuple(mt.PRESETS.keys()), default="stc")
     p_spsa.add_argument("--stc-tc", default=None)

@@ -332,6 +332,7 @@ code, .mono {
     <small id="updated-at"></small>
   </div>
   <div class="hdr-right">
+    <a id="link-contribute" href="/contribute/" class="badge st-online hidden" style="text-decoration:none" title="浏览器一键贡献 SPSA 算力">浏览器贡献算力</a>
     <span id="conn-badge" class="badge st-running">连接中</span>
     <button id="btn-refresh" class="ghost sm" type="button">刷新</button>
     <button id="btn-live" class="ghost sm" type="button">暂停</button>
@@ -636,6 +637,8 @@ function renderOverview(ov) {
   });
   $('hdr-sub').textContent = `${ov.server_host || 'coordinator'} · Py${ov.python_version}`;
   $('updated-at').textContent = ov.server_time;
+  const contribLink = $('link-contribute');
+  if (contribLink) contribLink.classList.toggle('hidden', !ov.contribute_enabled);
   const st = ov.stats;
   const fleet = ov.fleet || {};
   const banner = $('fleet-idle-banner');
@@ -723,6 +726,9 @@ function renderOverview(ov) {
       const pipePill = j.spawned_job_id
         ? `<span class="pill pipe" title="已触发下游任务 ${esc(j.spawned_job_id)}">→ ${esc(j.spawned_job_id)}</span>`
         : (j.follow_up_preset ? `<span class="pill pipe" title="完成后自动晋级">→ ${esc(String(j.follow_up_preset).toUpperCase())}</span>` : '');
+      const webPill = j.kind === 'spsa' && j.spsa && j.spsa.allow_browser
+        ? '<span class="pill pipe" title="允许浏览器 WASM 节点参与 SPSA">Web</span>'
+        : '';
       const kindPill = j.kind === 'sprt'
         ? '<span class="pill b2">SPRT</span>'
         : (j.kind === 'spsa' ? '<span class="pill b4">SPSA</span>' : '<span class="pill b2">锦标赛</span>');
@@ -730,7 +736,7 @@ function renderOverview(ov) {
       return `<tr class="clickable${j.job_id === selectedJobId ? ' sel' : ''}" data-id="${esc(j.job_id)}">
         <td><code>${esc(j.job_id)}</code></td>
         <td><strong>${esc(j.name)}</strong>${pipePill}</td>
-        <td>${kindPill}${rulePill}</td>
+        <td>${kindPill}${webPill}${rulePill}</td>
         <td><small>${esc(j.budget_label)} · ${esc(j.threads_label)}</small></td>
         <td>${j.done_tasks}/${j.total_tasks}${j.leased_tasks ? ` <small>+${j.leased_tasks}</small>` : ''}${activeDur}<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div></td>
         <td>${summaryText}</td>
