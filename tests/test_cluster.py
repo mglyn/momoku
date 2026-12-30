@@ -3827,49 +3827,268 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         self.assertIn("09167aa (cand)", sr_spike["warnings"][0]["detail"])
         self.assertIn("09167aa (base)", sr_spike["warnings"][0]["detail"])
 
-        # 4c-3. Tournament short-mate blunder concentration (10 vs 1 -> high; 10 vs 8 -> clean)
-        def _mk_tour_blunder_rows(counts_by_label: dict[str, int], labels: list[str]) -> dict[str, object]:
-            cfg_tb = {
-                "participants": [{"label": lb} for lb in labels],
-                "matchups": [{"matchup_id": i, "p1": i, "p2": (i + 1) % len(labels)} for i in range(len(labels))],
-                "mode": "movetime",
+        # 4c-3. Equal-exposure tournament short-mate blunder checks:
+        #       - 6-player gauntlet with equal 3% rate (Champion 15 vs 5 challengers x 3 each) -> NO false positive (P2-01)
+        #       - 6-player gauntlet with one buggy challenger (12 vs Champion 2 in their matchup) -> HIGH on challenger
+        #       - 2-player tournament (12 vs 2, p=0.00647 < 0.01) -> HIGH matching SPRT (P3-01)
+        #       - 3-player round-robin balanced (A=10 vs opp=8) -> clean; concentrated (A=10 vs opp=1) -> HIGH
+        def _mk_tour_blunder_ev(side: str) -> dict[str, object]:
+            return {
+                "kind": "blunder_to_mate",
+                "severity": "info",
+                "game": "a",
+                "side": side,
+                "ply": 30,
+                "prev_ply": 28,
+                "prev_cp": 200,
+                "cur_cp": -31991,
             }
-            rows_tb = []
-            tidx = 0
-            for i, lb in enumerate(labels):
-                for _ in range(counts_by_label.get(lb, 0)):
-                    rows_tb.append(
-                        {
-                            "task_idx": tidx,
-                            "matchup_id": i,
-                            "pair_idx": tidx,
-                            "opening_id": f"op-tb-{tidx}",
-                            "opening_moves_json": "[]",
-                            "result_json": {
-                                "anomalies": [
-                                    {
-                                        "kind": "blunder_to_mate",
-                                        "severity": "info",
-                                        "game": "a",
-                                        "side": "black",
-                                        "ply": 30,
-                                        "prev_ply": 28,
-                                        "prev_cp": 200,
-                                        "cur_cp": -31991,
-                                    }
-                                ]
-                            },
-                        }
-                    )
-                    tidx += 1
-            return mc.analyze_cluster_job_anomalies("tournament", cfg_tb, {}, rows_tb)
 
-        tb_ok = _mk_tour_blunder_rows({"A": 10, "B": 8, "C": 6}, ["A", "B", "C"])
-        self.assertEqual((tb_ok["high_count"], tb_ok["warn_count"]), (0, 0))
-        tb_bad = _mk_tour_blunder_rows({"A": 10, "B": 1, "C": 0}, ["A", "B", "C"])
-        self.assertEqual([w["code"] for w in tb_bad["warnings"]], ["asymmetric_blunders"])
+        # 6-player gauntlet: Champion (p0) vs C1..C5 (p1..p5), equal 3 blunders per side in each matchup
+        g_labels = ["Champ", "C1", "C2", "C3", "C4", "C5"]
+        g_cfg = {
+            "format": "gauntlet",
+            "participants": [{"label": lb} for lb in g_labels],
+            "matchups": [{"matchup_id": i, "p1": 0, "p2": i + 1} for i in range(5)],
+            "mode": "movetime",
+        }
+        g_rows_equal = []
+        tidx = 0
+        for mid in range(5):
+            for _ in range(3):
+                g_rows_equal.append({
+                    "task_idx": tidx,
+                    "matchup_id": mid,
+                    "pair_idx": tidx,
+                    "opening_id": f"op-ge-{tidx}",
+                    "opening_moves_json": "[]",
+                    "result_json": {"anomalies": [_mk_tour_blunder_ev("black"), _mk_tour_blunder_ev("white")]},
+                })
+                tidx += 1
+        g_eq_res = mc.analyze_cluster_job_anomalies("tournament", g_cfg, {}, g_rows_equal)
+        self.assertEqual((g_eq_res["high_count"], g_eq_res["warn_count"], g_eq_res["warnings"]), (0, 0, []))
 
-        # 4c-4. Repeated ultra-short winning blunders (<= 4p, >= +150 cp, count >= 3) emit warn blunder_to_mate
+        # Buggy challenger C3 commits 14 blunders vs Champ's 3 in matchup 2 (p=0.0064 < 0.01)
+        g_rows_buggy = list(g_rows_equal)
+        for extra in range(11):
+            g_rows_buggy.append({
+                "task_idx": tidx,
+                "matchup_id": 2,
+                "pair_idx": tidx,
+                "opening_id": f"op-gb-{tidx}",
+                "opening_moves_json": "[]",
+                "result_json": {"anomalies": [_mk_tour_blunder_ev("white")]},  # p2 = C3
+            })
+            tidx += 1
+        g_bug_res = mc.analyze_cluster_job_anomalies("tournament", g_cfg, {}, g_rows_buggy)
+        self.assertEqual([w["code"] for w in g_bug_res["warnings"]], ["asymmetric_blunders"])
+        self.assertIn("C3", g_bug_res["warnings"][0]["title"])
+
+        # 2-player tournament: 12 vs 2 triggers asymmetric_blunders (same threshold as SPRT)
+        t2_cfg = {
+            "format": "round_robin",
+            "participants": [{"label": "A"}, {"label": "B"}],
+            "matchups": [{"matchup_id": 0, "p1": 0, "p2": 1}],
+            "mode": "movetime",
+        }
+        t2_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0,
+                "pair_idx": i,
+                "opening_id": f"op-t2-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {"anomalies": [_mk_tour_blunder_ev("black" if i < 12 else "white")]},
+            }
+            for i in range(14)
+        ]
+        t2_res = mc.analyze_cluster_job_anomalies("tournament", t2_cfg, {}, t2_rows)
+        self.assertEqual([w["code"] for w in t2_res["warnings"]], ["asymmetric_blunders"])
+        self.assertIn("A", t2_res["warnings"][0]["title"])
+
+        # 3-player round-robin balanced (A=10 vs opp=8) stays clean; A=10 vs opp=1 fires high
+        rr3_cfg = {
+            "format": "round_robin",
+            "participants": [{"label": "A"}, {"label": "B"}, {"label": "C"}],
+            "matchups": [{"matchup_id": 0, "p1": 0, "p2": 1}, {"matchup_id": 1, "p1": 1, "p2": 2}, {"matchup_id": 2, "p1": 0, "p2": 2}],
+            "mode": "movetime",
+        }
+        rr3_ok_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0 if i < 9 else 2,
+                "pair_idx": i,
+                "opening_id": f"op-rr3ok-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {"anomalies": [_mk_tour_blunder_ev("black" if i % 2 == 0 or i >= 16 else "white")]},
+            }
+            for i in range(18)  # A=10, B+C against A = 8
+        ]
+        rr3_ok = mc.analyze_cluster_job_anomalies("tournament", rr3_cfg, {}, rr3_ok_rows)
+        self.assertEqual((rr3_ok["high_count"], rr3_ok["warn_count"]), (0, 0))
+        rr3_bad_rows = [
+            {
+                "task_idx": i,
+                "matchup_id": 0 if i < 6 else 2,
+                "pair_idx": i,
+                "opening_id": f"op-rr3bad-{i}",
+                "opening_moves_json": "[]",
+                "result_json": {"anomalies": [_mk_tour_blunder_ev("black" if i < 10 else "white")]},
+            }
+            for i in range(11)  # A=10, opp=1
+        ]
+        rr3_bad = mc.analyze_cluster_job_anomalies("tournament", rr3_cfg, {}, rr3_bad_rows)
+        self.assertEqual([w["code"] for w in rr3_bad["warnings"]], ["asymmetric_blunders"])
+
+        # 4c-4. Live overview cache refresh on info-severity blunder_to_mate (P2-02):
+        #       6/0 -> overview high=0; 7/0 -> overview high=1 IMMEDIATELY; 7/1 -> overview high=0 IMMEDIATELY.
+        fresh_db = self.tmp_path / "fresh_overview_anom.db"
+        fresh_store = mc.ClusterStore(fresh_db)
+        try:
+            f_job = fresh_store.create_sprt_job(
+                {
+                    "name": "info-blunder-cache-sync",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "movetime",
+                    "openings": str(self.book),
+                    "min_pairs": 100,
+                    "max_pairs": 100,
+                    "no_nnue": True,
+                }
+            )
+            f_jid = f_job["job_id"]
+            fresh_store.upsert_worker_heartbeat({"worker_id": "w-fresh", "name": "fresh-w", "slots": 1})
+            for step_i in range(8):
+                cl = fresh_store.claim_tasks("w-fresh", max_tasks=1, max_threads=1)
+                t = cl["tasks"][0]
+                rec = make_git_result(t["task_idx"], t["lease_epoch"], pair_bin=2, wins=1, draws=0, losses=1)
+                rec["anomalies"] = [
+                    {
+                        "kind": "blunder_to_mate",
+                        "severity": "info",
+                        "game": "a",
+                        "side": "black" if step_i < 7 else "white",  # 7 cand blunders then 1 base blunder
+                        "ply": 40,
+                        "prev_ply": 38,
+                        "prev_cp": 200,
+                        "cur_cp": -31991,
+                        "prev_depth": 22,
+                        "cur_depth": 30,
+                    }
+                ]
+                fresh_store.submit_results("w-fresh", f_jid, [rec])
+                ov_h = next(j for j in fresh_store.get_overview()["jobs"] if j["job_id"] == f_jid)["anomaly_summary"]["high"]
+                det_h = fresh_store.get_job_detail(f_jid)["anomaly_summary"]["high"]
+                expected_h = 1 if step_i == 6 else 0  # step 0..5 => 1..6/0 (0); step 6 => 7/0 (1); step 7 => 7/1 (0)
+                self.assertEqual((ov_h, det_h), (expected_h, expected_h), f"step={step_i}")
+        finally:
+            fresh_store.close()
+
+        # 4c-5. Rolling-upgrade backward compatibility: v4 worker -> legacy v3 coordinator (P1-01).
+        #       Covers direct submit, spooled retry, and mid-run rollback fallback (even with retries=0).
+        v3_wire_seen: list[list[dict[str, object]]] = []
+        v3_args = mc.build_parser().parse_args(
+            [
+                "worker",
+                "--server", self.url,
+                "--token", self.token,
+                "--worker-id", "w-v4-on-v3",
+                "--work-dir", str(self.tmp_path / "work_v4_on_v3"),
+                "--nnue", "<internal>",
+                "--max-threads", "1",
+                "--slots", "1",
+                "--no-tc-scaling",
+            ]
+        )
+        v4_worker = mc.ClusterWorker(v3_args)
+        orig_http_json = mc.http_json
+
+        def fake_v3_http_json(
+            server: str,
+            path: str,
+            method: str = "GET",
+            payload: dict[str, object] | None = None,
+            token: str | None = None,
+            timeout: float = 30.0,
+        ) -> dict[str, object]:
+            if path == "/api/health":
+                # Legacy v3 coordinator omits "anomaly_info"
+                return {
+                    "ok": True,
+                    "protocol_version": 2,
+                    "capabilities": [c for c in mc.COORDINATOR_CAPABILITIES if c != "anomaly_info"],
+                }
+            if path == "/api/tasks/submit" and isinstance(payload, dict):
+                results_in = payload.get("results")
+                assert isinstance(results_in, list)
+                for r in results_in:
+                    for ev in r.get("anomalies") or []:
+                        if ev.get("severity") not in ("high", "warn"):
+                            body = f'{{"error":"task {r["task_idx"]}: invalid anomaly severity {ev.get("severity")!r}"}}'
+                            raise mc.HTTPClientError(400, body, body=body)
+                v3_wire_seen.append(results_in)
+                return {"accepted": len(results_in), "duplicates": 0, "rejected": [], "job_status": "running"}
+            return orig_http_json(server, path, method, payload, token, timeout=timeout)
+
+        mc.http_json = fake_v3_http_json  # type: ignore[assignment]
+        try:
+            info_rec = make_git_result(0, 1, pair_bin=2, wins=1, draws=0, losses=1)
+            info_rec["anomalies"] = [
+                {
+                    "kind": "blunder_to_mate",
+                    "severity": "info",
+                    "game": "a",
+                    "side": "black",
+                    "ply": 40,
+                    "prev_ply": 38,
+                    "prev_cp": 200,
+                    "cur_cp": -31991,
+                },
+                {
+                    "kind": "eval_cliff",
+                    "severity": "info",
+                    "game": "b",
+                    "side": "white",
+                    "ply": 30,
+                    "prev_ply": 28,
+                    "prev_cp": 400,
+                    "cur_cp": -800,
+                    "swing_cp": -1200,
+                },
+            ]
+            # (a) Direct submit against v3 coordinator downgrades "info" -> "warn" on the wire without mutating input
+            pending_direct = [info_rec]
+            self.assertTrue(v4_worker._flush_pending_submit("sprt-v3-compat", pending_direct, retries=0))
+            self.assertEqual(pending_direct, [])
+            self.assertEqual([ev["severity"] for ev in info_rec["anomalies"]], ["info", "info"])
+            self.assertEqual([ev["severity"] for ev in v3_wire_seen[-1][0]["anomalies"]], ["warn", "warn"])
+            # Downgraded wire payload still reclassifies losslessly back to "info" under v4 analyzer
+            re_v4 = mc.analyze_cluster_job_anomalies(
+                "sprt",
+                {"base_ref": "base", "cand_ref": "cand"},
+                {},
+                [{"task_idx": 0, "matchup_id": 0, "pair_idx": 0, "opening_id": "op-0", "opening_moves_json": "[]", "result_json": v3_wire_seen[-1][0]}],
+            )
+            self.assertEqual((re_v4["high_count"], re_v4["warn_count"], re_v4["info_event_count"]), (0, 0, 2))
+
+            # (b) Spooled disk replay against v3 coordinator also downgrades and drains cleanly
+            v4_worker._save_pending_result("sprt-v3-spool", info_rec)
+            self.assertTrue(v4_worker._drain_pending_spool(allow_when_stopping=True))
+            self.assertEqual(v4_worker._has_pending_spool_or_unacked(), (0, 0))
+            self.assertEqual([ev["severity"] for ev in v3_wire_seen[-1][0]["anomalies"]], ["warn", "warn"])
+
+            # (c) Mid-run coordinator rollback (cached "anomaly_info" suddenly hits v3 HTTP 400): retries=0 still recovers!
+            v4_worker._coordinator_caps = set(mc.COORDINATOR_CAPABILITIES)
+            pending_rb = [info_rec]
+            self.assertTrue(v4_worker._flush_pending_submit("sprt-v3-rollback", pending_rb, retries=0))
+            self.assertEqual(pending_rb, [])
+            self.assertIsNone(v4_worker._coordinator_caps)
+            self.assertEqual([ev["severity"] for ev in v3_wire_seen[-1][0]["anomalies"]], ["warn", "warn"])
+        finally:
+            mc.http_json = orig_http_json  # type: ignore[assignment]
+
+        # 4c-6. Repeated ultra-short winning blunders (<= 4p, >= +150 cp, count >= 3) emit warn blunder_to_mate
         ultra_rows = [
             {
                 "task_idx": i,
@@ -3971,13 +4190,14 @@ class ClusterHTTPAndEndToEndTests(unittest.TestCase):
         stc_ok_res = mc.analyze_cluster_job_anomalies("sprt", stc_lc_cfg, {}, stc_healthy_rows)
         self.assertEqual((stc_ok_res["high_count"], stc_ok_res["warn_count"], stc_ok_res["game_events"]), (0, 0, []))
 
-        # 5. Dashboard HTML contains anomaly warning UI, collapsed horizon info fold & UCI copy button
+        # 5. Dashboard HTML contains anomaly warning UI, persistent collapsed horizon fold & UCI copy button
         html = mc.DASHBOARD_TEMPLATE.read_text(encoding="utf-8")
         self.assertIn('id="job-warnings-card"', html)
         self.assertIn("renderJobWarnings", html)
         self.assertIn("anom-high", html)
         self.assertIn("anom-info", html)
         self.assertIn("info-fold", html)
+        self.assertIn("openInfoFoldJobs", html)
         self.assertIn("data-copy-uci", html)
 
     def test_draw_grace_worker_capability_gating(self) -> None:

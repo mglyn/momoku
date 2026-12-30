@@ -653,27 +653,29 @@ class TestMomokuTune(unittest.TestCase):
 
         # 3. blunder_to_mate (warn: eff <= 4 & prev_cp >= 150; info: eff <= 12)
         #    vs deep_blunder_to_mate (info: > 12 plies)
+        #    Real rejudge_game-valid 5-in-a-row game (opening 6 plies + 4 search plies, White wins at ply 10).
         g_ultra_short_win = {
-            "opening_plies": 0,
-            "plies": 4,
+            "opening_plies": 6,
+            "plies": 10,
             "winner": "white",
             "end": "five",
-            "moves": ["7,7", "8,8", "7,8", "8,7"],
+            "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "0,0", "8,11", "8,7", "8,12"],
             "search": [
-                {"depth": 16, "score": 300, "bound": None},
-                {"depth": 16, "score": 100, "bound": None},
-                {"depth": 16, "score": -31997, "bound": None},  # eff 3 plies (<= 4), prev_cp >= 150 -> warn
-                {"depth": 16, "score": 31998, "bound": None},
+                {"depth": 16, "score": 300, "bound": None},    # ply 7 (black)
+                {"depth": 16, "score": 31998, "bound": None},  # ply 8 (white): open-4
+                {"depth": 16, "score": -31997, "bound": None}, # ply 9 (black): eff 3 plies (<= 4), prev_cp >= 150 -> warn
+                {"depth": 16, "score": 32000, "bound": None},  # ply 10 (white): five-in-a-row
             ],
         }
+        self.assertEqual(mt.rejudge_game(g_ultra_short_win, g_ultra_short_win["moves"][:6]), ("white", []))
         evs_us = mt.detect_game_anomalies(g_ultra_short_win)
         self.assertEqual([(e["kind"], e["severity"]) for e in evs_us], [("blunder_to_mate", "warn")])
 
         g_ultra_short_equal = dict(g_ultra_short_win, search=[
             {"depth": 24, "score": 0, "bound": None},  # equal late-game board (< 150 cp) -> info
-            {"depth": 24, "score": 0, "bound": None},
+            {"depth": 24, "score": 31998, "bound": None},
             {"depth": 1, "score": -31997, "bound": None},
-            {"depth": 1, "score": 31998, "bound": None},
+            {"depth": 1, "score": 32000, "bound": None},
         ])
         self.assertEqual(
             [(e["kind"], e["severity"]) for e in mt.detect_game_anomalies(g_ultra_short_equal)],
@@ -860,56 +862,66 @@ class TestMomokuTune(unittest.TestCase):
 
         # 3c. Precedence within one side: ultra-short warn (<=4p & >=+150) > short info (<=12p) > deep VCT (>12p).
         #     Earlier lower-tier horizon events must NOT swallow later higher-tier blunders, and vice versa.
+        #     Uses real rejudge_game-valid 5-in-a-row games (opening 4 plies + 8 search plies, White wins at ply 12).
         g_deep_then_short = {
-            "opening_plies": 0,
-            "plies": 7,
+            "opening_plies": 4,
+            "plies": 12,
             "winner": "white",
             "end": "five",
-            "moves": ["7,7", "8,8", "7,8", "8,7", "6,6", "9,9", "5,5"],
+            "moves": ["7,7", "8,8", "7,8", "8,9", "6,6", "8,10", "5,5", "0,1", "4,4", "8,11", "8,7", "8,12"],
             "search": [
-                {"depth": 20, "score": 200, "bound": None},
-                {"depth": 20, "score": 0, "bound": None},
-                {"depth": 35, "score": -31977, "bound": None},  # ply 3: deep_blunder_to_mate (-M23, info)
-                {"depth": 20, "score": 0, "bound": None},
-                {"depth": 20, "score": 20, "bound": None},  # ply 5: opponent lets black recover
-                {"depth": 20, "score": 0, "bound": None},
-                {"depth": 30, "score": -31995, "bound": None},  # ply 7: short mate (-M5, info blunder_to_mate) supersedes deep
+                {"depth": 20, "score": 200, "bound": None},    # ply 5 (black)
+                {"depth": 20, "score": 0, "bound": None},      # ply 6 (white)
+                {"depth": 35, "score": -31977, "bound": None}, # ply 7 (black): deep_blunder_to_mate (-M23, info)
+                {"depth": 20, "score": 0, "bound": None},      # ply 8 (white)
+                {"depth": 20, "score": 20, "bound": None},     # ply 9 (black): opponent lets black recover
+                {"depth": 20, "score": 0, "bound": None},      # ply 10 (white)
+                {"depth": 30, "score": -31995, "bound": None}, # ply 11 (black): short mate (-M5, info) supersedes deep
+                {"depth": 30, "score": 32000, "bound": None},  # ply 12 (white): five-in-a-row
             ],
         }
+        self.assertEqual(mt.rejudge_game(g_deep_then_short, g_deep_then_short["moves"][:4]), ("white", []))
         evs_d2s = mt.detect_game_anomalies(g_deep_then_short)
         self.assertEqual([(e["kind"], e["severity"]) for e in evs_d2s], [("blunder_to_mate", "info")])
-        self.assertEqual((evs_d2s[0]["prev_ply"], evs_d2s[0]["ply"], evs_d2s[0]["prev_cp"], evs_d2s[0]["cur_cp"]), (5, 7, 20, -31995))
+        self.assertEqual((evs_d2s[0]["prev_ply"], evs_d2s[0]["ply"], evs_d2s[0]["prev_cp"], evs_d2s[0]["cur_cp"]), (9, 11, 20, -31995))
 
         g_info_then_warn = dict(g_deep_then_short, search=[
-            {"depth": 20, "score": 200, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 30, "score": -31995, "bound": None},  # ply 3: -M5 (info blunder_to_mate)
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 20, "score": 220, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 30, "score": -31997, "bound": None},  # ply 7: -M3 from +220 (warn blunder_to_mate) must supersede info
+            {"depth": 20, "score": 200, "bound": None},    # ply 5 (black)
+            {"depth": 20, "score": 0, "bound": None},      # ply 6 (white)
+            {"depth": 30, "score": -31995, "bound": None}, # ply 7 (black): -M5 (info blunder_to_mate)
+            {"depth": 20, "score": 0, "bound": None},      # ply 8 (white)
+            {"depth": 20, "score": 220, "bound": None},    # ply 9 (black)
+            {"depth": 20, "score": 0, "bound": None},      # ply 10 (white)
+            {"depth": 30, "score": -31997, "bound": None}, # ply 11 (black): -M3 from +220 (warn) must supersede info
+            {"depth": 30, "score": 32000, "bound": None},  # ply 12 (white): five-in-a-row
         ])
+        self.assertEqual(mt.rejudge_game(g_info_then_warn, g_info_then_warn["moves"][:4]), ("white", []))
         evs_i2w = mt.detect_game_anomalies(g_info_then_warn)
         self.assertEqual([(e["kind"], e["severity"]) for e in evs_i2w], [("blunder_to_mate", "warn")])
-        self.assertEqual((evs_i2w[0]["prev_ply"], evs_i2w[0]["ply"], evs_i2w[0]["prev_cp"], evs_i2w[0]["cur_cp"]), (5, 7, 220, -31997))
+        self.assertEqual((evs_i2w[0]["prev_ply"], evs_i2w[0]["ply"], evs_i2w[0]["prev_cp"], evs_i2w[0]["cur_cp"]), (9, 11, 220, -31997))
 
         # Symmetric / small-sample 5-12p blunders (e.g., 6 cand vs 2 base) must NOT trigger high or warn alerts,
         # while statistically significant asymmetric regressions (8 vs 0, p=0.0039 < 0.01) MUST fire asymmetric_blunders,
         # and >= 3 ultra-short winning blunders (<= 4p, >= +150 cp) MUST fire warn blunder_to_mate!
         g_quiet_ok = {
-            "opening_plies": 0,
-            "plies": 2,
+            "opening_plies": 6,
+            "plies": 9,
             "winner": "black",
             "end": "five",
-            "moves": ["7,7", "8,8"],
-            "search": [{"depth": 14, "score": 50, "bound": None}, {"depth": 14, "score": -50, "bound": None}],
+            "moves": ["7,7", "8,8", "7,8", "8,9", "7,9", "8,10", "7,10", "0,0", "7,11"],
+            "search": [
+                {"depth": 14, "score": 50, "bound": None},
+                {"depth": 14, "score": -50, "bound": None},
+                {"depth": 14, "score": 32000, "bound": None},
+            ],
         }
+        self.assertEqual(mt.rejudge_game(g_quiet_ok, g_quiet_ok["moves"][:6]), ("black", []))
         tr_noise = mt.MatchAnomalyTracker(cand_label="cand", base_label="base")
         for i in range(6):
             tr_noise.add_pair({
                 "pair_idx": i,
                 "opening_id": f"op-n-{i}",
-                "opening_moves": [],
+                "opening_moves": g_deep_then_short["moves"][:4],
                 "game_cand_black": g_deep_then_short,
                 "game_cand_white": g_deep_then_short if i < 2 else g_quiet_ok,  # base is black in game_cand_white
             })
@@ -922,7 +934,7 @@ class TestMomokuTune(unittest.TestCase):
             tr_spike.add_pair({
                 "pair_idx": i,
                 "opening_id": f"op-s-{i}",
-                "opening_moves": [],
+                "opening_moves": g_deep_then_short["moves"][:4],
                 "game_cand_black": g_deep_then_short,
                 "game_cand_white": g_quiet_ok,
             })
@@ -936,7 +948,7 @@ class TestMomokuTune(unittest.TestCase):
             tr_ultra.add_pair({
                 "pair_idx": i,
                 "opening_id": f"op-u-{i}",
-                "opening_moves": [],
+                "opening_moves": g_info_then_warn["moves"][:4],
                 "game_cand_black": g_info_then_warn,
                 "game_cand_white": g_quiet_ok,
             })
@@ -947,30 +959,32 @@ class TestMomokuTune(unittest.TestCase):
         self.assertNotIn("asymmetric_blunders", ultra_codes)  # 3 vs 0 is below statistical spike threshold
 
         g_short_then_deep = dict(g_deep_then_short, search=[
-            {"depth": 20, "score": 200, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 30, "score": -31995, "bound": None},  # ply 3: info blunder_to_mate
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 20, "score": 300, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 35, "score": -31977, "bound": None},  # ply 7: deep VCT must NOT overwrite earlier short blunder
+            {"depth": 20, "score": 200, "bound": None},    # ply 5
+            {"depth": 20, "score": 0, "bound": None},      # ply 6
+            {"depth": 30, "score": -31995, "bound": None}, # ply 7: info blunder_to_mate
+            {"depth": 20, "score": 0, "bound": None},      # ply 8
+            {"depth": 20, "score": 300, "bound": None},    # ply 9
+            {"depth": 20, "score": 0, "bound": None},      # ply 10
+            {"depth": 35, "score": -31977, "bound": None}, # ply 11: deep VCT must NOT overwrite earlier short blunder
+            {"depth": 35, "score": 32000, "bound": None},  # ply 12
         ])
         evs_h2w = mt.detect_game_anomalies(g_short_then_deep)
         self.assertEqual([(e["kind"], e["severity"]) for e in evs_h2w], [("blunder_to_mate", "info")])
-        self.assertEqual((evs_h2w[0]["prev_ply"], evs_h2w[0]["ply"]), (1, 3))
+        self.assertEqual((evs_h2w[0]["prev_ply"], evs_h2w[0]["ply"]), (5, 7))
 
         g_deep_then_deep = dict(g_deep_then_short, search=[
-            {"depth": 20, "score": 200, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 35, "score": -31977, "bound": None},  # ply 3: first deep VCT
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 20, "score": 300, "bound": None},
-            {"depth": 20, "score": 0, "bound": None},
-            {"depth": 35, "score": -31979, "bound": None},  # ply 7: second deep VCT keeps first
+            {"depth": 20, "score": 200, "bound": None},    # ply 5
+            {"depth": 20, "score": 0, "bound": None},      # ply 6
+            {"depth": 35, "score": -31977, "bound": None}, # ply 7: first deep VCT
+            {"depth": 20, "score": 0, "bound": None},      # ply 8
+            {"depth": 20, "score": 300, "bound": None},    # ply 9
+            {"depth": 20, "score": 0, "bound": None},      # ply 10
+            {"depth": 35, "score": -31979, "bound": None}, # ply 11: second deep VCT keeps first
+            {"depth": 35, "score": 32000, "bound": None},  # ply 12
         ])
         evs_w2w = mt.detect_game_anomalies(g_deep_then_deep)
         self.assertEqual([(e["kind"], e["severity"]) for e in evs_w2w], [("deep_blunder_to_mate", "info")])
-        self.assertEqual((evs_w2w[0]["prev_ply"], evs_w2w[0]["ply"]), (1, 3))
+        self.assertEqual((evs_w2w[0]["prev_ply"], evs_w2w[0]["ply"]), (5, 7))
 
         # Exact binomial helper checks
         self.assertAlmostEqual(mt.binomial_upper_tail_p(8, 8), 1.0 / 256.0, places=9)
@@ -979,8 +993,6 @@ class TestMomokuTune(unittest.TestCase):
         self.assertFalse(mt.is_asymmetric_blunder_spike(16, 11))
         self.assertTrue(mt.is_asymmetric_blunder_spike(7, 0))
         self.assertTrue(mt.is_asymmetric_blunder_spike(12, 2))
-        self.assertFalse(mt.is_asymmetric_tournament_blunder_spike(10, 8, 5.0))
-        self.assertTrue(mt.is_asymmetric_tournament_blunder_spike(10, 1, 0.5))
 
         # 4. eval_cliff (info) + low_clock (warn): warn sorts ahead of info!
         g_cliff = {
