@@ -119,7 +119,7 @@ jobs:
           CF_WEB_ANALYTICS_TOKEN: ${{ vars.CLOUDFLARE_WEB_ANALYTICS_TOKEN }}
         run: |
           mkdir -p _site/wasm _site/assets
-          cp web/index.html web/style.css web/search_params_meta.js web/app.js web/worker.js web/coi-serviceworker.js web/_headers _site/
+          cp web/index.html web/style.css web/search_params_meta.js web/app.js web/worker.js web/coi-serviceworker.js web/_headers web/contribute.html web/contribute.js web/spsa_worker.js _site/
           cp docs/assets/momoku.png _site/assets/momoku.png
           cp build/wasm/multi-relaxed-simd128/wasm/momoku-multi-relaxed-simd128.* _site/wasm/
           cp build/wasm/multi-simd128/wasm/momoku-multi-simd128.* _site/wasm/
@@ -127,8 +127,9 @@ jobs:
           cp build/wasm/single-simd128/wasm/momoku-single-simd128.* _site/wasm/
           cp build/wasm/single-scalar/wasm/momoku-single.* _site/wasm/
           python3 - <<'PYEOF'
-          import json, os, pathlib, re
-          ver = os.environ["ASSET_VER"][:8]
+          import datetime, hashlib, json, os, pathlib, re
+          full_sha = os.environ["ASSET_VER"].strip().lower()
+          ver = full_sha[:8]
           cf_url = os.environ.get("CF_PAGES_URL", "").strip().rstrip("/")
           cf_analytics_token = os.environ.get("CF_WEB_ANALYTICS_TOKEN", "").strip()
           idx = pathlib.Path("_site/index.html")
@@ -152,8 +153,38 @@ jobs:
               )
               html = html.replace("</body>", tag + "</body>", 1)
           idx.write_text(html, encoding="utf-8")
+
+          contrib_html = pathlib.Path("_site/contribute.html")
+          chtml = contrib_html.read_text(encoding="utf-8")
+          assert '"./contribute.js"' in chtml, "Expected ./contribute.js in contribute.html"
+          contrib_html.write_text(chtml.replace('"./contribute.js"', f'"./contribute.js?v={ver}"', 1), encoding="utf-8")
+
+          wasm_dir = pathlib.Path("_site/wasm")
+          meta_variants = {}
+          for vname in ("single-relaxed-simd128", "single-simd128", "single"):
+              js_name = f"momoku-{vname}.js"
+              wasm_name = f"momoku-{vname}.wasm"
+              wasm_path = wasm_dir / wasm_name
+              if (wasm_dir / js_name).is_file() and wasm_path.is_file():
+                  meta_variants[vname] = {
+                      "js": js_name,
+                      "wasm": wasm_name,
+                      "sha256": hashlib.sha256(wasm_path.read_bytes()).hexdigest(),
+                  }
+          (wasm_dir / "meta.json").write_text(
+              json.dumps(
+                  {
+                      "commit": full_sha,
+                      "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "variants": meta_variants,
+                  },
+                  indent=2,
+              ) + "\n",
+              encoding="utf-8",
+          )
           print(
               f"Stamped cache-busting ?v={ver}; "
+              f"wasm/meta.json variants={list(meta_variants.keys())}; "
               f"weight mirror={'enabled' if cf_url else 'none'}; "
               f"web analytics={'enabled' if cf_analytics_token else 'none'}"
           )
