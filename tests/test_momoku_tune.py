@@ -3543,12 +3543,240 @@ class TestMomokuTune(unittest.TestCase):
             keys_loaded = bub.load_all_existing_book_keys([mt.OPENINGS_DIR, tdir], set())
             self.assertGreaterEqual(len(keys_loaded), 12000)
 
+    def test_uho_momoku_backend_and_sharded_merge_contracts(self):
+        # 1. parse_uci_info_line handles exact, bound, no-pv, and ignores non-search lines.
+        self.assertEqual(
+            bub.parse_uci_info_line(
+                "info depth 9 seldepth 15 multipv 2 score cp -95 nodes 50000 nps 500000 time 100 pv 7,8 6,7"
+            ),
+            (9, 2, -95, "", (7, 8)),
+        )
+        self.assertEqual(
+            bub.parse_uci_info_line(
+                "info depth 10 seldepth 16 multipv 1 score cp 130 lowerbound nodes 60000 nps 500000 time 120 pv 8,8"
+            ),
+            (10, 1, 130, "lowerbound", (8, 8)),
+        )
+        self.assertEqual(
+            bub.parse_uci_info_line("info depth 1 score cp 30000"),
+            (1, 1, 30000, "", None),
+        )
+        for ignored in (
+            "info string nnue_isa AVX512VNNI",
+            "info nodes 1000000",
+            "info eval cp 20 wdl 520 100 380 nnue 1",
+            "info policy nnue 1 7,7:1000",
+            "bestmove 7,7",
+        ):
+            self.assertIsNone(bub.parse_uci_info_line(ignored), ignored)
+
+        # 2. parse_shard_spec validation.
+        self.assertIsNone(bub.parse_shard_spec(None))
+        self.assertIsNone(bub.parse_shard_spec(""))
+        self.assertEqual(bub.parse_shard_spec("0/3"), (0, 3))
+        self.assertEqual(bub.parse_shard_spec("2/3"), (2, 3))
+        for bad_spec in ("3/3", "-1/3", "0/0", "1", "a/b"):
+            with self.assertRaises(ValueError):
+                bub.parse_shard_spec(bad_spec)
+
+        # 3. momoku_verifier_identity & mid-run mutation guard.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_exe = tdir / "momoku"
+            fake_w = tdir / "mix9svq.bin.lz4"
+            fake_exe.write_bytes(b"momoku-bin-v1")
+            fake_w.write_bytes(b"mix9svq-weight-v1")
+            v1 = bub.momoku_verifier_identity(fake_exe, rule="freestyle", hash_mb=64, nnue=fake_w)
+            self.assertEqual(v1["engine_type"], "momoku")
+            self.assertEqual(v1["hash_mb"], 64)
+            self.assertEqual(len(v1["model_sha256"]), 1)
+            bub._assert_momoku_verifier_unchanged(fake_exe, "freestyle", 64, fake_w, None, None, v1)
+            with self.assertRaises(ValueError):
+                bub.momoku_verifier_identity(fake_exe, rule="freestyle", hash_mb=64, nnue=None)
+            with self.assertRaises(ValueError):
+                bub.momoku_verifier_identity(fake_exe, rule="freestyle", hash_mb=64, nnue=fake_w, nnue_black=fake_w)
+
+            fake_w.write_bytes(b"mix9svq-weight-mutated")
+            with self.assertRaises(RuntimeError):
+                bub._assert_momoku_verifier_unchanged(fake_exe, "freestyle", 64, fake_w, None, None, v1)
+            fake_w.write_bytes(b"mix9svq-weight-v1")
+
+            # 4. MomokuEngine UCI protocol, exact-over-bound selection, Black-POV sign conversion, and NNUE guard.
+            import io
+            import threading
+
+            def make_fake_popen(nnue_flag: int):
+                class FakeMomokuProc:
+                    def __init__(self, *_a, **_kw):
+                        self.sent: list[str] = []
+                        self._out_q: list[str] = []
+                        self._closed = False
+                        self._rc = None
+                        self._cond = threading.Condition()
+                        self.stdin = self
+                        self.stdout = self._iter_stdout()
+                        self.stderr = io.StringIO("")
+
+                    def _iter_stdout(self):
+                        while True:
+                            with self._cond:
+                                while not self._out_q and not self._closed:
+                                    self._cond.wait(timeout=0.5)
+                                if not self._out_q and self._closed:
+                                    return
+                                line = self._out_q.pop(0)
+                            yield line + "\n"
+
+                    def _emit(self, *lines: str):
+                        with self._cond:
+                            self._out_q.extend(lines)
+                            self._cond.notify_all()
+
+                    def write(self, data: str):
+                        cmd = data.strip()
+                        self.sent.append(cmd)
+                        if cmd == "uci":
+                            self._emit("id name momoku", "info string nnue_isa AVX512VNNI", "uciok")
+                        elif cmd == "isready":
+                            self._emit("readyok")
+                        elif cmd == "eval":
+                            self._emit(f"info eval cp 15 wdl 510 50 440 nnue {nnue_flag}")
+                        elif cmd.startswith("go nodes "):
+                            if any(c.startswith("setoption name MultiPV value 3") for c in self.sent[-6:]):
+                                self._emit(
+                                    "info depth 6 multipv 1 score cp 90 nodes 5000 nps 100000 time 50 pv 8,7",
+                                    "info depth 6 multipv 2 score cp 40 nodes 5000 nps 100000 time 50 pv 6,7",
+                                    "info depth 7 multipv 1 score cp 150 lowerbound nodes 8000 nps 100000 time 80 pv 8,7",
+                                    "bestmove 8,7",
+                                )
+                            else:
+                                self._emit(
+                                    "info depth 8 multipv 1 score cp 85 nodes 50000 nps 200000 time 250 pv 8,8",
+                                    "info depth 9 multipv 1 score cp 140 lowerbound nodes 90000 nps 200000 time 450 pv 8,8",
+                                    "bestmove 8,8",
+                                )
+                        elif cmd == "quit":
+                            with self._cond:
+                                self._rc = 0
+                                self._closed = True
+                                self._cond.notify_all()
+
+                    def flush(self):
+                        pass
+
+                    def poll(self):
+                        return self._rc
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                    def kill(self):
+                        with self._cond:
+                            self._rc = -9
+                            self._closed = True
+                            self._cond.notify_all()
+
+                return FakeMomokuProc
+
+            with patch.object(bub.subprocess, "Popen", make_fake_popen(nnue_flag=0)):
+                with self.assertRaises(RuntimeError):
+                    bub.MomokuEngine(fake_exe, rule="freestyle", hash_mb=64, nnue=fake_w)
+
+            with patch.object(bub.subprocess, "Popen", make_fake_popen(nnue_flag=1)):
+                eng = bub.MomokuEngine(fake_exe, rule="freestyle", hash_mb=64, nnue=fake_w)
+                try:
+                    # Even plies (Black to move): exact cp=85 preferred over lowerbound=140 -> +85 Black POV.
+                    ev_b, mv_b = eng.search([(7, 7), (7, 6)], 100_000)
+                    self.assertEqual((ev_b, mv_b), (85, (8, 8)))
+                    # Odd plies (White to move): exact cp=85 negated -> -85 Black POV.
+                    ev_w, mv_w = eng.search([(7, 7), (7, 6), (8, 7)], 100_000)
+                    self.assertEqual((ev_w, mv_w), (-85, (8, 8)))
+                    # MultiPV on odd plies (White to move): exact rank 1 (+90 -> -90), rank 2 (+40 -> -40).
+                    nb = eng.nbest([(7, 7)], k=3, nodes=30_000)
+                    self.assertEqual(nb, [((8, 7), -90), ((6, 7), -40)])
+                finally:
+                    eng.close()
+
+            # 5. load_and_merge_verified_caches: merges matching shards, rejects verifier mismatch fail-closed.
+            ver_meta = {
+                "engine": "Momoku, 1 thread",
+                "engine_commit": "e97ae59",
+                "rule": "freestyle",
+                "nodes": [1_000_000, 4_000_000],
+                "verifier": v1,
+            }
+            c1 = tdir / "shard0.json"
+            c2 = tdir / "shard1.json"
+            c_bad = tdir / "shard_bad.json"
+            c1.write_text(
+                json.dumps(
+                    {
+                        "verification": ver_meta,
+                        "results": [
+                            {"moves": [[7, 7], [7, 6], [8, 7]], "category": "uho_natural", "source": "s0#1", "eval": [80, 90], "ok": True},
+                            {"moves": [[7, 7], [7, 6], [6, 8]], "category": "uho_natural", "source": "s0#2", "eval": [-85, -92], "ok": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c2.write_text(
+                json.dumps(
+                    {
+                        "verification": ver_meta,
+                        "results": [
+                            # D4 duplicate of s0#1 plus two new entries.
+                            {"moves": [[7, 7], [7, 8], [8, 7]], "category": "uho_natural", "source": "s1#dup", "eval": [81, 89], "ok": True},
+                            {"moves": [[7, 7], [8, 6], [6, 7]], "category": "uho_natural", "source": "s1#1", "eval": [95, 102], "ok": True},
+                            {"moves": [[7, 7], [8, 6], [9, 8]], "category": "uho_natural", "source": "s1#2", "eval": [-100, -105], "ok": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_meta = {**ver_meta, "verifier": {**v1, "executable_sha256": "0" * 64}}
+            c_bad.write_text(json.dumps({"verification": bad_meta, "results": []}), encoding="utf-8")
+
+            merged_meta, merged_items = bub.load_and_merge_verified_caches([c1, c2], "freestyle", [1_000_000, 4_000_000])
+            self.assertEqual(merged_meta, ver_meta)
+            self.assertEqual(len(merged_items), 4)
+            with self.assertRaises(ValueError):
+                bub.load_and_merge_verified_caches([c1, c_bad], "freestyle", [1_000_000, 4_000_000])
+
+            # 6. _write_assembled_uho_books writes momoku_eval + eval_perspective for Momoku verifier.
+            stc_out = tdir / "stc_uho_freestyle.json"
+            ltc_out = tdir / "ltc_uho_freestyle.json"
+            rc = bub._write_assembled_uho_books(
+                merged_items,
+                rule="freestyle",
+                ver_meta=ver_meta,
+                stc_count=2,
+                ltc_count=2,
+                min_cp=60,
+                max_cp=140,
+                drift=50,
+                nodes1=1_000_000,
+                nodes2=4_000_000,
+                seed=7,
+                stc_path=stc_out,
+                ltc_path=ltc_out,
+                forbidden=set(),
+                preserved=None,
+                locked_keys=None,
+            )
+            self.assertEqual(rc, 0)
+            stc_doc = json.loads(stc_out.read_text(encoding="utf-8"))
+            self.assertEqual(stc_doc["verification"]["engine"], "Momoku, 1 thread")
+            self.assertEqual(stc_doc["verification"]["eval_perspective"], "black")
+            self.assertIn("momoku_eval", stc_doc["openings"][0])
+            self.assertNotIn("rapfi_eval", stc_doc["openings"][0])
+
     def test_frozen_uho_opening_books_valid_and_d4_disjoint(self):
         uho_specs = [
-            ("uho_freestyle_stc", "stc", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle", 2048, 60, 140, 50),
-            ("uho_freestyle_ltc", "ltc", mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle", 1024, 60, 140, 50),
-            ("uho_renju_stc", "stc", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, "renju", 2048, 50, 125, 50),
-            ("uho_renju_ltc", "ltc", mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju", 1024, 50, 125, 50),
+            ("uho_freestyle_stc", "stc", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle", 8192, 60, 140, 50, "momoku"),
+            ("uho_freestyle_ltc", "ltc", mt.DEFAULT_UHO_LTC_OPENINGS, "freestyle", 2048, 60, 140, 50, "momoku"),
+            ("uho_renju_stc", "stc", mt.DEFAULT_UHO_RENJU_STC_OPENINGS, "renju", 2048, 50, 125, 50, "rapfi"),
+            ("uho_renju_ltc", "ltc", mt.DEFAULT_UHO_RENJU_LTC_OPENINGS, "renju", 1024, 50, 125, 50, "rapfi"),
         ]
         sha256_re = re.compile(r"^[0-9a-f]{64}$")
 
@@ -3574,7 +3802,7 @@ class TestMomokuTune(unittest.TestCase):
                 for item in bdata["openings"]
             }
 
-        for label, preset_name, path, rule, expected_count, min_cp, max_cp, drift in uho_specs:
+        for label, preset_name, path, rule, expected_count, min_cp, max_cp, drift, engine_type in uho_specs:
             self.assertTrue(path.is_file(), f"Missing frozen UHO opening book: {path}")
             self.assertEqual(mt.default_openings_for_rule(preset_name, rule, book_style="uho"), path, label)
             self.assertEqual(
@@ -3609,9 +3837,14 @@ class TestMomokuTune(unittest.TestCase):
             self.assertEqual(ver.get("min_cp"), min_cp, label)
             self.assertEqual(ver.get("max_cp"), max_cp, label)
             self.assertEqual(ver.get("drift"), drift, label)
-            self.assertEqual(ver.get("rapfi_eval_perspective"), "black", label)
+            perspective_key = "eval_perspective" if engine_type == "momoku" else "rapfi_eval_perspective"
+            eval_key = "momoku_eval" if engine_type == "momoku" else "rapfi_eval"
+            self.assertEqual(ver.get(perspective_key), "black", label)
             self.assertEqual(ver.get("rule"), rule, label)
             verifier = ver.get("verifier") or {}
+            if engine_type == "momoku":
+                self.assertEqual(ver.get("engine"), "Momoku, 1 thread", label)
+                self.assertEqual(verifier.get("engine_type"), "momoku", label)
             self.assertRegex(str(verifier.get("executable_sha256", "")), sha256_re, label)
             self.assertRegex(str(verifier.get("config_sha256", "")), sha256_re, label)
             models = verifier.get("model_sha256")
@@ -3632,7 +3865,7 @@ class TestMomokuTune(unittest.TestCase):
                 ids.add(item["id"])
                 coords = [tuple(map(int, m.split(","))) for m in item["moves"]]
                 self.assertTrue(bb.valid(coords, rule=rule), f"Invalid/terminal UHO {rule} opening: {item['id']}")
-                ev = item["rapfi_eval"]
+                ev = item[eval_key]
                 self.assertTrue(
                     bub.uho_eval_passes(ev, min_cp, max_cp, drift),
                     f"UHO eval out of band for {label}/{item['id']}: {ev}",
