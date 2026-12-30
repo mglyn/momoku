@@ -687,6 +687,16 @@ def _validate_verifier_digests(verifier: Any, label: str) -> None:
             raise ValueError(f"{label}: invalid model_sha256 entry: {mhash!r}")
 
 
+def _is_complete_eval(ev: Any) -> bool:
+    """True when `ev` is a complete dual-budget integer evaluation `[e1, e2]`."""
+    return (
+        isinstance(ev, list)
+        and len(ev) == 2
+        and type(ev[0]) is int
+        and type(ev[1]) is int
+    )
+
+
 def load_and_merge_verified_caches(
     cache_paths: list[Path],
     expected_rule: str,
@@ -725,12 +735,14 @@ def load_and_merge_verified_caches(
                 continue
             key = bb.canonical(mv)
             total_loaded += 1
-            if key not in merged_by_key:
+            ev_pair = [ev[0], ev[1]]
+            existing = merged_by_key.get(key)
+            if existing is None or (not _is_complete_eval(existing["eval"]) and _is_complete_eval(ev_pair)):
                 merged_by_key[key] = {
                     "moves": mv,
                     "category": item.get("category", "uho_natural"),
                     "source": item.get("source", "merged-shard"),
-                    "eval": [ev[0], ev[1]],
+                    "eval": ev_pair,
                 }
 
     assert ref_meta is not None
@@ -923,6 +935,119 @@ def _load_book_keys_from_file(path: Path) -> set[tuple]:
     return keys
 
 
+def _load_preserved_uho_memberships(
+    *,
+    rule: str,
+    out_dir: Path,
+    repo_openings_dir: Path,
+    stc_count: int,
+    ltc_count: int,
+    forbidden: set[tuple],
+    verifier: dict[str, Any] | None,
+    expected_nodes: list[int],
+    cache: dict[tuple, list[int | None]] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, set[tuple]]]:
+    """Load historical UHO STC/LTC memberships so existing openings never cross-migrate across splits."""
+    preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": []}
+    locked_keys: dict[str, set[tuple]] = {"stc": set(), "ltc": set()}
+    for bname, fname in (("stc", f"stc_uho_{rule}.json"), ("ltc", f"ltc_uho_{rule}.json")):
+        cand_paths: list[Path] = []
+        for d in (out_dir, repo_openings_dir):
+            p = (d / fname).resolve()
+            if p.is_file() and p not in cand_paths:
+                cand_paths.append(p)
+        seen_split_keys: set[tuple] = set()
+        for existing_path in cand_paths:
+            existing = json.loads(existing_path.read_text(encoding="utf-8"))
+            raw_existing_rule = existing.get("rule")
+            if raw_existing_rule is not None and bb.normalize_rule(str(raw_existing_rule)) != rule:
+                raise ValueError(
+                    f"existing {existing_path.name} declares rule={raw_existing_rule!r}, expected {rule!r}"
+                )
+            reuse_eval = bb.verification_matches(existing.get("verification"), verifier, expected_nodes, rule=rule)
+            for item in existing.get("openings", []):
+                mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
+                if not bb.valid(mv, rule=rule):
+                    continue
+                key = bb.canonical(mv)
+                if key in forbidden or key in seen_split_keys:
+                    continue
+                seen_split_keys.add(key)
+                locked_keys[bname].add(key)
+                if (bname == "stc" and stc_count > 0) or (bname == "ltc" and ltc_count > 0):
+                    preserved[bname].append(
+                        {
+                            "moves": mv,
+                            "category": item.get("category", "uho_natural"),
+                            "source": item.get("source", f"preserved-{bname}"),
+                        }
+                    )
+                    if cache is not None and reuse_eval and key not in cache:
+                        ev = item.get("momoku_eval") or item.get("rapfi_eval")
+                        if _is_complete_eval(ev):
+                            cache[key] = list(ev)
+                else:
+                    forbidden.add(key)
+    if locked_keys["stc"] or locked_keys["ltc"]:
+        print(
+            f"[uho:{rule}] locked existing memberships: stc={len(locked_keys['stc'])}, ltc={len(locked_keys['ltc'])}",
+            flush=True,
+        )
+    return preserved, locked_keys
+
+
+def _select_next_verify_chunk(
+    pos_queue: list[dict[str, Any]],
+    pos_i: int,
+    neg_queue: list[dict[str, Any]],
+    neg_i: int,
+    unclass_queue: list[dict[str, Any]],
+    unclass_i: int,
+    *,
+    need_pos: bool,
+    need_neg: bool,
+    chunk_sz: int,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Select the next verification chunk while keeping unclassified candidates active until both sides complete."""
+    if not (need_pos or need_neg) or chunk_sz <= 0:
+        return [], pos_i, neg_i, unclass_i
+
+    rem_pos = len(pos_queue) - pos_i if need_pos else 0
+    rem_neg = len(neg_queue) - neg_i if need_neg else 0
+    rem_unclass = len(unclass_queue) - unclass_i
+
+    chunk: list[dict[str, Any]] = []
+    if rem_pos > 0 and rem_neg > 0:
+        take_pos = min(rem_pos, chunk_sz // 2)
+        take_neg = min(rem_neg, chunk_sz - take_pos)
+        if take_pos + take_neg < chunk_sz:
+            take_pos += min(rem_pos - take_pos, chunk_sz - take_pos - take_neg)
+    elif rem_pos > 0:
+        take_pos = min(rem_pos, chunk_sz)
+        take_neg = 0
+    elif rem_neg > 0:
+        take_pos = 0
+        take_neg = min(rem_neg, chunk_sz)
+    else:
+        take_pos = 0
+        take_neg = 0
+
+    if take_pos > 0:
+        chunk.extend(pos_queue[pos_i : pos_i + take_pos])
+        pos_i += take_pos
+    if take_neg > 0:
+        chunk.extend(neg_queue[neg_i : neg_i + take_neg])
+        neg_i += take_neg
+
+    room = chunk_sz - len(chunk)
+    if room > 0 and rem_unclass > 0:
+        take_unclass = min(rem_unclass, room)
+        chunk.extend(unclass_queue[unclass_i : unclass_i + take_unclass])
+        unclass_i += take_unclass
+
+    return chunk, pos_i, neg_i, unclass_i
+
+
 def _write_assembled_uho_books(
     ok: list[dict[str, Any]],
     *,
@@ -1108,9 +1233,21 @@ def main() -> int:
 
     # Offline merge mode: assemble books directly from pre-verified shard caches without running any engine.
     if args.merge_caches:
-        if args.preserve_existing:
-            raise ValueError("--merge-caches requires --no-preserve-existing (or use single-host incremental mode)")
         ver_meta, merged_results = load_and_merge_verified_caches(args.merge_caches, rule, expected_nodes)
+        preserved_merge: dict[str, list[dict[str, Any]]] | None = None
+        locked_merge: dict[str, set[tuple]] | None = None
+        if args.preserve_existing:
+            preserved_merge, locked_merge = _load_preserved_uho_memberships(
+                rule=rule,
+                out_dir=out_dir,
+                repo_openings_dir=repo_openings_dir,
+                stc_count=args.stc,
+                ltc_count=args.ltc,
+                forbidden=forbidden,
+                verifier=ver_meta.get("verifier"),
+                expected_nodes=expected_nodes,
+                cache=None,
+            )
         ok = [r for r in merged_results if uho_eval_passes(r["eval"], min_cp, max_cp, args.drift)]
         pos_ok = sum(1 for r in ok if r["eval"][1] > 0)
         neg_ok = sum(1 for r in ok if r["eval"][1] < 0)
@@ -1133,8 +1270,8 @@ def main() -> int:
             stc_path=stc_path,
             ltc_path=ltc_path,
             forbidden=forbidden,
-            preserved=None,
-            locked_keys=None,
+            preserved=preserved_merge,
+            locked_keys=locked_merge,
         )
 
     shard = parse_shard_spec(args.shard)
@@ -1211,49 +1348,17 @@ def main() -> int:
     preserved: dict[str, list[dict[str, Any]]] = {"stc": [], "ltc": []}
     locked_keys: dict[str, set[tuple]] = {"stc": set(), "ltc": set()}
     if args.preserve_existing:
-        for bname, fname in (("stc", f"stc_uho_{rule}.json"), ("ltc", f"ltc_uho_{rule}.json")):
-            cand_paths: list[Path] = []
-            for d in (out_dir, repo_openings_dir):
-                p = (d / fname).resolve()
-                if p.is_file() and p not in cand_paths:
-                    cand_paths.append(p)
-            seen_split_keys: set[tuple] = set()
-            for existing_path in cand_paths:
-                existing = json.loads(existing_path.read_text(encoding="utf-8"))
-                raw_existing_rule = existing.get("rule")
-                if raw_existing_rule is not None and bb.normalize_rule(str(raw_existing_rule)) != rule:
-                    raise ValueError(
-                        f"existing {existing_path.name} declares rule={raw_existing_rule!r}, expected {rule!r}"
-                    )
-                reuse_eval = bb.verification_matches(existing.get("verification"), verifier, expected_nodes, rule=rule)
-                for item in existing.get("openings", []):
-                    mv = [tuple(map(int, m.split(","))) for m in item["moves"]]
-                    if not bb.valid(mv, rule=rule):
-                        continue
-                    key = bb.canonical(mv)
-                    if key in forbidden or key in seen_split_keys:
-                        continue
-                    seen_split_keys.add(key)
-                    locked_keys[bname].add(key)
-                    if (bname == "stc" and args.stc > 0) or (bname == "ltc" and args.ltc > 0):
-                        preserved[bname].append(
-                            {
-                                "moves": mv,
-                                "category": item.get("category", "uho_natural"),
-                                "source": item.get("source", f"preserved-{bname}"),
-                            }
-                        )
-                        if reuse_eval and key not in cache:
-                            ev = item.get("momoku_eval") or item.get("rapfi_eval")
-                            if isinstance(ev, list) and len(ev) == 2 and all(type(x) is int for x in ev):
-                                cache[key] = list(ev)
-                    else:
-                        forbidden.add(key)
-        if locked_keys["stc"] or locked_keys["ltc"]:
-            print(
-                f"[uho:{rule}] locked existing memberships: stc={len(locked_keys['stc'])}, ltc={len(locked_keys['ltc'])}",
-                flush=True,
-            )
+        preserved, locked_keys = _load_preserved_uho_memberships(
+            rule=rule,
+            out_dir=out_dir,
+            repo_openings_dir=repo_openings_dir,
+            stc_count=args.stc,
+            ltc_count=args.ltc,
+            forbidden=forbidden,
+            verifier=verifier,
+            expected_nodes=expected_nodes,
+            cache=cache,
+        )
 
     print(
         f"[uho:{rule}] engine={args.engine_type} window=[{min_cp}, {max_cp}] drift<={args.drift} "
@@ -1401,6 +1506,7 @@ def main() -> int:
     unverified = [c for c in unique if bb.canonical(c["moves"]) not in cache]
     pos_queue: list[dict[str, Any]] = []
     neg_queue: list[dict[str, Any]] = []
+    unclass_queue: list[dict[str, Any]] = []
     if args.screen_nodes > 0 and unverified:
         screen_cache_path = args.work / f"uho_screen_{args.engine_type}_{rule}_{args.screen_nodes}{shard_tag}.json"
         screen_cache: dict[tuple, int] = {}
@@ -1453,8 +1559,8 @@ def main() -> int:
                 1 for ev in cache.values() if uho_eval_passes(ev, min_cp, max_cp, args.drift) and ev[1] < 0
             )
             if args.verify_multiplier > 0:
-                pos_short = max(0, target_sign - cur_pos_ok)
-                neg_short = max(0, target_sign - cur_neg_ok)
+                pos_short = max(0, target_pos - cur_pos_ok)
+                neg_short = max(0, target_neg - cur_neg_ok)
                 pos_cap = int(pos_short * args.verify_multiplier) + (120 if pos_short > 0 else 0)
                 neg_cap = int(neg_short * args.verify_multiplier) + (120 if neg_short > 0 else 0)
             else:
@@ -1471,11 +1577,13 @@ def main() -> int:
         neg_queue = neg_s0
     else:
         for c in unverified:
-            pre = int(c.get("pre_eval", 0))
-            if pre < 0:
+            pre = c.get("pre_eval")
+            if type(pre) is int and pre > 0:
+                pos_queue.append(c)
+            elif type(pre) is int and pre < 0:
                 neg_queue.append(c)
             else:
-                pos_queue.append(c)
+                unclass_queue.append(c)
 
     # Also include any half-verified cached entries (e1 passed, e2 missing).
     for c in unique:
@@ -1487,10 +1595,11 @@ def main() -> int:
             else:
                 neg_queue.insert(0, c)
 
-    if pos_queue or neg_queue:
+    if pos_queue or neg_queue or unclass_queue:
         print(
             f"[uho:{rule}] verifying up to {len(pos_queue)} black_adv + {len(neg_queue)} white_adv "
-            f"@ {args.nodes1:,}/{args.nodes2:,} nodes (target=+{target_pos}/-{target_neg})...",
+            f"+ {len(unclass_queue)} unclassified @ {args.nodes1:,}/{args.nodes2:,} nodes "
+            f"(target=+{target_pos}/-{target_neg})...",
             flush=True,
         )
         pool = make_pool()
@@ -1498,6 +1607,7 @@ def main() -> int:
             chunk_sz = 256
             pos_i = 0
             neg_i = 0
+            unclass_i = 0
             verified_chunks = 0
             while True:
                 p_ok = sum(
@@ -1523,31 +1633,17 @@ def main() -> int:
 
                 need_pos = target_pos <= 0 or p_ok < target_pos
                 need_neg = target_neg <= 0 or n_ok < target_neg
-                rem_pos = len(pos_queue) - pos_i if need_pos else 0
-                rem_neg = len(neg_queue) - neg_i if need_neg else 0
-                if rem_pos <= 0 and rem_neg <= 0:
-                    break
-
-                chunk: list[dict[str, Any]] = []
-                if rem_pos > 0 and rem_neg > 0:
-                    take_pos = min(rem_pos, chunk_sz // 2)
-                    take_neg = min(rem_neg, chunk_sz - take_pos)
-                    if take_pos + take_neg < chunk_sz:
-                        extra_pos = min(rem_pos - take_pos, chunk_sz - take_pos - take_neg)
-                        take_pos += extra_pos
-                elif rem_pos > 0:
-                    take_pos = min(rem_pos, chunk_sz)
-                    take_neg = 0
-                else:
-                    take_pos = 0
-                    take_neg = min(rem_neg, chunk_sz)
-
-                if take_pos > 0:
-                    chunk.extend(pos_queue[pos_i : pos_i + take_pos])
-                    pos_i += take_pos
-                if take_neg > 0:
-                    chunk.extend(neg_queue[neg_i : neg_i + take_neg])
-                    neg_i += take_neg
+                chunk, pos_i, neg_i, unclass_i = _select_next_verify_chunk(
+                    pos_queue,
+                    pos_i,
+                    neg_queue,
+                    neg_i,
+                    unclass_queue,
+                    unclass_i,
+                    need_pos=need_pos,
+                    need_neg=need_neg,
+                    chunk_sz=chunk_sz,
+                )
                 if not chunk:
                     break
 
@@ -1570,7 +1666,8 @@ def main() -> int:
                 p_ok = sum(1 for r in ckpt_results if r["ok"] and r["eval"][1] > 0)
                 n_ok = sum(1 for r in ckpt_results if r["ok"] and r["eval"][1] < 0)
                 print(
-                    f"  [ckpt:{rule}] verified={verified_chunks} (q_rem=+{len(pos_queue)-pos_i}/-{len(neg_queue)-neg_i}) "
+                    f"  [ckpt:{rule}] verified={verified_chunks} "
+                    f"(q_rem=+{len(pos_queue)-pos_i}/-{len(neg_queue)-neg_i}/?{len(unclass_queue)-unclass_i}) "
                     f"saved (total_ok={p_ok + n_ok}: black_adv={p_ok}, white_adv={n_ok})",
                     flush=True,
                 )

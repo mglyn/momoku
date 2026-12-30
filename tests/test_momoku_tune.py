@@ -3771,6 +3771,210 @@ class TestMomokuTune(unittest.TestCase):
             self.assertIn("momoku_eval", stc_doc["openings"][0])
             self.assertNotIn("rapfi_eval", stc_doc["openings"][0])
 
+            # 7. [Astra R1 P3-01] Complete [e1, e2] eval takes precedence over incomplete [e1, None] regardless of shard order.
+            c_incomp = tdir / "shard_incomp.json"
+            c_comp = tdir / "shard_comp.json"
+            mv_dup = [[7, 7], [7, 6], [5, 5]]
+            c_incomp.write_text(
+                json.dumps(
+                    {
+                        "verification": ver_meta,
+                        "results": [
+                            {"moves": mv_dup, "category": "uho_natural", "source": "s_inc", "eval": [60, None], "ok": False},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c_comp.write_text(
+                json.dumps(
+                    {
+                        "verification": ver_meta,
+                        "results": [
+                            {"moves": mv_dup, "category": "uho_natural", "source": "s_cmp", "eval": [60, 70], "ok": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for order in ([c_incomp, c_comp], [c_comp, c_incomp]):
+                _, merged_ord = bub.load_and_merge_verified_caches(order, "freestyle", [1_000_000, 4_000_000])
+                self.assertEqual(len(merged_ord), 1)
+                self.assertEqual(merged_ord[0]["eval"], [60, 70])
+
+            # 8. [Astra R1 P1-01] --merge-caches with default --preserve-existing locks historical STC/LTC splits.
+            merge_dir = tdir / "merge_preserve"
+            merge_dir.mkdir()
+            hist_stc_moves = [
+                [(7, 7), (7, 6), (8, 7)],
+                [(7, 7), (7, 6), (6, 8)],
+            ]
+            hist_ltc_moves = [
+                [(7, 7), (8, 6), (6, 7)],
+                [(7, 7), (8, 6), (9, 8)],
+            ]
+            bb.write_book(
+                merge_dir / "stc_uho_freestyle.json",
+                "stc-uho-freestyle",
+                [
+                    {"moves": hist_stc_moves[0], "category": "uho_natural", "source": "old-stc#1", "eval": [80, 90]},
+                    {"moves": hist_stc_moves[1], "category": "uho_natural", "source": "old-stc#2", "eval": [-85, -92]},
+                ],
+                "hist stc",
+                {**ver_meta, "book_style": "uho", "eval_perspective": "black"},
+                rule="freestyle",
+                eval_key="momoku_eval",
+            )
+            bb.write_book(
+                merge_dir / "ltc_uho_freestyle.json",
+                "ltc-uho-freestyle",
+                [
+                    {"moves": hist_ltc_moves[0], "category": "uho_natural", "source": "old-ltc#1", "eval": [95, 102]},
+                    {"moves": hist_ltc_moves[1], "category": "uho_natural", "source": "old-ltc#2", "eval": [-100, -105]},
+                ],
+                "hist ltc",
+                {**ver_meta, "book_style": "uho", "eval_perspective": "black"},
+                rule="freestyle",
+                eval_key="momoku_eval",
+            )
+            c_fresh = tdir / "shard_fresh.json"
+            c_fresh.write_text(
+                json.dumps(
+                    {
+                        "verification": ver_meta,
+                        "results": [
+                            {"moves": [list(m) for m in hist_stc_moves[0]], "category": "uho_natural", "source": "p#1", "eval": [80, 90], "ok": True},
+                            {"moves": [list(m) for m in hist_stc_moves[1]], "category": "uho_natural", "source": "p#2", "eval": [-85, -92], "ok": True},
+                            {"moves": [list(m) for m in hist_ltc_moves[0]], "category": "uho_natural", "source": "p#3", "eval": [95, 102], "ok": True},
+                            {"moves": [list(m) for m in hist_ltc_moves[1]], "category": "uho_natural", "source": "p#4", "eval": [-100, -105], "ok": True},
+                            {"moves": [[7, 7], [6, 6], [10, 5]], "category": "uho_natural", "source": "f#1", "eval": [88, 92], "ok": True},
+                            {"moves": [[7, 7], [6, 6], [4, 9]], "category": "uho_natural", "source": "f#2", "eval": [-88, -92], "ok": True},
+                            {"moves": [[7, 7], [7, 5], [11, 7]], "category": "uho_natural", "source": "f#3", "eval": [91, 96], "ok": True},
+                            {"moves": [[7, 7], [7, 5], [3, 9]], "category": "uho_natural", "source": "f#4", "eval": [-91, -96], "ok": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(bub, "REPO", tdir),
+                patch.object(bub, "load_all_existing_book_keys", return_value=set()),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "build_uho_books.py",
+                        "--rule",
+                        "freestyle",
+                        "--out-dir",
+                        str(merge_dir),
+                        "--stc",
+                        "4",
+                        "--ltc",
+                        "4",
+                        "--seed",
+                        "999",
+                        "--merge-caches",
+                        str(c_fresh),
+                    ],
+                ),
+            ):
+                self.assertEqual(bub.main(), 0)
+            old_stc_keys = {bb.canonical(m) for m in hist_stc_moves}
+            old_ltc_keys = {bb.canonical(m) for m in hist_ltc_moves}
+            new_stc_doc = json.loads((merge_dir / "stc_uho_freestyle.json").read_text(encoding="utf-8"))
+            new_ltc_doc = json.loads((merge_dir / "ltc_uho_freestyle.json").read_text(encoding="utf-8"))
+            new_stc_keys = {bb.canonical([tuple(map(int, m.split(","))) for m in it["moves"]]) for it in new_stc_doc["openings"]}
+            new_ltc_keys = {bb.canonical([tuple(map(int, m.split(","))) for m in it["moves"]]) for it in new_ltc_doc["openings"]}
+            self.assertFalse(old_stc_keys & new_ltc_keys)
+            self.assertFalse(old_ltc_keys & new_stc_keys)
+            self.assertTrue(old_stc_keys.issubset(new_stc_keys))
+            self.assertTrue(old_ltc_keys.issubset(new_ltc_keys))
+
+            # 9. [Astra R1 P2-01] _select_next_verify_chunk keeps draining unclass_queue when only one sign remains needed.
+            pos_q = [{"id": "p0"}, {"id": "p1"}]
+            neg_q: list[dict] = []
+            unclass_q = [{"id": "u0"}, {"id": "u1"}, {"id": "u2"}]
+            chunk1, pi, ni, ui = bub._select_next_verify_chunk(
+                pos_q, 0, neg_q, 0, unclass_q, 0, need_pos=False, need_neg=True, chunk_sz=2
+            )
+            self.assertEqual([c["id"] for c in chunk1], ["u0", "u1"])
+            self.assertEqual((pi, ni, ui), (0, 0, 2))
+            chunk2, pi, ni, ui = bub._select_next_verify_chunk(
+                pos_q, pi, neg_q, ni, unclass_q, ui, need_pos=False, need_neg=True, chunk_sz=2
+            )
+            self.assertEqual([c["id"] for c in chunk2], ["u2"])
+            self.assertEqual((pi, ni, ui), (0, 0, 3))
+            chunk3, pi, ni, ui = bub._select_next_verify_chunk(
+                pos_q, pi, neg_q, ni, unclass_q, ui, need_pos=False, need_neg=False, chunk_sz=2
+            )
+            self.assertEqual(chunk3, [])
+
+            # 10. [Astra R1 P2-02] --verify-multiplier respects --target-black / --target-white even with --stc 0 --ltc 0.
+            vm_work = tdir / "vm_work"
+            vm_work.mkdir()
+            vm_cands = [
+                {"moves": [(7, 7), (7, 6), (x, y)], "category": "uho_natural", "source": f"vm#{x},{y}"}
+                for x in (4, 5, 6, 8, 9, 10)
+                for y in (5, 6)
+            ]
+            seen_verified: list[dict] = []
+
+            class DummyPool:
+                def close(self):
+                    pass
+
+            def fake_verify(_pool, chunk, *_a, **_kw):
+                seen_verified.extend(chunk)
+                out = []
+                for idx_c, item in enumerate(chunk):
+                    s = 1 if idx_c % 2 == 0 else -1
+                    out.append({**item, "eval": [s * 90, s * 95], "ok": True})
+                return out
+
+            with (
+                patch.object(bub, "load_all_existing_book_keys", return_value=set()),
+                patch.object(bub, "MomokuPool", return_value=DummyPool()),
+                patch.object(bub, "generate_natural_uho_candidates", return_value=vm_cands),
+                patch.object(bub, "screen_uho", side_effect=lambda _p, cands, _n: [90 if i % 2 == 0 else -90 for i in range(len(cands))]),
+                patch.object(bub, "verify_uho", side_effect=fake_verify),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "build_uho_books.py",
+                        "--engine-type",
+                        "momoku",
+                        "--momoku",
+                        str(fake_exe),
+                        "--nnue",
+                        str(fake_w),
+                        "--rule",
+                        "freestyle",
+                        "--work",
+                        str(vm_work),
+                        "--out-dir",
+                        str(tdir / "vm_out"),
+                        "--stc",
+                        "0",
+                        "--ltc",
+                        "0",
+                        "--target-black",
+                        "2",
+                        "--target-white",
+                        "3",
+                        "--verify-multiplier",
+                        "2",
+                        "--rollouts",
+                        "12",
+                        "--no-preserve-existing",
+                        "--shard-only",
+                    ],
+                ),
+            ):
+                self.assertEqual(bub.main(), 0)
+            self.assertGreaterEqual(len(seen_verified), 5)
+
     def test_frozen_uho_opening_books_valid_and_d4_disjoint(self):
         uho_specs = [
             ("uho_freestyle_stc", "stc", mt.DEFAULT_UHO_STC_OPENINGS, "freestyle", 8192, 60, 140, 50, "momoku"),
