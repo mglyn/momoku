@@ -508,6 +508,7 @@ const WAIT_REASON_CN = {
 };
 
 let selectedJobId = sessionStorage.getItem('momoku-cluster-job') || null;
+const openInfoFoldJobs = new Set();
 let livePaused = false;
 let pollTimer = null;
 let weightArtifactNames = {};
@@ -1062,10 +1063,17 @@ function renderJobWarnings(job) {
     html += `<h3>异常对局定位（最近 / 最严重 ${Math.min(25, actionableEvs.length)} 起）</h3>` + renderEventTable(actionableEvs);
   }
   if (infoEvs.length) {
-    html += `<details class="info-fold"><summary>地平线 / 评估波动参考（共 ${infoTotal} 起，常规快棋搜索现象，点击展开前 ${Math.min(25, infoEvs.length)} 起复盘）</summary>` +
+    const foldOpen = openInfoFoldJobs.has(job.job_id) ? ' open' : '';
+    html += `<details class="info-fold"${foldOpen}><summary>地平线 / 评估波动参考（共 ${infoTotal} 起，常规快棋搜索现象，点击展开前 ${Math.min(25, infoEvs.length)} 起复盘）</summary>` +
       renderEventTable(infoEvs) + `</details>`;
   }
   $('job-warnings-body').innerHTML = html;
+  $('job-warnings-body').querySelectorAll('details.info-fold').forEach(infoFold => {
+    infoFold.ontoggle = () => {
+      if (infoFold.open) openInfoFoldJobs.add(job.job_id);
+      else openInfoFoldJobs.delete(job.job_id);
+    };
+  });
   $('job-warnings-body').querySelectorAll('button[data-copy-uci]').forEach(btn => {
     btn.onclick = async () => {
       const ev = evs[+btn.dataset.copyUci];

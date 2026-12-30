@@ -92,6 +92,7 @@ COORDINATOR_CAPABILITIES = (
     "weight_upload",
     "cand_nnue",
     "nodestime",
+    "anomaly_info",
 )
 WORKER_CAPABILITIES = (
     "draw_grace",
@@ -103,6 +104,7 @@ WORKER_CAPABILITIES = (
     "pause_resume",
     "cand_nnue",
     "nodestime",
+    "anomaly_info",
 )
 MAX_WEIGHT_ARTIFACT_BYTES = 128 * 1024 * 1024
 
@@ -1644,6 +1646,7 @@ def analyze_cluster_job_anomalies(
     engine_high_counts: dict[str, int] = {}
     role_high_counts: dict[str, int] = {"cand": 0, "base": 0}
     engine_blunder_counts: dict[str, int] = {}
+    engine_opp_blunder_counts: dict[str, int] = {}
     role_blunder_counts: dict[str, int] = {"cand": 0, "base": 0}
     short_blunder_warn_engine_counts: dict[str, int] = {}
     short_blunder_warn_role_counts: dict[str, int] = {"cand": 0, "base": 0}
@@ -1874,6 +1877,7 @@ def analyze_cluster_job_anomalies(
                 side = str(ev.get("side") or "black")
                 is_cand = (side == "black") if g_tag == "a" else (side == "white")
                 eng_lbl = cand_lbl if is_cand else base_lbl
+                opp_lbl = base_lbl if is_cand else cand_lbl
                 role = "cand" if is_cand else "base"
 
                 kind_counts[k] = kind_counts.get(k, 0) + 1
@@ -1884,6 +1888,7 @@ def analyze_cluster_job_anomalies(
                     role_high_counts[role] = role_high_counts.get(role, 0) + 1
                 if k == "blunder_to_mate":
                     engine_blunder_counts[eng_lbl] = engine_blunder_counts.get(eng_lbl, 0) + 1
+                    engine_opp_blunder_counts[opp_lbl] = engine_opp_blunder_counts.get(opp_lbl, 0) + 1
                     role_blunder_counts[role] = role_blunder_counts.get(role, 0) + 1
                     if sev == "warn":
                         short_blunder_warn_engine_counts[eng_lbl] = short_blunder_warn_engine_counts.get(eng_lbl, 0) + 1
@@ -1993,17 +1998,20 @@ def analyze_cluster_job_anomalies(
                 )
                 emitted_asym = True
         if not emitted_asym and engine_blunder_counts and len(all_labels) >= 2:
-            ranked_b = sorted(
-                ((engine_blunder_counts.get(lbl, 0), lbl) for lbl in all_labels),
-                key=lambda x: (-x[0], x[1]),
-            )
-            top_b, top_b_eng = ranked_b[0]
-            sec_b = ranked_b[1][0]
-            vals_b = sorted(c for c, _ in ranked_b)
-            mid_b = len(vals_b) // 2
-            med_b = float(vals_b[mid_b]) if len(vals_b) % 2 == 1 else (vals_b[mid_b - 1] + vals_b[mid_b]) / 2.0
-            if mt.is_asymmetric_tournament_blunder_spike(top_b, sec_b, med_b):
-                pval = mt.binomial_upper_tail_p(top_b, top_b + sec_b)
+            # Compare each participant against its own opponents across the exact same games
+            # (guaranteed 1:1 exposure in gauntlet, round-robin, 2-player, and mid-run tournaments).
+            spiked: list[tuple[float, int, int, str]] = []
+            for lbl in all_labels:
+                self_b = engine_blunder_counts.get(lbl, 0)
+                opp_b = engine_opp_blunder_counts.get(lbl, 0)
+                if mt.is_asymmetric_blunder_spike(self_b, opp_b):
+                    pval = mt.binomial_upper_tail_p(self_b, self_b + opp_b)
+                    spiked.append((pval, -(self_b - opp_b), -self_b, lbl))
+            if spiked:
+                spiked.sort()
+                pval, _, _, top_b_eng = spiked[0]
+                top_b = engine_blunder_counts.get(top_b_eng, 0)
+                opp_b = engine_opp_blunder_counts.get(top_b_eng, 0)
                 warnings.append(
                     {
                         "code": "asymmetric_blunders",
@@ -2012,7 +2020,7 @@ def analyze_cluster_job_anomalies(
                         "count": top_b,
                         "detail": (
                             f"版本 {top_b_eng} 触发 {top_b} 起 <= {mt.ANOMALY_HIGH_MATE_PLIES} 步被杀"
-                            f"（显著高于次高版本 {sec_b} 起，p={pval:.4f} < {mt.ANOMALY_ASYM_BLUNDER_ALPHA}），建议重点复盘。"
+                            f"（显著高于同局对手的 {opp_b} 起，单尾二项检验 p={pval:.4f} < {mt.ANOMALY_ASYM_BLUNDER_ALPHA}），建议重点复盘。"
                         ),
                     }
                 )
@@ -6334,7 +6342,8 @@ class ClusterStore:
                         isinstance(r, dict)
                         and isinstance(r.get("anomalies"), list)
                         and any(
-                            isinstance(ev, dict) and ev.get("severity") in ("high", "warn")
+                            isinstance(ev, dict)
+                            and (ev.get("severity") in ("high", "warn") or ev.get("kind") == "blunder_to_mate")
                             for ev in r["anomalies"]
                         )
                         for r in results
@@ -6697,12 +6706,17 @@ class ClusterStore:
                 losses += int(res["losses"])
                 if isinstance(res.get("anomalies"), list):
                     for ev in res["anomalies"]:
-                        sev = ev.get("severity") if isinstance(ev, dict) else None
+                        if not isinstance(ev, dict):
+                            continue
+                        sev = ev.get("severity")
+                        kind = ev.get("kind")
                         if sev in ("high", "warn"):
                             anom_ev_counts[sev] = int(anom_ev_counts.get(sev, 0)) + 1
                             saw_new_anom = True
                         elif sev == "info":
                             anom_ev_counts["info"] = int(anom_ev_counts.get("info", 0)) + 1
+                            if kind == "blunder_to_mate":
+                                saw_new_anom = True
                 prefix += 1
 
                 last_stats = mt.compute_pentanomial_sprt(
@@ -9251,6 +9265,33 @@ class ClusterWorker:
             with self._state_lock:
                 self._busy_slots = max(0, self._busy_slots - 1)
 
+    @staticmethod
+    def _encode_results_for_coordinator(
+        results: list[dict[str, Any]], *, supports_anomaly_info: bool
+    ) -> list[dict[str, Any]]:
+        """Encode `severity="info"` anomaly items as legacy `"warn"` for pre-v4 coordinators.
+
+        Preserves event `kind` and score/ply fields so a coordinator later upgraded to v4
+        reclassifies them back to `"info"` losslessly, without mutating spooled disk records.
+        """
+        if supports_anomaly_info:
+            return results
+        out: list[dict[str, Any]] = []
+        for rec in results:
+            raw_anoms = rec.get("anomalies")
+            if isinstance(raw_anoms, list) and any(
+                isinstance(ev, dict) and ev.get("severity") == "info" for ev in raw_anoms
+            ):
+                patched = dict(rec)
+                patched["anomalies"] = [
+                    (dict(ev, severity="warn") if isinstance(ev, dict) and ev.get("severity") == "info" else ev)
+                    for ev in raw_anoms
+                ]
+                out.append(patched)
+            else:
+                out.append(rec)
+        return out
+
     def _flush_pending_submit(
         self,
         jid: str,
@@ -9264,15 +9305,49 @@ class ClusterWorker:
         for attempt in range(retries + 1):
             if attempt > 0 and self._stop_event.is_set() and not allow_when_stopping:
                 break
+            has_info_anom = any(
+                isinstance(rec, dict)
+                and isinstance(rec.get("anomalies"), list)
+                and any(isinstance(ev, dict) and ev.get("severity") == "info" for ev in rec["anomalies"])
+                for rec in pending_submit
+            )
+            supports_info = (not has_info_anom) or ("anomaly_info" in self._refresh_coordinator_caps())
+            wire_results = self._encode_results_for_coordinator(
+                pending_submit, supports_anomaly_info=supports_info
+            )
             try:
-                resp = http_json(
-                    self.server_url,
-                    "/api/tasks/submit",
-                    "POST",
-                    {"worker_id": submit_wid, "job_id": jid, "results": pending_submit},
-                    self.token,
-                    timeout=30.0,
-                )
+                try:
+                    resp = http_json(
+                        self.server_url,
+                        "/api/tasks/submit",
+                        "POST",
+                        {"worker_id": submit_wid, "job_id": jid, "results": wire_results},
+                        self.token,
+                        timeout=30.0,
+                    )
+                except HTTPClientError as e:
+                    if (
+                        e.status_code == 400
+                        and has_info_anom
+                        and supports_info
+                        and "invalid anomaly severity" in (e.body or str(e))
+                    ):
+                        # Coordinator may have rolled back from v4 to v3 mid-run: clear cached
+                        # capabilities and retry once immediately with legacy severity encoding.
+                        self._coordinator_caps = None
+                        legacy_wire = self._encode_results_for_coordinator(
+                            pending_submit, supports_anomaly_info=False
+                        )
+                        resp = http_json(
+                            self.server_url,
+                            "/api/tasks/submit",
+                            "POST",
+                            {"worker_id": submit_wid, "job_id": jid, "results": legacy_wire},
+                            self.token,
+                            timeout=30.0,
+                        )
+                    else:
+                        raise
                 acked = [(int(r["task_idx"]), int(r["lease_epoch"])) for r in pending_submit]
                 for tidx, epoch in acked:
                     self._delete_pending_result(jid, tidx, epoch)

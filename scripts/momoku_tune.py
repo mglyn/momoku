@@ -2340,21 +2340,11 @@ def binomial_upper_tail_p(k: int, n: int) -> float:
 
 
 def is_asymmetric_blunder_spike(cand_cnt: int, base_cnt: int) -> bool:
-    """True when cand's short-mate blunder count significantly exceeds base's (one-sided p < 0.01)."""
+    """True when one engine's short-mate blunders significantly exceed its opponent's over equal exposure (p < 0.01)."""
     return (
         cand_cnt >= base_cnt + ANOMALY_ASYM_BLUNDER_MIN_DIFF
         and cand_cnt >= base_cnt * ANOMALY_ASYM_BLUNDER_MIN_RATIO
         and binomial_upper_tail_p(cand_cnt, cand_cnt + base_cnt) < ANOMALY_ASYM_BLUNDER_ALPHA
-    )
-
-
-def is_asymmetric_tournament_blunder_spike(top_cnt: int, second_cnt: int, median_cnt: float) -> bool:
-    """True when one tournament participant's short-mate blunders significantly exceed all others."""
-    min_floor = ANOMALY_ASYM_BLUNDER_MIN_DIFF + 1
-    return (
-        top_cnt >= max(min_floor, second_cnt + ANOMALY_ASYM_BLUNDER_MIN_DIFF)
-        and top_cnt >= max(float(min_floor), median_cnt * ANOMALY_ASYM_BLUNDER_MIN_RATIO)
-        and binomial_upper_tail_p(top_cnt, top_cnt + second_cnt) < ANOMALY_ASYM_BLUNDER_ALPHA
     )
 
 
