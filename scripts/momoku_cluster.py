@@ -70,6 +70,7 @@ DEFAULT_HEARTBEAT_S = 20.0
 DEFAULT_DRAINING_POLICY = "strict"
 VALID_DRAINING_POLICIES = ("strict", "elastic")
 VALID_TRUST_LEVELS = ("trusted", "community")
+VALID_KEY_SCOPES = ("all", "browser_spsa")
 COMMUNITY_FAULT_QUARANTINE_THRESHOLD = 5
 TOURNAMENT_PRIOR = 1e-4
 ANOMALY_SUMMARY_VERSION = 4
@@ -148,6 +149,23 @@ def normalize_trust_level(raw: Any, *, default: str = "trusted") -> str:
     if val not in VALID_TRUST_LEVELS:
         raise ValueError(f"unsupported trust_level {raw!r}; expected one of {VALID_TRUST_LEVELS}")
     return val
+
+
+def normalize_key_scope(raw: Any, *, default: str = "all") -> str:
+    if raw is None or str(raw).strip() == "":
+        return default
+    val = str(raw).strip().lower()
+    if val not in VALID_KEY_SCOPES:
+        raise ValueError(f"unsupported key scope {raw!r}; expected one of {VALID_KEY_SCOPES}")
+    return val
+
+
+def _require_optional_bool(raw: Any, field: str, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    raise ValueError(f"{field} must be a boolean, got {raw!r}")
 
 
 def apply_low_process_priority() -> str:
@@ -2448,6 +2466,7 @@ CREATE TABLE IF NOT EXISTS contributor_keys (
     key_hash TEXT NOT NULL UNIQUE,
     contributor TEXT NOT NULL,
     trust_level TEXT NOT NULL DEFAULT 'trusted',
+    scope TEXT NOT NULL DEFAULT 'all',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at REAL NOT NULL,
     revoked_at REAL,
@@ -2685,6 +2704,9 @@ class ClusterStore:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN local_bin_digests_json TEXT")
             if "wasm_commit" not in worker_cols:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN wasm_commit TEXT")
+            key_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(contributor_keys)").fetchall()}
+            if "scope" not in key_cols:
+                self.conn.execute("ALTER TABLE contributor_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'")
             # Backfill draining_since for any job already in 'draining' from an older DB schema
             self.conn.execute(
                 "UPDATE jobs SET draining_since = COALESCE(started_at, created_at, ?) "
@@ -3136,12 +3158,30 @@ class ClusterStore:
                     """
                 )
                 self._has_cand_nnue_trigger = True
+                self.conn.execute("DROP TRIGGER IF EXISTS trg_tasks_require_browser_spsa_verified")
+                self.conn.execute(
+                    """
+                    CREATE TRIGGER trg_tasks_require_browser_spsa_verified
+                    BEFORE UPDATE OF state, result_json ON tasks
+                    WHEN NEW.state = 'done'
+                     AND json_extract(NEW.payload_json, '$.browser_spsa') = 1
+                     AND NEW.result_json IS NOT NULL
+                     AND json_extract(NEW.result_json, '$.fault') IS NULL
+                     AND json_extract(NEW.result_json, '$.forfeit') IS NULL
+                     AND COALESCE(json_extract(NEW.result_json, '$.spsa_games_verified'), 0) != 1
+                    BEGIN
+                        SELECT RAISE(ABORT, 'browser SPSA task result requires server-side spsa_games rejudge verification (upgrade Coordinator)');
+                    END
+                    """
+                )
+                self._has_browser_spsa_trigger = True
             except sqlite3.OperationalError:
                 self._has_non_freestyle_trigger = False
                 self._has_win_adjudication_trigger = False
                 self._has_spsa_fishtest_trigger = False
                 self._has_nodestime_trigger = False
                 self._has_cand_nnue_trigger = False
+                self._has_browser_spsa_trigger = False
             cur_user_ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
             if self._has_non_freestyle_trigger and cur_user_ver < COORDINATOR_PROTOCOL_VERSION:
                 self.conn.execute(f"PRAGMA user_version = {int(COORDINATOR_PROTOCOL_VERSION)}")
@@ -3618,11 +3658,14 @@ class ClusterStore:
 
     # -- Contributor Keys --
 
-    def create_contributor_key(self, contributor: str, trust_level: str = "trusted") -> dict[str, Any]:
+    def create_contributor_key(
+        self, contributor: str, trust_level: str = "trusted", scope: str = "all"
+    ) -> dict[str, Any]:
         clean_contrib = str(contributor or "").strip()
         if not clean_contrib or len(clean_contrib) > 64:
             raise ValueError("contributor name must be 1..64 non-whitespace characters")
         tl = normalize_trust_level(trust_level, default="trusted")
+        sc = normalize_key_scope(scope, default="all")
         now = utc_now()
         key_id = f"key-{time.strftime('%m%d-%H%M%S', time.gmtime(now))}-{secrets.token_hex(3)}"
         raw_token = f"mk_{secrets.token_urlsafe(24)}"
@@ -3630,16 +3673,17 @@ class ClusterStore:
         with self._tx():
             self.conn.execute(
                 """
-                INSERT INTO contributor_keys (key_id, key_hash, contributor, trust_level, enabled, created_at)
-                VALUES (?, ?, ?, ?, 1, ?)
+                INSERT INTO contributor_keys (key_id, key_hash, contributor, trust_level, scope, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
                 """,
-                (key_id, key_hash, clean_contrib, tl, now),
+                (key_id, key_hash, clean_contrib, tl, sc, now),
             )
         return {
             "key_id": key_id,
             "token": raw_token,
             "contributor": clean_contrib,
             "trust_level": tl,
+            "scope": sc,
             "enabled": True,
             "created_at": utc_iso(now),
         }
@@ -3647,7 +3691,7 @@ class ClusterStore:
     def list_contributor_keys(self) -> list[dict[str, Any]]:
         with self._tx():
             rows = self.conn.execute(
-                "SELECT key_id, contributor, trust_level, enabled, created_at, revoked_at, last_used_at "
+                "SELECT key_id, contributor, trust_level, scope, enabled, created_at, revoked_at, last_used_at "
                 "FROM contributor_keys ORDER BY created_at DESC"
             ).fetchall()
         out: list[dict[str, Any]] = []
@@ -3657,6 +3701,7 @@ class ClusterStore:
                     "key_id": str(r["key_id"]),
                     "contributor": str(r["contributor"]),
                     "trust_level": str(r["trust_level"]),
+                    "scope": normalize_key_scope(r["scope"], default="all"),
                     "enabled": bool(r["enabled"]),
                     "created_at": utc_iso(r["created_at"]),
                     "revoked_at": utc_iso(r["revoked_at"]) if r["revoked_at"] is not None else None,
@@ -3696,7 +3741,7 @@ class ClusterStore:
         now = utc_now()
         with self._tx():
             row = self.conn.execute(
-                "SELECT key_id, contributor, trust_level, enabled FROM contributor_keys WHERE key_hash=?",
+                "SELECT key_id, contributor, trust_level, scope, enabled FROM contributor_keys WHERE key_hash=?",
                 (key_hash,),
             ).fetchone()
             if not row or not int(row["enabled"]):
@@ -3709,6 +3754,7 @@ class ClusterStore:
                 "key_id": str(row["key_id"]),
                 "contributor": str(row["contributor"]),
                 "trust_level": normalize_trust_level(row["trust_level"], default="trusted"),
+                "scope": normalize_key_scope(row["scope"], default="all"),
             }
 
     def _update_fleet_idle_locked(self, now: float) -> dict[str, Any]:
@@ -3821,6 +3867,7 @@ class ClusterStore:
         *,
         auth_contributor: str | None = None,
         auth_trust_level: str | None = None,
+        auth_key_scope: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         wid = str(payload["worker_id"]).strip()
@@ -3829,6 +3876,7 @@ class ClusterStore:
         name = str(payload.get("name") or wid)
         contributor = (auth_contributor or str(payload.get("contributor") or "").strip() or name)[:64]
         trust_level = normalize_trust_level(auth_trust_level, default="trusted")
+        key_scope = normalize_key_scope(auth_key_scope, default="all")
         plat = str(payload.get("platform") or "unknown")
         arch = str(payload.get("arch") or "unknown")
         isa = str(payload.get("isa") or "")
@@ -3841,11 +3889,16 @@ class ClusterStore:
         lease_ttl = max(30.0, float(payload.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
         active_tasks = payload.get("active_tasks") or []  # [job_id, task_idx, lease_epoch]
         raw_caps = payload.get("capabilities")
-        caps_json = (
-            json.dumps(sorted({str(c) for c in raw_caps if c}))
-            if isinstance(raw_caps, list)
-            else None
-        )
+        if key_scope == "browser_spsa":
+            cap_set = {str(c) for c in (raw_caps if isinstance(raw_caps, list) else []) if c}
+            cap_set.add("browser_spsa")
+            caps_json = json.dumps(sorted(cap_set))
+        else:
+            caps_json = (
+                json.dumps(sorted({str(c) for c in raw_caps if c}))
+                if isinstance(raw_caps, list)
+                else None
+            )
         raw_shas = payload.get("nnue_sha256s")
         shas_json: str | None = None
         if isinstance(raw_shas, list):
@@ -4434,7 +4487,9 @@ class ClusterStore:
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
-        allow_browser = bool(spec.get("allow_browser", False))
+        allow_browser = _require_optional_bool(spec.get("allow_browser"), "allow_browser", default=False)
+        if allow_browser and not getattr(self, "_has_browser_spsa_trigger", False):
+            raise RuntimeError("SQLite JSON1 support is required to create allow_browser SPSA jobs")
         if allow_browser and not (mode == "nodes" or (mode == "clock" and nodestime > 0)):
             raise ValueError(
                 "SPSA allow_browser requires a deterministic node budget "
@@ -5463,6 +5518,7 @@ class ClusterStore:
         worker_slots: int | None = None,
         auth_contributor: str | None = None,
         auth_trust_level: str | None = None,
+        auth_key_scope: str | None = None,
         wasm_commit: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
@@ -5520,6 +5576,10 @@ class ClusterStore:
                     eff_caps = merged_caps
                     if not is_browser_spsa_worker(eff_platform, None):
                         eff_platform = reg_plat
+            if normalize_key_scope(auth_key_scope, default="all") == "browser_spsa":
+                merged_caps = set(eff_caps or ())
+                merged_caps.add("browser_spsa")
+                eff_caps = merged_caps
             is_browser_claimer = is_browser_spsa_worker(eff_platform, eff_caps)
             lease_trust = normalize_trust_level(
                 auth_trust_level or (w_guard["trust_level"] if w_guard is not None else None),
@@ -5983,6 +6043,7 @@ class ClusterStore:
         *,
         auth_contributor: str | None = None,
         auth_trust_level: str | None = None,
+        auth_key_scope: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(results, list):
             raise ValueError("results must be a list")
@@ -6022,7 +6083,10 @@ class ClusterStore:
                     except Exception:
                         worker_supports_pause = False
             registered_platform = f"{wrow['platform']}/{wrow['arch']}" if wrow else None
-            registered_is_browser = is_browser_spsa_worker(registered_platform, registered_caps)
+            registered_is_browser = (
+                is_browser_spsa_worker(registered_platform, registered_caps)
+                or normalize_key_scope(auth_key_scope, default="all") == "browser_spsa"
+            )
             fallback_trust = normalize_trust_level(
                 auth_trust_level or (wrow["trust_level"] if wrow else None),
                 default="trusted",
@@ -6240,7 +6304,8 @@ class ClusterStore:
                 non_fault_items = [(oi, validate_task_result_record(r)) for oi, r in non_fault_raw]
 
             # PASS 2 — Non-fault results: verify ALL engine, pinned NNUE, rule, and task identities BEFORE writes!
-            def verify_non_fault_identities(res: dict[str, Any], tidx: int, trow: sqlite3.Row) -> None:
+            def verify_non_fault_identities(res: dict[str, Any], tidx: int, trow: sqlite3.Row) -> bool:
+                verified_spsa_games = False
                 mid = int(trow["matchup_id"])
                 exp_pair = int(trow["pair_idx"])
                 exp_opening = str(trow["opening_id"])
@@ -6326,6 +6391,7 @@ class ClusterStore:
                         )
                     if is_browser_res or res.get("spsa_games") is not None:
                         verify_spsa_games_payload(res, exp_spsa_ops, cfg, job_rule, tidx)
+                        verified_spsa_games = True
                 elif job["kind"] == "tournament":
                     m = matchup_by_id[mid]
                     ps = cfg["participants"]
@@ -6426,8 +6492,9 @@ class ClusterStore:
                                 f"task {tidx}: reported tc_scale={rep_scale!r} inconsistent with "
                                 f"reference_nps={exp_ref_nps}/worker_nps={rep_wnps} ({exp_scale:.4f})"
                             )
+                return verified_spsa_games
 
-            to_apply: list[tuple[int, dict[str, Any], int, int]] = []
+            to_apply: list[tuple[int, dict[str, Any], int, int, bool]] = []
             reconciled_expired: list[tuple[int, int]] = []
 
             for orig_idx, res in non_fault_items:
@@ -6471,18 +6538,20 @@ class ClusterStore:
                     rejected += 1
                     continue
 
-                verify_non_fault_identities(res, tidx, trow)
-                to_apply.append((orig_idx, res, tidx, epoch))
+                verified_games = verify_non_fault_identities(res, tidx, trow)
+                to_apply.append((orig_idx, res, tidx, epoch, verified_games))
 
             applied_spsa: list[tuple[int, dict[str, Any]]] = []
             applied_non_fault_count = 0
             compute_sec_inc = 0.0
             job_threads_mult = max(1, int(job["required_threads"] or 1))
-            for orig_idx, res, tidx, epoch in to_apply:
+            for orig_idx, res, tidx, epoch, verified_games in to_apply:
                 stored = dict(res)
-                if "spsa_games" in stored:
-                    stored.pop("spsa_games", None)
+                stored.pop("spsa_games", None)
+                if verified_games:
                     stored["spsa_games_verified"] = True
+                else:
+                    stored.pop("spsa_games_verified", None)
                 stored["worker_id"] = worker_id
                 cur = self.conn.execute(
                     """
@@ -8071,16 +8140,16 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
     def _authenticate(self, required_role: str = "admin") -> dict[str, Any] | None:
         admin_tok = self.server.token
         if not admin_tok:
-            return {"role": "admin", "trust_level": "trusted", "contributor": None}
+            return {"role": "admin", "trust_level": "trusted", "contributor": None, "key_scope": "all"}
         auth = self.headers.get("Authorization", "")
         ctx: dict[str, Any] | None = None
         if auth.startswith("Bearer "):
             got = auth[7:].strip()
             if got:
                 if hmac.compare_digest(got, admin_tok):
-                    ctx = {"role": "admin", "trust_level": "trusted", "contributor": None}
+                    ctx = {"role": "admin", "trust_level": "trusted", "contributor": None, "key_scope": "all"}
                 elif self.server.worker_token and hmac.compare_digest(got, self.server.worker_token):
-                    ctx = {"role": "worker", "trust_level": "trusted", "contributor": None}
+                    ctx = {"role": "worker", "trust_level": "trusted", "contributor": None, "key_scope": "all"}
                 else:
                     kinfo = self.server.store.authenticate_contributor_key(got)
                     if kinfo is not None:
@@ -8089,6 +8158,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                             "trust_level": kinfo["trust_level"],
                             "contributor": kinfo["contributor"],
                             "key_id": kinfo["key_id"],
+                            "key_scope": kinfo.get("scope", "all"),
                         }
         if ctx is None:
             self._drain_small_body()
@@ -8302,6 +8372,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 out = self.server.store.create_contributor_key(
                     contributor=str(payload.get("contributor") or ""),
                     trust_level=str(payload.get("trust_level") or "trusted"),
+                    scope=str(payload.get("scope") or "all"),
                 )
                 self._send_json(HTTPStatus.CREATED, out)
             elif path.startswith("/api/keys/") and path.endswith("/revoke"):
@@ -8318,6 +8389,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                         payload,
                         auth_contributor=auth.get("contributor"),
                         auth_trust_level=auth.get("trust_level"),
+                        auth_key_scope=auth.get("key_scope"),
                     ),
                 )
             elif path == "/api/workers/prune":
@@ -8349,6 +8421,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     worker_slots=(int(payload["slots"]) if is_exact_int(payload.get("slots")) else None),
                     auth_contributor=auth.get("contributor"),
                     auth_trust_level=auth.get("trust_level"),
+                    auth_key_scope=auth.get("key_scope"),
                     wasm_commit=payload.get("wasm_commit"),
                 )
                 self._send_json(HTTPStatus.OK, out)
@@ -8362,6 +8435,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     results=raw_results,
                     auth_contributor=auth.get("contributor"),
                     auth_trust_level=auth.get("trust_level"),
+                    auth_key_scope=auth.get("key_scope"),
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/release":
@@ -11764,7 +11838,7 @@ def cmd_submit_batch(args: argparse.Namespace) -> int:
             eff_sched, eff_cm, eff_r_end, _ = normalize_spsa_schedule(spec, context=f"manifest jobs[{idx}]")
             if eff_sched == "fishtest" or eff_r_end is not None or eff_cm != 1.0:
                 extra_caps.append("spsa_fishtest")
-            if bool(spec.get("allow_browser", False)):
+            if _require_optional_bool(spec.get("allow_browser"), f"manifest jobs[{idx}].allow_browser", default=False):
                 extra_caps.append("browser_spsa")
         if spec.get("follow_up") is not None:
             extra_caps.append("pipelines")
@@ -11970,6 +12044,7 @@ def cmd_create_key(args: argparse.Namespace) -> int:
     payload = {
         "contributor": args.contributor,
         "trust_level": args.trust_level,
+        "scope": getattr(args, "scope", "all") or "all",
     }
     data = http_json(args.server, "/api/keys", "POST", payload, token)
     print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -12465,6 +12540,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ckey.add_argument("--token", default=None)
     p_ckey.add_argument("--contributor", required=True, help="Contributor handle bound to this key")
     p_ckey.add_argument("--trust-level", choices=VALID_TRUST_LEVELS, default="trusted", help="Worker trust level ('trusted' or 'community')")
+    p_ckey.add_argument(
+        "--scope",
+        choices=VALID_KEY_SCOPES,
+        default="all",
+        help="Key job scope: 'all' (default) or 'browser_spsa' (restricted strictly to allow_browser SPSA with server rejudge)",
+    )
     p_ckey.set_defaults(func=cmd_create_key)
 
     p_lkey = sub.add_parser("list-keys", help="List issued contributor keys (requires admin token)")

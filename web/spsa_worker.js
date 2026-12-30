@@ -6,7 +6,7 @@
 //
 // Dedicated single-thread WASM Web Worker for Momoku Browser SPSA volunteer compute.
 // Hosts two independent MomokuModule instances (plus / minus) and mirrors scripts/momoku_tune.py
-// rules, search telemetry parsing, nodestime virtual clock, and draw/win adjudication 1:1.
+// rules, UCI error handling, NNUE verification, nodestime virtual clock, and draw/win adjudication 1:1.
 
 "use strict";
 
@@ -365,8 +365,8 @@ function parseSearchInfo(lines) {
 }
 
 function parseTc(tcStr) {
-  const raw = String(tcStr || "10+0.1").trim();
-  const m = /^(\d+(?:\.\d+)?)(?:\+(\d+(?:\.\d+)?))?$/.exec(raw);
+  const raw = String(tcStr ?? "10+0.1");
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:\+\s*(\d+(?:\.\d+)?))?\s*$/.exec(raw);
   if (!m) throw new Error(`Invalid TC format: ${raw}`);
   const baseMs = Number(m[1]) * 1000.0;
   const incMs = m[2] !== undefined ? Number(m[2]) * 1000.0 : 0.0;
@@ -374,13 +374,22 @@ function parseTc(tcStr) {
   return { baseMs, incMs };
 }
 
+function parseEvalNnueFlag(lines) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const ln = lines[i];
+    if (!ln.startsWith("info eval ")) continue;
+    const m = /\bnnue\s+([01])\b/.exec(ln);
+    if (m) return m[1] === "1";
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
-// WebWorker Runtime (guarded so Node.js can require() pure helpers above)
+// Core SPSA Worker Runtime (usable both in WebWorker and in Node.js unit tests)
 // ---------------------------------------------------------------------------
 
-if (typeof self !== "undefined" && typeof importScripts === "function") {
+function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => performance.now() }) {
   let slotId = 0;
-  let compiledModule = null;
   let wasmVariant = "";
   let wasmSha256 = "";
   let wasmCommit = "";
@@ -391,34 +400,26 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
   let configuredJobId = "";
   let cancelledTaskKey = null;
 
-  async function createEngineInstance() {
-    const state = { mod: null, lines: [] };
-    const mod = await self.MomokuModule({
-      instantiateWasm(imports, successCallback) {
-        WebAssembly.instantiate(compiledModule, imports)
-          .then((instance) => successCallback(instance, compiledModule))
-          .catch((err) => {
-            self.postMessage({ type: "error", slotId, error: `WASM instantiate failed: ${err}` });
-          });
-        return {};
-      },
-      onLine(line) {
-        state.lines.push(String(line));
-      },
-      print() {},
-      printErr() {},
-    });
-    state.mod = mod;
-    mod.ccall("momoku_init", null, [], []);
-    runCmd(state, "uci", "uciok");
-    runCmd(state, "isready", "readyok");
-    return state;
+  function invalidateEngines() {
+    engPlus = null;
+    engMinus = null;
+    configuredKey = "";
+    configuredJobId = "";
   }
 
-  function runCmd(eng, line, expectPrefix) {
+  function runCmd(eng, line, expectPrefix, { allowInfoString = false } = {}) {
     eng.lines.length = 0;
     eng.mod.ccall("momoku_command", null, ["string"], [line]);
     const out = eng.lines.slice();
+    // Mirror scripts/momoku_tune.py:787-790 — any non-diagnostic info string is a protocol/config error.
+    if (!allowInfoString) {
+      for (let i = 0; i < out.length; i += 1) {
+        const ln = out[i];
+        if (ln.startsWith("info string ") && !ln.startsWith("info string nnue_isa ")) {
+          throw new Error(`engine protocol error on '${line}': ${ln}`);
+        }
+      }
+    }
     if (expectPrefix) {
       let matched = false;
       for (let i = out.length - 1; i >= 0; i -= 1) {
@@ -434,11 +435,38 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
     return out;
   }
 
+  async function createEngineInstance() {
+    const state = { mod: null, lines: [] };
+    const mod = await createModule((line) => {
+      state.lines.push(String(line));
+    });
+    state.mod = mod;
+    mod.ccall("momoku_init", null, [], []);
+    runCmd(state, "uci", "uciok", { allowInfoString: true });
+    runCmd(state, "isready", "readyok");
+    return state;
+  }
+
+  function verifyEngineNnueMode(eng, expectNnue) {
+    runCmd(eng, "position startpos");
+    const lines = runCmd(eng, "eval", "info eval ");
+    const active = parseEvalNnueFlag(lines);
+    if (active === null) {
+      throw new Error("Engine 'eval' output missing 'nnue 0|1' indicator");
+    }
+    if (active !== Boolean(expectNnue)) {
+      throw new Error(
+        `Engine NNUE mode mismatch after configuration: expected nnue=${expectNnue ? 1 : 0}, got nnue=${active ? 1 : 0}`
+      );
+    }
+  }
+
   function loadWeightIntoEngine(eng, cfg, weights) {
     const useNnue = cfg.use_nnue !== false;
     if (!useNnue) {
       runCmd(eng, "setoption name NNUEFile value <internal>");
       runCmd(eng, "isready", "readyok");
+      verifyEngineNnueMode(eng, false);
       return;
     }
     const isDual = Boolean(cfg.nnue_black_sha256 && cfg.nnue_white_sha256);
@@ -449,17 +477,14 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       try {
         eng.mod.FS.writeFile("/weights_black.bin.lz4", new Uint8Array(weights.black));
         eng.mod.FS.writeFile("/weights_white.bin.lz4", new Uint8Array(weights.white));
-        const linesB = runCmd(eng, "setoption name NNUEBlackFile value /weights_black.bin.lz4");
-        const linesW = runCmd(eng, "setoption name NNUEWhiteFile value /weights_white.bin.lz4");
-        const readyLines = runCmd(eng, "isready", "readyok");
-        const errLine = [...linesB, ...linesW, ...readyLines].find(
-          (l) => l.startsWith("info string ") && /fail|error|invalid|cannot/i.test(l)
-        );
-        if (errLine) throw new Error(`NNUE load error: ${errLine}`);
+        runCmd(eng, "setoption name NNUEBlackFile value /weights_black.bin.lz4");
+        runCmd(eng, "setoption name NNUEWhiteFile value /weights_white.bin.lz4");
+        runCmd(eng, "isready", "readyok");
       } finally {
         try { eng.mod.FS.unlink("/weights_black.bin.lz4"); } catch {}
         try { eng.mod.FS.unlink("/weights_white.bin.lz4"); } catch {}
       }
+      verifyEngineNnueMode(eng, true);
       return;
     }
     if (!weights || !weights.single) {
@@ -467,22 +492,41 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
     }
     try {
       eng.mod.FS.writeFile("/weights.bin.lz4", new Uint8Array(weights.single));
-      const lines = runCmd(eng, "setoption name NNUEFile value /weights.bin.lz4");
-      const readyLines = runCmd(eng, "isready", "readyok");
-      const errLine = [...lines, ...readyLines].find(
-        (l) => l.startsWith("info string ") && /fail|error|invalid|cannot/i.test(l)
-      );
-      if (errLine) throw new Error(`NNUE load error: ${errLine}`);
+      runCmd(eng, "setoption name NNUEFile value /weights.bin.lz4");
+      runCmd(eng, "isready", "readyok");
     } finally {
       try { eng.mod.FS.unlink("/weights.bin.lz4"); } catch {}
+    }
+    verifyEngineNnueMode(eng, true);
+  }
+
+  function verifyEngineHash(eng, expectedHashMb) {
+    let actualHash = null;
+    try {
+      actualHash = eng.mod.ccall("momoku_hash_mb", "number", [], []);
+    } catch {
+      actualHash = null;
+    }
+    if (typeof actualHash === "number" && Number.isFinite(actualHash) && actualHash !== expectedHashMb) {
+      throw new Error(
+        `Engine Hash allocation mismatch: job requires Hash=${expectedHashMb}MB, WASM allocated ${actualHash}MB`
+      );
     }
   }
 
   async function ensureConfigured(job, weights) {
     const cfg = job.config;
     const rule = normalizeRule(cfg.rule);
-    const hashMb = Math.max(1, Math.min(64, Number(cfg.hash_mb || 16)));
+    const rawHash = Number(cfg.hash_mb ?? 16);
+    if (!Number.isInteger(rawHash) || rawHash < 1) {
+      throw new Error(`Invalid SPSA hash_mb: ${cfg.hash_mb}`);
+    }
+    const hashMb = rawHash;
     const nodestime = Number(cfg.nodestime || 0);
+    const mode = String(cfg.mode || "");
+    if (!(mode === "nodes" || (mode === "clock" && nodestime > 0))) {
+      throw new Error(`Browser SPSA worker refuses non-deterministic mode=${mode} nodestime=${nodestime}`);
+    }
     const useNnue = cfg.use_nnue !== false;
     const key = JSON.stringify({
       job_id: job.job_id,
@@ -492,43 +536,56 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       nnue: cfg.nnue_sha256 || null,
       nnueB: cfg.nnue_black_sha256 || null,
       nnueW: cfg.nnue_white_sha256 || null,
+      mode,
       nodestime,
       baseOpts: cfg.base_opts || {},
     });
     if (configuredKey === key && engPlus && engMinus) return;
 
-    // Switching jobs: recreate fresh WASM instances so no previous base_opts or SPSA params leak.
-    if (!engPlus || !engMinus || (configuredJobId && configuredJobId !== job.job_id)) {
-      engPlus = await createEngineInstance();
-      engMinus = await createEngineInstance();
-    }
-
-    const baseOpts = cfg.base_opts || {};
-    for (const eng of [engPlus, engMinus]) {
-      runCmd(eng, `setoption name Rule value ${rule}`);
-      runCmd(eng, "setoption name Threads value 1");
-      runCmd(eng, `setoption name Hash value ${hashMb}`);
-      loadWeightIntoEngine(eng, cfg, weights);
-      if (cfg.mode === "clock" && nodestime > 0) {
-        runCmd(eng, `setoption name nodestime value ${nodestime}`);
+    try {
+      if (!engPlus || !engMinus || (configuredJobId && configuredJobId !== job.job_id)) {
+        engPlus = await createEngineInstance();
+        engMinus = await createEngineInstance();
       }
-      for (const [k, v] of Object.entries(baseOpts)) {
-        const lk = String(k).trim().toLowerCase();
-        if (lk === "threads" || lk === "hash" || lk === "rule" || lk === "nodestime") continue;
-        runCmd(eng, `setoption name ${k} value ${v}`);
-      }
-      runCmd(eng, "isready", "readyok");
-    }
 
-    configuredKey = key;
-    configuredJobId = job.job_id;
+      const baseOpts = cfg.base_opts || {};
+      for (const eng of [engPlus, engMinus]) {
+        runCmd(eng, `setoption name Rule value ${rule}`);
+        runCmd(eng, "setoption name Threads value 1");
+        runCmd(eng, `setoption name Hash value ${hashMb}`);
+        runCmd(eng, "isready", "readyok");
+        verifyEngineHash(eng, hashMb);
+        loadWeightIntoEngine(eng, cfg, weights);
+        if (mode === "clock" && nodestime > 0) {
+          runCmd(eng, `setoption name nodestime value ${nodestime}`);
+        }
+        for (const [k, v] of Object.entries(baseOpts)) {
+          const lk = String(k).trim().toLowerCase();
+          if (lk === "threads" || lk === "hash" || lk === "rule" || lk === "nodestime") continue;
+          runCmd(eng, `setoption name ${k} value ${v}`);
+        }
+        runCmd(eng, "isready", "readyok");
+      }
+
+      configuredKey = key;
+      configuredJobId = job.job_id;
+    } catch (err) {
+      // Never reuse partially configured engine instances after a configuration failure.
+      invalidateEngines();
+      throw err;
+    }
   }
 
   function applySideOptions(eng, opts) {
-    for (const [k, v] of Object.entries(opts || {})) {
-      runCmd(eng, `setoption name ${k} value ${v}`);
+    try {
+      for (const [k, v] of Object.entries(opts || {})) {
+        runCmd(eng, `setoption name ${k} value ${v}`);
+      }
+      runCmd(eng, "isready", "readyok");
+    } catch (err) {
+      invalidateEngines();
+      throw err;
     }
-    runCmd(eng, "isready", "readyok");
   }
 
   function yieldTick() {
@@ -546,6 +603,21 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
     pairIdx,
     gameLabel,
   }) {
+    const mode = String(cfg.mode || "");
+    const nodestime = Number(cfg.nodestime || 0);
+    const nodesBudget = Number(cfg.nodes || 0);
+    if (mode === "nodes") {
+      if (!Number.isInteger(nodesBudget) || nodesBudget <= 0) {
+        throw new Error(`Invalid nodes budget: ${cfg.nodes}`);
+      }
+    } else if (mode === "clock") {
+      if (!Number.isInteger(nodestime) || nodestime <= 0) {
+        throw new Error(`Browser SPSA clock mode requires positive integer nodestime, got ${cfg.nodestime}`);
+      }
+    } else {
+      throw new Error(`Unsupported browser SPSA mode: ${mode}`);
+    }
+
     runCmd(blackEng, "ucinewgame");
     runCmd(whiteEng, "ucinewgame");
     runCmd(blackEng, "isready", "readyok");
@@ -561,9 +633,6 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       moves.push(`${pt[0]},${pt[1]}`);
     }
 
-    const mode = String(cfg.mode || "nodes");
-    const nodestime = Number(cfg.nodestime || 0);
-    const nodesBudget = Number(cfg.nodes || 20000);
     const drawAdj = cfg.draw_adjudication || null;
     const winAdj = cfg.win_adjudication || null;
     let baseMs = 0;
@@ -602,16 +671,14 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       const posCmd = moves.length > 0 ? `position startpos moves ${moves.join(" ")}` : "position startpos";
       runCmd(eng, posCmd);
 
-      let goCmd;
-      if (mode === "clock") {
-        goCmd = `go btime ${Math.trunc(clock.black)} wtime ${Math.trunc(clock.white)} binc ${Math.trunc(incMs)} winc ${Math.trunc(incMs)}`;
-      } else {
-        goCmd = `go nodes ${nodesBudget}`;
-      }
+      const goCmd =
+        mode === "clock"
+          ? `go btime ${Math.trunc(clock.black)} wtime ${Math.trunc(clock.white)} binc ${Math.trunc(incMs)} winc ${Math.trunc(incMs)}`
+          : `go nodes ${nodesBudget}`;
 
-      const t0 = performance.now();
+      const t0 = nowMs();
       const lines = runCmd(eng, goCmd, "bestmove ");
-      const elapsedMs = Math.max(0.001, performance.now() - t0);
+      const elapsedMs = Math.max(0.001, nowMs() - t0);
       runCmd(eng, "isready", "readyok");
 
       const info = parseSearchInfo(lines);
@@ -673,7 +740,7 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       board[pt[0] * BOARD_SIZE + pt[1]] = color;
       moves.push(`${pt[0]},${pt[1]}`);
 
-      self.postMessage({
+      postMessage({
         type: "progress",
         slotId,
         taskIdx,
@@ -760,10 +827,16 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
 
   async function runSpsaTask(msg) {
     const { job, task, weights } = msg;
-    const cfg = job.config;
+    const cfg = job.config || {};
+    if (job.kind !== "spsa" || cfg.allow_browser !== true) {
+      throw new Error(`Browser SPSA worker refuses non-allow_browser job ${job.job_id} (kind=${job.kind})`);
+    }
+    if (String(cfg.engine_kind || "git") !== "git" || String(cfg.engine_commit || "").toLowerCase() !== wasmCommit) {
+      throw new Error(`Browser SPSA engine_commit mismatch (${cfg.engine_commit} != ${wasmCommit})`);
+    }
     const rule = normalizeRule(cfg.rule);
     const taskKey = `${job.job_id}:${task.task_idx}:${task.lease_epoch}`;
-    const t0 = performance.now();
+    const t0 = nowMs();
 
     await ensureConfigured(job, weights);
     applySideOptions(engPlus, task.spsa_payload.plus_opts);
@@ -784,7 +857,7 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
 
     for (let i = 0; i < openings.length; i += 1) {
       if (cancelledTaskKey === taskKey) {
-        self.postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
         return;
       }
       const op = openings[i];
@@ -803,7 +876,7 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
         gameLabel: `Pair #${pairIdx} (+Black vs -White)`,
       });
       if (r1.cancelled) {
-        self.postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
         return;
       }
       batchNodes += r1.totalNodes;
@@ -826,7 +899,7 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
         gameLabel: `Pair #${pairIdx} (-Black vs +White)`,
       });
       if (r2.cancelled) {
-        self.postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
         return;
       }
       batchNodes += r2.totalNodes;
@@ -853,13 +926,13 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       });
     }
 
-    const durationS = Number(((performance.now() - t0) / 1000.0).toFixed(3));
+    const durationS = Number(((nowMs() - t0) / 1000.0).toFixed(3));
     const allNps = [...npsA, ...npsB];
     const mean = (arr) => (arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
     const meanNps = mean(allNps);
 
     if (forfeit) {
-      self.postMessage({
+      postMessage({
         type: "taskDone",
         slotId,
         jobId: job.job_id,
@@ -930,7 +1003,7 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
       result.cand_nnue_white_sha256 = cfg.nnue_white_sha256;
     }
 
-    self.postMessage({
+    postMessage({
       type: "taskDone",
       slotId,
       jobId: job.job_id,
@@ -940,14 +1013,70 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
     });
   }
 
+  async function initRuntime(msg) {
+    slotId = Number(msg.slotId || 0);
+    wasmVariant = String(msg.variant || "");
+    wasmSha256 = String(msg.wasmSha256 || "").toLowerCase();
+    wasmCommit = String(msg.wasmCommit || "").toLowerCase();
+    engPlus = await createEngineInstance();
+    engMinus = await createEngineInstance();
+    engineIsa = engPlus.mod.ccall("momoku_isa", "string", [], []);
+    postMessage({
+      type: "ready",
+      slotId,
+      variant: wasmVariant,
+      isa: engineIsa,
+    });
+  }
+
+  function cancelTask(taskKey) {
+    cancelledTaskKey = taskKey || "__all__";
+  }
+
+  function getStateForTest() {
+    return { configuredKey, configuredJobId, hasEngines: Boolean(engPlus && engMinus) };
+  }
+
+  return {
+    initRuntime,
+    ensureConfigured,
+    applySideOptions,
+    playSingleGame,
+    runSpsaTask,
+    cancelTask,
+    invalidateEngines,
+    getStateForTest,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// WebWorker Bootstrap (guarded so Node.js can require() helpers & runtime)
+// ---------------------------------------------------------------------------
+
+if (typeof self !== "undefined" && typeof importScripts === "function") {
+  let compiledModule = null;
+  const runtime = createSpsaWorkerRuntime({
+    postMessage: (payload) => self.postMessage(payload),
+    createModule: async (onLine) =>
+      await self.MomokuModule({
+        instantiateWasm(imports, successCallback) {
+          WebAssembly.instantiate(compiledModule, imports)
+            .then((instance) => successCallback(instance, compiledModule))
+            .catch((err) => {
+              self.postMessage({ type: "error", error: `WASM instantiate failed: ${err}` });
+            });
+          return {};
+        },
+        onLine,
+        print() {},
+        printErr() {},
+      }),
+  });
+
   self.onmessage = async (ev) => {
     const msg = ev.data || {};
     try {
       if (msg.type === "init") {
-        slotId = Number(msg.slotId || 0);
-        wasmVariant = String(msg.variant || "");
-        wasmSha256 = String(msg.wasmSha256 || "").toLowerCase();
-        wasmCommit = String(msg.wasmCommit || "").toLowerCase();
         if (typeof self.MomokuModule !== "function") {
           const blobUrl = URL.createObjectURL(
             new Blob([msg.scriptText], { type: "application/javascript" })
@@ -962,34 +1091,26 @@ if (typeof self !== "undefined" && typeof importScripts === "function") {
           throw new Error("MomokuModule factory missing after loading WASM JS glue");
         }
         compiledModule = await WebAssembly.compile(msg.wasmBytes);
-        engPlus = await createEngineInstance();
-        engMinus = await createEngineInstance();
-        engineIsa = engPlus.mod.ccall("momoku_isa", "string", [], []);
-        self.postMessage({
-          type: "ready",
-          slotId,
-          variant: wasmVariant,
-          isa: engineIsa,
-        });
+        await runtime.initRuntime(msg);
       } else if (msg.type === "cancel") {
-        cancelledTaskKey = msg.taskKey || "__all__";
+        runtime.cancelTask(msg.taskKey);
       } else if (msg.type === "runTask") {
-        cancelledTaskKey = null;
-        await runSpsaTask(msg);
+        runtime.cancelTask(null);
+        await runtime.runSpsaTask(msg);
       }
     } catch (err) {
       const detail = err && err.message ? err.message : String(err);
       if (msg.type === "runTask" && msg.job && msg.task) {
         self.postMessage({
           type: "taskFault",
-          slotId,
+          slotId: Number(msg.slotId || 0),
           jobId: msg.job.job_id,
           taskIdx: msg.task.task_idx,
           leaseEpoch: msg.task.lease_epoch,
           error: detail,
         });
       } else {
-        self.postMessage({ type: "error", slotId, error: detail });
+        self.postMessage({ type: "error", slotId: Number(msg.slotId || 0), error: detail });
       }
     }
   };
@@ -1008,5 +1129,7 @@ if (typeof module !== "undefined" && module.exports) {
     stepWinAdjudication,
     parseSearchInfo,
     parseTc,
+    parseEvalNnueFlag,
+    createSpsaWorkerRuntime,
   };
 }
