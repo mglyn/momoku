@@ -9697,9 +9697,23 @@ const runCase = async (job, moves) => {
         self.assertTrue(browser_spsa["allow_browser"])
         browser_jid = browser_spsa["job_id"]
 
-        # 3. Register two browser volunteers under one shared browser_spsa-scoped community key (P2-03).
+        # 3. Register two browser volunteers under one shared browser_spsa-scoped community key (P2-03 / P1-04).
         ckey = self.store.create_contributor_key("qq-group", "community", scope="browser_spsa")
         self.assertEqual(ckey["scope"], "browser_spsa")
+        # P1-04 rollback safety: scoped key hash is domain-separated so pre-scope Coordinators cannot auth it as full-scope,
+        # while legacy scope='all' keys keep raw sha256(token) compatibility.
+        raw_kh_scoped = hashlib.sha256(ckey["token"].encode("utf-8")).hexdigest()
+        stored_scoped_kh = self.store.conn.execute(
+            "SELECT key_hash FROM contributor_keys WHERE key_id=?", (ckey["key_id"],)
+        ).fetchone()["key_hash"]
+        self.assertEqual(stored_scoped_kh, f"scoped:browser_spsa:{raw_kh_scoped}")
+        self.assertIsNotNone(self.store.authenticate_contributor_key(ckey["token"]))
+        full_key = self.store.create_contributor_key("native-user", "trusted", scope="all")
+        raw_kh_full = hashlib.sha256(full_key["token"].encode("utf-8")).hexdigest()
+        stored_full_kh = self.store.conn.execute(
+            "SELECT key_hash FROM contributor_keys WHERE key_id=?", (full_key["key_id"],)
+        ).fetchone()["key_hash"]
+        self.assertEqual(stored_full_kh, raw_kh_full)
         browser_caps = [
             "browser_spsa",
             "async_spsa",
@@ -10022,6 +10036,32 @@ const runCase = async (job, moves) => {
             health = mc.http_json(c_url, "/api/health")
             self.assertTrue(health["contribute_enabled"])
             self.assertIn("browser_spsa", health["capabilities"])
+            self.assertIn("key_scopes", health["capabilities"])
+
+            # P1-04: create-key --scope browser_spsa must fail fast on /api/health if Coordinator lacks 'key_scopes'
+            # (even when Coordinator already advertises 'browser_spsa').
+            old_no_scopes = {
+                "ok": True,
+                "protocol_version": mc.COORDINATOR_PROTOCOL_VERSION,
+                "capabilities": [c for c in mc.COORDINATOR_CAPABILITIES if c != "key_scopes"],
+            }
+            seen_key_calls: list[tuple[str, str]] = []
+
+            def fail_old_key_http(srv: str, path: str, method: str = "GET", *a: Any, **kw: Any) -> dict[str, Any]:
+                seen_key_calls.append((method, path))
+                if method != "GET" or path != "/api/health":
+                    raise AssertionError(f"unexpected HTTP call before key_scopes check: {method} {path}")
+                return old_no_scopes
+
+            with patch.object(mc, "http_json", side_effect=fail_old_key_http):
+                ck_args = mc.build_parser().parse_args([
+                    "create-key", "--server", c_url, "--token", self.token,
+                    "--contributor", "qq-old", "--trust-level", "community", "--scope", "browser_spsa",
+                ])
+                with self.assertRaises(RuntimeError) as ck_exc:
+                    mc.cmd_create_key(ck_args)
+                self.assertIn("key_scopes", str(ck_exc.exception))
+            self.assertEqual(seen_key_calls, [("GET", "/api/health")])
 
             lb_http = mc.http_json(c_url, "/api/leaderboard")
             self.assertEqual(len(lb_http["browser_jobs"]), 1)
@@ -10158,9 +10198,29 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
   const healthOld = c.validateCoordinatorHealth({ ok: true, capabilities: ["async_spsa"] });
   const healthNew = c.validateCoordinatorHealth({ ok: true, capabilities: ["async_spsa", "browser_spsa"] });
   const badJobMovetime = c.validateClaimedSpsaJob({ kind: "spsa", job_id: "j1", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "movetime", movetime: 150, threads: 1 } }, "a".repeat(40));
-  const okJobNodes = c.validateClaimedSpsaJob({ kind: "spsa", job_id: "j2", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "nodes", nodes: 5000, threads: 1 } }, "a".repeat(40));
+  const okJobNodes = c.validateClaimedSpsaJob(
+    { kind: "spsa", job_id: "j2", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "nodes", nodes: 5000, threads: 1 } },
+    "a".repeat(40),
+    [{ task_idx: 0, lease_epoch: 1, spsa_payload: { browser_spsa: true } }]
+  );
+  const badTaskRolledBack = c.validateClaimedSpsaJob(
+    { kind: "spsa", job_id: "j2", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "nodes", nodes: 5000, threads: 1 } },
+    "a".repeat(40),
+    [{ task_idx: 0, lease_epoch: 1, spsa_payload: {} }]
+  );
   const relItems = c.buildEpochReleaseItems([{ task_idx: 3, lease_epoch: 2 }, { taskIdx: 5, leaseEpoch: 4 }]);
-  const errKinds = [c.classifySubmitError(undefined), c.classifySubmitError(502), c.classifySubmitError(400), c.classifySubmitError(401)];
+  const errKinds = [
+    c.classifySubmitError(undefined),
+    c.classifySubmitError(502),
+    c.classifySubmitError(409),
+    c.classifySubmitError(400),
+    c.classifySubmitError(401),
+  ];
+  const ackChecks = [
+    c.isValidSubmitAck({ accepted: 1, duplicates: 0, rejected: 0 }),
+    c.isValidSubmitAck({}),
+    c.isValidSubmitAck("<html>502</html>"),
+  ];
 
   // P1-02 + P2-01 mock-WASM runtime tests: UCI setoption error, NNUE mismatch, Hash=128 (no clamp), movetime refusal
   const makeMockModule = ({ failOpt, failNnueRule, nnueMode = 0, hashCap = 512, seenCmds = [] }) => {
@@ -10205,7 +10265,7 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
   try {
     await rtOpt.runSpsaTask({
       job: { job_id: "j-opt", kind: "spsa", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 16, use_nnue: false, rule: "freestyle" } },
-      task: { task_idx: 0, lease_epoch: 1, pair_idx: 0, opening_id: "op0", spsa_openings: [{ id: "op0", moves: ["7,7"] }], spsa_payload: { plus_opts: { LMPBase: 0 }, minus_opts: { LMPBase: 2 } } },
+      task: { task_idx: 0, lease_epoch: 1, pair_idx: 0, opening_id: "op0", spsa_openings: [{ id: "op0", moves: ["7,7"] }], spsa_payload: { browser_spsa: true, plus_opts: { LMPBase: 0 }, minus_opts: { LMPBase: 2 } } },
       weights: {},
     });
   } catch (e) { optErr = e.message; }
@@ -10234,7 +10294,7 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
 
   console.log(JSON.stringify({
     hashes, info, renjuOverline, renjuExact5, d1, d2, w2, tcNoInc, tcSpaced,
-    healthOld, healthNew, badJobMovetime, okJobNodes, relItems, errKinds,
+    healthOld, healthNew, badJobMovetime, okJobNodes, badTaskRolledBack, relItems, errKinds, ackChecks,
     optErr, optInvalidated, nnueErr, sentHash128: cmds128.includes("setoption name Hash value 128"), hashErr,
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -10258,8 +10318,10 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
             self.assertTrue(parsed["healthNew"]["ok"])
             self.assertFalse(parsed["badJobMovetime"]["ok"])
             self.assertTrue(parsed["okJobNodes"]["ok"])
+            self.assertFalse(parsed["badTaskRolledBack"]["ok"])
             self.assertEqual(parsed["relItems"], [[3, 2], [5, 4]])
-            self.assertEqual(parsed["errKinds"], ["retryable", "retryable", "permanent_reject", "auth_error"])
+            self.assertEqual(parsed["errKinds"], ["retryable", "retryable", "protocol_conflict", "permanent_reject", "auth_error"])
+            self.assertEqual(parsed["ackChecks"], [True, False, False])
             self.assertIn("LMPBase must be in [1, 20]", parsed["optErr"] or "")
             self.assertTrue(parsed["optInvalidated"])
             self.assertIn("do not support rule", parsed["nnueErr"] or "")

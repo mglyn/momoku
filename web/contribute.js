@@ -151,7 +151,7 @@ function validateCoordinatorHealth(health) {
   return { ok: true, reason: null };
 }
 
-function validateClaimedSpsaJob(job, wasmCommit) {
+function validateClaimedSpsaJob(job, wasmCommit, tasks = null) {
   if (!job || typeof job !== "object") return { ok: false, reason: "empty job" };
   if (job.kind !== "spsa") return { ok: false, reason: `unexpected job kind '${job.kind}'` };
   const cfg = job.config;
@@ -178,6 +178,16 @@ function validateClaimedSpsaJob(job, wasmCommit) {
   if (!deterministic) {
     return { ok: false, reason: `non-deterministic budget mode='${mode}' nodestime=${nodestime} nodes=${nodes}` };
   }
+  if (Array.isArray(tasks)) {
+    for (const t of tasks) {
+      if (!t || !t.spsa_payload || t.spsa_payload.browser_spsa !== true) {
+        return {
+          ok: false,
+          reason: "claimed task missing spsa_payload.browser_spsa=true (Coordinator may have rolled back)",
+        };
+      }
+    }
+  }
   return { ok: true, reason: null };
 }
 
@@ -195,8 +205,19 @@ function buildEpochReleaseItems(tasks) {
 
 function classifySubmitError(status) {
   if (status === 401 || status === 403) return "auth_error";
-  if (status === 400 || status === 404 || status === 409) return "permanent_reject";
+  if (status === 409) return "protocol_conflict";
+  if (status === 400 || status === 404) return "permanent_reject";
   return "retryable";
+}
+
+function isValidSubmitAck(resp) {
+  return Boolean(
+    resp &&
+      typeof resp === "object" &&
+      Number.isInteger(resp.accepted) &&
+      Number.isInteger(resp.duplicates) &&
+      Number.isInteger(resp.rejected)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +599,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       localStorage.setItem("momoku_contrib_server", nextServer);
       // Clear or swap to the key explicitly bound to this origin (never reuse another origin's key).
       $("input-key").value = getStoredKeyForServer(nextServer);
+      // Keep IndexedDB records partitioned by serverOrigin, while clearing stale in-memory view for the old host.
+      pendingSubmits.clear();
       lastHealthCheckedAt = 0;
+      updateSessionStatsUI();
       refreshLeaderboard();
     };
     $("input-slots").oninput = () => {
@@ -738,6 +762,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   }
 
+  function getCurrentServerOrigin() {
+    return normalizeServerOrigin(getServerUrl(), window.location.origin);
+  }
+
+  function getPendingEntriesForCurrentOrigin() {
+    const curOrigin = getCurrentServerOrigin();
+    const out = [];
+    for (const entry of pendingSubmits.values()) {
+      if (entry && entry.serverOrigin === curOrigin) out.push(entry);
+    }
+    return out;
+  }
+
   function getActiveTasksList() {
     const out = [];
     const seen = new Set();
@@ -750,8 +787,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         }
       }
     }
-    // Keep renewing leases of completed results awaiting network delivery so strict draining never fails.
-    for (const p of pendingSubmits.values()) {
+    // Keep renewing leases of completed results awaiting network delivery for the active Coordinator only.
+    for (const p of getPendingEntriesForCurrentOrigin()) {
       const tidx = p.result && p.result.task_idx;
       const ep = p.result && p.result.lease_epoch;
       if (p.jobId && Number.isInteger(tidx) && Number.isInteger(ep)) {
@@ -824,11 +861,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   async function flushPendingSubmits() {
-    if (flushInFlight || pendingSubmits.size === 0) return;
+    const curOrigin = getCurrentServerOrigin();
+    const pendingNow = getPendingEntriesForCurrentOrigin();
+    if (flushInFlight || pendingNow.length === 0) return;
     flushInFlight = true;
     try {
       const now = Date.now();
-      for (const [key, entry] of Array.from(pendingSubmits.entries())) {
+      for (const entry of pendingNow) {
+        if (getCurrentServerOrigin() !== curOrigin) return;
+        const key = entry.key;
         if (now < (entry.nextRetryAt || 0)) continue;
         try {
           const resp = await apiRequest("/api/tasks/submit", {
@@ -840,6 +881,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             },
             auth: true,
           });
+          if (!isValidSubmitAck(resp)) {
+            throw new Error("unexpected non-JSON or malformed submit acknowledgement");
+          }
           pendingSubmits.delete(key);
           await idbDeletePendingSubmit(key);
           const r = entry.result;
@@ -875,12 +919,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             await stopContributing();
             return;
           } else {
+            if (kind === "protocol_conflict") {
+              // Coordinator may have temporarily rolled back (trigger 409): re-check capabilities and keep record!
+              lastHealthCheckedAt = 0;
+            }
             entry.attempts = Number(entry.attempts || 0) + 1;
             const backoffMs = Math.min(30000, 2000 * Math.pow(2, Math.min(4, entry.attempts - 1)));
             entry.nextRetryAt = Date.now() + backoffMs;
             await idbPutPendingSubmit(entry);
             addLog(
-              `batch #${entry.result.task_idx} 提交暂时失败 (${err.message})，保留本地缓存并在 ${(backoffMs / 1000).toFixed(0)}s 后重试`,
+              `batch #${entry.result.task_idx} 提交暂时失败 (${kind === "protocol_conflict" ? "HTTP 409 协议/版本冲突" : err.message})，保留本地缓存并在 ${(backoffMs / 1000).toFixed(0)}s 后重试`,
               "warn"
             );
           }
@@ -918,7 +966,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
     updateSessionStatsUI();
     await flushPendingSubmits();
-    if (running && pendingSubmits.size === 0) {
+    if (running && getPendingEntriesForCurrentOrigin().length === 0) {
       setTimeout(() => claimAndDispatch(), 50);
     }
   }
@@ -941,10 +989,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function claimAndDispatch() {
     if (!running || !wasmBundle || claimInFlight) return;
-    if (pendingSubmits.size > 0) {
+    const pendingForOrigin = getPendingEntriesForCurrentOrigin();
+    if (pendingForOrigin.length > 0) {
       await flushPendingSubmits();
-      if (pendingSubmits.size > 0) {
-        setStatus(`网络重试中 · 待确认 ${pendingSubmits.size} 批`, "busy");
+      const remaining = getPendingEntriesForCurrentOrigin().length;
+      if (remaining > 0) {
+        setStatus(`网络/版本重试中 · 待确认 ${remaining} 批`, "busy");
         return;
       }
     }
@@ -985,8 +1035,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         return;
       }
 
-      // Client-side defense-in-depth guard: refuse incompatible jobs from rolled-back/mismatched coordinators.
-      const jobCheck = validateClaimedSpsaJob(job, wasmBundle.wasmCommit);
+      // Client-side defense-in-depth guard: refuse incompatible jobs or rolled-back tasks missing browser_spsa stamp.
+      const jobCheck = validateClaimedSpsaJob(job, wasmBundle.wasmCommit, tasks);
       if (!jobCheck.ok) {
         await releaseTasksWithEpochs(job.job_id, tasks);
         addLog(`拒绝执行不兼容任务 (${jobCheck.reason})，已按 epoch 归还并停止`, "err");
@@ -1239,11 +1289,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       await loadWasmBundle();
       await refreshLeaderboard();
 
-      // Restore any unconfirmed SPSA results saved before a reload/network blip.
-      const serverOrigin = normalizeServerOrigin(getServerUrl(), window.location.origin);
+      // Restore any unconfirmed SPSA results saved for THIS Coordinator origin only.
+      pendingSubmits.clear();
+      const serverOrigin = getCurrentServerOrigin();
       const savedPending = await idbLoadPendingSubmits(serverOrigin);
       for (const item of savedPending) {
-        if (item && item.key && !pendingSubmits.has(item.key)) {
+        if (item && item.key && item.serverOrigin === serverOrigin && !pendingSubmits.has(item.key)) {
           item.nextRetryAt = 0;
           pendingSubmits.set(item.key, item);
         }
@@ -1311,11 +1362,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   function updateSessionStatsUI() {
     const busyCnt = slots.filter((s) => s.busy).length;
+    const pendingCnt = getPendingEntriesForCurrentOrigin().length;
     const { totalNps } = getAggregateNps();
     const elapsedMin = sessionStartMs > 0 ? Math.max(0.01, (Date.now() - sessionStartMs) / 60000) : 0;
     $("stat-pairs").textContent = String(sessionPairs);
     $("stat-batches").textContent =
-      pendingSubmits.size > 0 ? `${sessionBatches} (+${pendingSubmits.size}待传)` : String(sessionBatches);
+      pendingCnt > 0 ? `${sessionBatches} (+${pendingCnt}待传)` : String(sessionBatches);
     $("stat-nps").textContent = totalNps > 0 ? `${(totalNps / 1000).toFixed(1)} kN/s` : "—";
     $("stat-slots").textContent = `${busyCnt} / ${slots.length || getTargetSlots()}`;
     $("stat-nodes").textContent = sessionNodes >= 1e6 ? `${(sessionNodes / 1e6).toFixed(2)}M` : `${(sessionNodes / 1e3).toFixed(0)}k`;
@@ -1488,5 +1540,6 @@ if (typeof module !== "undefined" && module.exports) {
     validateClaimedSpsaJob,
     buildEpochReleaseItems,
     classifySubmitError,
+    isValidSubmitAck,
   };
 }
