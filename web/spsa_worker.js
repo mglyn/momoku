@@ -831,6 +831,9 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
     if (job.kind !== "spsa" || cfg.allow_browser !== true) {
       throw new Error(`Browser SPSA worker refuses non-allow_browser job ${job.job_id} (kind=${job.kind})`);
     }
+    if (!task || !task.spsa_payload || task.spsa_payload.browser_spsa !== true) {
+      throw new Error(`Browser SPSA worker refuses task without spsa_payload.browser_spsa=true (possible rolled-back Coordinator)`);
+    }
     if (String(cfg.engine_kind || "git") !== "git" || String(cfg.engine_commit || "").toLowerCase() !== wasmCommit) {
       throw new Error(`Browser SPSA engine_commit mismatch (${cfg.engine_commit} != ${wasmCommit})`);
     }

@@ -95,6 +95,7 @@ COORDINATOR_CAPABILITIES = (
     "nodestime",
     "anomaly_info",
     "browser_spsa",
+    "key_scopes",
 )
 WORKER_CAPABILITIES = (
     "draw_grace",
@@ -3669,7 +3670,10 @@ class ClusterStore:
         now = utc_now()
         key_id = f"key-{time.strftime('%m%d-%H%M%S', time.gmtime(now))}-{secrets.token_hex(3)}"
         raw_token = f"mk_{secrets.token_urlsafe(24)}"
-        key_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        raw_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        # Domain-separate non-'all' scoped key hashes so older Coordinators without scope enforcement
+        # fail closed (401) on rollback rather than authenticating a restricted key as full-scope.
+        key_hash = raw_hash if sc == "all" else f"scoped:{sc}:{raw_hash}"
         with self._tx():
             self.conn.execute(
                 """
@@ -3737,12 +3741,15 @@ class ClusterStore:
     def authenticate_contributor_key(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:
             return None
-        key_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        raw_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        candidates = [raw_hash] + [f"scoped:{sc}:{raw_hash}" for sc in VALID_KEY_SCOPES if sc != "all"]
+        placeholders = ",".join("?" for _ in candidates)
         now = utc_now()
         with self._tx():
             row = self.conn.execute(
-                "SELECT key_id, contributor, trust_level, scope, enabled FROM contributor_keys WHERE key_hash=?",
-                (key_hash,),
+                f"SELECT key_id, contributor, trust_level, scope, enabled FROM contributor_keys "
+                f"WHERE key_hash IN ({placeholders})",
+                tuple(candidates),
             ).fetchone()
             if not row or not int(row["enabled"]):
                 return None
@@ -12041,12 +12048,27 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_create_key(args: argparse.Namespace) -> int:
     token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    scope = normalize_key_scope(getattr(args, "scope", "all"), default="all")
+    if scope != "all":
+        ensure_coordinator_supports_rule(
+            args.server,
+            mt.DEFAULT_RULE,
+            token,
+            extra_caps=("key_scopes",),
+        )
     payload = {
         "contributor": args.contributor,
         "trust_level": args.trust_level,
-        "scope": getattr(args, "scope", "all") or "all",
+        "scope": scope,
     }
     data = http_json(args.server, "/api/keys", "POST", payload, token)
+    if scope != "all":
+        got_scope = str(data.get("scope") or "").strip().lower()
+        if got_scope != scope:
+            raise RuntimeError(
+                f"Coordinator created key {data.get('key_id')!r} with scope={got_scope!r} != requested {scope!r}; "
+                "revoke this key and upgrade Coordinator before issuing scoped keys"
+            )
     print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
 
