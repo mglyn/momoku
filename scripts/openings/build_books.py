@@ -550,6 +550,7 @@ def write_book(
     description: str,
     meta: dict[str, Any],
     rule: str = "freestyle",
+    eval_key: str = "rapfi_eval",
 ) -> None:
     eff_rule = normalize_rule(rule)
     width = 4 if len(items) >= 1000 else 3
@@ -566,7 +567,7 @@ def write_book(
                 "moves": [f"{x},{y}" for x, y in mv],
                 "category": c["category"],
                 "source": c["source"],
-                "rapfi_eval": c["eval"],
+                eval_key: c["eval"],
             }
         )
     counts: dict[str, int] = {}
