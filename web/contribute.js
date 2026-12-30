@@ -7,7 +7,8 @@
 // Browser-based Momoku SPSA volunteer contributor controller.
 // Works seamlessly over both HTTPS (Cloudflare/GitHub Pages + CORS) and plain HTTP pure-IP
 // (same-origin Coordinator --contribute-dir): uses single-thread WASM SIMD128, IndexedDB
-// weight caching, pure-JS SHA-256 fallback, and keepalive lease release on tab close.
+// weight & pending-submit persistence, pure-JS SHA-256 fallback, capability negotiation,
+// per-origin key scoping, and epoch-fenced keepalive lease release on tab close.
 
 "use strict";
 
@@ -104,7 +105,12 @@ function sha256HexPureJs(input) {
 
 async function sha256Hex(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (typeof globalThis !== "undefined" && globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === "function") {
+  if (
+    typeof globalThis !== "undefined" &&
+    globalThis.crypto &&
+    globalThis.crypto.subtle &&
+    typeof globalThis.crypto.subtle.digest === "function"
+  ) {
     try {
       const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
       const view = new Uint8Array(digest);
@@ -121,13 +127,94 @@ async function sha256Hex(input) {
 }
 
 // ---------------------------------------------------------------------------
-// Browser UI Controller (guarded so Node.js can require() sha256HexPureJs)
+// Pure Protocol / Safety Helpers (exported for Node.js verification)
+// ---------------------------------------------------------------------------
+
+function normalizeServerOrigin(rawUrl, fallbackOrigin = "") {
+  const trimmed = String(rawUrl || fallbackOrigin || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed;
+  }
+}
+
+function validateCoordinatorHealth(health) {
+  if (!health || typeof health !== "object") {
+    return { ok: false, reason: "Coordinator /api/health 返回格式无效" };
+  }
+  const caps = Array.isArray(health.capabilities) ? health.capabilities : [];
+  if (!caps.includes("browser_spsa")) {
+    return { ok: false, reason: "调度中心版本过旧，未声明 browser_spsa 能力（拒绝在旧版 Coordinator 上运行）" };
+  }
+  return { ok: true, reason: null };
+}
+
+function validateClaimedSpsaJob(job, wasmCommit) {
+  if (!job || typeof job !== "object") return { ok: false, reason: "empty job" };
+  if (job.kind !== "spsa") return { ok: false, reason: `unexpected job kind '${job.kind}'` };
+  const cfg = job.config;
+  if (!cfg || typeof cfg !== "object") return { ok: false, reason: "missing job config" };
+  if (cfg.allow_browser !== true) {
+    return { ok: false, reason: `job ${job.job_id} does not allow browser workers` };
+  }
+  if (String(cfg.engine_kind || "git") !== "git") {
+    return { ok: false, reason: `unsupported engine_kind '${cfg.engine_kind}'` };
+  }
+  const pinnedCommit = String(cfg.engine_commit || "").trim().toLowerCase();
+  if (!pinnedCommit || pinnedCommit !== String(wasmCommit || "").trim().toLowerCase()) {
+    return { ok: false, reason: `engine_commit '${pinnedCommit}' != wasm_commit '${wasmCommit}'` };
+  }
+  if (Number(cfg.threads ?? 1) !== 1) {
+    return { ok: false, reason: `unsupported threads=${cfg.threads}` };
+  }
+  const mode = String(cfg.mode || "");
+  const nodestime = Number(cfg.nodestime || 0);
+  const nodes = Number(cfg.nodes || 0);
+  const deterministic =
+    (mode === "nodes" && Number.isInteger(nodes) && nodes > 0) ||
+    (mode === "clock" && Number.isInteger(nodestime) && nodestime > 0);
+  if (!deterministic) {
+    return { ok: false, reason: `non-deterministic budget mode='${mode}' nodestime=${nodestime} nodes=${nodes}` };
+  }
+  return { ok: true, reason: null };
+}
+
+function buildEpochReleaseItems(tasks) {
+  const out = [];
+  for (const t of tasks || []) {
+    if (t && Number.isInteger(t.task_idx) && Number.isInteger(t.lease_epoch)) {
+      out.push([t.task_idx, t.lease_epoch]);
+    } else if (t && Number.isInteger(t.taskIdx) && Number.isInteger(t.leaseEpoch)) {
+      out.push([t.taskIdx, t.leaseEpoch]);
+    }
+  }
+  return out;
+}
+
+function classifySubmitError(status) {
+  if (status === 401 || status === 403) return "auth_error";
+  if (status === 400 || status === 404 || status === 409) return "permanent_reject";
+  return "retryable";
+}
+
+// ---------------------------------------------------------------------------
+// Browser UI Controller (guarded so Node.js can require() pure helpers)
 // ---------------------------------------------------------------------------
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
   const esc = (t) =>
     String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const safeInt = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.trunc(n) : 0;
+  };
+  const safeFixed = (v, d = 1) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toFixed(d) : "0";
+  };
 
   const BROWSER_CAPABILITIES = [
     "browser_spsa",
@@ -196,21 +283,65 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return wid;
   }
 
-  // IndexedDB weight cache (persists 9.6 MiB Mix9SVQ weights across page reloads)
-  const IDB_NAME = "momoku_spsa_weights_v1";
-  const IDB_STORE = "weights";
+  // Per-origin credential storage so switching Coordinator URL never sends an old key to another host.
+  const KEYS_BY_ORIGIN_STORAGE = "momoku_contrib_keys_by_origin";
 
-  function openWeightDb() {
+  function loadOriginKeysMap() {
+    try {
+      const raw = localStorage.getItem(KEYS_BY_ORIGIN_STORAGE);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function getStoredKeyForServer(serverUrl) {
+    const origin = normalizeServerOrigin(serverUrl, window.location.origin);
+    const map = loadOriginKeysMap();
+    if (origin && typeof map[origin] === "string") return map[origin];
+    // One-time migration from legacy single-key storage ONLY for the current page's own origin.
+    if (origin === window.location.origin) {
+      const legacy = localStorage.getItem("momoku_contrib_key");
+      if (legacy) {
+        saveStoredKeyForServer(serverUrl, legacy);
+        localStorage.removeItem("momoku_contrib_key");
+        return legacy;
+      }
+    }
+    return "";
+  }
+
+  function saveStoredKeyForServer(serverUrl, token) {
+    const origin = normalizeServerOrigin(serverUrl, window.location.origin);
+    if (!origin) return;
+    const map = loadOriginKeysMap();
+    const clean = String(token || "").trim();
+    if (clean) map[origin] = clean;
+    else delete map[origin];
+    localStorage.setItem(KEYS_BY_ORIGIN_STORAGE, JSON.stringify(map));
+  }
+
+  // IndexedDB persistence for verified Mix9SVQ weights AND pending unconfirmed SPSA submissions
+  const IDB_NAME = "momoku_spsa_weights_v1";
+  const IDB_WEIGHTS_STORE = "weights";
+  const IDB_PENDING_STORE = "pending_submits";
+
+  function openContribDb() {
     return new Promise((resolve, reject) => {
       if (typeof indexedDB === "undefined") {
         resolve(null);
         return;
       }
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, 2);
       req.onupgradeneeded = () => {
         const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          db.createObjectStore(IDB_STORE);
+        if (!db.objectStoreNames.contains(IDB_WEIGHTS_STORE)) {
+          db.createObjectStore(IDB_WEIGHTS_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_PENDING_STORE)) {
+          db.createObjectStore(IDB_PENDING_STORE, { keyPath: "key" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -220,11 +351,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function idbGetWeight(sha) {
     try {
-      const db = await openWeightDb();
+      const db = await openContribDb();
       if (!db) return null;
       return await new Promise((resolve) => {
-        const tx = db.transaction(IDB_STORE, "readonly");
-        const req = tx.objectStore(IDB_STORE).get(sha);
+        const tx = db.transaction(IDB_WEIGHTS_STORE, "readonly");
+        const req = tx.objectStore(IDB_WEIGHTS_STORE).get(sha);
         req.onsuccess = () => resolve(req.result ? new Uint8Array(req.result) : null);
         req.onerror = () => resolve(null);
       });
@@ -235,11 +366,55 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function idbPutWeight(sha, bytes) {
     try {
-      const db = await openWeightDb();
+      const db = await openContribDb();
       if (!db) return;
       await new Promise((resolve) => {
-        const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).put(bytes, sha);
+        const tx = db.transaction(IDB_WEIGHTS_STORE, "readwrite");
+        tx.objectStore(IDB_WEIGHTS_STORE).put(bytes, sha);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {}
+  }
+
+  async function idbLoadPendingSubmits(serverOrigin) {
+    try {
+      const db = await openContribDb();
+      if (!db) return [];
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_PENDING_STORE, "readonly");
+        const req = tx.objectStore(IDB_PENDING_STORE).getAll();
+        req.onsuccess = () => {
+          const rows = Array.isArray(req.result) ? req.result : [];
+          resolve(rows.filter((r) => r && r.serverOrigin === serverOrigin && r.workerId === workerId));
+        };
+        req.onerror = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async function idbPutPendingSubmit(entry) {
+    try {
+      const db = await openContribDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_PENDING_STORE, "readwrite");
+        tx.objectStore(IDB_PENDING_STORE).put(entry);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {}
+  }
+
+  async function idbDeletePendingSubmit(key) {
+    try {
+      const db = await openContribDb();
+      if (!db) return;
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_PENDING_STORE, "readwrite");
+        tx.objectStore(IDB_PENDING_STORE).delete(key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       });
@@ -256,11 +431,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   let wasmMeta = null;
   let wasmBundle = null; // { variant, scriptText, wasmBytes, wasmSha256, wasmCommit, isa }
   const weightCache = new Map(); // sha256 -> Uint8Array
+  const failedWeightBackoff = new Map(); // sha256 -> retryAfterMs
+  const pendingSubmits = new Map(); // key -> { key, serverOrigin, jobId, workerId, result, extraNodes, slotId, attempts, nextRetryAt }
   const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, nps, label }
   let hbTimer = null;
   let pollTimer = null;
   let lbTimer = null;
   let claimInFlight = false;
+  let flushInFlight = false;
+  let lastHealthCheckedAt = 0;
   let wakeLockSentinel = null;
 
   let sessionPairs = 0;
@@ -341,40 +520,70 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return parsed;
   }
 
+  async function verifyCoordinatorCapabilities({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && now - lastHealthCheckedAt < 30000) return true;
+    const health = await apiRequest("/api/health", { method: "GET" });
+    const chk = validateCoordinatorHealth(health);
+    if (!chk.ok) {
+      throw new Error(chk.reason);
+    }
+    lastHealthCheckedAt = now;
+    return true;
+  }
+
   // Parse #key=...&server=...&name=... from URL hash and scrub immediately from address bar
   function initConfigFromHashAndStorage() {
     const rawHash = window.location.hash ? window.location.hash.slice(1) : "";
+    let hashServer = "";
+    let hashKey = "";
     if (rawHash) {
       const params = new URLSearchParams(rawHash);
-      if (params.get("key")) localStorage.setItem("momoku_contrib_key", params.get("key").trim());
-      if (params.get("server")) localStorage.setItem("momoku_contrib_server", params.get("server").trim());
-      if (params.get("name")) localStorage.setItem("momoku_contrib_name", params.get("name").trim());
+      if (params.get("server")) {
+        hashServer = params.get("server").trim().replace(/\/+$/, "");
+        localStorage.setItem("momoku_contrib_server", hashServer);
+      }
+      if (params.get("key")) {
+        hashKey = params.get("key").trim();
+      }
+      if (params.get("name")) {
+        localStorage.setItem("momoku_contrib_name", params.get("name").trim());
+      }
       try {
         window.history.replaceState(null, "", window.location.pathname + window.location.search);
       } catch {}
     }
 
+    const activeServer = hashServer || localStorage.getItem("momoku_contrib_server") || window.location.origin;
+    if (hashKey) {
+      saveStoredKeyForServer(activeServer, hashKey);
+    }
+
     $("input-name").value = localStorage.getItem("momoku_contrib_name") || workerId;
-    $("input-key").value = localStorage.getItem("momoku_contrib_key") || "";
-    $("input-server").value = localStorage.getItem("momoku_contrib_server") || window.location.origin;
+    $("input-server").value = activeServer;
+    $("input-key").value = getStoredKeyForServer(activeServer);
 
     const savedSlots = Number(localStorage.getItem("momoku_contrib_slots") || defaultSlots);
     const clampedSlots = Math.max(1, Math.min(maxSlots, Number.isFinite(savedSlots) ? savedSlots : defaultSlots));
     $("input-slots").max = String(maxSlots);
     $("input-slots").value = String(clampedSlots);
-    $("slots-val").textContent = `${clampedSlots} 槽 (本机 ${hwCores} 线程)`;
+    $("slots-val").textContent = `${clampedSlots} 槽 (当前设备 ${hwCores} 线程)`;
 
     $("worker-id-badge").textContent = workerId;
 
     $("input-name").onchange = () => localStorage.setItem("momoku_contrib_name", getNickname());
-    $("input-key").onchange = () => localStorage.setItem("momoku_contrib_key", getToken());
+    $("input-key").onchange = () => saveStoredKeyForServer(getServerUrl(), getToken());
     $("input-server").onchange = () => {
-      localStorage.setItem("momoku_contrib_server", getServerUrl());
+      const nextServer = getServerUrl();
+      localStorage.setItem("momoku_contrib_server", nextServer);
+      // Clear or swap to the key explicitly bound to this origin (never reuse another origin's key).
+      $("input-key").value = getStoredKeyForServer(nextServer);
+      lastHealthCheckedAt = 0;
       refreshLeaderboard();
     };
     $("input-slots").oninput = () => {
       const v = getTargetSlots();
-      $("slots-val").textContent = `${v} 槽 (本机 ${hwCores} 线程)`;
+      $("slots-val").textContent = `${v} 槽 (当前设备 ${hwCores} 线程)`;
       localStorage.setItem("momoku_contrib_slots", String(v));
     };
 
@@ -456,6 +665,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const checkSha = await sha256Hex(cached);
       if (checkSha === sha) {
         weightCache.set(sha, cached);
+        failedWeightBackoff.delete(sha);
         addLog(`命中本地 IndexedDB 权重缓存 (${sha.slice(0, 12)}, ${(cached.byteLength / 1048576).toFixed(1)} MB)`, "ok");
         return cached;
       }
@@ -491,6 +701,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           throw new Error(`SHA-256 不匹配 (${gotSha.slice(0, 12)})`);
         }
         weightCache.set(sha, bytes);
+        failedWeightBackoff.delete(sha);
         await idbPutWeight(sha, bytes);
         addLog(`权重校验通过并已缓存 (${sha.slice(0, 12)}, ${(bytes.byteLength / 1048576).toFixed(1)} MB)`, "ok");
         return bytes;
@@ -503,6 +714,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function prefetchWeightsForBrowserJobs(lbData) {
     if (!lbData || !Array.isArray(lbData.browser_jobs) || !wasmBundle) return;
+    const now = Date.now();
     const needed = new Set();
     for (const j of lbData.browser_jobs) {
       if (j.status !== "running" && j.status !== "queued") continue;
@@ -512,18 +724,42 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       if (j.nnue_black_sha256) needed.add(String(j.nnue_black_sha256).toLowerCase());
       if (j.nnue_white_sha256) needed.add(String(j.nnue_white_sha256).toLowerCase());
     }
+    // Isolate each weight download with 60s failure backoff so one missing weight never blocks other runnable jobs.
     for (const sha of needed) {
-      if (!weightCache.has(sha)) {
+      if (weightCache.has(sha)) continue;
+      const retryAfter = failedWeightBackoff.get(sha) || 0;
+      if (now < retryAfter) continue;
+      try {
         await ensureWeightLoaded(sha);
+      } catch (err) {
+        failedWeightBackoff.set(sha, Date.now() + 60000);
+        addLog(`权重预取失败（60s 后重试，不影响其他可执行任务）: ${err.message}`, "warn");
       }
     }
   }
 
   function getActiveTasksList() {
     const out = [];
+    const seen = new Set();
     for (const s of slots) {
       if (s.busy && s.jobId && s.taskIdx !== null && s.leaseEpoch !== null) {
-        out.push([s.jobId, s.taskIdx, s.leaseEpoch]);
+        const k = `${s.jobId}:${s.taskIdx}:${s.leaseEpoch}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push([s.jobId, s.taskIdx, s.leaseEpoch]);
+        }
+      }
+    }
+    // Keep renewing leases of completed results awaiting network delivery so strict draining never fails.
+    for (const p of pendingSubmits.values()) {
+      const tidx = p.result && p.result.task_idx;
+      const ep = p.result && p.result.lease_epoch;
+      if (p.jobId && Number.isInteger(tidx) && Number.isInteger(ep)) {
+        const k = `${p.jobId}:${tidx}:${ep}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push([p.jobId, tidx, ep]);
+        }
       }
     }
     return out;
@@ -545,6 +781,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (!running || !wasmBundle) return;
     const active = getActiveTasksList();
     const { avgPerSlot } = getAggregateNps();
+    const slotCount = slots.length || getTargetSlots();
     const payload = {
       worker_id: workerId,
       name: getNickname(),
@@ -552,9 +789,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       arch: "WASM",
       isa: wasmBundle.isa || wasmBundle.variant,
       cpu_count: hwCores,
-      max_threads: 1,
-      slots: slots.length || getTargetSlots(),
-      busy_slots: active.length,
+      max_threads: slotCount,
+      slots: slotCount,
+      busy_slots: slots.filter((s) => s.busy).length,
       current_job_id: active.length > 0 ? active[0][0] : null,
       last_nps: avgPerSlot,
       lease_ttl_s: 600,
@@ -586,19 +823,144 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   }
 
+  async function flushPendingSubmits() {
+    if (flushInFlight || pendingSubmits.size === 0) return;
+    flushInFlight = true;
+    try {
+      const now = Date.now();
+      for (const [key, entry] of Array.from(pendingSubmits.entries())) {
+        if (now < (entry.nextRetryAt || 0)) continue;
+        try {
+          const resp = await apiRequest("/api/tasks/submit", {
+            method: "POST",
+            body: {
+              worker_id: entry.workerId,
+              job_id: entry.jobId,
+              results: [entry.result],
+            },
+            auth: true,
+          });
+          pendingSubmits.delete(key);
+          await idbDeletePendingSubmit(key);
+          const r = entry.result;
+          const slotLabel = entry.slotId != null ? `槽 #${entry.slotId + 1} ` : "";
+          if (!r.fault && !r.forfeit && resp.accepted > 0) {
+            sessionBatches += 1;
+            sessionPairs += Number(r.spsa_pairs || 1);
+            sessionNodes += Number(entry.extraNodes || 0);
+            addLog(
+              `${slotLabel}提交成功: batch #${r.task_idx} (+${r.wins} / =${r.draws} / -${r.losses}, ${r.duration_s}s)`,
+              "ok"
+            );
+          } else if (r.fault || r.forfeit) {
+            sessionFaults += 1;
+            addLog(`${slotLabel}上报异常已安全隔离重排: ${r.fault || "time_forfeit"}`, "warn");
+          } else {
+            addLog(
+              `${slotLabel}batch #${r.task_idx} 已确认 (dup=${resp.duplicates}, rej=${resp.rejected})`,
+              "warn"
+            );
+          }
+          updateSessionStatsUI();
+          refreshLeaderboard();
+        } catch (err) {
+          const kind = classifySubmitError(err.status);
+          if (kind === "permanent_reject") {
+            sessionFaults += 1;
+            pendingSubmits.delete(key);
+            await idbDeletePendingSubmit(key);
+            addLog(`batch #${entry.result.task_idx} 被服务端永久拒绝 (HTTP ${err.status}): ${err.message}`, "err");
+          } else if (kind === "auth_error") {
+            addLog(`提交认证失败 (HTTP ${err.status})，待提交记录已保留在本地，请检查 Key 后重启`, "err");
+            await stopContributing();
+            return;
+          } else {
+            entry.attempts = Number(entry.attempts || 0) + 1;
+            const backoffMs = Math.min(30000, 2000 * Math.pow(2, Math.min(4, entry.attempts - 1)));
+            entry.nextRetryAt = Date.now() + backoffMs;
+            await idbPutPendingSubmit(entry);
+            addLog(
+              `batch #${entry.result.task_idx} 提交暂时失败 (${err.message})，保留本地缓存并在 ${(backoffMs / 1000).toFixed(0)}s 后重试`,
+              "warn"
+            );
+          }
+        }
+      }
+    } finally {
+      flushInFlight = false;
+      updateSessionStatsUI();
+    }
+  }
+
+  async function enqueueTaskSubmit(slot, jobId, result, extraNodes) {
+    const serverOrigin = normalizeServerOrigin(getServerUrl(), window.location.origin);
+    const key = `${serverOrigin}|${jobId}|${result.task_idx}|${result.lease_epoch}`;
+    const entry = {
+      key,
+      serverOrigin,
+      jobId,
+      workerId,
+      slotId: slot ? slot.id : null,
+      result,
+      extraNodes: Number(extraNodes || 0),
+      attempts: 0,
+      nextRetryAt: 0,
+      createdAt: Date.now(),
+    };
+    pendingSubmits.set(key, entry);
+    await idbPutPendingSubmit(entry);
+
+    if (slot) {
+      slot.busy = false;
+      slot.jobId = null;
+      slot.taskIdx = null;
+      slot.leaseEpoch = null;
+    }
+    updateSessionStatsUI();
+    await flushPendingSubmits();
+    if (running && pendingSubmits.size === 0) {
+      setTimeout(() => claimAndDispatch(), 50);
+    }
+  }
+
+  async function releaseTasksWithEpochs(jobId, tasks) {
+    const items = buildEpochReleaseItems(tasks);
+    if (!jobId || items.length === 0) return;
+    try {
+      await apiRequest("/api/tasks/release", {
+        method: "POST",
+        body: {
+          worker_id: workerId,
+          job_id: jobId,
+          task_indices: items,
+        },
+        auth: true,
+      });
+    } catch {}
+  }
+
   async function claimAndDispatch() {
     if (!running || !wasmBundle || claimInFlight) return;
-    const idleSlots = slots.filter((s) => !s.busy);
+    if (pendingSubmits.size > 0) {
+      await flushPendingSubmits();
+      if (pendingSubmits.size > 0) {
+        setStatus(`网络重试中 · 待确认 ${pendingSubmits.size} 批`, "busy");
+        return;
+      }
+    }
+    const idleSlots = slots.filter((s) => !s.busy && !s.respawning);
     if (idleSlots.length === 0) return;
 
     claimInFlight = true;
     try {
+      await verifyCoordinatorCapabilities();
       await prefetchWeightsForBrowserJobs(latestLeaderboard);
+      const slotCount = slots.length || getTargetSlots();
       const claimPayload = {
         worker_id: workerId,
         max_tasks: idleSlots.length,
-        max_threads: 1,
-        slots: slots.length,
+        max_threads: slotCount,
+        slots: slotCount,
         worker_platform: "Browser/WASM",
         has_nnue: weightCache.size > 0,
         nnue_sha256: weightCache.size > 0 ? Array.from(weightCache.keys())[0] : null,
@@ -623,20 +985,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         return;
       }
 
-      const releaseUnstarted = async (unstarted) => {
-        if (!unstarted || unstarted.length === 0) return;
-        try {
-          await apiRequest("/api/tasks/release", {
-            method: "POST",
-            body: {
-              worker_id: workerId,
-              job_id: job.job_id,
-              task_indices: unstarted.map((t) => t.task_idx),
-            },
-            auth: true,
-          });
-        } catch {}
-      };
+      // Client-side defense-in-depth guard: refuse incompatible jobs from rolled-back/mismatched coordinators.
+      const jobCheck = validateClaimedSpsaJob(job, wasmBundle.wasmCommit);
+      if (!jobCheck.ok) {
+        await releaseTasksWithEpochs(job.job_id, tasks);
+        addLog(`拒绝执行不兼容任务 (${jobCheck.reason})，已按 epoch 归还并停止`, "err");
+        await stopContributing();
+        return;
+      }
 
       const cfg = job.config || {};
       const weights = {};
@@ -650,19 +1006,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           }
         }
       } catch (wErr) {
-        await releaseUnstarted(tasks);
+        await releaseTasksWithEpochs(job.job_id, tasks);
         throw wErr;
       }
 
       if (!running) {
-        await releaseUnstarted(tasks);
+        await releaseTasksWithEpochs(job.job_id, tasks);
         return;
       }
 
-      const freshIdle = slots.filter((s) => !s.busy);
+      const freshIdle = slots.filter((s) => !s.busy && !s.respawning);
       const dispatchCount = Math.min(tasks.length, freshIdle.length);
       if (dispatchCount < tasks.length) {
-        await releaseUnstarted(tasks.slice(dispatchCount));
+        await releaseTasksWithEpochs(job.job_id, tasks.slice(dispatchCount));
       }
       if (dispatchCount === 0) return;
 
@@ -677,6 +1033,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         slot.label = `${job.name} · batch #${task.task_idx}`;
         slot.worker.postMessage({
           type: "runTask",
+          slotId: slot.id,
           job,
           task,
           weights,
@@ -685,8 +1042,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       updateSessionStatsUI();
     } catch (err) {
       addLog(`领取任务失败: ${err.message}`, "warn");
-      if (err.status === 401 || err.status === 403) {
-        addLog("认证失败，请检查群邀请 Key 是否正确", "err");
+      if (err.status === 401 || err.status === 403 || /browser_spsa/.test(String(err.message || ""))) {
+        addLog("认证或调度中心能力检查失败，已自动停止", "err");
         await stopContributing();
       }
     } finally {
@@ -694,44 +1051,21 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   }
 
-  async function submitTaskResult(slot, jobId, result, extraNodes) {
+  async function respawnSlotWorker(slotIndex) {
+    if (!running || !wasmBundle) return;
     try {
-      const resp = await apiRequest("/api/tasks/submit", {
-        method: "POST",
-        body: {
-          worker_id: workerId,
-          job_id: jobId,
-          results: [result],
-        },
-        auth: true,
-      });
-      if (!result.fault && !result.forfeit && resp.accepted > 0) {
-        sessionBatches += 1;
-        sessionPairs += Number(result.spsa_pairs || 1);
-        sessionNodes += Number(extraNodes || 0);
-        addLog(
-          `槽 #${slot.id + 1} 提交成功: batch #${result.task_idx} (+${result.wins} / =${result.draws} / -${result.losses}, ${result.duration_s}s)`,
-          "ok"
-        );
-      } else if (result.fault || result.forfeit) {
-        sessionFaults += 1;
-        addLog(`槽 #${slot.id + 1} 上报异常已安全隔离重排: ${result.fault || "time_forfeit"}`, "warn");
-      } else {
-        addLog(`槽 #${slot.id + 1} batch #${result.task_idx} 未计入 (dup=${resp.duplicates}, rej=${resp.rejected})`, "warn");
+      const replacement = await createSlotWorker(slotIndex);
+      if (!running) {
+        try { replacement.worker.terminate(); } catch {}
+        return;
       }
-    } catch (err) {
-      sessionFaults += 1;
-      addLog(`提交结果失败: ${err.message}`, "err");
-    } finally {
-      slot.busy = false;
-      slot.jobId = null;
-      slot.taskIdx = null;
-      slot.leaseEpoch = null;
+      const pos = slots.findIndex((s) => s.id === slotIndex);
+      if (pos >= 0) slots[pos] = replacement;
+      else slots.push(replacement);
+      addLog(`槽 #${slotIndex + 1} 已自动重建恢复`, "ok");
       updateSessionStatsUI();
-      refreshLeaderboard();
-      if (running) {
-        setTimeout(() => claimAndDispatch(), 50);
-      }
+    } catch (err) {
+      addLog(`槽 #${slotIndex + 1} 重建失败: ${err.message}`, "err");
     }
   }
 
@@ -742,6 +1076,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         id,
         worker: w,
         busy: false,
+        respawning: false,
         jobId: null,
         taskIdx: null,
         leaseEpoch: null,
@@ -773,10 +1108,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           updateSessionStatsUI();
         } else if (msg.type === "taskDone") {
           if (msg.avgNps > 0) slot.nps = msg.avgNps;
-          submitTaskResult(slot, msg.jobId, msg.result, msg.nodes);
+          enqueueTaskSubmit(slot, msg.jobId, msg.result, msg.nodes);
         } else if (msg.type === "taskFault") {
           addLog(`槽 #${slot.id + 1} 执行异常: ${msg.error}`, "err");
-          submitTaskResult(
+          enqueueTaskSubmit(
             slot,
             msg.jobId,
             {
@@ -802,8 +1137,33 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       };
       w.onerror = (err) => {
         const message = err && err.message ? err.message : "Worker crashed";
-        if (!initialized) reject(new Error(message));
-        else addLog(`槽 #${slot.id + 1} Worker 崩溃: ${message}`, "err");
+        if (!initialized) {
+          reject(new Error(message));
+          return;
+        }
+        addLog(`槽 #${slot.id + 1} Worker 崩溃: ${message}，正在上报故障并重建槽位`, "err");
+        const crashedJob = slot.jobId;
+        const crashedTask = slot.taskIdx;
+        const crashedEpoch = slot.leaseEpoch;
+        slot.busy = false;
+        slot.respawning = true;
+        slot.jobId = null;
+        slot.taskIdx = null;
+        slot.leaseEpoch = null;
+        try { w.terminate(); } catch {}
+        if (crashedJob && Number.isInteger(crashedTask) && Number.isInteger(crashedEpoch)) {
+          enqueueTaskSubmit(
+            null,
+            crashedJob,
+            {
+              task_idx: crashedTask,
+              lease_epoch: crashedEpoch,
+              fault: `browser_worker_crash: ${message}`,
+            },
+            0
+          );
+        }
+        respawnSlotWorker(slot.id);
       };
       w.postMessage({
         type: "init",
@@ -834,14 +1194,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   function releaseActiveTasksKeepalive() {
     const byJob = new Map();
     for (const s of slots) {
-      if (s.busy && s.jobId && s.taskIdx !== null) {
+      if (s.busy && s.jobId && Number.isInteger(s.taskIdx) && Number.isInteger(s.leaseEpoch)) {
         if (!byJob.has(s.jobId)) byJob.set(s.jobId, []);
-        byJob.get(s.jobId).push(s.taskIdx);
+        byJob.get(s.jobId).push([s.taskIdx, s.leaseEpoch]);
       }
     }
     const tok = getToken();
     if (!tok || byJob.size === 0) return;
-    for (const [jid, indices] of byJob.entries()) {
+    for (const [jid, items] of byJob.entries()) {
       try {
         fetch(`${getServerUrl()}/api/tasks/release`, {
           method: "POST",
@@ -852,7 +1212,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           body: JSON.stringify({
             worker_id: workerId,
             job_id: jid,
-            task_indices: indices,
+            task_indices: items,
           }),
           keepalive: true,
         });
@@ -868,15 +1228,29 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       return;
     }
     localStorage.setItem("momoku_contrib_name", getNickname());
-    localStorage.setItem("momoku_contrib_key", getToken());
     localStorage.setItem("momoku_contrib_server", getServerUrl());
+    saveStoredKeyForServer(getServerUrl(), getToken());
 
     $("btn-start").disabled = true;
-    setStatus("正在启动 WASM 引擎…", "busy");
+    setStatus("正在校验调度中心与 WASM 引擎…", "busy");
 
     try {
+      await verifyCoordinatorCapabilities({ force: true });
       await loadWasmBundle();
       await refreshLeaderboard();
+
+      // Restore any unconfirmed SPSA results saved before a reload/network blip.
+      const serverOrigin = normalizeServerOrigin(getServerUrl(), window.location.origin);
+      const savedPending = await idbLoadPendingSubmits(serverOrigin);
+      for (const item of savedPending) {
+        if (item && item.key && !pendingSubmits.has(item.key)) {
+          item.nextRetryAt = 0;
+          pendingSubmits.set(item.key, item);
+        }
+      }
+      if (pendingSubmits.size > 0) {
+        addLog(`恢复 ${pendingSubmits.size} 条待确认提交记录，将优先补交`, "warn");
+      }
 
       const count = getTargetSlots();
       addLog(`正在启动 ${count} 个并行 WASM 槽位（每槽含 +/- 双引擎）…`);
@@ -896,10 +1270,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       await requestWakeLock();
       addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
       await sendHeartbeat();
+      await flushPendingSubmits();
       await claimAndDispatch();
 
       hbTimer = setInterval(() => sendHeartbeat(), 25000);
-      pollTimer = setInterval(() => claimAndDispatch(), 5000);
+      pollTimer = setInterval(async () => {
+        await flushPendingSubmits();
+        await claimAndDispatch();
+      }, 5000);
     } catch (err) {
       addLog(`启动失败: ${err.message}`, "err");
       setStatus("启动失败", "err");
@@ -928,7 +1306,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("input-key").disabled = false;
     setStatus("已停止", "idle");
     updateSessionStatsUI();
-    addLog("已停止贡献，在途任务已归还队列");
+    addLog("已停止贡献，在途任务已按 epoch 归还队列");
   }
 
   function updateSessionStatsUI() {
@@ -936,7 +1314,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     const { totalNps } = getAggregateNps();
     const elapsedMin = sessionStartMs > 0 ? Math.max(0.01, (Date.now() - sessionStartMs) / 60000) : 0;
     $("stat-pairs").textContent = String(sessionPairs);
-    $("stat-batches").textContent = String(sessionBatches);
+    $("stat-batches").textContent =
+      pendingSubmits.size > 0 ? `${sessionBatches} (+${pendingSubmits.size}待传)` : String(sessionBatches);
     $("stat-nps").textContent = totalNps > 0 ? `${(totalNps / 1000).toFixed(1)} kN/s` : "—";
     $("stat-slots").textContent = `${busyCnt} / ${slots.length || getTargetSlots()}`;
     $("stat-nodes").textContent = sessionNodes >= 1e6 ? `${(sessionNodes / 1e6).toFixed(2)}M` : `${(sessionNodes / 1e3).toFixed(0)}k`;
@@ -999,13 +1378,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
     }
     const evalStr = pv.score != null ? (pv.score > 0 ? `+${pv.score}` : String(pv.score)) : "—";
-    $("preview-meta").textContent = `槽 #${pv.slotId + 1} · ${pv.gameLabel} · 第 ${pv.ply} 手 · 深度 ${pv.depth ?? "—"} · 评分 ${evalStr} · ${pv.nps ? `${(pv.nps / 1000).toFixed(1)} kN/s` : ""}`;
+    $("preview-meta").textContent = `槽 #${safeInt(pv.slotId) + 1} · ${pv.gameLabel} · 第 ${safeInt(pv.ply)} 手 · 深度 ${pv.depth ?? "—"} · 评分 ${evalStr} · ${pv.nps ? `${(safeInt(pv.nps) / 1000).toFixed(1)} kN/s` : ""}`;
   }
 
   function renderLeaderboard(data) {
     latestLeaderboard = data;
     const jobsBox = $("browser-jobs-list");
-    const jobs = data.browser_jobs || [];
+    const jobs = Array.isArray(data && data.browser_jobs) ? data.browser_jobs : [];
     const curCommit = wasmBundle ? wasmBundle.wasmCommit : wasmMeta ? String(wasmMeta.commit || "").toLowerCase() : "";
 
     if (jobs.length === 0) {
@@ -1013,27 +1392,30 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     } else {
       jobsBox.innerHTML = jobs
         .map((j) => {
-          const pct = j.total_pairs > 0 ? Math.min(100, (j.pairs_done / j.total_pairs) * 100) : 0;
+          const pairsDone = safeInt(j.pairs_done);
+          const totalPairs = safeInt(j.total_pairs);
+          const pct = totalPairs > 0 ? Math.max(0, Math.min(100, (pairsDone / totalPairs) * 100)) : 0;
+          const commitShort = esc(String(j.engine_commit || "").slice(0, 7));
           const commitMatch = !curCommit || String(j.engine_commit || "").toLowerCase() === curCommit;
           const commitTag = commitMatch
-            ? `<span class="tag tag-ok">${esc(String(j.engine_commit || "").slice(0, 7))}</span>`
-            : `<span class="tag tag-warn" title="当前页面 WASM 版本与任务提交不一致，需刷新或更新构建">${esc(String(j.engine_commit || "").slice(0, 7))} 版本不匹配</span>`;
+            ? `<span class="tag tag-ok">${commitShort}</span>`
+            : `<span class="tag tag-warn" title="当前页面 WASM 版本与任务提交不一致，需刷新或更新构建">${commitShort} 版本不匹配</span>`;
           return `<div class="job-item">
             <div class="job-top">
               <strong>${esc(j.name)}</strong>
               <span><span class="tag">${esc(j.rule)}</span> ${commitTag} <span class="tag">${esc(j.status)}</span></span>
             </div>
-            <div class="job-sub">${esc(j.budget_label)} · 进度 ${j.pairs_done} / ${j.total_pairs} 对 (${pct.toFixed(1)}%)</div>
+            <div class="job-sub">${esc(j.budget_label)} · 进度 ${pairsDone} / ${totalPairs} 对 (${pct.toFixed(1)}%)</div>
             <div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>
           </div>`;
         })
         .join("");
     }
 
-    $("cluster-summary").textContent = `全网在线 ${data.online_workers} 节点（浏览器 ${data.online_browser_workers} 人 / ${data.online_browser_slots} 槽）· 实时 ${data.pairs_per_min} 对/分`;
+    $("cluster-summary").textContent = `全网在线 ${safeInt(data && data.online_workers)} 节点（浏览器 ${safeInt(data && data.online_browser_workers)} 人 / ${safeInt(data && data.online_browser_slots)} 槽）· 实时 ${safeFixed(data && data.pairs_per_min, 2)} 对/分`;
 
     const tbody = $("lb-tbody");
-    const rows = data.leaderboard || [];
+    const rows = Array.isArray(data && data.leaderboard) ? data.leaderboard : [];
     if (rows.length === 0) {
       tbody.innerHTML = `<tr><td colspan="5" class="empty-hint">暂无算力贡献记录</td></tr>`;
     } else {
@@ -1042,13 +1424,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         .map((r, idx) => {
           const typeTag = r.is_browser ? `<span class="tag tag-web">Web</span>` : `<span class="tag">PC</span>`;
           const onlineDot = r.online ? `<span class="dot dot-on"></span>` : `<span class="dot"></span>`;
-          const hrs = (Number(r.compute_seconds || 0) / 3600).toFixed(2);
+          const hrs = (Math.max(0, Number(r.compute_seconds) || 0) / 3600).toFixed(2);
+          const busySlots = safeInt(r.busy_slots);
+          const onlineSlots = safeInt(r.online_slots);
           return `<tr>
             <td>${idx + 1}</td>
             <td>${onlineDot}<strong>${esc(r.name)}</strong> ${typeTag}</td>
-            <td>${r.pairs_done}</td>
-            <td>${hrs} h</td>
-            <td>${r.online ? `${r.busy_slots}/${r.online_slots} 槽` : "离线"}</td>
+            <td>${safeInt(r.pairs_done)}</td>
+            <td>${esc(hrs)} h</td>
+            <td>${r.online ? `${busySlots}/${onlineSlots} 槽` : "离线"}</td>
           </tr>`;
         })
         .join("");
@@ -1096,5 +1480,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { sha256HexPureJs, sha256Hex };
+  module.exports = {
+    sha256HexPureJs,
+    sha256Hex,
+    normalizeServerOrigin,
+    validateCoordinatorHealth,
+    validateClaimedSpsaJob,
+    buildEpochReleaseItems,
+    classifySubmitError,
+  };
 }

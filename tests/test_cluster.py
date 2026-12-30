@@ -9628,17 +9628,19 @@ const runCase = async (job, moves) => {
         """Verify browser-SPSA job validation, wasm_commit gating, server rejudge anti-tamper, /contribute/, CORS, and JS parity."""
         book = write_tiny_openings(self.tmp_path / "browser_spsa_book.json", 6)
 
-        # 1. allow_browser rejects non-deterministic modes (movetime, wall-clock) and external engines.
+        # 1. allow_browser rejects non-deterministic modes (movetime, wall-clock), external engines, and string booleans (P2-04).
         base_spsa = {
             "name": "browser-spsa-bad",
             "engine_ref": COMMIT_A,
             "no_nnue": True,
             "openings": str(book),
             "pairs_per_batch": 1,
-            "total_batches": 2,
+            "total_batches": 4,
             "params": [{"name": "NNUEValueScale", "initial": 100, "min": 60, "max": 140, "step": 8}],
             "allow_browser": True,
         }
+        with self.assertRaises(ValueError):
+            self.store.create_spsa_job({**base_spsa, "mode": "nodes", "nodes": 2000, "allow_browser": "false"})
         with self.assertRaises(ValueError):
             self.store.create_spsa_job({**base_spsa, "mode": "movetime", "movetime": 100})
         with self.assertRaises(ValueError):
@@ -9695,8 +9697,9 @@ const runCase = async (job, moves) => {
         self.assertTrue(browser_spsa["allow_browser"])
         browser_jid = browser_spsa["job_id"]
 
-        # 3. Register two browser volunteers under one shared community key.
-        ckey = self.store.create_contributor_key("qq-group", "community")
+        # 3. Register two browser volunteers under one shared browser_spsa-scoped community key (P2-03).
+        ckey = self.store.create_contributor_key("qq-group", "community", scope="browser_spsa")
+        self.assertEqual(ckey["scope"], "browser_spsa")
         browser_caps = [
             "browser_spsa",
             "async_spsa",
@@ -9713,12 +9716,13 @@ const runCase = async (job, moves) => {
                 "arch": "WASM",
                 "isa": "single-relaxed-simd128",
                 "slots": 2,
-                "max_threads": 1,
+                "max_threads": 2,
                 "capabilities": browser_caps,
                 "wasm_commit": COMMIT_B,
             },
             auth_contributor="qq-group",
             auth_trust_level="community",
+            auth_key_scope="browser_spsa",
         )
         self.store.upsert_worker_heartbeat(
             {
@@ -9727,43 +9731,85 @@ const runCase = async (job, moves) => {
                 "platform": "Browser",
                 "arch": "WASM",
                 "isa": "single-simd128",
-                "slots": 1,
-                "max_threads": 1,
+                "slots": 2,
+                "max_threads": 2,
                 "capabilities": browser_caps,
                 "wasm_commit": COMMIT_A,
             },
             auth_contributor="qq-group",
             auth_trust_level="community",
+            auth_key_scope="browser_spsa",
         )
+
+        # P2-03: browser_spsa-scoped key prevents even a forged native worker (omitting browser platform/caps)
+        # from claiming SPRT or native-only SPSA!
+        cl_forged_native = self.store.claim_tasks(
+            "w-forged-native",
+            max_tasks=2,
+            max_threads=2,
+            worker_platform="Linux/x86_64",
+            has_nnue=False,
+            worker_capabilities=mc.WORKER_CAPABILITIES,
+            auth_contributor="qq-group",
+            auth_trust_level="community",
+            auth_key_scope="browser_spsa",
+        )
+        self.assertEqual(cl_forged_native["tasks"], [])
 
         # Mismatched wasm_commit cannot claim ANY job.
         cl_bad_commit = self.store.claim_tasks(
             "web-aaaa1111",
             max_tasks=2,
-            max_threads=1,
+            max_threads=2,
             worker_platform="Browser/WASM",
             has_nnue=False,
             worker_capabilities=browser_caps,
             wasm_commit=COMMIT_B,
             auth_contributor="qq-group",
             auth_trust_level="community",
+            auth_key_scope="browser_spsa",
         )
         self.assertEqual(cl_bad_commit["tasks"], [])
 
-        # Matching wasm_commit skips SPRT & higher-priority native-only SPSA and claims ONLY browser_spsa.
-        # Even if client omits worker_platform/capabilities on claim, registered browser identity still enforces gating.
+        # P3-03: Truly omit BOTH worker_platform AND worker_capabilities on claim; registered browser identity
+        # still enforces gating, AND P3-01: max_threads=2 / slots=2 claims 2 batches in one shot!
         cl_ok = self.store.claim_tasks(
             "web-bbbb2222",
-            max_tasks=1,
-            max_threads=1,
+            max_tasks=2,
+            max_threads=2,
+            worker_slots=2,
             has_nnue=False,
-            worker_capabilities=browser_caps,
+            worker_capabilities=None,
             auth_contributor="qq-group",
             auth_trust_level="community",
+            auth_key_scope="browser_spsa",
+        )
+        # Since worker_capabilities=None omitted required caps (async_spsa/nodestime/win_adjudication),
+        # no job is claimed (specifically neither SPRT nor native SPSA!).
+        self.assertIsNone(cl_ok["job"])
+        self.assertEqual(cl_ok["tasks"], [])
+        cl_ok = self.store.claim_tasks(
+            "web-bbbb2222",
+            max_tasks=2,
+            max_threads=2,
+            worker_slots=2,
+            has_nnue=False,
+            worker_capabilities=["async_spsa", "nodestime", "draw_grace", "win_adjudication", "pause_resume"],
+            auth_contributor="qq-group",
+            auth_trust_level="community",
+            auth_key_scope="browser_spsa",
         )
         self.assertIsNotNone(cl_ok["job"])
         self.assertEqual(cl_ok["job"]["job_id"], browser_jid)
-        self.assertEqual(len(cl_ok["tasks"]), 1)
+        self.assertEqual(len(cl_ok["tasks"]), 2)
+        # Release the 2nd task with explicit [task_idx, lease_epoch] to test epoch-fenced release too.
+        rel_cnt = self.store.release_tasks(
+            "web-bbbb2222",
+            job_id=browser_jid,
+            task_indices=[[cl_ok["tasks"][1]["task_idx"], cl_ok["tasks"][1]["lease_epoch"]]],
+            auth_contributor="qq-group",
+        )
+        self.assertEqual(rel_cnt, 1)
         task = cl_ok["tasks"][0]
         op = task["spsa_openings"][0]
         op_moves = list(op["moves"])
@@ -9872,6 +9918,15 @@ const runCase = async (job, moves) => {
                 auth_trust_level="community",
             )
 
+        # 4d-2. P1-01 SQLite downgrade guard: raw UPDATE writing unverified non-fault result to browser-claimed
+        # task MUST be aborted by trg_tasks_require_browser_spsa_verified!
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.conn.execute(
+                "UPDATE tasks SET state='done', result_json=? WHERE job_id=? AND task_idx=?",
+                (json.dumps({"task_idx": task["task_idx"], "wins": 2, "draws": 0, "losses": 0}), browser_jid, task["task_idx"]),
+            )
+        self.store.conn.rollback()
+
         # 4e. Valid rejudged browser SPSA submission is accepted & spsa_games stripped from DB storage.
         sub_ok = self.store.submit_results(
             "web-bbbb2222",
@@ -9879,6 +9934,7 @@ const runCase = async (job, moves) => {
             [{**base_res, "spsa_games": [{"opening_id": op["id"], "game_plus_black": g_pb, "game_plus_white": g_pw}]}],
             auth_contributor="qq-group",
             auth_trust_level="community",
+            auth_key_scope="browser_spsa",
         )
         self.assertEqual(sub_ok["accepted"], 1)
         stored_row = self.store.conn.execute(
@@ -9889,7 +9945,8 @@ const runCase = async (job, moves) => {
         self.assertTrue(stored_json["spsa_games_verified"])
         self.assertNotIn("spsa_games", stored_json)
 
-        # 5. Native worker can claim the remaining batch of the same allow_browser SPSA job seamlessly.
+        # 5. Native worker can claim & submit the remaining batch; P3-02: native result with spsa_games=None
+        # must NOT be falsely stamped spsa_games_verified=True!
         self.store.upsert_worker_heartbeat(
             {"worker_id": "w-native-1", "name": "NativePC", "platform": "Linux", "arch": "x86_64", "slots": 4, "max_threads": 4, "capabilities": list(mc.WORKER_CAPABILITIES)}
         )
@@ -9903,6 +9960,29 @@ const runCase = async (job, moves) => {
             worker_capabilities=mc.WORKER_CAPABILITIES,
         )
         self.assertEqual(len(cl_nat["tasks"]), 1)
+        ntask = cl_nat["tasks"][0]
+        nat_sub = self.store.submit_results(
+            "w-native-1",
+            browser_jid,
+            [{
+                **base_res,
+                "task_idx": ntask["task_idx"],
+                "lease_epoch": ntask["lease_epoch"],
+                "pair_idx": ntask["pair_idx"],
+                "opening_id": ntask["opening_id"],
+                "worker_platform": "Linux/x86_64",
+                "spsa_games": None,
+            }],
+        )
+        self.assertEqual(nat_sub["accepted"], 1)
+        nat_stored = json.loads(
+            self.store.conn.execute(
+                "SELECT result_json FROM tasks WHERE job_id=? AND task_idx=?",
+                (browser_jid, ntask["task_idx"]),
+            ).fetchone()["result_json"]
+        )
+        self.assertNotIn("spsa_games", nat_stored)
+        self.assertNotIn("spsa_games_verified", nat_stored)
 
         # 6. /api/leaderboard separates QQ-group browser nicknames and lists only allow_browser jobs without leaking worker_ids.
         lb = self.store.get_leaderboard()
@@ -9914,7 +9994,7 @@ const runCase = async (job, moves) => {
         self.assertTrue(lb_names["BobWeb"]["is_browser"])
         self.assertNotIn("worker_id", lb_names["BobWeb"])
         self.assertEqual(lb["online_browser_workers"], 2)
-        self.assertEqual(lb["online_browser_slots"], 3)
+        self.assertEqual(lb["online_browser_slots"], 4)
         self.assertNotIn(sprt_jid, [j["job_id"] for j in lb["browser_jobs"]])
         self.assertNotIn(native_spsa_jid, [j["job_id"] for j in lb["browser_jobs"]])
 
@@ -9992,18 +10072,38 @@ const runCase = async (job, moves) => {
                 urlrequest.urlopen(req_bad_opt, timeout=5)
             self.assertEqual(bad_opt_exc.exception.code, 403)
 
-            # Authenticated community key can access /api/tasks/claim with CORS header echoed.
-            req_cors_lb = urlrequest.Request(
-                c_url + "/api/leaderboard",
-                headers={"Origin": "https://momoku.pages.dev"},
+            # P3-03: Real authenticated CORS POST /api/tasks/claim using browser_spsa community key!
+            claim_body = json.dumps({
+                "worker_id": "web-bbbb2222",
+                "max_tasks": 1,
+                "max_threads": 2,
+                "slots": 2,
+                "worker_platform": "Browser/WASM",
+                "has_nnue": False,
+                "capabilities": browser_caps,
+                "wasm_commit": COMMIT_A,
+            }).encode("utf-8")
+            req_cors_claim = urlrequest.Request(
+                c_url + "/api/tasks/claim",
+                data=claim_body,
+                method="POST",
+                headers={
+                    "Origin": "https://momoku.pages.dev",
+                    "Authorization": f"Bearer {ckey['token']}",
+                    "Content-Type": "application/json",
+                },
             )
-            with urlrequest.urlopen(req_cors_lb, timeout=5) as r_clb:
-                self.assertEqual(r_clb.headers.get("Access-Control-Allow-Origin"), "https://momoku.pages.dev")
+            with urlrequest.urlopen(req_cors_claim, timeout=5) as r_cclaim:
+                self.assertEqual(r_cclaim.status, 200)
+                self.assertEqual(r_cclaim.headers.get("Access-Control-Allow-Origin"), "https://momoku.pages.dev")
+                cclaim_data = json.loads(r_cclaim.read().decode("utf-8"))
+                self.assertEqual(cclaim_data["job"]["job_id"], browser_jid)
+                self.assertEqual(len(cclaim_data["tasks"]), 1)
         finally:
             srv_c.shutdown()
             srv_c.server_close()
 
-        # 8. Node.js syntax & parity checks for web/contribute.js and web/spsa_worker.js (when node is installed).
+        # 8. Node.js syntax, parity, mock-WASM worker config error/hash/NNUE checks, and client helpers.
         node_bin = shutil.which("node")
         if node_bin:
             web_dir = REPO_ROOT / "web"
@@ -10011,50 +10111,133 @@ const runCase = async (job, moves) => {
                 chk = subprocess.run([node_bin, "--check", str(web_dir / js_name)], capture_output=True, text=True)
                 self.assertEqual(chk.returncode, 0, f"node --check failed on {js_name}: {chk.stderr}")
 
-            # Verify pure-JS SHA-256 against Python hashlib + adjudication/rule parity against momoku_tune.py
             test_payloads = [b"", b"abc", b"a" * 55, b"a" * 56, b"a" * 63, b"a" * 64, bytes(range(256)) * 400]
             expected_hashes = [hashlib.sha256(p).hexdigest() for p in test_payloads]
             js_probe = r"""
 const path = require("path");
-const { sha256HexPureJs } = require(path.resolve(process.argv[1], "contribute.js"));
+const c = require(path.resolve(process.argv[1], "contribute.js"));
 const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
 
-const payloads = [
-  Buffer.from(""),
-  Buffer.from("abc"),
-  Buffer.alloc(55, 97),
-  Buffer.alloc(56, 97),
-  Buffer.alloc(63, 97),
-  Buffer.alloc(64, 97),
-  Buffer.concat(Array.from({ length: 400 }, () => Buffer.from(Array.from({ length: 256 }, (_, i) => i)))),
-];
-const hashes = payloads.map(b => sha256HexPureJs(new Uint8Array(b)));
+(async () => {
+  const payloads = [
+    Buffer.from(""),
+    Buffer.from("abc"),
+    Buffer.alloc(55, 97),
+    Buffer.alloc(56, 97),
+    Buffer.alloc(63, 97),
+    Buffer.alloc(64, 97),
+    Buffer.concat(Array.from({ length: 400 }, () => Buffer.from(Array.from({ length: 256 }, (_, i) => i)))),
+  ];
+  const hashes = payloads.map(b => c.sha256HexPureJs(new Uint8Array(b)));
 
-const info = w.parseSearchInfo([
-  "info depth 8 seldepth 12 score cp 42 nodes 12345 pv 7,7 7,8",
-  "info depth 9 seldepth 14 score mate 3 lowerbound nodes 20000 pv 7,7 7,8 8,8",
-  "info nodes 20500",
-  "bestmove 7,7",
-]);
+  const info = w.parseSearchInfo([
+    "info depth 8 seldepth 12 score cp 42 nodes 12345 pv 7,7 7,8",
+    "info depth 9 seldepth 14 score mate 3 lowerbound nodes 20000 pv 7,7 7,8 8,8",
+    "info nodes 20500",
+    "bestmove 7,7",
+  ]);
 
-const bOverline = new Int8Array(225).fill(-1);
-for (const x of [4, 5, 6, 8, 9]) bOverline[x * 15 + 7] = 0; // placing 7,7 makes 6-in-a-row
-const renjuOverline = w.isRenjuForbidden(bOverline, 7, 7);
+  const bOverline = new Int8Array(225).fill(-1);
+  for (const x of [4, 5, 6, 8, 9]) bOverline[x * 15 + 7] = 0;
+  const renjuOverline = w.isRenjuForbidden(bOverline, 7, 7);
 
-const bExact5 = new Int8Array(225).fill(-1);
-for (const x of [5, 6, 8, 9]) bExact5[x * 15 + 7] = 0;
-const renjuExact5 = w.isRenjuForbidden(bExact5, 7, 7);
+  const bExact5 = new Int8Array(225).fill(-1);
+  for (const x of [5, 6, 8, 9]) bExact5[x * 15 + 7] = 0;
+  const renjuExact5 = w.isRenjuForbidden(bExact5, 7, 7);
 
-const drawAdj = { min_ply: 60, consec_plies: 2, max_cp: 20, max_ply: 100, grace_cp: 250, grace_max_ply: 140 };
-const d1 = w.stepDrawAdjudication(100, 300, null, 0, drawAdj, 0);
-const d2 = w.stepDrawAdjudication(140, 300, null, 0, drawAdj, 1);
-const winAdj = { min_ply: 40, consec_plies: 2, min_cp: 500, mate_consec_plies: 2 };
-const w1 = w.stepWinAdjudication(40, "black", 600, null, null, 0, 0, winAdj);
-const w2 = w.stepWinAdjudication(41, "white", -650, "u", w1.winSide, w1.winScoreRun, w1.winMateRun, winAdj);
-const tcNoInc = w.parseTc("15");
-const tcWithInc = w.parseTc("10+0.1");
+  const drawAdj = { min_ply: 60, consec_plies: 2, max_cp: 20, max_ply: 100, grace_cp: 250, grace_max_ply: 140 };
+  const d1 = w.stepDrawAdjudication(100, 300, null, 0, drawAdj, 0);
+  const d2 = w.stepDrawAdjudication(140, 300, null, 0, drawAdj, 1);
+  const winAdj = { min_ply: 40, consec_plies: 2, min_cp: 500, mate_consec_plies: 2 };
+  const w1 = w.stepWinAdjudication(40, "black", 600, null, null, 0, 0, winAdj);
+  const w2 = w.stepWinAdjudication(41, "white", -650, "u", w1.winSide, w1.winScoreRun, w1.winMateRun, winAdj);
+  const tcNoInc = w.parseTc("15");
+  const tcSpaced = w.parseTc(" 10 + 0.1 ");
 
-console.log(JSON.stringify({ hashes, info, renjuOverline, renjuExact5, d1, d2, w2, tcNoInc, tcWithInc }));
+  // P1-01/P2-05/P1-03 contribute.js pure safety helper checks
+  const healthOld = c.validateCoordinatorHealth({ ok: true, capabilities: ["async_spsa"] });
+  const healthNew = c.validateCoordinatorHealth({ ok: true, capabilities: ["async_spsa", "browser_spsa"] });
+  const badJobMovetime = c.validateClaimedSpsaJob({ kind: "spsa", job_id: "j1", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "movetime", movetime: 150, threads: 1 } }, "a".repeat(40));
+  const okJobNodes = c.validateClaimedSpsaJob({ kind: "spsa", job_id: "j2", config: { allow_browser: true, engine_kind: "git", engine_commit: "a".repeat(40), mode: "nodes", nodes: 5000, threads: 1 } }, "a".repeat(40));
+  const relItems = c.buildEpochReleaseItems([{ task_idx: 3, lease_epoch: 2 }, { taskIdx: 5, leaseEpoch: 4 }]);
+  const errKinds = [c.classifySubmitError(undefined), c.classifySubmitError(502), c.classifySubmitError(400), c.classifySubmitError(401)];
+
+  // P1-02 + P2-01 mock-WASM runtime tests: UCI setoption error, NNUE mismatch, Hash=128 (no clamp), movetime refusal
+  const makeMockModule = ({ failOpt, failNnueRule, nnueMode = 0, hashCap = 512, seenCmds = [] }) => {
+    let curHash = 16;
+    return async (onLine) => ({
+      FS: { writeFile() {}, unlink() {} },
+      ccall(fn, _ret, _types, args) {
+        if (fn === "momoku_init") return;
+        if (fn === "momoku_isa") return "WASM_SIMD";
+        if (fn === "momoku_hash_mb") return curHash;
+        if (fn === "momoku_command") {
+          const cmd = args[0];
+          seenCmds.push(cmd);
+          if (cmd === "uci") { onLine("info string nnue_isa WASM_SIMD"); onLine("uciok"); return; }
+          if (cmd === "isready") { onLine("readyok"); return; }
+          if (cmd.startsWith("setoption name Hash value ")) {
+            curHash = Math.min(hashCap, Number(cmd.split(" ").pop()));
+            return;
+          }
+          if (failOpt && cmd === `setoption name ${failOpt} value 0`) {
+            onLine(`info string ${failOpt} must be in [1, 20]`);
+            return;
+          }
+          if (failNnueRule && cmd.startsWith("setoption name NNUEFile value /")) {
+            onLine("info string Mix9SVQ weights do not support rule renju");
+            return;
+          }
+          if (cmd === "eval") {
+            onLine(`info eval cp 0 wdl 0 1000 0 nnue ${nnueMode}`);
+            return;
+          }
+        }
+      },
+    });
+  };
+
+  const commit = "a".repeat(40);
+  // 1) setoption out-of-range error aborts & invalidates engines
+  const rtOpt = w.createSpsaWorkerRuntime({ postMessage() {}, createModule: makeMockModule({ failOpt: "LMPBase", nnueMode: 0 }) });
+  await rtOpt.initRuntime({ slotId: 0, variant: "single-simd128", wasmSha256: "c".repeat(64), wasmCommit: commit });
+  let optErr = null;
+  try {
+    await rtOpt.runSpsaTask({
+      job: { job_id: "j-opt", kind: "spsa", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 16, use_nnue: false, rule: "freestyle" } },
+      task: { task_idx: 0, lease_epoch: 1, pair_idx: 0, opening_id: "op0", spsa_openings: [{ id: "op0", moves: ["7,7"] }], spsa_payload: { plus_opts: { LMPBase: 0 }, minus_opts: { LMPBase: 2 } } },
+      weights: {},
+    });
+  } catch (e) { optErr = e.message; }
+  const optInvalidated = !rtOpt.getStateForTest().hasEngines;
+
+  // 2) NNUE rule-mismatch diagnostic aborts
+  const rtNnue = w.createSpsaWorkerRuntime({ postMessage() {}, createModule: makeMockModule({ failNnueRule: true, nnueMode: 0 }) });
+  await rtNnue.initRuntime({ slotId: 0, variant: "single-simd128", wasmSha256: "c".repeat(64), wasmCommit: commit });
+  let nnueErr = null;
+  try {
+    await rtNnue.ensureConfigured({ job_id: "j-nnue", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 16, use_nnue: true, nnue_sha256: "d".repeat(64), rule: "renju" } }, { single: new Uint8Array(8) });
+  } catch (e) { nnueErr = e.message; }
+
+  // 3) Hash=128 is requested directly (no silent clamp to 64) and mismatch is rejected
+  const cmds128 = [];
+  const rtHashOk = w.createSpsaWorkerRuntime({ postMessage() {}, createModule: makeMockModule({ nnueMode: 0, hashCap: 512, seenCmds: cmds128 }) });
+  await rtHashOk.initRuntime({ slotId: 0, variant: "single-simd128", wasmSha256: "c".repeat(64), wasmCommit: commit });
+  await rtHashOk.ensureConfigured({ job_id: "j-h128", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 128, use_nnue: false, rule: "freestyle" } }, {});
+
+  const rtHashFail = w.createSpsaWorkerRuntime({ postMessage() {}, createModule: makeMockModule({ nnueMode: 0, hashCap: 64 }) });
+  await rtHashFail.initRuntime({ slotId: 0, variant: "single-simd128", wasmSha256: "c".repeat(64), wasmCommit: commit });
+  let hashErr = null;
+  try {
+    await rtHashFail.ensureConfigured({ job_id: "j-hfail", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 128, use_nnue: false, rule: "freestyle" } }, {});
+  } catch (e) { hashErr = e.message; }
+
+  console.log(JSON.stringify({
+    hashes, info, renjuOverline, renjuExact5, d1, d2, w2, tcNoInc, tcSpaced,
+    healthOld, healthNew, badJobMovetime, okJobNodes, relItems, errKinds,
+    optErr, optInvalidated, nnueErr, sentHash128: cmds128.includes("setoption name Hash value 128"), hashErr,
+  }));
+})().catch((e) => { console.error(e); process.exit(1); });
 """
             res_node = subprocess.run([node_bin, "-e", js_probe, str(web_dir)], capture_output=True, text=True)
             self.assertEqual(res_node.returncode, 0, f"node parity script failed: {res_node.stderr}")
@@ -10070,7 +10253,18 @@ console.log(JSON.stringify({ hashes, info, renjuOverline, renjuExact5, d1, d2, w
             self.assertEqual(parsed["w2"]["endReason"], "win_adjudicated_score")
             self.assertEqual(parsed["w2"]["winSide"], "black")
             self.assertEqual(parsed["tcNoInc"], {"baseMs": 15000, "incMs": 0})
-            self.assertEqual(parsed["tcWithInc"], {"baseMs": 10000, "incMs": 100})
+            self.assertEqual(parsed["tcSpaced"], {"baseMs": 10000, "incMs": 100})
+            self.assertFalse(parsed["healthOld"]["ok"])
+            self.assertTrue(parsed["healthNew"]["ok"])
+            self.assertFalse(parsed["badJobMovetime"]["ok"])
+            self.assertTrue(parsed["okJobNodes"]["ok"])
+            self.assertEqual(parsed["relItems"], [[3, 2], [5, 4]])
+            self.assertEqual(parsed["errKinds"], ["retryable", "retryable", "permanent_reject", "auth_error"])
+            self.assertIn("LMPBase must be in [1, 20]", parsed["optErr"] or "")
+            self.assertTrue(parsed["optInvalidated"])
+            self.assertIn("do not support rule", parsed["nnueErr"] or "")
+            self.assertTrue(parsed["sentHash128"])
+            self.assertIn("Hash allocation mismatch", parsed["hashErr"] or "")
         self.assertTrue(ckey["token"])
 
 
