@@ -307,6 +307,7 @@ class Worker {
 	CounterMoveHistory counterMoveHistory;
 	ContinuationHistory cont1History;
 	ContinuationHistory cont2History;
+	std::array<int, MAX_MOVE> rootReplyPeak{};
 	Database::DBClient dbClient;
 	Database::SearchConfig dbConfig;
 };
@@ -365,6 +366,8 @@ bool can_tt_cutoff(bool pvNode, SearchDepth ttDepth, SearchDepth depth, Value tt
 SearchDepth compute_history_bonus_depth(SearchDepth depth, Value bestValue, Value beta, int highFailMargin = 100);
 
 int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT);
+
+int apply_root_reply_tt_bonus(int bonus, int& peak);
 
 Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
 							 Square probedTtMove, const std::vector<RootMove>& rootMoves);

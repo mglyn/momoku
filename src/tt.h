@@ -42,7 +42,7 @@ struct TTData {
 
 struct TTWriter {
   public:
-	void write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+	bool write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
 			   uint8_t generation);
 
   private:

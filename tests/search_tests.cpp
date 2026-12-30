@@ -2361,6 +2361,47 @@ void test_tt_threat_history_contracts() {
 	check(compute_history_bonus_depth(3, 201, 100) == 5, "depth-3 bestValue > beta+100 must add +2 half-plies");
 	check(compute_history_bonus_depth(10, VALUE_MATE - 6, VALUE_INFINITE) == 10,
 		  "PV node with beta == VALUE_INFINITE must not get bonus depth");
+
+	// Root-child quiet TT reply bonus cap: award only increases above previous peak,
+	// leave negative penalties untouched, and allow full credit again once peak resets.
+	int peak = 0;
+	check(apply_root_reply_tt_bonus(120, peak) == 120 && peak == 120,
+		  "first quiet root-child TT bonus must award full credit");
+	check(apply_root_reply_tt_bonus(120, peak) == 0 && peak == 120,
+		  "repeated equal root-child TT bonus must award zero extra credit");
+	check(apply_root_reply_tt_bonus(80, peak) == 0 && peak == 120,
+		  "shallower root-child TT bonus below peak must award zero extra credit");
+	check(apply_root_reply_tt_bonus(200, peak) == 80 && peak == 200,
+		  "deeper root-child TT bonus must award only the delta above peak");
+	check(apply_root_reply_tt_bonus(-90, peak) == -90 && peak == 200,
+		  "negative penalty must pass through without altering positive peak");
+
+	// TTWriter::write must report false when rejected by a substantially deeper non-exact entry
+	// and true when an entry is actually replaced (fresh, near-depth, or exact).
+	TranspositionTable tt;
+	tt.resize(1024 * 1024);
+	const Key testKey = 0x123456789ABCDEF0ULL;
+	{
+		auto [hit, data, writer] = tt.probe(testKey);
+		(void)hit;
+		(void)data;
+		check(writer.write(testKey, 50, false, BOUND_LOWER, 10.0f, Square(7, 7), 40, tt.generation()),
+			  "fresh TT write must return true");
+	}
+	{
+		auto [hit, data, writer] = tt.probe(testKey);
+		(void)hit;
+		(void)data;
+		check(!writer.write(testKey, 60, false, BOUND_LOWER, 7.5f, Square(7, 8), 40, tt.generation()),
+			  "shallow non-exact TT write (depth + 2 < prev) must return false");
+	}
+	{
+		auto [hit, data, writer] = tt.probe(testKey);
+		(void)hit;
+		(void)data;
+		check(writer.write(testKey, 65, true, BOUND_EXACT, 7.5f, Square(7, 8), 40, tt.generation()),
+			  "exact TT write must overwrite and return true");
+	}
 }
 
 void test_tt_cutoff_contracts() {

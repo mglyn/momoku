@@ -155,7 +155,7 @@ struct TTEntry {
 	}
 
   public:
-	void save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+	bool save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
 			  uint8_t generation);
 };
 
@@ -169,7 +169,7 @@ struct TTBucket {
 
 static_assert(sizeof(TTBucket) == 64, "TT bucket must occupy one cache line");
 
-void TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+bool TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
 				   uint8_t generation) {
 
 	const TTEntrySnapshot previous = load();
@@ -186,7 +186,7 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth
 			updated.key32 = newKey ^ updated.payload.words[0] ^ updated.payload.words[1];
 			store(updated);
 		}
-		return;
+		return false;
 	}
 
 	if (move == Square::NONE && sameKey)
@@ -207,13 +207,14 @@ void TTEntry::save(Key key, Value value, bool pv, Bound bound, SearchDepth depth
 	replacement.key32 = newKey ^ replacement.payload.words[0] ^ replacement.payload.words[1];
 
 	store(replacement);
+	return true;
 }
 
 TTWriter::TTWriter(TTEntry* entry) : entry(entry) {}
 
-void TTWriter::write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
+bool TTWriter::write(Key key, Value value, bool pv, Bound bound, SearchDepth depth, Square move, Value eval,
 					 uint8_t generation) {
-	entry->save(key, value, pv, bound, depth, move, eval, generation);
+	return entry->save(key, value, pv, bound, depth, move, eval, generation);
 }
 
 void TranspositionTable::resize(size_t bytes) {

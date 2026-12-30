@@ -283,6 +283,14 @@ int select_tt_cutoff_history_bucket(bool isThreat, FType ttFT) {
 	return -1;
 }
 
+int apply_root_reply_tt_bonus(int bonus, int& peak) {
+	if (bonus <= 0)
+		return bonus;
+	const int delta = std::max(0, bonus - peak);
+	peak += delta;
+	return delta;
+}
+
 Square select_search_tt_move(bool rootNode, Depth completedDepth, size_t pvIdx, size_t pvLast, bool ttHit,
 							 Square probedTtMove, const std::vector<RootMove>& rootMoves) {
 	if (!rootNode)
@@ -816,6 +824,7 @@ Depth Worker::pick_next_depth(int lastDepth) {
 // repeatedly with increasing depth until the allocated thinking time has been
 // consumed, the user stops the search, or the maximum search depth is reached.
 void Worker::iterative_deepening() {
+	rootReplyPeak.fill(0);
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
@@ -1084,6 +1093,7 @@ void Worker::iterative_deepening() {
 void Worker::clear() {
 	localNodeAllowance = 0;
 	nodeBatchSize = 1;
+	rootReplyPeak.fill(0);
 	for (auto& i : mainHistory) {
 		for (auto& j : i) {
 			for (auto& k : j) {
@@ -1286,12 +1296,20 @@ int Worker::search(NType NT, Position& pos, Stack* ss, Value alpha, Value beta, 
 			const int histBucket = select_tt_cutoff_history_bucket(pos.isThreatType(us, ttFT), ttFT);
 			if (histBucket >= 0) {
 				const int bonus = statBonus(depth, params);
-				const int ttDelta = ttData.value >= beta ? bonus : -bonus;
-				mainHistory[us][ttData.move][histBucket] << ttDelta;
-				if (st.move != Square::NONE)
-					cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
-				if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
-					cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+				int ttDelta = ttData.value >= beta ? bonus : -bonus;
+				if (histBucket == HIST_QUIET && ttDelta > 0 && ss->ply == 1 && excludedMove == Square::NONE &&
+					st.move != Square::NONE) {
+					const int rootIdx = st.move.moveIndex();
+					if (rootIdx >= 0 && rootIdx < MAX_MOVE)
+						ttDelta = apply_root_reply_tt_bonus(ttDelta, rootReplyPeak[rootIdx]);
+				}
+				if (ttDelta != 0) {
+					mainHistory[us][ttData.move][histBucket] << ttDelta;
+					if (st.move != Square::NONE)
+						cont1History[us][st.move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+					if (pos.cntMove() >= 2 && pos.prevst().move != Square::NONE)
+						cont2History[us][pos.prevst().move.moveIndex()][ttData.move.moveIndex()] << ttDelta;
+				}
 			}
 		}
 
@@ -1819,8 +1837,13 @@ moves_loop:
 	// pollute TTEntry.eval (which qsearch may later trust for stand-pat on opTH4).
 	if (excludedMove == Square::NONE && !(rootNode && thisThread->pvIdx) && !skipTtForBlock) {
 		const Value ttEval = opT ? (ttHit ? ttData.eval : VALUE_NONE) : ss->staticEval;
-		ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove, ttEval,
-					   tt.generation());
+		const bool stored = ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv, bound, depth, bestMove,
+										   ttEval, tt.generation());
+		if (stored && ss->ply == 1 && st.move != Square::NONE) {
+			const int rootIdx = st.move.moveIndex();
+			if (rootIdx >= 0 && rootIdx < MAX_MOVE)
+				rootReplyPeak[rootIdx] = 0;
+		}
 	}
 
 	assert(bestValue > -VALUE_INFINITE && bestValue < VALUE_INFINITE);
