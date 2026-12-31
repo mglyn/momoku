@@ -609,6 +609,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const v = getTargetSlots();
       $("slots-val").textContent = `${v} 槽 (当前设备 ${hwCores} 线程)`;
       localStorage.setItem("momoku_contrib_slots", String(v));
+      updateSessionStatsUI();
     };
 
     if (!window.isSecureContext) {
@@ -1317,6 +1318,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       $("input-slots").disabled = true;
       $("input-server").disabled = true;
       $("input-key").disabled = true;
+      updateSessionStatsUI();
 
       await requestWakeLock();
       addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
@@ -1502,11 +1504,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   document.addEventListener("DOMContentLoaded", () => {
     initConfigFromHashAndStorage();
+    updateSessionStatsUI();
     renderPreviewBoard(null);
     $("btn-start").onclick = () => startContributing();
     $("btn-stop").onclick = () => stopContributing();
     $("btn-refresh-lb").onclick = () => refreshLeaderboard();
 
+    window.addEventListener("beforeunload", (ev) => {
+      if (!running) return;
+      ev.preventDefault();
+      ev.returnValue = "";
+    });
     window.addEventListener("pagehide", () => {
       if (running) releaseActiveTasksKeepalive();
     });
