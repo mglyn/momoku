@@ -602,6 +602,10 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
     taskIdx,
     pairIdx,
     gameLabel,
+    gameIndex = 1,
+    totalGames = 2,
+    batchNodesBefore = 0,
+    batchStartMs = null,
   }) {
     const mode = String(cfg.mode || "");
     const nodestime = Number(cfg.nodestime || 0);
@@ -746,6 +750,11 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
         taskIdx,
         pairIdx,
         gameLabel,
+        gameIndex,
+        totalGames,
+        gameNodes: totalNodes,
+        batchNodes: batchNodesBefore + totalNodes,
+        batchElapsedS: batchStartMs != null ? Number(((nowMs() - batchStartMs) / 1000.0).toFixed(1)) : null,
         moves: moves.slice(),
         side,
         ply: moves.length,
@@ -846,6 +855,7 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
     applySideOptions(engMinus, task.spsa_payload.minus_opts);
 
     const openings = task.spsa_openings || [];
+    const totalGames = Math.max(2, openings.length * 2);
     const basePairIdx = Number(task.pair_idx || 0);
     let wins = 0;
     let draws = 0;
@@ -877,6 +887,10 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
         taskIdx: task.task_idx,
         pairIdx,
         gameLabel: `Pair #${pairIdx} (+Black vs -White)`,
+        gameIndex: i * 2 + 1,
+        totalGames,
+        batchNodesBefore: batchNodes,
+        batchStartMs: t0,
       });
       if (r1.cancelled) {
         postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx, leaseEpoch: task.lease_epoch });
@@ -900,6 +914,10 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
         taskIdx: task.task_idx,
         pairIdx,
         gameLabel: `Pair #${pairIdx} (-Black vs +White)`,
+        gameIndex: i * 2 + 2,
+        totalGames,
+        batchNodesBefore: batchNodes,
+        batchStartMs: t0,
       });
       if (r2.cancelled) {
         postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx, leaseEpoch: task.lease_epoch });

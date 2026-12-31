@@ -325,6 +325,163 @@ function buildNativeJoinCommand({
   return `${envParts.join(" ")} sh -c 'curl -fsSL "$MOMOKU_SERVER/join.sh" | sh'`;
 }
 
+const BROWSER_RECOMMENDED_MAX_SLOTS = 4;
+const BROWSER_SLOW_NPS_THRESHOLD = 60000;
+const BROWSER_SLOW_BATCH_S_THRESHOLD = 900;
+
+function parseTcSpec(tcStr) {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:\+\s*(\d+(?:\.\d+)?))?\s*$/.exec(String(tcStr || ""));
+  if (!m) return null;
+  const baseS = Number(m[1]);
+  const incS = m[2] !== undefined ? Number(m[2]) : 0;
+  if (!Number.isFinite(baseS) || baseS <= 0 || !Number.isFinite(incS) || incS < 0) return null;
+  return { baseMs: baseS * 1000, incMs: incS * 1000 };
+}
+
+function estimateGameNodes(cfg) {
+  if (!cfg || typeof cfg !== "object") return null;
+  const mode = String(cfg.mode || "");
+  if (mode === "clock") {
+    const nt = Number(cfg.nodestime || 0);
+    const tc = parseTcSpec(cfg.tc);
+    if (Number.isFinite(nt) && nt > 0 && tc) {
+      // Empirically calibrated on Freestyle Mix9SVQ SPSA (~28 search moves per side => base + 28*inc per side).
+      return Math.max(1000, Math.round(2 * (tc.baseMs + 28 * tc.incMs) * nt));
+    }
+    return null;
+  }
+  if (mode === "nodes") {
+    const nb = Number(cfg.nodes || 0);
+    if (Number.isFinite(nb) && nb > 0) {
+      return Math.max(1000, Math.round(52 * nb));
+    }
+  }
+  return null;
+}
+
+function estimateSlotBatchProgress({
+  totalGames = 2,
+  gameIndex = 1,
+  completedGameNodes = 0,
+  gameNodes = 0,
+  batchNodes = 0,
+  elapsedS = 0,
+  nps = 0,
+  priorGameNodes = null,
+} = {}) {
+  const safeTotal = Math.max(1, Math.trunc(Number(totalGames) || 2));
+  const safeIdx = Math.max(1, Math.min(safeTotal, Math.trunc(Number(gameIndex) || 1)));
+  const completedGames = safeIdx - 1;
+  const safeDoneNodes = Math.max(0, Number(completedGameNodes) || 0);
+  const safeGameNodes = Math.max(0, Number(gameNodes) || 0);
+  const safeBatchNodes = Math.max(safeDoneNodes + safeGameNodes, Math.max(0, Number(batchNodes) || 0));
+  const safeElapsed = Math.max(0, Number(elapsedS) || 0);
+  const safeNps = Math.max(0, Number(nps) || 0);
+  const basePrior = Number.isFinite(Number(priorGameNodes)) && Number(priorGameNodes) > 0 ? Number(priorGameNodes) : null;
+
+  let effGameNodes = basePrior;
+  if (completedGames > 0 && safeDoneNodes > 0) {
+    const avgDone = safeDoneNodes / completedGames;
+    effGameNodes = basePrior ? (avgDone * completedGames + basePrior) / (completedGames + 1) : avgDone;
+  }
+
+  let curGameFrac = 0;
+  if (effGameNodes && effGameNodes > 0 && safeGameNodes > 0) {
+    curGameFrac = Math.min(0.95, Math.max(0, safeGameNodes / effGameNodes));
+  }
+  const pct = Math.max(0, Math.min(98, Math.round(((completedGames + curGameFrac) / safeTotal) * 100)));
+
+  let effNps = 0;
+  if (safeElapsed >= 10 && safeBatchNodes > 0) {
+    effNps = safeBatchNodes / safeElapsed;
+  } else if (safeNps > 0) {
+    effNps = safeNps;
+  } else if (safeElapsed > 1 && safeBatchNodes > 0) {
+    effNps = safeBatchNodes / safeElapsed;
+  }
+
+  let estBatchTotalS = null;
+  let etaRemainingS = null;
+  if (effGameNodes && effGameNodes > 0 && effNps > 0) {
+    const estTotalBatchNodes = effGameNodes * safeTotal;
+    estBatchTotalS = Math.max(1, Math.round(estTotalBatchNodes / effNps));
+    const remNodes = Math.max(0, estTotalBatchNodes - safeBatchNodes);
+    etaRemainingS = Math.max(1, Math.round(remNodes / effNps));
+  } else if (completedGames > 0 && safeElapsed > 0) {
+    estBatchTotalS = Math.max(1, Math.round((safeElapsed / completedGames) * safeTotal));
+    etaRemainingS = Math.max(1, Math.round(estBatchTotalS - safeElapsed));
+  }
+
+  return {
+    pct,
+    etaRemainingS,
+    estBatchTotalS,
+    effNps: Math.round(effNps),
+  };
+}
+
+function formatDurationZh(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s <= 0) return "计算中";
+  if (s < 60) return "约 <1 分钟";
+  if (s < 600) return `约 ${(s / 60).toFixed(1)} 分钟`;
+  if (s < 3600) return `约 ${Math.round(s / 60)} 分钟`;
+  return `约 ${(s / 3600).toFixed(1)} 小时`;
+}
+
+function evaluateBrowserSlowWarning({
+  running = false,
+  targetSlots = 2,
+  activeSlots = 0,
+  avgPerSlotNps = 0,
+  maxEstBatchTotalS = null,
+  totalGames = 0,
+} = {}) {
+  const tSlots = Math.max(1, Math.trunc(Number(targetSlots) || 1));
+  const aSlots = Math.max(0, Math.trunc(Number(activeSlots) || 0));
+  const avgNps = Number(avgPerSlotNps) || 0;
+  const maxBatchS = Number.isFinite(Number(maxEstBatchTotalS)) && Number(maxEstBatchTotalS) > 0 ? Number(maxEstBatchTotalS) : null;
+  const games = Math.max(0, Math.trunc(Number(totalGames) || 0));
+
+  if (running) {
+    const isSlowNps = avgNps > 0 && avgNps < BROWSER_SLOW_NPS_THRESHOLD;
+    const isLongBatch = maxBatchS !== null && maxBatchS >= BROWSER_SLOW_BATCH_S_THRESHOLD;
+    if (isSlowNps || isLongBatch) {
+      const npsPart = avgNps > 0 ? `单核均速 ${(avgNps / 1000).toFixed(1)} kN/s` : "单核速度偏慢";
+      const batchPart =
+        maxBatchS !== null
+          ? `，预计每批${games > 0 ? `（${games} 盘）` : ""}需 ${formatDurationZh(maxBatchS)} 才能完成并入账`
+          : "";
+      const slotTip = aSlots > BROWSER_RECOMMENDED_MAX_SLOTS ? `（当前开了 ${aSlots} 核 WASM 争抢内存带宽）` : "";
+      return {
+        show: true,
+        severity: "warn",
+        reason: isSlowNps ? "slow_nps" : "long_batch",
+        text: `网页 WASM 较慢：${npsPart}${slotTip}${batchPart}；切后台/息屏超 3 分钟会丢失未完成进度。强烈建议改用上方「命令行一键跑」（快 4–8×，后台锁屏不中断），或将网页核心数降到 2–4 核。`,
+      };
+    }
+    if (aSlots > BROWSER_RECOMMENDED_MAX_SLOTS) {
+      return {
+        show: true,
+        severity: "info",
+        reason: "high_slots_running",
+        text: `当前网页模式开了 ${aSlots} 核 WASM：浏览器高并发易争抢内存带宽，如发现单核速度偏慢，建议改用上方「命令行一键跑」或降为 2–4 核。`,
+      };
+    }
+    return { show: false, severity: "none", reason: null, text: "" };
+  }
+
+  if (tSlots > BROWSER_RECOMMENDED_MAX_SLOTS) {
+    return {
+      show: true,
+      severity: "info",
+      reason: "high_slots_idle",
+      text: `当前已选 ${tSlots} 核：用于上方「命令行一键跑」很合适；但若点下方网页版，超过 4 核 WASM 易因内存带宽争抢导致单核大降速，网页模式推荐 2–4 核或直接使用上方命令行。`,
+    };
+  }
+  return { show: false, severity: "none", reason: null, text: "" };
+}
+
 // ---------------------------------------------------------------------------
 // Browser UI Controller (guarded so Node.js can require() pure helpers)
 // ---------------------------------------------------------------------------
@@ -558,12 +715,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   let running = false;
   let sessionSeq = 0;
+  let activeServerUrl = window.location.origin;
+  let activeToken = "";
   let wasmMeta = null;
   let wasmBundle = null; // { variant, scriptText, wasmBytes, wasmSha256, wasmCommit, isa }
   const weightCache = new Map(); // sha256 -> Uint8Array
   const failedWeightBackoff = new Map(); // sha256 -> retryAfterMs
   const pendingSubmits = new Map(); // key -> { key, serverOrigin, jobId, workerId, result, extraNodes, slotId, attempts, nextRetryAt }
-  const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, cancellingTaskKey, nps, label }
+  const slots = []; // { id, worker, busy, respawning, jobId, taskIdx, leaseEpoch, cancellingTaskKey, nps, label, ... }
   let hbTicker = null;
   let hbInFlight = false;
   let hbAbortCtrl = null;
@@ -580,7 +739,6 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   let sessionNodes = 0;
   let sessionFaults = 0;
   let sessionStartMs = 0;
-  let lastPreview = null;
   let latestLeaderboard = null;
 
   const logLines = [];
@@ -606,21 +764,22 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   function getServerUrl() {
-    const raw = ($("input-server").value || window.location.origin).trim().replace(/\/+$/, "");
-    return raw || window.location.origin;
+    return (activeServerUrl || window.location.origin).trim().replace(/\/+$/, "") || window.location.origin;
   }
 
   function getToken() {
-    return ($("input-key").value || "").trim();
+    return (activeToken || "").trim();
   }
 
   function getNickname() {
-    const raw = ($("input-name").value || "").trim();
+    const el = $("input-name");
+    const raw = (el ? el.value : "").trim();
     return (raw || workerId).slice(0, 48);
   }
 
   function getTargetSlots() {
-    const v = Number($("input-slots").value || defaultSlots);
+    const el = $("input-slots");
+    const v = Number((el ? el.value : "") || defaultSlots);
     return Math.max(1, Math.min(maxSlots, Math.round(v)));
   }
 
@@ -706,15 +865,18 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     const pre = $("native-cmd-pre");
     if (!pre) return;
     const osEl = $("native-os");
-    const maskEl = $("native-mask-key");
     const warnBox = $("native-xorigin-warn");
     const warnTxt = $("native-xorigin-text");
     const confirmChk = $("native-confirm-xorigin");
     const confirmLbl = $("native-xorigin-confirm-label");
     const copyBtn = $("btn-copy-native");
     const httpNote = $("native-http-note");
+    const guideWin = $("native-guide-win");
+    const guideUnix = $("native-guide-unix");
     const osVal = osEl ? osEl.value : "windows";
-    const maskVal = Boolean(maskEl && maskEl.checked);
+    if (guideWin) guideWin.classList.toggle("hidden", osVal !== "windows");
+    if (guideUnix) guideUnix.classList.toggle("hidden", osVal === "windows");
+
     const srvUrl = getServerUrl();
     const trust = classifyNativeServerTrust(srvUrl, window.location.origin);
 
@@ -753,7 +915,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       token: getToken(),
       name: getNickname(),
       slots: getTargetSlots(),
-      maskToken: maskVal,
+      maskToken: true,
     });
   }
 
@@ -765,7 +927,6 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const params = new URLSearchParams(rawHash);
       if (params.get("server")) {
         hashServer = params.get("server").trim().replace(/\/+$/, "");
-        localStorage.setItem("momoku_contrib_server", hashServer);
       }
       if (params.get("key")) {
         hashKey = params.get("key").trim();
@@ -778,20 +939,22 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       } catch {}
     }
 
-    const activeServer = hashServer || localStorage.getItem("momoku_contrib_server") || window.location.origin;
+    activeServerUrl = hashServer || window.location.origin;
     if (hashKey) {
-      saveStoredKeyForServer(activeServer, hashKey);
+      saveStoredKeyForServer(activeServerUrl, hashKey);
     }
+    activeToken = getStoredKeyForServer(activeServerUrl);
+
+    const missingKeyWarn = $("missing-key-warn");
+    if (missingKeyWarn) missingKeyWarn.classList.toggle("hidden", Boolean(activeToken));
 
     $("input-name").value = localStorage.getItem("momoku_contrib_name") || workerId;
-    $("input-server").value = activeServer;
-    $("input-key").value = getStoredKeyForServer(activeServer);
 
     const savedSlots = Number(localStorage.getItem("momoku_contrib_slots") || defaultSlots);
     const clampedSlots = Math.max(1, Math.min(maxSlots, Number.isFinite(savedSlots) ? savedSlots : defaultSlots));
     $("input-slots").max = String(maxSlots);
     $("input-slots").value = String(clampedSlots);
-    $("slots-val").textContent = `${clampedSlots} 槽 (当前设备 ${hwCores} 线程)`;
+    $("slots-val").textContent = `${clampedSlots} 核 (当前设备 ${hwCores} 线程)`;
 
     $("worker-id-badge").textContent = workerId;
 
@@ -800,27 +963,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       updateNativeJoinUI();
     };
     $("input-name").oninput = () => updateNativeJoinUI();
-    $("input-key").onchange = () => {
-      saveStoredKeyForServer(getServerUrl(), getToken());
-      updateNativeJoinUI();
-    };
-    $("input-key").oninput = () => updateNativeJoinUI();
-    $("input-server").onchange = () => {
-      const nextServer = getServerUrl();
-      localStorage.setItem("momoku_contrib_server", nextServer);
-      // Clear or swap to the key explicitly bound to this origin (never reuse another origin's key).
-      $("input-key").value = getStoredKeyForServer(nextServer);
-      // Keep IndexedDB records partitioned by serverOrigin, while clearing stale in-memory view for the old host.
-      pendingSubmits.clear();
-      lastHealthCheckedAt = 0;
-      updateSessionStatsUI();
-      updateNativeJoinUI();
-      refreshLeaderboard();
-    };
-    $("input-server").oninput = () => updateNativeJoinUI();
     $("input-slots").oninput = () => {
       const v = getTargetSlots();
-      $("slots-val").textContent = `${v} 槽 (当前设备 ${hwCores} 线程)`;
+      $("slots-val").textContent = `${v} 核 (当前设备 ${hwCores} 线程)`;
       localStorage.setItem("momoku_contrib_slots", String(v));
       updateSessionStatsUI();
       updateNativeJoinUI();
@@ -830,10 +975,6 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const ua = String(navigator.userAgent || navigator.platform || "").toLowerCase();
       osSel.value = ua.includes("win") ? "windows" : "unix";
       osSel.onchange = () => updateNativeJoinUI();
-    }
-    const maskChk = $("native-mask-key");
-    if (maskChk) {
-      maskChk.onchange = () => updateNativeJoinUI();
     }
     const xoriginChk = $("native-confirm-xorigin");
     if (xoriginChk) {
@@ -867,6 +1008,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           }, 1600);
         } catch {
           window.prompt("请手动复制以下一键原生启动命令：", cmd);
+        }
+      };
+    }
+    const jumpBtn = $("btn-jump-native");
+    if (jumpBtn) {
+      jumpBtn.onclick = () => {
+        const hero = $("hero-avx-card");
+        if (hero && typeof hero.scrollIntoView === "function") {
+          hero.scrollIntoView({ behavior: "smooth", block: "start" });
         }
       };
     }
@@ -1328,11 +1478,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     await idbPutPendingSubmit(entry);
 
     if (slot) {
-      slot.busy = false;
-      slot.jobId = null;
-      slot.taskIdx = null;
-      slot.leaseEpoch = null;
-      slot.cancellingTaskKey = null;
+      resetSlotProgress(slot);
+      updateSlotCardUI(slot, { redrawBoard: true });
     }
     updateSessionStatsUI();
     await flushPendingSubmits();
@@ -1443,15 +1590,33 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       if (dispatchCount === 0) return;
 
       setStatus(`计算中 · ${job.name}`, "run");
+      const priorGameNodes = estimateGameNodes(cfg);
       for (let i = 0; i < dispatchCount; i += 1) {
         const slot = freshIdle[i];
         const task = tasks[i];
+        const openingsList = Array.isArray(task.spsa_openings) ? task.spsa_openings : [];
+        const totalGames = Math.max(2, openingsList.length * 2);
         slot.busy = true;
         slot.jobId = job.job_id;
         slot.taskIdx = task.task_idx;
         slot.leaseEpoch = task.lease_epoch;
         slot.cancellingTaskKey = null;
         slot.label = `${job.name} · batch #${task.task_idx}`;
+        slot.totalGames = totalGames;
+        slot.priorGameNodes = priorGameNodes;
+        slot.batchStartMs = Date.now();
+        slot.batchElapsedS = 0;
+        slot.gameIndex = 1;
+        slot.gameNodes = 0;
+        slot.completedGameNodes = 0;
+        slot.batchNodes = 0;
+        slot.ply = 0;
+        slot.depth = null;
+        slot.score = null;
+        slot.moves = [];
+        slot.estBatchTotalS = null;
+        slot.etaRemainingS = null;
+        updateSlotCardUI(slot, { redrawBoard: true });
         slot.worker.postMessage({
           type: "runTask",
           slotId: slot.id,
@@ -1483,6 +1648,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const pos = slots.findIndex((s) => s.id === slotIndex);
       if (pos >= 0) slots[pos] = replacement;
       else slots.push(replacement);
+      ensureSlotBoardsUI();
+      updateSlotCardUI(replacement, { redrawBoard: true });
       addLog(`槽 #${slotIndex + 1} 已自动重建恢复`, "ok");
       updateSessionStatsUI();
     } catch (err) {
@@ -1504,6 +1671,20 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         cancellingTaskKey: null,
         nps: 0,
         label: "初始化中",
+        totalGames: 0,
+        priorGameNodes: null,
+        batchStartMs: 0,
+        batchElapsedS: 0,
+        gameIndex: 0,
+        gameNodes: 0,
+        completedGameNodes: 0,
+        batchNodes: 0,
+        ply: 0,
+        depth: null,
+        score: null,
+        moves: [],
+        estBatchTotalS: null,
+        etaRemainingS: null,
       };
       let initialized = false;
       w.onmessage = (ev) => {
@@ -1517,16 +1698,29 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         }
         if (msg.type === "progress") {
           if (msg.nps > 0) slot.nps = msg.nps;
-          lastPreview = {
-            slotId: msg.slotId,
-            gameLabel: msg.gameLabel,
-            moves: msg.moves,
-            ply: msg.ply,
-            score: msg.score,
-            depth: msg.depth,
-            nps: msg.nps,
-          };
-          renderPreviewBoard(lastPreview);
+          if (Number.isInteger(msg.totalGames) && msg.totalGames > 0) {
+            slot.totalGames = msg.totalGames;
+          }
+          if (Number.isInteger(msg.gameIndex) && msg.gameIndex > 0) {
+            slot.gameIndex = msg.gameIndex;
+          }
+          if (Number.isFinite(Number(msg.gameNodes)) && Number(msg.gameNodes) >= 0) {
+            slot.gameNodes = Number(msg.gameNodes);
+          }
+          if (Number.isFinite(Number(msg.batchNodes)) && Number(msg.batchNodes) >= 0) {
+            slot.batchNodes = Number(msg.batchNodes);
+            slot.completedGameNodes = Math.max(0, slot.batchNodes - slot.gameNodes);
+          }
+          if (Number.isFinite(Number(msg.batchElapsedS)) && Number(msg.batchElapsedS) >= 0) {
+            slot.batchElapsedS = Number(msg.batchElapsedS);
+          } else if (slot.batchStartMs > 0) {
+            slot.batchElapsedS = Math.max(0, (Date.now() - slot.batchStartMs) / 1000);
+          }
+          slot.ply = safeInt(msg.ply);
+          slot.depth = msg.depth ?? null;
+          slot.score = msg.score ?? null;
+          slot.moves = Array.isArray(msg.moves) ? msg.moves : [];
+          updateSlotCardUI(slot, { redrawBoard: true });
           updateSessionStatsUI();
           if (running && shouldSendProgressHeartbeat(Date.now(), lastHbSentAt, HEARTBEAT_INTERVAL_MS, hbInFlight)) {
             sendHeartbeat();
@@ -1552,11 +1746,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             slot.taskIdx === msg.taskIdx &&
             (msg.leaseEpoch == null || slot.leaseEpoch === msg.leaseEpoch);
           if (sameTask) {
-            slot.busy = false;
-            slot.jobId = null;
-            slot.taskIdx = null;
-            slot.leaseEpoch = null;
-            slot.cancellingTaskKey = null;
+            resetSlotProgress(slot);
+            updateSlotCardUI(slot, { redrawBoard: true });
             updateSessionStatsUI();
             if (running) setTimeout(() => claimAndDispatch(), 50);
           }
@@ -1578,11 +1769,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         const crashedJob = slot.jobId;
         const crashedTask = slot.taskIdx;
         const crashedEpoch = slot.leaseEpoch;
-        slot.busy = false;
+        resetSlotProgress(slot);
         slot.respawning = true;
-        slot.jobId = null;
-        slot.taskIdx = null;
-        slot.leaseEpoch = null;
+        updateSlotCardUI(slot, { redrawBoard: true });
         try { w.terminate(); } catch {}
         if (crashedJob && Number.isInteger(crashedTask) && Number.isInteger(crashedEpoch)) {
           enqueueTaskSubmit(
@@ -1656,12 +1845,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   async function startContributing() {
     if (running) return;
     if (!getToken()) {
-      addLog("请先填入群邀请 Key（或直接打开带 #key= 的邀请链接）", "err");
-      $("input-key").focus();
+      const warn = $("missing-key-warn");
+      if (warn) warn.classList.remove("hidden");
+      addLog("未检测到邀请凭证：请直接打开群里分享的完整邀请链接（带 #key=）", "err");
       return;
     }
     localStorage.setItem("momoku_contrib_name", getNickname());
-    localStorage.setItem("momoku_contrib_server", getServerUrl());
     saveStoredKeyForServer(getServerUrl(), getToken());
 
     $("btn-start").disabled = true;
@@ -1694,7 +1883,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
 
       const count = getTargetSlots();
-      addLog(`正在启动 ${count} 个并行 WASM 槽位（每槽含 +/- 双引擎）…`);
+      addLog(`正在启动 ${count} 个并行 WASM 核心（每核含 +/- 双引擎）…`);
       for (let i = 0; i < count; i += 1) {
         const slot = await createSlotWorker(i);
         if (mySession !== sessionSeq) {
@@ -1709,13 +1898,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       $("btn-start").classList.add("hidden");
       $("btn-stop").classList.remove("hidden");
       $("input-slots").disabled = true;
-      $("input-server").disabled = true;
-      $("input-key").disabled = true;
+      ensureSlotBoardsUI();
       updateSessionStatsUI();
 
       await requestWakeLock();
       if (!running || mySession !== sessionSeq) return;
-      addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
+      addLog(`已启动 ${slots.length} 核心 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
       await sendHeartbeat({ force: true });
       if (!running || mySession !== sessionSeq) return;
       await flushPendingSubmits();
@@ -1737,6 +1925,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       });
       pollTimer = setInterval(async () => {
         if (!running || mySession !== sessionSeq) return;
+        for (const s of slots) {
+          if (s.busy) updateSlotCardUI(s, { redrawBoard: false });
+        }
+        updateSessionStatsUI();
         await flushPendingSubmits();
         await claimAndDispatch();
       }, 5000);
@@ -1775,41 +1967,47 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("btn-start").classList.remove("hidden");
     $("btn-stop").classList.add("hidden");
     $("input-slots").disabled = false;
-    $("input-server").disabled = false;
-    $("input-key").disabled = false;
+    ensureSlotBoardsUI();
     setStatus("已停止", "idle");
     updateSessionStatsUI();
     addLog("已停止贡献，在途任务已按 epoch 归还队列");
   }
 
-  function updateSessionStatsUI() {
-    const busyCnt = slots.filter((s) => s.busy).length;
-    const pendingCnt = getPendingEntriesForCurrentOrigin().length;
-    const { totalNps } = getAggregateNps();
-    const elapsedMin = sessionStartMs > 0 ? Math.max(0.01, (Date.now() - sessionStartMs) / 60000) : 0;
-    $("stat-pairs").textContent = String(sessionPairs);
-    $("stat-batches").textContent =
-      pendingCnt > 0 ? `${sessionBatches} (+${pendingCnt}待传)` : String(sessionBatches);
-    $("stat-nps").textContent = totalNps > 0 ? `${(totalNps / 1000).toFixed(1)} kN/s` : "—";
-    $("stat-slots").textContent = `${busyCnt} / ${slots.length || getTargetSlots()}`;
-    $("stat-nodes").textContent = sessionNodes >= 1e6 ? `${(sessionNodes / 1e6).toFixed(2)}M` : `${(sessionNodes / 1e3).toFixed(0)}k`;
-    $("stat-rate").textContent = running && elapsedMin > 0.2 ? `${(sessionPairs / elapsedMin).toFixed(1)} 对/分` : "—";
+  function resetSlotProgress(slot) {
+    slot.busy = false;
+    slot.jobId = null;
+    slot.taskIdx = null;
+    slot.leaseEpoch = null;
+    slot.cancellingTaskKey = null;
+    slot.totalGames = 0;
+    slot.priorGameNodes = null;
+    slot.batchStartMs = 0;
+    slot.batchElapsedS = 0;
+    slot.gameIndex = 0;
+    slot.gameNodes = 0;
+    slot.completedGameNodes = 0;
+    slot.batchNodes = 0;
+    slot.ply = 0;
+    slot.depth = null;
+    slot.score = null;
+    slot.moves = [];
+    slot.estBatchTotalS = null;
+    slot.etaRemainingS = null;
   }
 
-  function renderPreviewBoard(pv) {
-    const canvas = $("board-canvas");
+  function drawMiniBoard(canvas, moves) {
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const W = canvas.width;
-    const pad = 18;
+    const pad = 11;
     const step = (W - pad * 2) / 14;
 
     ctx.fillStyle = "#c99b5b";
     ctx.fillRect(0, 0, W, W);
 
     ctx.strokeStyle = "#4a3319";
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 0.85;
     for (let i = 0; i < 15; i += 1) {
       const p = pad + i * step;
       ctx.beginPath();
@@ -1824,16 +2022,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     ctx.fillStyle = "#4a3319";
     for (const [sx, sy] of [[3, 3], [3, 11], [7, 7], [11, 3], [11, 11]]) {
       ctx.beginPath();
-      ctx.arc(pad + sx * step, pad + sy * step, 2.8, 0, Math.PI * 2);
+      ctx.arc(pad + sx * step, pad + sy * step, 2.0, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    if (!pv || !Array.isArray(pv.moves)) return;
+    if (!Array.isArray(moves) || moves.length === 0) return;
     const r = step * 0.43;
-    for (let i = 0; i < pv.moves.length; i += 1) {
-      const parts = pv.moves[i].split(",");
+    for (let i = 0; i < moves.length; i += 1) {
+      const parts = String(moves[i]).split(",");
       const x = Number(parts[0]);
       const y = Number(parts[1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
       const cx = pad + x * step;
       const cy = pad + y * step;
       const isBlack = i % 2 === 0;
@@ -1842,17 +2041,174 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       ctx.fillStyle = isBlack ? "#181818" : "#f4f4f4";
       ctx.fill();
       ctx.strokeStyle = isBlack ? "#000" : "#777";
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 0.8;
       ctx.stroke();
-      if (i === pv.moves.length - 1) {
+      if (i === moves.length - 1) {
         ctx.beginPath();
-        ctx.arc(cx, cy, 3, 0, Math.PI * 2);
-        ctx.fillStyle = "#e55358";
+        ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = "#ef4444";
         ctx.fill();
       }
     }
-    const evalStr = pv.score != null ? (pv.score > 0 ? `+${pv.score}` : String(pv.score)) : "—";
-    $("preview-meta").textContent = `槽 #${safeInt(pv.slotId) + 1} · ${pv.gameLabel} · 第 ${safeInt(pv.ply)} 手 · 深度 ${pv.depth ?? "—"} · 评分 ${evalStr} · ${pv.nps ? `${(safeInt(pv.nps) / 1000).toFixed(1)} kN/s` : ""}`;
+  }
+
+  function ensureSlotBoardsUI() {
+    const grid = $("boards-grid");
+    const emptyEl = $("boards-empty");
+    const sumEl = $("boards-summary");
+    if (!grid) return;
+
+    if (!running || slots.length === 0) {
+      grid.innerHTML = "";
+      if (emptyEl) emptyEl.classList.remove("hidden");
+      if (sumEl) sumEl.textContent = "等待启动";
+      return;
+    }
+
+    if (emptyEl) emptyEl.classList.add("hidden");
+    const wantedIds = new Set(slots.map((s) => String(s.id)));
+    Array.from(grid.children).forEach((child) => {
+      if (!wantedIds.has(child.dataset.slotId)) child.remove();
+    });
+
+    for (const slot of slots) {
+      let card = grid.querySelector(`.mini-board-card[data-slot-id="${slot.id}"]`);
+      if (!card) {
+        card = document.createElement("div");
+        card.className = "mini-board-card";
+        card.dataset.slotId = String(slot.id);
+        card.innerHTML = `
+          <div class="mini-board-top">
+            <strong class="mb-title">核心 #${slot.id + 1}</strong>
+            <span class="mb-badge">空闲</span>
+          </div>
+          <canvas class="mini-board-canvas" width="180" height="180"></canvas>
+          <div class="mini-board-meta"><span class="mb-meta">等待分配任务…</span><span class="mb-nps">—</span></div>
+          <div class="mini-board-eta"><span class="mb-eta">进度 —</span><span class="mb-pct">0%</span></div>
+          <div class="mini-prog"><i class="mb-prog" style="width:0%"></i></div>
+        `;
+        grid.appendChild(card);
+        drawMiniBoard(card.querySelector("canvas"), []);
+      }
+      slot.cardEl = card;
+      slot.canvasEl = card.querySelector("canvas");
+      slot.badgeEl = card.querySelector(".mb-badge");
+      slot.metaEl = card.querySelector(".mb-meta");
+      slot.npsEl = card.querySelector(".mb-nps");
+      slot.etaEl = card.querySelector(".mb-eta");
+      slot.pctEl = card.querySelector(".mb-pct");
+      slot.progEl = card.querySelector(".mb-prog");
+    }
+  }
+
+  function updateSlotCardUI(slot, { redrawBoard = false } = {}) {
+    if (!slot || !slot.cardEl) return;
+    slot.cardEl.classList.toggle("busy", Boolean(slot.busy));
+    if (redrawBoard && slot.canvasEl) {
+      drawMiniBoard(slot.canvasEl, slot.busy ? slot.moves : []);
+    }
+    if (slot.respawning) {
+      if (slot.badgeEl) slot.badgeEl.textContent = "重建中";
+      if (slot.metaEl) slot.metaEl.textContent = "异常恢复中…";
+      if (slot.npsEl) slot.npsEl.textContent = "—";
+      if (slot.etaEl) slot.etaEl.textContent = "请稍候";
+      if (slot.pctEl) slot.pctEl.textContent = "0%";
+      if (slot.progEl) slot.progEl.style.width = "0%";
+      return;
+    }
+    if (!slot.busy) {
+      if (slot.badgeEl) slot.badgeEl.textContent = "空闲";
+      if (slot.metaEl) slot.metaEl.textContent = "等待分配下一批…";
+      if (slot.npsEl) slot.npsEl.textContent = slot.nps > 0 ? `${(slot.nps / 1000).toFixed(1)}k` : "—";
+      if (slot.etaEl) slot.etaEl.textContent = "就绪";
+      if (slot.pctEl) slot.pctEl.textContent = "0%";
+      if (slot.progEl) slot.progEl.style.width = "0%";
+      return;
+    }
+
+    const totalGames = Math.max(2, safeInt(slot.totalGames) || 2);
+    const gameIdx = Math.max(1, Math.min(totalGames, safeInt(slot.gameIndex) || 1));
+    const wallElapsedS =
+      slot.batchStartMs > 0 ? Math.max(slot.batchElapsedS || 0, (Date.now() - slot.batchStartMs) / 1000) : slot.batchElapsedS || 0;
+    const est = estimateSlotBatchProgress({
+      totalGames,
+      gameIndex: gameIdx,
+      completedGameNodes: slot.completedGameNodes,
+      gameNodes: slot.gameNodes,
+      batchNodes: slot.batchNodes,
+      elapsedS: wallElapsedS,
+      nps: slot.nps,
+      priorGameNodes: slot.priorGameNodes,
+    });
+    slot.estBatchTotalS = est.estBatchTotalS;
+    slot.etaRemainingS = est.etaRemainingS;
+
+    if (slot.badgeEl) {
+      slot.badgeEl.textContent = `#${safeInt(slot.taskIdx)} · ${gameIdx}/${totalGames}盘`;
+    }
+    if (slot.metaEl) {
+      const evalStr = slot.score != null ? (slot.score > 0 ? `+${slot.score}` : String(slot.score)) : "—";
+      slot.metaEl.textContent = slot.ply > 0 ? `第${slot.ply}手 · ${evalStr}` : "开局计算中…";
+    }
+    if (slot.npsEl) {
+      const dispNps = slot.nps || est.effNps;
+      slot.npsEl.textContent = dispNps > 0 ? `${(dispNps / 1000).toFixed(1)}k` : "—";
+    }
+    if (slot.etaEl) {
+      slot.etaEl.textContent = est.etaRemainingS != null ? `余 ${formatDurationZh(est.etaRemainingS)}` : "估算剩余时间…";
+    }
+    if (slot.pctEl) slot.pctEl.textContent = `${est.pct}%`;
+    if (slot.progEl) slot.progEl.style.width = `${est.pct}%`;
+  }
+
+  function updateSlowWarningUI() {
+    const box = $("browser-slow-warn");
+    const txt = $("browser-slow-warn-text");
+    if (!box || !txt) return;
+    const { avgPerSlot } = getAggregateNps();
+    let maxEstBatchTotalS = null;
+    let maxGames = 0;
+    for (const s of slots) {
+      if (!s.busy) continue;
+      if (s.estBatchTotalS != null && (maxEstBatchTotalS === null || s.estBatchTotalS > maxEstBatchTotalS)) {
+        maxEstBatchTotalS = s.estBatchTotalS;
+      }
+      if (s.totalGames > maxGames) maxGames = s.totalGames;
+    }
+    const evalWarn = evaluateBrowserSlowWarning({
+      running,
+      targetSlots: getTargetSlots(),
+      activeSlots: slots.length,
+      avgPerSlotNps: avgPerSlot,
+      maxEstBatchTotalS,
+      totalGames: maxGames,
+    });
+    if (!evalWarn.show) {
+      box.classList.add("hidden");
+      return;
+    }
+    txt.textContent = evalWarn.text;
+    box.className = evalWarn.severity === "warn" ? "notice warn" : "notice";
+  }
+
+  function updateSessionStatsUI() {
+    const busyCnt = slots.filter((s) => s.busy).length;
+    const pendingCnt = getPendingEntriesForCurrentOrigin().length;
+    const { totalNps, avgPerSlot } = getAggregateNps();
+    const elapsedMin = sessionStartMs > 0 ? Math.max(0.01, (Date.now() - sessionStartMs) / 60000) : 0;
+    $("stat-pairs").textContent = String(sessionPairs);
+    $("stat-batches").textContent =
+      pendingCnt > 0 ? `${sessionBatches} (+${pendingCnt}待传)` : String(sessionBatches);
+    $("stat-nps").textContent = totalNps > 0 ? `${(totalNps / 1000).toFixed(1)} kN/s` : "—";
+    $("stat-slots").textContent = `${busyCnt} / ${slots.length || getTargetSlots()}`;
+    $("stat-nodes").textContent = sessionNodes >= 1e6 ? `${(sessionNodes / 1e6).toFixed(2)}M` : `${(sessionNodes / 1e3).toFixed(0)}k`;
+    $("stat-rate").textContent = running && elapsedMin > 0.2 ? `${(sessionPairs / elapsedMin).toFixed(1)} 对/分` : "—";
+    const sumEl = $("boards-summary");
+    if (sumEl && running) {
+      const avgTxt = avgPerSlot > 0 ? ` · 单核均速 ${(avgPerSlot / 1000).toFixed(1)} kN/s` : "";
+      sumEl.textContent = `运行中 ${busyCnt}/${slots.length} 核${avgTxt}`;
+    }
+    updateSlowWarningUI();
   }
 
   function renderLeaderboard(data) {
@@ -1874,12 +2230,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           const commitTag = commitMatch
             ? `<span class="tag tag-ok">${commitShort}</span>`
             : `<span class="tag tag-warn" title="当前页面 WASM 版本与任务提交不一致，需刷新或更新构建">${commitShort} 版本不匹配</span>`;
+          const batchPairs = safeInt(j.pairs_per_batch);
+          const batchInfo = batchPairs > 0 ? ` · 每批 ${batchPairs} 对 (${batchPairs * 2} 盘)` : "";
           return `<div class="job-item">
             <div class="job-top">
               <strong>${esc(j.name)}</strong>
               <span><span class="tag">${esc(j.rule)}</span> ${commitTag} <span class="tag">${esc(j.status)}</span></span>
             </div>
-            <div class="job-sub">${esc(j.budget_label)} · 进度 ${pairsDone} / ${totalPairs} 对 (${pct.toFixed(1)}%)</div>
+            <div class="job-sub">${esc(j.budget_label)}${batchInfo} · 进度 ${pairsDone} / ${totalPairs} 对 (${pct.toFixed(1)}%)</div>
             <div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>
           </div>`;
         })
@@ -1936,8 +2294,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   document.addEventListener("DOMContentLoaded", () => {
     initConfigFromHashAndStorage();
+    ensureSlotBoardsUI();
     updateSessionStatsUI();
-    renderPreviewBoard(null);
     $("btn-start").onclick = () => startContributing();
     $("btn-stop").onclick = () => stopContributing();
     $("btn-refresh-lb").onclick = () => refreshLeaderboard();
@@ -1994,5 +2352,10 @@ if (typeof module !== "undefined" && module.exports) {
     escapePosixSingleQuoted,
     classifyNativeServerTrust,
     buildNativeJoinCommand,
+    parseTcSpec,
+    estimateGameNodes,
+    estimateSlotBatchProgress,
+    formatDurationZh,
+    evaluateBrowserSlowWarning,
   };
 }
