@@ -228,6 +228,7 @@ void PiskvorkSession::apply_memory_limit() {
 	}
 
 	targetMb = std::clamp(targetMb, MIN_HASH_MB, limits_.maxHashMb);
+	engine_.set_memory_limited(maxMemoryBudgetBytes_ > 0);
 	if (engine_.hash_size_mb() != targetMb)
 		engine_.set_options("max_memory", targetMb * MEBIBYTE);
 }

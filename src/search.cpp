@@ -524,7 +524,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 Worker::Worker(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t threadId)
 	: // Unpack the SharedState struct into member variables
 	  threadIdx(threadId), manager(std::move(sm)), options(sharedState.options), threads(sharedState.threads),
-	  tt(sharedState.tt), dbClient(sharedState.db) {
+	  tt(sharedState.tt), memoryLimited(sharedState.memoryLimited), dbClient(sharedState.db) {
 	clear();
 }
 
@@ -819,6 +819,19 @@ void Worker::iterative_deepening() {
 
 	SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
+	struct PolicyCacheGuard {
+		MainPolicyCache& cache;
+		~PolicyCacheGuard() {
+			cache.reset();
+		}
+	} policyCacheGuard{policyCache};
+
+	constexpr size_t MIN_TT_BYTES_FOR_POLICY_CACHE = 8ULL * 1024ULL * 1024ULL;
+	if (Nnue::enabled() && rootPos.gameSize() == RULE_BOARD_SIZE && !dbClient.attached() &&
+		!(memoryLimited && *memoryLimited) && tt.size_bytes() >= MIN_TT_BYTES_FOR_POLICY_CACHE) {
+		policyCache.allocate(threads.size());
+	}
+
 	CompletedBestRootState lastBest;
 
 	int alpha, beta;
@@ -1084,6 +1097,7 @@ void Worker::iterative_deepening() {
 void Worker::clear() {
 	localNodeAllowance = 0;
 	nodeBatchSize = 1;
+	policyCache.reset();
 	for (auto& i : mainHistory) {
 		for (auto& j : i) {
 			for (auto& k : j) {
@@ -1371,7 +1385,7 @@ moves_loop:
 	// on routine interior nodes to avoid MovePicker/NNUE policy O(N) overhead.
 	const bool wideRange = rootNode || (PvNode && depth >= 10.0f);
 	MovePicker mp(P_main, pos, &mainHistory, &counterMoveHistory, ttData.move, &params, depth, &cont1History,
-				  &cont2History, wideRange);
+				  &cont2History, wideRange, &policyCache);
 
 	value = bestValue;
 

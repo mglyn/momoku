@@ -147,7 +147,7 @@ Engine::Engine(std::size_t initialHashBytes) {
 	options["Threads"] = 1;
 	Nnue::setThreadCount(options["Threads"]);
 
-	threads.set({options, threads, tt, database.get()}, updateContext);
+	threads.set({options, threads, tt, database.get(), &memoryLimited_}, updateContext);
 	tt.resize(normalized_hash_bytes(options["max_memory"]));
 	options["max_memory"] = static_cast<int64_t>(tt.size_bytes());
 }
@@ -199,7 +199,7 @@ bool Engine::set_options(std::string option, size_t value) {
 
 		if (key == "Threads") {
 			Nnue::setThreadCount(value);
-			threads.set({options, threads, tt, database.get()}, updateContext);
+			threads.set({options, threads, tt, database.get(), &memoryLimited_}, updateContext);
 		}
 		if (key == "max_memory") {
 			tt.resize(normalized_hash_bytes(options["max_memory"]));
@@ -214,6 +214,11 @@ bool Engine::set_options(std::string option, size_t value) {
 		return true;
 	} else
 		return false;
+}
+
+void Engine::set_memory_limited(bool limited) {
+	wait_for_search_finished();
+	memoryLimited_ = limited;
 }
 
 bool Engine::set_rule(Rule rule, std::string& error) {

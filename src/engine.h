@@ -60,6 +60,7 @@ class Engine {
 	TranspositionTable tt;
 	std::unique_ptr<Database::YXDBStorage> database;
 	bool ttDirtyForDb_ = false;
+	bool memoryLimited_ = false;
 
 	Options options;
 	Rule rule_ = Rule::Freestyle;
@@ -109,6 +110,10 @@ class Engine {
 	uint64_t nodes_searched() const;
 
 	bool set_options(std::string option, size_t value);
+	void set_memory_limited(bool limited);
+	bool memory_limited() const {
+		return memoryLimited_;
+	}
 	Rule rule() const {
 		return rule_;
 	}

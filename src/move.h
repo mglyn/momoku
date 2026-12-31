@@ -19,6 +19,7 @@
 #ifndef MOVE
 #define MOVE
 
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -32,6 +33,43 @@ enum PickerMod {
 	P_VCF,
 };
 
+// Direct-mapped cache of raw Mix9SVQ policy logits for one worker within a
+// single root search. Stores logits indexed by square (`moveIndex()`) with a
+// 225-bit validity mask so subset queries (e.g. parent lookup after singular
+// search or different TT move exclusion) reuse cached logits without losing
+// bit-exact non-functional equivalence.
+struct MainPolicyCache {
+	static constexpr size_t Capacity = 1024; // Shared entry budget across all workers.
+	static constexpr int NumSquares = RULE_BOARD_SIZE * RULE_BOARD_SIZE;
+
+	struct Entry {
+		Key key = 0;
+		uint64_t rows[RULE_BOARD_SIZE];
+		uint64_t validMask[4];
+		Piece side = Empty;
+		Rule rule = Rule::Freestyle;
+		bool valid = false;
+		float scores[NumSquares];
+
+		bool matchesBoard(const Position& pos) const;
+		int probe(const Square* sqs, int count, float* outScores, Square* missingSqs, int* missingIdx) const;
+		void storeNew(const Position& pos, const Square* sqs, const float* logits, int count);
+		void mergeMissing(const Square* missingSqs, const float* missingLogits, int missingCount);
+	};
+
+	void allocate(size_t workers);
+	void reset() {
+		entries.reset();
+		mask = 0;
+	}
+	bool active() const {
+		return entries != nullptr;
+	}
+
+	std::unique_ptr<Entry[]> entries;
+	size_t mask = 0;
+};
+
 class MovePicker {
 	const Position& pos;
 	const MainHistory* mainHistory;
@@ -39,6 +77,7 @@ class MovePicker {
 	const ContinuationHistory* cont1History;
 	const ContinuationHistory* cont2History;
 	const SearchParams* params;
+	MainPolicyCache* policyCache;
 	SearchDepth searchDepth;
 
 	Square ttMove;
@@ -84,7 +123,7 @@ class MovePicker {
   public:
 	MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch, Square ttMove,
 			   const SearchParams* params = nullptr, SearchDepth depth = 0.0f, const ContinuationHistory* c1 = nullptr,
-			   const ContinuationHistory* c2 = nullptr, bool wideRange = false);
+			   const ContinuationHistory* c2 = nullptr, bool wideRange = false, MainPolicyCache* policyCache = nullptr);
 
 	Square nextMove();
 	// Lazily expand the disjoint SQUARE3_LINE4 \ SQUARE2_LINE3 remainder after

@@ -33,6 +33,10 @@
 
 class EngineTestAccess {
   public:
+	static bool main_worker_policy_cache_active(Engine& engine) {
+		return engine.threads.main_thread()->worker->policyCache.active();
+	}
+
 	static TimePoint search_time_budget(TimePoint turnLimit) {
 		return Engine::search_time_budget(turnLimit);
 	}
@@ -859,6 +863,14 @@ class SearchHarness {
 		SearchResult snapshot = result;
 		snapshot.nodes = engine.nodes_searched();
 		return snapshot;
+	}
+
+	void set_memory_limited(bool limited) {
+		engine.set_memory_limited(limited);
+	}
+
+	bool main_policy_cache_active() {
+		return EngineTestAccess::main_worker_policy_cache_active(engine);
 	}
 
 	SearchResult run_depth(const std::vector<Square>& moves, Depth depthLimit, bool clearBeforeSearch) {
@@ -3984,6 +3996,140 @@ void test_renju_search_tactics(SearchHarness& harness) {
 	}
 }
 
+void test_main_policy_cache_allocation_and_matching() {
+	MainPolicyCache cache;
+	check(!cache.active() && cache.mask == 0, "default MainPolicyCache must be inactive");
+
+	cache.allocate(0);
+	check(!cache.active() && cache.mask == 0, "allocate(0) must stay inactive");
+	cache.allocate(MainPolicyCache::Capacity + 1);
+	check(!cache.active() && cache.mask == 0, "allocate(>Capacity) must stay inactive");
+
+	const std::pair<size_t, size_t> expectedMasks[] = {
+		{1, 1023}, {2, 511}, {3, 255}, {4, 255}, {8, 127}, {1024, 0},
+	};
+	for (const auto& [workers, wantMask] : expectedMasks) {
+		cache.allocate(workers);
+		check(cache.active() && cache.mask == wantMask,
+			  "unexpected MainPolicyCache mask for workers=" + std::to_string(workers) + ", got " +
+				  std::to_string(cache.mask));
+	}
+
+	cache.allocate(1);
+	Position pos(RULE_BOARD_SIZE, false, Rule::Freestyle);
+	play(pos, {Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7)});
+	MainPolicyCache::Entry& entry = cache.entries[pos.key() & cache.mask];
+	check(!entry.matchesBoard(pos), "fresh policy cache slot must not match");
+
+	const Square initialSqs[3] = {Square(6, 6), Square(8, 7), Square(9, 9)};
+	const float initialLogits[3] = {1.25f, -0.5f, 2.75f};
+	entry.storeNew(pos, initialSqs, initialLogits, 3);
+	check(entry.matchesBoard(pos), "stored entry must match identical position");
+
+	// Collision resistance: side, rule, and colored board rows must all match.
+	Position diffRule(RULE_BOARD_SIZE, false, Rule::Standard);
+	play(diffRule, {Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7)});
+	check(!entry.matchesBoard(diffRule), "policy cache must reject different rule");
+
+	Position diffSide(RULE_BOARD_SIZE, false, Rule::Freestyle);
+	play(diffSide, {Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7), Square(9, 7)});
+	check(!entry.matchesBoard(diffSide), "policy cache must reject different position/side");
+
+	const uint64_t savedRow = entry.rows[7];
+	entry.rows[7] ^= 1ULL;
+	check(!entry.matchesBoard(pos), "policy cache must reject row mismatch even on identical Zobrist key");
+	entry.rows[7] = savedRow;
+	check(entry.matchesBoard(pos), "restored row must match again");
+
+	// Subset full hit (e.g. parent lookup after singular search excluded ttMove).
+	const Square subsetSqs[2] = {Square(8, 7), Square(6, 6)};
+	float outScores[4] = {};
+	Square missingSqs[4];
+	int missingIdx[4];
+	const int subMissing = entry.probe(subsetSqs, 2, outScores, missingSqs, missingIdx);
+	check(subMissing == 0 && outScores[0] == -0.5f && outScores[1] == 1.25f,
+		  "subset probe must return full hit with exact cached logits");
+
+	// Partial hit + merge (e.g. different ttMove or wide expansion).
+	const Square mixedSqs[4] = {Square(6, 6), Square(5, 5), Square(9, 9), Square(10, 10)};
+	const int partMissing = entry.probe(mixedSqs, 4, outScores, missingSqs, missingIdx);
+	check(partMissing == 2 && outScores[0] == 1.25f && outScores[2] == 2.75f && missingSqs[0] == Square(5, 5) &&
+			  missingIdx[0] == 1 && missingSqs[1] == Square(10, 10) && missingIdx[1] == 3,
+		  "partial probe must preserve hits and report exact missing squares");
+
+	const float mergedLogits[2] = {-3.5f, 0.125f};
+	entry.mergeMissing(missingSqs, mergedLogits, 2);
+	const int postMergeMissing = entry.probe(mixedSqs, 4, outScores, missingSqs, missingIdx);
+	check(postMergeMissing == 0 && outScores[0] == 1.25f && outScores[1] == -3.5f && outScores[2] == 2.75f &&
+			  outScores[3] == 0.125f,
+		  "post-merge probe must be a full hit with exact merged logits");
+
+	cache.reset();
+	check(!cache.active() && cache.mask == 0, "reset() must release MainPolicyCache");
+}
+
+void test_root_policy_cache_nnue_nfc(SearchHarness& harness) {
+	// 1. Direct MovePicker bit-exactness across cold miss, full hit, partial merge,
+	//    TT-move change, and compact -> wide expansion.
+	{
+		Position pos(RULE_BOARD_SIZE, false, Rule::Freestyle);
+		play(pos, {Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7), Square(8, 6), Square(6, 8), Square(9, 7)});
+		SearchParams params{};
+		MainHistory mh{};
+		CounterMoveHistory cmh{};
+		ContinuationHistory c1{};
+		ContinuationHistory c2{};
+		MainPolicyCache cache;
+		cache.allocate(1);
+
+		auto collectPicker = [&](Square ttMove, bool wideRange, MainPolicyCache* pc) {
+			MovePicker mp(P_main, pos, &mh, &cmh, ttMove, &params, 8.0f, &c1, &c2, wideRange, pc);
+			std::vector<std::pair<Square, int>> seq;
+			while (true) {
+				Square sq = mp.nextMove();
+				if (sq == Square::NONE)
+					break;
+				seq.emplace_back(sq, mp.curMoveScore());
+			}
+			return seq;
+		};
+
+		const std::pair<Square, bool> cases[] = {
+			{Square(9, 6), false}, // cold miss (compact, ttMove A)
+			{Square(9, 6), false}, // full hit (identical compact list)
+			{Square::NONE, false}, // partial hit (singular-like: adds ttMove A)
+			{Square(7, 6), false}, // full hit (different ttMove B, subset of cached)
+			{Square(9, 6), true},  // partial hit (wide expansion merges outer candidates)
+			{Square(7, 6), true},  // full hit (wide list with different ttMove)
+		};
+		for (size_t i = 0; i < std::size(cases); ++i) {
+			const auto [ttMove, wide] = cases[i];
+			const auto uncached = collectPicker(ttMove, wide, nullptr);
+			const auto cached = collectPicker(ttMove, wide, &cache);
+			check(uncached == cached, "MovePicker sequence mismatch with MainPolicyCache at case " + std::to_string(i));
+		}
+	}
+
+	// 2. End-to-end depth search NFC: policy cache enabled vs bypassed (`memoryLimited = true`),
+	//    plus verification that Worker releases the cache after iterative_deepening() finishes.
+	{
+		const std::vector<Square> seq{Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7), Square(8, 6),
+									  Square(6, 8), Square(9, 7), Square(5, 6), Square(9, 6)};
+		harness.set_memory_limited(false);
+		const SearchResult withCache = harness.run_depth(seq, 8, true);
+		check(!harness.main_policy_cache_active(), "Worker must release MainPolicyCache after search finishes");
+
+		harness.set_memory_limited(true);
+		const SearchResult withoutCache = harness.run_depth(seq, 8, true);
+		harness.set_memory_limited(false);
+
+		check(withCache.bestMove == withoutCache.bestMove && withCache.score == withoutCache.score &&
+				  withCache.nodes == withoutCache.nodes && withCache.pv == withoutCache.pv,
+			  "MainPolicyCache must be bit-exact NFC on depth-8 NNUE search (cached nodes=" +
+				  std::to_string(withCache.nodes) + " vs uncached nodes=" + std::to_string(withoutCache.nodes) + ")");
+	}
+}
+
 void run_test(std::string_view name, const std::function<void()>& test) {
 	std::cout << "[ RUN      ] " << name << '\n';
 	test();
@@ -3998,6 +4144,7 @@ int main(int argc, char** argv) {
 		run_test("search_time_budget_reserves_protocol_margin", test_search_time_budget_reserves_protocol_margin);
 		run_test("position_key_transposition", test_position_key_transposition);
 		run_test("transposition_table_probe_and_cluster", test_transposition_table_probe_and_cluster);
+		run_test("main_policy_cache_allocation_and_matching", test_main_policy_cache_allocation_and_matching);
 
 		SearchHarness harness;
 		run_test("strict_node_budget", [&] { test_strict_node_budget(harness); });
@@ -4053,6 +4200,7 @@ int main(int argc, char** argv) {
 			run_test("rfp_skips_opponent_t4h3_nnue", [&] { test_rfp_skips_opponent_t4h3(harness); });
 			run_test("qsearch_nonpv_standpat_softening_nnue", [&] { test_qsearch_nonpv_standpat_softening(harness); });
 			run_test("wide_fallback_single_move_policy_consistency", test_wide_fallback_single_move_policy_consistency);
+			run_test("root_policy_cache_nnue_nfc", [&] { test_root_policy_cache_nnue_nfc(harness); });
 			std::cout << "NNUE ISA: " << Nnue::isa() << std::endl;
 			if (argc > 2)
 				check(matches_nnue_isa(argv[2], Nnue::isa()), "NNUE kernel does not match configured ISA");
