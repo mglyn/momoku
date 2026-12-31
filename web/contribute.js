@@ -245,11 +245,40 @@ function shouldSendProgressHeartbeat(nowMs, lastSentMs, intervalMs, inFlight) {
 }
 
 function escapePowerShellSingleQuoted(raw) {
-  return String(raw ?? "").replace(/[\r\n\0]+/g, "").replace(/'/g, "''");
+  // PowerShell treats ASCII ' and Unicode smart single quotes (‘ ’ ‚ ‛) as single-quote delimiters.
+  return String(raw ?? "")
+    .replace(/[\r\n\0]+/g, "")
+    .replace(/['\u2018\u2019\u201a\u201b]/g, (ch) => ch + ch);
 }
 
 function escapePosixSingleQuoted(raw) {
   return String(raw ?? "").replace(/[\r\n\0]+/g, "").replace(/'/g, "'\\''");
+}
+
+function classifyNativeServerTrust(targetUrl, pageOrigin = "") {
+  const cleanTarget = String(targetUrl || "").trim().replace(/[\r\n\0]+/g, "").replace(/\/+$/, "");
+  let targetOrigin = "";
+  let isHttps = false;
+  let isLoopback = false;
+  try {
+    const parsed = new URL(cleanTarget);
+    targetOrigin = parsed.origin;
+    isHttps = parsed.protocol === "https:";
+    const host = String(parsed.hostname || "").toLowerCase();
+    isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    targetOrigin = cleanTarget;
+  }
+  const cleanPage = normalizeServerOrigin(pageOrigin);
+  const sameOrigin = Boolean(!cleanPage || (targetOrigin && targetOrigin === cleanPage));
+  return {
+    targetOrigin,
+    pageOrigin: cleanPage,
+    sameOrigin,
+    isHttps,
+    isLoopback,
+    requiresConfirm: Boolean(cleanPage && targetOrigin && !sameOrigin),
+  };
 }
 
 function buildNativeJoinCommand({
@@ -671,16 +700,56 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   // Parse #key=...&server=...&name=... from URL hash and scrub immediately from address bar
+  let nativeConfirmedOrigin = "";
+
   function updateNativeJoinUI() {
     const pre = $("native-cmd-pre");
     if (!pre) return;
     const osEl = $("native-os");
     const maskEl = $("native-mask-key");
+    const warnBox = $("native-xorigin-warn");
+    const warnTxt = $("native-xorigin-text");
+    const confirmChk = $("native-confirm-xorigin");
+    const confirmLbl = $("native-xorigin-confirm-label");
+    const copyBtn = $("btn-copy-native");
+    const httpNote = $("native-http-note");
     const osVal = osEl ? osEl.value : "windows";
     const maskVal = Boolean(maskEl && maskEl.checked);
+    const srvUrl = getServerUrl();
+    const trust = classifyNativeServerTrust(srvUrl, window.location.origin);
+
+    if (trust.requiresConfirm) {
+      if (nativeConfirmedOrigin !== trust.targetOrigin && confirmChk) {
+        confirmChk.checked = false;
+      }
+      const confirmed = Boolean(confirmChk && confirmChk.checked);
+      if (warnBox) warnBox.classList.remove("hidden");
+      if (warnTxt) {
+        warnTxt.textContent = `注意：目标调度中心 ${trust.targetOrigin} 与当前页面来源 (${trust.pageOrigin}) 不同！原生命令将直接从该跨源地址下载并执行脚本，请先确认可信。`;
+      }
+      if (confirmLbl) {
+        confirmLbl.textContent = `我确认信任跨源主机 ${trust.targetOrigin}，允许生成并复制一键命令`;
+      }
+      if (copyBtn) copyBtn.disabled = !confirmed;
+      if (!confirmed) {
+        pre.textContent = `# 目标地址 ${trust.targetOrigin} 为跨源调度中心，请先勾选上方信任确认后再显示与复制命令。`;
+        if (httpNote) httpNote.classList.toggle("hidden", trust.isHttps || trust.isLoopback);
+        return;
+      }
+    } else {
+      nativeConfirmedOrigin = "";
+      if (warnBox) warnBox.classList.add("hidden");
+      if (confirmChk) confirmChk.checked = false;
+      if (copyBtn) copyBtn.disabled = false;
+    }
+
+    if (httpNote) {
+      httpNote.classList.toggle("hidden", trust.isHttps || trust.isLoopback);
+    }
+
     pre.textContent = buildNativeJoinCommand({
       os: osVal,
-      serverUrl: getServerUrl(),
+      serverUrl: srvUrl,
       token: getToken(),
       name: getNickname(),
       slots: getTargetSlots(),
@@ -766,12 +835,25 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (maskChk) {
       maskChk.onchange = () => updateNativeJoinUI();
     }
+    const xoriginChk = $("native-confirm-xorigin");
+    if (xoriginChk) {
+      xoriginChk.onchange = () => {
+        const trust = classifyNativeServerTrust(getServerUrl(), window.location.origin);
+        nativeConfirmedOrigin = xoriginChk.checked ? trust.targetOrigin : "";
+        updateNativeJoinUI();
+      };
+    }
     const copyBtn = $("btn-copy-native");
     if (copyBtn) {
       copyBtn.onclick = async () => {
+        const srvUrl = getServerUrl();
+        const trust = classifyNativeServerTrust(srvUrl, window.location.origin);
+        if (trust.requiresConfirm && !(xoriginChk && xoriginChk.checked)) {
+          return;
+        }
         const cmd = buildNativeJoinCommand({
           os: osSel ? osSel.value : "windows",
-          serverUrl: getServerUrl(),
+          serverUrl: srvUrl,
           token: getToken(),
           name: getNickname(),
           slots: getTargetSlots(),
@@ -1909,6 +1991,7 @@ if (typeof module !== "undefined" && module.exports) {
     shouldSendProgressHeartbeat,
     escapePowerShellSingleQuoted,
     escapePosixSingleQuoted,
+    classifyNativeServerTrust,
     buildNativeJoinCommand,
   };
 }

@@ -557,7 +557,7 @@ function updateJoinCmd() {
         '将 <code>&lt;WORKER_TOKEN&gt;</code> 替换为社区邀请 Key 或 Worker Token。Windows 无需安装 Git/Python/编译器，自动拉取 SHA-256 校验的便携 Python + AVX2/AVX-512 原生二进制与权重，默认低优先级不卡日常，Ctrl+C 优雅退出。';
     }
     if (osKind === 'win') {
-      const psEsc = s => String(s).replace(/'/g, "''");
+      const psEsc = s => String(s).replace(/['\u2018\u2019\u201a\u201b]/g, ch => ch + ch);
       $('join-cmd-pre').textContent =
         `$env:MOMOKU_SERVER='${psEsc(srv)}'; $env:MOMOKU_KEY='<WORKER_TOKEN>'; $env:MOMOKU_NAME='${psEsc(contrib)}'; $env:MOMOKU_SLOTS='${threads}'; irm "$env:MOMOKU_SERVER/join.ps1" | iex`;
     } else {

@@ -493,10 +493,21 @@ def probe_engine_binary(
     out = proc.stdout or ""
     if "uciok" not in out or "readyok" not in out or "info eval" not in out:
         return False, "incomplete UCI/eval response"
+    need_nnue = bool(
+        nnue_path is not None
+        or (nnue_black_path is not None and nnue_white_path is not None)
+    )
     isa_label = ""
+    eval_line = ""
     for line in out.splitlines():
         if line.startswith("info string nnue_isa "):
             isa_label = line[len("info string nnue_isa "):].strip()
+        elif line.startswith("info eval"):
+            eval_line = line
+    if need_nnue:
+        m_nnue = re.search(r"\bnnue\s+([01])\b", eval_line)
+        if not m_nnue or m_nnue.group(1) != "1":
+            return False, "nnue_load_failed"
     return True, isa_label or "ok"
 
 
@@ -2633,7 +2644,8 @@ CREATE TABLE IF NOT EXISTS workers (
     capabilities_json TEXT,
     nnue_sha256s_json TEXT,
     local_bin_digests_json TEXT,
-    wasm_commit TEXT
+    wasm_commit TEXT,
+    prebuilt_commits_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -2761,7 +2773,8 @@ class ClusterStore:
         self._index_weight_artifacts(weights_dirs or [])
         self._engines_lock = threading.RLock()
         self._engines_dirs: list[Path] = []
-        self._engine_artifacts: dict[str, dict[str, Any]] = {}
+        self._engine_entries: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        self._engine_by_sha: dict[str, dict[str, Any]] = {}
         self._index_engine_artifacts(engines_dirs or [])
         self._runtime_dir: Path | None = None
         self._runtime_cache: tuple[int, int, str] | None = None
@@ -2948,7 +2961,8 @@ class ClusterStore:
 
     def _index_engine_artifacts(self, dirs: list[Path]) -> None:
         resolved_dirs: list[Path] = []
-        indexed: dict[str, dict[str, Any]] = {}
+        entries: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        by_sha: dict[str, dict[str, Any]] = {}
         for raw_dir in dirs:
             d = Path(raw_dir).expanduser().resolve()
             if not d.is_dir():
@@ -2988,24 +3002,25 @@ class ClusterStore:
                     actual_sha = mt.sha256_file(bin_p).lower()
                     if actual_sha != exp_sha:
                         continue
-                    indexed.setdefault(
-                        actual_sha,
-                        {
-                            "sha256": actual_sha,
-                            "commit": commit,
-                            "platform": plat,
-                            "arch": arch,
-                            "isa": isa,
-                            "filename": orig_filename,
-                            "path": bin_p,
-                            "size_bytes": int(bin_p.stat().st_size),
-                        },
-                    )
+                    info = {
+                        "sha256": actual_sha,
+                        "commit": commit,
+                        "platform": plat,
+                        "arch": arch,
+                        "isa": isa,
+                        "filename": orig_filename,
+                        "path": bin_p,
+                        "size_bytes": int(bin_p.stat().st_size),
+                    }
+                    entry_key = (commit, plat, arch, isa, actual_sha)
+                    entries.setdefault(entry_key, info)
+                    by_sha.setdefault(actual_sha, info)
                 except Exception:
                     continue
         with self._engines_lock:
             self._engines_dirs = resolved_dirs
-            self._engine_artifacts = indexed
+            self._engine_entries = entries
+            self._engine_by_sha = by_sha
 
     def list_engine_artifacts(
         self,
@@ -3018,7 +3033,7 @@ class ClusterStore:
         norm_arch = normalize_artifact_arch(arch_filter) if arch_filter else None
         norm_commit = str(commit_filter).strip().lower() if commit_filter else None
         with self._engines_lock:
-            items = list(self._engine_artifacts.values())
+            items = list(self._engine_entries.values())
         out: list[dict[str, Any]] = []
         for info in items:
             p: Path = info["path"]
@@ -3057,10 +3072,14 @@ class ClusterStore:
         if not SHA256_RE.fullmatch(norm):
             return None
         with self._engines_lock:
-            info = self._engine_artifacts.get(norm)
-        if not info or not info["path"].is_file():
-            return None
-        return info
+            info = self._engine_by_sha.get(norm)
+            if info and info["path"].is_file():
+                return info
+            for cand in self._engine_entries.values():
+                if cand["sha256"] == norm and cand["path"].is_file():
+                    self._engine_by_sha[norm] = cand
+                    return cand
+        return None
 
     def register_engine_artifact(
         self,
@@ -3118,19 +3137,13 @@ class ClusterStore:
         if norm_plat == "windows" and not clean_base.lower().endswith(".exe"):
             clean_base += ".exe"
         stored_name = f"momoku_{norm_commit[:12]}_{norm_isa}_{sha[:12]}{ext}"
+        entry_key = (norm_commit, norm_plat, norm_arch, norm_isa, sha)
 
         with self._engines_lock:
-            existing = self._engine_artifacts.get(sha)
+            existing = self._engine_entries.get(entry_key)
             if existing is not None:
                 ep: Path = existing["path"]
-                if (
-                    ep.is_file()
-                    and mt.sha256_file(ep).lower() == sha
-                    and existing["commit"] == norm_commit
-                    and existing["platform"] == norm_plat
-                    and existing["arch"] == norm_arch
-                    and existing["isa"] == norm_isa
-                ):
+                if ep.is_file() and mt.sha256_file(ep).lower() == sha:
                     return {
                         "sha256": sha,
                         "commit": norm_commit,
@@ -3190,7 +3203,8 @@ class ClusterStore:
                 "path": target,
                 "size_bytes": len(data),
             }
-            self._engine_artifacts[sha] = info
+            self._engine_entries[entry_key] = info
+            self._engine_by_sha.setdefault(sha, info)
             return {
                 "sha256": sha,
                 "commit": norm_commit,
@@ -3308,6 +3322,8 @@ class ClusterStore:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN local_bin_digests_json TEXT")
             if "wasm_commit" not in worker_cols:
                 self.conn.execute("ALTER TABLE workers ADD COLUMN wasm_commit TEXT")
+            if "prebuilt_commits_json" not in worker_cols:
+                self.conn.execute("ALTER TABLE workers ADD COLUMN prebuilt_commits_json TEXT")
             key_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(contributor_keys)").fetchall()}
             if "scope" not in key_cols:
                 self.conn.execute("ALTER TABLE contributor_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'")
@@ -4523,6 +4539,17 @@ class ClusterStore:
             lbd_json = json.dumps({str(k): str(v).strip().lower() for k, v in raw_lbd.items() if k and v})
         raw_wasm_commit = str(payload.get("wasm_commit") or "").strip().lower()
         wasm_commit = raw_wasm_commit if FULL_COMMIT_RE.fullmatch(raw_wasm_commit) else None
+        raw_prebuilt = payload.get("prebuilt_commits")
+        prebuilt_commits_json: str | None = None
+        if isinstance(raw_prebuilt, list):
+            clean_pb = sorted(
+                {
+                    str(c).strip().lower()
+                    for c in raw_prebuilt
+                    if FULL_COMMIT_RE.fullmatch(str(c or "").strip())
+                }
+            )
+            prebuilt_commits_json = json.dumps(clean_pb)
         status = "busy" if busy_slots > 0 else "online"
 
         with self._tx():
@@ -4549,8 +4576,9 @@ class ClusterStore:
                 INSERT INTO workers (worker_id, name, platform, arch, isa, cpu_count, max_threads,
                                      slots, busy_slots, current_job_id, last_nps, pairs_done, last_seen, status,
                                      contributor, compute_seconds, trust_level, fault_count, consec_faults,
-                                     capabilities_json, nnue_sha256s_json, local_bin_digests_json, wasm_commit)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0.0, ?, 0, 0, ?, ?, ?, ?)
+                                     capabilities_json, nnue_sha256s_json, local_bin_digests_json, wasm_commit,
+                                     prebuilt_commits_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0.0, ?, 0, 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id) DO UPDATE SET
                     name=excluded.name,
                     platform=excluded.platform,
@@ -4569,10 +4597,12 @@ class ClusterStore:
                     capabilities_json=COALESCE(excluded.capabilities_json, workers.capabilities_json),
                     nnue_sha256s_json=COALESCE(excluded.nnue_sha256s_json, workers.nnue_sha256s_json),
                     local_bin_digests_json=COALESCE(excluded.local_bin_digests_json, workers.local_bin_digests_json),
-                    wasm_commit=COALESCE(excluded.wasm_commit, workers.wasm_commit)
+                    wasm_commit=COALESCE(excluded.wasm_commit, workers.wasm_commit),
+                    prebuilt_commits_json=excluded.prebuilt_commits_json
                 """,
                 (wid, name, plat, arch, isa, cpu_count, max_threads, slots, busy_slots,
-                 persisted_job_id, last_nps, now, status, contributor, trust_level, caps_json, shas_json, lbd_json, wasm_commit),
+                 persisted_job_id, last_nps, now, status, contributor, trust_level, caps_json, shas_json, lbd_json,
+                 wasm_commit, prebuilt_commits_json),
             )
             cancel_jobs: set[str] = set()
             pause_jobs: set[str] = set()
@@ -8065,7 +8095,15 @@ class ClusterStore:
                 w_plat = f"{w['platform']}/{w['arch']}"
                 w_wasm_commit = str(w["wasm_commit"] or "").strip().lower() or None
                 w_prebuilt: set[str] | None = None
-                if is_native_os_platform(w_plat) and is_browser_spsa_worker(w_plat, w_caps):
+                pb_raw = w["prebuilt_commits_json"] if "prebuilt_commits_json" in w.keys() else None
+                if pb_raw is not None:
+                    try:
+                        parsed_pb = json.loads(pb_raw)
+                        if isinstance(parsed_pb, list):
+                            w_prebuilt = {str(c).strip().lower() for c in parsed_pb if c}
+                    except Exception:
+                        w_prebuilt = set()
+                elif is_native_os_platform(w_plat) and is_browser_spsa_worker(w_plat, w_caps):
                     w_prebuilt = _hosted_commits_for(w["platform"], w["arch"])
                 if not self._worker_can_run_job(
                     job_kind,
@@ -8853,7 +8891,7 @@ def render_join_ps1(default_server: str) -> str:
         "                }\n"
         "            }\n"
         "        } catch {}\n"
-        "        $zipPath = Join-Path $WorkDir \"$zipName.tmp\"\n"
+        "        $zipPath = Join-Path $WorkDir 'python-runtime.tmp.zip'\n"
         "        $downloaded = $false\n"
         "        foreach ($u in $dlUrls) {\n"
         "            Write-Host \"[momoku] Downloading portable Python 3.12 runtime (~10.6 MB) from $u ...\"\n"
@@ -8906,7 +8944,11 @@ def render_join_ps1(default_server: str) -> str:
         "    }\n"
         "}\n"
         "\n"
-        "$WidFile = Join-Path $WorkDir 'worker_id.txt'\n"
+        "$shaAlg = [System.Security.Cryptography.SHA256]::Create()\n"
+        "$scopeBytes = [System.Text.Encoding]::UTF8.GetBytes(\"$Server|$Key\")\n"
+        "$ScopeHash = ([BitConverter]::ToString($shaAlg.ComputeHash($scopeBytes)).Replace('-', '').ToLower()).Substring(0, 12)\n"
+        "$shaAlg.Dispose()\n"
+        "$WidFile = Join-Path $WorkDir \"worker_id_$ScopeHash.txt\"\n"
         "$WorkerId = ''\n"
         "if (Test-Path $WidFile) { $WorkerId = (Get-Content -Raw $WidFile).Trim() }\n"
         "if ($WorkerId -notmatch '^nat-[0-9a-f]{12}$') {\n"
@@ -9016,10 +9058,11 @@ def render_join_sh(default_server: str) -> str:
         '    os.replace(tmp, dst)\n'
         'PYEOF\n'
         "\n"
-        'WID_FILE="${WORK_DIR}/worker_id.txt"\n'
-        'WORKER_ID="$("$PY_BIN" - "$WID_FILE" <<\'PYEOF\'\n'
-        'import pathlib, re, secrets, sys\n'
-        'p = pathlib.Path(sys.argv[1])\n'
+        'WORKER_ID="$("$PY_BIN" - "$WORK_DIR" "$SERVER" "$KEY" <<\'PYEOF\'\n'
+        'import hashlib, pathlib, re, secrets, sys\n'
+        'wdir, srv, key = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n'
+        'scope_h = hashlib.sha256((srv + "|" + key).encode("utf-8")).hexdigest()[:12]\n'
+        'p = wdir / f"worker_id_{scope_h}.txt"\n'
         'cur = p.read_text(encoding="utf-8").strip() if p.is_file() else ""\n'
         'if not re.fullmatch(r"nat-[0-9a-f]{12}", cur):\n'
         '    cur = "nat-" + secrets.token_hex(6)\n'
@@ -9927,6 +9970,12 @@ class WorkerEngineManager:
         self.sync_engines = bool(sync_engines or prebuilt_only)
         self.prebuilt_only = bool(prebuilt_only)
         self.server_url = (server_url or "").rstrip("/")
+        self.server_key = (
+            hashlib.sha256(normalize_server_url(self.server_url).encode("utf-8")).hexdigest()[:16]
+            if self.server_url
+            else "local"
+        )
+        self.prebuilt_cache_dir = self.bin_cache_dir / "prebuilt" / self.server_key
         self.token = token or ""
         try:
             self.host_platform = normalize_artifact_platform(host_platform or platform.system())
@@ -9951,8 +10000,10 @@ class WorkerEngineManager:
         self.keep_builds = keep_builds
         self._build_lock = threading.Lock()
         self._commit_cache: dict[str, tuple[Path, str]] = {}
+        self._prebuilt_cache: dict[tuple[str, str, str], Path] = {}
         self._commit_nnue_probed: set[tuple[str, str]] = set()
         self._hosted_engines_by_commit: dict[str, list[dict[str, Any]]] = {}
+        self._manifest_synced: bool = False
         self._unsupported_isas: set[str] = set()
         self.last_resolved_isa: str = ""
         self._last_engine_manifest_count: int | None = None
@@ -9993,53 +10044,69 @@ class WorkerEngineManager:
             cands.sort(key=lambda x: (isa_rank.get(x["isa"], 999), x["sha256"]))
         with self._build_lock:
             self._hosted_engines_by_commit = by_commit
+            self._manifest_synced = True
             self._last_engine_manifest_count = len(raw_engines)
         return len(by_commit)
 
     def available_prebuilt_commits(self) -> set[str]:
-        """Return 40-char git commits runnable via prebuilt binaries on this host."""
+        """Return 40-char git commits currently hosted by this Coordinator with at least one runnable ISA."""
         commits: set[str] = set()
         with self._build_lock:
+            if not self._manifest_synced:
+                return commits
             for commit, cands in self._hosted_engines_by_commit.items():
                 if any(c["isa"] not in self._unsupported_isas for c in cands):
                     commits.add(commit)
-            # Also include already verified cached prebuilt binaries on disk.
-            for meta_p in self.bin_cache_dir.glob("momoku_*_prebuilt_*.meta.json"):
-                try:
-                    m = json.loads(meta_p.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(m, dict)
-                        and m.get("schema") == "momoku-prebuilt-bin-v1"
-                        and m.get("platform") == self.host_platform
-                        and m.get("arch") == self.host_arch
-                        and m.get("isa") not in self._unsupported_isas
-                        and FULL_COMMIT_RE.fullmatch(str(m.get("commit") or ""))
-                        and SHA256_RE.fullmatch(str(m.get("sha256") or ""))
-                    ):
-                        commits.add(str(m["commit"]).lower())
-                except Exception:
-                    continue
         return commits
+
+    def common_prebuilt_isas(self, commits: list[str]) -> list[str]:
+        """Return working candidate ISAs hosted for EVERY commit in `commits`, fastest first."""
+        norm_commits = sorted({str(c).strip().lower() for c in commits if FULL_COMMIT_RE.fullmatch(str(c or "").strip())})
+        if not norm_commits:
+            return []
+        with self._build_lock:
+            need_refresh = (not self._manifest_synced) or any(
+                c not in self._hosted_engines_by_commit for c in norm_commits
+            )
+        if need_refresh and self.server_url:
+            try:
+                self.sync_engines_from_coordinator()
+            except Exception:
+                pass
+        with self._build_lock:
+            if not self._manifest_synced:
+                return []
+            common: set[str] | None = None
+            for commit in norm_commits:
+                cands = self._hosted_engines_by_commit.get(commit) or []
+                avail = {c["isa"] for c in cands if c["isa"] not in self._unsupported_isas}
+                common = avail if common is None else (common & avail)
+            if not common:
+                return []
+            return [isa for isa in self.host_isa_order if isa in common]
 
     def _resolve_prebuilt_locked(
         self,
         sha: str,
         *,
+        required_isa: str | None = None,
         probe_nnue_path: Path | None = None,
         probe_nnue_black_path: Path | None = None,
         probe_nnue_white_path: Path | None = None,
         probe_rule: str | None = None,
     ) -> tuple[Path, str, str] | None:
-        """Resolve a 40-char git commit from local verified prebuilt cache or Coordinator /api/artifacts/engines."""
+        """Resolve a 40-char git commit against this Coordinator's live manifest and per-server prebuilt cache."""
+        if not self.server_url:
+            return None
         ext = ".exe" if self.host_platform == "windows" else ""
-        isa_rank = {isa: idx for idx, isa in enumerate(self.host_isa_order)}
         need_nnue_probe = bool(
             probe_nnue_path is not None
             or (probe_nnue_black_path is not None and probe_nnue_white_path is not None)
         )
+        self.prebuilt_cache_dir.mkdir(parents=True, exist_ok=True)
 
         def _quarantine(bin_file: Path, sidecar: Path) -> None:
-            q_dir = self.bin_cache_dir / "quarantine"
+            q_dir = self.prebuilt_cache_dir / "quarantine"
             try:
                 q_dir.mkdir(parents=True, exist_ok=True)
                 if bin_file.is_file():
@@ -10054,86 +10121,9 @@ class WorkerEngineManager:
             except OSError:
                 pass
 
-        # 1. Check in-memory cache first (re-probing if NNUE weights are now available for the first time).
-        if sha in self._commit_cache:
-            p_cached, h_cached = self._commit_cache[sha]
-            if p_cached.is_file() and mt.sha256_file(p_cached).lower() == h_cached.lower():
-                if not need_nnue_probe or (sha, h_cached) in self._commit_nnue_probed:
-                    return p_cached, h_cached, f"git:{sha}"
-                ok_nnue, probed_isa = probe_engine_binary(
-                    p_cached,
-                    nnue_path=probe_nnue_path,
-                    nnue_black_path=probe_nnue_black_path,
-                    nnue_white_path=probe_nnue_white_path,
-                    rule=probe_rule,
-                )
-                if ok_nnue:
-                    self._commit_nnue_probed.add((sha, h_cached))
-                    if probed_isa and probed_isa != "ok":
-                        self.last_resolved_isa = probed_isa
-                    return p_cached, h_cached, f"git:{sha}"
-                # Cached binary failed NNUE SIMD probe (e.g. VNNI SIGILL): blacklist its ISA and fall back.
-                stem = p_cached.stem
-                marker = f"momoku_{sha}_prebuilt_"
-                if stem.startswith(marker):
-                    self._unsupported_isas.add(stem[len(marker):])
-                self._commit_cache.pop(sha, None)
-            else:
-                self._commit_cache.pop(sha, None)
-
-        # 2. Check cold verified prebuilt cache on disk (preferring fastest working ISA).
-        cached_candidates: list[tuple[int, str, Path, Path, str, str]] = []
-        for meta_p in sorted(self.bin_cache_dir.glob(f"momoku_{sha}_prebuilt_*.meta.json")):
-            try:
-                m = json.loads(meta_p.read_text(encoding="utf-8"))
-                if (
-                    not isinstance(m, dict)
-                    or m.get("schema") != "momoku-prebuilt-bin-v1"
-                    or str(m.get("commit") or "").lower() != sha
-                    or m.get("platform") != self.host_platform
-                    or m.get("arch") != self.host_arch
-                    or not SHA256_RE.fullmatch(str(m.get("sha256") or ""))
-                ):
-                    continue
-                c_isa = str(m.get("isa") or "")
-                if c_isa in self._unsupported_isas or c_isa not in isa_rank:
-                    continue
-                bin_p = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}{ext}"
-                if not bin_p.is_file():
-                    continue
-                cached_candidates.append(
-                    (isa_rank[c_isa], c_isa, bin_p, meta_p, str(m["sha256"]).lower(), str(m.get("isa_label") or c_isa))
-                )
-            except Exception:
-                continue
-        cached_candidates.sort(key=lambda t: t[0])
-        for _, c_isa, bin_p, meta_p, exp_sha, isa_lbl in cached_candidates:
-            actual_sha = mt.sha256_file(bin_p).lower()
-            if actual_sha != exp_sha:
-                _quarantine(bin_p, meta_p)
-                continue
-            ok, probed_isa = probe_engine_binary(
-                bin_p,
-                nnue_path=probe_nnue_path,
-                nnue_black_path=probe_nnue_black_path,
-                nnue_white_path=probe_nnue_white_path,
-                rule=probe_rule,
-            )
-            if not ok:
-                self._unsupported_isas.add(c_isa)
-                continue
-            self.last_resolved_isa = probed_isa if probed_isa and probed_isa != "ok" else isa_lbl
-            self._commit_cache[sha] = (bin_p, actual_sha)
-            if need_nnue_probe:
-                self._commit_nnue_probed.add((sha, actual_sha))
-            return bin_p, actual_sha, f"git:{sha}"
-
-        # 3. Download from Coordinator /api/artifacts/engines, trying fastest compatible ISA with runtime fallback.
-        if not self.server_url:
-            return None
+        # Ensure we validate against this Coordinator's live manifest (never stale builds from another server).
         cands = list(self._hosted_engines_by_commit.get(sha) or [])
-        if not cands:
-            # Refresh once in case an admin uploaded a binary after worker startup.
+        if not self._manifest_synced or not cands:
             self._build_lock.release()
             try:
                 self.sync_engines_from_coordinator()
@@ -10142,15 +10132,91 @@ class WorkerEngineManager:
             finally:
                 self._build_lock.acquire()
             cands = list(self._hosted_engines_by_commit.get(sha) or [])
+        if not self._manifest_synced or not cands:
+            return None
 
+        # Iterate hosted candidates in strict host_isa_order (fastest -> slowest), pinned to manifest SHA-256.
         for cand in cands:
             c_isa = cand["isa"]
             exp_sha = cand["sha256"]
+            if required_isa is not None and c_isa != required_isa:
+                continue
             if c_isa in self._unsupported_isas:
                 continue
-            dst = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}{ext}"
-            meta_p = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}.meta.json"
-            tmp_dl = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}.{os.getpid()}.{threading.get_ident()}.dl.tmp{ext}"
+            cache_key = (sha, c_isa, exp_sha)
+
+            # 1. Per-server in-memory cache hit matching exact (commit, isa, manifest sha256).
+            cached_p = self._prebuilt_cache.get(cache_key)
+            if cached_p is not None and cached_p.is_file() and mt.sha256_file(cached_p).lower() == exp_sha:
+                if not need_nnue_probe or (sha, exp_sha) in self._commit_nnue_probed:
+                    return cached_p, exp_sha, f"git:{sha}"
+                ok_nnue, probed_isa = probe_engine_binary(
+                    cached_p,
+                    nnue_path=probe_nnue_path,
+                    nnue_black_path=probe_nnue_black_path,
+                    nnue_white_path=probe_nnue_white_path,
+                    rule=probe_rule,
+                )
+                if ok_nnue:
+                    self._commit_nnue_probed.add((sha, exp_sha))
+                    if probed_isa and probed_isa != "ok":
+                        self.last_resolved_isa = probed_isa
+                    return cached_p, exp_sha, f"git:{sha}"
+                if probed_isa == "nnue_load_failed":
+                    raise RuntimeError(
+                        f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
+                    )
+                self._unsupported_isas.add(c_isa)
+                self._prebuilt_cache.pop(cache_key, None)
+                continue
+            if cached_p is not None:
+                self._prebuilt_cache.pop(cache_key, None)
+
+            # 2. Per-server on-disk cache hit matching exact (commit, isa, manifest sha256).
+            dst = self.prebuilt_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}_{exp_sha[:12]}{ext}"
+            meta_p = self.prebuilt_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}_{exp_sha[:12]}.meta.json"
+            if dst.is_file() and meta_p.is_file():
+                try:
+                    m = json.loads(meta_p.read_text(encoding="utf-8"))
+                    meta_ok = (
+                        isinstance(m, dict)
+                        and m.get("schema") == "momoku-prebuilt-bin-v1"
+                        and str(m.get("commit") or "").lower() == sha
+                        and m.get("platform") == self.host_platform
+                        and m.get("arch") == self.host_arch
+                        and m.get("isa") == c_isa
+                        and str(m.get("sha256") or "").lower() == exp_sha
+                    )
+                except Exception:
+                    meta_ok = False
+                if meta_ok and mt.sha256_file(dst).lower() == exp_sha:
+                    ok, probed_isa = probe_engine_binary(
+                        dst,
+                        nnue_path=probe_nnue_path,
+                        nnue_black_path=probe_nnue_black_path,
+                        nnue_white_path=probe_nnue_white_path,
+                        rule=probe_rule,
+                    )
+                    if ok:
+                        isa_lbl = probed_isa if probed_isa and probed_isa != "ok" else str(m.get("isa_label") or c_isa)
+                        self.last_resolved_isa = isa_lbl
+                        self._prebuilt_cache[cache_key] = dst
+                        if need_nnue_probe:
+                            self._commit_nnue_probed.add((sha, exp_sha))
+                        return dst, exp_sha, f"git:{sha}"
+                    if probed_isa == "nnue_load_failed":
+                        raise RuntimeError(
+                            f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
+                        )
+                    self._unsupported_isas.add(c_isa)
+                    continue
+                _quarantine(dst, meta_p)
+
+            # 3. Download from this Coordinator, verify SHA-256, probe ISA (+ NNUE), then cache atomically.
+            tmp_dl = (
+                self.prebuilt_cache_dir
+                / f"momoku_{sha}_prebuilt_{c_isa}_{exp_sha[:12]}.{os.getpid()}.{threading.get_ident()}.dl.tmp{ext}"
+            )
             url = self.server_url + f"/api/artifacts/engines/{urlparse.quote(exp_sha)}"
             headers = {"Accept": "application/octet-stream"}
             if self.token:
@@ -10189,6 +10255,10 @@ class WorkerEngineManager:
                 )
                 if not ok:
                     tmp_dl.unlink(missing_ok=True)
+                    if probed_isa == "nnue_load_failed":
+                        raise RuntimeError(
+                            f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
+                        )
                     self._unsupported_isas.add(c_isa)
                     print(
                         f"[worker] prebuilt engine {sha[:8]} ({c_isa}) unsupported on this CPU ({probed_isa}); "
@@ -10214,7 +10284,7 @@ class WorkerEngineManager:
                 tmp_meta.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
                 os.replace(tmp_meta, meta_p)
                 self.last_resolved_isa = isa_lbl
-                self._commit_cache[sha] = (dst, got_sha)
+                self._prebuilt_cache[cache_key] = dst
                 if need_nnue_probe:
                     self._commit_nnue_probed.add((sha, got_sha))
                 print(
@@ -10222,6 +10292,9 @@ class WorkerEngineManager:
                     flush=True,
                 )
                 return dst, got_sha, f"git:{sha}"
+            except RuntimeError:
+                tmp_dl.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 tmp_dl.unlink(missing_ok=True)
                 print(
@@ -10248,6 +10321,8 @@ class WorkerEngineManager:
         *,
         engine_kind: str = "git",
         allowed_sha256: dict[str, list[str]] | None = None,
+        required_isa: str | None = None,
+        use_prebuilt: bool = True,
         probe_nnue_path: Path | None = None,
         probe_nnue_black_path: Path | None = None,
         probe_nnue_white_path: Path | None = None,
@@ -10289,9 +10364,10 @@ class WorkerEngineManager:
 
             # Git-pinned engine: NEVER allow generic `--local-bin` overrides to hijack a commit!
             target_ref = (commit or ref).strip()
-            if self.sync_engines and FULL_COMMIT_RE.fullmatch(target_ref):
+            if use_prebuilt and self.sync_engines and FULL_COMMIT_RE.fullmatch(target_ref):
                 prebuilt_res = self._resolve_prebuilt_locked(
                     target_ref.lower(),
+                    required_isa=required_isa,
                     probe_nnue_path=probe_nnue_path,
                     probe_nnue_black_path=probe_nnue_black_path,
                     probe_nnue_white_path=probe_nnue_white_path,
@@ -10300,9 +10376,10 @@ class WorkerEngineManager:
                 if prebuilt_res is not None:
                     return prebuilt_res
                 if self.prebuilt_only:
+                    isa_note = f" isa={required_isa}" if required_isa else ""
                     raise PrebuiltEngineUnavailableError(
                         f"no compatible prebuilt engine hosted for commit {target_ref.lower()} "
-                        f"({self.host_platform}/{self.host_arch})"
+                        f"({self.host_platform}/{self.host_arch}{isa_note})"
                     )
             if self.prebuilt_only:
                 raise PrebuiltEngineUnavailableError(
@@ -11063,6 +11140,8 @@ class ClusterWorker:
                 "local_bin_digests": dict(self.local_bin_digests),
                 "active_tasks": [[j, t, ep] for (j, t, ep) in sorted(self._active_tasks)],
             }
+            if self.prebuilt_only:
+                payload["prebuilt_commits"] = sorted(self.engine_mgr.available_prebuilt_commits())
         try:
             resp = http_json(self.server_url, "/api/workers/heartbeat", "POST", payload, self.token, timeout=15.0)
             paused_now = {str(j) for j in (resp.get("pause_jobs") or [])}
@@ -11087,8 +11166,8 @@ class ClusterWorker:
         except Exception as e:
             print(f"[worker:{self.name}] heartbeat failed: {e}", file=sys.stderr, flush=True)
 
-    def _refresh_coordinator_caps(self) -> set[str]:
-        if self._coordinator_caps is not None:
+    def _refresh_coordinator_caps(self, *, force: bool = False) -> set[str]:
+        if self._coordinator_caps is not None and not force:
             return self._coordinator_caps
         try:
             health = http_json(self.server_url, "/api/health", "GET", None, self.token, timeout=10.0)
@@ -11457,6 +11536,7 @@ class ClusterWorker:
                                     "score": s.get("score"),
                                     "bound": s.get("bound"),
                                     "nodes": s.get("nodes"),
+                                    "pv": list(s.get("pv") or [])[:6],
                                 }
                                 for s in (g.get("search") or [])
                             ],
@@ -11897,6 +11977,8 @@ class ClusterWorker:
                 *,
                 engine_kind: str,
                 allowed_sha256: dict[str, list[str]] | None,
+                required_isa: str | None = None,
+                use_prebuilt: bool = True,
                 nnue_p: Path | None = None,
                 black_p: Path | None = None,
                 white_p: Path | None = None,
@@ -11908,6 +11990,8 @@ class ClusterWorker:
                         label,
                         engine_kind=engine_kind,
                         allowed_sha256=allowed_sha256,
+                        required_isa=required_isa,
+                        use_prebuilt=use_prebuilt,
                         probe_nnue_path=nnue_p,
                         probe_nnue_black_path=black_p,
                         probe_nnue_white_path=white_p,
@@ -11920,6 +12004,74 @@ class ClusterWorker:
                     engine_kind=engine_kind,
                     allowed_sha256=allowed_sha256,
                 )
+
+            def resolve_git_group_matched(
+                specs: list[tuple[str, str | None, str, str, dict[str, list[str]] | None, Path | None, Path | None, Path | None]]
+            ) -> list[tuple[Path, str, str]]:
+                """Resolve all engine specs for a job, guaranteeing identical ISA across distinct git commits."""
+                git_commits = sorted(
+                    {
+                        str(c or r).strip().lower()
+                        for r, c, _, ek, _, _, _, _ in specs
+                        if ek == "git" and FULL_COMMIT_RE.fullmatch(str(c or r).strip())
+                    }
+                )
+                if not self.engine_mgr.sync_engines or len(git_commits) < 2:
+                    return [
+                        resolve_engine(
+                            r, c, lbl,
+                            engine_kind=ek,
+                            allowed_sha256=asha,
+                            nnue_p=np,
+                            black_p=bp,
+                            white_p=wp,
+                        )
+                        for r, c, lbl, ek, asha, np, bp, wp in specs
+                    ]
+
+                # Multi-commit git match (SPRT base!=cand or Tournament): lock ALL sides to the
+                # highest common working prebuilt ISA so timed matches are never skewed by ISA asymmetry.
+                common_isas = self.engine_mgr.common_prebuilt_isas(git_commits)
+                for cand_isa in common_isas:
+                    try:
+                        resolved_all: list[tuple[Path, str, str]] = []
+                        for r, c, lbl, ek, asha, np, bp, wp in specs:
+                            resolved_all.append(
+                                resolve_engine(
+                                    r, c, lbl,
+                                    engine_kind=ek,
+                                    allowed_sha256=asha,
+                                    required_isa=(cand_isa if ek == "git" else None),
+                                    use_prebuilt=True,
+                                    nnue_p=np,
+                                    black_p=bp,
+                                    white_p=wp,
+                                )
+                            )
+                        return resolved_all
+                    except PrebuiltEngineUnavailableError:
+                        if cand_isa in self.engine_mgr._unsupported_isas:
+                            continue
+                        continue
+
+                if self.prebuilt_only:
+                    raise PrebuiltEngineUnavailableError(
+                        f"no common working prebuilt ISA across commits {git_commits} "
+                        f"({self.engine_mgr.host_platform}/{self.engine_mgr.host_arch})"
+                    )
+                # Source-capable worker with no common prebuilt ISA: compile ALL git sides with the same local preset!
+                return [
+                    resolve_engine(
+                        r, c, lbl,
+                        engine_kind=ek,
+                        allowed_sha256=asha,
+                        use_prebuilt=False,
+                        nnue_p=np,
+                        black_p=bp,
+                        white_p=wp,
+                    )
+                    for r, c, lbl, ek, asha, np, bp, wp in specs
+                ]
 
             if job["kind"] == "sprt":
                 job_threads = max(1, int(cfg.get("threads", 1)))
@@ -11939,25 +12091,29 @@ class ClusterWorker:
                     nnue_black_path=run_cand_nnue_black_path,
                     nnue_white_path=run_cand_nnue_white_path,
                 )
-                base_bin, base_sha, base_src = resolve_engine(
-                    cfg["base_ref"],
-                    cfg.get("base_commit"),
-                    "base",
-                    engine_kind=str(cfg.get("base_kind") or "git"),
-                    allowed_sha256=cfg.get("base_allowed_sha256"),
-                    nnue_p=run_nnue_path if use_nnue else None,
-                    black_p=run_nnue_black_path if use_nnue else None,
-                    white_p=run_nnue_white_path if use_nnue else None,
-                )
-                cand_bin, cand_sha, cand_src = resolve_engine(
-                    cfg["cand_ref"],
-                    cfg.get("cand_commit"),
-                    "cand",
-                    engine_kind=str(cfg.get("cand_kind") or "git"),
-                    allowed_sha256=cfg.get("cand_allowed_sha256"),
-                    nnue_p=run_cand_nnue_path if use_nnue else None,
-                    black_p=run_cand_nnue_black_path if use_nnue else None,
-                    white_p=run_cand_nnue_white_path if use_nnue else None,
+                (base_bin, base_sha, base_src), (cand_bin, cand_sha, cand_src) = resolve_git_group_matched(
+                    [
+                        (
+                            cfg["base_ref"],
+                            cfg.get("base_commit"),
+                            "base",
+                            str(cfg.get("base_kind") or "git"),
+                            cfg.get("base_allowed_sha256"),
+                            run_nnue_path if use_nnue else None,
+                            run_nnue_black_path if use_nnue else None,
+                            run_nnue_white_path if use_nnue else None,
+                        ),
+                        (
+                            cfg["cand_ref"],
+                            cfg.get("cand_commit"),
+                            "cand",
+                            str(cfg.get("cand_kind") or "git"),
+                            cfg.get("cand_allowed_sha256"),
+                            run_cand_nnue_path if use_nnue else None,
+                            run_cand_nnue_black_path if use_nnue else None,
+                            run_cand_nnue_white_path if use_nnue else None,
+                        ),
+                    ]
                 )
                 resolved_matchups[0] = (
                     base_bin, base_sha, base_src, eff_nnue_mode, eff_nnue_sha,
@@ -11987,19 +12143,21 @@ class ClusterWorker:
                     build_common_opts(int(p.get("threads", 1)), p.get("opts"), p["label"])
                     for p in ps
                 ]
-                p_bins = [
-                    resolve_engine(
-                        p["ref"],
-                        p.get("commit"),
-                        p["label"],
-                        engine_kind=str(p.get("kind") or "git"),
-                        allowed_sha256=p.get("allowed_sha256"),
-                        nnue_p=run_nnue_path if use_nnue else None,
-                        black_p=run_nnue_black_path if use_nnue else None,
-                        white_p=run_nnue_white_path if use_nnue else None,
-                    )
-                    for p in ps
-                ]
+                p_bins = resolve_git_group_matched(
+                    [
+                        (
+                            p["ref"],
+                            p.get("commit"),
+                            p["label"],
+                            str(p.get("kind") or "git"),
+                            p.get("allowed_sha256"),
+                            run_nnue_path if use_nnue else None,
+                            run_nnue_black_path if use_nnue else None,
+                            run_nnue_white_path if use_nnue else None,
+                        )
+                        for p in ps
+                    ]
+                )
                 probe_bin, probe_sha, _ = p_bins[0]
                 for m in cfg["matchups"]:
                     mid = int(m["matchup_id"])
@@ -12420,7 +12578,36 @@ class ClusterWorker:
                     if self._sync_weights_from_coordinator() > 0:
                         self._send_heartbeat()
                 if need_e_sync:
+                    prev_pb = self.engine_mgr.available_prebuilt_commits()
                     self._sync_engines_from_coordinator()
+                    if self.prebuilt_only and self.engine_mgr.available_prebuilt_commits() != prev_pb:
+                        self._send_heartbeat()
+
+                if self.prebuilt_only:
+                    if self._coordinator_caps is None or "engine_artifacts" not in self._coordinator_caps:
+                        self._refresh_coordinator_caps(force=True)
+                    if self._coordinator_caps is None:
+                        print(
+                            f"[worker:{self.name}] --prebuilt-only waiting: unable to reach Coordinator /api/health",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        self._stop_event.wait(self.poll_s)
+                        continue
+                    if "engine_artifacts" not in self._coordinator_caps:
+                        print(
+                            f"[worker:{self.name}] --prebuilt-only refused: Coordinator lacks 'engine_artifacts' capability "
+                            "(upgrade Coordinator or run without --prebuilt-only)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        if self.idle_exit_s > 0.0:
+                            if self._idle_since is None:
+                                self._idle_since = time.monotonic()
+                            elif time.monotonic() - self._idle_since >= self.idle_exit_s:
+                                break
+                        self._stop_event.wait(self.poll_s)
+                        continue
 
                 with self._state_lock:
                     claim_nnue_shas = (
@@ -12472,6 +12659,8 @@ class ClusterWorker:
                         prev_commits = self.engine_mgr.available_prebuilt_commits()
                         self._sync_engines_from_coordinator()
                         if self.engine_mgr.available_prebuilt_commits() != prev_commits:
+                            if self.prebuilt_only:
+                                self._send_heartbeat()
                             synced_any = True
                     if synced_any:
                         continue
