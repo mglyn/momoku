@@ -51,6 +51,9 @@ class Accumulator {
 		assert(currentVersion > 0);
 		--currentVersion;
 	}
+	bool isDeferred() const {
+		return deferred[currentVersion];
+	}
 	std::tuple<float, float, float> evaluateValue(const Weight& w) const;
 	void evaluatePolicy(const Weight& w, const int* candidates, int count, float* scores) const;
 
