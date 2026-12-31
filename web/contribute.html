@@ -334,7 +334,17 @@ th { color: var(--muted); font-weight: 600; font-size: 12px }
       </div>
       <button id="btn-copy-native" type="button">复制一键命令</button>
     </div>
+    <div id="native-xorigin-warn" class="notice warn hidden" style="margin-top:0;margin-bottom:8px">
+      <div id="native-xorigin-text"></div>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
+        <input id="native-confirm-xorigin" type="checkbox">
+        <span id="native-xorigin-confirm-label">我确认信任该跨源调度中心，并允许从该地址下载脚本</span>
+      </label>
+    </div>
     <pre id="native-cmd-pre" class="cmd-pre"></pre>
+    <div id="native-http-note" class="native-foot hidden" style="color:var(--yellow)">
+      提示：当前调度中心使用明文 HTTP 地址，仅建议在可信局域网或确认可信的社区节点上运行（公网部署推荐 HTTPS）。
+    </div>
     <div class="native-foot">
       自动拉取官方 SHA-256 校验的便携 Python（如未安装）+ 与本机 CPU 匹配的 AVX2 / AVX2-VNNI / AVX-512 二进制 + Mix9SVQ 权重；默认低优先级不卡日常，Ctrl+C 优雅归还任务。
     </div>

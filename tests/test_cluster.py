@@ -11095,7 +11095,7 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
                     else:
                         wi += 1
                     moves.append(mv)
-                    search.append({"depth": 5, "seldepth": 7, "score": 15, "bound": None, "nodes": 400})
+                    search.append({"depth": 5, "seldepth": 7, "score": 15, "bound": None, "nodes": 400, "pv": [mv]})
                     if is_b and bi == len(b_line):
                         break
                 game = {"winner": "black", "end": "five", "moves": moves, "search": search, "plies": len(moves)}
@@ -11271,7 +11271,12 @@ const unixCmd = c.buildNativeJoinCommand({
 });
 console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
 """
-                r_node = subprocess.run([node_bin, "-e", js_test, str(web_dir)], capture_output=True, text=True)
+                r_node = subprocess.run(
+                    [node_bin, "-e", js_test, str(web_dir)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
                 self.assertEqual(r_node.returncode, 0, r_node.stderr)
                 out_js = json.loads(r_node.stdout)
                 self.assertIn("$env:MOMOKU_SERVER='http://10.0.0.1:8765'", out_js["winCmd"])
@@ -11297,6 +11302,511 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
             srv_n.shutdown()
             srv_n.server_close()
             store_n.close()
+
+    def test_native_quick_join_astra_r1_regressions(self) -> None:
+        """Regression tests for Astra R1 P1-01..P1-03, P2-01..P2-06, and P3-01..P3-03."""
+        eng_dir = self.tmp_path / "r1_engines"
+        eng_dir.mkdir()
+        admin_tok = "adm-r1"
+        worker_tok = "wrk-r1"
+        store_r = mc.ClusterStore(self.tmp_path / "r1.db", engines_dirs=[eng_dir])
+        srv_r = mc.ClusterHTTPServer(("127.0.0.1", 0), store_r, admin_tok, worker_token=worker_tok)
+        t_r = threading.Thread(target=srv_r.serve_forever, daemon=True)
+        t_r.start()
+        r_url = f"http://127.0.0.1:{srv_r.server_address[1]}"
+
+        host_plat = mc.normalize_artifact_platform(platform.system())
+        host_arch = mc.normalize_artifact_arch(platform.machine())
+        fast_isa = "avx512vnni" if host_arch == "amd64" else "neon_dotprod"
+        safe_isa = "avx2" if host_arch == "amd64" else "neon"
+        ext = ".exe" if host_plat == "windows" else ""
+
+        try:
+            # 1. P2-01: Identical binary bytes uploaded for COMMIT_A and COMMIT_B coexist across restarts.
+            same_bin = self.tmp_path / f"same_bin{ext}"
+            same_bin.write_bytes(b"IDENTICAL-REPRODUCIBLE-BINARY-BYTES")
+            u_a = mc.http_upload_engine(
+                r_url, same_bin, commit=COMMIT_A, platform_name=host_plat, arch=host_arch, isa=safe_isa, token=admin_tok
+            )
+            u_b = mc.http_upload_engine(
+                r_url, same_bin, commit=COMMIT_B, platform_name=host_plat, arch=host_arch, isa=safe_isa, token=admin_tok
+            )
+            self.assertFalse(u_a["already_present"])
+            self.assertFalse(u_b["already_present"])
+            self.assertEqual(u_a["sha256"], u_b["sha256"])
+            listed_ab = mc.http_json(r_url, f"/api/artifacts/engines?platform={host_plat}&arch={host_arch}", token=worker_tok)
+            self.assertEqual({x["commit"] for x in listed_ab["engines"]}, {COMMIT_A, COMMIT_B})
+
+            store_re = mc.ClusterStore(self.tmp_path / "r1_reload.db", engines_dirs=[eng_dir])
+            try:
+                re_list = store_re.list_engine_artifacts(platform_filter=host_plat, arch_filter=host_arch)
+                self.assertEqual({x["commit"] for x in re_list}, {COMMIT_A, COMMIT_B})
+            finally:
+                store_re.close()
+
+            # 2. P1-01: Native community SPSA with CLI default draw_adjudication AND win_adjudication
+            #    preserves PV in spsa_games and passes server rejudge on BOTH nodes and clock+nodestime!
+            ckey = store_r.create_contributor_key("qq-group", trust_level="community", scope="browser_spsa")
+            default_draw = mt.normalize_draw_adjudication(None)
+            default_win = mt.normalize_win_adjudication(None)
+            spsa_nodes = store_r.create_spsa_job(
+                {
+                    "name": "r1-spsa-default-adj-nodes",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "nodes",
+                    "nodes": 1000,
+                    "pairs_per_batch": 1,
+                    "total_batches": 1,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "draw_adjudication": default_draw,
+                    "win_adjudication": default_win,
+                    "allow_browser": True,
+                }
+            )
+            spsa_nt = store_r.create_spsa_job(
+                {
+                    "name": "r1-spsa-default-adj-nodestime",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "clock",
+                    "tc": "20+0.2",
+                    "nodestime": 400,
+                    "pairs_per_batch": 1,
+                    "total_batches": 1,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "draw_adjudication": default_draw,
+                    "win_adjudication": default_win,
+                    "allow_browser": True,
+                }
+            )
+
+            def fake_play_with_pv(**kwargs: Any) -> dict[str, Any]:
+                op = kwargs["opening"]
+                used = set(op["moves"])
+                b_line = [f"{x},0" for x in range(5) if f"{x},0" not in used]
+                w_line = [f"{x},14" for x in range(5) if f"{x},14" not in used]
+                moves = list(op["moves"])
+                search = []
+                bi = wi = 0
+                while True:
+                    is_b = (len(moves) % 2) == 0
+                    mv = b_line[bi] if is_b else w_line[wi]
+                    if is_b:
+                        bi += 1
+                    else:
+                        wi += 1
+                    moves.append(mv)
+                    search.append({"depth": 6, "seldepth": 8, "score": 35, "bound": None, "nodes": 400, "pv": [mv, "7,7"]})
+                    if is_b and bi == len(b_line):
+                        break
+                game = {"winner": "black", "end": "five", "moves": moves, "search": search, "plies": len(moves)}
+                return {
+                    "pair_idx": kwargs["pair_idx"],
+                    "opening_id": op["id"],
+                    "pair_bin": 2,
+                    "cand_wins": 1,
+                    "draws": 0,
+                    "cand_losses": 1,
+                    "game_cand_black": game,
+                    "game_cand_white": game,
+                }
+
+            w_p1_args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", r_url,
+                    "--token", ckey["token"],
+                    "--name", "PV群友",
+                    "--worker-id", "nat-aabbccddeeff",
+                    "--repo", str(self.tmp_path / "no_repo"),
+                    "--work-dir", str(self.tmp_path / "work_p1_01"),
+                    "--max-threads", "1",
+                    "--slots", "1",
+                    "--sync-engines",
+                    "--prebuilt-only",
+                    "--poll", "0.05",
+                    "--idle-exit", "0.01",
+                    "--max-loops", "6",
+                ]
+            )
+            w_p1 = mc.ClusterWorker(w_p1_args)
+            w_p1.engine_mgr.host_isa_order = [fast_isa, safe_isa, "scalar"]
+            with patch.object(mc, "probe_engine_binary", return_value=(True, safe_isa.upper())), patch.object(
+                mt, "supports_nodestime", return_value=True
+            ), patch.object(mt, "play_opening_pair", side_effect=fake_play_with_pv):
+                w_p1.run()
+
+            self.assertEqual(store_r.get_job_detail(spsa_nodes["job_id"])["status"], "COMPLETED")
+            self.assertEqual(store_r.get_job_detail(spsa_nt["job_id"])["status"], "COMPLETED")
+            for sjid in (spsa_nodes["job_id"], spsa_nt["job_id"]):
+                rj = json.loads(
+                    store_r.conn.execute("SELECT result_json FROM tasks WHERE job_id=? AND task_idx=0", (sjid,)).fetchone()[
+                        "result_json"
+                    ]
+                )
+                self.assertTrue(rj.get("spsa_games_verified"))
+
+            # 3. P1-03: Multi-commit SPRT resolves BOTH sides to the highest COMMON working ISA!
+            #    Scenario A: Worker has COMMIT_A(safe_isa) cached, then admin uploads COMMIT_B(fast_isa) ONLY on B
+            #    (while COMMIT_A has safe_isa and COMMIT_B has both fast_isa + safe_isa) -> MUST run BOTH at safe_isa!
+            #    Scenario B: Admin uploads fast_isa for COMMIT_A too -> MUST upgrade BOTH sides to fast_isa (never safe vs fast)!
+            fast_a = self.tmp_path / f"fast_a{ext}"
+            fast_b = self.tmp_path / f"fast_b{ext}"
+            fast_a.write_bytes(b"FAST-ISA-COMMIT-A")
+            fast_b.write_bytes(b"FAST-ISA-COMMIT-B")
+            fast_a_sha = mt.sha256_file(fast_a)
+            fast_b_sha = mt.sha256_file(fast_b)
+            mc.http_upload_engine(
+                r_url, fast_b, commit=COMMIT_B, platform_name=host_plat, arch=host_arch, isa=fast_isa, token=admin_tok
+            )
+
+            sprt_pair = store_r.create_sprt_job(
+                {
+                    "name": "r1-sprt-isa-parity",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "openings": str(self.book),
+                    "min_pairs": 1,
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            seen_pair_shas: list[tuple[str, str]] = []
+
+            def spy_sprt_play(**kwargs: Any) -> dict[str, Any]:
+                seen_pair_shas.append((mt.sha256_file(kwargs["base_bin"]), mt.sha256_file(kwargs["cand_bin"])))
+                return fake_play_with_pv(**kwargs)
+
+            w_sprt_args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", r_url,
+                    "--token", worker_tok,
+                    "--name", "parity-node",
+                    "--worker-id", "nat-111122223333",
+                    "--repo", str(self.tmp_path / "no_repo"),
+                    "--work-dir", str(self.tmp_path / "work_p1_03"),
+                    "--max-threads", "1",
+                    "--slots", "1",
+                    "--sync-engines",
+                    "--prebuilt-only",
+                    "--poll", "0.05",
+                    "--idle-exit", "0.01",
+                    "--max-loops", "3",
+                ]
+            )
+            w_sprt = mc.ClusterWorker(w_sprt_args)
+            w_sprt.engine_mgr.host_isa_order = [fast_isa, safe_isa, "scalar"]
+            with patch.object(mc, "probe_engine_binary", return_value=(True, "OK")), patch.object(
+                mt, "play_opening_pair", side_effect=spy_sprt_play
+            ):
+                w_sprt.run()
+            # Common ISA between A={safe_isa} and B={fast_isa, safe_isa} is safe_isa -> BOTH use same_bin SHA!
+            self.assertEqual(seen_pair_shas, [(u_a["sha256"], u_b["sha256"])])
+
+            # Now upload fast_isa for COMMIT_A too -> BOTH sides must upgrade together to fast_isa (never safe vs fast)!
+            mc.http_upload_engine(
+                r_url, fast_a, commit=COMMIT_A, platform_name=host_plat, arch=host_arch, isa=fast_isa, token=admin_tok
+            )
+            sprt_pair2 = store_r.create_sprt_job(
+                {
+                    "name": "r1-sprt-isa-upgrade",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "openings": str(self.book),
+                    "min_pairs": 1,
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            seen_pair_shas.clear()
+            w_sprt2 = mc.ClusterWorker(w_sprt_args)
+            w_sprt2.engine_mgr.host_isa_order = [fast_isa, safe_isa, "scalar"]
+            with patch.object(mc, "probe_engine_binary", return_value=(True, "OK")), patch.object(
+                mt, "play_opening_pair", side_effect=spy_sprt_play
+            ):
+                w_sprt2.run()
+            self.assertEqual(seen_pair_shas, [(fast_a_sha, fast_b_sha)])
+            self.assertEqual(store_r.get_job_detail(sprt_pair["job_id"])["done_tasks"], 1)
+            self.assertEqual(store_r.get_job_detail(sprt_pair2["job_id"])["done_tasks"], 1)
+
+            # 4. P2-02: Per-server prebuilt cache isolation — switching Coordinator never serves old server's binary!
+            eng_dir2 = self.tmp_path / "r1_engines_srv2"
+            eng_dir2.mkdir()
+            store_r2 = mc.ClusterStore(self.tmp_path / "r1_srv2.db", engines_dirs=[eng_dir2])
+            srv_r2 = mc.ClusterHTTPServer(("127.0.0.1", 0), store_r2, admin_tok, worker_token=worker_tok)
+            t_r2 = threading.Thread(target=srv_r2.serve_forever, daemon=True)
+            t_r2.start()
+            r2_url = f"http://127.0.0.1:{srv_r2.server_address[1]}"
+            try:
+                srv2_bin = self.tmp_path / f"srv2_a{ext}"
+                srv2_bin.write_bytes(b"SERVER-2-DIFFERENT-BINARY")
+                srv2_sha = mt.sha256_file(srv2_bin)
+                mc.http_upload_engine(
+                    r2_url, srv2_bin, commit=COMMIT_A, platform_name=host_plat, arch=host_arch, isa=safe_isa, token=admin_tok
+                )
+                # Point a second manager at the SAME work_dir (`work_p1_03`) but DIFFERENT Coordinator `r2_url`.
+                mgr_s2 = mc.WorkerEngineManager(
+                    repo_dir=self.tmp_path / "no_repo",
+                    work_dir=self.tmp_path / "work_p1_03",
+                    preset="auto",
+                    local_bins={},
+                    build_jobs=1,
+                    sync_engines=True,
+                    prebuilt_only=True,
+                    server_url=r2_url,
+                    token=worker_tok,
+                    host_platform=host_plat,
+                    host_arch=host_arch,
+                    host_isa_order=[fast_isa, safe_isa, "scalar"],
+                )
+                mgr_s2.sync_engines_from_coordinator()
+                # COMMIT_B was cached in work_p1_03 from srv1, so srv2 MUST NOT advertise it!
+                self.assertEqual(mgr_s2.available_prebuilt_commits(), {COMMIT_A})
+                with patch.object(mc, "probe_engine_binary", return_value=(True, safe_isa.upper())):
+                    _, got_s2_sha, _ = mgr_s2.resolve(COMMIT_A, COMMIT_A)
+                self.assertEqual(got_s2_sha, srv2_sha)
+            finally:
+                srv_r2.shutdown()
+                srv_r2.server_close()
+                store_r2.close()
+
+            # 5. P2-03: Real probe_engine_binary() rejects `nnue 0` when nnue_path is requested WITHOUT blacklisting ISA!
+            fake_nnue_file = self.tmp_path / "fake.bin.lz4"
+            fake_nnue_file.write_bytes(b"nnue-stub")
+            stub_exe = self.tmp_path / f"stub_bin{ext}"
+            stub_exe.write_bytes(b"stub")
+
+            class _FakeCompleted:
+                def __init__(self, stdout: str, returncode: int = 0) -> None:
+                    self.stdout = stdout
+                    self.stderr = ""
+                    self.returncode = returncode
+
+            with patch.object(
+                subprocess,
+                "run",
+                return_value=_FakeCompleted(
+                    "info string nnue_isa AVX2\nuciok\nreadyok\ninfo eval cp 0 wdl 500 0 500 nnue 0\n"
+                ),
+            ):
+                ok_n0, msg_n0 = mc.probe_engine_binary(stub_exe, nnue_path=fake_nnue_file, rule="freestyle")
+            self.assertFalse(ok_n0)
+            self.assertEqual(msg_n0, "nnue_load_failed")
+
+            with patch.object(
+                subprocess,
+                "run",
+                return_value=_FakeCompleted(
+                    "info string nnue_isa AVX2\nuciok\nreadyok\ninfo eval cp 12 wdl 520 0 480 nnue 1\n"
+                ),
+            ):
+                ok_n1, msg_n1 = mc.probe_engine_binary(stub_exe, nnue_path=fake_nnue_file, rule="freestyle")
+            self.assertTrue(ok_n1)
+            self.assertEqual(msg_n1, "AVX2")
+
+            mgr_n0 = mc.WorkerEngineManager(
+                repo_dir=self.tmp_path / "no_repo",
+                work_dir=self.tmp_path / "work_n0",
+                preset="auto",
+                local_bins={},
+                build_jobs=1,
+                sync_engines=True,
+                prebuilt_only=True,
+                server_url=r_url,
+                token=worker_tok,
+                host_platform=host_plat,
+                host_arch=host_arch,
+                host_isa_order=[fast_isa, safe_isa, "scalar"],
+            )
+            mgr_n0.sync_engines_from_coordinator()
+            with patch.object(mc, "probe_engine_binary", return_value=(False, "nnue_load_failed")):
+                with self.assertRaises(RuntimeError) as n0_ctx:
+                    mgr_n0.resolve(COMMIT_A, COMMIT_A, probe_nnue_path=fake_nnue_file, probe_rule="freestyle")
+            self.assertIn("nnue 0", str(n0_ctx.exception))
+            # CPU ISA MUST NOT be globally blacklisted for a weight/rule load failure!
+            self.assertEqual(mgr_n0._unsupported_isas, set())
+
+            # 6. P2-04: --prebuilt-only refuses to claim against an older Coordinator lacking 'engine_artifacts'.
+            spsa_old_chk = store_r.create_spsa_job(
+                {
+                    "name": "r1-old-coord-unclaimed",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "pairs_per_batch": 1,
+                    "total_batches": 1,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                }
+            )
+            w_old_args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", r_url,
+                    "--token", worker_tok,
+                    "--name", "old-coord-guard",
+                    "--worker-id", "nat-999988887777",
+                    "--repo", str(self.tmp_path / "no_repo"),
+                    "--work-dir", str(self.tmp_path / "work_old_guard"),
+                    "--max-threads", "1",
+                    "--slots", "1",
+                    "--sync-engines",
+                    "--prebuilt-only",
+                    "--poll", "0.05",
+                    "--idle-exit", "0.01",
+                    "--max-loops", "3",
+                ]
+            )
+            w_old = mc.ClusterWorker(w_old_args)
+            orig_http_json = mc.http_json
+
+            def legacy_health_http_json(server_url: str, path: str, *a: Any, **kw: Any) -> dict[str, Any]:
+                resp = orig_http_json(server_url, path, *a, **kw)
+                if path == "/api/health":
+                    resp = dict(resp)
+                    resp["capabilities"] = [c for c in (resp.get("capabilities") or []) if c != "engine_artifacts"]
+                return resp
+
+            with patch.object(mc, "http_json", side_effect=legacy_health_http_json):
+                w_old.run()
+            self.assertEqual(store_r.get_job_detail(spsa_old_chk["job_id"])["status"], "queued")
+
+            # 7. P3-01: Heartbeat prebuilt_commits_json drives exact dashboard compatibility counts.
+            store_r.upsert_worker_heartbeat(
+                {
+                    "worker_id": "nat-compat-empty",
+                    "name": "empty-pb",
+                    "platform": "Windows",
+                    "arch": "AMD64",
+                    "slots": 2,
+                    "max_threads": 2,
+                    "capabilities": list(mc.WORKER_CAPABILITIES),
+                    "prebuilt_commits": [],
+                },
+                auth_contributor="admin",
+                auth_trust_level="trusted",
+            )
+            store_r.upsert_worker_heartbeat(
+                {
+                    "worker_id": "nat-compat-ready",
+                    "name": "ready-pb",
+                    "platform": "Windows",
+                    "arch": "AMD64",
+                    "slots": 2,
+                    "max_threads": 2,
+                    "capabilities": list(mc.WORKER_CAPABILITIES),
+                    "prebuilt_commits": [COMMIT_A],
+                },
+                auth_contributor="admin",
+                auth_trust_level="trusted",
+            )
+            rows_pb = store_r.conn.execute(
+                "SELECT * FROM workers WHERE worker_id IN ('nat-compat-empty', 'nat-compat-ready')"
+            ).fetchall()
+            cfg_spsa = json.loads(
+                store_r.conn.execute("SELECT config_json FROM jobs WHERE job_id=?", (spsa_old_chk["job_id"],)).fetchone()[
+                    "config_json"
+                ]
+            )
+            self.assertEqual(store_r._count_compatible_online_workers("spsa", cfg_spsa, 1, rows_pb), 1)
+
+            # 8. P1-02 + P3-02: /join.ps1 uses .zip extension for Expand-Archive + scoped worker_id; verify real PS5.1.
+            ps1_src = mc.render_join_ps1(r_url)
+            sh_src = mc.render_join_sh(r_url)
+            self.assertIn("python-runtime.tmp.zip", ps1_src)
+            self.assertNotIn('"$zipName.tmp"', ps1_src)
+            self.assertIn("worker_id_$ScopeHash.txt", ps1_src)
+            self.assertIn("worker_id_{scope_h}.txt", sh_src)
+            if sys.platform == "win32" and shutil.which("powershell"):
+                import zipfile
+
+                z_path = self.tmp_path / "python-runtime.tmp.zip"
+                z_out = self.tmp_path / "py_extracted"
+                with zipfile.ZipFile(z_path, "w") as zf:
+                    zf.writestr("hello.txt", "ok")
+                ps_chk = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        f"Expand-Archive -Path '{z_path}' -DestinationPath '{z_out}' -Force",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(ps_chk.returncode, 0, ps_chk.stderr)
+                self.assertEqual((z_out / "hello.txt").read_text(encoding="utf-8"), "ok")
+
+            # 9. P2-05 + P2-06: Cross-origin trust classification & PowerShell Unicode smart-quote escaping.
+            node_bin = shutil.which("node")
+            if node_bin:
+                web_dir = REPO_ROOT / "web"
+                js_r1 = r"""
+const path = require("path");
+const c = require(path.resolve(process.argv[1], "contribute.js"));
+const smartName = "O\u2019Neil \u2018test\u201a\u201b'x";
+const psCmd = c.buildNativeJoinCommand({
+  os: "windows",
+  serverUrl: "https://cluster.example.com",
+  token: "mk_123",
+  name: smartName,
+  slots: 4,
+  maskToken: false,
+});
+const tSame = c.classifyNativeServerTrust("http://10.0.0.1:8765", "http://10.0.0.1:8765");
+const tCross = c.classifyNativeServerTrust("https://evil.example", "https://trusted.example");
+const tLoop = c.classifyNativeServerTrust("http://127.0.0.1:8765", "http://127.0.0.1:8765");
+const tHttps = c.classifyNativeServerTrust("https://cluster.example.com", "https://cluster.example.com");
+console.log(JSON.stringify({ psCmd, tSame, tCross, tLoop, tHttps }));
+"""
+                rn = subprocess.run(
+                    [node_bin, "-e", js_r1, str(web_dir)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(rn.returncode, 0, rn.stderr)
+                d_r1 = json.loads(rn.stdout)
+                self.assertFalse(d_r1["tSame"]["requiresConfirm"])
+                self.assertTrue(d_r1["tCross"]["requiresConfirm"])
+                self.assertTrue(d_r1["tLoop"]["isLoopback"])
+                self.assertTrue(d_r1["tHttps"]["isHttps"])
+                self.assertIn("O\u2019\u2019Neil \u2018\u2018test\u201a\u201a\u201b\u201b''x", d_r1["psCmd"])
+                if sys.platform == "win32" and shutil.which("powershell"):
+                    # Parse the exact generated PowerShell command with real PowerShell 5.1 parser (zero syntax errors!).
+                    ps_parse = subprocess.run(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-Command",
+                            "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                            "$src = [Console]::In.ReadToEnd(); $t=$null; $e=$null; "
+                            "[System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$t, [ref]$e) | Out-Null; "
+                            "Write-Output $e.Count",
+                        ],
+                        input=d_r1["psCmd"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(ps_parse.returncode, 0, ps_parse.stderr)
+                    self.assertEqual(ps_parse.stdout.strip(), "0")
+        finally:
+            srv_r.shutdown()
+            srv_r.server_close()
+            store_r.close()
 
 
 if __name__ == "__main__":
