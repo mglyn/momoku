@@ -5111,8 +5111,11 @@ class ClusterStore:
             raise ValueError(f"SPSA requires threads=1, got {threads}")
         hash_mb = _require_positive_int(16 if spec.get("hash_mb") is None else spec["hash_mb"], "hash_mb")
         seed = int(spec.get("seed", 42))
+        allow_browser = _require_optional_bool(spec.get("allow_browser"), "allow_browser", default=False)
+        default_pairs_per_batch = 1 if allow_browser else 2
         pairs_per_batch = _require_positive_int(
-            2 if spec.get("pairs_per_batch") is None else spec["pairs_per_batch"], "pairs_per_batch"
+            default_pairs_per_batch if spec.get("pairs_per_batch") is None else spec["pairs_per_batch"],
+            "pairs_per_batch",
         )
         if pairs_per_batch > 64:
             raise ValueError(f"SPSA pairs_per_batch must be <= 64, got {pairs_per_batch}")
@@ -5158,7 +5161,6 @@ class ClusterStore:
             raise ValueError(f"SPSA nodestime={nodestime} requires mode='clock' (got mode={mode!r})")
         if nodestime > 0 and not getattr(self, "_has_nodestime_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create nodestime jobs")
-        allow_browser = _require_optional_bool(spec.get("allow_browser"), "allow_browser", default=False)
         if allow_browser and not getattr(self, "_has_browser_spsa_trigger", False):
             raise RuntimeError("SQLite JSON1 support is required to create allow_browser SPSA jobs")
         if allow_browser and not (mode == "nodes" or (mode == "clock" and nodestime > 0)):
@@ -5340,6 +5342,7 @@ class ClusterStore:
             "kind": "spsa",
             "rule": rule,
             "params": len(params),
+            "pairs_per_batch": pairs_per_batch,
             "total_batches": total_batches,
             "total_pairs": total_pairs,
             "engine_kind": engine_kind,
@@ -7313,6 +7316,7 @@ class ClusterStore:
             applied_spsa: list[tuple[int, dict[str, Any]]] = []
             applied_non_fault_count = 0
             compute_sec_inc = 0.0
+            obs_nps_vals: list[float] = []
             job_threads_mult = max(1, int(job["required_threads"] or 1))
             for orig_idx, res, tidx, epoch, verified_games in to_apply:
                 stored = dict(res)
@@ -7337,6 +7341,15 @@ class ClusterStore:
                     dur_val = stored.get("duration_s")
                     if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool) and math.isfinite(float(dur_val)):
                         compute_sec_inc += max(0.0, min(float(dur_val), 7200.0)) * job_threads_mult
+                    for nps_key in ("avg_nps_a", "avg_nps_b"):
+                        nv = stored.get(nps_key)
+                        if (
+                            isinstance(nv, (int, float))
+                            and not isinstance(nv, bool)
+                            and math.isfinite(float(nv))
+                            and 0.0 < float(nv) <= 1e9
+                        ):
+                            obs_nps_vals.append(float(nv))
                     if job["kind"] == "spsa":
                         applied_spsa.append((tidx, stored))
                     self.conn.execute(
@@ -7356,10 +7369,18 @@ class ClusterStore:
 
             if applied_non_fault_count > 0:
                 pairs_inc = sum(int(r.get("spsa_pairs", 1)) for _, r in applied_spsa) if job["kind"] == "spsa" else applied_non_fault_count
-                self.conn.execute(
-                    "UPDATE workers SET pairs_done = pairs_done + ?, compute_seconds = compute_seconds + ?, last_seen=? WHERE worker_id=?",
-                    (pairs_inc, compute_sec_inc, now, worker_id),
-                )
+                obs_nps_int = max(1, int(round(sum(obs_nps_vals) / len(obs_nps_vals)))) if obs_nps_vals else 0
+                if obs_nps_int > 0:
+                    self.conn.execute(
+                        "UPDATE workers SET pairs_done = pairs_done + ?, compute_seconds = compute_seconds + ?, "
+                        "last_nps = CASE WHEN last_nps <= 0 THEN ? ELSE last_nps END, last_seen=? WHERE worker_id=?",
+                        (pairs_inc, compute_sec_inc, obs_nps_int, now, worker_id),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE workers SET pairs_done = pairs_done + ?, compute_seconds = compute_seconds + ?, last_seen=? WHERE worker_id=?",
+                        (pairs_inc, compute_sec_inc, now, worker_id),
+                    )
 
             if consec_events:
                 cur_consec = int(wrow["consec_faults"] or 0) if wrow is not None else 0
@@ -8609,6 +8630,7 @@ class ClusterStore:
                         "total_batches": int(sm.get("total_batches", cfg.get("total_batches", 0))),
                         "pairs_done": int(sm.get("pairs_done", 0)),
                         "total_pairs": int(sm.get("total_pairs", cfg.get("total_pairs", 0))),
+                        "pairs_per_batch": int(cfg.get("pairs_per_batch", 2)),
                         "budget_label": format_budget_label(cfg),
                     }
                 )
@@ -11022,12 +11044,30 @@ class ClusterWorker:
         median_nps = int(probe["median_nps"])
         if can_cache:
             self._nps_cache[key] = median_nps
-        self.last_nps = median_nps
-        if probe.get("nnue_info"):
-            m = re.search(r"\(([^ )]+)", str(probe["nnue_info"]))
-            if m:
-                self.isa = m.group(1)
+        with self._state_lock:
+            self.last_nps = median_nps
+            if probe.get("nnue_info"):
+                m = re.search(r"\(([^ )]+)", str(probe["nnue_info"]))
+                if m:
+                    self.isa = m.group(1)
         return median_nps
+
+    def _record_observed_nps(self, *nps_values: float | None) -> None:
+        """Update worker telemetry NPS from completed games (essential for nodestime/nodes/movetime SPSA)."""
+        vals = [
+            float(v)
+            for v in nps_values
+            if isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(float(v))
+            and 0.0 < float(v) <= 1e9
+        ]
+        if not vals:
+            return
+        obs = sum(vals) / len(vals)
+        with self._state_lock:
+            prev = int(self.last_nps or 0)
+            self.last_nps = max(1, int(round(obs if prev <= 0 else (0.5 * prev + 0.5 * obs))))
 
     def _sync_weights_from_coordinator(self) -> int:
         """Opt-in (--sync-weights / MOMOKU_SYNC_WEIGHTS=1): fetch missing NNUE weights hosted by this Coordinator."""
@@ -11349,6 +11389,8 @@ class ClusterWorker:
             forfeit = g1.get("forfeit") or g2.get("forfeit")
             d1, n1 = summarize_game_telemetry(g1)
             d2, n2 = summarize_game_telemetry(g2)
+            if not forfeit:
+                self._record_observed_nps(n1, n2)
             pair_anoms = mt.detect_pair_anomalies(pair, max_per_game=3, tc_ms=tc_ms)[:6]
             for ev in pair_anoms:
                 if ev.get("severity") == "high":
@@ -11540,6 +11582,7 @@ class ClusterWorker:
                 if f_pair:
                     forfeit = f_pair
                     break
+                self._record_observed_nps(n1, n2)
                 if include_spsa_games:
                     def _compact_game(g: dict[str, Any]) -> dict[str, Any]:
                         return {
@@ -13628,7 +13671,7 @@ def cmd_submit_spsa(args: argparse.Namespace) -> int:
         "nnue_sha256": nnue_sha256,
         "nnue_black_sha256": nnue_black_sha256,
         "nnue_white_sha256": nnue_white_sha256,
-        "pairs_per_batch": args.pairs_per_batch,
+        "pairs_per_batch": (1 if allow_browser else 2) if args.pairs_per_batch is None else args.pairs_per_batch,
         "total_batches": args.total_batches,
         "total_pairs": args.total_pairs,
         **({"schedule": schedule} if (schedule == "fishtest" or c_mult != 1.0 or getattr(args, "schedule", None) is not None) else {}),
@@ -14435,7 +14478,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_spsa.add_argument("--category", default=None, help="Legacy parameter category from src/search_params.h (pruning, ordering, nnue, aspiration, time, all; excludes fixed/inactive scopes)")
     p_spsa.add_argument("--params", default=None, help="Comma-separated parameter names from src/search_params.h")
     p_spsa.add_argument("--param-spec", action="append", default=[], help="Explicit parameter spec 'Name=Init:Min:Max:Step' (repeatable)")
-    p_spsa.add_argument("--pairs-per-batch", type=int, default=2, help="Opening pairs played per async SPSA micro-batch (default: 2)")
+    p_spsa.add_argument(
+        "--pairs-per-batch",
+        type=int,
+        default=None,
+        help="Opening pairs played per async SPSA micro-batch (default: 1 when --allow-browser, else 2)",
+    )
     p_spsa.add_argument("--total-batches", type=int, default=2000, help="Total async SPSA update micro-batches (default: 2000)")
     p_spsa.add_argument("--total-pairs", type=int, default=None, help="Alternative to --total-batches: total opening pairs")
     p_spsa.add_argument(

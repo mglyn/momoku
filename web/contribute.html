@@ -1,11 +1,11 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
-<!-- Momoku SPSA Volunteer Compute Page (native AVX quick-join + zero-install Browser WASM). -->
+<!-- Momoku SPSA Volunteer Compute Page (minimalist setup: CLI native AVX + multi-board Browser WASM). -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Momoku · 社区算力贡献中心</title>
+<title>Momoku · 社区算力贡献</title>
 <style>
 :root {
   color-scheme: dark;
@@ -110,7 +110,7 @@ main {
   margin: 0 auto;
   padding: 16px 16px 28px;
   display: grid;
-  grid-template-columns: 1.15fr 0.85fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
 }
 .card {
@@ -142,16 +142,15 @@ h2 {
   padding-bottom: 9px;
 }
 .h2-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap }
-.form-grid {
+.setup-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 11px;
+  grid-template-columns: minmax(220px, 1fr) minmax(260px, 1.25fr);
+  gap: 14px;
+  align-items: center;
 }
 .field { display: flex; flex-direction: column; gap: 5px }
 .field label { font-size: 12px; color: var(--muted); font-weight: 500 }
-.field label code { color: var(--code); font-family: "Cascadia Code", Consolas, ui-monospace, monospace }
-.field input[type="text"],
-.field input[type="password"] {
+.field input[type="text"] {
   background: var(--surface-alt);
   color: var(--text-strong);
   border: 1px solid var(--border-strong);
@@ -161,15 +160,14 @@ h2 {
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-.field input[type="text"]:focus,
-.field input[type="password"]:focus {
+.field input[type="text"]:focus {
   border-color: var(--blue);
   box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16);
 }
 .field input:disabled { opacity: 0.55 }
 .slider-row { display: flex; align-items: center; gap: 10px; padding: 6px 0 }
 .slider-row input[type="range"] { flex: 1; accent-color: var(--blue); cursor: pointer }
-.btn-row { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap }
+.btn-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap }
 button {
   cursor: pointer;
   border: 1px solid rgba(56, 189, 248, 0.35);
@@ -202,43 +200,116 @@ button.ghost {
 }
 button.ghost:hover { background: #263244; color: #ffffff }
 .notice {
-  margin-top: 12px;
+  margin-top: 10px;
   padding: 9px 12px;
   border-radius: 8px;
   background: rgba(14, 165, 233, 0.1);
   border: 1px solid rgba(56, 189, 248, 0.3);
   color: #bae6fd;
   font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .notice.warn {
-  background: rgba(245, 158, 11, 0.1);
-  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(251, 191, 36, 0.38);
   color: #fde68a;
+}
+.notice.err {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fecaca;
 }
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 9px;
-  margin-top: 14px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
 }
 .stat-box {
   background: var(--surface-alt);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  padding: 9px 12px;
+  padding: 8px 10px;
 }
-.stat-box span { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 2px }
-.stat-box strong { font-size: 16.5px; color: var(--teal); font-weight: 700; font-variant-numeric: tabular-nums }
-.board-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; padding-top: 2px }
-#board-canvas {
+.stat-box span { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px }
+.stat-box strong { font-size: 15px; color: var(--teal); font-weight: 700; font-variant-numeric: tabular-nums }
+.boards-section { margin-top: 14px }
+.boards-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 9px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.boards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 10px;
+}
+.mini-board-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.mini-board-card.busy { border-color: rgba(56, 189, 248, 0.34) }
+.mini-board-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.mini-board-top strong { color: var(--text-strong); font-weight: 650 }
+.mini-board-top span { color: var(--muted); font-variant-numeric: tabular-nums }
+.mini-board-canvas {
   width: 100%;
-  max-width: 316px;
   aspect-ratio: 1 / 1;
-  border-radius: 8px;
+  border-radius: 6px;
   border: 1px solid #6b4c28;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+  display: block;
 }
-#preview-meta { font-size: 12px; color: var(--muted); text-align: center }
+.mini-board-meta {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.mini-board-eta {
+  font-size: 11px;
+  color: #7dd3fc;
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.mini-prog { height: 4px; background: #1c2635; border-radius: 99px; overflow: hidden }
+.mini-prog i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, #0ea5e9, #34d399); transition: width 0.25s ease }
+.boards-empty {
+  padding: 18px 14px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  background: var(--surface-alt);
+  border: 1px dashed var(--border-strong);
+  border-radius: 9px;
+}
 .job-item {
   background: var(--surface-alt);
   border: 1px solid var(--border-subtle);
@@ -278,7 +349,7 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
 .dot-on { background: var(--green); box-shadow: 0 0 6px rgba(52, 211, 153, 0.65) }
 .empty-hint { color: var(--muted); font-size: 12.5px; padding: 8px 0 }
 #log-box {
-  height: 155px;
+  height: 135px;
   overflow-y: auto;
   background: #0b1017;
   border: 1px solid var(--border);
@@ -318,14 +389,6 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
   outline: none;
 }
 .native-controls select:focus { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16) }
-.native-controls label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-}
 .cmd-pre {
   margin: 0;
   padding: 11px 13px;
@@ -345,9 +408,48 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
   font-size: 12px;
   color: var(--muted);
 }
-@media (max-width: 820px) {
+.native-steps {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text);
+}
+.native-steps-title {
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-bottom: 5px;
+}
+.native-steps ol {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+}
+.native-steps kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #1e293b;
+  border: 1px solid #475569;
+  color: #f8fafc;
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  font-size: 11px;
+}
+.native-steps code {
+  color: var(--code);
+  font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+@media (max-width: 860px) {
   main { grid-template-columns: 1fr; padding: 10px }
-  .form-grid { grid-template-columns: 1fr }
+  .setup-grid { grid-template-columns: 1fr }
+  .stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+}
+@media (max-width: 520px) {
+  .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .boards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) }
 }
 </style>
 </head>
@@ -363,11 +465,11 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
     </span>
     <div class="brand-text">
       <h1>Momoku 社区算力贡献</h1>
-      <small>一键原生 AVX 满血跑 · 或直接打开网页免安装参与 SPSA 调优</small>
+      <small>填好昵称和核心数，选「命令行」或「网页」即可开跑</small>
     </div>
   </div>
   <div class="hdr-right">
-    <span id="wasm-info" class="tag">WASM 加载中</span>
+    <span id="wasm-info" class="tag">WASM 就绪检查中</span>
     <span id="worker-id-badge" class="tag">web-</span>
     <span id="status-pill" class="pill">未启动</span>
     <a href="/" target="_blank" rel="noopener noreferrer" class="hdr-link">查看总看板</a>
@@ -375,11 +477,29 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
 </header>
 
 <main>
-  <section class="card wide hero-avx">
+  <section class="card wide">
+    <div class="setup-grid">
+      <div class="field">
+        <label for="input-name">排行榜昵称</label>
+        <input id="input-name" type="text" maxlength="48" placeholder="例如：张三的笔记本">
+      </div>
+      <div class="field">
+        <label for="input-slots">使用核心数：<strong id="slots-val">2 核</strong></label>
+        <div class="slider-row">
+          <input id="input-slots" type="range" min="1" max="8" value="2">
+        </div>
+      </div>
+    </div>
+    <div id="missing-key-warn" class="notice err hidden">
+      <span>未检测到邀请凭证：请通过群里分享的完整邀请链接（带 <code>#key=</code>）打开本页面，无需手动填写地址或密钥。</span>
+    </div>
+  </section>
+
+  <section id="hero-avx-card" class="card wide hero-avx">
     <h2>
       <span class="h2-title">
-        <span>原生 AVX 满血加速（免编译一键跑）</span>
-        <span class="tag tag-rec">推荐 · 3–4× 速度</span>
+        <span>方式一 · 命令行一键跑（原生 AVX）</span>
+        <span class="tag tag-rec">推荐 · 快 4–8× · 锁屏不断</span>
       </span>
       <span id="native-engine-badge" class="tag">检查预编译引擎…</span>
     </h2>
@@ -389,74 +509,83 @@ tbody tr:hover { background: rgba(29, 38, 52, 0.65) }
           <option value="windows">Windows (PowerShell · 免装 Python)</option>
           <option value="unix">Linux / macOS (curl + sh)</option>
         </select>
-        <label><input id="native-mask-key" type="checkbox" checked> 界面隐藏 Key（复制时自动填入真实 Key）</label>
+        <span style="font-size:12px;color:var(--muted)">命令已隐藏显示凭证，复制时自动填入真实 Key</span>
       </div>
       <button id="btn-copy-native" type="button">复制一键命令</button>
     </div>
     <div id="native-xorigin-warn" class="notice warn hidden" style="margin-top:0;margin-bottom:9px">
-      <div id="native-xorigin-text"></div>
-      <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
-        <input id="native-confirm-xorigin" type="checkbox">
-        <span id="native-xorigin-confirm-label">我确认信任该跨源调度中心，并允许从该地址下载脚本</span>
-      </label>
+      <div>
+        <div id="native-xorigin-text"></div>
+        <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer">
+          <input id="native-confirm-xorigin" type="checkbox">
+          <span id="native-xorigin-confirm-label">我确认信任该跨源调度中心，并允许从该地址下载脚本</span>
+        </label>
+      </div>
     </div>
     <pre id="native-cmd-pre" class="cmd-pre"></pre>
+    <div id="native-guide-win" class="native-steps">
+      <div class="native-steps-title">Windows 新手 3 步打开命令行：</div>
+      <ol>
+        <li>点上方「复制一键命令」按钮；然后按键盘 <kbd>Win</kbd> + <kbd>R</kbd>（或右键左下角“开始”菜单选“终端 / PowerShell”）。</li>
+        <li>在弹出框输入 <code>powershell</code> 并按回车，打开命令行窗口。</li>
+        <li>在窗口中<strong>点击鼠标右键</strong>（或按 <kbd>Ctrl</kbd> + <kbd>V</kbd>）粘贴命令，按回车即可自动开跑；随时按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 安全退出。</li>
+      </ol>
+    </div>
+    <div id="native-guide-unix" class="native-steps hidden">
+      <div class="native-steps-title">Linux / macOS 3 步打开终端：</div>
+      <ol>
+        <li>点上方「复制一键命令」按钮；打开系统「终端 (Terminal)」（macOS 可按 <kbd>⌘</kbd> + <kbd>空格</kbd> 搜索 <code>Terminal</code>）。</li>
+        <li>按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd>（macOS 按 <kbd>⌘</kbd> + <kbd>V</kbd>）粘贴命令并按回车。</li>
+        <li>首次会自动下载匹配引擎与权重并开始贡献，随时按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 优雅归还任务并退出。</li>
+      </ol>
+    </div>
     <div id="native-http-note" class="native-foot hidden" style="color:var(--yellow)">
-      提示：当前调度中心使用明文 HTTP 地址，仅建议在可信局域网或确认可信的社区节点上运行（公网部署推荐 HTTPS）。
+      提示：当前链接为明文 HTTP 地址，仅建议在信任的社区节点上运行。
     </div>
     <div class="native-foot">
-      自动拉取官方 SHA-256 校验的便携 Python（如未安装）+ 与本机 CPU 匹配的 AVX2 / AVX2-VNNI / AVX-512 静态二进制 + Mix9SVQ 权重；默认低优先级不卡日常，Ctrl+C 优雅归还任务。
+      自动拉取官方 SHA-256 校验的便携 Python（如未安装）+ 匹配本机 CPU 的 AVX-512 / AVX2 / SSE4.1 二进制 + Mix9SVQ 权重；默认低优先级不卡日常，随时 Ctrl+C 安全退出。
     </div>
   </section>
 
-  <section class="card">
-    <h2><span class="h2-title"><span>网页端免安装配置与控制</span><span class="tag tag-web">Browser WASM</span></span></h2>
-    <div class="form-grid">
-      <div class="field">
-        <label for="input-name">排行榜昵称（同步生效于上方一键命令）</label>
-        <input id="input-name" type="text" maxlength="48" placeholder="例如：张三的笔记本">
-      </div>
-      <div class="field">
-        <label for="input-key">群邀请 Key（建议使用 <code>browser_spsa</code> 作用域社区 Key）</label>
-        <input id="input-key" type="password" placeholder="通过邀请链接自动填入">
-      </div>
-      <div class="field">
-        <label for="input-server">调度中心地址</label>
-        <input id="input-server" type="text" placeholder="默认当前服务器">
-      </div>
-      <div class="field">
-        <label for="input-slots">并行槽位数：<strong id="slots-val">2 槽</strong></label>
-        <div class="slider-row">
-          <input id="input-slots" type="range" min="1" max="8" value="2">
-        </div>
-      </div>
+  <section class="card wide">
+    <h2>
+      <span class="h2-title">
+        <span>方式二 · 网页直接跑（免下载）</span>
+        <span class="tag tag-web">Browser WASM</span>
+      </span>
+      <span style="font-size:12px;color:var(--muted)">适合临时体验 / macOS · 每批对局全下完后统一计分</span>
+    </h2>
+    <div class="btn-row">
+      <button id="btn-start" type="button">开始网页贡献</button>
+      <button id="btn-stop" type="button" class="stop hidden">停止并归还任务</button>
+      <span style="font-size:12px;color:var(--muted)">仅运行确定性 SPSA 调参任务，结果由服务端独立重判校验。</span>
     </div>
 
-    <div class="btn-row">
-      <button id="btn-start" type="button">开始网页贡献算力</button>
-      <button id="btn-stop" type="button" class="stop hidden">停止并归还任务</button>
-      <span style="font-size:12px;color:var(--muted)">仅运行固定节点数 / nodestime 确定性 SPSA，不拉取 SPRT/锦标赛；结果由服务端独立重判校验。</span>
+    <div id="browser-slow-warn" class="notice warn hidden">
+      <span id="browser-slow-warn-text"></span>
+      <button id="btn-jump-native" type="button" class="ghost">↑ 改用上方命令行（快 4–8×）</button>
     </div>
 
     <div id="http-hint" class="notice warn hidden">
-      当前为纯 IP HTTP 访问：核心计算、WASM SIMD、权重本地缓存与结果校验全部正常工作；仅浏览器自动防休眠（Wake Lock）在 HTTP 下不可用，建议保持页面前台或使用上方一键原生命令。
+      <span>当前为纯 IP HTTP 访问：浏览器防休眠（Wake Lock）不可用，切后台或息屏超过 3 分钟未完成批次会被超时回收；长时间挂机推荐用上方命令行版。</span>
     </div>
 
     <div class="stats-grid">
-      <div class="stat-box"><span>本次贡献对局对</span><strong id="stat-pairs">0</strong></div>
+      <div class="stat-box"><span>本次贡献对数</span><strong id="stat-pairs">0</strong></div>
       <div class="stat-box"><span>完成批次</span><strong id="stat-batches">0</strong></div>
       <div class="stat-box"><span>实时总速度</span><strong id="stat-nps">—</strong></div>
-      <div class="stat-box"><span>活跃 / 总槽位</span><strong id="stat-slots">0 / 0</strong></div>
-      <div class="stat-box"><span>累计搜索节点</span><strong id="stat-nodes">0k</strong></div>
+      <div class="stat-box"><span>活跃核心</span><strong id="stat-slots">0 / 0</strong></div>
+      <div class="stat-box"><span>累计节点</span><strong id="stat-nodes">0k</strong></div>
       <div class="stat-box"><span>吞吐速率</span><strong id="stat-rate">—</strong></div>
     </div>
-  </section>
 
-  <section class="card">
-    <h2><span>实时对局监控</span><small>最新一手</small></h2>
-    <div class="board-wrap">
-      <canvas id="board-canvas" width="320" height="320"></canvas>
-      <div id="preview-meta">点击“开始网页贡献算力”后显示当前对局棋盘</div>
+    <div class="boards-section">
+      <div class="boards-head">
+        <span>实时并行对局棋盘（每批全部对局下完后自动提交入账）</span>
+        <span id="boards-summary">等待启动</span>
+      </div>
+      <div id="boards-grid" class="boards-grid"></div>
+      <div id="boards-empty" class="boards-empty">点击「开始网页贡献」后，将在此同屏显示所有并行核心的缩小棋盘、当前盘数与本批预计剩余时间</div>
     </div>
   </section>
 

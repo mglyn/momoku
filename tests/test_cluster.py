@@ -12175,6 +12175,373 @@ vm.runInContext(m[1], ctx);
             self.assertFalse(res["outHasActs"])
             self.assertTrue(res["outPruneHidden"])
 
+    def test_allow_browser_spsa_1pair_default_native_nps_and_contribute_ux(self) -> None:
+        """Verify allow_browser SPSA defaults to pairs_per_batch=1, native SPSA updates last_nps,
+        and simplified contribute UX helpers (parallel mini-boards, ETA, slow warning, CLI tutorial) work."""
+        book = write_tiny_openings(self.tmp_path / "ux_spsa_book.json", 6)
+        params = [{"name": "RazorBase", "initial": 300, "min": 100, "max": 500, "step": 20.0}]
+
+        # 1a. allow_browser=True omits pairs_per_batch -> defaults to 1 (2 games per micro-batch)
+        j_browser = self.store.create_spsa_job(
+            {
+                "name": "browser-default-1p",
+                "engine_ref": COMMIT_A,
+                "engine_commit": COMMIT_A,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 5000,
+                "openings": str(book),
+                "params": params,
+                "total_pairs": 4,
+                "allow_browser": True,
+            }
+        )
+        self.assertEqual(j_browser["pairs_per_batch"], 1)
+        self.assertEqual(j_browser["total_batches"], 4)
+        self.assertEqual(self.store.get_job_detail(j_browser["job_id"])["config"]["pairs_per_batch"], 1)
+
+        # 1b. allow_browser=False omits pairs_per_batch -> preserves legacy default 2
+        j_native = self.store.create_spsa_job(
+            {
+                "name": "native-default-2p",
+                "engine_ref": COMMIT_A,
+                "engine_commit": COMMIT_A,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 5000,
+                "openings": str(book),
+                "params": params,
+                "total_pairs": 4,
+            }
+        )
+        self.assertEqual(j_native["pairs_per_batch"], 2)
+        self.assertEqual(j_native["total_batches"], 2)
+
+        # 1c. Explicit pairs_per_batch overrides default even when allow_browser=True
+        j_explicit = self.store.create_spsa_job(
+            {
+                "name": "browser-explicit-3p",
+                "engine_ref": COMMIT_A,
+                "engine_commit": COMMIT_A,
+                "no_nnue": True,
+                "mode": "nodes",
+                "nodes": 5000,
+                "openings": str(book),
+                "params": params,
+                "total_pairs": 6,
+                "pairs_per_batch": 3,
+                "allow_browser": True,
+            }
+        )
+        self.assertEqual(j_explicit["pairs_per_batch"], 3)
+        self.assertEqual(j_explicit["total_batches"], 2)
+
+        # 1d. CLI arg parser leaves --pairs-per-batch default as None so cmd_submit_spsa resolves 1 vs 2
+        parser = mc.build_parser()
+        ns_b = parser.parse_args(
+            ["submit-spsa", "--server", self.url, "--engine-ref", COMMIT_A, "--allow-browser", "--mode", "nodes"]
+        )
+        self.assertIsNone(ns_b.pairs_per_batch)
+
+        # 1e. /api/leaderboard exposes pairs_per_batch on browser_jobs
+        lb = self.store.get_leaderboard()
+        by_id = {j["job_id"]: j for j in lb["browser_jobs"]}
+        self.assertEqual(by_id[j_browser["job_id"]]["pairs_per_batch"], 1)
+        self.assertEqual(by_id[j_explicit["job_id"]]["pairs_per_batch"], 3)
+
+        # 2a. ClusterWorker._record_observed_nps updates from 0 and smooths via EMA while rejecting bad inputs
+        w_inst = mc.ClusterWorker.__new__(mc.ClusterWorker)
+        w_inst._state_lock = threading.Lock()
+        w_inst.last_nps = 0
+        w_inst._record_observed_nps(None, 0, -5, True, float("nan"), float("inf"))
+        self.assertEqual(w_inst.last_nps, 0)
+        w_inst._record_observed_nps(280000.0, 290000.0)
+        self.assertEqual(w_inst.last_nps, 285000)
+        w_inst._record_observed_nps(305000.0)
+        self.assertEqual(w_inst.last_nps, 295000)
+
+        # 2b. Server submit_results backfills workers.last_nps only when <= 0 and only from accepted results
+        wid_zero = "nat-spsa-zero-nps"
+        self.store.upsert_worker_heartbeat(
+            {
+                "worker_id": wid_zero,
+                "name": "zero-nps-box",
+                "platform": "Windows",
+                "arch": "AMD64",
+                "isa": "AVX2",
+                "slots": 4,
+                "busy_slots": 0,
+                "last_nps": 0,
+                "capabilities": ["async_spsa", "nodestime", "draw_grace", "win_adjudication"],
+            },
+            auth_trust_level="trusted",
+        )
+        claimed = self.store.claim_tasks(
+            wid_zero,
+            max_tasks=1,
+            max_threads=4,
+            has_nnue=False,
+            worker_capabilities=["async_spsa", "nodestime", "draw_grace", "win_adjudication"],
+            only_job_id=j_native["job_id"],
+        )
+        self.assertEqual(len(claimed["tasks"]), 1)
+        t0 = claimed["tasks"][0]
+        ack = self.store.submit_results(
+            wid_zero,
+            j_native["job_id"],
+            [
+                {
+                    "task_idx": t0["task_idx"],
+                    "lease_epoch": t0["lease_epoch"],
+                    "pair_idx": t0["pair_idx"],
+                    "matchup_id": 0,
+                    "opening_id": t0["opening_id"],
+                    "rule": "freestyle",
+                    "spsa_pairs": 2,
+                    "wins": 2,
+                    "draws": 2,
+                    "losses": 0,
+                    "forfeit": None,
+                    "avg_nps_a": 284000.0,
+                    "avg_nps_b": 276000.0,
+                    "duration_s": 120.0,
+                    "base_sha256": "a" * 64,
+                    "cand_sha256": "a" * 64,
+                    "base_source": f"git:{COMMIT_A}",
+                    "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical",
+                    "cand_nnue_mode": "classical",
+                    "worker_platform": "Windows/AMD64",
+                },
+                {
+                    # Rejected stale/unknown task with bogus huge NPS must NOT poison worker last_nps
+                    "task_idx": 99999,
+                    "lease_epoch": 1,
+                    "pair_idx": 99999,
+                    "matchup_id": 0,
+                    "opening_id": "op_fake",
+                    "rule": "freestyle",
+                    "spsa_pairs": 2,
+                    "wins": 2,
+                    "draws": 2,
+                    "losses": 0,
+                    "forfeit": None,
+                    "avg_nps_a": 999999999.0,
+                    "avg_nps_b": 999999999.0,
+                    "duration_s": 10.0,
+                    "base_sha256": "a" * 64,
+                    "cand_sha256": "a" * 64,
+                    "base_source": f"git:{COMMIT_A}",
+                    "cand_source": f"git:{COMMIT_A}",
+                    "base_nnue_mode": "classical",
+                    "cand_nnue_mode": "classical",
+                    "worker_platform": "Windows/AMD64",
+                },
+            ],
+            auth_trust_level="trusted",
+        )
+        self.assertEqual(ack["accepted"], 1)
+        self.assertEqual(ack["rejected"], 1)
+        wrow = self.store.conn.execute("SELECT last_nps FROM workers WHERE worker_id=?", (wid_zero,)).fetchone()
+        self.assertEqual(int(wrow["last_nps"]), 280000)
+
+        # 3. Simplified contribute HTML structure & JS progress/ETA/slow-warning helpers
+        contrib_html = (REPO_ROOT / "web" / "contribute.html").read_text(encoding="utf-8")
+        self.assertIn('id="input-name"', contrib_html)
+        self.assertIn('id="input-slots"', contrib_html)
+        self.assertNotIn('id="input-key"', contrib_html)
+        self.assertNotIn('id="input-server"', contrib_html)
+        self.assertIn('id="boards-grid"', contrib_html)
+        self.assertIn('id="browser-slow-warn"', contrib_html)
+        self.assertIn('id="btn-jump-native"', contrib_html)
+        self.assertIn('id="native-guide-win"', contrib_html)
+        self.assertIn('id="native-guide-unix"', contrib_html)
+        self.assertIn('id="missing-key-warn"', contrib_html)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            for js_file in ("contribute.js", "spsa_worker.js"):
+                chk = subprocess.run(
+                    [node_bin, "--check", str(REPO_ROOT / "web" / js_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(chk.returncode, 0, f"{js_file} syntax error: {chk.stderr}")
+
+            js_probe = r"""
+const path = require("path");
+const c = require(path.resolve(process.argv[1], "contribute.js"));
+const tc = c.parseTcSpec("20+0.2");
+const gNodesClock = c.estimateGameNodes({ mode: "clock", tc: "20+0.2", nodestime: 450 });
+const gNodesFixed = c.estimateGameNodes({ mode: "nodes", nodes: 20000 });
+const slow4 = c.estimateSlotBatchProgress({
+  totalGames: 4, gameIndex: 1, completedGameNodes: 0, gameNodes: 1000000, batchNodes: 1000000,
+  elapsedS: 27, nps: 36323, priorGameNodes: gNodesClock,
+});
+const fast2 = c.estimateSlotBatchProgress({
+  totalGames: 2, gameIndex: 2, completedGameNodes: 24000000, gameNodes: 12000000, batchNodes: 36000000,
+  elapsedS: 360, nps: 100000, priorGameNodes: gNodesClock,
+});
+const warnIdleHigh = c.evaluateBrowserSlowWarning({ running: false, targetSlots: 10 });
+const warnIdleOk = c.evaluateBrowserSlowWarning({ running: false, targetSlots: 4 });
+const warnRunSlow = c.evaluateBrowserSlowWarning({
+  running: true, targetSlots: 10, activeSlots: 10, avgPerSlotNps: 36323, maxEstBatchTotalS: 2500, totalGames: 4,
+});
+const warnRunFast = c.evaluateBrowserSlowWarning({
+  running: true, targetSlots: 2, activeSlots: 2, avgPerSlotNps: 110000, maxEstBatchTotalS: 420, totalGames: 2,
+});
+console.log(JSON.stringify({
+  tc, gNodesClock, gNodesFixed, slow4, fast2,
+  dur30: c.formatDurationZh(30),
+  dur300: c.formatDurationZh(300),
+  dur1800: c.formatDurationZh(1800),
+  dur5400: c.formatDurationZh(5400),
+  warnIdleHigh, warnIdleOk, warnRunSlow, warnRunFast,
+}));
+"""
+            rn = subprocess.run(
+                [node_bin, "-e", js_probe, str(REPO_ROOT / "web")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(rn.returncode, 0, rn.stderr)
+            out = json.loads(rn.stdout)
+            self.assertEqual(out["tc"], {"baseMs": 20000, "incMs": 200})
+            self.assertAlmostEqual(out["gNodesClock"], 23040000, delta=50000)
+            self.assertEqual(out["gNodesFixed"], 1040000)
+            self.assertGreater(out["slow4"]["estBatchTotalS"], 2000)
+            self.assertLessEqual(out["fast2"]["pct"], 98)
+            self.assertGreaterEqual(out["fast2"]["pct"], 70)
+            self.assertLess(out["fast2"]["etaRemainingS"], 200)
+            self.assertEqual(out["dur30"], "约 <1 分钟")
+            self.assertEqual(out["dur300"], "约 5.0 分钟")
+            self.assertEqual(out["dur1800"], "约 30 分钟")
+            self.assertEqual(out["dur5400"], "约 1.5 小时")
+            self.assertTrue(out["warnIdleHigh"]["show"])
+            self.assertEqual(out["warnIdleHigh"]["severity"], "info")
+            self.assertFalse(out["warnIdleOk"]["show"])
+            self.assertTrue(out["warnRunSlow"]["show"])
+            self.assertEqual(out["warnRunSlow"]["severity"], "warn")
+            self.assertIn("命令行", out["warnRunSlow"]["text"])
+            self.assertFalse(out["warnRunFast"]["show"])
+
+            # 4. DOM VM smoke of contribute.js on simplified contribute.html (no #input-key / #input-server)
+            dom_probe = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const jsCode = fs.readFileSync(path.resolve(process.argv[1], "contribute.js"), "utf8");
+function makeClassList(init = []) {
+  const s = new Set(init);
+  return {
+    add: (...xs) => xs.forEach((x) => s.add(x)),
+    remove: (...xs) => xs.forEach((x) => s.delete(x)),
+    toggle: (x, force) => (force === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : (force ? s.add(x) : s.delete(x))),
+    contains: (x) => s.has(x),
+  };
+}
+const els = new Map();
+function makeEl(id, extra = {}) {
+  const el = {
+    id, value: "", textContent: "", innerHTML: "", checked: false, disabled: false,
+    className: "", style: {}, dataset: {}, children: [],
+    classList: makeClassList(extra.classes || []),
+    querySelector: () => null,
+    appendChild: (c) => el.children.push(c),
+    scrollIntoView: () => {},
+    ...extra,
+  };
+  els.set(id, el);
+  return el;
+}
+[
+  ["input-name", {}], ["input-slots", { value: "2", max: "8" }], ["slots-val", {}],
+  ["worker-id-badge", {}], ["wasm-info", {}], ["status-pill", {}],
+  ["missing-key-warn", { classes: ["hidden"] }], ["hero-avx-card", {}],
+  ["native-engine-badge", {}], ["native-os", { value: "windows" }],
+  ["btn-copy-native", {}], ["native-xorigin-warn", { classes: ["hidden"] }],
+  ["native-xorigin-text", {}], ["native-confirm-xorigin", {}], ["native-xorigin-confirm-label", {}],
+  ["native-cmd-pre", {}], ["native-guide-win", {}], ["native-guide-unix", { classes: ["hidden"] }],
+  ["native-http-note", { classes: ["hidden"] }], ["btn-start", {}],
+  ["btn-stop", { classes: ["hidden"] }], ["browser-slow-warn", { classes: ["hidden"] }],
+  ["browser-slow-warn-text", {}], ["btn-jump-native", {}], ["http-hint", { classes: ["hidden"] }],
+  ["stat-pairs", {}], ["stat-batches", {}], ["stat-nps", {}], ["stat-slots", {}],
+  ["stat-nodes", {}], ["stat-rate", {}], ["boards-summary", {}], ["boards-grid", {}],
+  ["boards-empty", {}], ["btn-refresh-lb", {}], ["cluster-summary", {}],
+  ["browser-jobs-list", {}], ["lb-tbody", {}], ["log-box", {}],
+].forEach(([id, ex]) => makeEl(id, ex));
+
+const ls = new Map();
+const docListeners = {};
+const winListeners = {};
+const ctx = {
+  console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+  URL, URLSearchParams, Uint8Array, Uint32Array, Int8Array, DataView, Number, Math, Date, JSON, Set, Map, Array, Promise,
+  navigator: { hardwareConcurrency: 16, userAgent: "Windows NT 10.0", clipboard: { writeText: async () => {} } },
+  localStorage: {
+    getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+    setItem: (k, v) => ls.set(k, String(v)),
+    removeItem: (k) => ls.delete(k),
+  },
+  fetch: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ browser_jobs: [], leaderboard: [], online_workers: 1, engine_artifacts_count: 11 }), json: async () => ({ commit: "a".repeat(40) }) }),
+  document: {
+    visibilityState: "visible",
+    getElementById: (id) => els.get(id) || null,
+    addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+    createElement: () => makeEl("_dyn_" + Math.random()),
+  },
+  window: {
+    location: { origin: "http://127.0.0.1:8765", pathname: "/contribute/", search: "", hash: "#key=mk_test_secret_123&name=Alice" },
+    isSecureContext: false,
+    history: { replaceState: () => {} },
+    addEventListener: (ev, fn) => { winListeners[ev] = fn; },
+    prompt: () => "",
+  },
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(jsCode, ctx);
+docListeners.DOMContentLoaded();
+const initCmd = els.get("native-cmd-pre").textContent;
+const initMissingHidden = els.get("missing-key-warn").classList.contains("hidden");
+const initWarnHidden = els.get("browser-slow-warn").classList.contains("hidden");
+const initGuideWinHidden = els.get("native-guide-win").classList.contains("hidden");
+const initGuideUnixHidden = els.get("native-guide-unix").classList.contains("hidden");
+els.get("input-slots").value = "10";
+els.get("input-slots").oninput();
+const highSlotsWarnClass = els.get("browser-slow-warn").className;
+const highSlotsWarnText = els.get("browser-slow-warn-text").textContent;
+const highSlotsCmd = els.get("native-cmd-pre").textContent;
+els.get("native-os").value = "unix";
+els.get("native-os").onchange();
+const unixGuideWinHidden = els.get("native-guide-win").classList.contains("hidden");
+const unixGuideUnixHidden = els.get("native-guide-unix").classList.contains("hidden");
+console.log(JSON.stringify({
+  initCmd, initMissingHidden, initWarnHidden, initGuideWinHidden, initGuideUnixHidden,
+  highSlotsWarnClass, highSlotsWarnText, highSlotsCmd, unixGuideWinHidden, unixGuideUnixHidden,
+}));
+"""
+            rd = subprocess.run(
+                [node_bin, "-e", dom_probe, str(REPO_ROOT / "web")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(rd.returncode, 0, rd.stderr)
+            dom_out = json.loads(rd.stdout)
+            self.assertTrue(dom_out["initMissingHidden"])
+            self.assertIn("$env:MOMOKU_KEY='********'", dom_out["initCmd"])
+            self.assertIn("$env:MOMOKU_NAME='Alice'", dom_out["initCmd"])
+            self.assertTrue(dom_out["initWarnHidden"])
+            self.assertFalse(dom_out["initGuideWinHidden"])
+            self.assertTrue(dom_out["initGuideUnixHidden"])
+            self.assertEqual(dom_out["highSlotsWarnClass"], "notice")
+            self.assertIn("10 核", dom_out["highSlotsWarnText"])
+            self.assertIn("$env:MOMOKU_SLOTS='10'", dom_out["highSlotsCmd"])
+            self.assertTrue(dom_out["unixGuideWinHidden"])
+            self.assertFalse(dom_out["unixGuideUnixHidden"])
+
 
 if __name__ == "__main__":
     unittest.main()
