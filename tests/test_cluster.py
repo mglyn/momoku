@@ -10771,6 +10771,533 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
         finally:
             strict_store.close()
 
+    def test_engine_artifacts_runtime_scripts_and_join_endpoints(self) -> None:
+        """Coordinator hosts prebuilt engine binaries, worker scripts, portable Python runtime, and /join.{ps1,sh}."""
+        eng_dir = self.tmp_path / "hosted_engines"
+        eng_dir.mkdir()
+        rt_dir = self.tmp_path / "hosted_runtime"
+        rt_dir.mkdir()
+        dummy_rt = rt_dir / mc.DEFAULT_WIN_EMBED_PY_FILENAME
+        dummy_rt.write_bytes(b"PK\x03\x04fake-embed-python-zip-content")
+        dummy_rt_sha = mt.sha256_file(dummy_rt)
+
+        admin_tok = "adm-native-tok"
+        worker_tok = "wrk-native-tok"
+        store_e = mc.ClusterStore(
+            self.tmp_path / "engines_api.db",
+            engines_dirs=[eng_dir],
+            runtime_dir=rt_dir,
+        )
+        srv_e = mc.ClusterHTTPServer(
+            ("127.0.0.1", 0),
+            store_e,
+            admin_tok,
+            worker_token=worker_tok,
+        )
+        t_e = threading.Thread(target=srv_e.serve_forever, daemon=True)
+        t_e.start()
+        e_url = f"http://127.0.0.1:{srv_e.server_address[1]}"
+        try:
+            # 1. /api/health advertises engine_artifacts & native_join capabilities.
+            health = mc.http_json(e_url, "/api/health")
+            self.assertIn("engine_artifacts", health["capabilities"])
+            self.assertIn("native_join", health["capabilities"])
+            self.assertTrue(health["native_join_enabled"])
+            self.assertEqual(health["engine_artifacts_count"], 0)
+
+            # 2. Worker scripts endpoint exposes allowlisted scripts with exact SHA-256 and blocks traversal.
+            sc_man = mc.http_json(e_url, "/api/artifacts/worker-scripts")
+            sc_names = {s["name"]: s["sha256"] for s in sc_man["scripts"]}
+            self.assertEqual(set(sc_names.keys()), {"momoku_cluster.py", "momoku_tune.py"})
+            with urlrequest.urlopen(e_url + "/api/artifacts/worker-scripts/momoku_cluster.py", timeout=5) as r_sc:
+                sc_bytes = r_sc.read()
+                self.assertEqual(hashlib.sha256(sc_bytes).hexdigest().lower(), sc_names["momoku_cluster.py"])
+                self.assertEqual(r_sc.headers.get("X-Content-SHA256"), sc_names["momoku_cluster.py"])
+            for bad_sc in ("../AGENTS.md", "other.py", ".hidden"):
+                with self.assertRaises(urlerror.HTTPError) as exc:
+                    urlrequest.urlopen(e_url + f"/api/artifacts/worker-scripts/{bad_sc}", timeout=5)
+                self.assertIn(exc.exception.code, (400, 404))
+
+            # 3. Runtime endpoint lists & serves only the allowlisted Python embeddable archive.
+            rt_man = mc.http_json(e_url, "/api/artifacts/runtime")
+            self.assertEqual(len(rt_man["runtimes"]), 1)
+            self.assertEqual(rt_man["runtimes"][0]["name"], mc.DEFAULT_WIN_EMBED_PY_FILENAME)
+            self.assertEqual(rt_man["runtimes"][0]["sha256"], dummy_rt_sha)
+            with urlrequest.urlopen(e_url + f"/api/artifacts/runtime/{mc.DEFAULT_WIN_EMBED_PY_FILENAME}", timeout=5) as r_rt:
+                self.assertEqual(r_rt.read(), dummy_rt.read_bytes())
+                self.assertEqual(r_rt.headers.get("X-Content-SHA256"), dummy_rt_sha)
+            with self.assertRaises(urlerror.HTTPError) as bad_rt:
+                urlrequest.urlopen(e_url + "/api/artifacts/runtime/evil.zip", timeout=5)
+            self.assertEqual(bad_rt.exception.code, 404)
+
+            # 4. /join.ps1 & /join.sh render verified bootstrap scripts and sanitize hostile Host headers.
+            with urlrequest.urlopen(e_url + "/join.ps1", timeout=5) as r_ps1:
+                ps1_txt = r_ps1.read().decode("utf-8")
+            self.assertIn(mc.DEFAULT_WIN_EMBED_PY_SHA256, ps1_txt)
+            self.assertIn("--sync-engines", ps1_txt)
+            self.assertIn("--prebuilt-only", ps1_txt)
+            self.assertIn("--low-priority", ps1_txt)
+            self.assertIn(e_url, ps1_txt)
+
+            req_hostile = urlrequest.Request(e_url + "/join.ps1", headers={"Host": "evil.com';calc"})
+            with urlrequest.urlopen(req_hostile, timeout=5) as r_ps1_h:
+                ps1_h = r_ps1_h.read().decode("utf-8")
+            self.assertNotIn("evil.com", ps1_h)
+            self.assertNotIn("calc", ps1_h)
+            self.assertIn(e_url, ps1_h)
+
+            with urlrequest.urlopen(e_url + "/join.sh", timeout=5) as r_sh:
+                sh_txt = r_sh.read().decode("utf-8")
+            self.assertTrue(sh_txt.startswith("#!/usr/bin/env sh"))
+            self.assertIn("--prebuilt-only", sh_txt)
+            self.assertIn("/api/artifacts/worker-scripts", sh_txt)
+
+            # 5. Engine upload auth & validation: unauth GET -> 401, worker POST -> 403, invalid ISA/commit -> 400.
+            with self.assertRaises(mc.HTTPClientError) as e_unauth:
+                mc.http_json(e_url, "/api/artifacts/engines")
+            self.assertEqual(e_unauth.exception.status_code, 401)
+
+            bin_avx512 = self.tmp_path / "momoku_avx512vnni"
+            bin_avx512.write_bytes(b"\x7fELFfake-avx512vnni-binary")
+            bin_avx2 = self.tmp_path / "momoku_avx2"
+            bin_avx2.write_bytes(b"\x7fELFfake-avx2-binary")
+
+            with self.assertRaises(mc.HTTPClientError) as e_forbid:
+                mc.http_upload_engine(
+                    e_url,
+                    bin_avx2,
+                    commit=COMMIT_A,
+                    platform_name="linux",
+                    arch="amd64",
+                    isa="avx2",
+                    token=worker_tok,
+                )
+            self.assertEqual(e_forbid.exception.status_code, 403)
+
+            with self.assertRaises(ValueError):
+                mc.normalize_artifact_isa("neon", arch="amd64")
+
+            # Valid admin uploads + idempotent re-upload.
+            up1 = mc.http_upload_engine(
+                e_url,
+                bin_avx512,
+                commit=COMMIT_A,
+                platform_name="linux",
+                arch="x86_64",
+                isa="avx512vnni",
+                token=admin_tok,
+            )
+            self.assertFalse(up1["already_present"])
+            self.assertEqual(up1["arch"], "amd64")
+            self.assertEqual(up1["isa"], "avx512vnni")
+
+            up1_dup = mc.http_upload_engine(
+                e_url,
+                bin_avx512,
+                commit=COMMIT_A,
+                platform_name="linux",
+                arch="amd64",
+                isa="avx512vnni",
+                token=admin_tok,
+            )
+            self.assertTrue(up1_dup["already_present"])
+
+            up2 = mc.http_upload_engine(
+                e_url,
+                bin_avx2,
+                commit=COMMIT_A,
+                platform_name="linux",
+                arch="amd64",
+                isa="avx2",
+                token=admin_tok,
+            )
+            self.assertFalse(up2["already_present"])
+
+            # Worker token lists engines sorted fastest ISA first (avx512vnni before avx2) and downloads exact bytes.
+            listed = mc.http_json(
+                e_url,
+                f"/api/artifacts/engines?platform=linux&arch=amd64&commit={COMMIT_A}",
+                token=worker_tok,
+            )
+            self.assertEqual([x["isa"] for x in listed["engines"]], ["avx512vnni", "avx2"])
+            req_dl = urlrequest.Request(
+                e_url + f"/api/artifacts/engines/{up2['sha256']}",
+                headers={"Authorization": f"Bearer {worker_tok}"},
+            )
+            with urlrequest.urlopen(req_dl, timeout=5) as r_dl:
+                self.assertEqual(r_dl.read(), bin_avx2.read_bytes())
+                self.assertEqual(r_dl.headers.get("X-Content-SHA256"), up2["sha256"])
+
+            # Restarting ClusterStore against the same engines_dir re-indexes uploaded binaries from disk sidecars.
+            store_reload = mc.ClusterStore(self.tmp_path / "engines_reload.db", engines_dirs=[eng_dir])
+            try:
+                re_engs = store_reload.list_engine_artifacts(platform_filter="linux", arch_filter="amd64")
+                self.assertEqual([x["isa"] for x in re_engs], ["avx512vnni", "avx2"])
+            finally:
+                store_reload.close()
+
+            # Coordinator without --engines-dir rejects engine uploads cleanly (400).
+            with self.assertRaises(mc.HTTPClientError) as e_disabled:
+                mc.http_upload_engine(
+                    self.url,
+                    bin_avx2,
+                    commit=COMMIT_A,
+                    platform_name="linux",
+                    arch="amd64",
+                    isa="avx2",
+                    token=self.token,
+                )
+            self.assertEqual(e_disabled.exception.status_code, 400)
+        finally:
+            srv_e.shutdown()
+            srv_e.server_close()
+            store_e.close()
+
+    def test_native_prebuilt_worker_isa_fallback_community_spsa_and_ui(self) -> None:
+        """End-to-end --sync-engines --prebuilt-only worker: runtime ISA fallback, community browser_spsa
+        key with verified spsa_games rejudge, PC nickname leaderboard display, scope=all prebuilt gating, and JS helper."""
+        eng_dir = self.tmp_path / "e2e_engines"
+        eng_dir.mkdir()
+        admin_tok = "adm-e2e-nat"
+        worker_tok = "wrk-e2e-nat"
+        store_n = mc.ClusterStore(
+            self.tmp_path / "native_e2e.db",
+            heartbeat_reclaim_s=60.0,
+            engines_dirs=[eng_dir],
+        )
+        srv_n = mc.ClusterHTTPServer(
+            ("127.0.0.1", 0),
+            store_n,
+            admin_tok,
+            worker_token=worker_tok,
+        )
+        t_n = threading.Thread(target=srv_n.serve_forever, daemon=True)
+        t_n.start()
+        n_url = f"http://127.0.0.1:{srv_n.server_address[1]}"
+
+        host_plat = mc.normalize_artifact_platform(platform.system())
+        host_arch = mc.normalize_artifact_arch(platform.machine())
+        fast_isa = "avx512vnni" if host_arch == "amd64" else "neon_dotprod"
+        safe_isa = "avx2" if host_arch == "amd64" else "neon"
+        ext = ".exe" if host_plat == "windows" else ""
+        fast_bin = self.tmp_path / f"momoku_{fast_isa}{ext}"
+        safe_bin = self.tmp_path / f"momoku_{safe_isa}{ext}"
+        fast_bin.write_bytes(b"MOCK-FAST-UNSUPPORTED-ISA-BIN")
+        safe_bin.write_bytes(b"MOCK-SAFE-WORKING-ISA-BIN")
+        fast_sha = mt.sha256_file(fast_bin)
+        safe_sha = mt.sha256_file(safe_bin)
+
+        try:
+            # 1. Create a shared community browser_spsa key + 3 jobs (SPRT, native-only SPSA, browser-enabled SPSA).
+            ckey = store_n.create_contributor_key("qq-group", trust_level="community", scope="browser_spsa")
+            sprt_j = store_n.create_sprt_job(
+                {
+                    "name": "native-sprt-blocked",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "openings": str(self.book),
+                    "min_pairs": 2,
+                    "max_pairs": 4,
+                    "no_nnue": True,
+                }
+            )
+            native_spsa_j = store_n.create_spsa_job(
+                {
+                    "name": "native-only-spsa",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "pairs_per_batch": 1,
+                    "total_batches": 2,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "allow_browser": False,
+                }
+            )
+            comm_spsa_j = store_n.create_spsa_job(
+                {
+                    "name": "community-spsa-ok",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "nodes",
+                    "nodes": 1000,
+                    "pairs_per_batch": 1,
+                    "total_batches": 2,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "allow_browser": True,
+                }
+            )
+            comm_jid = comm_spsa_j["job_id"]
+
+            # Also register a trusted PC contributor with the SAME display name ("AVX群友") to verify
+            # community native volunteers never merge into or spoof trusted PC accounts.
+            store_n.upsert_worker_heartbeat(
+                {
+                    "worker_id": "w-trusted-same-name",
+                    "name": "trusted-rig",
+                    "contributor": "AVX群友",
+                    "platform": "Linux",
+                    "arch": "x86_64",
+                    "slots": 4,
+                    "busy_slots": 0,
+                    "capabilities": list(mc.WORKER_CAPABILITIES),
+                },
+                auth_contributor="AVX群友",
+                auth_trust_level="trusted",
+            )
+
+            # Upload both fast (unsupported on host) and safe (working) binaries for COMMIT_A.
+            mc.http_upload_engine(
+                n_url, fast_bin, commit=COMMIT_A, platform_name=host_plat, arch=host_arch, isa=fast_isa, token=admin_tok
+            )
+            mc.http_upload_engine(
+                n_url, safe_bin, commit=COMMIT_A, platform_name=host_plat, arch=host_arch, isa=safe_isa, token=admin_tok
+            )
+
+            # 2. Fake probe simulates fast_isa SIGILL and safe_isa working cleanly (including NNUE re-probe check).
+            probed_calls: list[tuple[str, bool]] = []
+
+            def fake_probe(
+                bin_path: Path,
+                timeout_s: float = 10.0,
+                *,
+                nnue_path: Path | None = None,
+                nnue_black_path: Path | None = None,
+                nnue_white_path: Path | None = None,
+                rule: str | None = None,
+            ) -> tuple[bool, str]:
+                bsha = mt.sha256_file(bin_path).lower()
+                probed_calls.append((bsha, nnue_path is not None))
+                if bsha == fast_sha:
+                    return False, "exit=-4"
+                if bsha == safe_sha:
+                    return True, safe_isa.upper()
+                return False, "unknown"
+
+            def fake_play_pair(**kwargs: Any) -> dict[str, Any]:
+                op = kwargs["opening"]
+                used = set(op["moves"])
+                b_line = [f"{x},0" for x in range(5) if f"{x},0" not in used]
+                w_line = [f"{x},14" for x in range(5) if f"{x},14" not in used]
+                moves = list(op["moves"])
+                search = []
+                bi = wi = 0
+                while True:
+                    is_b = (len(moves) % 2) == 0
+                    mv = b_line[bi] if is_b else w_line[wi]
+                    if is_b:
+                        bi += 1
+                    else:
+                        wi += 1
+                    moves.append(mv)
+                    search.append({"depth": 5, "seldepth": 7, "score": 15, "bound": None, "nodes": 400})
+                    if is_b and bi == len(b_line):
+                        break
+                game = {"winner": "black", "end": "five", "moves": moves, "search": search, "plies": len(moves)}
+                return {
+                    "pair_idx": kwargs["pair_idx"],
+                    "opening_id": op["id"],
+                    "pair_bin": 2,
+                    "cand_wins": 1,
+                    "draws": 0,
+                    "cand_losses": 1,
+                    "game_cand_black": game,
+                    "game_cand_white": game,
+                }
+
+            w_args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", n_url,
+                    "--token", ckey["token"],
+                    "--name", "AVX群友",
+                    "--worker-id", "nat-112233445566",
+                    "--repo", str(self.tmp_path / "nonexistent_repo"),
+                    "--work-dir", str(self.tmp_path / "nat_work"),
+                    "--max-threads", "2",
+                    "--slots", "1",
+                    "--sync-engines",
+                    "--prebuilt-only",
+                    "--poll", "0.05",
+                    "--idle-exit", "0.01",
+                    "--max-loops", "6",
+                ]
+            )
+            worker = mc.ClusterWorker(w_args)
+            worker.engine_mgr.host_isa_order = [fast_isa, safe_isa, "scalar"]
+
+            with patch.object(mc, "probe_engine_binary", side_effect=fake_probe), patch.object(
+                mt, "play_opening_pair", side_effect=fake_play_pair
+            ):
+                worker.run()
+
+            # Verify fallback happened: fast_isa probed & blacklisted, safe_isa resolved & cached.
+            self.assertIn(fast_isa, worker.engine_mgr._unsupported_isas)
+            self.assertEqual(worker.engine_mgr.last_resolved_isa, safe_isa.upper())
+            self.assertTrue(any(s == fast_sha for s, _ in probed_calls))
+            self.assertTrue(any(s == safe_sha for s, _ in probed_calls))
+
+            # Verify ONLY community SPSA ran and completed with verified spsa_games; SPRT & native SPSA untouched!
+            self.assertEqual(store_n.get_job_detail(sprt_j["job_id"])["done_tasks"], 0)
+            self.assertEqual(store_n.get_job_detail(native_spsa_j["job_id"])["done_tasks"], 0)
+            comm_detail = store_n.get_job_detail(comm_jid)
+            self.assertEqual(comm_detail["status"], "COMPLETED")
+            self.assertEqual(comm_detail["done_tasks"], 2)
+
+            # Verify NNUE probe fallback: if classical probe succeeded on fast_sha but NNUE probe fails,
+            # resolving with probe_nnue_path invalidates cache and falls back to safe_isa.
+            mgr2 = mc.WorkerEngineManager(
+                repo_dir=self.tmp_path / "no_repo2",
+                work_dir=self.tmp_path / "nat_work2",
+                preset="auto",
+                local_bins={},
+                build_jobs=1,
+                sync_engines=True,
+                prebuilt_only=True,
+                server_url=n_url,
+                token=worker_tok,
+                host_platform=host_plat,
+                host_arch=host_arch,
+                host_isa_order=[fast_isa, safe_isa, "scalar"],
+            )
+            mgr2.sync_engines_from_coordinator()
+            dummy_nnue = self.tmp_path / "dummy.bin.lz4"
+            dummy_nnue.write_bytes(b"nnue-bytes")
+
+            def fake_probe_vnni_only_in_nnue(bin_path: Path, **kw: Any) -> tuple[bool, str]:
+                bsha = mt.sha256_file(bin_path).lower()
+                if bsha == fast_sha and kw.get("nnue_path") is not None:
+                    return False, "exit=3221225501"
+                return True, (fast_isa.upper() if bsha == fast_sha else safe_isa.upper())
+
+            with patch.object(mc, "probe_engine_binary", side_effect=fake_probe_vnni_only_in_nnue):
+                p1, s1, _ = mgr2.resolve(COMMIT_A, COMMIT_A)
+                self.assertEqual(s1, fast_sha)
+                p2, s2, _ = mgr2.resolve(COMMIT_A, COMMIT_A, probe_nnue_path=dummy_nnue, probe_rule="freestyle")
+                self.assertEqual(s2, safe_sha)
+                self.assertIn(fast_isa, mgr2._unsupported_isas)
+
+            # 3. Overview & Leaderboard show native community volunteer by nickname with PC badge (is_browser=False)
+            #    and separate from the trusted PC account sharing the same display name.
+            ov = store_n.get_overview()
+            lb = store_n.get_leaderboard()
+            ov_rows = [(c["name"], c["contributor"], c["is_browser"], c["pairs_done"]) for c in ov["contributors"]]
+            lb_rows = [(c["name"], c["contributor"], c["is_browser"], c["pairs_done"]) for c in lb["leaderboard"]]
+            self.assertEqual(ov_rows, lb_rows)
+            self.assertIn(("AVX群友", "qq-group", False, 2), ov_rows)
+            self.assertIn(("AVX群友", "AVX群友", False, 0), ov_rows)
+            self.assertEqual(ov["engine_artifacts_count"], 2)
+            self.assertEqual(lb["engine_artifacts_count"], 2)
+
+            # Native community worker keeps normal heartbeat_reclaim_s (60s), NOT 180s browser tab grace.
+            w_row = store_n.conn.execute(
+                "SELECT platform, arch, capabilities_json FROM workers WHERE worker_id='nat-112233445566'"
+            ).fetchone()
+            self.assertEqual(
+                store_n._effective_worker_hb_reclaim_s(w_row["platform"], w_row["arch"], w_row["capabilities_json"]),
+                60.0,
+            )
+
+            # 4. scope="all" --prebuilt-only worker skips SPRT when COMMIT_B is missing, then claims once hosted!
+            cl_miss = store_n.claim_tasks(
+                "nat-all-scope",
+                max_tasks=1,
+                max_threads=2,
+                worker_platform=f"{platform.system()}/{platform.machine()}",
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+                prebuilt_commits=[COMMIT_A],
+            )
+            # native_spsa_j only needs COMMIT_A so it CAN claim native_spsa_j, NOT sprt_j (which needs COMMIT_B).
+            self.assertEqual(cl_miss["job"]["job_id"], native_spsa_j["job_id"])
+            cl_sprt_miss = store_n.claim_tasks(
+                "nat-all-scope",
+                max_tasks=1,
+                max_threads=2,
+                worker_platform=f"{platform.system()}/{platform.machine()}",
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+                only_job_id=sprt_j["job_id"],
+                prebuilt_commits=[COMMIT_A],
+            )
+            self.assertIsNone(cl_sprt_miss["job"])
+            cl_sprt_hit = store_n.claim_tasks(
+                "nat-all-scope",
+                max_tasks=1,
+                max_threads=2,
+                worker_platform=f"{platform.system()}/{platform.machine()}",
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+                only_job_id=sprt_j["job_id"],
+                prebuilt_commits=[COMMIT_A, COMMIT_B],
+            )
+            self.assertEqual(cl_sprt_hit["job"]["job_id"], sprt_j["job_id"])
+
+            # 5. Node.js check for buildNativeJoinCommand() escaping & UI integration.
+            node_bin = shutil.which("node")
+            if node_bin:
+                web_dir = REPO_ROOT / "web"
+                js_test = r"""
+const path = require("path");
+const c = require(path.resolve(process.argv[1], "contribute.js"));
+const winCmd = c.buildNativeJoinCommand({
+  os: "windows",
+  serverUrl: "http://10.0.0.1:8765/",
+  token: "mk_abc'def",
+  name: "张三's $(calc)\nPC",
+  slots: 8,
+  maskToken: false,
+});
+const winMasked = c.buildNativeJoinCommand({
+  os: "windows",
+  serverUrl: "http://10.0.0.1:8765",
+  token: "mk_secret",
+  name: "test",
+  slots: 0,
+  maskToken: true,
+});
+const unixCmd = c.buildNativeJoinCommand({
+  os: "unix",
+  serverUrl: "https://example.org/",
+  token: "",
+  name: "bob's box",
+  slots: 999,
+  maskToken: false,
+});
+console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
+"""
+                r_node = subprocess.run([node_bin, "-e", js_test, str(web_dir)], capture_output=True, text=True)
+                self.assertEqual(r_node.returncode, 0, r_node.stderr)
+                out_js = json.loads(r_node.stdout)
+                self.assertIn("$env:MOMOKU_SERVER='http://10.0.0.1:8765'", out_js["winCmd"])
+                self.assertIn("$env:MOMOKU_KEY='mk_abc''def'", out_js["winCmd"])
+                self.assertIn("$env:MOMOKU_NAME='张三''s $(calc)PC'", out_js["winCmd"])
+                self.assertIn("irm \"$env:MOMOKU_SERVER/join.ps1\" | iex", out_js["winCmd"])
+                self.assertNotIn("\n", out_js["winCmd"])
+                self.assertIn("$env:MOMOKU_KEY='********'", out_js["winMasked"])
+                self.assertIn("$env:MOMOKU_SLOTS='1'", out_js["winMasked"])
+                self.assertIn("MOMOKU_KEY='<YOUR_INVITE_KEY>'", out_js["unixCmd"])
+                self.assertIn("MOMOKU_NAME='bob'\\''s box'", out_js["unixCmd"])
+                self.assertIn("MOMOKU_SLOTS='128'", out_js["unixCmd"])
+                self.assertIn("sh -c 'curl -fsSL \"$MOMOKU_SERVER/join.sh\" | sh'", out_js["unixCmd"])
+
+            contrib_html = (REPO_ROOT / "web" / "contribute.html").read_text(encoding="utf-8")
+            dash_html = (REPO_ROOT / "scripts" / "cluster_dashboard_template.html").read_text(encoding="utf-8")
+            self.assertIn("native-cmd-pre", contrib_html)
+            self.assertIn("btn-copy-native", contrib_html)
+            self.assertIn("join-mode", dash_html)
+            self.assertIn("/join.ps1", dash_html)
+            self.assertIn("/join.sh", dash_html)
+        finally:
+            srv_n.shutdown()
+            srv_n.server_close()
+            store_n.close()
+
 
 if __name__ == "__main__":
     unittest.main()
