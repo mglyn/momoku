@@ -374,10 +374,58 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 	}
 }
 
-void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
-					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
+void accumUpdateMapSum(const Weight& w, int centerNewIdx, const uint16_t centerNewCb[4], const MapSumChange* changes,
+					   int firstDiagonal, int changeCount, std::array<int16_t, FeatureDim>* mapSum) {
+	{
+		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
+		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
+		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
+		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
+		int16_t* dst = mapSum[centerNewIdx].data();
+		for (int b = 0; b < 8; ++b) {
+			const int off = b * 8;
+			const __m128i sum01 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(cb0 + off)),
+												_mm_load_si128(reinterpret_cast<const __m128i*>(cb1 + off)));
+			const __m128i sum23 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(cb2 + off)),
+												_mm_load_si128(reinterpret_cast<const __m128i*>(cb3 + off)));
+			_mm_store_si128(reinterpret_cast<__m128i*>(dst + off), _mm_add_epi16(sum01, sum23));
+		}
+	}
+
+	const int firstRayRow = centerNewIdx + 1;
+	constexpr int PrefetchAhead = 4;
+	auto applyRange = [&](int begin, int end, int mappingIdx) {
+		const auto* const cbRows = w.codebook[mappingIdx];
+		for (int i = begin; i < end; ++i) {
+			if (i + PrefetchAhead < end) {
+				const auto& next = changes[i + PrefetchAhead];
+				prefetchFeature(cbRows[next.oldCodebookIdx]);
+				prefetchFeature(cbRows[next.newCodebookIdx]);
+				prefetchFeature(mapSum[next.oldMapIdx].data());
+			}
+			const MapSumChange& c = changes[i];
+			const int16_t* oldCb = cbRows[c.oldCodebookIdx];
+			const int16_t* newCb = cbRows[c.newCodebookIdx];
+			const int16_t* oldSrc = mapSum[c.oldMapIdx].data();
+			int16_t* newDst = mapSum[firstRayRow + i].data();
+			for (int b = 0; b < 8; ++b) {
+				const int off = b * 8;
+				const __m128i oldV = _mm_load_si128(reinterpret_cast<const __m128i*>(oldSrc + off));
+				const __m128i oldM = _mm_load_si128(reinterpret_cast<const __m128i*>(oldCb + off));
+				const __m128i newM = _mm_load_si128(reinterpret_cast<const __m128i*>(newCb + off));
+				_mm_store_si128(reinterpret_cast<__m128i*>(newDst + off),
+								_mm_add_epi16(_mm_sub_epi16(oldV, oldM), newM));
+			}
+		}
+	};
+	applyRange(0, firstDiagonal, 0);
+	applyRange(firstDiagonal, changeCount, 1);
+}
+
+void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], const uint16_t* oldInner,
+					   const uint16_t* newInner, const std::array<int16_t, FeatureDim>* mapSum,
+					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
+					   ValueSumType& valueSumNew) {
 	const __m128i zero = _mm_setzero_si128();
 	for (int gi = 0; gi < ValueGroupGrid; ++gi)
 		for (int gj = 0; gj < ValueGroupGrid; ++gj)
@@ -386,68 +434,32 @@ void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldI
 					reinterpret_cast<__m128i*>(valueSumNew.group[gi][gj].data() + off),
 					_mm_load_si128(reinterpret_cast<const __m128i*>(valueSumOld.group[gi][gj].data() + off)));
 
-	{
-		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
-		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
-		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
-		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
-		__m128i oldFeats[8], newFeats[8];
-		for (int b = 0; b < 8; ++b) {
-			const int off = b * 8;
-			oldFeats[b] = _mm_load_si128(reinterpret_cast<const __m128i*>(mapSum[centerOldIdx].data() + off));
-			const __m128i sum01 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(cb0 + off)),
-												_mm_load_si128(reinterpret_cast<const __m128i*>(cb1 + off)));
-			const __m128i sum23 = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(cb2 + off)),
-												_mm_load_si128(reinterpret_cast<const __m128i*>(cb3 + off)));
-			const __m128i cur = _mm_add_epi16(sum01, sum23);
-			_mm_store_si128(reinterpret_cast<__m128i*>(mapSum[centerNewIdx].data() + off), cur);
-			oldFeats[b] = _mm_max_epi16(oldFeats[b], zero);
-			newFeats[b] = _mm_max_epi16(cur, zero);
+	for (int y = 0; y < BoardDim; ++y) {
+		uint32_t bits = changedRows[y];
+		while (bits) {
+			const int x = std::countr_zero(bits);
+			bits &= bits - 1;
+			const int ij = y * BoardDim + x;
+			const int16_t* oldSrc = mapSum[oldInner[ij]].data();
+			const int16_t* newSrc = mapSum[newInner[ij]].data();
+			__m128i oldFeats[8], newFeats[8];
+			for (int b = 0; b < 8; ++b) {
+				const int off = b * 8;
+				oldFeats[b] = _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(oldSrc + off)), zero);
+				newFeats[b] = _mm_max_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(newSrc + off)), zero);
+			}
+			accumulateConvAndValue(w, x, y, oldFeats, newFeats, deltaConv, valueSumNew);
 		}
-		accumulateConvAndValue(w, centerX, centerY, oldFeats, newFeats, deltaConv, valueSumNew);
-	}
-
-	constexpr int PrefetchAhead = 6;
-	for (int p = 0; p < std::min(changeCount, PrefetchAhead); ++p) {
-		const auto& c = changes[p];
-		prefetchFeature(w.codebook[c.mappingIdx][c.oldCodebookIdx]);
-		prefetchFeature(w.codebook[c.mappingIdx][c.newCodebookIdx]);
-		prefetchFeature(mapSum[c.oldMapIdx].data());
-	}
-
-	for (int i = 0; i < changeCount; ++i) {
-		const OnePointChange& c = changes[i];
-		if (i + PrefetchAhead < changeCount) {
-			const auto& next = changes[i + PrefetchAhead];
-			prefetchFeature(w.codebook[next.mappingIdx][next.oldCodebookIdx]);
-			prefetchFeature(w.codebook[next.mappingIdx][next.newCodebookIdx]);
-			prefetchFeature(mapSum[next.oldMapIdx].data());
-		}
-		__m128i oldFeats[8], newFeats[8];
-		for (int b = 0; b < 8; ++b) {
-			const int off = b * 8;
-			const __m128i oldM =
-				_mm_load_si128(reinterpret_cast<const __m128i*>(w.codebook[c.mappingIdx][c.oldCodebookIdx] + off));
-			const __m128i newM =
-				_mm_load_si128(reinterpret_cast<const __m128i*>(w.codebook[c.mappingIdx][c.newCodebookIdx] + off));
-			oldFeats[b] = _mm_load_si128(reinterpret_cast<const __m128i*>(mapSum[c.oldMapIdx].data() + off));
-			newFeats[b] = _mm_add_epi16(_mm_sub_epi16(oldFeats[b], oldM), newM);
-			_mm_store_si128(reinterpret_cast<__m128i*>(mapSum[c.newMapIdx].data() + off), newFeats[b]);
-			oldFeats[b] = _mm_max_epi16(oldFeats[b], zero);
-			newFeats[b] = _mm_max_epi16(newFeats[b], zero);
-		}
-		accumulateConvAndValue(w, c.x, c.y, oldFeats, newFeats, deltaConv, valueSumNew);
 	}
 }
 
-int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
-					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					  ValueSumType& valueSumNew) {
-	const auto& gMasks = TouchedGroupMasks[centerInnerIdx];
+int accumCommitGroups(const uint32_t groupMasks[NumValueGroups], int newMapConvIdx, const uint16_t* prevOuterTbl,
+					  uint16_t* curOuterTbl, std::array<int16_t, FeatDWConvDim>* mapConv,
+					  std::array<int16_t, FeatDWConvDim>* deltaConv, ValueSumType& valueSumNew) {
 	const __m128i zero = _mm_setzero_si128();
 
 	for (int g = 0; g < NumValueGroups; ++g) {
-		uint32_t mask = gMasks[g];
+		uint32_t mask = groupMasks[g];
 		if (!mask)
 			continue;
 

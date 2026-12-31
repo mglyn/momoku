@@ -591,93 +591,90 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 	}
 }
 
-void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
-					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
-	const v128_t zero = wasm_i32x4_splat(0);
-	std::memcpy(&valueSumNew, &valueSumOld, sizeof(ValueSumType));
-
+void accumUpdateMapSum(const Weight& w, int centerNewIdx, const uint16_t centerNewCb[4], const MapSumChange* changes,
+					   int firstDiagonal, int changeCount, std::array<int16_t, FeatureDim>* mapSum) {
 	{
-		v128_t oldS[4], newS[4];
-		const int16_t* oldRow = mapSum[centerOldIdx].data();
 		int16_t* newRow = mapSum[centerNewIdx].data();
 		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
 		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
 		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
 		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
-		for (int b = 0; b < 4; ++b) {
+		for (int b = 0; b < 8; ++b) {
 			const int off = b * 8;
-			const v128_t oldV = wasm_v128_load(oldRow + off);
 			const v128_t sum01 = wasm_i16x8_add(wasm_v128_load(cb0 + off), wasm_v128_load(cb1 + off));
 			const v128_t sum23 = wasm_i16x8_add(wasm_v128_load(cb2 + off), wasm_v128_load(cb3 + off));
-			const v128_t cur = wasm_i16x8_add(sum01, sum23);
-			wasm_v128_store(newRow + off, cur);
-			oldS[b] = wasm_i16x8_shl(wasm_i16x8_max(oldV, zero), 2);
-			newS[b] = wasm_i16x8_shl(wasm_i16x8_max(cur, zero), 2);
+			wasm_v128_store(newRow + off, wasm_i16x8_add(sum01, sum23));
 		}
-		int32_t* vGroup = valueSumNew.group[GroupIndex15[centerY]][GroupIndex15[centerX]].data();
-		for (int b = 4; b < 8; ++b) {
-			const int off = b * 8;
-			const v128_t oldV = wasm_v128_load(oldRow + off);
-			const v128_t sum01 = wasm_i16x8_add(wasm_v128_load(cb0 + off), wasm_v128_load(cb1 + off));
-			const v128_t sum23 = wasm_i16x8_add(wasm_v128_load(cb2 + off), wasm_v128_load(cb3 + off));
-			const v128_t cur = wasm_i16x8_add(sum01, sum23);
-			wasm_v128_store(newRow + off, cur);
-			const v128_t diff = wasm_i16x8_sub(wasm_i16x8_max(cur, zero), wasm_i16x8_max(oldV, zero));
-			const int off0 = (2 * b + 0) * 4;
-			const int off1 = (2 * b + 1) * 4;
-			wasm_v128_store(vGroup + off0,
-							wasm_i32x4_add(wasm_v128_load(vGroup + off0), wasm_i32x4_extend_low_i16x8(diff)));
-			wasm_v128_store(vGroup + off1,
-							wasm_i32x4_add(wasm_v128_load(vGroup + off1), wasm_i32x4_extend_high_i16x8(diff)));
-		}
-		accumulateConv(w, centerX, centerY, oldS, newS, deltaConv);
 	}
 
-	for (int i = 0; i < changeCount; ++i) {
-		const OnePointChange& c = changes[i];
-		v128_t oldS[4], newS[4];
-		const int16_t* oldRow = mapSum[c.oldMapIdx].data();
-		int16_t* newRow = mapSum[c.newMapIdx].data();
-		const int16_t* oldCb = w.codebook[c.mappingIdx][c.oldCodebookIdx];
-		const int16_t* newCb = w.codebook[c.mappingIdx][c.newCodebookIdx];
-		for (int b = 0; b < 4; ++b) {
-			const int off = b * 8;
-			const v128_t oldV = wasm_v128_load(oldRow + off);
-			const v128_t newV =
-				wasm_i16x8_add(wasm_i16x8_sub(oldV, wasm_v128_load(oldCb + off)), wasm_v128_load(newCb + off));
-			wasm_v128_store(newRow + off, newV);
-			oldS[b] = wasm_i16x8_shl(wasm_i16x8_max(oldV, zero), 2);
-			newS[b] = wasm_i16x8_shl(wasm_i16x8_max(newV, zero), 2);
+	const int firstRayRow = centerNewIdx + 1;
+	auto applyRange = [&](int begin, int end, int mappingIdx) {
+		const auto* const cbRows = w.codebook[mappingIdx];
+		for (int i = begin; i < end; ++i) {
+			const MapSumChange& c = changes[i];
+			const int16_t* oldRow = mapSum[c.oldMapIdx].data();
+			int16_t* newRow = mapSum[firstRayRow + i].data();
+			const int16_t* oldCb = cbRows[c.oldCodebookIdx];
+			const int16_t* newCb = cbRows[c.newCodebookIdx];
+			for (int b = 0; b < 8; ++b) {
+				const int off = b * 8;
+				const v128_t oldV = wasm_v128_load(oldRow + off);
+				const v128_t newV =
+					wasm_i16x8_add(wasm_i16x8_sub(oldV, wasm_v128_load(oldCb + off)), wasm_v128_load(newCb + off));
+				wasm_v128_store(newRow + off, newV);
+			}
 		}
-		int32_t* vGroup = valueSumNew.group[GroupIndex15[c.y]][GroupIndex15[c.x]].data();
-		for (int b = 4; b < 8; ++b) {
-			const int off = b * 8;
-			const v128_t oldV = wasm_v128_load(oldRow + off);
-			const v128_t newV =
-				wasm_i16x8_add(wasm_i16x8_sub(oldV, wasm_v128_load(oldCb + off)), wasm_v128_load(newCb + off));
-			wasm_v128_store(newRow + off, newV);
-			const v128_t diff = wasm_i16x8_sub(wasm_i16x8_max(newV, zero), wasm_i16x8_max(oldV, zero));
-			const int off0 = (2 * b + 0) * 4;
-			const int off1 = (2 * b + 1) * 4;
-			wasm_v128_store(vGroup + off0,
-							wasm_i32x4_add(wasm_v128_load(vGroup + off0), wasm_i32x4_extend_low_i16x8(diff)));
-			wasm_v128_store(vGroup + off1,
-							wasm_i32x4_add(wasm_v128_load(vGroup + off1), wasm_i32x4_extend_high_i16x8(diff)));
+	};
+	applyRange(0, firstDiagonal, 0);
+	applyRange(firstDiagonal, changeCount, 1);
+}
+
+void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], const uint16_t* oldInner,
+					   const uint16_t* newInner, const std::array<int16_t, FeatureDim>* mapSum,
+					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
+					   ValueSumType& valueSumNew) {
+	const v128_t zero = wasm_i32x4_splat(0);
+	std::memcpy(&valueSumNew, &valueSumOld, sizeof(ValueSumType));
+
+	for (int y = 0; y < BoardDim; ++y) {
+		uint32_t bits = changedRows[y];
+		while (bits) {
+			const int x = std::countr_zero(bits);
+			bits &= bits - 1;
+			const int ij = y * BoardDim + x;
+			const int16_t* oldRow = mapSum[oldInner[ij]].data();
+			const int16_t* newRow = mapSum[newInner[ij]].data();
+			v128_t oldS[4], newS[4];
+			for (int b = 0; b < 4; ++b) {
+				const int off = b * 8;
+				oldS[b] = wasm_i16x8_shl(wasm_i16x8_max(wasm_v128_load(oldRow + off), zero), 2);
+				newS[b] = wasm_i16x8_shl(wasm_i16x8_max(wasm_v128_load(newRow + off), zero), 2);
+			}
+			int32_t* vGroup = valueSumNew.group[GroupIndex15[y]][GroupIndex15[x]].data();
+			for (int b = 4; b < 8; ++b) {
+				const int off = b * 8;
+				const v128_t oldV = wasm_v128_load(oldRow + off);
+				const v128_t newV = wasm_v128_load(newRow + off);
+				const v128_t diff = wasm_i16x8_sub(wasm_i16x8_max(newV, zero), wasm_i16x8_max(oldV, zero));
+				const int off0 = (2 * b + 0) * 4;
+				const int off1 = (2 * b + 1) * 4;
+				wasm_v128_store(vGroup + off0,
+								wasm_i32x4_add(wasm_v128_load(vGroup + off0), wasm_i32x4_extend_low_i16x8(diff)));
+				wasm_v128_store(vGroup + off1,
+								wasm_i32x4_add(wasm_v128_load(vGroup + off1), wasm_i32x4_extend_high_i16x8(diff)));
+			}
+			accumulateConv(w, x, y, oldS, newS, deltaConv);
 		}
-		accumulateConv(w, c.x, c.y, oldS, newS, deltaConv);
 	}
 }
 
-int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
-					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					  ValueSumType& valueSumNew) {
-	const auto& gMasks = TouchedGroupMasks[centerInnerIdx];
+int accumCommitGroups(const uint32_t groupMasks[NumValueGroups], int newMapConvIdx, const uint16_t* prevOuterTbl,
+					  uint16_t* curOuterTbl, std::array<int16_t, FeatDWConvDim>* mapConv,
+					  std::array<int16_t, FeatDWConvDim>* deltaConv, ValueSumType& valueSumNew) {
 	const v128_t zero = wasm_i32x4_splat(0);
 
 	for (int g = 0; g < NumValueGroups; ++g) {
-		uint32_t mask = gMasks[g];
+		uint32_t mask = groupMasks[g];
 		if (!mask)
 			continue;
 

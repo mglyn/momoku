@@ -85,6 +85,9 @@ void Accumulator::initIndexTable() {
 
 Accumulator::Accumulator(const Weight& w) {
 	versionChangeNumTable[0] = {cells, outerCells};
+	pending[0] = {0, 0, 0};
+	deferred[0] = false;
+	siblingUsed[0] = false;
 	std::iota(versionInnerIndexTable, versionInnerIndexTable + cells, 0);
 	std::iota(versionOuterIndexTable, versionOuterIndexTable + outerCells, 0);
 	initIndexTable();
@@ -94,102 +97,144 @@ Accumulator::Accumulator(const Weight& w) {
 
 void Accumulator::move(const Weight& w, int pieceColor, int x, int y) {
 	assert(pieceColor == 0 || pieceColor == 1);
+	assert(currentVersion >= 0 && currentVersion < cells);
 
-	// Copy version info to the next ply.
-	const int innerVersionIdxBasePrev = currentVersion * cells;
-	const int outerVersionIdxBasePrev = currentVersion * outerCells;
-	const int innerVersionIdxBase = innerVersionIdxBasePrev + cells;
-	const int outerVersionIdxBase = outerVersionIdxBasePrev + outerCells;
-	const ChangeNum changeNum = versionChangeNumTable[currentVersion];
-	std::copy_n(versionInnerIndexTable + innerVersionIdxBasePrev, cells, versionInnerIndexTable + innerVersionIdxBase);
-	std::copy_n(versionOuterIndexTable + outerVersionIdxBasePrev, outerCells,
-				versionOuterIndexTable + outerVersionIdxBase);
+	// Merge consecutive queued moves into one deferred convolution/pooling batch.
+	// Once undo() exposes a deferred prefix again for a sibling continuation,
+	// materialize that prefix once so wide sibling loops do not repeat its conv.
+	int base = currentVersion;
+	if (deferred[currentVersion]) {
+		const int ancestor = pending[currentVersion].base;
+		const int length = currentVersion - ancestor;
+		if (!siblingUsed[currentVersion] && length < maxBatchMoves) {
+			siblingUsed[currentVersion] = true;
+			base = ancestor;
+		} else {
+			finish(w);
+			base = currentVersion;
+		}
+	}
 
-	OnePointChange changeTable[4 * 10];
-	int changeCount = 0;
+	// Copy inner version map to the next ply (outer map is copied only on finish()).
+	uint16_t* const inner = versionInnerIndexTable + (currentVersion + 1) * cells;
+	std::copy_n(inner - cells, cells, inner);
+
 	const int dPower3 = pieceColor + 1;
 	const int boardSizeSub1 = boardSize - 1;
-	int newMapIdx = changeNum.inner;
+	const int centerInnerIdx = boardSize * y + x;
+	const int centerOldIdx = inner[centerInnerIdx];
+	const int centerNewIdx = versionChangeNumTable[currentVersion].inner;
+	const int firstRayRow = centerNewIdx + 1;
 
 	// Update center cell (x, y) once across all 4 directions.
-	// Placing a stone replaces all four directional shapes at (x, y), so the new
-	// feature sum is built directly from the four replacement codebook rows
-	// without looking up or subtracting the old center codebook rows.
-	const int centerInnerIdx = boardSize * y + x;
-	const int centerOldIdx = versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx];
-	const int centerNewIdx = newMapIdx++;
-	uint32_t centerNewShapes[4];
-	indexTable[centerNewIdx] = indexTable[centerOldIdx];
-	for (int dir = 0; dir < 4; dir++) {
+	uint16_t centerNewCb[4];
+	for (int dir = 0; dir < 4; ++dir) {
 		const uint32_t oldShape = indexTable[centerOldIdx][dir];
 		const uint32_t newShape = oldShape + dPower3 * Power3[5];
 		assert(newShape < ShapeNum);
 		indexTable[centerNewIdx][dir] = newShape;
-		centerNewShapes[dir] = newShape;
-		prefetchLine(&w.mapping_index[dir / 2][newShape]);
+		const uint16_t cbIdx = w.mapping_index[dir / 2][newShape];
+		centerNewCb[dir] = cbIdx;
+		prefetchFeature(w.codebook[dir / 2][cbIdx]);
 	}
-	versionInnerIndexTable[innerVersionIdxBase + centerInnerIdx] = centerNewIdx;
+	inner[centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
 
-	struct RayShape {
-		uint32_t oldShape;
-		uint32_t newShape;
-	} rayShapes[4 * 10];
+	// Emit axial rays (mappingIdx=0) before diagonal rays (mappingIdx=1) with zero
+	// inner bounds checks. Destination row is implicit: firstRayRow + i.
+	MapSumChange changeTable[4 * 10];
+	int changeCount = 0;
+	const int west = std::min(RayRadius, x);
+	const int north = std::min(RayRadius, y);
+	const int east = std::min(RayRadius, boardSizeSub1 - x);
+	const int south = std::min(RayRadius, boardSizeSub1 - y);
 
-	// Interleave the four ray directions by distance to reduce overlapping 3x3
-	// deltaConv patches and valueSum groups between consecutive updates.
-	for (int dist = -RayRadius; dist <= RayRadius; dist++) {
-		if (dist == 0)
-			continue;
-		for (int dir = 0; dir < 4; dir++) {
-			const int mappingIdx = dir / 2; // 0,1 -> 0; 2,3 -> 1
-			const int xi = x + dist * DX[dir];
-			const int yi = y + dist * DY[dir];
-
-			// Branchless bounds check: xi < 0 || xi >= boardSize || yi < 0 || yi >= boardSize
-			if ((xi | (boardSizeSub1 - xi) | yi | (boardSizeSub1 - yi)) < 0)
+	auto updateLine = [&](int dir, int stride, int left, int right) {
+		const int mappingIdx = dir / 2;
+		const uint16_t* const mapIdxRow = w.mapping_index[mappingIdx];
+		const auto* const cbRows = w.codebook[mappingIdx];
+		for (int dist = -left; dist <= right; ++dist) {
+			if (dist == 0)
 				continue;
-
-			const int innerIdx = boardSize * yi + xi;
-			const int oldIdx = versionInnerIndexTable[innerVersionIdxBase + innerIdx];
+			const int innerIdx = centerInnerIdx + dist * stride;
+			const int oldIdx = inner[innerIdx];
+			const int newMapIdx = firstRayRow + changeCount;
 			const uint32_t oldShape = indexTable[oldIdx][dir];
 			indexTable[newMapIdx] = indexTable[oldIdx];
 			const uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * Power3[dist + RayRadius];
 			assert(newShape < ShapeNum);
 
-			prefetchLine(&w.mapping_index[mappingIdx][oldShape]);
-			prefetchLine(&w.mapping_index[mappingIdx][newShape]);
+			const uint16_t oldCb = mapIdxRow[oldShape];
+			const uint16_t newCb = mapIdxRow[newShape];
+			prefetchFeature(cbRows[oldCb]);
+			prefetchFeature(cbRows[newCb]);
 
-			versionInnerIndexTable[innerVersionIdxBase + innerIdx] = newMapIdx;
-			rayShapes[changeCount] = {oldShape, newShape};
-			OnePointChange& c = changeTable[changeCount++];
-			c.x = static_cast<int8_t>(xi);
-			c.y = static_cast<int8_t>(yi);
-			c.mappingIdx = static_cast<int16_t>(mappingIdx);
-			c.oldMapIdx = static_cast<int16_t>(oldIdx);
-			c.newMapIdx = static_cast<int16_t>(newMapIdx++);
+			inner[innerIdx] = static_cast<uint16_t>(newMapIdx);
+			changeTable[changeCount++] = {static_cast<uint16_t>(oldIdx), oldCb, newCb};
 		}
+	};
+
+	updateLine(0, 1, west, east);
+	updateLine(1, boardSize, north, south);
+	const int firstDiagonal = changeCount;
+	updateLine(2, 1 - boardSize, std::min(west, south), std::min(east, north));
+	updateLine(3, 1 + boardSize, std::min(west, north), std::min(east, south));
+
+	backend::accumUpdateMapSum(w, centerNewIdx, centerNewCb, changeTable, firstDiagonal, changeCount, mapSum);
+
+	++currentVersion;
+	assert(firstRayRow + changeCount <= 7646);
+	versionChangeNumTable[currentVersion] = {static_cast<uint16_t>(firstRayRow + changeCount), 0};
+	pending[currentVersion] = {static_cast<uint16_t>(base), static_cast<int8_t>(x), static_cast<int8_t>(y)};
+	deferred[currentVersion] = true;
+	siblingUsed[currentVersion] = false;
+}
+
+void Accumulator::finish(const Weight& w) {
+	if (!deferred[currentVersion])
+		return;
+
+	const int base = pending[currentVersion].base;
+	assert(!deferred[base]);
+
+	// Compute the bitmask union of all changed 4-ray cells and all touched 5x5 conv groups
+	// across the deferred batch [base + 1 .. currentVersion].
+	static_assert(BoardDim + 2 * RayRadius <= 32);
+	uint32_t padded[BoardDim + 2 * RayRadius]{};
+	uint32_t mergedMasks[NumValueGroups]{};
+	for (int v = base + 1; v <= currentVersion; ++v) {
+		const int px = pending[v].x;
+		const int py = pending[v].y;
+		const uint32_t bit = 1u << px;
+		uint32_t* const row = padded + py + RayRadius;
+		row[0] |= (bit * 0x7ffu) >> RayRadius;
+		for (int d = 1; d <= RayRadius; ++d) {
+			const uint32_t mask = bit | (bit >> d) | (bit << d);
+			row[-d] |= mask;
+			row[d] |= mask;
+		}
+		const auto& gm = TouchedGroupMasks[py * boardSize + px];
+		for (int g = 0; g < NumValueGroups; ++g)
+			mergedMasks[g] |= gm[g];
 	}
-	uint16_t centerNewCb[4];
-	for (int dir = 0; dir < 4; dir++)
-		centerNewCb[dir] = w.mapping_index[dir / 2][centerNewShapes[dir]];
-	for (int i = 0; i < changeCount; i++) {
-		OnePointChange& c = changeTable[i];
-		c.oldCodebookIdx = w.mapping_index[c.mappingIdx][rayShapes[i].oldShape];
-		c.newCodebookIdx = w.mapping_index[c.mappingIdx][rayShapes[i].newShape];
-	}
 
-	auto& valueSumOld = valueSumTable[currentVersion];
-	auto& valueSumNew = valueSumTable[currentVersion + 1];
+	uint16_t changedRows[BoardDim];
+	constexpr uint32_t RowMask = (1u << BoardDim) - 1u;
+	for (int y = 0; y < BoardDim; ++y)
+		changedRows[y] = static_cast<uint16_t>(padded[y + RayRadius] & RowMask);
 
-	backend::accumApplyChanges(w, x, y, centerOldIdx, centerNewIdx, centerNewCb, changeTable, changeCount, mapSum,
-							   deltaConv, valueSumOld, valueSumNew);
+	const uint16_t* const oldInner = versionInnerIndexTable + base * cells;
+	const uint16_t* const newInner = versionInnerIndexTable + currentVersion * cells;
+	backend::accumScatterBatch(w, changedRows, oldInner, newInner, mapSum, deltaConv, valueSumTable[base],
+							   valueSumTable[currentVersion]);
 
-	const int newMapConvIdx =
-		backend::accumCommitGroups(centerInnerIdx, changeNum.outer, versionOuterIndexTable + outerVersionIdxBasePrev,
-								   versionOuterIndexTable + outerVersionIdxBase, mapConv, deltaConv, valueSumNew);
-
-	currentVersion++;
-	versionChangeNumTable[currentVersion] = {uint16_t(newMapIdx), uint16_t(newMapConvIdx)};
+	const uint16_t* const prevOuter = versionOuterIndexTable + base * outerCells;
+	uint16_t* const curOuter = versionOuterIndexTable + currentVersion * outerCells;
+	std::copy_n(prevOuter, outerCells, curOuter);
+	const int newMapConvIdx = backend::accumCommitGroups(mergedMasks, versionChangeNumTable[base].outer, prevOuter,
+														 curOuter, mapConv, deltaConv, valueSumTable[currentVersion]);
+	assert(newMapConvIdx <= 23699);
+	versionChangeNumTable[currentVersion].outer = static_cast<uint16_t>(newMapConvIdx);
+	deferred[currentVersion] = false;
 }
 
 } // namespace Momoku::NNUE
