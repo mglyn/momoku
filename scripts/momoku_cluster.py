@@ -3976,7 +3976,7 @@ class ClusterStore:
             pause_jobs: set[str] = set()
             revoked_tasks: list[list[Any]] = []
             revoked_seen: set[tuple[str, int, int]] = set()
-            checked_jobs: dict[str, tuple[str, float]] = {}
+            checked_jobs: dict[str, tuple[str, float, str]] = {}
             renewed_jobs: set[str] = set()
             for item in active_tasks:
                 if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
@@ -3989,12 +3989,14 @@ class ClusterStore:
                         try:
                             jcfg = json.loads(row["config_json"])
                             jttl = max(30.0, float(jcfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
+                            jpol = self._effective_draining_policy(jcfg)
                         except Exception:
                             jttl = DEFAULT_LEASE_TTL_S
-                        checked_jobs[jid] = (row["status"], jttl)
+                            jpol = self.draining_policy
+                        checked_jobs[jid] = (row["status"], jttl, jpol)
                     else:
-                        checked_jobs[jid] = ("CANCELLED", DEFAULT_LEASE_TTL_S)
-                st, job_ttl = checked_jobs[jid]
+                        checked_jobs[jid] = ("CANCELLED", DEFAULT_LEASE_TTL_S, self.draining_policy)
+                st, job_ttl, job_policy = checked_jobs[jid]
                 if st in ("running", "draining", "paused"):
                     # Keep renewing active leases during running, draining, AND paused (so in-flight pairs finish cleanly!).
                     if epoch is not None:
@@ -4014,8 +4016,18 @@ class ClusterStore:
                                 and tchk["lease_worker"] == wid
                                 and int(tchk["lease_epoch"]) == epoch
                             )
+                            # Under strict draining, an expired lease owned by this worker must still
+                            # complete and submit its late result to reconcile task_leases ('expired' -> 'settled').
+                            needs_strict_reconcile = False
+                            if not already_mine_done and job_policy != "elastic":
+                                lchk = self.conn.execute(
+                                    "SELECT state FROM task_leases "
+                                    "WHERE job_id=? AND task_idx=? AND lease_epoch=? AND worker_id=?",
+                                    (jid, tidx, epoch, wid),
+                                ).fetchone()
+                                needs_strict_reconcile = lchk is not None and lchk["state"] == "expired"
                             rev_key = (jid, tidx, epoch)
-                            if not already_mine_done and rev_key not in revoked_seen:
+                            if not already_mine_done and not needs_strict_reconcile and rev_key not in revoked_seen:
                                 revoked_seen.add(rev_key)
                                 revoked_tasks.append([jid, tidx, epoch])
                     else:
@@ -7815,7 +7827,13 @@ class ClusterStore:
                 for item in agg.values()
             ]
             leaderboard.sort(
-                key=lambda x: (-int(x["pairs_done"]), -int(x["online_slots"]), not bool(x["online"]), x["name"])
+                key=lambda x: (
+                    -int(x["pairs_done"]),
+                    -int(x["online_slots"]),
+                    not bool(x["online"]),
+                    x["name"],
+                    x["contributor"],
+                )
             )
 
             recent_non_spsa = int(

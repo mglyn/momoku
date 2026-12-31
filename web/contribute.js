@@ -476,6 +476,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const HEARTBEAT_TIMEOUT_MS = 12000;
 
   let running = false;
+  let sessionSeq = 0;
   let wasmMeta = null;
   let wasmBundle = null; // { variant, scriptText, wasmBytes, wasmSha256, wasmCommit, isa }
   const weightCache = new Map(); // sha256 -> Uint8Array
@@ -484,6 +485,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, cancellingTaskKey, nps, label }
   let hbTicker = null;
   let hbInFlight = false;
+  let hbAbortCtrl = null;
   let lastHbSentAt = 0;
   let pollTimer = null;
   let lbTimer = null;
@@ -541,7 +543,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return Math.max(1, Math.min(maxSlots, Math.round(v)));
   }
 
-  async function apiRequest(path, { method = "GET", body = null, auth = false, keepalive = false, timeoutMs = 0 } = {}) {
+  async function apiRequest(
+    path,
+    { method = "GET", body = null, auth = false, keepalive = false, timeoutMs = 0, signal = null } = {}
+  ) {
     const url = `${getServerUrl()}${path}`;
     const headers = { Accept: "application/json" };
     if (auth) {
@@ -556,12 +561,27 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
     let abortCtrl = null;
     let timeoutId = null;
-    if (timeoutMs > 0 && typeof AbortController === "function") {
+    let onExtAbort = null;
+    if ((timeoutMs > 0 || signal) && typeof AbortController === "function") {
       abortCtrl = new AbortController();
       opts.signal = abortCtrl.signal;
-      timeoutId = setTimeout(() => {
-        try { abortCtrl.abort(); } catch {}
-      }, timeoutMs);
+      if (signal) {
+        if (signal.aborted) {
+          abortCtrl.abort();
+        } else {
+          onExtAbort = () => {
+            try { abortCtrl.abort(); } catch {}
+          };
+          signal.addEventListener("abort", onExtAbort, { once: true });
+        }
+      }
+      if (timeoutMs > 0) {
+        timeoutId = setTimeout(() => {
+          try { abortCtrl.abort(); } catch {}
+        }, timeoutMs);
+      }
+    } else if (signal) {
+      opts.signal = signal;
     }
     try {
       const resp = await fetch(url, opts);
@@ -580,6 +600,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       return parsed;
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
+      if (signal && onExtAbort) {
+        try { signal.removeEventListener("abort", onExtAbort); } catch {}
+      }
     }
   }
 
@@ -941,7 +964,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (!force && lastHbSentAt > 0 && now - lastHbSentAt < HEARTBEAT_INTERVAL_MS - 500) {
       return;
     }
+    const mySession = sessionSeq;
+    const reqCtrl = typeof AbortController === "function" ? new AbortController() : null;
     hbInFlight = true;
+    hbAbortCtrl = reqCtrl;
     lastHbSentAt = now;
     const active = getActiveTasksList();
     const { avgPerSlot } = getAggregateNps();
@@ -970,8 +996,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         body: payload,
         auth: true,
         timeoutMs: HEARTBEAT_TIMEOUT_MS,
+        signal: reqCtrl ? reqCtrl.signal : null,
       });
-      if (!running) return;
+      if (!running || mySession !== sessionSeq) return;
       const cancelSet = new Set(resp.cancel_jobs || []);
       const revokedSet = extractRevokedTaskKeys(resp);
       if (cancelSet.size > 0 || revokedSet.size > 0) {
@@ -993,13 +1020,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         }
       }
     } catch (err) {
+      if (mySession !== sessionSeq) return;
       addLog(`心跳失败: ${err.message}`, "warn");
       if (err.status === 401 || err.status === 403) {
         addLog("邀请 Key 无效或已被撤销，已自动停止", "err");
         await stopContributing();
       }
     } finally {
-      hbInFlight = false;
+      if (mySession === sessionSeq) {
+        if (hbAbortCtrl === reqCtrl) hbAbortCtrl = null;
+        hbInFlight = false;
+      }
     }
   }
 
@@ -1440,16 +1471,23 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     $("btn-start").disabled = true;
     setStatus("正在校验调度中心与 WASM 引擎…", "busy");
+    const mySession = ++sessionSeq;
+    hbInFlight = false;
+    lastHbSentAt = 0;
 
     try {
       await verifyCoordinatorCapabilities({ force: true });
+      if (mySession !== sessionSeq) return;
       await loadWasmBundle();
+      if (mySession !== sessionSeq) return;
       await refreshLeaderboard();
+      if (mySession !== sessionSeq) return;
 
       // Restore any unconfirmed SPSA results saved for THIS Coordinator origin only.
       pendingSubmits.clear();
       const serverOrigin = getCurrentServerOrigin();
       const savedPending = await idbLoadPendingSubmits(serverOrigin);
+      if (mySession !== sessionSeq) return;
       for (const item of savedPending) {
         if (item && item.key && item.serverOrigin === serverOrigin && !pendingSubmits.has(item.key)) {
           item.nextRetryAt = 0;
@@ -1464,6 +1502,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       addLog(`正在启动 ${count} 个并行 WASM 槽位（每槽含 +/- 双引擎）…`);
       for (let i = 0; i < count; i += 1) {
         const slot = await createSlotWorker(i);
+        if (mySession !== sessionSeq) {
+          try { slot.worker.terminate(); } catch {}
+          return;
+        }
         slots.push(slot);
       }
 
@@ -1477,13 +1519,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       updateSessionStatsUI();
 
       await requestWakeLock();
+      if (!running || mySession !== sessionSeq) return;
       addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
       await sendHeartbeat({ force: true });
+      if (!running || mySession !== sessionSeq) return;
       await flushPendingSubmits();
+      if (!running || mySession !== sessionSeq) return;
       await claimAndDispatch();
+      if (!running || mySession !== sessionSeq) return;
 
+      if (hbTicker) { hbTicker.stop(); hbTicker = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       hbTicker = createHeartbeatTicker(HEARTBEAT_INTERVAL_MS, () => {
-        if (!running) return;
+        if (!running || mySession !== sessionSeq) return;
         sendHeartbeat();
         if (getPendingEntriesForCurrentOrigin().length > 0) {
           flushPendingSubmits();
@@ -1493,20 +1541,31 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         }
       });
       pollTimer = setInterval(async () => {
+        if (!running || mySession !== sessionSeq) return;
         await flushPendingSubmits();
         await claimAndDispatch();
       }, 5000);
     } catch (err) {
+      if (mySession !== sessionSeq) return;
       addLog(`启动失败: ${err.message}`, "err");
       setStatus("启动失败", "err");
       await stopContributing();
     } finally {
-      $("btn-start").disabled = false;
+      if (mySession === sessionSeq) {
+        $("btn-start").disabled = false;
+      }
     }
   }
 
   async function stopContributing() {
     running = false;
+    sessionSeq += 1;
+    $("btn-start").disabled = false;
+    if (hbAbortCtrl) {
+      try { hbAbortCtrl.abort(); } catch {}
+      hbAbortCtrl = null;
+    }
+    hbInFlight = false;
     if (hbTicker) { hbTicker.stop(); hbTicker = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     lastHbSentAt = 0;
