@@ -37,6 +37,11 @@ class EngineTestAccess {
 		return engine.threads.main_thread()->worker->policyCache.active();
 	}
 
+	static void set_main_worker_policy_cache_disabled(Engine& engine, bool disabled) {
+		engine.wait_for_search_finished();
+		engine.threads.main_thread()->worker->disablePolicyCache = disabled;
+	}
+
 	static size_t main_worker_policy_cache_valid_entries(Engine& engine) {
 		const MainPolicyCache& cache = engine.threads.main_thread()->worker->policyCache;
 		if (!cache.active())
@@ -884,8 +889,8 @@ class SearchHarness {
 		return snapshot;
 	}
 
-	void set_memory_limited(bool limited) {
-		engine.set_memory_limited(limited);
+	void set_policy_cache_disabled(bool disabled) {
+		EngineTestAccess::set_main_worker_policy_cache_disabled(engine, disabled);
 	}
 
 	bool main_policy_cache_active() {
@@ -4140,7 +4145,7 @@ void test_root_policy_cache_nnue_nfc(SearchHarness& harness) {
 	// 2. End-to-end depth search NFC on a non-forcing midgame position (no T5/TH4 for either side),
 	//    verifying that:
 	//    (a) the enabled run actually allocates and populates MainPolicyCache during search,
-	//    (b) the memory-limited run bypasses allocation during search,
+	//    (b) the disabled run bypasses allocation during search,
 	//    (c) both runs produce identical bestMove, score, nodes, and PV, and
 	//    (d) Worker releases the cache immediately after iterative_deepening() finishes.
 	{
@@ -4154,22 +4159,22 @@ void test_root_policy_cache_nnue_nfc(SearchHarness& harness) {
 				maxValidEnabled = std::max(maxValidEnabled, harness.main_policy_cache_valid_entries());
 			}
 		});
-		harness.set_memory_limited(false);
+		harness.set_policy_cache_disabled(false);
 		const SearchResult withCache = harness.run_depth(seq, 8, true);
 		check(sawActiveEnabled && maxValidEnabled > 0,
 			  "enabled NNUE depth-8 search must allocate and populate MainPolicyCache");
 		check(!harness.main_policy_cache_active(), "Worker must release MainPolicyCache after search finishes");
 
-		bool sawActiveLimited = false;
+		bool sawActiveDisabled = false;
 		harness.set_on_iter_observer([&] {
 			if (harness.main_policy_cache_active())
-				sawActiveLimited = true;
+				sawActiveDisabled = true;
 		});
-		harness.set_memory_limited(true);
+		harness.set_policy_cache_disabled(true);
 		const SearchResult withoutCache = harness.run_depth(seq, 8, true);
 		harness.set_on_iter_observer(nullptr);
-		harness.set_memory_limited(false);
-		check(!sawActiveLimited, "memory-limited search must bypass MainPolicyCache allocation");
+		harness.set_policy_cache_disabled(false);
+		check(!sawActiveDisabled, "disabled policy-cache search must bypass MainPolicyCache allocation");
 
 		check(withCache.bestMove == withoutCache.bestMove && withCache.score == withoutCache.score &&
 				  withCache.nodes == withoutCache.nodes && withCache.pv == withoutCache.pv,

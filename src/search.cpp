@@ -524,7 +524,7 @@ void complete_pv_from_tt(const Position& rootPos, const TranspositionTable& tt, 
 Worker::Worker(SharedState& sharedState, std::unique_ptr<ISearchManager> sm, size_t threadId)
 	: // Unpack the SharedState struct into member variables
 	  threadIdx(threadId), manager(std::move(sm)), options(sharedState.options), threads(sharedState.threads),
-	  tt(sharedState.tt), memoryLimited(sharedState.memoryLimited), dbClient(sharedState.db) {
+	  tt(sharedState.tt), dbClient(sharedState.db) {
 	clear();
 }
 
@@ -827,8 +827,8 @@ void Worker::iterative_deepening() {
 	} policyCacheGuard{policyCache};
 
 	constexpr size_t MIN_TT_BYTES_FOR_POLICY_CACHE = 8ULL * 1024ULL * 1024ULL;
-	if (Nnue::enabled() && params.nnuePolicyWeight > 0 && rootPos.gameSize() == RULE_BOARD_SIZE &&
-		!dbClient.attached() && !(memoryLimited && *memoryLimited) &&
+	if (!disablePolicyCache && Nnue::enabled() && params.nnuePolicyWeight > 0 &&
+		rootPos.gameSize() == RULE_BOARD_SIZE && !dbClient.attached() &&
 		tt.size_bytes() >= MIN_TT_BYTES_FOR_POLICY_CACHE) {
 		policyCache.allocate(threads.size());
 	}

@@ -134,11 +134,10 @@ struct SharedState {
 	ThreadPool& threads;
 	TranspositionTable& tt;
 	Database::YXDBStorage* db = nullptr;
-	const bool* memoryLimited = nullptr;
 
 	SharedState(const Options& options, ThreadPool& threads, TranspositionTable& tt,
-				Database::YXDBStorage* db = nullptr, const bool* memoryLimited = nullptr)
-		: options(options), threads(threads), tt(tt), db(db), memoryLimited(memoryLimited) {}
+				Database::YXDBStorage* db = nullptr)
+		: options(options), threads(threads), tt(tt), db(db) {}
 };
 
 struct InfoShort {
@@ -270,6 +269,7 @@ class Worker {
 	bool rootFilteredByDb = false;
 	bool rootHasDbFallbackMoves = false;
 	bool dbSearchActive = false;
+	bool disablePolicyCache = false;
 	uint16_t dbMaxStones = 0;
 	size_t activeMultiPV = 0;
 	Value rootDelta;
@@ -282,7 +282,6 @@ class Worker {
 	const Options& options;
 	ThreadPool& threads;
 	TranspositionTable& tt;
-	const bool* memoryLimited = nullptr;
 
 	friend class ThreadPool;
 	friend class SearchManager;
