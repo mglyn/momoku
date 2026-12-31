@@ -10221,6 +10221,15 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
     c.isValidSubmitAck({}),
     c.isValidSubmitAck("<html>502</html>"),
   ];
+  const revokedKeys = Array.from(c.extractRevokedTaskKeys({
+    revoked_tasks: [["spsa-1", 0, 2], ["spsa-1", 3, 5], ["bad"], ["", 1, 1], ["spsa-1", "x", 1]],
+  })).sort();
+  const hbThrottleChecks = [
+    c.shouldSendProgressHeartbeat(20000, 0, 15000, false),
+    c.shouldSendProgressHeartbeat(20000, 10000, 15000, false),
+    c.shouldSendProgressHeartbeat(25000, 10000, 15000, false),
+    c.shouldSendProgressHeartbeat(25000, 10000, 15000, true),
+  ];
 
   // P1-02 + P2-01 mock-WASM runtime tests: UCI setoption error, NNUE mismatch, Hash=128 (no clamp), movetime refusal
   const makeMockModule = ({ failOpt, failNnueRule, nnueMode = 0, hashCap = 512, seenCmds = [] }) => {
@@ -10292,9 +10301,25 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
     await rtHashFail.ensureConfigured({ job_id: "j-hfail", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 128, use_nnue: false, rule: "freestyle" } }, {});
   } catch (e) { hashErr = e.message; }
 
+  // 4) Cancelled task emits taskCancelled with leaseEpoch so stale cancels cannot clobber newer slot tasks
+  const cancelEvents = [];
+  const rtCancel = w.createSpsaWorkerRuntime({
+    postMessage(m) { cancelEvents.push(m); },
+    createModule: makeMockModule({ nnueMode: 0 }),
+  });
+  await rtCancel.initRuntime({ slotId: 2, variant: "single-simd128", wasmSha256: "c".repeat(64), wasmCommit: commit });
+  rtCancel.cancelTask("j-cancel:7:3");
+  await rtCancel.runSpsaTask({
+    job: { job_id: "j-cancel", kind: "spsa", config: { allow_browser: true, engine_kind: "git", engine_commit: commit, mode: "nodes", nodes: 1000, hash_mb: 16, use_nnue: false, rule: "freestyle" } },
+    task: { task_idx: 7, lease_epoch: 3, pair_idx: 14, opening_id: "op7", spsa_openings: [{ id: "op7", moves: ["7,7"] }], spsa_payload: { browser_spsa: true, plus_opts: {}, minus_opts: {} } },
+    weights: {},
+  });
+  const cancelledEvent = cancelEvents.find((e) => e.type === "taskCancelled") || null;
+
   console.log(JSON.stringify({
     hashes, info, renjuOverline, renjuExact5, d1, d2, w2, tcNoInc, tcSpaced,
     healthOld, healthNew, badJobMovetime, okJobNodes, badTaskRolledBack, relItems, errKinds, ackChecks,
+    revokedKeys, hbThrottleChecks, cancelledEvent,
     optErr, optInvalidated, nnueErr, sentHash128: cmds128.includes("setoption name Hash value 128"), hashErr,
   }));
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -10322,6 +10347,12 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
             self.assertEqual(parsed["relItems"], [[3, 2], [5, 4]])
             self.assertEqual(parsed["errKinds"], ["retryable", "retryable", "protocol_conflict", "permanent_reject", "auth_error"])
             self.assertEqual(parsed["ackChecks"], [True, False, False])
+            self.assertEqual(parsed["revokedKeys"], ["spsa-1:0:2", "spsa-1:3:5"])
+            self.assertEqual(parsed["hbThrottleChecks"], [True, False, True, False])
+            self.assertEqual(
+                parsed["cancelledEvent"],
+                {"type": "taskCancelled", "slotId": 2, "jobId": "j-cancel", "taskIdx": 7, "leaseEpoch": 3},
+            )
             self.assertIn("LMPBase must be in [1, 20]", parsed["optErr"] or "")
             self.assertTrue(parsed["optInvalidated"])
             self.assertIn("do not support rule", parsed["nnueErr"] or "")
@@ -10336,7 +10367,212 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
             r'<a\s+href="/"\s+target="_blank"\s+rel="noopener noreferrer"[^>]*>查看总看板</a>',
         )
         self.assertIn('window.addEventListener("beforeunload"', js_src)
+        self.assertIn("createHeartbeatTicker", js_src)
+        self.assertIn("extractRevokedTaskKeys", js_src)
         self.assertTrue(ckey["token"])
+
+    def test_dashboard_contributors_unified_with_leaderboard_and_browser_hb_reclaim_revocation(self) -> None:
+        """Main dashboard contributors unify with /contribute/ nicknames + Web/PC tags;
+        browser workers get >=180s heartbeat reclaim grace and receive revoked_tasks on reclaim."""
+        book = write_tiny_openings(self.tmp_path / "web_sync_book.json", 6)
+        store = mc.ClusterStore(self.tmp_path / "web_sync.db", heartbeat_reclaim_s=60.0)
+        try:
+            spsa = store.create_spsa_job(
+                {
+                    "name": "web-sync-spsa",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(book),
+                    "mode": "nodes",
+                    "nodes": 1000,
+                    "pairs_per_batch": 1,
+                    "total_batches": 4,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "allow_browser": True,
+                }
+            )
+            jid = spsa["job_id"]
+
+            # 1. Native PC contributor "alice" + two browser volunteers under shared community key "qq-group",
+            #    including one browser volunteer intentionally using nickname "alice" (must NOT merge with PC!).
+            store.upsert_worker_heartbeat(
+                {
+                    "worker_id": "w-pc-alice",
+                    "name": "alice-rig",
+                    "contributor": "alice",
+                    "platform": "Linux",
+                    "arch": "x86_64",
+                    "cpu_count": 16,
+                    "max_threads": 8,
+                    "slots": 8,
+                    "busy_slots": 4,
+                    "capabilities": list(mc.WORKER_CAPABILITIES),
+                },
+                auth_contributor="alice",
+                auth_trust_level="trusted",
+            )
+            for wid, nick in (("web-vol-1", "123213"), ("web-vol-2", "alice")):
+                store.upsert_worker_heartbeat(
+                    {
+                        "worker_id": wid,
+                        "name": nick,
+                        "platform": "Browser",
+                        "arch": "WASM",
+                        "isa": "WASM_SIMD128",
+                        "cpu_count": 8,
+                        "max_threads": 4,
+                        "slots": 4,
+                        "busy_slots": 2,
+                        "capabilities": ["browser_spsa", "async_spsa", "nodestime"],
+                        "wasm_commit": COMMIT_A,
+                    },
+                    auth_contributor="qq-group",
+                    auth_trust_level="community",
+                    auth_key_scope="browser_spsa",
+                )
+            store.conn.execute("UPDATE workers SET pairs_done=100, compute_seconds=3600 WHERE worker_id='w-pc-alice'")
+            store.conn.execute("UPDATE workers SET pairs_done=12, compute_seconds=900 WHERE worker_id='web-vol-1'")
+            store.conn.execute("UPDATE workers SET pairs_done=5, compute_seconds=450 WHERE worker_id='web-vol-2'")
+            store.conn.commit()
+
+            ov = store.get_overview()
+            lb = store.get_leaderboard()
+            # Overview contributors and /api/leaderboard must expose the exact same 3 rows (no collapsing to qq-group,
+            # and browser nickname "alice" stays strictly separate from PC contributor "alice").
+            ov_keys = [(c["name"], c["contributor"], c["is_browser"], c["pairs_done"]) for c in ov["contributors"]]
+            lb_keys = [(c["name"], c["contributor"], c["is_browser"], c["pairs_done"]) for c in lb["leaderboard"]]
+            self.assertEqual(ov_keys, lb_keys)
+            self.assertEqual(
+                ov_keys,
+                [
+                    ("alice", "alice", False, 100),
+                    ("123213", "qq-group", True, 12),
+                    ("alice", "qq-group", True, 5),
+                ],
+            )
+            self.assertEqual(ov["stats"]["total_contributors"], 3)
+
+            dash_html = (REPO_ROOT / "scripts" / "cluster_dashboard_template.html").read_text(encoding="utf-8")
+            self.assertIn("contrib-web", dash_html)
+            self.assertIn("c.name || c.contributor", dash_html)
+
+            # 2. Browser worker gets >=180s heartbeat reclaim grace even when heartbeat_reclaim_s=60s,
+            #    while native PC worker is still reclaimed promptly at >60s.
+            cl_pc = store.claim_tasks(
+                "w-pc-alice",
+                max_tasks=1,
+                max_threads=8,
+                worker_platform="Linux/x86_64",
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+            )
+            cl_web = store.claim_tasks(
+                "web-vol-1",
+                max_tasks=1,
+                max_threads=4,
+                worker_platform="Browser/WASM",
+                has_nnue=False,
+                worker_capabilities=["browser_spsa", "async_spsa", "nodestime"],
+                auth_contributor="qq-group",
+                auth_trust_level="community",
+                auth_key_scope="browser_spsa",
+                wasm_commit=COMMIT_A,
+            )
+            pc_task = cl_pc["tasks"][0]
+            web_task = cl_web["tasks"][0]
+
+            # Age both workers by 75s (>60s native threshold, <180s browser threshold).
+            t75 = mc.utc_now() - 75.0
+            store.conn.execute("UPDATE workers SET last_seen=? WHERE worker_id IN ('w-pc-alice', 'web-vol-1')", (t75,))
+            store.conn.commit()
+            store.get_overview()  # triggers _reclaim_expired_locked()
+
+            pc_state = store.conn.execute(
+                "SELECT state FROM tasks WHERE job_id=? AND task_idx=?", (jid, pc_task["task_idx"])
+            ).fetchone()["state"]
+            web_state = store.conn.execute(
+                "SELECT state FROM tasks WHERE job_id=? AND task_idx=?", (jid, web_task["task_idx"])
+            ).fetchone()["state"]
+            self.assertEqual(pc_state, "pending")
+            self.assertEqual(web_state, "leased")
+
+            # Active browser lease heartbeat reports no revoked_tasks.
+            hb_ok = store.upsert_worker_heartbeat(
+                {
+                    "worker_id": "web-vol-1",
+                    "name": "123213",
+                    "platform": "Browser",
+                    "arch": "WASM",
+                    "slots": 4,
+                    "busy_slots": 1,
+                    "active_tasks": [[jid, web_task["task_idx"], web_task["lease_epoch"]]],
+                    "capabilities": ["browser_spsa", "async_spsa", "nodestime"],
+                    "wasm_commit": COMMIT_A,
+                },
+                auth_contributor="qq-group",
+                auth_trust_level="community",
+                auth_key_scope="browser_spsa",
+            )
+            self.assertEqual(hb_ok["revoked_tasks"], [])
+
+            # Age browser worker past 180s -> lease IS reclaimed, and next heartbeat receives revoked_tasks!
+            t200 = mc.utc_now() - (mc.DEFAULT_BROWSER_HEARTBEAT_RECLAIM_S + 20.0)
+            store.conn.execute("UPDATE workers SET last_seen=? WHERE worker_id='web-vol-1'", (t200,))
+            store.conn.commit()
+            store.get_overview()
+
+            web_state_after = store.conn.execute(
+                "SELECT state FROM tasks WHERE job_id=? AND task_idx=?", (jid, web_task["task_idx"])
+            ).fetchone()["state"]
+            self.assertEqual(web_state_after, "pending")
+
+            hb_rev = store.upsert_worker_heartbeat(
+                {
+                    "worker_id": "web-vol-1",
+                    "name": "123213",
+                    "platform": "Browser",
+                    "arch": "WASM",
+                    "slots": 4,
+                    "busy_slots": 1,
+                    "active_tasks": [[jid, web_task["task_idx"], web_task["lease_epoch"]]],
+                    "capabilities": ["browser_spsa", "async_spsa", "nodestime"],
+                    "wasm_commit": COMMIT_A,
+                },
+                auth_contributor="qq-group",
+                auth_trust_level="community",
+                auth_key_scope="browser_spsa",
+            )
+            self.assertEqual(
+                hb_rev["revoked_tasks"],
+                [[jid, web_task["task_idx"], web_task["lease_epoch"]]],
+            )
+
+            # Completed task by the SAME worker + epoch must NOT be reported as revoked on a racing heartbeat.
+            store.conn.execute(
+                "UPDATE tasks SET state='done', lease_worker='web-vol-1', lease_epoch=?, completed_at=? "
+                "WHERE job_id=? AND task_idx=?",
+                (web_task["lease_epoch"], mc.utc_now(), jid, web_task["task_idx"]),
+            )
+            store.conn.commit()
+            hb_done = store.upsert_worker_heartbeat(
+                {
+                    "worker_id": "web-vol-1",
+                    "name": "123213",
+                    "platform": "Browser",
+                    "arch": "WASM",
+                    "slots": 4,
+                    "busy_slots": 1,
+                    "active_tasks": [[jid, web_task["task_idx"], web_task["lease_epoch"]]],
+                    "capabilities": ["browser_spsa", "async_spsa", "nodestime"],
+                    "wasm_commit": COMMIT_A,
+                },
+                auth_contributor="qq-group",
+                auth_trust_level="community",
+                auth_key_scope="browser_spsa",
+            )
+            self.assertEqual(hb_done["revoked_tasks"], [])
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

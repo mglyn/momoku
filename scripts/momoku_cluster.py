@@ -65,6 +65,7 @@ import momoku_tune as mt  # noqa: E402
 DASHBOARD_TEMPLATE = SCRIPT_DIR / "cluster_dashboard_template.html"
 DEFAULT_WORKER_STALE_S = 90.0
 DEFAULT_HEARTBEAT_RECLAIM_S = 180.0
+DEFAULT_BROWSER_HEARTBEAT_RECLAIM_S = 180.0
 DEFAULT_LEASE_TTL_S = 600.0
 DEFAULT_HEARTBEAT_S = 20.0
 DEFAULT_DRAINING_POLICY = "strict"
@@ -3973,6 +3974,8 @@ class ClusterStore:
             )
             cancel_jobs: set[str] = set()
             pause_jobs: set[str] = set()
+            revoked_tasks: list[list[Any]] = []
+            revoked_seen: set[tuple[str, int, int]] = set()
             checked_jobs: dict[str, tuple[str, float]] = {}
             renewed_jobs: set[str] = set()
             for item in active_tasks:
@@ -3995,20 +3998,35 @@ class ClusterStore:
                 if st in ("running", "draining", "paused"):
                     # Keep renewing active leases during running, draining, AND paused (so in-flight pairs finish cleanly!).
                     if epoch is not None:
-                        self.conn.execute(
+                        cur = self.conn.execute(
                             "UPDATE tasks SET lease_expires_at=? "
                             "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=? AND lease_epoch=?",
                             (now + job_ttl, jid, tidx, wid, epoch),
                         )
+                        if cur.rowcount == 0:
+                            tchk = self.conn.execute(
+                                "SELECT state, lease_worker, lease_epoch FROM tasks WHERE job_id=? AND task_idx=?",
+                                (jid, tidx),
+                            ).fetchone()
+                            already_mine_done = (
+                                tchk is not None
+                                and tchk["state"] == "done"
+                                and tchk["lease_worker"] == wid
+                                and int(tchk["lease_epoch"]) == epoch
+                            )
+                            rev_key = (jid, tidx, epoch)
+                            if not already_mine_done and rev_key not in revoked_seen:
+                                revoked_seen.add(rev_key)
+                                revoked_tasks.append([jid, tidx, epoch])
                     else:
-                        self.conn.execute(
+                        cur = self.conn.execute(
                             "UPDATE tasks SET lease_expires_at=? "
                             "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_worker=?",
                             (now + job_ttl, jid, tidx, wid),
                         )
                     if st == "paused":
                         pause_jobs.add(jid)
-                    else:
+                    elif cur.rowcount > 0:
                         renewed_jobs.add(jid)
                 else:
                     cancel_jobs.add(jid)
@@ -4024,6 +4042,7 @@ class ClusterStore:
             "server_time": now,
             "cancel_jobs": sorted(cancel_jobs),
             "pause_jobs": sorted(pause_jobs),
+            "revoked_tasks": revoked_tasks,
             "weight_artifacts_count": len(self.list_weight_artifacts()),
         }
 
@@ -5168,17 +5187,40 @@ class ClusterStore:
             },
         )
 
+    def _effective_worker_hb_reclaim_s(
+        self,
+        platform_name: str | None,
+        arch: str | None,
+        capabilities_json: str | None,
+    ) -> float:
+        if self.heartbeat_reclaim_s <= 0.0:
+            return 0.0
+        caps: list[str] | None = None
+        if capabilities_json:
+            try:
+                parsed_c = json.loads(capabilities_json)
+                if isinstance(parsed_c, list):
+                    caps = [str(c) for c in parsed_c]
+            except Exception:
+                caps = None
+        plat_arch = f"{platform_name or ''}/{arch or ''}"
+        if is_browser_spsa_worker(plat_arch, caps):
+            return max(self.heartbeat_reclaim_s, DEFAULT_BROWSER_HEARTBEAT_RECLAIM_S)
+        return self.heartbeat_reclaim_s
+
     def _reclaim_expired_locked(self, now: float) -> None:
         # 1. Expired leases on running or paused jobs go back to 'pending' for re-dispatch, AND
         #    their historical `task_leases` entries transition from 'open' -> 'expired'
         #    so strict draining can NEVER finalize while an expired old lease remains unreconciled!
         #    Also reclaim leases belonging to dead/preempted workers whose heartbeat
-        #    has been silent for > heartbeat_reclaim_s.
+        #    has been silent for > effective heartbeat_reclaim_s (browser SPSA workers receive
+        #    at least DEFAULT_BROWSER_HEARTBEAT_RECLAIM_S grace against background-tab throttling).
         if self.heartbeat_reclaim_s > 0.0:
             dead_cutoff = now - self.heartbeat_reclaim_s
-            running_expired = self.conn.execute(
+            raw_running_expired = self.conn.execute(
                 """
-                SELECT t.job_id, t.task_idx, t.lease_epoch, t.lease_expires_at, w.last_seen
+                SELECT t.job_id, t.task_idx, t.lease_epoch, t.lease_expires_at,
+                       w.last_seen, w.platform, w.arch, w.capabilities_json
                 FROM tasks t
                 JOIN jobs j ON j.job_id = t.job_id
                 LEFT JOIN workers w ON w.worker_id = t.lease_worker
@@ -5190,26 +5232,42 @@ class ClusterStore:
                 """,
                 (now, dead_cutoff),
             ).fetchall()
+            running_expired: list[tuple[sqlite3.Row, float]] = []
+            for r in raw_running_expired:
+                ttl_expired = r["lease_expires_at"] is not None and float(r["lease_expires_at"]) < now
+                w_reclaim_s = self._effective_worker_hb_reclaim_s(
+                    r["platform"], r["arch"], r["capabilities_json"]
+                )
+                hb_expired = (
+                    w_reclaim_s > 0.0
+                    and r["last_seen"] is not None
+                    and float(r["last_seen"]) < (now - w_reclaim_s)
+                )
+                if ttl_expired or hb_expired:
+                    running_expired.append((r, w_reclaim_s))
         else:
             dead_cutoff = 0.0
-            running_expired = self.conn.execute(
-                """
-                SELECT job_id, task_idx, lease_epoch, lease_expires_at, NULL AS last_seen
-                FROM tasks
-                WHERE state='leased' AND lease_expires_at < ?
-                  AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('running', 'paused'))
-                """,
-                (now,),
-            ).fetchall()
+            running_expired = [
+                (r, 0.0)
+                for r in self.conn.execute(
+                    """
+                    SELECT job_id, task_idx, lease_epoch, lease_expires_at, NULL AS last_seen
+                    FROM tasks
+                    WHERE state='leased' AND lease_expires_at < ?
+                      AND job_id IN (SELECT job_id FROM jobs WHERE status IN ('running', 'paused'))
+                    """,
+                    (now,),
+                ).fetchall()
+            ]
         if running_expired:
             stop_by_job: dict[str, float] = {}
-            for r in running_expired:
+            for r, w_reclaim_s in running_expired:
                 rjid = str(r["job_id"])
                 cand_ends: list[float] = []
                 if r["lease_expires_at"] is not None:
                     cand_ends.append(float(r["lease_expires_at"]))
-                if self.heartbeat_reclaim_s > 0.0 and r["last_seen"] is not None:
-                    cand_ends.append(float(r["last_seen"]) + self.heartbeat_reclaim_s)
+                if w_reclaim_s > 0.0 and r["last_seen"] is not None:
+                    cand_ends.append(float(r["last_seen"]) + w_reclaim_s)
                 eff_end = min(cand_ends) if cand_ends else now
                 eff_end = min(now, eff_end)
                 prev = stop_by_job.get(rjid)
@@ -5217,12 +5275,12 @@ class ClusterStore:
             self.conn.executemany(
                 "UPDATE tasks SET state='pending', lease_worker=NULL, lease_expires_at=NULL "
                 "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_epoch=?",
-                [(r["job_id"], r["task_idx"], r["lease_epoch"]) for r in running_expired],
+                [(r["job_id"], r["task_idx"], r["lease_epoch"]) for r, _ in running_expired],
             )
             self.conn.executemany(
                 "UPDATE task_leases SET state='expired' "
                 "WHERE job_id=? AND task_idx=? AND lease_epoch=? AND state='open'",
-                [(r["job_id"], r["task_idx"], r["lease_epoch"]) for r in running_expired],
+                [(r["job_id"], r["task_idx"], r["lease_epoch"]) for r, _ in running_expired],
             )
             for rjid, stop_ts in stop_by_job.items():
                 self._tick_job_active_time_locked(rjid, now, stop_at=stop_ts)
@@ -5249,9 +5307,10 @@ class ClusterStore:
                 elastic_abandoned = 0
                 elastic_stop_ts: float | None = None
                 if self.heartbeat_reclaim_s > 0.0:
-                    dead_in_flight = self.conn.execute(
+                    raw_dead_in_flight = self.conn.execute(
                         """
-                        SELECT t.task_idx, t.lease_worker, t.lease_epoch, t.lease_expires_at, w.last_seen
+                        SELECT t.task_idx, t.lease_worker, t.lease_epoch, t.lease_expires_at,
+                               w.last_seen, w.platform, w.arch, w.capabilities_json
                         FROM tasks t
                         LEFT JOIN workers w ON w.worker_id = t.lease_worker
                         WHERE t.job_id=? AND t.state='leased'
@@ -5263,31 +5322,47 @@ class ClusterStore:
                         """,
                         (jid, now, dead_cutoff),
                     ).fetchall()
+                    dead_in_flight: list[tuple[sqlite3.Row, float]] = []
+                    for r in raw_dead_in_flight:
+                        ttl_expired = r["lease_expires_at"] is not None and float(r["lease_expires_at"]) < now
+                        w_reclaim_s = self._effective_worker_hb_reclaim_s(
+                            r["platform"], r["arch"], r["capabilities_json"]
+                        )
+                        hb_expired = (
+                            w_reclaim_s > 0.0
+                            and r["last_seen"] is not None
+                            and float(r["last_seen"]) < (now - w_reclaim_s)
+                        )
+                        if ttl_expired or hb_expired:
+                            dead_in_flight.append((r, w_reclaim_s))
                 else:
-                    dead_in_flight = self.conn.execute(
-                        "SELECT task_idx, lease_worker, lease_epoch, lease_expires_at, NULL AS last_seen FROM tasks "
-                        "WHERE job_id=? AND state='leased' AND lease_expires_at < ? "
-                        "ORDER BY task_idx ASC",
-                        (jid, now),
-                    ).fetchall()
+                    dead_in_flight = [
+                        (r, 0.0)
+                        for r in self.conn.execute(
+                            "SELECT task_idx, lease_worker, lease_epoch, lease_expires_at, NULL AS last_seen FROM tasks "
+                            "WHERE job_id=? AND state='leased' AND lease_expires_at < ? "
+                            "ORDER BY task_idx ASC",
+                            (jid, now),
+                        ).fetchall()
+                    ]
                 if dead_in_flight:
-                    for r in dead_in_flight:
+                    for r, w_reclaim_s in dead_in_flight:
                         cand_ends: list[float] = []
                         if r["lease_expires_at"] is not None:
                             cand_ends.append(float(r["lease_expires_at"]))
-                        if self.heartbeat_reclaim_s > 0.0 and r["last_seen"] is not None:
-                            cand_ends.append(float(r["last_seen"]) + self.heartbeat_reclaim_s)
+                        if w_reclaim_s > 0.0 and r["last_seen"] is not None:
+                            cand_ends.append(float(r["last_seen"]) + w_reclaim_s)
                         eff_end = min(now, min(cand_ends)) if cand_ends else now
                         elastic_stop_ts = eff_end if elastic_stop_ts is None else max(elastic_stop_ts, eff_end)
                     self.conn.executemany(
                         "UPDATE tasks SET state='cancelled', lease_worker=NULL, lease_expires_at=NULL "
                         "WHERE job_id=? AND task_idx=? AND state='leased' AND lease_epoch=?",
-                        [(jid, r["task_idx"], r["lease_epoch"]) for r in dead_in_flight],
+                        [(jid, r["task_idx"], r["lease_epoch"]) for r, _ in dead_in_flight],
                     )
                     self.conn.executemany(
                         "UPDATE task_leases SET state='abandoned', settled_at=? "
                         "WHERE job_id=? AND task_idx=? AND lease_epoch=? AND state IN ('open', 'expired')",
-                        [(now, jid, r["task_idx"], r["lease_epoch"]) for r in dead_in_flight],
+                        [(now, jid, r["task_idx"], r["lease_epoch"]) for r, _ in dead_in_flight],
                     )
                     elastic_abandoned += len(dead_in_flight)
 
@@ -5301,15 +5376,21 @@ class ClusterStore:
                     if exp_to_abandon and elastic_stop_ts is None:
                         elastic_stop_ts = min(now, draining_since + elastic_grace)
                 elif self.heartbeat_reclaim_s > 0.0:
-                    exp_to_abandon = self.conn.execute(
+                    raw_exp_to_abandon = self.conn.execute(
                         """
-                        SELECT tl.task_idx, tl.lease_epoch
+                        SELECT tl.task_idx, tl.lease_epoch, w.last_seen, w.platform, w.arch, w.capabilities_json
                         FROM task_leases tl
                         JOIN workers w ON w.worker_id = tl.worker_id
                         WHERE tl.job_id=? AND tl.state='expired' AND w.last_seen < ?
                         """,
                         (jid, dead_cutoff),
                     ).fetchall()
+                    exp_to_abandon = [
+                        r
+                        for r in raw_exp_to_abandon
+                        if float(r["last_seen"])
+                        < (now - self._effective_worker_hb_reclaim_s(r["platform"], r["arch"], r["capabilities_json"]))
+                    ]
                 else:
                     exp_to_abandon = []
                 if exp_to_abandon:
@@ -7387,17 +7468,27 @@ class ClusterStore:
             }
             workers = []
             online_worker_rows: list[sqlite3.Row] = []
-            contrib_agg: dict[str, dict[str, Any]] = {}
+            contrib_agg: dict[tuple[bool, str, str], dict[str, Any]] = {}
             online_w = busy_slots = total_slots = total_threads = 0
             for w in w_rows:
                 wid = str(w["worker_id"])
                 age = max(0.0, now - float(w["last_seen"]))
                 leased_cnt = leased_by_w.get(wid, 0)
                 contributor = (str(w["contributor"] or "").strip()) or str(w["name"])
+                w_name = str(w["name"] or contributor)
                 trust_level = str(w["trust_level"] or "trusted")
                 fault_count = int(w["fault_count"] or 0)
                 consec_faults = int(w["consec_faults"] or 0)
                 compute_s = max(0.0, float(w["compute_seconds"] or 0.0))
+                caps: list[str] | None = None
+                if w["capabilities_json"]:
+                    try:
+                        parsed_c = json.loads(w["capabilities_json"])
+                        if isinstance(parsed_c, list):
+                            caps = [str(c) for c in parsed_c]
+                    except Exception:
+                        caps = None
+                is_browser = is_browser_spsa_worker(f"{w['platform']}/{w['arch']}", caps)
                 is_online = age <= DEFAULT_WORKER_STALE_S
                 if is_online:
                     live_st = "busy" if int(w["busy_slots"]) > 0 else "online"
@@ -7418,6 +7509,7 @@ class ClusterStore:
                         "worker_id": wid,
                         "name": w["name"],
                         "contributor": contributor,
+                        "is_browser": is_browser,
                         "trust_level": trust_level,
                         "fault_count": fault_count,
                         "consec_faults": consec_faults,
@@ -7439,10 +7531,18 @@ class ClusterStore:
                         "deletable": age > DEFAULT_WORKER_STALE_S and leased_cnt == 0,
                     }
                 )
+                # Keep main dashboard contributors aligned 1:1 with /api/leaderboard:
+                # browser volunteers display by nickname under (True, contributor, nickname)
+                # so community-key volunteers separate cleanly and can never spoof PC accounts.
+                display_name = w_name if is_browser else contributor
+                agg_key = (is_browser, contributor if is_browser else "", display_name)
                 cb = contrib_agg.setdefault(
-                    contributor,
+                    agg_key,
                     {
+                        "name": display_name,
                         "contributor": contributor,
+                        "is_browser": is_browser,
+                        "trust_level": trust_level,
                         "online_workers": 0,
                         "total_workers": 0,
                         "online_slots": 0,
@@ -7465,7 +7565,10 @@ class ClusterStore:
 
             contributors = [
                 {
+                    "name": cb["name"],
                     "contributor": cb["contributor"],
+                    "is_browser": cb["is_browser"],
+                    "trust_level": cb["trust_level"],
                     "online_workers": cb["online_workers"],
                     "total_workers": cb["total_workers"],
                     "online_slots": cb["online_slots"],
@@ -7477,7 +7580,9 @@ class ClusterStore:
                 }
                 for cb in contrib_agg.values()
             ]
-            contributors.sort(key=lambda c: (-c["pairs_done"], -c["online_slots"], c["contributor"]))
+            contributors.sort(
+                key=lambda c: (-c["pairs_done"], -c["online_slots"], c["online_workers"] == 0, c["name"], c["contributor"])
+            )
 
             recent_non_spsa = int(
                 self.conn.execute(
