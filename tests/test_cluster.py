@@ -10327,6 +10327,15 @@ const w = require(path.resolve(process.argv[1], "spsa_worker.js"));
             self.assertIn("do not support rule", parsed["nnueErr"] or "")
             self.assertTrue(parsed["sentHash128"])
             self.assertIn("Hash allocation mismatch", parsed["hashErr"] or "")
+
+        # 9. Contribute UI UX guards: dashboard opens in new tab and beforeunload warns while running.
+        html_src = (REPO_ROOT / "web" / "contribute.html").read_text(encoding="utf-8")
+        js_src = (REPO_ROOT / "web" / "contribute.js").read_text(encoding="utf-8")
+        self.assertRegex(
+            html_src,
+            r'<a\s+href="/"\s+target="_blank"\s+rel="noopener noreferrer"[^>]*>查看总看板</a>',
+        )
+        self.assertIn('window.addEventListener("beforeunload"', js_src)
         self.assertTrue(ckey["token"])
 
 
