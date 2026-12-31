@@ -11963,6 +11963,194 @@ console.log(JSON.stringify({ psCmd, tSame, tCross, tLoop, tHttps }));
             srv_r.server_close()
             store_r.close()
 
+    def test_dashboard_admin_controls_hidden_without_verified_admin_token(self) -> None:
+        """Dashboard hides all admin-only controls until a verified Admin Bearer Token is entered."""
+        dash_html = (REPO_ROOT / "scripts" / "cluster_dashboard_template.html").read_text(encoding="utf-8")
+        contrib_html = (REPO_ROOT / "web" / "contribute.html").read_text(encoding="utf-8")
+        self.assertIn("body:not(.is-admin) .admin-only", dash_html)
+        self.assertIn('<th class="admin-only">操作</th>', dash_html)
+        self.assertIn("verifyAdminToken", dash_html)
+        self.assertIn("isAdminMode", dash_html)
+        self.assertIn("hero-avx", contrib_html)
+
+        # Verify backend /api/keys admin-check endpoint strictly separates anonymous / community key / admin token.
+        ckey = self.store.create_contributor_key("qq-group", trust_level="community", scope="browser_spsa")
+        with self.assertRaises(urlerror.HTTPError) as e_anon:
+            urlrequest.urlopen(self.url + "/api/keys", timeout=5)
+        self.assertEqual(e_anon.exception.code, 401)
+        req_comm = urlrequest.Request(self.url + "/api/keys", headers={"Authorization": f"Bearer {ckey['token']}"})
+        with self.assertRaises(urlerror.HTTPError) as e_comm:
+            urlrequest.urlopen(req_comm, timeout=5)
+        self.assertEqual(e_comm.exception.code, 403)
+        req_adm = urlrequest.Request(self.url + "/api/keys", headers={"Authorization": f"Bearer {self.token}"})
+        with urlrequest.urlopen(req_adm, timeout=5) as r_adm:
+            self.assertEqual(r_adm.status, 200)
+
+        # Verify inline dashboard <script> parses cleanly and hides/reveals admin DOM nodes by admin state.
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_probe = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!m) throw new Error("missing inline <script>");
+// Syntax check + simulated DOM lifecycle check
+const makeClassList = () => {
+  const s = new Set();
+  return {
+    add(...xs) { xs.forEach(x => s.add(x)); },
+    remove(...xs) { xs.forEach(x => s.delete(x)); },
+    toggle(x, force) { if (force === undefined) { s.has(x) ? s.delete(x) : s.add(x); } else if (force) s.add(x); else s.delete(x); },
+    contains(x) { return s.has(x); },
+  };
+};
+const makeEl = (id) => {
+  const el = {
+    id,
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    checked: false,
+    className: "",
+    title: "",
+    classList: makeClassList(),
+    dataset: {},
+    querySelector(sel) {
+      if (sel === "tbody") {
+        if (!el._tbody) el._tbody = makeEl(id + "-tbody");
+        return el._tbody;
+      }
+      return makeEl(id + "-" + sel);
+    },
+    querySelectorAll() { return []; },
+  };
+  return el;
+};
+const els = new Map();
+const getEl = (id) => { if (!els.has(id)) els.set(id, makeEl(id)); return els.get(id); };
+const ls = new Map();
+const ss = new Map();
+let nextPrompt = null;
+const alerts = [];
+let mockFetchStatus = 401;
+const sampleOv = {
+  server_host: "test-host",
+  python_version: "3.12",
+  server_time: "2026-12-31 00:00:00 UTC",
+  contribute_enabled: true,
+  weight_artifacts: [],
+  fleet: { state: "ACTIVE", waiting_for_cpu: false },
+  stats: { online_workers: 1, total_workers: 2, total_contributors: 1, busy_slots: 1, total_slots: 4, total_threads: 4, pairs_per_min: 1.0, running_jobs: 1, queued_jobs: 0, paused_jobs: 0, waiting_cpu_jobs: 0, total_pairs_done: 10 },
+  jobs: [
+    { job_id: "j-run", name: "running-job", kind: "sprt", status: "running", rule: "freestyle", budget_label: "10+0.1", threads_label: "1T", done_tasks: 1, total_tasks: 10, leased_tasks: 1, deletable: false, sprt: { elo: 1.2, elo_err95: 5.0, llr: 0.2 } },
+    { job_id: "j-done", name: "done-job", kind: "sprt", status: "H1_ACCEPTED", rule: "freestyle", budget_label: "10+0.1", threads_label: "1T", done_tasks: 10, total_tasks: 10, leased_tasks: 0, deletable: true, sprt: { elo: 8.0, elo_err95: 4.0, llr: 3.0 } },
+  ],
+  contributors: [{ name: "alice", contributor: "alice", is_browser: false, online_workers: 1, total_workers: 1, busy_slots: 1, online_slots: 4, online_threads: 4, pairs_done: 10, compute_seconds: 120, age_s: 2 }],
+  workers: [
+    { worker_id: "w-on", name: "w-on", contributor: "alice", platform: "Linux", arch: "x86_64", isa: "AVX2", cpu_count: 8, max_threads: 4, slots: 4, busy_slots: 1, last_nps: 300000, current_job_id: "j-run", pairs_done: 10, compute_seconds: 120, age_s: 2, live_status: "busy", leased_tasks: 1, deletable: false },
+    { worker_id: "w-off", name: "w-off", contributor: "alice", platform: "Linux", arch: "x86_64", isa: "AVX2", cpu_count: 8, max_threads: 4, slots: 4, busy_slots: 0, last_nps: 300000, current_job_id: null, pairs_done: 0, compute_seconds: 0, age_s: 999, live_status: "offline", leased_tasks: 0, deletable: true },
+  ],
+};
+const ctx = {
+  console,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  document: { getElementById: getEl, body: { classList: makeClassList() } },
+  window: { location: { origin: "http://127.0.0.1:8765" } },
+  localStorage: { getItem: k => ls.get(k) ?? null, setItem: (k, v) => ls.set(k, String(v)), removeItem: k => ls.delete(k) },
+  sessionStorage: { getItem: k => ss.get(k) ?? null, setItem: (k, v) => ss.set(k, String(v)), removeItem: k => ss.delete(k) },
+  prompt: () => nextPrompt,
+  confirm: () => true,
+  alert: (msg) => alerts.push(String(msg)),
+  fetch: async (url) => {
+    if (url === "/api/keys") {
+      return { ok: mockFetchStatus === 200, status: mockFetchStatus, text: async () => "{}", json: async () => ({}) };
+    }
+    if (url === "/api/overview") {
+      return { ok: true, status: 200, text: async () => JSON.stringify(sampleOv), json: async () => sampleOv };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ kind: "sprt", job_id: "j-run", name: "running-job", status: "running", config: { base_ref: "a", cand_ref: "b", elo0: 0, elo1: 4, max_pairs: 10, threads: 1, hash_mb: 32, openings_name: "b" }, sprt: { elo: 0, elo_err95: 0, llr: 0, lower_bound: -2.94, upper_bound: 2.94, games: 2, pairs: 1, wins: 1, draws: 0, losses: 1, score: 0.5, los: 0.5, nelo: 0, pentanomial: [0,0,1,0,0] }, trajectory: [], worker_breakdown: [], anomalies: { high_count: 0, warn_count: 0, total_warnings: 0, game_events: [] } }), json: async () => ({ kind: "sprt", job_id: "j-run", name: "running-job", status: "running", config: { base_ref: "a", cand_ref: "b", elo0: 0, elo1: 4, max_pairs: 10, threads: 1, hash_mb: 32, openings_name: "b" }, sprt: { elo: 0, elo_err95: 0, llr: 0, lower_bound: -2.94, upper_bound: 2.94, games: 2, pairs: 1, wins: 1, draws: 0, losses: 1, score: 0.5, los: 0.5, nelo: 0, pentanomial: [0,0,1,0,0] }, trajectory: [], worker_breakdown: [], anomalies: { high_count: 0, warn_count: 0, total_warnings: 0, game_events: [] } }) };
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(m[1], ctx);
+
+(async () => {
+  await new Promise(r => setImmediate(r));
+  // 1. Guest mode: zero admin buttons rendered, prune button hidden, body has no is-admin class.
+  ctx.renderOverview(sampleOv);
+  const guestJobs = getEl("jobs-table")._tbody.innerHTML;
+  const guestWorkers = getEl("workers-table")._tbody.innerHTML;
+  const guestAdminClass = ctx.document.body.classList.contains("is-admin");
+  const guestPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
+
+  // 2. Community key rejected (403): still zero admin buttons, token not stored.
+  mockFetchStatus = 403;
+  nextPrompt = "mk_community_key";
+  await getEl("btn-token").onclick();
+  const commAdminClass = ctx.document.body.classList.contains("is-admin");
+  const commStored = ls.get("momoku-cluster-token") || "";
+
+  // 3. Valid Admin Token (200): reveals pause/cancel/delete buttons, worker delete, and prune button.
+  mockFetchStatus = 200;
+  nextPrompt = "real-admin-token";
+  await getEl("btn-token").onclick();
+  const admAdminClass = ctx.document.body.classList.contains("is-admin");
+  const admJobs = getEl("jobs-table")._tbody.innerHTML;
+  const admWorkers = getEl("workers-table")._tbody.innerHTML;
+  const admPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
+
+  // 4. Logout (empty prompt): clears token and hides all admin buttons again.
+  nextPrompt = "";
+  await getEl("btn-token").onclick();
+  const outAdminClass = ctx.document.body.classList.contains("is-admin");
+  const outJobs = getEl("jobs-table")._tbody.innerHTML;
+  const outPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
+
+  console.log(JSON.stringify({
+    guestHasActs: /data-(pause|resume|cancel|del-job)/.test(guestJobs),
+    guestHasWorkerDel: /data-del-worker/.test(guestWorkers),
+    guestAdminClass,
+    guestPruneHidden,
+    commAdminClass,
+    commStored,
+    alertsCount: alerts.length,
+    admAdminClass,
+    admHasPause: /data-pause="j-run"/.test(admJobs),
+    admHasDelJob: /data-del-job="j-done"/.test(admJobs),
+    admHasWorkerDel: /data-del-worker="w-off"/.test(admWorkers),
+    admPruneHidden,
+    outAdminClass,
+    outHasActs: /data-(pause|resume|cancel|del-job)/.test(outJobs),
+    outPruneHidden,
+  }));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            rn = subprocess.run(
+                [node_bin, "-e", js_probe, str(REPO_ROOT / "scripts" / "cluster_dashboard_template.html")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(rn.returncode, 0, rn.stderr)
+            res = json.loads(rn.stdout)
+            self.assertFalse(res["guestHasActs"])
+            self.assertFalse(res["guestHasWorkerDel"])
+            self.assertFalse(res["guestAdminClass"])
+            self.assertTrue(res["guestPruneHidden"])
+            self.assertFalse(res["commAdminClass"])
+            self.assertEqual(res["commStored"], "")
+            self.assertGreaterEqual(res["alertsCount"], 1)
+            self.assertTrue(res["admAdminClass"])
+            self.assertTrue(res["admHasPause"])
+            self.assertTrue(res["admHasDelJob"])
+            self.assertTrue(res["admHasWorkerDel"])
+            self.assertFalse(res["admPruneHidden"])
+            self.assertFalse(res["outAdminClass"])
+            self.assertFalse(res["outHasActs"])
+            self.assertTrue(res["outPruneHidden"])
+
 
 if __name__ == "__main__":
     unittest.main()

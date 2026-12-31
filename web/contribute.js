@@ -1912,8 +1912,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           const hrs = (Math.max(0, Number(r.compute_seconds) || 0) / 3600).toFixed(2);
           const busySlots = safeInt(r.busy_slots);
           const onlineSlots = safeInt(r.online_slots);
+          const rankCls = idx < 3 ? `rank-num rank-${idx + 1}` : "rank-num";
           return `<tr>
-            <td>${idx + 1}</td>
+            <td><span class="${rankCls}">${idx + 1}</span></td>
             <td>${onlineDot}<strong>${esc(r.name)}</strong> ${typeTag}</td>
             <td>${safeInt(r.pairs_done)}</td>
             <td>${esc(hrs)} h</td>
