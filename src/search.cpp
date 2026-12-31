@@ -827,8 +827,9 @@ void Worker::iterative_deepening() {
 	} policyCacheGuard{policyCache};
 
 	constexpr size_t MIN_TT_BYTES_FOR_POLICY_CACHE = 8ULL * 1024ULL * 1024ULL;
-	if (Nnue::enabled() && rootPos.gameSize() == RULE_BOARD_SIZE && !dbClient.attached() &&
-		!(memoryLimited && *memoryLimited) && tt.size_bytes() >= MIN_TT_BYTES_FOR_POLICY_CACHE) {
+	if (Nnue::enabled() && params.nnuePolicyWeight > 0 && rootPos.gameSize() == RULE_BOARD_SIZE &&
+		!dbClient.attached() && !(memoryLimited && *memoryLimited) &&
+		tt.size_bytes() >= MIN_TT_BYTES_FOR_POLICY_CACHE) {
 		policyCache.allocate(threads.size());
 	}
 

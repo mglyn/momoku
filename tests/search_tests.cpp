@@ -37,6 +37,25 @@ class EngineTestAccess {
 		return engine.threads.main_thread()->worker->policyCache.active();
 	}
 
+	static size_t main_worker_policy_cache_valid_entries(Engine& engine) {
+		const MainPolicyCache& cache = engine.threads.main_thread()->worker->policyCache;
+		if (!cache.active())
+			return 0;
+		size_t count = 0;
+		for (size_t i = 0; i <= cache.mask; ++i) {
+			if (cache.entries[i].valid)
+				++count;
+		}
+		return count;
+	}
+
+	static void set_on_iter_observer(Engine& engine, std::function<void()> callback) {
+		engine.set_on_iter([cb = std::move(callback)](const InfoIteration&) {
+			if (cb)
+				cb();
+		});
+	}
+
 	static TimePoint search_time_budget(TimePoint turnLimit) {
 		return Engine::search_time_budget(turnLimit);
 	}
@@ -871,6 +890,14 @@ class SearchHarness {
 
 	bool main_policy_cache_active() {
 		return EngineTestAccess::main_worker_policy_cache_active(engine);
+	}
+
+	size_t main_policy_cache_valid_entries() {
+		return EngineTestAccess::main_worker_policy_cache_valid_entries(engine);
+	}
+
+	void set_on_iter_observer(std::function<void()> callback) {
+		EngineTestAccess::set_on_iter_observer(engine, std::move(callback));
 	}
 
 	SearchResult run_depth(const std::vector<Square>& moves, Depth depthLimit, bool clearBeforeSearch) {
@@ -4110,18 +4137,39 @@ void test_root_policy_cache_nnue_nfc(SearchHarness& harness) {
 		}
 	}
 
-	// 2. End-to-end depth search NFC: policy cache enabled vs bypassed (`memoryLimited = true`),
-	//    plus verification that Worker releases the cache after iterative_deepening() finishes.
+	// 2. End-to-end depth search NFC on a non-forcing midgame position (no T5/TH4 for either side),
+	//    verifying that:
+	//    (a) the enabled run actually allocates and populates MainPolicyCache during search,
+	//    (b) the memory-limited run bypasses allocation during search,
+	//    (c) both runs produce identical bestMove, score, nodes, and PV, and
+	//    (d) Worker releases the cache immediately after iterative_deepening() finishes.
 	{
-		const std::vector<Square> seq{Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7), Square(8, 6),
-									  Square(6, 8), Square(9, 7), Square(5, 6), Square(9, 6)};
+		const std::vector<Square> seq{Square(7, 7), Square(7, 8), Square(8, 8), Square(6, 7),
+									  Square(8, 6), Square(6, 8), Square(9, 7)};
+		bool sawActiveEnabled = false;
+		size_t maxValidEnabled = 0;
+		harness.set_on_iter_observer([&] {
+			if (harness.main_policy_cache_active()) {
+				sawActiveEnabled = true;
+				maxValidEnabled = std::max(maxValidEnabled, harness.main_policy_cache_valid_entries());
+			}
+		});
 		harness.set_memory_limited(false);
 		const SearchResult withCache = harness.run_depth(seq, 8, true);
+		check(sawActiveEnabled && maxValidEnabled > 0,
+			  "enabled NNUE depth-8 search must allocate and populate MainPolicyCache");
 		check(!harness.main_policy_cache_active(), "Worker must release MainPolicyCache after search finishes");
 
+		bool sawActiveLimited = false;
+		harness.set_on_iter_observer([&] {
+			if (harness.main_policy_cache_active())
+				sawActiveLimited = true;
+		});
 		harness.set_memory_limited(true);
 		const SearchResult withoutCache = harness.run_depth(seq, 8, true);
+		harness.set_on_iter_observer(nullptr);
 		harness.set_memory_limited(false);
+		check(!sawActiveLimited, "memory-limited search must bypass MainPolicyCache allocation");
 
 		check(withCache.bestMove == withoutCache.bestMove && withCache.score == withoutCache.score &&
 				  withCache.nodes == withoutCache.nodes && withCache.pv == withoutCache.pv,
