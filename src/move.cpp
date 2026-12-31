@@ -26,6 +26,8 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cstring>
+#include <new>
 
 enum MoveStage {
 	M_main_tt,
@@ -322,12 +324,77 @@ inline int scorePolicy(const Position& pos, Piece us, Square sq, const SearchPar
 
 } // namespace
 
+void MainPolicyCache::allocate(size_t workers) {
+	reset();
+	if (workers == 0 || workers > Capacity)
+		return;
+
+	// Round down to a power of two so every worker can index with a bitmask.
+	size_t slots = Capacity;
+	while (slots > Capacity / workers)
+		slots /= 2;
+	entries.reset(new (std::nothrow) Entry[slots]);
+	if (!entries)
+		return;
+	mask = slots - 1;
+}
+
+bool MainPolicyCache::Entry::matchesBoard(const Position& pos) const {
+	if (!valid || key != pos.key() || side != pos.side_to_move() || rule != pos.rule())
+		return false;
+	return std::memcmp(rows, pos.packedBoardLines(), sizeof(rows)) == 0;
+}
+
+int MainPolicyCache::Entry::probe(const Square* sqs, int count, float* outScores, Square* missingSqs,
+								  int* missingIdx) const {
+	int missing = 0;
+	for (int i = 0; i < count; ++i) {
+		const int idx = sqs[i].moveIndex();
+		assert(idx >= 0 && idx < NumSquares);
+		if ((validMask[idx >> 6] & (uint64_t(1) << (idx & 63))) != 0) {
+			outScores[i] = scores[idx];
+		} else {
+			missingSqs[missing] = sqs[i];
+			missingIdx[missing] = i;
+			++missing;
+		}
+	}
+	return missing;
+}
+
+void MainPolicyCache::Entry::storeNew(const Position& pos, const Square* sqs, const float* logits, int count) {
+	key = pos.key();
+	side = pos.side_to_move();
+	rule = pos.rule();
+	std::memcpy(rows, pos.packedBoardLines(), sizeof(rows));
+	validMask[0] = 0;
+	validMask[1] = 0;
+	validMask[2] = 0;
+	validMask[3] = 0;
+	for (int i = 0; i < count; ++i) {
+		const int idx = sqs[i].moveIndex();
+		assert(idx >= 0 && idx < NumSquares);
+		validMask[idx >> 6] |= uint64_t(1) << (idx & 63);
+		scores[idx] = logits[i];
+	}
+	valid = true;
+}
+
+void MainPolicyCache::Entry::mergeMissing(const Square* missingSqs, const float* missingLogits, int missingCount) {
+	for (int i = 0; i < missingCount; ++i) {
+		const int idx = missingSqs[i].moveIndex();
+		assert(idx >= 0 && idx < NumSquares);
+		validMask[idx >> 6] |= uint64_t(1) << (idx & 63);
+		scores[idx] = missingLogits[i];
+	}
+}
+
 MovePicker::MovePicker(PickerMod mod, const Position& pos, const MainHistory* mh, const CounterMoveHistory* ch,
 					   Square ttMove, const SearchParams* params, SearchDepth depth, const ContinuationHistory* c1,
-					   const ContinuationHistory* c2, bool wideRange)
+					   const ContinuationHistory* c2, bool wideRange, MainPolicyCache* policyCache)
 	: pos(pos), mainHistory(mh), counterMoveHistory(ch), cont1History(c1), cont2History(c2), params(params),
-	  searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange), wideExpanded(wideRange),
-	  usedCompactCandidates(false), curScore(0), curIdx(0), endIdx(0) {
+	  policyCache(policyCache), searchDepth(depth), ttMove(ttMove), hasPolicy(false), wideRange(wideRange),
+	  wideExpanded(wideRange), usedCompactCandidates(false), curScore(0), curIdx(0), endIdx(0) {
 
 	stage = mod == P_main ? M_main_tt : M_VCF_tt;
 	const bool ttValid = mod == P_main ? isValidMainTTMove(pos, ttMove) : isValidVCFTTMove(pos, ttMove);
@@ -761,8 +828,33 @@ void MovePicker::extraScore() {
 	const StateInfo& st = pos.st();
 
 	float nnueLogits[MAX_MOVE];
-	if (useNnuePolicy)
-		hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
+	if (useNnuePolicy) {
+		MainPolicyCache::Entry* cacheEntry = nullptr;
+		if (policyCache && policyCache->active() && pos.gameSize() == RULE_BOARD_SIZE)
+			cacheEntry = &policyCache->entries[pos.key() & policyCache->mask];
+
+		if (cacheEntry && cacheEntry->matchesBoard(pos)) {
+			Square missingSqs[MAX_MOVE];
+			int missingIdx[MAX_MOVE];
+			const int missingCount = cacheEntry->probe(moveSqs + curIdx, count, nnueLogits, missingSqs, missingIdx);
+			if (missingCount == 0) {
+				// Full hit: leave pending Mix9SVQ accumulator updates queued for the next value/policy miss.
+				hasPolicy = true;
+			} else {
+				float missingLogits[MAX_MOVE];
+				if (Nnue::evaluatePolicy(pos, missingSqs, missingCount, missingLogits)) {
+					for (int i = 0; i < missingCount; ++i)
+						nnueLogits[missingIdx[i]] = missingLogits[i];
+					cacheEntry->mergeMissing(missingSqs, missingLogits, missingCount);
+					hasPolicy = true;
+				}
+			}
+		} else {
+			hasPolicy = Nnue::evaluatePolicy(pos, moveSqs + curIdx, count, nnueLogits);
+			if (cacheEntry && hasPolicy)
+				cacheEntry->storeNew(pos, moveSqs + curIdx, nnueLogits, count);
+		}
+	}
 
 	const int threatDiv = params ? std::max(1, params->historyThreatDiv) : 128;
 	const int quietDiv = params ? std::max(1, params->historyQuietDiv) : 256;

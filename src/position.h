@@ -173,6 +173,11 @@ class Position {
 	constexpr uint64_t key() const {
 		return _st[_cntMove].key;
 	}
+	// Packed 2-bit colored rows for the playable board (`_gameSize` words),
+	// each including its wall padding bits.
+	const uint64_t* packedBoardLines() const {
+		return codeLR + BOARD_BOUNDARY;
+	}
 	constexpr bool full() const {
 		return _gameSize * _gameSize == _cntMove;
 	}
