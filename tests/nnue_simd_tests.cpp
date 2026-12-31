@@ -339,16 +339,12 @@ void testMulhi16MinMinBoundary() {
 	auto wRef = std::make_unique<nnue::Weight>();
 	std::memset(wRef.get(), 0, sizeof(nnue::Weight));
 
-	// Exercise the saturating (INT16_MIN, INT16_MIN) and f=8191/8192/16384 depthwise-conv boundaries:
-	// f=8191 is the maximum feature handled by the fast 4-op q15mulr(w, 2f) + ((w * 4f) >> 15) path,
-	// while f=8192 (8192 << 2 == INT16_MIN) and f=16384 (16384 << 2 == 0) must fall back to mulhi16Ext.
+	// Exercise the saturating (INT16_MIN, INT16_MIN) depthwise-conv corner case:
+	// 8192 << 2 wraps to INT16_MIN (-32768), which differs from q15mulr_sat by 1 if unguarded.
 	for (int k = 0; k < 9; ++k) {
 		wRef->feature_dwconv_weight[k][0] = INT16_MIN;
 		wRef->feature_dwconv_weight[k][1] = INT16_MIN;
 		wRef->feature_dwconv_weight[k][2] = 32767;
-		wRef->feature_dwconv_weight[k][3] = INT16_MIN;
-		wRef->feature_dwconv_weight[k][4] = 32767;
-		wRef->feature_dwconv_weight[k][5] = -16385;
 	}
 	for (int s = 0; s < nnue::ShapeNum; ++s)
 		wRef->mapping_index[0][s] = static_cast<uint16_t>(s & 1);
@@ -357,12 +353,6 @@ void testMulhi16MinMinBoundary() {
 	wRef->codebook[0][0][1] = 0;
 	wRef->codebook[0][1][1] = 8192; // toggles between 0 and INT16_MIN on move
 	wRef->codebook[0][1][2] = 8192; // INT16_MIN * 32767
-	wRef->codebook[0][0][3] = 4095;
-	wRef->codebook[0][1][3] = 4096; // 8191: max fast-path feature (w = INT16_MIN)
-	wRef->codebook[0][0][4] = 4095;
-	wRef->codebook[0][1][4] = 4096; // 8191: max fast-path feature (w = 32767)
-	wRef->codebook[0][0][5] = 8192;
-	wRef->codebook[0][1][5] = 8192; // 16384: wraps to 0 under << 2, must take fallback
 
 	auto wAct = std::make_unique<nnue::Weight>(*wRef);
 	ref::preprocessWeights(*wRef);
@@ -373,6 +363,47 @@ void testMulhi16MinMinBoundary() {
 	state->move(*wRef, *wAct, 0, 7, 7);
 	state->move(*wRef, *wAct, 1, 7, 8);
 	state->verifyEval(*wRef, *wAct, "mulhi16 INT16_MIN boundary");
+}
+
+// Verify isolated single-regime depthwise-conv feature transitions (0 -> f and f -> 0) with all
+// other channels zeroed so fast-path (f <= 8191) and fallback-guard (f == 8192, 16384, 32767)
+// regimes cannot mask one another inside accumulateConv's unified 0xE000 check.
+void testAccumConvFeatureBoundary(int16_t featVal, const char* label) {
+	auto wRef = std::make_unique<nnue::Weight>();
+	std::memset(wRef.get(), 0, sizeof(nnue::Weight));
+	constexpr std::array<int16_t, 5> kProbeWeights = {INT16_MIN, 32767, -16385, -1, 1};
+	for (int k = 0; k < 9; ++k)
+		for (int c = 0; c < static_cast<int>(kProbeWeights.size()); ++c)
+			wRef->feature_dwconv_weight[k][c] = kProbeWeights[c];
+
+	auto wAct = std::make_unique<nnue::Weight>(*wRef);
+	ref::preprocessWeights(*wRef);
+	act::preprocessWeights(*wAct);
+
+	alignas(64) std::array<int16_t, nnue::FeatureDim> mapSum[2]{};
+	for (int c = 0; c < static_cast<int>(kProbeWeights.size()); ++c)
+		mapSum[1][c] = featVal;
+
+	uint16_t changedRows[nnue::BoardDim]{};
+	changedRows[7] = static_cast<uint16_t>(1u << 7);
+	uint16_t innerZero[nnue::BoardCells]{};
+	uint16_t innerOne[nnue::BoardCells]{};
+	innerOne[7 * nnue::BoardDim + 7] = 1;
+
+	auto runDirection = [&](const uint16_t* oldInner, const uint16_t* newInner, const char* dirTag) {
+		alignas(64) std::array<int16_t, nnue::FeatDWConvDim> deltaRef[nnue::OuterCells]{};
+		alignas(64) std::array<int16_t, nnue::FeatDWConvDim> deltaAct[nnue::OuterCells]{};
+		nnue::ValueSumType vsOld{}, vsRef{}, vsAct{};
+		ref::accumScatterBatch(*wRef, changedRows, oldInner, newInner, mapSum, deltaRef, vsOld, vsRef);
+		act::accumScatterBatch(*wAct, changedRows, oldInner, newInner, mapSum, deltaAct, vsOld, vsAct);
+		check(std::memcmp(deltaRef, deltaAct, sizeof(deltaRef)) == 0,
+			  std::string(label) + " (" + dirTag + ") deltaConv mismatch");
+		check(std::memcmp(&vsRef, &vsAct, sizeof(vsRef)) == 0,
+			  std::string(label) + " (" + dirTag + ") valueSum mismatch");
+	};
+
+	runDirection(innerZero, innerOne, "0->f");
+	runDirection(innerOne, innerZero, "f->0");
 }
 
 void testBatchedAccumulatorEquivalence() {
@@ -495,6 +526,10 @@ int main() {
 		check(name && name[0] != '\0', "backend::isaName() must be non-empty");
 		testZeroAndImpulseEdges();
 		testMulhi16MinMinBoundary();
+		testAccumConvFeatureBoundary(8191, "conv fast-path upper boundary f=8191");
+		testAccumConvFeatureBoundary(8192, "conv fallback bit-13 boundary f=8192");
+		testAccumConvFeatureBoundary(16384, "conv fallback wrap boundary f=16384");
+		testAccumConvFeatureBoundary(32767, "conv fallback INT16_MAX boundary f=32767");
 		runFixture(0x1122334455667788ULL, false, "realistic-random");
 		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
 		testBatchedAccumulatorEquivalence();
