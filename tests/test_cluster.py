@@ -11344,11 +11344,14 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
             finally:
                 store_re.close()
 
-            # 2. P1-01: Native community SPSA with CLI default draw_adjudication AND win_adjudication
-            #    preserves PV in spsa_games and passes server rejudge on BOTH nodes and clock+nodestime!
+            # 2. P1-01 + R2-P2-02: Native community SPSA with REAL CLI default draw_adjudication AND
+            #    win_adjudication preserves legal PV in spsa_games and passes server rejudge on BOTH
+            #    nodes and clock+nodestime (and stripping PV from the same payload is strictly rejected).
             ckey = store_r.create_contributor_key("qq-group", trust_level="community", scope="browser_spsa")
-            default_draw = mt.normalize_draw_adjudication(None)
-            default_win = mt.normalize_win_adjudication(None)
+            default_draw = mt.resolve_draw_adjudication(argparse.Namespace())
+            default_win = mt.resolve_win_adjudication(argparse.Namespace())
+            self.assertIsNotNone(default_draw)
+            self.assertIsNotNone(default_win)
             spsa_nodes = store_r.create_spsa_job(
                 {
                     "name": "r1-spsa-default-adj-nodes",
@@ -11399,7 +11402,7 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
                     else:
                         wi += 1
                     moves.append(mv)
-                    search.append({"depth": 6, "seldepth": 8, "score": 35, "bound": None, "nodes": 400, "pv": [mv, "7,7"]})
+                    search.append({"depth": 6, "seldepth": 8, "score": 35, "bound": None, "nodes": 400, "pv": [mv]})
                     if is_b and bi == len(b_line):
                         break
                 game = {"winner": "black", "end": "five", "moves": moves, "search": search, "plies": len(moves)}
@@ -11448,6 +11451,86 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
                     ]
                 )
                 self.assertTrue(rj.get("spsa_games_verified"))
+
+            # Verify R2-P2-02 control: with real default draw+win adjudication, stripping PV is strictly rejected!
+            spsa_pv_ctrl = store_r.create_spsa_job(
+                {
+                    "name": "r2-spsa-pv-strip-reject",
+                    "engine_ref": COMMIT_A,
+                    "no_nnue": True,
+                    "openings": str(self.book),
+                    "mode": "nodes",
+                    "nodes": 1000,
+                    "pairs_per_batch": 1,
+                    "total_batches": 1,
+                    "params": [{"name": "LMPBase", "initial": 3, "min": 1, "max": 8, "step": 1}],
+                    "draw_adjudication": default_draw,
+                    "win_adjudication": default_win,
+                    "allow_browser": True,
+                }
+            )
+            cl_ctrl = store_r.claim_tasks(
+                "nat-aabbccddeeff",
+                max_tasks=1,
+                max_threads=1,
+                worker_platform=f"{platform.system()}/{platform.machine()}",
+                has_nnue=False,
+                worker_capabilities=mc.WORKER_CAPABILITIES,
+                only_job_id=spsa_pv_ctrl["job_id"],
+                auth_contributor="qq-group",
+                auth_trust_level="community",
+                auth_key_scope="browser_spsa",
+                prebuilt_commits=[COMMIT_A],
+            )
+            ctrl_task = cl_ctrl["tasks"][0]
+            ctrl_op = ctrl_task["spsa_openings"][0]
+            ctrl_pair = fake_play_with_pv(pair_idx=0, opening=ctrl_op)
+            no_pv_game = dict(ctrl_pair["game_cand_black"])
+            no_pv_game["search"] = [
+                {k: v for k, v in s.items() if k != "pv"} for s in ctrl_pair["game_cand_black"]["search"]
+            ]
+            with self.assertRaises(ValueError) as pv_err:
+                store_r.submit_results(
+                    "nat-aabbccddeeff",
+                    spsa_pv_ctrl["job_id"],
+                    [
+                        {
+                            "task_idx": ctrl_task["task_idx"],
+                            "lease_epoch": ctrl_task["lease_epoch"],
+                            "pair_idx": ctrl_task["pair_idx"],
+                            "matchup_id": 0,
+                            "opening_id": ctrl_task["opening_id"],
+                            "rule": "freestyle",
+                            "spsa_pairs": 1,
+                            "wins": 1,
+                            "draws": 0,
+                            "losses": 1,
+                            "forfeit": None,
+                            "duration_s": 0.5,
+                            "tc_scale": 1.0,
+                            "worker_nps": 50000,
+                            "worker_platform": f"{platform.system()}/{platform.machine()}",
+                            "base_sha256": u_a["sha256"],
+                            "cand_sha256": u_a["sha256"],
+                            "base_source": f"git:{COMMIT_A}",
+                            "cand_source": f"git:{COMMIT_A}",
+                            "base_nnue_mode": "classical",
+                            "cand_nnue_mode": "classical",
+                            "spsa_games": [
+                                {
+                                    "opening_id": str(ctrl_op["id"]),
+                                    "game_plus_black": no_pv_game,
+                                    "game_plus_white": no_pv_game,
+                                }
+                            ],
+                        }
+                    ],
+                    auth_contributor="qq-group",
+                    auth_trust_level="community",
+                    auth_key_scope="browser_spsa",
+                )
+            self.assertIn("PV", str(pv_err.exception))
+            store_r.cancel_job(spsa_pv_ctrl["job_id"])
 
             # 3. P1-03: Multi-commit SPRT resolves BOTH sides to the highest COMMON working ISA!
             #    Scenario A: Worker has COMMIT_A(safe_isa) cached, then admin uploads COMMIT_B(fast_isa) ONLY on B
@@ -11538,6 +11621,75 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
             self.assertEqual(seen_pair_shas, [(fast_a_sha, fast_b_sha)])
             self.assertEqual(store_r.get_job_detail(sprt_pair["job_id"])["done_tasks"], 1)
             self.assertEqual(store_r.get_job_detail(sprt_pair2["job_id"])["done_tasks"], 1)
+
+            # 3b. P1-03 (R2): Source-capable `--sync-engines` (NOT --prebuilt-only) worker MUST NOT mix
+            #     Base=fast_isa with Cand=local-build when Cand's fast_isa download fails — both step down
+            #     together to common safe_isa!
+            sprt_pair3 = store_r.create_sprt_job(
+                {
+                    "name": "r2-sprt-sync-only-single-side-fail",
+                    "preset": "stc",
+                    "base_ref": COMMIT_A,
+                    "cand_ref": COMMIT_B,
+                    "mode": "nodes",
+                    "nodes": 500,
+                    "openings": str(self.book),
+                    "min_pairs": 1,
+                    "max_pairs": 1,
+                    "no_nnue": True,
+                }
+            )
+            w_sync_args = mc.build_parser().parse_args(
+                [
+                    "worker",
+                    "--server", r_url,
+                    "--token", worker_tok,
+                    "--name", "sync-fallback-node",
+                    "--worker-id", "nat-444455556666",
+                    "--repo", str(self.tmp_path / "no_repo"),
+                    "--work-dir", str(self.tmp_path / "work_r2_p1_03"),
+                    "--max-threads", "1",
+                    "--slots", "1",
+                    "--sync-engines",
+                    "--poll", "0.05",
+                    "--idle-exit", "0.01",
+                    "--max-loops", "3",
+                ]
+            )
+            w_sync = mc.ClusterWorker(w_sync_args)
+            w_sync.engine_mgr.host_isa_order = [fast_isa, safe_isa, "scalar"]
+            seen_pair_shas.clear()
+            orig_urlopen = mc.urlrequest.urlopen
+
+            def flaky_cand_fast_urlopen(req: Any, *a: Any, **kw: Any) -> Any:
+                u_str = req.full_url if hasattr(req, "full_url") else str(req)
+                if fast_b_sha in u_str:
+                    raise OSError("simulated timeout downloading candidate fast_isa binary")
+                return orig_urlopen(req, *a, **kw)
+
+            with patch.object(mc.urlrequest, "urlopen", side_effect=flaky_cand_fast_urlopen), patch.object(
+                mc, "probe_engine_binary", return_value=(True, "OK")
+            ), patch.object(mt, "play_opening_pair", side_effect=spy_sprt_play):
+                w_sync.run()
+            # Must step BOTH Base & Cand down together to safe_isa (u_a/u_b), never Base=fast_a vs local build!
+            self.assertEqual(seen_pair_shas, [(u_a["sha256"], u_b["sha256"])])
+            self.assertEqual(store_r.get_job_detail(sprt_pair3["job_id"])["done_tasks"], 1)
+
+            # 3c. R2-P2-01: available_prebuilt_commits() is lock-free and never blocks behind _build_lock!
+            w_sync.engine_mgr._build_lock.acquire()
+            try:
+                got_snap: list[set[str]] = []
+
+                def _read_snap() -> None:
+                    got_snap.append(w_sync.engine_mgr.available_prebuilt_commits())
+
+                rt_thr = threading.Thread(target=_read_snap)
+                rt_thr.start()
+                rt_thr.join(timeout=2.0)
+                self.assertFalse(rt_thr.is_alive(), "available_prebuilt_commits() blocked on _build_lock!")
+                self.assertEqual(got_snap, [{COMMIT_A, COMMIT_B}])
+            finally:
+                w_sync.engine_mgr._build_lock.release()
 
             # 4. P2-02: Per-server prebuilt cache isolation — switching Coordinator never serves old server's binary!
             eng_dir2 = self.tmp_path / "r1_engines_srv2"
@@ -11728,6 +11880,9 @@ console.log(JSON.stringify({ winCmd, winMasked, unixCmd }));
             self.assertNotIn('"$zipName.tmp"', ps1_src)
             self.assertIn("worker_id_$ScopeHash.txt", ps1_src)
             self.assertIn("worker_id_{scope_h}.txt", sh_src)
+            # R2-P2-03: Unix join.sh passes KEY via env (MOMOKU_SCOPE_KEY), never via Python argv!
+            self.assertIn('MOMOKU_SCOPE_KEY="$KEY"', sh_src)
+            self.assertNotIn('"$WORK_DIR" "$SERVER" "$KEY"', sh_src)
             if sys.platform == "win32" and shutil.which("powershell"):
                 import zipfile
 
