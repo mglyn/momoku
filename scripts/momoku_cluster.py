@@ -9058,9 +9058,11 @@ def render_join_sh(default_server: str) -> str:
         '    os.replace(tmp, dst)\n'
         'PYEOF\n'
         "\n"
-        'WORKER_ID="$("$PY_BIN" - "$WORK_DIR" "$SERVER" "$KEY" <<\'PYEOF\'\n'
-        'import hashlib, pathlib, re, secrets, sys\n'
-        'wdir, srv, key = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n'
+        'export MOMOKU_CLUSTER_WORKER_TOKEN="$KEY"\n'
+        'WORKER_ID="$(MOMOKU_SCOPE_KEY="$KEY" "$PY_BIN" - "$WORK_DIR" "$SERVER" <<\'PYEOF\'\n'
+        'import hashlib, os, pathlib, re, secrets, sys\n'
+        'wdir, srv = pathlib.Path(sys.argv[1]), sys.argv[2]\n'
+        'key = os.environ.get("MOMOKU_SCOPE_KEY", "")\n'
         'scope_h = hashlib.sha256((srv + "|" + key).encode("utf-8")).hexdigest()[:12]\n'
         'p = wdir / f"worker_id_{scope_h}.txt"\n'
         'cur = p.read_text(encoding="utf-8").strip() if p.is_file() else ""\n'
@@ -9071,7 +9073,6 @@ def render_join_sh(default_server: str) -> str:
         'PYEOF\n'
         ')"\n'
         "\n"
-        'export MOMOKU_CLUSTER_WORKER_TOKEN="$KEY"\n'
         'echo "[momoku] Launching native worker (${NAME}, id=${WORKER_ID}, ${SLOTS}/${CPU_COUNT} threads, low-priority)..."\n'
         'echo "[momoku] Press Ctrl+C to stop gracefully and release unstarted tasks."\n'
         'exec "$PY_BIN" "${SCRIPTS_DIR}/momoku_cluster.py" worker \\\n'
@@ -10005,8 +10006,19 @@ class WorkerEngineManager:
         self._hosted_engines_by_commit: dict[str, list[dict[str, Any]]] = {}
         self._manifest_synced: bool = False
         self._unsupported_isas: set[str] = set()
+        self._prebuilt_commits_snapshot: frozenset[str] = frozenset()
         self.last_resolved_isa: str = ""
         self._last_engine_manifest_count: int | None = None
+
+    def _refresh_prebuilt_commits_snapshot_locked(self) -> None:
+        if not self._manifest_synced:
+            self._prebuilt_commits_snapshot = frozenset()
+            return
+        self._prebuilt_commits_snapshot = frozenset(
+            commit
+            for commit, cands in self._hosted_engines_by_commit.items()
+            if any(c["isa"] not in self._unsupported_isas for c in cands)
+        )
 
     def sync_engines_from_coordinator(self) -> int:
         """Query Coordinator /api/artifacts/engines for binaries matching this host platform & arch."""
@@ -10046,18 +10058,15 @@ class WorkerEngineManager:
             self._hosted_engines_by_commit = by_commit
             self._manifest_synced = True
             self._last_engine_manifest_count = len(raw_engines)
+            self._refresh_prebuilt_commits_snapshot_locked()
         return len(by_commit)
 
     def available_prebuilt_commits(self) -> set[str]:
-        """Return 40-char git commits currently hosted by this Coordinator with at least one runnable ISA."""
-        commits: set[str] = set()
-        with self._build_lock:
-            if not self._manifest_synced:
-                return commits
-            for commit, cands in self._hosted_engines_by_commit.items():
-                if any(c["isa"] not in self._unsupported_isas for c in cands):
-                    commits.add(commit)
-        return commits
+        """Return 40-char git commits currently hosted by this Coordinator with at least one runnable ISA.
+
+        Lock-free snapshot read so heartbeat threads never block behind slow downloads or builds.
+        """
+        return set(self._prebuilt_commits_snapshot)
 
     def common_prebuilt_isas(self, commits: list[str]) -> list[str]:
         """Return working candidate ISAs hosted for EVERY commit in `commits`, fastest first."""
@@ -10167,6 +10176,7 @@ class WorkerEngineManager:
                         f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
                     )
                 self._unsupported_isas.add(c_isa)
+                self._refresh_prebuilt_commits_snapshot_locked()
                 self._prebuilt_cache.pop(cache_key, None)
                 continue
             if cached_p is not None:
@@ -10209,6 +10219,7 @@ class WorkerEngineManager:
                             f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
                         )
                     self._unsupported_isas.add(c_isa)
+                    self._refresh_prebuilt_commits_snapshot_locked()
                     continue
                 _quarantine(dst, meta_p)
 
@@ -10260,6 +10271,7 @@ class WorkerEngineManager:
                             f"prebuilt engine {sha[:8]} ({c_isa}) failed to load NNUE weight (eval reported nnue 0)"
                         )
                     self._unsupported_isas.add(c_isa)
+                    self._refresh_prebuilt_commits_snapshot_locked()
                     print(
                         f"[worker] prebuilt engine {sha[:8]} ({c_isa}) unsupported on this CPU ({probed_isa}); "
                         "trying next ISA tier...",
@@ -10375,7 +10387,7 @@ class WorkerEngineManager:
                 )
                 if prebuilt_res is not None:
                     return prebuilt_res
-                if self.prebuilt_only:
+                if self.prebuilt_only or required_isa is not None:
                     isa_note = f" isa={required_isa}" if required_isa else ""
                     raise PrebuiltEngineUnavailableError(
                         f"no compatible prebuilt engine hosted for commit {target_ref.lower()} "
@@ -11109,6 +11121,11 @@ class ClusterWorker:
             with self._state_lock:
                 self._engines_need_sync = False
             return cnt
+        except HTTPClientError as e:
+            if e.status_code == 404:
+                self._coordinator_caps = None
+            print(f"[worker:{self.name}] engine manifest check skipped: {e}", file=sys.stderr, flush=True)
+            return 0
         except Exception as e:
             print(f"[worker:{self.name}] engine manifest check skipped: {e}", file=sys.stderr, flush=True)
             return 0
