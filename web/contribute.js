@@ -220,6 +220,30 @@ function isValidSubmitAck(resp) {
   );
 }
 
+function extractRevokedTaskKeys(resp) {
+  const out = new Set();
+  const list = resp && Array.isArray(resp.revoked_tasks) ? resp.revoked_tasks : [];
+  for (const item of list) {
+    if (
+      Array.isArray(item) &&
+      item.length === 3 &&
+      typeof item[0] === "string" &&
+      item[0] &&
+      Number.isInteger(item[1]) &&
+      Number.isInteger(item[2])
+    ) {
+      out.add(`${item[0]}:${item[1]}:${item[2]}`);
+    }
+  }
+  return out;
+}
+
+function shouldSendProgressHeartbeat(nowMs, lastSentMs, intervalMs, inFlight) {
+  if (inFlight) return false;
+  if (!Number.isFinite(nowMs) || !Number.isFinite(intervalMs) || intervalMs <= 0) return false;
+  return !Number.isFinite(lastSentMs) || nowMs - lastSentMs >= intervalMs;
+}
+
 // ---------------------------------------------------------------------------
 // Browser UI Controller (guarded so Node.js can require() pure helpers)
 // ---------------------------------------------------------------------------
@@ -448,14 +472,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const maxSlots = Math.min(16, Math.max(1, hwCores));
   const defaultSlots = Math.min(4, Math.max(1, Math.floor(hwCores / 2)));
 
+  const HEARTBEAT_INTERVAL_MS = 15000;
+  const HEARTBEAT_TIMEOUT_MS = 12000;
+
   let running = false;
   let wasmMeta = null;
   let wasmBundle = null; // { variant, scriptText, wasmBytes, wasmSha256, wasmCommit, isa }
   const weightCache = new Map(); // sha256 -> Uint8Array
   const failedWeightBackoff = new Map(); // sha256 -> retryAfterMs
   const pendingSubmits = new Map(); // key -> { key, serverOrigin, jobId, workerId, result, extraNodes, slotId, attempts, nextRetryAt }
-  const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, nps, label }
-  let hbTimer = null;
+  const slots = []; // { id, worker, busy, jobId, taskIdx, leaseEpoch, cancellingTaskKey, nps, label }
+  let hbTicker = null;
+  let hbInFlight = false;
+  let lastHbSentAt = 0;
   let pollTimer = null;
   let lbTimer = null;
   let claimInFlight = false;
@@ -512,7 +541,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return Math.max(1, Math.min(maxSlots, Math.round(v)));
   }
 
-  async function apiRequest(path, { method = "GET", body = null, auth = false, keepalive = false } = {}) {
+  async function apiRequest(path, { method = "GET", body = null, auth = false, keepalive = false, timeoutMs = 0 } = {}) {
     const url = `${getServerUrl()}${path}`;
     const headers = { Accept: "application/json" };
     if (auth) {
@@ -525,20 +554,33 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(url, opts);
-    const text = await resp.text();
-    let parsed = null;
+    let abortCtrl = null;
+    let timeoutId = null;
+    if (timeoutMs > 0 && typeof AbortController === "function") {
+      abortCtrl = new AbortController();
+      opts.signal = abortCtrl.signal;
+      timeoutId = setTimeout(() => {
+        try { abortCtrl.abort(); } catch {}
+      }, timeoutMs);
+    }
     try {
-      parsed = text ? JSON.parse(text) : {};
-    } catch {
-      parsed = { error: text };
+      const resp = await fetch(url, opts);
+      const text = await resp.text();
+      let parsed = null;
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        parsed = { error: text };
+      }
+      if (!resp.ok) {
+        const err = new Error(parsed && parsed.error ? parsed.error : `HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
+      return parsed;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
     }
-    if (!resp.ok) {
-      const err = new Error(parsed && parsed.error ? parsed.error : `HTTP ${resp.status}`);
-      err.status = resp.status;
-      throw err;
-    }
-    return parsed;
   }
 
   async function verifyCoordinatorCapabilities({ force = false } = {}) {
@@ -815,8 +857,92 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     return { totalNps: total, avgPerSlot: count > 0 ? Math.round(total / count) : 0 };
   }
 
-  async function sendHeartbeat() {
-    if (!running || !wasmBundle) return;
+  function createHeartbeatTicker(intervalMs, onTick) {
+    // Dedicated Web Worker timer avoids Chrome/Edge 60s background-tab Intensive Wake Up Throttling
+    // so long SPSA batches keep renewing leases reliably even when the user switches tabs.
+    const ms = Math.max(1000, Math.trunc(intervalMs));
+    let fallbackId = null;
+    let blobUrl = null;
+    let worker = null;
+    let stopped = false;
+
+    function startFallback() {
+      if (stopped || fallbackId !== null) return;
+      fallbackId = setInterval(() => onTick(), ms);
+    }
+
+    if (
+      typeof Worker === "function" &&
+      typeof Blob === "function" &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      try {
+        const code = `self.postMessage("ready"); setInterval(() => self.postMessage("tick"), ${ms});`;
+        blobUrl = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+        worker = new Worker(blobUrl);
+        let ready = false;
+        worker.onmessage = (ev) => {
+          if (stopped) return;
+          if (ev.data === "ready") {
+            ready = true;
+            if (blobUrl) {
+              try { URL.revokeObjectURL(blobUrl); } catch {}
+              blobUrl = null;
+            }
+            return;
+          }
+          onTick();
+        };
+        worker.onerror = () => {
+          if (worker) {
+            try { worker.terminate(); } catch {}
+            worker = null;
+          }
+          if (blobUrl) {
+            try { URL.revokeObjectURL(blobUrl); } catch {}
+            blobUrl = null;
+          }
+          if (!stopped) startFallback();
+        };
+      } catch {
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch {}
+          blobUrl = null;
+        }
+        startFallback();
+      }
+    } else {
+      startFallback();
+    }
+
+    return {
+      stop() {
+        stopped = true;
+        if (fallbackId !== null) {
+          clearInterval(fallbackId);
+          fallbackId = null;
+        }
+        if (worker) {
+          try { worker.terminate(); } catch {}
+          worker = null;
+        }
+        if (blobUrl) {
+          try { URL.revokeObjectURL(blobUrl); } catch {}
+          blobUrl = null;
+        }
+      },
+    };
+  }
+
+  async function sendHeartbeat({ force = false } = {}) {
+    if (!running || !wasmBundle || hbInFlight) return;
+    const now = Date.now();
+    if (!force && lastHbSentAt > 0 && now - lastHbSentAt < HEARTBEAT_INTERVAL_MS - 500) {
+      return;
+    }
+    hbInFlight = true;
+    lastHbSentAt = now;
     const active = getActiveTasksList();
     const { avgPerSlot } = getAggregateNps();
     const slotCount = slots.length || getTargetSlots();
@@ -843,12 +969,26 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         method: "POST",
         body: payload,
         auth: true,
+        timeoutMs: HEARTBEAT_TIMEOUT_MS,
       });
+      if (!running) return;
       const cancelSet = new Set(resp.cancel_jobs || []);
-      if (cancelSet.size > 0) {
+      const revokedSet = extractRevokedTaskKeys(resp);
+      if (cancelSet.size > 0 || revokedSet.size > 0) {
         for (const s of slots) {
-          if (s.busy && cancelSet.has(s.jobId)) {
-            s.worker.postMessage({ type: "cancel", taskKey: `${s.jobId}:${s.taskIdx}:${s.leaseEpoch}` });
+          if (!s.busy || !s.jobId || s.taskIdx === null || s.leaseEpoch === null) continue;
+          const tk = `${s.jobId}:${s.taskIdx}:${s.leaseEpoch}`;
+          if (cancelSet.has(s.jobId)) {
+            if (s.cancellingTaskKey !== tk) {
+              s.cancellingTaskKey = tk;
+              s.worker.postMessage({ type: "cancel", taskKey: tk });
+            }
+          } else if (revokedSet.has(tk)) {
+            if (s.cancellingTaskKey !== tk) {
+              s.cancellingTaskKey = tk;
+              s.worker.postMessage({ type: "cancel", taskKey: tk });
+              addLog(`槽 #${s.id + 1} 的 batch #${s.taskIdx} 租约已被回收，已中止无效计算并准备拉取新任务`, "warn");
+            }
           }
         }
       }
@@ -858,6 +998,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         addLog("邀请 Key 无效或已被撤销，已自动停止", "err");
         await stopContributing();
       }
+    } finally {
+      hbInFlight = false;
     }
   }
 
@@ -964,6 +1106,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       slot.jobId = null;
       slot.taskIdx = null;
       slot.leaseEpoch = null;
+      slot.cancellingTaskKey = null;
     }
     updateSessionStatsUI();
     await flushPendingSubmits();
@@ -1081,6 +1224,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         slot.jobId = job.job_id;
         slot.taskIdx = task.task_idx;
         slot.leaseEpoch = task.lease_epoch;
+        slot.cancellingTaskKey = null;
         slot.label = `${job.name} · batch #${task.task_idx}`;
         slot.worker.postMessage({
           type: "runTask",
@@ -1131,6 +1275,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         jobId: null,
         taskIdx: null,
         leaseEpoch: null,
+        cancellingTaskKey: null,
         nps: 0,
         label: "初始化中",
       };
@@ -1157,6 +1302,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           };
           renderPreviewBoard(lastPreview);
           updateSessionStatsUI();
+          if (running && shouldSendProgressHeartbeat(Date.now(), lastHbSentAt, HEARTBEAT_INTERVAL_MS, hbInFlight)) {
+            sendHeartbeat();
+          }
         } else if (msg.type === "taskDone") {
           if (msg.avgNps > 0) slot.nps = msg.avgNps;
           enqueueTaskSubmit(slot, msg.jobId, msg.result, msg.nodes);
@@ -1173,11 +1321,19 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             0
           );
         } else if (msg.type === "taskCancelled") {
-          slot.busy = false;
-          slot.jobId = null;
-          slot.taskIdx = null;
-          slot.leaseEpoch = null;
-          updateSessionStatsUI();
+          const sameTask =
+            slot.jobId === msg.jobId &&
+            slot.taskIdx === msg.taskIdx &&
+            (msg.leaseEpoch == null || slot.leaseEpoch === msg.leaseEpoch);
+          if (sameTask) {
+            slot.busy = false;
+            slot.jobId = null;
+            slot.taskIdx = null;
+            slot.leaseEpoch = null;
+            slot.cancellingTaskKey = null;
+            updateSessionStatsUI();
+            if (running) setTimeout(() => claimAndDispatch(), 50);
+          }
         } else if (msg.type === "error") {
           if (!initialized) {
             reject(new Error(msg.error || "Worker init error"));
@@ -1322,11 +1478,20 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
       await requestWakeLock();
       addLog(`已启动 ${slots.length} 槽位 (${wasmBundle.isa})，开始拉取 SPSA 任务`, "ok");
-      await sendHeartbeat();
+      await sendHeartbeat({ force: true });
       await flushPendingSubmits();
       await claimAndDispatch();
 
-      hbTimer = setInterval(() => sendHeartbeat(), 25000);
+      hbTicker = createHeartbeatTicker(HEARTBEAT_INTERVAL_MS, () => {
+        if (!running) return;
+        sendHeartbeat();
+        if (getPendingEntriesForCurrentOrigin().length > 0) {
+          flushPendingSubmits();
+        }
+        if (slots.some((s) => !s.busy && !s.respawning)) {
+          claimAndDispatch();
+        }
+      });
       pollTimer = setInterval(async () => {
         await flushPendingSubmits();
         await claimAndDispatch();
@@ -1342,8 +1507,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function stopContributing() {
     running = false;
-    if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+    if (hbTicker) { hbTicker.stop(); hbTicker = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    lastHbSentAt = 0;
     releaseWakeLock();
     releaseActiveTasksKeepalive();
 
@@ -1521,6 +1687,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
       if (running && document.visibilityState === "visible") {
         requestWakeLock();
+        sendHeartbeat({ force: true });
+      }
+    });
+    window.addEventListener("online", () => {
+      if (running) {
+        sendHeartbeat({ force: true });
+        flushPendingSubmits();
       }
     });
 
@@ -1549,5 +1722,7 @@ if (typeof module !== "undefined" && module.exports) {
     buildEpochReleaseItems,
     classifySubmitError,
     isValidSubmitAck,
+    extractRevokedTaskKeys,
+    shouldSendProgressHeartbeat,
   };
 }

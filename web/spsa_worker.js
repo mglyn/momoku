@@ -860,7 +860,7 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
 
     for (let i = 0; i < openings.length; i += 1) {
       if (cancelledTaskKey === taskKey) {
-        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx, leaseEpoch: task.lease_epoch });
         return;
       }
       const op = openings[i];
@@ -879,7 +879,7 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
         gameLabel: `Pair #${pairIdx} (+Black vs -White)`,
       });
       if (r1.cancelled) {
-        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx, leaseEpoch: task.lease_epoch });
         return;
       }
       batchNodes += r1.totalNodes;
@@ -902,7 +902,7 @@ function createSpsaWorkerRuntime({ postMessage, createModule, nowMs = () => perf
         gameLabel: `Pair #${pairIdx} (-Black vs +White)`,
       });
       if (r2.cancelled) {
-        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx });
+        postMessage({ type: "taskCancelled", slotId, jobId: job.job_id, taskIdx: task.task_idx, leaseEpoch: task.lease_epoch });
         return;
       }
       batchNodes += r2.totalNodes;

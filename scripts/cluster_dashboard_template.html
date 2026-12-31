@@ -227,6 +227,8 @@ code, .mono {
 .b3 { background: #1d3326; border-color: #2e5c42; color: var(--green) }
 .b4 { background: #173d2b; border-color: #2f7351; color: #89d185 }
 .pill.rule-std { background: #1c2d42; border-color: #2f557f; color: #75beff; margin-left: 4px }
+.pill.contrib-web { min-width: auto; padding: 0 5px; margin-left: 5px; font-size: 10.5px; background: #1c2d42; border-color: #2f557f; color: #75beff }
+.pill.contrib-pc { min-width: auto; padding: 0 5px; margin-left: 5px; font-size: 10.5px; background: #2a2a2d; border-color: #3c3c3c; color: var(--text-muted) }
 .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); margin-top: 4px }
 .legend i { display: inline-block; width: 10px; height: 2px; margin-right: 4px; vertical-align: middle }
 .xtable td, .xtable th { text-align: center; border: 1px solid var(--border-subtle); padding: 3px 5px }
@@ -808,15 +810,21 @@ function renderOverview(ov) {
   if (!contribs.length) {
     ctb.innerHTML = '<tr><td colspan="7" class="empty">暂无算力贡献记录，点击右上角「接入我的 CPU」获取启动命令</td></tr>';
   } else {
-    ctb.innerHTML = contribs.map(c => `<tr>
-      <td><strong>${esc(c.contributor)}</strong></td>
+    ctb.innerHTML = contribs.map(c => {
+      const displayName = c.name || c.contributor;
+      const typeTag = c.is_browser
+        ? `<span class="pill contrib-web" title="浏览器算力贡献者 · 社区 Key: ${esc(c.contributor)}">Web</span>`
+        : '<span class="pill contrib-pc" title="原生 CPU 节点">PC</span>';
+      return `<tr>
+      <td><strong>${esc(displayName)}</strong>${typeTag}</td>
       <td>${c.online_workers} / ${c.total_workers}</td>
       <td>${c.busy_slots} / ${c.online_slots}</td>
       <td>${c.online_threads}T</td>
       <td>${c.pairs_done}</td>
       <td>${durStr(c.compute_seconds)}</td>
       <td>${ageStr(c.age_s)}</td>
-    </tr>`).join('');
+    </tr>`;
+    }).join('');
   }
 
   // Workers table
