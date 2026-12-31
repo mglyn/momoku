@@ -417,12 +417,16 @@ void testBatchedAccumulatorEquivalence() {
 	pushBatch(7, "batch-7-overflow");
 
 	// 2. Undo directly onto a deferred intermediate ancestor without pushing a new move, then finish & eval.
-	for (int i = 0; i < 2; ++i) {
+	//    After pushBatch(7) (11 -> auto-finish at 16 -> finish at 18), undoing 4 moves lands on
+	//    version 14, which is genuinely deferred while preserving move color parity.
+	for (int i = 0; i < 4; ++i) {
 		single->undo();
 		batched->undo();
 		--cursor;
 	}
+	check(batched->isDeferred(), "expected version 14 to remain deferred after undo");
 	batched->finish(*w);
+	check(!batched->isDeferred(), "expected finish() to materialize deferred ancestor");
 	verifyEqual("undo-to-deferred-ancestor");
 
 	// 3. Sibling branching across a deferred multi-move prefix (exercises siblingUsed prefix sharing).
