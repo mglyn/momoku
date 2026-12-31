@@ -199,6 +199,7 @@ void PiskvorkSession::emit(const std::string& line) const {
 size_t PiskvorkSession::reserved_memory_mb() const {
 	// Reserve realistic headroom for process image, per-thread search stacks/histories,
 	// per-thread dual-perspective NNUE Evaluators (~6.5 MiB for 2x Accumulator),
+	// the root-search NNUE policy cache (~1 MiB shared across all workers),
 	// and shared Mix9SVQ weights (codebook 16 MiB + mapping_index 1.69 MiB + FC layers:
 	// ~22 MiB single network, ~40 MiB dual Renju pair).
 	const size_t threads = std::max<size_t>(1, static_cast<size_t>(engine_.get_options()["Threads"]));
@@ -207,7 +208,7 @@ size_t PiskvorkSession::reserved_memory_mb() const {
 	size_t nnueMb = 0;
 	if (!explicitClassical_) {
 		const bool dualNetwork = (engine_.rule() == Rule::Renju);
-		nnueMb = dualNetwork ? 40 : 22;
+		nnueMb = (dualNetwork ? 40 : 22) + 2;
 	}
 	return baseAndThreadsMb + nnueMb;
 }
@@ -228,7 +229,6 @@ void PiskvorkSession::apply_memory_limit() {
 	}
 
 	targetMb = std::clamp(targetMb, MIN_HASH_MB, limits_.maxHashMb);
-	engine_.set_memory_limited(maxMemoryBudgetBytes_ > 0);
 	if (engine_.hash_size_mb() != targetMb)
 		engine_.set_options("max_memory", targetMb * MEBIBYTE);
 }
