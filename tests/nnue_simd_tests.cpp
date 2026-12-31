@@ -174,10 +174,10 @@ struct DualState {
 		std::copy_n(verOuterAct + outBasePrev, nnue::OuterCells, verOuterAct + outBase);
 
 		const int dPower3 = pieceColor + 1;
-		int newMapIdx = innerCnt[ver];
 		const int centerInnerIdx = nnue::BoardDim * y + x;
 		const int centerOldIdx = verInnerRef[inBase + centerInnerIdx];
-		const int centerNewIdx = newMapIdx++;
+		const int centerNewIdx = innerCnt[ver];
+		const int firstRayRow = centerNewIdx + 1;
 		uint16_t centerNewCb[4];
 		indexTable[centerNewIdx] = indexTable[centerOldIdx];
 		for (int dir = 0; dir < 4; ++dir) {
@@ -188,52 +188,58 @@ struct DualState {
 		}
 		verInnerRef[inBase + centerInnerIdx] = static_cast<uint16_t>(centerNewIdx);
 
-		nnue::OnePointChange changes[40];
+		nnue::MapSumChange changes[40];
 		int changeCount = 0;
-		for (int dist = -nnue::RayRadius; dist <= nnue::RayRadius; ++dist) {
-			if (dist == 0)
-				continue;
-			for (int dir = 0; dir < 4; ++dir) {
+		int firstDiagonal = 0;
+		uint16_t changedRows[nnue::BoardDim]{};
+		changedRows[y] |= static_cast<uint16_t>(1u << x);
+		for (int dir = 0; dir < 4; ++dir) {
+			if (dir == 2)
+				firstDiagonal = changeCount;
+			const int m = dir / 2;
+			for (int dist = -nnue::RayRadius; dist <= nnue::RayRadius; ++dist) {
+				if (dist == 0)
+					continue;
 				const int xi = x + dist * nnue::DX[dir];
 				const int yi = y + dist * nnue::DY[dir];
 				if (xi < 0 || xi >= nnue::BoardDim || yi < 0 || yi >= nnue::BoardDim)
 					continue;
 				const int innerIdx = nnue::BoardDim * yi + xi;
 				const int oldIdx = verInnerRef[inBase + innerIdx];
+				const int newMapIdx = firstRayRow + changeCount;
 				const uint32_t oldShape = indexTable[oldIdx][dir];
 				indexTable[newMapIdx] = indexTable[oldIdx];
 				const uint32_t newShape = indexTable[newMapIdx][dir] = oldShape + dPower3 * nnue::Power3[dist + 5];
 				verInnerRef[inBase + innerIdx] = static_cast<uint16_t>(newMapIdx);
-				const int m = dir / 2;
-				auto& c = changes[changeCount++];
-				c.x = static_cast<int8_t>(xi);
-				c.y = static_cast<int8_t>(yi);
-				c.mappingIdx = static_cast<int16_t>(m);
-				c.oldMapIdx = static_cast<int16_t>(oldIdx);
-				c.newMapIdx = static_cast<int16_t>(newMapIdx++);
-				c.oldCodebookIdx = wRef.mapping_index[m][oldShape];
-				c.newCodebookIdx = wRef.mapping_index[m][newShape];
+				changedRows[yi] |= static_cast<uint16_t>(1u << xi);
+				changes[changeCount++] = {static_cast<uint16_t>(oldIdx), wRef.mapping_index[m][oldShape],
+										  wRef.mapping_index[m][newShape]};
 			}
 		}
+		const int newMapEnd = firstRayRow + changeCount;
 
-		ref::accumApplyChanges(wRef, x, y, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount, mapSumRef,
+		ref::accumUpdateMapSum(wRef, centerNewIdx, centerNewCb, changes, firstDiagonal, changeCount, mapSumRef);
+		act::accumUpdateMapSum(wAct, centerNewIdx, centerNewCb, changes, firstDiagonal, changeCount, mapSumAct);
+		check(std::memcmp(mapSumRef + innerCnt[ver], mapSumAct + innerCnt[ver],
+						  (newMapEnd - innerCnt[ver]) * sizeof(mapSumRef[0])) == 0,
+			  "accumUpdateMapSum mapSum mismatch");
+
+		ref::accumScatterBatch(wRef, changedRows, verInnerRef + inBasePrev, verInnerRef + inBase, mapSumRef,
 							   deltaConvRef, valSumRef[ver], valSumRef[ver + 1]);
-		act::accumApplyChanges(wAct, x, y, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount, mapSumAct,
+		act::accumScatterBatch(wAct, changedRows, verInnerRef + inBasePrev, verInnerRef + inBase, mapSumAct,
 							   deltaConvAct, valSumAct[ver], valSumAct[ver + 1]);
 
+		const auto& gMasks = nnue::TouchedGroupMasks[centerInnerIdx];
 		const int newOuterRef =
-			ref::accumCommitGroups(centerInnerIdx, outerCnt[ver], verOuterRef + outBasePrev, verOuterRef + outBase,
+			ref::accumCommitGroups(gMasks.data(), outerCnt[ver], verOuterRef + outBasePrev, verOuterRef + outBase,
 								   mapConvRef, deltaConvRef, valSumRef[ver + 1]);
 		const int newOuterAct =
-			act::accumCommitGroups(centerInnerIdx, outerCnt[ver], verOuterAct + outBasePrev, verOuterAct + outBase,
+			act::accumCommitGroups(gMasks.data(), outerCnt[ver], verOuterAct + outBasePrev, verOuterAct + outBase,
 								   mapConvAct, deltaConvAct, valSumAct[ver + 1]);
 
 		check(newOuterRef == newOuterAct, "accumCommitGroups newMapConvIdx mismatch");
 		check(std::memcmp(verOuterRef + outBase, verOuterAct + outBase, nnue::OuterCells * sizeof(uint16_t)) == 0,
 			  "accumCommitGroups curOuterTbl mismatch");
-		check(std::memcmp(mapSumRef + innerCnt[ver], mapSumAct + innerCnt[ver],
-						  (newMapIdx - innerCnt[ver]) * sizeof(mapSumRef[0])) == 0,
-			  "accumApplyChanges mapSum mismatch");
 		check(std::memcmp(mapConvRef + outerCnt[ver], mapConvAct + outerCnt[ver],
 						  (newOuterRef - outerCnt[ver]) * sizeof(mapConvRef[0])) == 0,
 			  "accumCommitGroups mapConv mismatch");
@@ -250,7 +256,7 @@ struct DualState {
 		}
 
 		++ver;
-		innerCnt[ver] = static_cast<uint16_t>(newMapIdx);
+		innerCnt[ver] = static_cast<uint16_t>(newMapEnd);
 		outerCnt[ver] = static_cast<uint16_t>(newOuterRef);
 	}
 
@@ -359,6 +365,114 @@ void testMulhi16MinMinBoundary() {
 	state->verifyEval(*wRef, *wAct, "mulhi16 INT16_MIN boundary");
 }
 
+void testBatchedAccumulatorEquivalence() {
+	auto w = makeSyntheticWeight(0xABCDEF0123456789ULL, false);
+	act::preprocessWeights(*w);
+
+	auto single = std::make_unique<nnue::Accumulator>(*w);
+	auto batched = std::make_unique<nnue::Accumulator>(*w);
+
+	std::array<int, 225> allCands;
+	std::iota(allCands.begin(), allCands.end(), 0);
+	std::array<float, 225> polSingle{}, polBatched{};
+
+	auto verifyEqual = [&](const char* step) {
+		const auto [w0, l0, d0] = single->evaluateValue(*w);
+		const auto [w1, l1, d1] = batched->evaluateValue(*w);
+		check(floatBitsEqual(w0, w1) && floatBitsEqual(l0, l1) && floatBitsEqual(d0, d1),
+			  std::string("batched Accumulator value mismatch at ") + step);
+		single->evaluatePolicy(*w, allCands.data(), 225, polSingle.data());
+		batched->evaluatePolicy(*w, allCands.data(), 225, polBatched.data());
+		for (int i = 0; i < 225; ++i) {
+			check(floatBitsEqual(polSingle[i], polBatched[i]),
+				  std::string("batched Accumulator policy mismatch at ") + step + " sq=" + std::to_string(i));
+		}
+	};
+
+	// Generate a deterministic shuffle of all 225 board cells so moves are always distinct.
+	std::vector<int> perm(225);
+	std::iota(perm.begin(), perm.end(), 0);
+	SplitMix64 rng(0x55AA33CC77EE1199ULL);
+	for (int i = 224; i > 0; --i)
+		std::swap(perm[i], perm[rng.range(0, i)]);
+
+	int cursor = 0;
+	auto pushBatch = [&](int count, const char* label) {
+		for (int i = 0; i < count; ++i) {
+			const int sq = perm[cursor++];
+			const int color = (cursor - 1) & 1;
+			single->move(*w, color, sq % 15, sq / 15);
+			single->finish(*w);
+			batched->move(*w, color, sq % 15, sq / 15);
+		}
+		batched->finish(*w);
+		verifyEqual(label);
+	};
+
+	// 1. Batches of length 1, 2, 3, 5, and 7 (> maxBatchMoves=5 triggers intermediate auto-finish).
+	pushBatch(1, "batch-1");
+	pushBatch(2, "batch-2");
+	pushBatch(3, "batch-3");
+	pushBatch(5, "batch-5");
+	pushBatch(7, "batch-7-overflow");
+
+	// 2. Undo directly onto a deferred intermediate ancestor without pushing a new move, then finish & eval.
+	for (int i = 0; i < 2; ++i) {
+		single->undo();
+		batched->undo();
+		--cursor;
+	}
+	batched->finish(*w);
+	verifyEqual("undo-to-deferred-ancestor");
+
+	// 3. Sibling branching across a deferred multi-move prefix (exercises siblingUsed prefix sharing).
+	const int baseCursor = cursor;
+	for (int i = 0; i < 3; ++i) {
+		const int sq = perm[cursor++];
+		single->move(*w, i & 1, sq % 15, sq / 15);
+		single->finish(*w);
+		batched->move(*w, i & 1, sq % 15, sq / 15);
+	}
+	// Branch 4 different siblings off a 2-move deferred prefix (undo 1 -> push 2 moves).
+	for (int s = 0; s < 4; ++s) {
+		single->undo();
+		batched->undo();
+		const int sqA = perm[baseCursor + 10 + 2 * s];
+		const int sqB = perm[baseCursor + 11 + 2 * s];
+		single->move(*w, 0, sqA % 15, sqA / 15);
+		single->finish(*w);
+		single->move(*w, 1, sqB % 15, sqB / 15);
+		single->finish(*w);
+		batched->move(*w, 0, sqA % 15, sqA / 15);
+		batched->move(*w, 1, sqB % 15, sqB / 15);
+		batched->finish(*w);
+		verifyEqual(("sibling-branch-" + std::to_string(s)).c_str());
+		single->undo();
+		batched->undo();
+	}
+
+	// 4. Rewind to root and fill the entire 225-square board in mixed batch sizes to verify capacities.
+	while (cursor > 1) {
+		single->undo();
+		batched->undo();
+		--cursor;
+	}
+	single->undo();
+	batched->undo();
+	cursor = 0;
+	for (int sqIdx = 0; sqIdx < 225; ++sqIdx) {
+		const int sq = perm[sqIdx];
+		single->move(*w, sqIdx & 1, sq % 15, sq / 15);
+		single->finish(*w);
+		batched->move(*w, sqIdx & 1, sq % 15, sq / 15);
+		if ((sqIdx % 3) == 2 || sqIdx == 224) {
+			batched->finish(*w);
+			if (sqIdx == 44 || sqIdx == 134 || sqIdx == 224)
+				verifyEqual(("full-board-" + std::to_string(sqIdx)).c_str());
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -369,7 +483,8 @@ int main() {
 		testMulhi16MinMinBoundary();
 		runFixture(0x1122334455667788ULL, false, "realistic-random");
 		runFixture(0x8877665544332211ULL, true, "extreme-signed-saturation");
-		std::cout << "NNUE backend [" << name << "] matches scalar oracle bit-for-bit across all 6 operators\n";
+		testBatchedAccumulatorEquivalence();
+		std::cout << "NNUE backend [" << name << "] matches scalar oracle bit-for-bit across all 7 operators\n";
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';

@@ -214,57 +214,65 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 	}
 }
 
-void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
-					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
-	valueSumNew = valueSumOld;
-
+void accumUpdateMapSum(const Weight& w, int centerNewIdx, const uint16_t centerNewCb[4], const MapSumChange* changes,
+					   int firstDiagonal, int changeCount, std::array<int16_t, FeatureDim>* mapSum) {
 	// Center cell built directly from all 4 replacement codebook rows.
 	{
-		int16_t oldFeats[FeatureDim];
-		int16_t newFeats[FeatureDim];
-		const int16_t* oldSrc = mapSum[centerOldIdx].data();
 		int16_t* newDst = mapSum[centerNewIdx].data();
 		const int16_t* cb0 = w.codebook[0][centerNewCb[0]];
 		const int16_t* cb1 = w.codebook[0][centerNewCb[1]];
 		const int16_t* cb2 = w.codebook[1][centerNewCb[2]];
 		const int16_t* cb3 = w.codebook[1][centerNewCb[3]];
-		for (int c = 0; c < FeatureDim; ++c) {
-			const int16_t cur = wrapAdd16(wrapAdd16(cb0[c], cb1[c]), wrapAdd16(cb2[c], cb3[c]));
-			newDst[c] = cur;
-			oldFeats[c] = oldSrc[c] > 0 ? oldSrc[c] : int16_t(0);
-			newFeats[c] = cur > 0 ? cur : int16_t(0);
-		}
-		accumulateConvAndValue(w, centerX, centerY, oldFeats, newFeats, deltaConv, valueSumNew);
+		for (int c = 0; c < FeatureDim; ++c)
+			newDst[c] = wrapAdd16(wrapAdd16(cb0[c], cb1[c]), wrapAdd16(cb2[c], cb3[c]));
 	}
 
-	// Incremental updates along the 4 star rays.
-	for (int i = 0; i < changeCount; ++i) {
-		const OnePointChange& ch = changes[i];
-		int16_t oldFeats[FeatureDim];
-		int16_t newFeats[FeatureDim];
-		const int16_t* oldCb = w.codebook[ch.mappingIdx][ch.oldCodebookIdx];
-		const int16_t* newCb = w.codebook[ch.mappingIdx][ch.newCodebookIdx];
-		const int16_t* oldSrc = mapSum[ch.oldMapIdx].data();
-		int16_t* newDst = mapSum[ch.newMapIdx].data();
-		for (int c = 0; c < FeatureDim; ++c) {
-			const int16_t oldV = oldSrc[c];
-			const int16_t newV = wrapAdd16(wrapSub16(oldV, oldCb[c]), newCb[c]);
-			newDst[c] = newV;
-			oldFeats[c] = oldV > 0 ? oldV : int16_t(0);
-			newFeats[c] = newV > 0 ? newV : int16_t(0);
+	const int firstRayRow = centerNewIdx + 1;
+	auto applyRange = [&](int begin, int end, int mappingIdx) {
+		const auto* const cbRows = w.codebook[mappingIdx];
+		for (int i = begin; i < end; ++i) {
+			const MapSumChange& ch = changes[i];
+			const int16_t* oldCb = cbRows[ch.oldCodebookIdx];
+			const int16_t* newCb = cbRows[ch.newCodebookIdx];
+			const int16_t* oldSrc = mapSum[ch.oldMapIdx].data();
+			int16_t* newDst = mapSum[firstRayRow + i].data();
+			for (int c = 0; c < FeatureDim; ++c)
+				newDst[c] = wrapAdd16(wrapSub16(oldSrc[c], oldCb[c]), newCb[c]);
 		}
-		accumulateConvAndValue(w, ch.x, ch.y, oldFeats, newFeats, deltaConv, valueSumNew);
+	};
+	applyRange(0, firstDiagonal, 0);
+	applyRange(firstDiagonal, changeCount, 1);
+}
+
+void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], const uint16_t* oldInner,
+					   const uint16_t* newInner, const std::array<int16_t, FeatureDim>* mapSum,
+					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
+					   ValueSumType& valueSumNew) {
+	valueSumNew = valueSumOld;
+	for (int y = 0; y < BoardDim; ++y) {
+		uint32_t bits = changedRows[y];
+		while (bits) {
+			const int x = std::countr_zero(bits);
+			bits &= bits - 1;
+			const int ij = y * BoardDim + x;
+			const int16_t* oldSrc = mapSum[oldInner[ij]].data();
+			const int16_t* newSrc = mapSum[newInner[ij]].data();
+			int16_t oldFeats[FeatureDim];
+			int16_t newFeats[FeatureDim];
+			for (int c = 0; c < FeatureDim; ++c) {
+				oldFeats[c] = oldSrc[c] > 0 ? oldSrc[c] : int16_t(0);
+				newFeats[c] = newSrc[c] > 0 ? newSrc[c] : int16_t(0);
+			}
+			accumulateConvAndValue(w, x, y, oldFeats, newFeats, deltaConv, valueSumNew);
+		}
 	}
 }
 
-int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
-					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					  ValueSumType& valueSumNew) {
-	const auto& gMasks = TouchedGroupMasks[centerInnerIdx];
+int accumCommitGroups(const uint32_t groupMasks[NumValueGroups], int newMapConvIdx, const uint16_t* prevOuterTbl,
+					  uint16_t* curOuterTbl, std::array<int16_t, FeatDWConvDim>* mapConv,
+					  std::array<int16_t, FeatDWConvDim>* deltaConv, ValueSumType& valueSumNew) {
 	for (int g = 0; g < NumValueGroups; ++g) {
-		uint32_t mask = gMasks[g];
+		uint32_t mask = groupMasks[g];
 		if (!mask)
 			continue;
 		int32_t* vGroup = valueSumNew.group[g / ValueGroupGrid][g % ValueGroupGrid].data();
@@ -413,17 +421,20 @@ void accumInit(const Weight& w, const std::array<uint32_t, 4>* indexTable, std::
 			   std::array<int16_t, FeatDWConvDim>* mapConv, ValueSumType& valueSum0) {
 	scalar::accumInit(w, indexTable, mapSum, mapConv, valueSum0);
 }
-void accumApplyChanges(const Weight& w, int centerX, int centerY, int centerOldIdx, int centerNewIdx,
-					   const uint16_t centerNewCb[4], const OnePointChange* changes, int changeCount,
-					   std::array<int16_t, FeatureDim>* mapSum, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					   const ValueSumType& valueSumOld, ValueSumType& valueSumNew) {
-	scalar::accumApplyChanges(w, centerX, centerY, centerOldIdx, centerNewIdx, centerNewCb, changes, changeCount,
-							  mapSum, deltaConv, valueSumOld, valueSumNew);
+void accumUpdateMapSum(const Weight& w, int centerNewIdx, const uint16_t centerNewCb[4], const MapSumChange* changes,
+					   int firstDiagonal, int changeCount, std::array<int16_t, FeatureDim>* mapSum) {
+	scalar::accumUpdateMapSum(w, centerNewIdx, centerNewCb, changes, firstDiagonal, changeCount, mapSum);
 }
-int accumCommitGroups(int centerInnerIdx, int newMapConvIdx, const uint16_t* prevOuterTbl, uint16_t* curOuterTbl,
-					  std::array<int16_t, FeatDWConvDim>* mapConv, std::array<int16_t, FeatDWConvDim>* deltaConv,
-					  ValueSumType& valueSumNew) {
-	return scalar::accumCommitGroups(centerInnerIdx, newMapConvIdx, prevOuterTbl, curOuterTbl, mapConv, deltaConv,
+void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], const uint16_t* oldInner,
+					   const uint16_t* newInner, const std::array<int16_t, FeatureDim>* mapSum,
+					   std::array<int16_t, FeatDWConvDim>* deltaConv, const ValueSumType& valueSumOld,
+					   ValueSumType& valueSumNew) {
+	scalar::accumScatterBatch(w, changedRows, oldInner, newInner, mapSum, deltaConv, valueSumOld, valueSumNew);
+}
+int accumCommitGroups(const uint32_t groupMasks[NumValueGroups], int newMapConvIdx, const uint16_t* prevOuterTbl,
+					  uint16_t* curOuterTbl, std::array<int16_t, FeatDWConvDim>* mapConv,
+					  std::array<int16_t, FeatDWConvDim>* deltaConv, ValueSumType& valueSumNew) {
+	return scalar::accumCommitGroups(groupMasks, newMapConvIdx, prevOuterTbl, curOuterTbl, mapConv, deltaConv,
 									 valueSumNew);
 }
 std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket) {

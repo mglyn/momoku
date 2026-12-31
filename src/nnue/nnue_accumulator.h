@@ -38,12 +38,15 @@ inline constexpr auto Power3 = []() {
 inline constexpr int DX[4] = {1, 0, 1, 1};
 inline constexpr int DY[4] = {0, 1, -1, 1};
 
-// Each version stores row indices. A move appends changed rows, so undo only
-// rewinds the version. Capacities are Rapfi's bounds for a full 15x15 board.
+// Each version stores line shapes and mapSum indices for instant undo.
+// Depthwise convolution and value-sum pooling are deferred across consecutive
+// queued moves and committed in one merged batch via finish().
+// Capacities are Rapfi's bounds for a full 15x15 board.
 class Accumulator {
   public:
 	explicit Accumulator(const Weight& w);
 	void move(const Weight& w, int pieceColor, int x, int y);
+	void finish(const Weight& w);
 	void undo() {
 		assert(currentVersion > 0);
 		--currentVersion;
@@ -56,12 +59,21 @@ class Accumulator {
 	static constexpr int outerBoardSize = OuterBoardDim;
 	static constexpr int cells = BoardCells;
 	static constexpr int outerCells = OuterCells;
+	static constexpr int maxBatchMoves = 5;
 	struct ChangeNum {
 		uint16_t inner, outer;
+	};
+	struct PendingMove {
+		uint16_t base;
+		int8_t x;
+		int8_t y;
 	};
 
 	int currentVersion = 0;
 	ChangeNum versionChangeNumTable[cells + 1];
+	PendingMove pending[cells + 1];
+	bool deferred[cells + 1]{};
+	bool siblingUsed[cells + 1]{};
 	uint16_t versionInnerIndexTable[(cells + 1) * cells];
 	uint16_t versionOuterIndexTable[(cells + 1) * outerCells];
 	std::array<uint32_t, 4> indexTable[7646];

@@ -58,6 +58,7 @@ struct Evaluator {
 			acc.move(weight, (ply & 1) ^ side, sq.x(), sq.y());
 			moves[side][ply] = sq;
 		}
+		acc.finish(weight);
 		lengths[side] = count;
 		return acc;
 	}
