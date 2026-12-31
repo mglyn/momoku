@@ -12033,7 +12033,6 @@ const ls = new Map();
 const ss = new Map();
 let nextPrompt = null;
 const alerts = [];
-let mockFetchStatus = 401;
 const sampleOv = {
   server_host: "test-host",
   python_version: "3.12",
@@ -12063,9 +12062,11 @@ const ctx = {
   prompt: () => nextPrompt,
   confirm: () => true,
   alert: (msg) => alerts.push(String(msg)),
-  fetch: async (url) => {
+  fetch: async (url, opts = {}) => {
     if (url === "/api/keys") {
-      return { ok: mockFetchStatus === 200, status: mockFetchStatus, text: async () => "{}", json: async () => ({}) };
+      const auth = (opts && opts.headers && opts.headers.Authorization) || "";
+      const st = auth === "Bearer real-admin-token" ? 200 : (auth === "Bearer mk_community_key" ? 403 : 401);
+      return { ok: st === 200, status: st, text: async () => "{}", json: async () => ({}) };
     }
     if (url === "/api/overview") {
       return { ok: true, status: 200, text: async () => JSON.stringify(sampleOv), json: async () => sampleOv };
@@ -12085,15 +12086,13 @@ vm.runInContext(m[1], ctx);
   const guestAdminClass = ctx.document.body.classList.contains("is-admin");
   const guestPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
 
-  // 2. Community key rejected (403): still zero admin buttons, token not stored.
-  mockFetchStatus = 403;
+  // 2. Community key rejected (403 via real Authorization header check): still zero admin buttons, token not stored.
   nextPrompt = "mk_community_key";
   await getEl("btn-token").onclick();
   const commAdminClass = ctx.document.body.classList.contains("is-admin");
   const commStored = ls.get("momoku-cluster-token") || "";
 
-  // 3. Valid Admin Token (200): reveals pause/cancel/delete buttons, worker delete, and prune button.
-  mockFetchStatus = 200;
+  // 3. Valid Admin Token (200 via real Authorization header): reveals pause/cancel/delete buttons, worker delete, and prune button.
   nextPrompt = "real-admin-token";
   await getEl("btn-token").onclick();
   const admAdminClass = ctx.document.body.classList.contains("is-admin");
@@ -12101,10 +12100,27 @@ vm.runInContext(m[1], ctx);
   const admWorkers = getEl("workers-table")._tbody.innerHTML;
   const admPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
 
-  // 4. Logout (empty prompt): clears token and hides all admin buttons again.
+  // 3b. P3-01: HTTP 409 error whose body contains "0401" does NOT clear valid admin session!
+  const err409 = new Error("HTTP 409: job sprt-0401-132700-2f7d already completed");
+  err409.status = 409;
+  err409.authSeq = 1;
+  err409.authToken = "real-admin-token";
+  ctx.formatWriteError(err409);
+  const stillAdminAfter409 = ctx.document.body.classList.contains("is-admin");
+
+  // 3c. P2-01: Admin switching to community key drops cleanly to read-only guest mode and clears stored token.
+  nextPrompt = "mk_community_key";
+  await getEl("btn-token").onclick();
+  const switchedFailAdminClass = ctx.document.body.classList.contains("is-admin");
+  const switchedFailStored = ls.get("momoku-cluster-token") || "";
+
+  // Re-login then test explicit logout (empty prompt) clears localStorage and hides all admin buttons.
+  nextPrompt = "real-admin-token";
+  await getEl("btn-token").onclick();
   nextPrompt = "";
   await getEl("btn-token").onclick();
   const outAdminClass = ctx.document.body.classList.contains("is-admin");
+  const outStored = ls.get("momoku-cluster-token") || "";
   const outJobs = getEl("jobs-table")._tbody.innerHTML;
   const outPruneHidden = getEl("btn-prune-workers").classList.contains("hidden");
 
@@ -12121,7 +12137,11 @@ vm.runInContext(m[1], ctx);
     admHasDelJob: /data-del-job="j-done"/.test(admJobs),
     admHasWorkerDel: /data-del-worker="w-off"/.test(admWorkers),
     admPruneHidden,
+    stillAdminAfter409,
+    switchedFailAdminClass,
+    switchedFailStored,
     outAdminClass,
+    outStored,
     outHasActs: /data-(pause|resume|cancel|del-job)/.test(outJobs),
     outPruneHidden,
   }));
@@ -12147,7 +12167,11 @@ vm.runInContext(m[1], ctx);
             self.assertTrue(res["admHasDelJob"])
             self.assertTrue(res["admHasWorkerDel"])
             self.assertFalse(res["admPruneHidden"])
+            self.assertTrue(res["stillAdminAfter409"])
+            self.assertFalse(res["switchedFailAdminClass"])
+            self.assertEqual(res["switchedFailStored"], "")
             self.assertFalse(res["outAdminClass"])
+            self.assertEqual(res["outStored"], "")
             self.assertFalse(res["outHasActs"])
             self.assertTrue(res["outPruneHidden"])
 

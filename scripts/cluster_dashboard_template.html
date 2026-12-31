@@ -586,6 +586,7 @@ let pollTimer = null;
 let weightArtifactNames = {};
 let adminVerified = false;
 let adminAuthChecked = false;
+let adminAuthInFlight = false;
 let adminAuthSeq = 0;
 let lastOverview = null;
 
@@ -614,6 +615,7 @@ function clearAdminAuth() {
   adminAuthSeq += 1;
   adminVerified = false;
   adminAuthChecked = true;
+  adminAuthInFlight = false;
   localStorage.removeItem('momoku-cluster-token');
   syncAdminUI();
   if (lastOverview) renderOverview(lastOverview);
@@ -633,6 +635,7 @@ async function verifyAdminToken(tok) {
   }
 }
 async function initAdminAuth() {
+  if (adminAuthInFlight) return;
   const seq = ++adminAuthSeq;
   const stored = getToken();
   if (!stored) {
@@ -641,23 +644,30 @@ async function initAdminAuth() {
     syncAdminUI();
     return;
   }
-  const chk = await verifyAdminToken(stored);
-  if (seq !== adminAuthSeq) return;
-  if (chk.ok) {
-    adminVerified = true;
-    adminAuthChecked = true;
-    syncAdminUI();
-    if (lastOverview) renderOverview(lastOverview);
-  } else if (chk.status === 401 || chk.status === 403) {
-    clearAdminAuth();
-  } else {
-    adminAuthChecked = false;
+  adminAuthInFlight = true;
+  try {
+    const chk = await verifyAdminToken(stored);
+    if (seq !== adminAuthSeq) return;
+    if (chk.ok) {
+      adminVerified = true;
+      adminAuthChecked = true;
+      syncAdminUI();
+      if (lastOverview) renderOverview(lastOverview);
+    } else if (chk.status === 401 || chk.status === 403) {
+      clearAdminAuth();
+    } else {
+      adminAuthChecked = false;
+    }
+  } finally {
+    if (seq === adminAuthSeq) adminAuthInFlight = false;
   }
 }
 function formatWriteError(err) {
   const msg = String(err && err.message ? err.message : err);
-  if (msg.includes('401') || msg.includes('403')) {
-    clearAdminAuth();
+  const status = err && typeof err.status === 'number' ? err.status : 0;
+  if (status === 401 || status === 403) {
+    const sameAuth = err && err.authSeq === adminAuthSeq && err.authToken === getToken();
+    if (sameAuth) clearAdminAuth();
     return `${msg}\n管理员权限已失效，请重新点击右上角「管理员登录」。`;
   }
   return msg;
@@ -675,20 +685,27 @@ $('btn-token').onclick = async () => {
     return;
   }
   const seq = ++adminAuthSeq;
-  const chk = await verifyAdminToken(trimmed);
-  if (seq !== adminAuthSeq) return;
-  if (chk.ok) {
-    localStorage.setItem('momoku-cluster-token', trimmed);
-    adminVerified = true;
-    adminAuthChecked = true;
-    syncAdminUI();
-    if (lastOverview) renderOverview(lastOverview);
-  } else if (chk.status === 403) {
-    alert('权限不足：该 Token 不是管理员 Token（群邀请 Key / Worker Token 仅支持算力贡献，看板保持只读模式）。');
-  } else if (chk.status === 401) {
-    alert('认证失败：无效的 Admin Token，看板保持只读模式。');
-  } else {
-    alert('校验管理员 Token 失败：无法连接调度中心，请稍后重试。');
+  adminAuthInFlight = true;
+  try {
+    const chk = await verifyAdminToken(trimmed);
+    if (seq !== adminAuthSeq) return;
+    if (chk.ok) {
+      localStorage.setItem('momoku-cluster-token', trimmed);
+      adminVerified = true;
+      adminAuthChecked = true;
+      syncAdminUI();
+      if (lastOverview) renderOverview(lastOverview);
+    } else if (chk.status === 403) {
+      clearAdminAuth();
+      alert('权限不足：该 Token 不是管理员 Token（群邀请 Key / Worker Token 仅支持算力贡献，看板已切换为只读模式）。');
+    } else if (chk.status === 401) {
+      clearAdminAuth();
+      alert('认证失败：无效的 Admin Token，看板已切换为只读模式。');
+    } else {
+      alert('校验管理员 Token 失败：无法连接调度中心，请稍后重试。');
+    }
+  } finally {
+    if (seq === adminAuthSeq) adminAuthInFlight = false;
   }
 };
 syncAdminUI();
@@ -771,9 +788,16 @@ $('btn-prune-workers').onclick = async () => {
 async function apiFetch(url, opts={}) {
   const headers = Object.assign({'Accept':'application/json'}, opts.headers || {});
   const tok = getToken();
+  const reqAuthSeq = adminAuthSeq;
   if (tok && opts.method && opts.method !== 'GET') headers['Authorization'] = `Bearer ${tok}`;
   const res = await fetch(url, Object.assign({}, opts, {headers}));
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}: ${await res.text()}`);
+    err.status = res.status;
+    err.authSeq = reqAuthSeq;
+    err.authToken = tok;
+    throw err;
+  }
   return res.json();
 }
 
@@ -1525,7 +1549,7 @@ async function refreshAll() {
   try {
     const ov = await apiFetch('/api/overview');
     $('conn-badge').textContent = '在线'; $('conn-badge').className = 'badge st-online';
-    if (!adminAuthChecked && getToken()) initAdminAuth();
+    if (!adminAuthChecked && !adminAuthInFlight && getToken()) initAdminAuth();
     renderOverview(ov);
     if (selectedJobId) {
       const job = await apiFetch(`/api/jobs/${encodeURIComponent(selectedJobId)}`);
