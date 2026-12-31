@@ -28,6 +28,7 @@ namespace Momoku::NNUE::backend {
 namespace {
 
 #define NNUE_FORCE_INLINE inline __attribute__((always_inline))
+#define NNUE_NOINLINE __attribute__((noinline))
 
 #if defined(USE_WASM_SIMD_RELAXED)
 constexpr bool HasRelaxedDot = true;
@@ -35,33 +36,17 @@ constexpr bool HasRelaxedDot = true;
 constexpr bool HasRelaxedDot = false;
 #endif
 
-template <bool SignedInput> constexpr bool useRelaxedDot4() {
-	return HasRelaxedDot && !SignedInput;
-}
-
-template <bool SignedInput> constexpr int weightChunkSize() {
-	return useRelaxedDot4<SignedInput>() ? 4 : 2;
-}
+// Under Relaxed SIMD, all unsigned u7 layers and prebiased-64 StarBlock down layers use
+// ChunkSize=4 via wasm_i32x4_relaxed_dot_i8x16_i7x16_add (lowering to single-instruction
+// vpdpbusd on AVX-VNNI x86 and sdot on ARM64); standard SIMD128 uses ChunkSize=2
+// (pre-widened int16 + wasm_i32x4_dot_i16x8).
+constexpr int ActiveChunkSize = HasRelaxedDot ? 4 : 2;
 
 NNUE_FORCE_INLINE v128_t mulhi16Ext(v128_t a, v128_t b) {
 	const v128_t lo = wasm_i32x4_extmul_low_i16x8(a, b);
 	const v128_t hi = wasm_i32x4_extmul_high_i16x8(a, b);
 	return wasm_i16x8_shuffle(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15);
 }
-
-#if defined(USE_WASM_SIMD_RELAXED)
-// Exact signed int16 high-half multiply for all (a, b) != (INT16_MIN, INT16_MIN):
-// Writing a*b = H*65536 + L (L in [0, 65535]), relaxed_q15mulr = (a*b + 16384) >> 15 =
-// 2*H + floor((L + 16384)/32768), so (q >> 1) equals H for L < 0xC000 and H + 1 for L >= 0xC000.
-// Bit 15 of (L & (L << 1)) is 1 iff both bit 15 and bit 14 of L are 1 (i.e. L >= 0xC000),
-// so arithmetic right-shift by 15 produces -1 iff L >= 0xC000, else 0 -- zero constant regs.
-NNUE_FORCE_INLINE v128_t mulhi16RelaxedNoMinMin(v128_t a, v128_t b) {
-	const v128_t q = wasm_i16x8_relaxed_q15mulr(a, b);
-	const v128_t l = wasm_i16x8_mul(a, b);
-	const v128_t corr = wasm_i16x8_shr(wasm_v128_and(l, wasm_i16x8_shl(l, 1)), 15);
-	return wasm_i16x8_add(wasm_i16x8_shr(q, 1), corr);
-}
-#endif
 
 NNUE_FORCE_INLINE v128_t dot2U7I8Pair(const int8_t* u7, const int8_t* i8) {
 #if defined(USE_WASM_SIMD_RELAXED)
@@ -74,6 +59,8 @@ NNUE_FORCE_INLINE v128_t dot2U7I8Pair(const int8_t* u7, const int8_t* i8) {
 }
 
 #if defined(USE_WASM_SIMD_RELAXED)
+// Preserve wasm_i32x4_relaxed_dot_i8x16_i7x16_add so V8/SpiderMonkey/JSC lower directly
+// to single-instruction vpdpbusd (Intel 12th+ Gen / AMD Zen 5) and sdot (ARM64).
 NNUE_FORCE_INLINE void dot4U7I8Accum(v128_t& acc, v128_t u7, v128_t i8) {
 	acc = wasm_i32x4_relaxed_dot_i8x16_i7x16_add(i8, u7, acc);
 }
@@ -91,16 +78,53 @@ template <int Size, bool SignedInput> NNUE_FORCE_INLINE void widenI8ToI16(int16_
 	}
 }
 
-template <int OutSize, int InSize, int ChunkSize> void transposeChunks(int8_t weight[OutSize * InSize]) {
-	static_assert(InSize % ChunkSize == 0);
+// Pack row-major [OutSize][InSize] weights into sequential tile-major layout:
+// for each output tile of TileOut rows, store all input chunks of ChunkSize bytes contiguously.
+template <int OutSize, int InSize, int TileOut, int ChunkSize> void transposeTiles(int8_t weight[OutSize * InSize]) {
+	static_assert(OutSize % TileOut == 0 && InSize % ChunkSize == 0);
+	constexpr int NumTiles = OutSize / TileOut;
+	constexpr int NumChunks = InSize / ChunkSize;
 	int8_t scrambled[OutSize * InSize];
-	for (int i = 0; i < OutSize * InSize; ++i) {
-		const int offset = i % ChunkSize;
-		const int idxChunk = i / ChunkSize;
-		const int colChunk = idxChunk % (InSize / ChunkSize);
-		const int rowChunk = i / InSize;
-		const int dstChunk = colChunk * OutSize + rowChunk;
-		scrambled[dstChunk * ChunkSize + offset] = weight[i];
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		for (int chunk = 0; chunk < NumChunks; ++chunk) {
+			for (int to = 0; to < TileOut; ++to) {
+				const int o = tile * TileOut + to;
+				const int dst = ((tile * NumChunks + chunk) * TileOut + to) * ChunkSize;
+				const int src = o * InSize + chunk * ChunkSize;
+				std::memcpy(scrambled + dst, weight + src, ChunkSize);
+			}
+		}
+	}
+	std::memcpy(weight, scrambled, sizeof(scrambled));
+}
+
+// Reorder policy L2 [528][64] into 16 full tiles of 32 outputs + 1 tail tile of 16 bias outputs.
+template <int InSize, int ChunkSize>
+void transposePolicyL2Tiles(int8_t weight[(PolicyPWConvDim * PolicyDim + PolicyPWConvDim) * InSize]) {
+	constexpr int OutSize = PolicyPWConvDim * PolicyDim + PolicyPWConvDim; // 528
+	constexpr int MainOut = PolicyPWConvDim * PolicyDim;				   // 512 = 16 * 32
+	constexpr int TailOut = PolicyPWConvDim;							   // 16
+	constexpr int TileOut = 32;
+	constexpr int NumChunks = InSize / ChunkSize;
+	int8_t scrambled[OutSize * InSize];
+	for (int tile = 0; tile < MainOut / TileOut; ++tile) {
+		for (int chunk = 0; chunk < NumChunks; ++chunk) {
+			for (int to = 0; to < TileOut; ++to) {
+				const int o = tile * TileOut + to;
+				const int dst = ((tile * NumChunks + chunk) * TileOut + to) * ChunkSize;
+				const int src = o * InSize + chunk * ChunkSize;
+				std::memcpy(scrambled + dst, weight + src, ChunkSize);
+			}
+		}
+	}
+	constexpr int TailBase = MainOut * InSize;
+	for (int chunk = 0; chunk < NumChunks; ++chunk) {
+		for (int to = 0; to < TailOut; ++to) {
+			const int o = MainOut + to;
+			const int dst = TailBase + (chunk * TailOut + to) * ChunkSize;
+			const int src = o * InSize + chunk * ChunkSize;
+			std::memcpy(scrambled + dst, weight + src, ChunkSize);
+		}
 	}
 	std::memcpy(weight, scrambled, sizeof(scrambled));
 }
@@ -124,6 +148,21 @@ void transposeDynamicWeightRows(int8_t* weight, int32_t* bias) {
 		bias[i] = biasScrambled[i];
 	}
 }
+
+#if defined(USE_WASM_SIMD_RELAXED)
+// Fold -64 * row_sum(weight) into bias (modular uint32 wrap for INT32_MIN/INT32_MAX exactness)
+// so signed StarBlock down inputs ds in [-64, +63] shift cleanly into u7 = (ds + 64) in [0, 127],
+// unlocking 4-way relaxed dot products with sparse +-128 correction for out-of-range lanes (<0.5%).
+template <int OutSize, int InSize>
+void foldSignedPrebias64(const int8_t weight[OutSize * InSize], int32_t bias[OutSize]) {
+	for (int o = 0; o < OutSize; ++o) {
+		uint32_t rowSum = 0;
+		for (int k = 0; k < InSize; ++k)
+			rowSum += static_cast<uint32_t>(static_cast<int32_t>(weight[o * InSize + k]));
+		bias[o] = static_cast<int32_t>(static_cast<uint32_t>(bias[o]) - rowSum * 64u);
+	}
+}
+#endif
 
 template <int Shift, bool NoReLU>
 NNUE_FORCE_INLINE v128_t pack4I32ToI8(v128_t v0, v128_t v1, v128_t v2, v128_t v3, v128_t zero) {
@@ -160,8 +199,7 @@ NNUE_FORCE_INLINE void creluI32ToI8(int8_t out[Size], const int32_t in[Size]) {
 	}
 }
 
-// Computes clamp8(clamp16(u7[2i]*i8[2i] + u7[2i+1]*i8[2i+1]) >> 7) directly into int16_t
-// so the downstream ChunkSize=2 dot_i16x8 layer reads pre-widened pairs with zero extend ops.
+#if !defined(USE_WASM_SIMD_RELAXED)
 template <int OutSize>
 NNUE_FORCE_INLINE void dot2U7I8ToI16(int16_t out[OutSize], const int8_t u7[OutSize * 2], const int8_t i8[OutSize * 2]) {
 	static_assert(OutSize % 8 == 0);
@@ -172,151 +210,311 @@ NNUE_FORCE_INLINE void dot2U7I8ToI16(int16_t out[OutSize], const int8_t u7[OutSi
 		wasm_v128_store(out + i, wasm_i16x8_min(wasm_i16x8_max(d, lo8), hi8));
 	}
 }
+#endif
 
+#if defined(USE_WASM_SIMD_RELAXED)
+// Accumulate one 64-byte input block across 32 outputs strictly in SSA registers (8 acc regs ->
+// zero V8 TurboFan stack spills on 16-XMM x86-64).
+NNUE_FORCE_INLINE void accum64BlockInReg(v128_t& a0, v128_t& a1, v128_t& a2, v128_t& a3, v128_t& a4, v128_t& a5,
+										 v128_t& a6, v128_t& a7, const int8_t* inBlk, const int8_t* wp) {
+	for (int i = 0; i < 16; ++i) {
+		const v128_t in0 = wasm_v128_load32_splat(inBlk + i * 4);
+		dot4U7I8Accum(a0, in0, wasm_v128_load(wp + 0));
+		dot4U7I8Accum(a1, in0, wasm_v128_load(wp + 16));
+		dot4U7I8Accum(a2, in0, wasm_v128_load(wp + 32));
+		dot4U7I8Accum(a3, in0, wasm_v128_load(wp + 48));
+		dot4U7I8Accum(a4, in0, wasm_v128_load(wp + 64));
+		dot4U7I8Accum(a5, in0, wasm_v128_load(wp + 80));
+		dot4U7I8Accum(a6, in0, wasm_v128_load(wp + 96));
+		dot4U7I8Accum(a7, in0, wasm_v128_load(wp + 112));
+		wp += 128;
+	}
+}
+#endif
+
+#if !defined(USE_WASM_SIMD_RELAXED)
 template <int OutSize, int InSize, int Shift, bool NoReLU>
-void linearI16Crelu(int8_t out[OutSize], const int16_t in16[InSize], const int8_t weight[OutSize * InSize],
-					const int32_t bias[OutSize]) {
-	static_assert(OutSize % 16 == 0 && InSize % 2 == 0);
+NNUE_NOINLINE void linearI16Crelu(int8_t out[OutSize], const int16_t in16[InSize],
+								  const int8_t weight[OutSize * InSize], const int32_t bias[OutSize]) {
+	static_assert(OutSize % 32 == 0 && InSize % 2 == 0);
 	constexpr int NumChunks = InSize / 2;
-	constexpr int OutBatches = OutSize / 4;
-	constexpr int TileJ = (OutBatches % 8 == 0) ? 8 : 4;
+	constexpr int NumTiles = OutSize / 32;
 	const v128_t zero = wasm_i32x4_splat(0);
 
-	for (int j0 = 0; j0 < OutBatches; j0 += TileJ) {
-		v128_t acc[TileJ];
-		for (int t = 0; t < TileJ; ++t)
-			acc[t] = wasm_v128_load(bias + (j0 + t) * 4);
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		v128_t a0 = wasm_v128_load(bias + tile * 32 + 0);
+		v128_t a1 = wasm_v128_load(bias + tile * 32 + 4);
+		v128_t a2 = wasm_v128_load(bias + tile * 32 + 8);
+		v128_t a3 = wasm_v128_load(bias + tile * 32 + 12);
+		v128_t a4 = wasm_v128_load(bias + tile * 32 + 16);
+		v128_t a5 = wasm_v128_load(bias + tile * 32 + 20);
+		v128_t a6 = wasm_v128_load(bias + tile * 32 + 24);
+		v128_t a7 = wasm_v128_load(bias + tile * 32 + 28);
 
+		const int8_t* wp = weight + tile * 32 * InSize;
 		for (int i = 0; i < NumChunks; ++i) {
 			const v128_t in0 = wasm_v128_load32_splat(in16 + i * 2);
-			const int8_t* wBase = weight + i * OutSize * 2 + j0 * 8;
-			for (int t = 0; t < TileJ; ++t)
-				dot2I16Accum(acc[t], in0, wasm_i16x8_load8x8(wBase + t * 8));
+			dot2I16Accum(a0, in0, wasm_i16x8_load8x8(wp + 0));
+			dot2I16Accum(a1, in0, wasm_i16x8_load8x8(wp + 8));
+			dot2I16Accum(a2, in0, wasm_i16x8_load8x8(wp + 16));
+			dot2I16Accum(a3, in0, wasm_i16x8_load8x8(wp + 24));
+			dot2I16Accum(a4, in0, wasm_i16x8_load8x8(wp + 32));
+			dot2I16Accum(a5, in0, wasm_i16x8_load8x8(wp + 40));
+			dot2I16Accum(a6, in0, wasm_i16x8_load8x8(wp + 48));
+			dot2I16Accum(a7, in0, wasm_i16x8_load8x8(wp + 56));
+			wp += 64;
 		}
 
-		for (int t = 0; t < TileJ; t += 4) {
-			const v128_t res = pack4I32ToI8<Shift, NoReLU>(acc[t + 0], acc[t + 1], acc[t + 2], acc[t + 3], zero);
-			wasm_v128_store(out + (j0 + t) * 4, res);
-		}
-	}
-}
-
-template <int OutSize, int InSize, bool SignedInput, int Shift, bool NoReLU>
-void linearI8Crelu(int8_t out[OutSize], const int8_t in[InSize], const int8_t weight[OutSize * InSize],
-				   const int32_t bias[OutSize]) {
-	static_assert(OutSize % 16 == 0 && InSize % 4 == 0);
-	if constexpr (useRelaxedDot4<SignedInput>()) {
-#if defined(USE_WASM_SIMD_RELAXED)
-		constexpr int NumChunks = InSize / 4;
-		constexpr int OutBatches = OutSize / 4;
-		constexpr int TileJ = (OutBatches % 8 == 0) ? 8 : 4;
-		const v128_t zero = wasm_i32x4_splat(0);
-
-		for (int j0 = 0; j0 < OutBatches; j0 += TileJ) {
-			v128_t acc[TileJ];
-			for (int t = 0; t < TileJ; ++t)
-				acc[t] = wasm_v128_load(bias + (j0 + t) * 4);
-
-			for (int i = 0; i < NumChunks; ++i) {
-				const v128_t in0 = wasm_v128_load32_splat(in + i * 4);
-				const int8_t* wBase = weight + i * OutSize * 4 + j0 * 16;
-				for (int t = 0; t < TileJ; ++t)
-					dot4U7I8Accum(acc[t], in0, wasm_v128_load(wBase + t * 16));
-			}
-
-			for (int t = 0; t < TileJ; t += 4) {
-				const v128_t res = pack4I32ToI8<Shift, NoReLU>(acc[t + 0], acc[t + 1], acc[t + 2], acc[t + 3], zero);
-				wasm_v128_store(out + (j0 + t) * 4, res);
-			}
-		}
-#endif
-	} else {
-		alignas(16) int16_t in16[InSize];
-		widenI8ToI16<InSize, SignedInput>(in16, in);
-		linearI16Crelu<OutSize, InSize, Shift, NoReLU>(out, in16, weight, bias);
+		wasm_v128_store(out + tile * 32 + 0, pack4I32ToI8<Shift, NoReLU>(a0, a1, a2, a3, zero));
+		wasm_v128_store(out + tile * 32 + 16, pack4I32ToI8<Shift, NoReLU>(a4, a5, a6, a7, zero));
 	}
 }
 
 template <int OutSize, int InSize, int Shift, bool NoReLU>
-void linearI16CreluBatch4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int16_t* in0Ptr,
-						  const int16_t* in1Ptr, const int16_t* in2Ptr, const int16_t* in3Ptr,
-						  const int8_t weight[OutSize * InSize], const int32_t bias[OutSize]) {
+NNUE_NOINLINE void linearI16CreluBatch4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int16_t* in0Ptr,
+										const int16_t* in1Ptr, const int16_t* in2Ptr, const int16_t* in3Ptr,
+										const int8_t weight[OutSize * InSize], const int32_t bias[OutSize]) {
 	static_assert(OutSize % 8 == 0 && InSize % 2 == 0);
 	constexpr int NumChunks = InSize / 2;
-	constexpr int OutBatches = OutSize / 4;
+	constexpr int NumTiles = OutSize / 8;
 	const v128_t zero = wasm_i32x4_splat(0);
 
-	for (int j0 = 0; j0 < OutBatches; j0 += 2) {
-		v128_t a0 = wasm_v128_load(bias + (j0 + 0) * 4);
-		v128_t a1 = wasm_v128_load(bias + (j0 + 1) * 4);
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		v128_t a0 = wasm_v128_load(bias + tile * 8 + 0);
+		v128_t a1 = wasm_v128_load(bias + tile * 8 + 4);
 		v128_t b0 = a0, b1 = a1;
 		v128_t c0 = a0, c1 = a1;
 		v128_t d0 = a0, d1 = a1;
 
+		const int8_t* wp = weight + tile * 8 * InSize;
 		for (int i = 0; i < NumChunks; ++i) {
 			const v128_t x0 = wasm_v128_load32_splat(in0Ptr + i * 2);
 			const v128_t x1 = wasm_v128_load32_splat(in1Ptr + i * 2);
 			const v128_t x2 = wasm_v128_load32_splat(in2Ptr + i * 2);
 			const v128_t x3 = wasm_v128_load32_splat(in3Ptr + i * 2);
-			const int8_t* wBase = weight + i * OutSize * 2 + j0 * 8;
-			const v128_t w0 = wasm_i16x8_load8x8(wBase + 0);
+			const v128_t w0 = wasm_i16x8_load8x8(wp + 0);
 			dot2I16Accum(a0, x0, w0);
 			dot2I16Accum(b0, x1, w0);
 			dot2I16Accum(c0, x2, w0);
 			dot2I16Accum(d0, x3, w0);
-			const v128_t w1 = wasm_i16x8_load8x8(wBase + 8);
+			const v128_t w1 = wasm_i16x8_load8x8(wp + 8);
 			dot2I16Accum(a1, x0, w1);
 			dot2I16Accum(b1, x1, w1);
 			dot2I16Accum(c1, x2, w1);
 			dot2I16Accum(d1, x3, w1);
+			wp += 16;
 		}
 
-		wasm_v128_store64_lane(out0 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(a0, a1, zero), 0);
-		wasm_v128_store64_lane(out1 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(b0, b1, zero), 0);
-		wasm_v128_store64_lane(out2 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(c0, c1, zero), 0);
-		wasm_v128_store64_lane(out3 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(d0, d1, zero), 0);
+		wasm_v128_store64_lane(out0 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(a0, a1, zero), 0);
+		wasm_v128_store64_lane(out1 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(b0, b1, zero), 0);
+		wasm_v128_store64_lane(out2 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(c0, c1, zero), 0);
+		wasm_v128_store64_lane(out3 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(d0, d1, zero), 0);
 	}
+}
+#endif
+
+template <int OutSize, int InSize, int Shift, bool NoReLU>
+NNUE_NOINLINE void linearU7Crelu(int8_t out[OutSize], const int8_t in[InSize], const int8_t weight[OutSize * InSize],
+								 const int32_t bias[OutSize]) {
+	static_assert(OutSize % 32 == 0 && InSize % 64 == 0);
+#if defined(USE_WASM_SIMD_RELAXED)
+	constexpr int NumTiles = OutSize / 32;
+	constexpr int NumBlocks = InSize / 64;
+	const v128_t zero = wasm_i32x4_splat(0);
+
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		v128_t a0 = wasm_v128_load(bias + tile * 32 + 0);
+		v128_t a1 = wasm_v128_load(bias + tile * 32 + 4);
+		v128_t a2 = wasm_v128_load(bias + tile * 32 + 8);
+		v128_t a3 = wasm_v128_load(bias + tile * 32 + 12);
+		v128_t a4 = wasm_v128_load(bias + tile * 32 + 16);
+		v128_t a5 = wasm_v128_load(bias + tile * 32 + 20);
+		v128_t a6 = wasm_v128_load(bias + tile * 32 + 24);
+		v128_t a7 = wasm_v128_load(bias + tile * 32 + 28);
+
+		const int8_t* wTile = weight + tile * 32 * InSize;
+		for (int b = 0; b < NumBlocks; ++b)
+			accum64BlockInReg(a0, a1, a2, a3, a4, a5, a6, a7, in + b * 64, wTile + b * 64 * 32);
+
+		wasm_v128_store(out + tile * 32 + 0, pack4I32ToI8<Shift, NoReLU>(a0, a1, a2, a3, zero));
+		wasm_v128_store(out + tile * 32 + 16, pack4I32ToI8<Shift, NoReLU>(a4, a5, a6, a7, zero));
+	}
+#else
+	alignas(16) int16_t in16[InSize];
+	widenI8ToI16<InSize, false>(in16, in);
+	linearI16Crelu<OutSize, InSize, Shift, NoReLU>(out, in16, weight, bias);
+#endif
 }
 
 #if defined(USE_WASM_SIMD_RELAXED)
+// 4-sample batched linear sharing each loaded weight vector across 4 samples (8 acc + 2 weights
+// + 1 input = 11 XMM live -> zero V8 TurboFan stack spills).
 template <int OutSize, int InSize, int Shift, bool NoReLU>
-void linearU7CreluBatch4Relaxed(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const int8_t* in0Ptr,
-								const int8_t* in1Ptr, const int8_t* in2Ptr, const int8_t* in3Ptr,
-								const int8_t weight[OutSize * InSize], const int32_t bias[OutSize]) {
-	static_assert(OutSize % 8 == 0 && InSize % 4 == 0);
-	constexpr int NumChunks = InSize / 4;
-	constexpr int OutBatches = OutSize / 4;
+NNUE_NOINLINE void linearU7CreluBatch4Relaxed(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3,
+											  const int8_t* in0Ptr, const int8_t* in1Ptr, const int8_t* in2Ptr,
+											  const int8_t* in3Ptr, const int8_t weight[OutSize * InSize],
+											  const int32_t bias[OutSize]) {
+	static_assert(OutSize % 8 == 0 && InSize == 64);
+	constexpr int NumTiles = OutSize / 8;
 	const v128_t zero = wasm_i32x4_splat(0);
 
-	for (int j0 = 0; j0 < OutBatches; j0 += 2) {
-		v128_t a0 = wasm_v128_load(bias + (j0 + 0) * 4);
-		v128_t a1 = wasm_v128_load(bias + (j0 + 1) * 4);
+	for (int tile = 0; tile < NumTiles; ++tile) {
+		v128_t a0 = wasm_v128_load(bias + tile * 8 + 0);
+		v128_t a1 = wasm_v128_load(bias + tile * 8 + 4);
+		v128_t b0 = a0, b1 = a1;
+		v128_t c0 = a0, c1 = a1;
+		v128_t d0 = a0, d1 = a1;
+		const int8_t* wp = weight + tile * 8 * InSize;
+
+		for (int i = 0; i < 16; ++i) {
+			const v128_t w0 = wasm_v128_load(wp + 0);
+			const v128_t w1 = wasm_v128_load(wp + 16);
+			wp += 32;
+			const v128_t x0 = wasm_v128_load32_splat(in0Ptr + i * 4);
+			dot4U7I8Accum(a0, x0, w0);
+			dot4U7I8Accum(a1, x0, w1);
+			const v128_t x1 = wasm_v128_load32_splat(in1Ptr + i * 4);
+			dot4U7I8Accum(b0, x1, w0);
+			dot4U7I8Accum(b1, x1, w1);
+			const v128_t x2 = wasm_v128_load32_splat(in2Ptr + i * 4);
+			dot4U7I8Accum(c0, x2, w0);
+			dot4U7I8Accum(c1, x2, w1);
+			const v128_t x3 = wasm_v128_load32_splat(in3Ptr + i * 4);
+			dot4U7I8Accum(d0, x3, w0);
+			dot4U7I8Accum(d1, x3, w1);
+		}
+
+		wasm_v128_store64_lane(out0 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(a0, a1, zero), 0);
+		wasm_v128_store64_lane(out1 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(b0, b1, zero), 0);
+		wasm_v128_store64_lane(out2 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(c0, c1, zero), 0);
+		wasm_v128_store64_lane(out3 + tile * 8, pack2I32ToI8Lo64<Shift, NoReLU>(d0, d1, zero), 0);
+	}
+}
+
+__attribute__((noinline, cold)) void applySparseCorr1x32(v128_t& a0, v128_t& a1, v128_t& a2, v128_t& a3, v128_t& a4,
+														 v128_t& a5, v128_t& a6, v128_t& a7,
+														 const int8_t cPos[ValueDim], const int8_t cNeg[ValueDim],
+														 uint32_t chunkMask, const int8_t* wTile) {
+	const v128_t zero = wasm_i32x4_splat(0);
+	v128_t cp[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+	v128_t cn[8] = {zero, zero, zero, zero, zero, zero, zero, zero};
+	while (chunkMask) {
+		const int ci = std::countr_zero(chunkMask);
+		chunkMask &= chunkMask - 1;
+		const v128_t vp = wasm_v128_load32_splat(cPos + ci * 4);
+		const v128_t vn = wasm_v128_load32_splat(cNeg + ci * 4);
+		const int8_t* wp = wTile + ci * 128;
+		for (int t = 0; t < 8; ++t) {
+			const v128_t wt = wasm_v128_load(wp + t * 16);
+			dot4U7I8Accum(cp[t], vp, wt);
+			dot4U7I8Accum(cn[t], vn, wt);
+		}
+	}
+	v128_t* outAcc[8] = {&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7};
+	for (int t = 0; t < 8; ++t)
+		*outAcc[t] = wasm_i32x4_add(*outAcc[t], wasm_i32x4_shl(wasm_i32x4_sub(cp[t], cn[t]), 7));
+}
+
+__attribute__((noinline, cold)) void applySparseCorr4x8(v128_t& a0, v128_t& a1, v128_t& b0, v128_t& b1, v128_t& c0,
+														v128_t& c1, v128_t& d0, v128_t& d1,
+														const int8_t cPos[4][ValueDim], const int8_t cNeg[4][ValueDim],
+														const uint32_t chunkMask[4], const int8_t* wTile) {
+	const v128_t zero = wasm_i32x4_splat(0);
+	v128_t* acc0[4] = {&a0, &b0, &c0, &d0};
+	v128_t* acc1[4] = {&a1, &b1, &c1, &d1};
+	for (int k = 0; k < 4; ++k) {
+		uint32_t m = chunkMask[k];
+		if (!m)
+			continue;
+		v128_t cp0 = zero, cp1 = zero, cn0 = zero, cn1 = zero;
+		while (m) {
+			const int ci = std::countr_zero(m);
+			m &= m - 1;
+			const v128_t vp = wasm_v128_load32_splat(cPos[k] + ci * 4);
+			const v128_t vn = wasm_v128_load32_splat(cNeg[k] + ci * 4);
+			const int8_t* wp = wTile + ci * 32;
+			const v128_t w0 = wasm_v128_load(wp + 0);
+			const v128_t w1 = wasm_v128_load(wp + 16);
+			dot4U7I8Accum(cp0, vp, w0);
+			dot4U7I8Accum(cn0, vn, w0);
+			dot4U7I8Accum(cp1, vp, w1);
+			dot4U7I8Accum(cn1, vn, w1);
+		}
+		*acc0[k] = wasm_i32x4_add(*acc0[k], wasm_i32x4_shl(wasm_i32x4_sub(cp0, cn0), 7));
+		*acc1[k] = wasm_i32x4_add(*acc1[k], wasm_i32x4_shl(wasm_i32x4_sub(cp1, cn1), 7));
+	}
+}
+
+NNUE_NOINLINE void dot2U7I8Prebias64(int8_t dotsum[ValueDim], int8_t cPos[ValueDim], int8_t cNeg[ValueDim],
+									 uint32_t& chunkMask, const int8_t u7[ValueDim * 2],
+									 const int8_t i8[ValueDim * 2]) {
+	static_assert(ValueDim == 64);
+	const v128_t bias64 = wasm_i8x16_splat(64);
+	const v128_t mask7f = wasm_i8x16_splat(0x7f);
+	uint32_t cm = 0;
+	for (int g = 0; g < 4; ++g) {
+		const v128_t d0 = wasm_i16x8_shr(dot2U7I8Pair(u7 + g * 32 + 0, i8 + g * 32 + 0), 7);
+		const v128_t d1 = wasm_i16x8_shr(dot2U7I8Pair(u7 + g * 32 + 16, i8 + g * 32 + 16), 7);
+		const v128_t ds = wasm_i8x16_narrow_i16x8(d0, d1);
+		const v128_t sh = wasm_i8x16_add(ds, bias64);
+		wasm_v128_store(dotsum + g * 16, wasm_v128_and(sh, mask7f));
+		const uint32_t m16 = static_cast<uint32_t>(wasm_i8x16_bitmask(sh));
+		if (__builtin_expect(m16 != 0, 0)) {
+			const uint32_t cm4 = (((m16 & 0x000Fu) != 0) ? 1u : 0u) | (((m16 & 0x00F0u) != 0) ? 2u : 0u) |
+								 (((m16 & 0x0F00u) != 0) ? 4u : 0u) | (((m16 & 0xF000u) != 0) ? 8u : 0u);
+			cm |= (cm4 << (g * 4));
+			const v128_t zero = wasm_i32x4_splat(0);
+			const v128_t one8 = wasm_i8x16_splat(1);
+			const v128_t badMask = wasm_i8x16_lt(sh, zero);
+			const v128_t dsNegMask = wasm_i8x16_lt(ds, zero);
+			wasm_v128_store(cNeg + g * 16, wasm_v128_and(wasm_v128_and(badMask, dsNegMask), one8));
+			wasm_v128_store(cPos + g * 16, wasm_v128_and(wasm_v128_andnot(badMask, dsNegMask), one8));
+		}
+	}
+	chunkMask = cm;
+}
+
+NNUE_NOINLINE void linearPrebias64DownBatch4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3,
+											 const int8_t dotsum[4][ValueDim], const int8_t cPos[4][ValueDim],
+											 const int8_t cNeg[4][ValueDim], const uint32_t chunkMask[4],
+											 const int8_t weight[ValueDim * ValueDim], const int32_t bias[ValueDim]) {
+	static_assert(ValueDim == 64);
+	const v128_t zero = wasm_i32x4_splat(0);
+	const uint32_t anyCorr = chunkMask[0] | chunkMask[1] | chunkMask[2] | chunkMask[3];
+
+	for (int tile = 0; tile < 8; ++tile) {
+		v128_t a0 = wasm_v128_load(bias + tile * 8 + 0);
+		v128_t a1 = wasm_v128_load(bias + tile * 8 + 4);
 		v128_t b0 = a0, b1 = a1;
 		v128_t c0 = a0, c1 = a1;
 		v128_t d0 = a0, d1 = a1;
 
-		for (int i = 0; i < NumChunks; ++i) {
-			const v128_t x0 = wasm_v128_load32_splat(in0Ptr + i * 4);
-			const v128_t x1 = wasm_v128_load32_splat(in1Ptr + i * 4);
-			const v128_t x2 = wasm_v128_load32_splat(in2Ptr + i * 4);
-			const v128_t x3 = wasm_v128_load32_splat(in3Ptr + i * 4);
-			const int8_t* wBase = weight + i * OutSize * 4 + j0 * 16;
-			const v128_t w0 = wasm_v128_load(wBase + 0);
+		const int8_t* wTile = weight + tile * 8 * ValueDim;
+		const int8_t* wp = wTile;
+		for (int i = 0; i < ValueDim / 4; ++i) {
+			const v128_t w0 = wasm_v128_load(wp + 0);
+			const v128_t w1 = wasm_v128_load(wp + 16);
+			wp += 32;
+			const v128_t x0 = wasm_v128_load32_splat(dotsum[0] + i * 4);
 			dot4U7I8Accum(a0, x0, w0);
-			dot4U7I8Accum(b0, x1, w0);
-			dot4U7I8Accum(c0, x2, w0);
-			dot4U7I8Accum(d0, x3, w0);
-			const v128_t w1 = wasm_v128_load(wBase + 16);
 			dot4U7I8Accum(a1, x0, w1);
+			const v128_t x1 = wasm_v128_load32_splat(dotsum[1] + i * 4);
+			dot4U7I8Accum(b0, x1, w0);
 			dot4U7I8Accum(b1, x1, w1);
+			const v128_t x2 = wasm_v128_load32_splat(dotsum[2] + i * 4);
+			dot4U7I8Accum(c0, x2, w0);
 			dot4U7I8Accum(c1, x2, w1);
+			const v128_t x3 = wasm_v128_load32_splat(dotsum[3] + i * 4);
+			dot4U7I8Accum(d0, x3, w0);
 			dot4U7I8Accum(d1, x3, w1);
 		}
+		if (__builtin_expect(anyCorr != 0, 0))
+			applySparseCorr4x8(a0, a1, b0, b1, c0, c1, d0, d1, cPos, cNeg, chunkMask, wTile);
 
-		wasm_v128_store64_lane(out0 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(a0, a1, zero), 0);
-		wasm_v128_store64_lane(out1 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(b0, b1, zero), 0);
-		wasm_v128_store64_lane(out2 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(c0, c1, zero), 0);
-		wasm_v128_store64_lane(out3 + j0 * 4, pack2I32ToI8Lo64<Shift, NoReLU>(d0, d1, zero), 0);
+		wasm_v128_store64_lane(out0 + tile * 8, pack2I32ToI8Lo64<7, false>(a0, a1, zero), 0);
+		wasm_v128_store64_lane(out1 + tile * 8, pack2I32ToI8Lo64<7, false>(b0, b1, zero), 0);
+		wasm_v128_store64_lane(out2 + tile * 8, pack2I32ToI8Lo64<7, false>(c0, c1, zero), 0);
+		wasm_v128_store64_lane(out3 + tile * 8, pack2I32ToI8Lo64<7, false>(d0, d1, zero), 0);
 	}
 }
 #endif
@@ -356,24 +554,46 @@ inline void linearI8Out4(int32_t out[4], const int8_t in[ValueDim], const int8_t
 
 template <int OutSize, int InSize>
 void starBlock(int8_t out[OutSize], const int8_t in[InSize], const StarBlockWeight<OutSize, InSize>& w) {
+	static_assert(OutSize == ValueDim && InSize == FeatureDim);
 	alignas(16) int8_t up1[OutSize * 2];
 	alignas(16) int8_t up2[OutSize * 2];
 
-	if constexpr (useRelaxedDot4<false>()) {
-		linearI8Crelu<OutSize * 2, InSize, false, 7, false>(up1, in, w.value_corner_up1.weight,
-															w.value_corner_up1.bias);
-		linearI8Crelu<OutSize * 2, InSize, false, 7, true>(up2, in, w.value_corner_up2.weight, w.value_corner_up2.bias);
-	} else {
-		alignas(16) int16_t in16[InSize];
-		widenI8ToI16<InSize, false>(in16, in);
-		linearI16Crelu<OutSize * 2, InSize, 7, false>(up1, in16, w.value_corner_up1.weight, w.value_corner_up1.bias);
-		linearI16Crelu<OutSize * 2, InSize, 7, true>(up2, in16, w.value_corner_up2.weight, w.value_corner_up2.bias);
-	}
+#if defined(USE_WASM_SIMD_RELAXED)
+	linearU7Crelu<OutSize * 2, InSize, 7, false>(up1, in, w.value_corner_up1.weight, w.value_corner_up1.bias);
+	linearU7Crelu<OutSize * 2, InSize, 7, true>(up2, in, w.value_corner_up2.weight, w.value_corner_up2.bias);
 
+	alignas(16) int8_t dotsum[OutSize];
+	alignas(16) int8_t cPos[OutSize];
+	alignas(16) int8_t cNeg[OutSize];
+	uint32_t chunkMask = 0;
+	dot2U7I8Prebias64(dotsum, cPos, cNeg, chunkMask, up1, up2);
+
+	const v128_t zero = wasm_i32x4_splat(0);
+	for (int tile = 0; tile < 2; ++tile) {
+		v128_t a0 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 0);
+		v128_t a1 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 4);
+		v128_t a2 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 8);
+		v128_t a3 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 12);
+		v128_t a4 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 16);
+		v128_t a5 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 20);
+		v128_t a6 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 24);
+		v128_t a7 = wasm_v128_load(w.value_corner_down.bias + tile * 32 + 28);
+		const int8_t* wTile = w.value_corner_down.weight + tile * 32 * OutSize;
+		accum64BlockInReg(a0, a1, a2, a3, a4, a5, a6, a7, dotsum, wTile);
+		if (__builtin_expect(chunkMask != 0, 0))
+			applySparseCorr1x32(a0, a1, a2, a3, a4, a5, a6, a7, cPos, cNeg, chunkMask, wTile);
+		wasm_v128_store(out + tile * 32 + 0, pack4I32ToI8<7, false>(a0, a1, a2, a3, zero));
+		wasm_v128_store(out + tile * 32 + 16, pack4I32ToI8<7, false>(a4, a5, a6, a7, zero));
+	}
+#else
+	alignas(16) int16_t in16[InSize];
+	widenI8ToI16<InSize, false>(in16, in);
+	linearI16Crelu<OutSize * 2, InSize, 7, false>(up1, in16, w.value_corner_up1.weight, w.value_corner_up1.bias);
+	linearI16Crelu<OutSize * 2, InSize, 7, true>(up2, in16, w.value_corner_up2.weight, w.value_corner_up2.bias);
 	alignas(16) int16_t dotsum16[OutSize];
 	dot2U7I8ToI16<OutSize>(dotsum16, up1, up2);
-
 	linearI16Crelu<OutSize, OutSize, 7, false>(out, dotsum16, w.value_corner_down.weight, w.value_corner_down.bias);
+#endif
 }
 
 template <int OutSize, int InSize>
@@ -382,46 +602,58 @@ void starBlock4(int8_t* out0, int8_t* out1, int8_t* out2, int8_t* out3, const in
 	alignas(16) int8_t up1[4][OutSize * 2];
 	alignas(16) int8_t up2[4][OutSize * 2];
 
-	if constexpr (useRelaxedDot4<false>()) {
 #if defined(USE_WASM_SIMD_RELAXED)
-		linearU7CreluBatch4Relaxed<OutSize * 2, InSize, 7, false>(up1[0], up1[1], up1[2], up1[3], in0, in1, in2, in3,
-																  w.value_corner_up1.weight, w.value_corner_up1.bias);
-		linearU7CreluBatch4Relaxed<OutSize * 2, InSize, 7, true>(up2[0], up2[1], up2[2], up2[3], in0, in1, in2, in3,
-																 w.value_corner_up2.weight, w.value_corner_up2.bias);
-#endif
-	} else {
-		alignas(16) int16_t in16[4][InSize];
-		widenI8ToI16<InSize, false>(in16[0], in0);
-		widenI8ToI16<InSize, false>(in16[1], in1);
-		widenI8ToI16<InSize, false>(in16[2], in2);
-		widenI8ToI16<InSize, false>(in16[3], in3);
-		linearI16CreluBatch4<OutSize * 2, InSize, 7, false>(up1[0], up1[1], up1[2], up1[3], in16[0], in16[1], in16[2],
-															in16[3], w.value_corner_up1.weight,
-															w.value_corner_up1.bias);
-		linearI16CreluBatch4<OutSize * 2, InSize, 7, true>(up2[0], up2[1], up2[2], up2[3], in16[0], in16[1], in16[2],
-														   in16[3], w.value_corner_up2.weight, w.value_corner_up2.bias);
-	}
+	linearU7CreluBatch4Relaxed<OutSize * 2, InSize, 7, false>(up1[0], up1[1], up1[2], up1[3], in0, in1, in2, in3,
+															  w.value_corner_up1.weight, w.value_corner_up1.bias);
+	linearU7CreluBatch4Relaxed<OutSize * 2, InSize, 7, true>(up2[0], up2[1], up2[2], up2[3], in0, in1, in2, in3,
+															 w.value_corner_up2.weight, w.value_corner_up2.bias);
 
+	alignas(16) int8_t dotsum[4][OutSize];
+	alignas(16) int8_t cPos[4][OutSize];
+	alignas(16) int8_t cNeg[4][OutSize];
+	uint32_t chunkMask[4];
+	for (int k = 0; k < 4; ++k)
+		dot2U7I8Prebias64(dotsum[k], cPos[k], cNeg[k], chunkMask[k], up1[k], up2[k]);
+
+	linearPrebias64DownBatch4(out0, out1, out2, out3, dotsum, cPos, cNeg, chunkMask, w.value_corner_down.weight,
+							  w.value_corner_down.bias);
+#else
+	alignas(16) int16_t in16[4][InSize];
+	widenI8ToI16<InSize, false>(in16[0], in0);
+	widenI8ToI16<InSize, false>(in16[1], in1);
+	widenI8ToI16<InSize, false>(in16[2], in2);
+	widenI8ToI16<InSize, false>(in16[3], in3);
+	linearI16CreluBatch4<OutSize * 2, InSize, 7, false>(up1[0], up1[1], up1[2], up1[3], in16[0], in16[1], in16[2],
+														in16[3], w.value_corner_up1.weight, w.value_corner_up1.bias);
+	linearI16CreluBatch4<OutSize * 2, InSize, 7, true>(up2[0], up2[1], up2[2], up2[3], in16[0], in16[1], in16[2],
+													   in16[3], w.value_corner_up2.weight, w.value_corner_up2.bias);
 	alignas(16) int16_t dotsum16[4][OutSize];
 	for (int k = 0; k < 4; ++k)
 		dot2U7I8ToI16<OutSize>(dotsum16[k], up1[k], up2[k]);
-
 	linearI16CreluBatch4<OutSize, OutSize, 7, false>(out0, out1, out2, out3, dotsum16[0], dotsum16[1], dotsum16[2],
 													 dotsum16[3], w.value_corner_down.weight, w.value_corner_down.bias);
+#endif
 }
 
-inline void sumValueGroups(int32_t global[FeatureDim], const ValueSumType& valueSum) {
-	for (int off = 0; off < FeatureDim; off += 4) {
-		v128_t acc = wasm_v128_load(valueSum.group[0][0].data() + off);
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[0][1].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[0][2].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][0].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][1].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][2].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][0].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][1].data() + off));
-		acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][2].data() + off));
-		wasm_v128_store(global + off, acc);
+// Fused 9-group reduction + >>8 CReLU packing directly into int8 (eliminates 256-byte globalSum stack buffer).
+NNUE_FORCE_INLINE void sumValueGroupsCrelu8(int8_t out[FeatureDim], const ValueSumType& valueSum) {
+	const v128_t zero = wasm_i32x4_splat(0);
+	for (int base = 0; base < FeatureDim; base += 16) {
+		v128_t g[4];
+		for (int k = 0; k < 4; ++k) {
+			const int off = base + k * 4;
+			v128_t acc = wasm_v128_load(valueSum.group[0][0].data() + off);
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[0][1].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[0][2].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][0].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][1].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[1][2].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][0].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][1].data() + off));
+			acc = wasm_i32x4_add(acc, wasm_v128_load(valueSum.group[2][2].data() + off));
+			g[k] = acc;
+		}
+		wasm_v128_store(out + base, pack4I32ToI8<8, true>(g[0], g[1], g[2], g[3], zero));
 	}
 }
 
@@ -456,38 +688,78 @@ NNUE_FORCE_INLINE void accumulateConvExt(const Weight& w, int cx, int cy, const 
 }
 
 #if defined(USE_WASM_SIMD_RELAXED)
-__attribute__((noinline, cold)) void accumulateConvExtCold(const Weight& w, int cx, int cy, const v128_t oldS[4],
-														   const v128_t newS[4],
+__attribute__((noinline, cold)) void accumulateConvExtCold(const Weight& w, int cx, int cy, const v128_t oldF[4],
+														   const v128_t newF[4],
 														   std::array<int16_t, FeatDWConvDim>* deltaConv) {
+	v128_t oldS[4], newS[4];
+	for (int b = 0; b < 4; ++b) {
+		oldS[b] = wasm_i16x8_shl(oldF[b], 2);
+		newS[b] = wasm_i16x8_shl(newF[b], 2);
+	}
 	accumulateConvExt(w, cx, cy, oldS, newS, deltaConv);
 }
 
-NNUE_FORCE_INLINE void accumulateConv(const Weight& w, int cx, int cy, const v128_t oldS[4], const v128_t newS[4],
+// Exact 4-instruction mulhi16(w, f << 2) for all f in [0, 8191] (every real Mix9SVQ ReLU feature):
+// Writing w * (4*f) = 65536*H + L (L in [0, 65535]), relaxed_q15mulr(w, 2*f) = floor((4*w*f + 32768)/65536)
+// = H + [L >= 32768], and sign-bit(w * (4*f)) = -1 iff L >= 32768 else 0, so their sum is H bit-for-bit.
+// Processes two 8-lane blocks per pass (8 live feature regs) to keep V8 TurboFan spill-free.
+NNUE_FORCE_INLINE void accumulateConv(const Weight& w, int cx, int cy, const v128_t oldF[4], const v128_t newF[4],
 									  std::array<int16_t, FeatDWConvDim>* deltaConv) {
-	const v128_t anyNeg = wasm_v128_or(wasm_v128_or(wasm_v128_or(oldS[0], newS[0]), wasm_v128_or(oldS[1], newS[1])),
-									   wasm_v128_or(wasm_v128_or(oldS[2], newS[2]), wasm_v128_or(oldS[3], newS[3])));
-	if (__builtin_expect(wasm_i16x8_bitmask(anyNeg) != 0, 0)) {
-		accumulateConvExtCold(w, cx, cy, oldS, newS, deltaConv);
+	static_assert(FeatDWConvDim == 32);
+	const v128_t anyF = wasm_v128_or(wasm_v128_or(wasm_v128_or(oldF[0], newF[0]), wasm_v128_or(oldF[1], newF[1])),
+									 wasm_v128_or(wasm_v128_or(oldF[2], newF[2]), wasm_v128_or(oldF[3], newF[3])));
+	if (__builtin_expect(wasm_v128_any_true(wasm_v128_and(anyF, wasm_i16x8_splat(static_cast<int16_t>(0xe000)))), 0)) {
+		accumulateConvExtCold(w, cx, cy, oldF, newF, deltaConv);
 		return;
 	}
 	const int outerBase = cy * OuterBoardDim + cx;
-	for (int dy = 0, rowOff = outerBase; dy <= 2; ++dy, rowOff += OuterBoardDim) {
-		for (int dx = 0; dx <= 2; ++dx) {
-			const int16_t* convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
-			int16_t* convPtr = deltaConv[rowOff + dx].data();
-			for (int b = 0; b < 4; ++b) {
-				const v128_t convW = wasm_v128_load(convWeightBase + b * 8);
-				const v128_t delta =
-					wasm_i16x8_sub(mulhi16RelaxedNoMinMin(convW, newS[b]), mulhi16RelaxedNoMinMin(convW, oldS[b]));
-				int16_t* dst = convPtr + b * 8;
-				wasm_v128_store(dst, wasm_i16x8_add(wasm_v128_load(dst), delta));
+	for (int p = 0; p < 2; ++p) {
+		const int b0 = p * 2;
+		const int b1 = b0 + 1;
+		const v128_t o2_0 = wasm_i16x8_shl(oldF[b0], 1);
+		const v128_t n2_0 = wasm_i16x8_shl(newF[b0], 1);
+		const v128_t o4_0 = wasm_i16x8_shl(oldF[b0], 2);
+		const v128_t n4_0 = wasm_i16x8_shl(newF[b0], 2);
+		const v128_t o2_1 = wasm_i16x8_shl(oldF[b1], 1);
+		const v128_t n2_1 = wasm_i16x8_shl(newF[b1], 1);
+		const v128_t o4_1 = wasm_i16x8_shl(oldF[b1], 2);
+		const v128_t n4_1 = wasm_i16x8_shl(newF[b1], 2);
+		for (int dy = 0, rowOff = outerBase; dy <= 2; ++dy, rowOff += OuterBoardDim) {
+			for (int dx = 0; dx <= 2; ++dx) {
+				const int16_t* convWeightBase = w.feature_dwconv_weight[8 - dy * 3 - dx];
+				int16_t* convPtr = deltaConv[rowOff + dx].data();
+				{
+					const v128_t cw = wasm_v128_load(convWeightBase + b0 * 8);
+					const v128_t qDiff =
+						wasm_i16x8_sub(wasm_i16x8_relaxed_q15mulr(cw, n2_0), wasm_i16x8_relaxed_q15mulr(cw, o2_0));
+					const v128_t cNew = wasm_i16x8_shr(wasm_i16x8_mul(cw, n4_0), 15);
+					const v128_t cOld = wasm_i16x8_shr(wasm_i16x8_mul(cw, o4_0), 15);
+					const v128_t delta = wasm_i16x8_add(qDiff, wasm_i16x8_sub(cNew, cOld));
+					int16_t* dst = convPtr + b0 * 8;
+					wasm_v128_store(dst, wasm_i16x8_add(wasm_v128_load(dst), delta));
+				}
+				{
+					const v128_t cw = wasm_v128_load(convWeightBase + b1 * 8);
+					const v128_t qDiff =
+						wasm_i16x8_sub(wasm_i16x8_relaxed_q15mulr(cw, n2_1), wasm_i16x8_relaxed_q15mulr(cw, o2_1));
+					const v128_t cNew = wasm_i16x8_shr(wasm_i16x8_mul(cw, n4_1), 15);
+					const v128_t cOld = wasm_i16x8_shr(wasm_i16x8_mul(cw, o4_1), 15);
+					const v128_t delta = wasm_i16x8_add(qDiff, wasm_i16x8_sub(cNew, cOld));
+					int16_t* dst = convPtr + b1 * 8;
+					wasm_v128_store(dst, wasm_i16x8_add(wasm_v128_load(dst), delta));
+				}
 			}
 		}
 	}
 }
 #else
-NNUE_FORCE_INLINE void accumulateConv(const Weight& w, int cx, int cy, const v128_t oldS[4], const v128_t newS[4],
+NNUE_FORCE_INLINE void accumulateConv(const Weight& w, int cx, int cy, const v128_t oldF[4], const v128_t newF[4],
 									  std::array<int16_t, FeatDWConvDim>* deltaConv) {
+	v128_t oldS[4], newS[4];
+	for (int b = 0; b < 4; ++b) {
+		oldS[b] = wasm_i16x8_shl(oldF[b], 2);
+		newS[b] = wasm_i16x8_shl(newF[b], 2);
+	}
 	accumulateConvExt(w, cx, cy, oldS, newS, deltaConv);
 }
 #endif
@@ -503,30 +775,32 @@ const char* isaName() {
 }
 
 void preprocessWeights(Weight& w) {
-	constexpr int U7Chunk = weightChunkSize<false>();
-	constexpr int I8Chunk = weightChunkSize<true>();
+	constexpr int Chunk = ActiveChunkSize;
 	for (int bucketIdx = 0; bucketIdx < NumHeadBucket; ++bucketIdx) {
 		auto& b = w.buckets[bucketIdx];
-		transposeChunks<PolicyDim * 2, FeatureDim, U7Chunk>(b.policy_pwconv_layer_l1.weight);
+		transposeTiles<PolicyDim * 2, FeatureDim, 32, Chunk>(b.policy_pwconv_layer_l1.weight);
 		transposeDynamicWeightRows<PolicyPWConvDim, PolicyDim, 2, PolicyDim * 2>(b.policy_pwconv_layer_l2.weight,
 																				 b.policy_pwconv_layer_l2.bias);
-		transposeChunks<PolicyPWConvDim * PolicyDim + PolicyPWConvDim, PolicyDim * 2, U7Chunk>(
-			b.policy_pwconv_layer_l2.weight);
+		transposePolicyL2Tiles<PolicyDim * 2, Chunk>(b.policy_pwconv_layer_l2.weight);
 
-		auto prepStar = [](auto& sb) {
+		auto prepStar = [](auto& sb, auto tileTag) {
+			constexpr int TileOut = decltype(tileTag)::value;
 			constexpr int Out = ValueDim;
 			constexpr int In = sizeof(sb.value_corner_up1.weight) / (Out * 2);
-			transposeChunks<Out * 2, In, U7Chunk>(sb.value_corner_up1.weight);
-			transposeChunks<Out * 2, In, U7Chunk>(sb.value_corner_up2.weight);
-			transposeChunks<Out, Out, I8Chunk>(sb.value_corner_down.weight);
+			transposeTiles<Out * 2, In, TileOut, Chunk>(sb.value_corner_up1.weight);
+			transposeTiles<Out * 2, In, TileOut, Chunk>(sb.value_corner_up2.weight);
+#if defined(USE_WASM_SIMD_RELAXED)
+			foldSignedPrebias64<Out, Out>(sb.value_corner_down.weight, sb.value_corner_down.bias);
+#endif
+			transposeTiles<Out, Out, TileOut, Chunk>(sb.value_corner_down.weight);
 		};
-		prepStar(b.value_corner);
-		prepStar(b.value_edge);
-		prepStar(b.value_center);
-		prepStar(b.value_quad);
+		prepStar(b.value_corner, std::integral_constant<int, 8>{});
+		prepStar(b.value_edge, std::integral_constant<int, 8>{});
+		prepStar(b.value_center, std::integral_constant<int, 32>{});
+		prepStar(b.value_quad, std::integral_constant<int, 8>{});
 
-		transposeChunks<ValueDim, FeatureDim + ValueDim * 4, U7Chunk>(b.value_l1.weight);
-		transposeChunks<ValueDim, ValueDim, U7Chunk>(b.value_l2.weight);
+		transposeTiles<ValueDim, FeatureDim + ValueDim * 4, 32, Chunk>(b.value_l1.weight);
+		transposeTiles<ValueDim, ValueDim, 32, Chunk>(b.value_l2.weight);
 	}
 }
 
@@ -644,11 +918,11 @@ void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], co
 			const int ij = y * BoardDim + x;
 			const int16_t* oldRow = mapSum[oldInner[ij]].data();
 			const int16_t* newRow = mapSum[newInner[ij]].data();
-			v128_t oldS[4], newS[4];
+			v128_t oldF[4], newF[4];
 			for (int b = 0; b < 4; ++b) {
 				const int off = b * 8;
-				oldS[b] = wasm_i16x8_shl(wasm_i16x8_max(wasm_v128_load(oldRow + off), zero), 2);
-				newS[b] = wasm_i16x8_shl(wasm_i16x8_max(wasm_v128_load(newRow + off), zero), 2);
+				oldF[b] = wasm_i16x8_max(wasm_v128_load(oldRow + off), zero);
+				newF[b] = wasm_i16x8_max(wasm_v128_load(newRow + off), zero);
 			}
 			int32_t* vGroup = valueSumNew.group[GroupIndex15[y]][GroupIndex15[x]].data();
 			for (int b = 4; b < 8; ++b) {
@@ -663,7 +937,7 @@ void accumScatterBatch(const Weight& w, const uint16_t changedRows[BoardDim], co
 				wasm_v128_store(vGroup + off1,
 								wasm_i32x4_add(wasm_v128_load(vGroup + off1), wasm_i32x4_extend_high_i16x8(diff)));
 			}
-			accumulateConv(w, x, y, oldS, newS, deltaConv);
+			accumulateConv(w, x, y, oldF, newF, deltaConv);
 		}
 	}
 }
@@ -714,11 +988,8 @@ int accumCommitGroups(const uint32_t groupMasks[NumValueGroups], int newMapConvI
 }
 
 std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket) {
-	alignas(16) int32_t globalSum[FeatureDim];
-	sumValueGroups(globalSum, valueSum);
-
 	alignas(16) int8_t layer0[FeatureDim + ValueDim * 4];
-	creluI32ToI8<FeatureDim, 8, true>(layer0, globalSum);
+	sumValueGroupsCrelu8(layer0, valueSum);
 
 	alignas(16) int8_t group0[ValueGroupGrid][ValueGroupGrid][FeatureDim];
 	for (int i = 0; i < ValueGroupGrid; ++i)
@@ -759,11 +1030,11 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 								   group2[0][1], group2[1][0], group2[1][1], bucket.value_quad);
 
 	alignas(16) int8_t layer1[ValueDim];
-	linearI8Crelu<ValueDim, FeatureDim + ValueDim * 4, false, 7, false>(layer1, layer0, bucket.value_l1.weight,
-																		bucket.value_l1.bias);
+	linearU7Crelu<ValueDim, FeatureDim + ValueDim * 4, 7, false>(layer1, layer0, bucket.value_l1.weight,
+																 bucket.value_l1.bias);
 
 	alignas(16) int8_t layer2[ValueDim];
-	linearI8Crelu<ValueDim, ValueDim, false, 7, false>(layer2, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
+	linearU7Crelu<ValueDim, ValueDim, 7, false>(layer2, layer1, bucket.value_l2.weight, bucket.value_l2.bias);
 
 	alignas(16) int32_t layer3i32[4];
 	linearI8Out4(layer3i32, layer2, bucket.value_l3.weight, bucket.value_l3.bias);
@@ -775,76 +1046,83 @@ std::tuple<float, float, float> evalValueHead(const ValueSumType& valueSum, cons
 void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& bucket,
 					const std::array<int16_t, FeatDWConvDim>* mapConv, const uint16_t* curOuterTbl,
 					const int* candidates, int count, float* scores) {
-	alignas(16) int32_t globalSum[FeatureDim];
-	sumValueGroups(globalSum, valueSum);
-
 	alignas(16) int8_t layer0[FeatureDim];
-	creluI32ToI8<FeatureDim, 8, true>(layer0, globalSum);
+	sumValueGroupsCrelu8(layer0, valueSum);
 
 	alignas(16) int8_t layer1[PolicyDim * 2];
-	linearI8Crelu<PolicyDim * 2, FeatureDim, false, 7, false>(layer1, layer0, bucket.policy_pwconv_layer_l1.weight,
-															  bucket.policy_pwconv_layer_l1.bias);
+	linearU7Crelu<PolicyDim * 2, FeatureDim, 7, false>(layer1, layer0, bucket.policy_pwconv_layer_l1.weight,
+													   bucket.policy_pwconv_layer_l1.bias);
 
 	constexpr int DynWSize = PolicyPWConvDim * PolicyDim;
-	constexpr int TotalOut = DynWSize + PolicyPWConvDim;
 	constexpr int InDim = PolicyDim * 2;
-	constexpr bool Relaxed4 = useRelaxedDot4<false>();
-	constexpr int Chunk = weightChunkSize<false>();
-	constexpr int NumChunks = InDim / Chunk;
 	alignas(16) int16_t pwconvW[DynWSize];
 	alignas(16) int32_t pwBias[PolicyPWConvDim];
 	const int8_t* l2W = bucket.policy_pwconv_layer_l2.weight;
 	const int32_t* l2B = bucket.policy_pwconv_layer_l2.bias;
 
-	alignas(16) int16_t layer1_i16[InDim];
-	if constexpr (!Relaxed4)
-		widenI8ToI16<InDim, false>(layer1_i16, layer1);
-
-	for (int j0 = 0; j0 < DynWSize / 4; j0 += 8) {
-		v128_t acc[8];
-		for (int t = 0; t < 8; ++t)
-			acc[t] = wasm_v128_load(l2B + (j0 + t) * 4);
-		for (int i = 0; i < NumChunks; ++i) {
-			if constexpr (Relaxed4) {
 #if defined(USE_WASM_SIMD_RELAXED)
-				const v128_t in0 = wasm_v128_load32_splat(layer1 + i * 4);
-				const int8_t* wBase = l2W + i * TotalOut * 4 + j0 * 16;
-				for (int t = 0; t < 8; ++t)
-					dot4U7I8Accum(acc[t], in0, wasm_v128_load(wBase + t * 16));
-#endif
-			} else {
-				const v128_t in0 = wasm_v128_load32_splat(layer1_i16 + i * 2);
-				const int8_t* wBase = l2W + i * TotalOut * 2 + j0 * 8;
-				for (int t = 0; t < 8; ++t)
-					dot2I16Accum(acc[t], in0, wasm_i16x8_load8x8(wBase + t * 8));
-			}
-		}
-		for (int t = 0; t < 8; t += 2)
-			wasm_v128_store(pwconvW + (j0 + t) * 4, wasm_i16x8_narrow_i32x4(acc[t], acc[t + 1]));
+	static_assert(InDim == 64 && DynWSize % 32 == 0);
+	for (int tile = 0; tile < DynWSize / 32; ++tile) {
+		v128_t a0 = wasm_v128_load(l2B + tile * 32 + 0);
+		v128_t a1 = wasm_v128_load(l2B + tile * 32 + 4);
+		v128_t a2 = wasm_v128_load(l2B + tile * 32 + 8);
+		v128_t a3 = wasm_v128_load(l2B + tile * 32 + 12);
+		v128_t a4 = wasm_v128_load(l2B + tile * 32 + 16);
+		v128_t a5 = wasm_v128_load(l2B + tile * 32 + 20);
+		v128_t a6 = wasm_v128_load(l2B + tile * 32 + 24);
+		v128_t a7 = wasm_v128_load(l2B + tile * 32 + 28);
+		accum64BlockInReg(a0, a1, a2, a3, a4, a5, a6, a7, layer1, l2W + tile * 32 * InDim);
+		wasm_v128_store(pwconvW + tile * 32 + 0, wasm_i16x8_narrow_i32x4(a0, a1));
+		wasm_v128_store(pwconvW + tile * 32 + 8, wasm_i16x8_narrow_i32x4(a2, a3));
+		wasm_v128_store(pwconvW + tile * 32 + 16, wasm_i16x8_narrow_i32x4(a4, a5));
+		wasm_v128_store(pwconvW + tile * 32 + 24, wasm_i16x8_narrow_i32x4(a6, a7));
 	}
 	{
-		constexpr int j0 = DynWSize / 4;
 		v128_t acc[4];
 		for (int t = 0; t < 4; ++t)
-			acc[t] = wasm_v128_load(l2B + (j0 + t) * 4);
-		for (int i = 0; i < NumChunks; ++i) {
-			if constexpr (Relaxed4) {
-#if defined(USE_WASM_SIMD_RELAXED)
-				const v128_t in0 = wasm_v128_load32_splat(layer1 + i * 4);
-				const int8_t* wBase = l2W + i * TotalOut * 4 + j0 * 16;
-				for (int t = 0; t < 4; ++t)
-					dot4U7I8Accum(acc[t], in0, wasm_v128_load(wBase + t * 16));
-#endif
-			} else {
-				const v128_t in0 = wasm_v128_load32_splat(layer1_i16 + i * 2);
-				const int8_t* wBase = l2W + i * TotalOut * 2 + j0 * 8;
-				for (int t = 0; t < 4; ++t)
-					dot2I16Accum(acc[t], in0, wasm_i16x8_load8x8(wBase + t * 8));
-			}
+			acc[t] = wasm_v128_load(l2B + DynWSize + t * 4);
+		const int8_t* wp = l2W + DynWSize * InDim;
+		for (int i = 0; i < InDim / 4; ++i) {
+			const v128_t in0 = wasm_v128_load32_splat(layer1 + i * 4);
+			for (int t = 0; t < 4; ++t)
+				dot4U7I8Accum(acc[t], in0, wasm_v128_load(wp + t * 16));
+			wp += 64;
 		}
 		for (int t = 0; t < 4; ++t)
 			wasm_v128_store(pwBias + t * 4, wasm_i32x4_shl(acc[t], 7));
 	}
+#else
+	alignas(16) int16_t layer1_i16[InDim];
+	widenI8ToI16<InDim, false>(layer1_i16, layer1);
+	for (int tile = 0; tile < DynWSize / 32; ++tile) {
+		v128_t acc[8];
+		for (int t = 0; t < 8; ++t)
+			acc[t] = wasm_v128_load(l2B + tile * 32 + t * 4);
+		const int8_t* wp = l2W + tile * 32 * InDim;
+		for (int i = 0; i < InDim / 2; ++i) {
+			const v128_t in0 = wasm_v128_load32_splat(layer1_i16 + i * 2);
+			for (int t = 0; t < 8; ++t)
+				dot2I16Accum(acc[t], in0, wasm_i16x8_load8x8(wp + t * 8));
+			wp += 64;
+		}
+		for (int t = 0; t < 8; t += 2)
+			wasm_v128_store(pwconvW + tile * 32 + t * 4, wasm_i16x8_narrow_i32x4(acc[t], acc[t + 1]));
+	}
+	{
+		v128_t acc[4];
+		for (int t = 0; t < 4; ++t)
+			acc[t] = wasm_v128_load(l2B + DynWSize + t * 4);
+		const int8_t* wp = l2W + DynWSize * InDim;
+		for (int i = 0; i < InDim / 2; ++i) {
+			const v128_t in0 = wasm_v128_load32_splat(layer1_i16 + i * 2);
+			for (int t = 0; t < 4; ++t)
+				dot2I16Accum(acc[t], in0, wasm_i16x8_load8x8(wp + t * 8));
+			wp += 32;
+		}
+		for (int t = 0; t < 4; ++t)
+			wasm_v128_store(pwBias + t * 4, wasm_i32x4_shl(acc[t], 7));
+	}
+#endif
 
 	const float* outW = bucket.policy_output_weight;
 	const float outBias = bucket.policy_output_bias;
@@ -899,5 +1177,6 @@ void evalPolicyHead(const ValueSumType& valueSum, const Weight::HeadBucket& buck
 }
 
 #undef NNUE_FORCE_INLINE
+#undef NNUE_NOINLINE
 
 } // namespace Momoku::NNUE::backend
