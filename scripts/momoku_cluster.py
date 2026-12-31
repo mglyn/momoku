@@ -92,6 +92,8 @@ COORDINATOR_CAPABILITIES = (
     "contributor_keys",
     "weight_artifacts",
     "weight_upload",
+    "engine_artifacts",
+    "native_join",
     "cand_nnue",
     "nodestime",
     "anomaly_info",
@@ -111,6 +113,17 @@ WORKER_CAPABILITIES = (
     "anomaly_info",
 )
 MAX_WEIGHT_ARTIFACT_BYTES = 128 * 1024 * 1024
+MAX_ENGINE_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_RUNTIME_ARTIFACT_BYTES = 64 * 1024 * 1024
+WORKER_SCRIPT_ALLOWLIST = ("momoku_cluster.py", "momoku_tune.py")
+DEFAULT_WIN_EMBED_PY_FILENAME = "python-3.12.9-embed-amd64.zip"
+DEFAULT_WIN_EMBED_PY_URL = f"https://www.python.org/ftp/python/3.12.9/{DEFAULT_WIN_EMBED_PY_FILENAME}"
+DEFAULT_WIN_EMBED_PY_SHA256 = "615861fb801e8b04c847598db4e1e46e4b046295017caa37cb5486dde72b5865"
+ISA_ORDER_BY_ARCH: dict[str, tuple[str, ...]] = {
+    "amd64": ("avx512vnni", "avx512", "avx2vnniint8", "avx2vnni", "avx2", "sse41", "scalar"),
+    "arm64": ("neon_dotprod", "neon", "scalar"),
+}
+HOST_HEADER_SAFE_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,255}$")
 
 
 def required_capability_for_rule(rule: str) -> str | None:
@@ -250,6 +263,241 @@ class JobActiveError(RuntimeError):
 
 class WeightUploadDisabledError(RuntimeError):
     """Raised when POST /api/artifacts/weights is called without a configured --weights-dir."""
+
+
+class EngineUploadDisabledError(RuntimeError):
+    """Raised when POST /api/artifacts/engines is called without a configured --engines-dir."""
+
+
+class PrebuiltEngineUnavailableError(RuntimeError):
+    """Raised when a --prebuilt-only worker cannot find a working hosted engine binary for a commit."""
+
+
+def normalize_artifact_platform(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("windows", "win", "win32", "win64"):
+        return "windows"
+    if val in ("linux", "linux2"):
+        return "linux"
+    if val in ("darwin", "macos", "osx", "mac"):
+        return "darwin"
+    raise ValueError(f"unsupported engine artifact platform {raw!r}; expected windows, linux, or darwin")
+
+
+def normalize_artifact_arch(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("amd64", "x86_64", "x64", "x86-64"):
+        return "amd64"
+    if val in ("arm64", "aarch64"):
+        return "arm64"
+    raise ValueError(f"unsupported engine artifact arch {raw!r}; expected amd64 or arm64")
+
+
+def normalize_artifact_isa(raw: str | None, arch: str | None = None) -> str:
+    val = re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
+    aliases = {
+        "avx512vnni": "avx512vnni",
+        "linuxnnueavx512vnni": "avx512vnni",
+        "nnueavx512vnni": "avx512vnni",
+        "avx512": "avx512",
+        "linuxnnueavx512": "avx512",
+        "nnueavx512": "avx512",
+        "avx2vnniint8": "avx2vnniint8",
+        "linuxnnueavx2vnniint8": "avx2vnniint8",
+        "nnueavx2vnniint8": "avx2vnniint8",
+        "avx2vnni": "avx2vnni",
+        "linuxnnueavx2vnni": "avx2vnni",
+        "nnueavx2vnni": "avx2vnni",
+        "avx2": "avx2",
+        "linuxnnueavx2": "avx2",
+        "nnueavx2": "avx2",
+        "sse41": "sse41",
+        "sse": "sse41",
+        "release": "sse41",
+        "linuxrelease": "sse41",
+        "linuxnnuesse": "sse41",
+        "nnuesse": "sse41",
+        "neondotprod": "neon_dotprod",
+        "linuxnnueneondotprod": "neon_dotprod",
+        "nnueneondotprod": "neon_dotprod",
+        "neon": "neon",
+        "linuxnnueneon": "neon",
+        "nnueneon": "neon",
+        "scalar": "scalar",
+    }
+    canon = aliases.get(val)
+    if canon is None:
+        raise ValueError(f"unsupported engine artifact ISA {raw!r}")
+    if arch is not None:
+        norm_arch = normalize_artifact_arch(arch)
+        allowed = ISA_ORDER_BY_ARCH.get(norm_arch, ())
+        if canon not in allowed:
+            raise ValueError(f"ISA {canon!r} is incompatible with arch {norm_arch!r} (expected one of {allowed})")
+    return canon
+
+
+def artifact_isa_rank(isa: str, arch: str) -> int:
+    order = ISA_ORDER_BY_ARCH.get(arch, ())
+    try:
+        return order.index(isa)
+    except ValueError:
+        return len(order) + 1
+
+
+def detect_host_isa_order(host_platform: str | None = None, host_arch: str | None = None) -> list[str]:
+    """Return candidate canonical ISAs for this host from fastest to most portable.
+
+    Combines OS CPU feature checks with conservative inclusion when OS flags cannot distinguish
+    fine-grained sub-ISAs (e.g., AVX2 vs AVX2-VNNI on Windows); runtime `probe_engine_binary()`
+    always verifies every downloaded binary before caching it.
+    """
+    plat = normalize_artifact_platform(host_platform or platform.system())
+    arch = normalize_artifact_arch(host_arch or platform.machine())
+    full_order = list(ISA_ORDER_BY_ARCH.get(arch, ("scalar",)))
+    if arch == "amd64":
+        if plat == "linux":
+            try:
+                cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").lower()
+                flags: set[str] = set()
+                for line in cpuinfo.splitlines():
+                    if line.startswith("flags"):
+                        _, _, rhs = line.partition(":")
+                        flags.update(rhs.split())
+                if flags:
+                    avail: list[str] = []
+                    has_avx512 = {"avx512f", "avx512bw", "avx512vl"}.issubset(flags)
+                    if has_avx512 and "avx512_vnni" in flags:
+                        avail.append("avx512vnni")
+                    if has_avx512:
+                        avail.append("avx512")
+                    if "avx2" in flags and "avx_vnni_int8" in flags:
+                        avail.append("avx2vnniint8")
+                    if "avx2" in flags and ("avx_vnni" in flags or "avx512_vnni" in flags):
+                        avail.append("avx2vnni")
+                    if "avx2" in flags:
+                        avail.append("avx2")
+                    if "sse4_1" in flags:
+                        avail.append("sse41")
+                    avail.append("scalar")
+                    return avail
+            except OSError:
+                pass
+        elif plat == "windows":
+            try:
+                import ctypes
+
+                is_feat = ctypes.windll.kernel32.IsProcessorFeaturePresent
+                is_feat.argtypes = [ctypes.c_uint32]
+                is_feat.restype = ctypes.c_int
+                has_sse41 = bool(is_feat(37))   # PF_SSE4_1_INSTRUCTIONS_AVAILABLE
+                has_avx2 = bool(is_feat(40))    # PF_AVX2_INSTRUCTIONS_AVAILABLE
+                has_avx512f = bool(is_feat(41)) # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+                avail = []
+                if has_avx512f:
+                    avail.extend(["avx512vnni", "avx512"])
+                if has_avx2:
+                    avail.extend(["avx2vnniint8", "avx2vnni", "avx2"])
+                if has_sse41 or has_avx2:
+                    avail.append("sse41")
+                avail.append("scalar")
+                return avail
+            except Exception:
+                pass
+        elif plat == "darwin":
+            try:
+                out = subprocess.check_output(
+                    ["sysctl", "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                ).lower()
+                flags = set(out.split())
+                if flags:
+                    avail = []
+                    if {"avx512f", "avx512bw", "avx512vl"}.issubset(flags):
+                        if "avx512vnni" in flags or "avx512_vnni" in flags:
+                            avail.append("avx512vnni")
+                        avail.append("avx512")
+                    if "avx2" in flags:
+                        avail.extend(["avx2vnni", "avx2"])
+                    if "sse4.1" in flags or "sse4_1" in flags:
+                        avail.append("sse41")
+                    avail.append("scalar")
+                    return avail
+            except Exception:
+                pass
+    elif arch == "arm64":
+        if plat == "linux":
+            try:
+                cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").lower()
+                flags = set()
+                for line in cpuinfo.splitlines():
+                    if line.startswith("features"):
+                        _, _, rhs = line.partition(":")
+                        flags.update(rhs.split())
+                if flags:
+                    avail = []
+                    if "asimddp" in flags:
+                        avail.append("neon_dotprod")
+                    if "asimd" in flags:
+                        avail.append("neon")
+                    avail.append("scalar")
+                    return avail
+            except OSError:
+                pass
+        elif plat == "darwin":
+            return ["neon_dotprod", "neon", "scalar"]
+    return full_order
+
+
+def probe_engine_binary(
+    bin_path: Path,
+    timeout_s: float = 10.0,
+    *,
+    nnue_path: Path | None = None,
+    nnue_black_path: Path | None = None,
+    nnue_white_path: Path | None = None,
+    rule: str | None = None,
+) -> tuple[bool, str]:
+    """Run a fast UCI + eval smoke probe on a candidate binary to verify CPU ISA compatibility.
+
+    When NNUE weight path(s) are provided, loads them and evaluates a real board position so
+    SIMD-only NNUE kernels (e.g. AVX2-VNNI / AVX512-VNNI / NEON dotprod) actually execute and
+    trap SIGILL / STATUS_ILLEGAL_INSTRUCTION before the binary is cached or used in games.
+    """
+    if not bin_path.is_file():
+        return False, "missing"
+    cmds = ["uci"]
+    norm_rule = str(rule or "").strip().lower()
+    if norm_rule and norm_rule != "freestyle":
+        cmds.append(f"setoption name Rule value {norm_rule}")
+    if nnue_black_path is not None and nnue_white_path is not None:
+        cmds.append(f"setoption name NNUEBlackFile value {nnue_black_path}")
+        cmds.append(f"setoption name NNUEWhiteFile value {nnue_white_path}")
+    elif nnue_path is not None:
+        cmds.append(f"setoption name NNUEFile value {nnue_path}")
+    cmds.extend(["isready", "position startpos moves 7,7 7,8", "eval", "quit"])
+    try:
+        proc = subprocess.run(
+            [str(bin_path)],
+            input="\n".join(cmds) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, f"exit={proc.returncode}"
+    out = proc.stdout or ""
+    if "uciok" not in out or "readyok" not in out or "info eval" not in out:
+        return False, "incomplete UCI/eval response"
+    isa_label = ""
+    for line in out.splitlines():
+        if line.startswith("info string nnue_isa "):
+            isa_label = line[len("info string nnue_isa "):].strip()
+    return True, isa_label or "ok"
 
 
 def _coerce_uci_value(v: str) -> str | int:
@@ -1051,15 +1299,27 @@ def validate_task_result_record(res: Any) -> dict[str, Any]:
     return res
 
 
+def is_wasm_browser_platform(worker_platform: str | None) -> bool:
+    """Return True strictly when worker_platform identifies a Browser/WASM runtime."""
+    plat = str(worker_platform or "").strip().lower()
+    return plat == "browser" or plat.startswith("browser/")
+
+
+def is_native_os_platform(worker_platform: str | None) -> bool:
+    """Return True when worker_platform explicitly identifies a native desktop/server OS."""
+    plat = str(worker_platform or "").strip().lower()
+    head = plat.split("/", 1)[0]
+    return head in ("windows", "linux", "darwin")
+
+
 def is_browser_spsa_worker(
     worker_platform: str | None,
     worker_capabilities: list[str] | set[str] | None = None,
 ) -> bool:
-    """Return True if a worker identifies as a Browser/WASM SPSA contributor."""
+    """Return True if a worker is restricted to allow_browser audited SPSA jobs."""
     if worker_capabilities and "browser_spsa" in worker_capabilities:
         return True
-    plat = str(worker_platform or "").strip().lower()
-    return plat == "browser" or plat.startswith("browser/")
+    return is_wasm_browser_platform(worker_platform)
 
 
 def verify_spsa_games_payload(
@@ -2487,6 +2747,8 @@ class ClusterStore:
         heartbeat_reclaim_s: float = DEFAULT_HEARTBEAT_RECLAIM_S,
         draining_policy: str = DEFAULT_DRAINING_POLICY,
         weights_dirs: list[Path] | None = None,
+        engines_dirs: list[Path] | None = None,
+        runtime_dir: Path | None = None,
     ):
         self.db_path = db_path
         self.repo_dir = (repo_dir or REPO_ROOT).resolve()
@@ -2497,6 +2759,17 @@ class ClusterStore:
         self._weights_dirs: list[Path] = []
         self._weight_artifacts: dict[str, dict[str, Any]] = {}
         self._index_weight_artifacts(weights_dirs or [])
+        self._engines_lock = threading.RLock()
+        self._engines_dirs: list[Path] = []
+        self._engine_artifacts: dict[str, dict[str, Any]] = {}
+        self._index_engine_artifacts(engines_dirs or [])
+        self._runtime_dir: Path | None = None
+        self._runtime_cache: tuple[int, int, str] | None = None
+        if runtime_dir is not None:
+            rdir = Path(runtime_dir).expanduser().resolve()
+            if not rdir.is_dir():
+                raise FileNotFoundError(f"runtime directory not found: {rdir}")
+            self._runtime_dir = rdir
         self._pending_notifications: list[tuple[str, str, str, dict[str, Any]]] = []
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -2672,6 +2945,335 @@ class ClusterStore:
                 "size_bytes": info["size_bytes"],
                 "already_present": False,
             }
+
+    def _index_engine_artifacts(self, dirs: list[Path]) -> None:
+        resolved_dirs: list[Path] = []
+        indexed: dict[str, dict[str, Any]] = {}
+        for raw_dir in dirs:
+            d = Path(raw_dir).expanduser().resolve()
+            if not d.is_dir():
+                raise FileNotFoundError(f"engines directory not found: {d}")
+            resolved_dirs.append(d)
+            for meta_p in sorted(d.rglob("*.meta.json")):
+                if not meta_p.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if not isinstance(meta, dict) or meta.get("schema") != "momoku-engine-artifact-v1":
+                        continue
+                    commit = str(meta.get("commit") or "").strip().lower()
+                    if not FULL_COMMIT_RE.fullmatch(commit):
+                        continue
+                    plat = normalize_artifact_platform(meta.get("platform"))
+                    arch = normalize_artifact_arch(meta.get("arch"))
+                    isa = normalize_artifact_isa(meta.get("isa"), arch=arch)
+                    stored_name = str(meta.get("stored_name") or "").strip()
+                    orig_filename = str(meta.get("filename") or stored_name).strip()
+                    exp_sha = str(meta.get("sha256") or "").strip().lower()
+                    if (
+                        not stored_name
+                        or "/" in stored_name
+                        or "\\" in stored_name
+                        or ".." in stored_name
+                        or not SHA256_RE.fullmatch(exp_sha)
+                    ):
+                        continue
+                    bin_p = (meta_p.parent / stored_name).resolve()
+                    try:
+                        bin_p.relative_to(d)
+                    except ValueError:
+                        continue
+                    if not bin_p.is_file():
+                        continue
+                    actual_sha = mt.sha256_file(bin_p).lower()
+                    if actual_sha != exp_sha:
+                        continue
+                    indexed.setdefault(
+                        actual_sha,
+                        {
+                            "sha256": actual_sha,
+                            "commit": commit,
+                            "platform": plat,
+                            "arch": arch,
+                            "isa": isa,
+                            "filename": orig_filename,
+                            "path": bin_p,
+                            "size_bytes": int(bin_p.stat().st_size),
+                        },
+                    )
+                except Exception:
+                    continue
+        with self._engines_lock:
+            self._engines_dirs = resolved_dirs
+            self._engine_artifacts = indexed
+
+    def list_engine_artifacts(
+        self,
+        *,
+        platform_filter: str | None = None,
+        arch_filter: str | None = None,
+        commit_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
+        norm_plat = normalize_artifact_platform(platform_filter) if platform_filter else None
+        norm_arch = normalize_artifact_arch(arch_filter) if arch_filter else None
+        norm_commit = str(commit_filter).strip().lower() if commit_filter else None
+        with self._engines_lock:
+            items = list(self._engine_artifacts.values())
+        out: list[dict[str, Any]] = []
+        for info in items:
+            p: Path = info["path"]
+            if not p.is_file():
+                continue
+            if norm_plat and info["platform"] != norm_plat:
+                continue
+            if norm_arch and info["arch"] != norm_arch:
+                continue
+            if norm_commit and info["commit"] != norm_commit:
+                continue
+            out.append(
+                {
+                    "sha256": info["sha256"],
+                    "commit": info["commit"],
+                    "platform": info["platform"],
+                    "arch": info["arch"],
+                    "isa": info["isa"],
+                    "filename": info["filename"],
+                    "size_bytes": info["size_bytes"],
+                }
+            )
+        out.sort(
+            key=lambda x: (
+                x["commit"],
+                x["platform"],
+                x["arch"],
+                artifact_isa_rank(x["isa"], x["arch"]),
+                x["sha256"],
+            )
+        )
+        return out
+
+    def get_engine_artifact(self, sha256: str) -> dict[str, Any] | None:
+        norm = str(sha256 or "").strip().lower()
+        if not SHA256_RE.fullmatch(norm):
+            return None
+        with self._engines_lock:
+            info = self._engine_artifacts.get(norm)
+        if not info or not info["path"].is_file():
+            return None
+        return info
+
+    def register_engine_artifact(
+        self,
+        *,
+        commit: str,
+        platform_name: str,
+        arch: str,
+        isa: str,
+        filename: str,
+        data: bytes,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Store an admin-uploaded prebuilt native engine binary atomically in --engines-dir."""
+        with self._engines_lock:
+            if not self._engines_dirs:
+                raise EngineUploadDisabledError(
+                    "Coordinator was not started with --engines-dir; engine upload is disabled"
+                )
+            dst_root = self._engines_dirs[0]
+
+        norm_commit = str(commit or "").strip().lower()
+        if not FULL_COMMIT_RE.fullmatch(norm_commit):
+            raise ValueError(f"engine commit must be a 40-char hex SHA, got {commit!r}")
+        norm_plat = normalize_artifact_platform(platform_name)
+        norm_arch = normalize_artifact_arch(arch)
+        norm_isa = normalize_artifact_isa(isa, arch=norm_arch)
+
+        raw_name = str(filename or "").strip()
+        if (
+            not raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or "\x00" in raw_name
+            or ".." in raw_name
+            or raw_name.startswith(".")
+        ):
+            raise ValueError(f"invalid engine filename: {filename!r}")
+        if not data:
+            raise ValueError("engine artifact body must be non-empty")
+        if len(data) > MAX_ENGINE_ARTIFACT_BYTES:
+            raise ValueError(f"engine artifact exceeds max size ({MAX_ENGINE_ARTIFACT_BYTES} bytes)")
+
+        sha = hashlib.sha256(data).hexdigest().lower()
+        if expected_sha256 is not None and str(expected_sha256).strip() != "":
+            exp = str(expected_sha256).strip().lower()
+            if not SHA256_RE.fullmatch(exp):
+                raise ValueError(f"invalid X-Content-SHA256 header: {expected_sha256!r}")
+            if exp != sha:
+                raise ValueError(f"uploaded engine SHA-256 mismatch: header={exp} != actual={sha}")
+
+        ext = ".exe" if norm_plat == "windows" else ""
+        clean_base = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_" for ch in raw_name).strip("._-")
+        if not clean_base:
+            clean_base = f"momoku_{norm_commit[:8]}_{norm_isa}{ext}"
+        if norm_plat == "windows" and not clean_base.lower().endswith(".exe"):
+            clean_base += ".exe"
+        stored_name = f"momoku_{norm_commit[:12]}_{norm_isa}_{sha[:12]}{ext}"
+
+        with self._engines_lock:
+            existing = self._engine_artifacts.get(sha)
+            if existing is not None:
+                ep: Path = existing["path"]
+                if (
+                    ep.is_file()
+                    and mt.sha256_file(ep).lower() == sha
+                    and existing["commit"] == norm_commit
+                    and existing["platform"] == norm_plat
+                    and existing["arch"] == norm_arch
+                    and existing["isa"] == norm_isa
+                ):
+                    return {
+                        "sha256": sha,
+                        "commit": norm_commit,
+                        "platform": norm_plat,
+                        "arch": norm_arch,
+                        "isa": norm_isa,
+                        "filename": existing["filename"],
+                        "size_bytes": existing["size_bytes"],
+                        "already_present": True,
+                    }
+
+            slot_dir = dst_root / norm_commit / norm_plat / norm_arch / norm_isa
+            slot_dir.mkdir(parents=True, exist_ok=True)
+            target = slot_dir / stored_name
+            meta_target = slot_dir / f"{stored_name}.meta.json"
+            tmp_bin = slot_dir / f".upload.{sha}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_meta = slot_dir / f".upload.{sha}.{os.getpid()}.{threading.get_ident()}.meta.tmp"
+            try:
+                with tmp_bin.open("wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if norm_plat != "windows":
+                    try:
+                        os.chmod(tmp_bin, 0o755)
+                    except OSError:
+                        pass
+                os.replace(tmp_bin, target)
+                meta_obj = {
+                    "schema": "momoku-engine-artifact-v1",
+                    "commit": norm_commit,
+                    "platform": norm_plat,
+                    "arch": norm_arch,
+                    "isa": norm_isa,
+                    "filename": clean_base,
+                    "stored_name": stored_name,
+                    "sha256": sha,
+                    "size_bytes": len(data),
+                }
+                tmp_meta.write_text(json.dumps(meta_obj, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_meta, meta_target)
+            finally:
+                for tp in (tmp_bin, tmp_meta):
+                    try:
+                        if tp.exists():
+                            tp.unlink()
+                    except OSError:
+                        pass
+
+            info = {
+                "sha256": sha,
+                "commit": norm_commit,
+                "platform": norm_plat,
+                "arch": norm_arch,
+                "isa": norm_isa,
+                "filename": clean_base,
+                "path": target,
+                "size_bytes": len(data),
+            }
+            self._engine_artifacts[sha] = info
+            return {
+                "sha256": sha,
+                "commit": norm_commit,
+                "platform": norm_plat,
+                "arch": norm_arch,
+                "isa": norm_isa,
+                "filename": clean_base,
+                "size_bytes": len(data),
+                "already_present": False,
+            }
+
+    def _get_cached_runtime_info(self) -> dict[str, Any] | None:
+        if self._runtime_dir is None or not self._runtime_dir.is_dir():
+            return None
+        cand = (self._runtime_dir / DEFAULT_WIN_EMBED_PY_FILENAME).resolve()
+        try:
+            cand.relative_to(self._runtime_dir)
+        except ValueError:
+            return None
+        if not cand.is_file():
+            return None
+        st = cand.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        with self._engines_lock:
+            cached = self._runtime_cache
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                sha = cached[2]
+            else:
+                sha = mt.sha256_file(cand).lower()
+                self._runtime_cache = (mtime_ns, size, sha)
+        return {
+            "name": DEFAULT_WIN_EMBED_PY_FILENAME,
+            "path": cand,
+            "sha256": sha,
+            "size_bytes": size,
+        }
+
+    def list_runtime_artifacts(self) -> list[dict[str, Any]]:
+        info = self._get_cached_runtime_info()
+        if info is None:
+            return []
+        return [
+            {
+                "name": info["name"],
+                "sha256": info["sha256"],
+                "size_bytes": info["size_bytes"],
+            }
+        ]
+
+    def get_runtime_artifact(self, name: str) -> dict[str, Any] | None:
+        if name != DEFAULT_WIN_EMBED_PY_FILENAME:
+            return None
+        return self._get_cached_runtime_info()
+
+    @staticmethod
+    def list_worker_scripts() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for name in WORKER_SCRIPT_ALLOWLIST:
+            p = (SCRIPT_DIR / name).resolve()
+            if p.is_file():
+                out.append(
+                    {
+                        "name": name,
+                        "sha256": mt.sha256_file(p).lower(),
+                        "size_bytes": int(p.stat().st_size),
+                    }
+                )
+        return out
+
+    @staticmethod
+    def get_worker_script(name: str) -> dict[str, Any] | None:
+        if name not in WORKER_SCRIPT_ALLOWLIST:
+            return None
+        p = (SCRIPT_DIR / name).resolve()
+        if not p.is_file():
+            return None
+        return {
+            "name": name,
+            "path": p,
+            "sha256": mt.sha256_file(p).lower(),
+            "size_bytes": int(p.stat().st_size),
+        }
 
     def _migrate_schema_locked(self) -> None:
         now = utc_now()
@@ -4056,6 +4658,7 @@ class ClusterStore:
             "pause_jobs": sorted(pause_jobs),
             "revoked_tasks": revoked_tasks,
             "weight_artifacts_count": len(self.list_weight_artifacts()),
+            "engine_artifacts_count": len(self.list_engine_artifacts()),
         }
 
     def delete_worker(self, worker_id: str) -> dict[str, Any]:
@@ -5216,7 +5819,10 @@ class ClusterStore:
             except Exception:
                 caps = None
         plat_arch = f"{platform_name or ''}/{arch or ''}"
-        if is_browser_spsa_worker(plat_arch, caps):
+        is_web_tab = is_wasm_browser_platform(plat_arch) or (
+            is_browser_spsa_worker(plat_arch, caps) and not is_native_os_platform(plat_arch)
+        )
+        if is_web_tab:
             return max(self.heartbeat_reclaim_s, DEFAULT_BROWSER_HEARTBEAT_RECLAIM_S)
         return self.heartbeat_reclaim_s
 
@@ -5493,9 +6099,17 @@ class ClusterStore:
         local_bin_digests: dict[str, str] | None,
         worker_capabilities: list[str] | set[str] | None = None,
         wasm_commit: str | None = None,
+        prebuilt_commits: list[str] | set[str] | None = None,
     ) -> bool:
         if find_forbidden_database_opts_in_job_cfg(job_kind, cfg):
             return False
+        norm_prebuilt: set[str] | None = None
+        if prebuilt_commits is not None:
+            norm_prebuilt = {
+                str(c).strip().lower()
+                for c in prebuilt_commits
+                if FULL_COMMIT_RE.fullmatch(str(c or "").strip())
+            }
         if is_browser_spsa_worker(worker_platform, worker_capabilities):
             if job_kind != "spsa" or not bool(cfg.get("allow_browser", False)):
                 return False
@@ -5507,8 +6121,31 @@ class ClusterStore:
             if not (eff_mode == "nodes" or (eff_mode == "clock" and int(cfg.get("nodestime") or 0) > 0)):
                 return False
             pinned_commit = str(cfg.get("engine_commit") or "").strip().lower()
-            got_wasm = str(wasm_commit or "").strip().lower()
-            if not pinned_commit or not FULL_COMMIT_RE.fullmatch(got_wasm) or got_wasm != pinned_commit:
+            if not pinned_commit or not FULL_COMMIT_RE.fullmatch(pinned_commit):
+                return False
+            if is_wasm_browser_platform(worker_platform) or norm_prebuilt is None:
+                got_wasm = str(wasm_commit or "").strip().lower()
+                if not FULL_COMMIT_RE.fullmatch(got_wasm) or got_wasm != pinned_commit:
+                    return False
+            else:
+                if pinned_commit not in norm_prebuilt:
+                    return False
+        elif norm_prebuilt is not None:
+            # --prebuilt-only native worker (no local git/cmake): require every git commit in this job to be hosted.
+            req_git_commits: list[str] = []
+            if job_kind == "sprt":
+                if str(cfg.get("base_kind") or "git") == "git":
+                    req_git_commits.append(str(cfg.get("base_commit") or "").strip().lower())
+                if str(cfg.get("cand_kind") or "git") == "git":
+                    req_git_commits.append(str(cfg.get("cand_commit") or "").strip().lower())
+            elif job_kind == "spsa":
+                if str(cfg.get("engine_kind") or "git") == "git":
+                    req_git_commits.append(str(cfg.get("engine_commit") or "").strip().lower())
+            else:
+                for p in cfg.get("participants") or []:
+                    if str(p.get("kind") or "git") == "git":
+                        req_git_commits.append(str(p.get("commit") or "").strip().lower())
+            if any((not c or c not in norm_prebuilt) for c in req_git_commits):
                 return False
         job_rule = mt.normalize_rule(cfg.get("rule"), context="job rule")
         has_dual_nnue = bool(
@@ -5620,6 +6257,7 @@ class ClusterStore:
         auth_trust_level: str | None = None,
         auth_key_scope: str | None = None,
         wasm_commit: str | None = None,
+        prebuilt_commits: list[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         max_tasks = max(1, min(64, int(max_tasks)))
@@ -5745,6 +6383,7 @@ class ClusterStore:
                     local_bin_digests=local_bin_digests,
                     worker_capabilities=eff_caps,
                     wasm_commit=eff_wasm_commit or None,
+                    prebuilt_commits=prebuilt_commits,
                 ):
                     continue
                 lease_ttl = max(30.0, float(cfg.get("lease_ttl_s", DEFAULT_LEASE_TTL_S)))
@@ -7378,9 +8017,8 @@ class ClusterStore:
         out.sort(key=lambda x: (-x["pairs"], x["worker_name"]))
         return out
 
-    @classmethod
     def _count_compatible_online_workers(
-        cls,
+        self,
         job_kind: str,
         cfg: dict[str, Any],
         required_threads: int,
@@ -7388,6 +8026,18 @@ class ClusterStore:
     ) -> int:
         req_t = max(1, int(required_threads))
         compat = 0
+        hosted_commits_cache: dict[tuple[str, str], set[str]] = {}
+
+        def _hosted_commits_for(plat_raw: Any, arch_raw: Any) -> set[str]:
+            key = (str(plat_raw or "").strip().lower(), str(arch_raw or "").strip().lower())
+            if key not in hosted_commits_cache:
+                try:
+                    engs = self.list_engine_artifacts(platform_filter=key[0], arch_filter=key[1])
+                    hosted_commits_cache[key] = {str(e["commit"]).lower() for e in engs}
+                except ValueError:
+                    hosted_commits_cache[key] = set()
+            return hosted_commits_cache[key]
+
         for w in online_worker_rows:
             if (
                 str(w["trust_level"] or "trusted") == "community"
@@ -7414,7 +8064,10 @@ class ClusterStore:
                     w_lbd = None
                 w_plat = f"{w['platform']}/{w['arch']}"
                 w_wasm_commit = str(w["wasm_commit"] or "").strip().lower() or None
-                if not cls._worker_can_run_job(
+                w_prebuilt: set[str] | None = None
+                if is_native_os_platform(w_plat) and is_browser_spsa_worker(w_plat, w_caps):
+                    w_prebuilt = _hosted_commits_for(w["platform"], w["arch"])
+                if not self._worker_can_run_job(
                     job_kind,
                     cfg,
                     worker_platform=w_plat,
@@ -7424,13 +8077,14 @@ class ClusterStore:
                     local_bin_digests=(w_lbd if isinstance(w_lbd, dict) else {}),
                     worker_capabilities=(w_caps if isinstance(w_caps, list) else None),
                     wasm_commit=w_wasm_commit,
+                    prebuilt_commits=w_prebuilt,
                 ):
                     continue
             else:
                 # Worker has no reported capability/binary metadata: still reject external-engine jobs
                 # unless matching local_bin_digests were reported.
                 w_wasm_commit = str(w["wasm_commit"] or "").strip().lower() or None
-                if not cls._worker_can_run_job(
+                if not self._worker_can_run_job(
                     job_kind,
                     cfg,
                     worker_platform=f"{w['platform']}/{w['arch']}",
@@ -7480,7 +8134,7 @@ class ClusterStore:
             }
             workers = []
             online_worker_rows: list[sqlite3.Row] = []
-            contrib_agg: dict[tuple[bool, str, str], dict[str, Any]] = {}
+            contrib_agg: dict[tuple[bool, bool, str, str], dict[str, Any]] = {}
             online_w = busy_slots = total_slots = total_threads = 0
             for w in w_rows:
                 wid = str(w["worker_id"])
@@ -7500,7 +8154,12 @@ class ClusterStore:
                             caps = [str(c) for c in parsed_c]
                     except Exception:
                         caps = None
-                is_browser = is_browser_spsa_worker(f"{w['platform']}/{w['arch']}", caps)
+                plat_arch = f"{w['platform']}/{w['arch']}"
+                is_spsa_scoped = is_browser_spsa_worker(plat_arch, caps)
+                is_browser = is_wasm_browser_platform(plat_arch) or (
+                    is_spsa_scoped and not is_native_os_platform(plat_arch)
+                )
+                use_nickname = is_browser or is_spsa_scoped
                 is_online = age <= DEFAULT_WORKER_STALE_S
                 if is_online:
                     live_st = "busy" if int(w["busy_slots"]) > 0 else "online"
@@ -7544,10 +8203,11 @@ class ClusterStore:
                     }
                 )
                 # Keep main dashboard contributors aligned 1:1 with /api/leaderboard:
-                # browser volunteers display by nickname under (True, contributor, nickname)
-                # so community-key volunteers separate cleanly and can never spoof PC accounts.
-                display_name = w_name if is_browser else contributor
-                agg_key = (is_browser, contributor if is_browser else "", display_name)
+                # community SPSA volunteers (Browser/WASM or native one-line AVX) display by nickname
+                # under (is_browser, use_nickname, contributor, nickname) so shared community-key users
+                # separate cleanly and can never spoof trusted PC accounts.
+                display_name = w_name if use_nickname else contributor
+                agg_key = (is_browser, use_nickname, contributor if use_nickname else "", display_name)
                 cb = contrib_agg.setdefault(
                     agg_key,
                     {
@@ -7593,7 +8253,14 @@ class ClusterStore:
                 for cb in contrib_agg.values()
             ]
             contributors.sort(
-                key=lambda c: (-c["pairs_done"], -c["online_slots"], c["online_workers"] == 0, c["name"], c["contributor"])
+                key=lambda c: (
+                    -c["pairs_done"],
+                    -c["online_slots"],
+                    c["online_workers"] == 0,
+                    c["name"],
+                    c["contributor"],
+                    bool(c["is_browser"]),
+                )
             )
 
             recent_non_spsa = int(
@@ -7734,6 +8401,7 @@ class ClusterStore:
             "python_version": platform.python_version(),
             "draining_policy": self.draining_policy,
             "weight_artifacts": self.list_weight_artifacts(),
+            "engine_artifacts_count": len(self.list_engine_artifacts()),
             "fleet": fleet,
             "stats": {
                 "online_workers": online_w,
@@ -7763,7 +8431,7 @@ class ClusterStore:
             online_workers = 0
             online_browser_workers = 0
             online_browser_slots = 0
-            agg: dict[tuple[bool, str, str], dict[str, Any]] = {}
+            agg: dict[tuple[bool, bool, str, str], dict[str, Any]] = {}
             for w in w_rows:
                 age = max(0.0, now - float(w["last_seen"]))
                 is_online = age <= DEFAULT_WORKER_STALE_S
@@ -7777,14 +8445,19 @@ class ClusterStore:
                             caps = [str(c) for c in parsed_c]
                     except Exception:
                         caps = None
-                is_browser = is_browser_spsa_worker(f"{w['platform']}/{w['arch']}", caps)
+                plat_arch = f"{w['platform']}/{w['arch']}"
+                is_spsa_scoped = is_browser_spsa_worker(plat_arch, caps)
+                is_browser = is_wasm_browser_platform(plat_arch) or (
+                    is_spsa_scoped and not is_native_os_platform(plat_arch)
+                )
+                use_nickname = is_browser or is_spsa_scoped
                 if is_online:
                     online_workers += 1
                     if is_browser:
                         online_browser_workers += 1
                         online_browser_slots += int(w["slots"] or 1)
-                display_name = w_name if is_browser else contributor
-                agg_key = (is_browser, contributor if is_browser else "", display_name)
+                display_name = w_name if use_nickname else contributor
+                agg_key = (is_browser, use_nickname, contributor if use_nickname else "", display_name)
                 row_agg = agg.setdefault(
                     agg_key,
                     {
@@ -7833,6 +8506,7 @@ class ClusterStore:
                     not bool(x["online"]),
                     x["name"],
                     x["contributor"],
+                    bool(x["is_browser"]),
                 )
             )
 
@@ -7908,6 +8582,8 @@ class ClusterStore:
             "online_browser_slots": online_browser_slots,
             "total_pairs_done": total_non_spsa + total_spsa,
             "pairs_per_min": round((recent_non_spsa + recent_spsa) / 5.0, 2),
+            "engine_artifacts_count": len(self.list_engine_artifacts()),
+            "native_join_enabled": True,
             "browser_jobs": browser_jobs,
             "leaderboard": leaderboard[:100],
         }
@@ -8097,6 +8773,276 @@ def normalize_cors_origins(raw_origins: list[str] | tuple[str, ...] | None) -> t
                 seen.add(norm)
                 out.append(norm)
     return tuple(out)
+
+
+def _safe_default_server_url(handler: BaseHTTPRequestHandler) -> str:
+    raw_host = (handler.headers.get("Host") or "").strip()
+    proto = (handler.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    scheme = "https" if proto == "https" else "http"
+    if raw_host and HOST_HEADER_SAFE_RE.fullmatch(raw_host):
+        return f"{scheme}://{raw_host}"
+    host, port = handler.server.server_address[:2]
+    eff_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    return f"{scheme}://{eff_host}:{port}"
+
+
+def render_join_ps1(default_server: str) -> str:
+    srv = default_server.strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9._:\[\]-]{1,255}", srv):
+        srv = "http://127.0.0.1:8765"
+    return (
+        "# Momoku One-Line Native AVX Worker Bootstrap (Windows PowerShell 5.1+)\n"
+        "# Zero manual Git / Python / compiler install: verifies SHA-256 of runtime, scripts, weights & binaries.\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}\n"
+        "\n"
+        f"$Server = if ($env:MOMOKU_SERVER) {{ $env:MOMOKU_SERVER.Trim().TrimEnd('/') }} else {{ '{srv}' }}\n"
+        "$Key = if ($env:MOMOKU_KEY) { $env:MOMOKU_KEY.Trim() } elseif ($env:MOMOKU_CLUSTER_WORKER_TOKEN) { $env:MOMOKU_CLUSTER_WORKER_TOKEN.Trim() } else { '' }\n"
+        "$Name = if ($env:MOMOKU_NAME) { $env:MOMOKU_NAME.Trim() } else { '' }\n"
+        "$SlotsRaw = if ($env:MOMOKU_SLOTS) { $env:MOMOKU_SLOTS.Trim() } else { '' }\n"
+        "\n"
+        "if (-not $Key) { $Key = (Read-Host 'Enter Momoku invite Key (MOMOKU_KEY)').Trim() }\n"
+        "if (-not $Key) { throw 'MOMOKU_KEY is required' }\n"
+        "if (-not $Name) {\n"
+        "    $defaultName = $env:COMPUTERNAME\n"
+        "    $entered = (Read-Host \"Enter leaderboard nickname [$defaultName]\").Trim()\n"
+        "    $Name = if ($entered) { $entered } else { $defaultName }\n"
+        "}\n"
+        "$CpuCount = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)\n"
+        "$DefaultSlots = [Math]::Max(1, [Math]::Floor($CpuCount / 2))\n"
+        "if ($SlotsRaw -match '^[0-9]+$' -and [int]$SlotsRaw -ge 1) {\n"
+        "    $Slots = [Math]::Min($CpuCount, [int]$SlotsRaw)\n"
+        "} else {\n"
+        "    $Slots = $DefaultSlots\n"
+        "}\n"
+        "\n"
+        "$WorkDir = if ($env:MOMOKU_WORK_DIR) { $env:MOMOKU_WORK_DIR } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'momoku-worker' } else { Join-Path $HOME '.momoku-worker' }\n"
+        "$ScriptsDir = Join-Path $WorkDir 'scripts'\n"
+        "$PyDir = Join-Path $WorkDir 'py312'\n"
+        "New-Item -ItemType Directory -Force -Path $ScriptsDir | Out-Null\n"
+        "\n"
+        "function Test-PythonExe([string]$ExePath) {\n"
+        "    if (-not $ExePath) { return $false }\n"
+        "    try {\n"
+        "        & $ExePath -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' 2>$null | Out-Null\n"
+        "        return ($LASTEXITCODE -eq 0)\n"
+        "    } catch { return $false }\n"
+        "}\n"
+        "\n"
+        "$PythonExe = $null\n"
+        "foreach ($cand in @('python', 'python3')) {\n"
+        "    $cmd = Get-Command $cand -ErrorAction SilentlyContinue\n"
+        "    if ($cmd -and (Test-PythonExe $cmd.Source)) { $PythonExe = $cmd.Source; break }\n"
+        "}\n"
+        "if (-not $PythonExe) {\n"
+        "    $embedPy = Join-Path $PyDir 'python.exe'\n"
+        "    if (Test-PythonExe $embedPy) {\n"
+        "        $PythonExe = $embedPy\n"
+        "    } else {\n"
+        f"        $zipName = '{DEFAULT_WIN_EMBED_PY_FILENAME}'\n"
+        f"        $expectedSha = '{DEFAULT_WIN_EMBED_PY_SHA256}'\n"
+        f"        $dlUrls = @('{DEFAULT_WIN_EMBED_PY_URL}')\n"
+        "        try {\n"
+        "            $rt = Invoke-RestMethod -Uri \"$Server/api/artifacts/runtime\" -UseBasicParsing -TimeoutSec 10\n"
+        "            if ($rt -and $rt.runtimes) {\n"
+        "                foreach ($item in $rt.runtimes) {\n"
+        "                    if ($item.name -eq $zipName -and $item.sha256) {\n"
+        "                        $dlUrls = @(\"$Server/api/artifacts/runtime/$zipName\") + $dlUrls\n"
+        "                        break\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "        } catch {}\n"
+        "        $zipPath = Join-Path $WorkDir \"$zipName.tmp\"\n"
+        "        $downloaded = $false\n"
+        "        foreach ($u in $dlUrls) {\n"
+        "            Write-Host \"[momoku] Downloading portable Python 3.12 runtime (~10.6 MB) from $u ...\"\n"
+        "            try {\n"
+        "                Invoke-WebRequest -Uri $u -OutFile $zipPath -UseBasicParsing -TimeoutSec 120\n"
+        "                $gotSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()\n"
+        "                if ($gotSha -ne $expectedSha) {\n"
+        "                    Remove-Item -Force -ErrorAction SilentlyContinue $zipPath\n"
+        "                    throw \"SHA-256 mismatch for $zipName (got $gotSha, expected $expectedSha)\"\n"
+        "                }\n"
+        "                $downloaded = $true\n"
+        "                break\n"
+        "            } catch {\n"
+        "                Write-Warning \"[momoku] Runtime download failed from ${u}: $_\"\n"
+        "                Remove-Item -Force -ErrorAction SilentlyContinue $zipPath\n"
+        "            }\n"
+        "        }\n"
+        "        if (-not $downloaded) { throw 'Failed to download verified Python 3.12 embeddable runtime.' }\n"
+        "        if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }\n"
+        "        New-Item -ItemType Directory -Force -Path $PyDir | Out-Null\n"
+        "        Expand-Archive -Path $zipPath -DestinationPath $PyDir -Force\n"
+        "        Remove-Item -Force -ErrorAction SilentlyContinue $zipPath\n"
+        "        if (-not (Test-PythonExe $embedPy)) { throw 'Portable Python runtime failed verification.' }\n"
+        "        $PythonExe = $embedPy\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "Write-Host \"[momoku] Syncing verified worker scripts from $Server ...\"\n"
+        "$manifest = Invoke-RestMethod -Uri \"$Server/api/artifacts/worker-scripts\" -UseBasicParsing -TimeoutSec 15\n"
+        "if (-not $manifest -or -not $manifest.scripts) { throw 'Coordinator /api/artifacts/worker-scripts returned empty manifest' }\n"
+        "foreach ($sc in $manifest.scripts) {\n"
+        "    $scName = [string]$sc.name\n"
+        "    $scSha = ([string]$sc.sha256).ToLower()\n"
+        "    if ($scName -notin @('momoku_cluster.py', 'momoku_tune.py')) { continue }\n"
+        "    $dst = Join-Path $ScriptsDir $scName\n"
+        "    $need = $true\n"
+        "    if (Test-Path $dst) {\n"
+        "        $curSha = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLower()\n"
+        "        if ($curSha -eq $scSha) { $need = $false }\n"
+        "    }\n"
+        "    if ($need) {\n"
+        "        $tmp = \"$dst.tmp\"\n"
+        "        Invoke-WebRequest -Uri \"$Server/api/artifacts/worker-scripts/$scName\" -OutFile $tmp -UseBasicParsing -TimeoutSec 30\n"
+        "        $gotSha = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()\n"
+        "        if ($gotSha -ne $scSha) {\n"
+        "            Remove-Item -Force -ErrorAction SilentlyContinue $tmp\n"
+        "            throw \"SHA-256 mismatch for $scName (got $gotSha, expected $scSha)\"\n"
+        "        }\n"
+        "        Move-Item -Force $tmp $dst\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "$WidFile = Join-Path $WorkDir 'worker_id.txt'\n"
+        "$WorkerId = ''\n"
+        "if (Test-Path $WidFile) { $WorkerId = (Get-Content -Raw $WidFile).Trim() }\n"
+        "if ($WorkerId -notmatch '^nat-[0-9a-f]{12}$') {\n"
+        "    $WorkerId = 'nat-' + ([guid]::NewGuid().ToString('N').Substring(0, 12))\n"
+        "    Set-Content -Path $WidFile -Value $WorkerId -NoNewline\n"
+        "}\n"
+        "\n"
+        "$env:MOMOKU_CLUSTER_WORKER_TOKEN = $Key\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "$env:PYTHONIOENCODING = 'utf-8'\n"
+        "Write-Host \"[momoku] Launching native worker ($Name, id=$WorkerId, $Slots/$CpuCount threads, low-priority)...\"\n"
+        "Write-Host \"[momoku] Press Ctrl+C to stop gracefully and release unstarted tasks.\"\n"
+        "& $PythonExe (Join-Path $ScriptsDir 'momoku_cluster.py') worker `\n"
+        "    --server $Server `\n"
+        "    --name $Name `\n"
+        "    --worker-id $WorkerId `\n"
+        "    --work-dir $WorkDir `\n"
+        "    --max-threads $Slots `\n"
+        "    --slots $Slots `\n"
+        "    --sync-weights `\n"
+        "    --sync-engines `\n"
+        "    --prebuilt-only `\n"
+        "    --low-priority\n"
+    )
+
+
+def render_join_sh(default_server: str) -> str:
+    srv = default_server.strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9._:\[\]-]{1,255}", srv):
+        srv = "http://127.0.0.1:8765"
+    return (
+        "#!/usr/bin/env sh\n"
+        "# Momoku One-Line Native AVX/NEON Worker Bootstrap (Linux / macOS)\n"
+        "# Zero manual Git / compiler install: verifies SHA-256 of scripts, weights & prebuilt binaries.\n"
+        "set -eu\n"
+        "\n"
+        f'SERVER="${{MOMOKU_SERVER:-{srv}}}"\n'
+        'SERVER="${SERVER%/}"\n'
+        'KEY="${MOMOKU_KEY:-${MOMOKU_CLUSTER_WORKER_TOKEN:-}}"\n'
+        'NAME="${MOMOKU_NAME:-}"\n'
+        'SLOTS="${MOMOKU_SLOTS:-}"\n'
+        'WORK_DIR="${MOMOKU_WORK_DIR:-${HOME}/.local/share/momoku-worker}"\n'
+        'SCRIPTS_DIR="${WORK_DIR}/scripts"\n'
+        "\n"
+        'PY_BIN=""\n'
+        'for cand in python3 python; do\n'
+        '  if command -v "$cand" >/dev/null 2>&1; then\n'
+        '    if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>/dev/null; then\n'
+        '      PY_BIN="$cand"\n'
+        '      break\n'
+        '    fi\n'
+        '  fi\n'
+        'done\n'
+        'if [ -z "$PY_BIN" ]; then\n'
+        '  echo "[momoku] ERROR: python3 >= 3.9 is required on Linux/macOS." >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        "\n"
+        'if [ -z "$KEY" ] && [ -r /dev/tty ]; then\n'
+        '  printf "Enter Momoku invite Key (MOMOKU_KEY): " >/dev/tty\n'
+        '  IFS= read -r KEY </dev/tty\n'
+        'fi\n'
+        'if [ -z "$KEY" ]; then\n'
+        '  echo "[momoku] ERROR: MOMOKU_KEY is required." >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'if [ -z "$NAME" ]; then\n'
+        '  DEF_NAME="$(hostname 2>/dev/null || echo momoku-node)"\n'
+        '  if [ -r /dev/tty ]; then\n'
+        '    printf "Enter leaderboard nickname [%s]: " "$DEF_NAME" >/dev/tty\n'
+        '    IFS= read -r ENTERED </dev/tty || true\n'
+        '    NAME="${ENTERED:-$DEF_NAME}"\n'
+        '  else\n'
+        '    NAME="$DEF_NAME"\n'
+        '  fi\n'
+        'fi\n'
+        'CPU_COUNT="$("$PY_BIN" -c "import os; print(max(1, os.cpu_count() or 2))")"\n'
+        'if [ -z "$SLOTS" ]; then\n'
+        '  SLOTS="$("$PY_BIN" -c "import os; print(max(1, (os.cpu_count() or 2) // 2))")"\n'
+        'fi\n'
+        "\n"
+        'mkdir -p "$SCRIPTS_DIR"\n'
+        'echo "[momoku] Syncing verified worker scripts from ${SERVER} ..."\n'
+        '"$PY_BIN" - "$SERVER" "$SCRIPTS_DIR" <<\'PYEOF\'\n'
+        'import hashlib, json, os, pathlib, sys, urllib.request\n'
+        'srv, sdir = sys.argv[1].rstrip("/"), pathlib.Path(sys.argv[2])\n'
+        'with urllib.request.urlopen(srv + "/api/artifacts/worker-scripts", timeout=15) as r:\n'
+        '    manifest = json.loads(r.read().decode("utf-8"))\n'
+        'scripts = manifest.get("scripts") or []\n'
+        'if not scripts:\n'
+        '    raise SystemExit("empty worker-scripts manifest")\n'
+        'for item in scripts:\n'
+        '    name = str(item.get("name") or "")\n'
+        '    exp = str(item.get("sha256") or "").lower()\n'
+        '    if name not in ("momoku_cluster.py", "momoku_tune.py"):\n'
+        '        continue\n'
+        '    dst = sdir / name\n'
+        '    if dst.is_file() and hashlib.sha256(dst.read_bytes()).hexdigest().lower() == exp:\n'
+        '        continue\n'
+        '    with urllib.request.urlopen(srv + "/api/artifacts/worker-scripts/" + name, timeout=30) as r:\n'
+        '        data = r.read()\n'
+        '    got = hashlib.sha256(data).hexdigest().lower()\n'
+        '    if got != exp:\n'
+        '        raise SystemExit(f"SHA-256 mismatch for {name}: got {got}, expected {exp}")\n'
+        '    tmp = dst.with_suffix(".py.tmp")\n'
+        '    tmp.write_bytes(data)\n'
+        '    os.replace(tmp, dst)\n'
+        'PYEOF\n'
+        "\n"
+        'WID_FILE="${WORK_DIR}/worker_id.txt"\n'
+        'WORKER_ID="$("$PY_BIN" - "$WID_FILE" <<\'PYEOF\'\n'
+        'import pathlib, re, secrets, sys\n'
+        'p = pathlib.Path(sys.argv[1])\n'
+        'cur = p.read_text(encoding="utf-8").strip() if p.is_file() else ""\n'
+        'if not re.fullmatch(r"nat-[0-9a-f]{12}", cur):\n'
+        '    cur = "nat-" + secrets.token_hex(6)\n'
+        '    p.write_text(cur, encoding="utf-8")\n'
+        'print(cur)\n'
+        'PYEOF\n'
+        ')"\n'
+        "\n"
+        'export MOMOKU_CLUSTER_WORKER_TOKEN="$KEY"\n'
+        'echo "[momoku] Launching native worker (${NAME}, id=${WORKER_ID}, ${SLOTS}/${CPU_COUNT} threads, low-priority)..."\n'
+        'echo "[momoku] Press Ctrl+C to stop gracefully and release unstarted tasks."\n'
+        'exec "$PY_BIN" "${SCRIPTS_DIR}/momoku_cluster.py" worker \\\n'
+        '  --server "$SERVER" \\\n'
+        '  --name "$NAME" \\\n'
+        '  --worker-id "$WORKER_ID" \\\n'
+        '  --work-dir "$WORK_DIR" \\\n'
+        '  --max-threads "$SLOTS" \\\n'
+        '  --slots "$SLOTS" \\\n'
+        '  --sync-weights \\\n'
+        '  --sync-engines \\\n'
+        '  --prebuilt-only \\\n'
+        '  --low-priority\n'
+    )
 
 
 class ClusterHTTPServer(ThreadingHTTPServer):
@@ -8337,6 +9283,100 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"failed to read weight artifact: {exc}"})
 
+    def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", *, sha256: str | None = None) -> None:
+        body = text.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self._write_cors_headers()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if sha256:
+            self.send_header("X-Content-SHA256", sha256)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_engine_artifact(self, sha256: str) -> None:
+        info = self.server.store.get_engine_artifact(sha256)
+        if not info:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"engine artifact not found: {sha256}"})
+            return
+        p: Path = info["path"]
+        try:
+            size = int(p.stat().st_size)
+            raw_fname = str(info["filename"])
+            ascii_fname = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "._-")) else "_" for ch in raw_fname).strip("._")
+            if not ascii_fname:
+                ext = ".exe" if info["platform"] == "windows" else ""
+                ascii_fname = f"momoku_{info['commit'][:12]}_{info['isa']}{ext}"
+            self.send_response(HTTPStatus.OK)
+            self._write_cors_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("X-Content-SHA256", info["sha256"])
+            self.send_header("X-Engine-Commit", info["commit"])
+            self.send_header("X-Engine-Platform", info["platform"])
+            self.send_header("X-Engine-Arch", info["arch"])
+            self.send_header("X-Engine-ISA", info["isa"])
+            self.send_header("Content-Disposition", f'attachment; filename="{ascii_fname}"')
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            with p.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"failed to read engine artifact: {exc}"})
+
+    def _send_runtime_artifact(self, name: str) -> None:
+        info = self.server.store.get_runtime_artifact(name)
+        if not info:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"runtime artifact not found: {name}"})
+            return
+        p: Path = info["path"]
+        try:
+            size = int(p.stat().st_size)
+            self.send_response(HTTPStatus.OK)
+            self._write_cors_headers()
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(size))
+            self.send_header("X-Content-SHA256", info["sha256"])
+            self.send_header("Content-Disposition", f'attachment; filename="{info["name"]}"')
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            with p.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"failed to read runtime artifact: {exc}"})
+
+    def _send_worker_script(self, name: str) -> None:
+        info = self.server.store.get_worker_script(name)
+        if not info:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"worker script not found: {name}"})
+            return
+        p: Path = info["path"]
+        try:
+            raw = p.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self._write_cors_headers()
+            self.send_header("Content-Type", "text/x-python; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-SHA256", info["sha256"])
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+        except OSError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"failed to read worker script: {exc}"})
+
     def _read_json(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
         try:
@@ -8362,6 +9402,10 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 self._send_html(self.server.dashboard_html)
+            elif path == "/join.ps1":
+                self._send_text(render_join_ps1(_safe_default_server_url(self)))
+            elif path == "/join.sh":
+                self._send_text(render_join_sh(_safe_default_server_url(self)), "text/x-shellscript; charset=utf-8")
             elif path == "/contribute":
                 if self.server.contribute_dir is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -8384,12 +9428,15 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                         "draining_policy": self.server.store.draining_policy,
                         "auth_roles_enabled": bool(self.server.worker_token),
                         "weight_artifacts_count": len(self.server.store.list_weight_artifacts()),
+                        "engine_artifacts_count": len(self.server.store.list_engine_artifacts()),
                         "contribute_enabled": self.server.contribute_dir is not None,
+                        "native_join_enabled": True,
                     },
                 )
             elif path == "/api/overview":
                 ov = self.server.store.get_overview()
                 ov["contribute_enabled"] = self.server.contribute_dir is not None
+                ov["native_join_enabled"] = True
                 self._send_json(HTTPStatus.OK, ov)
             elif path == "/api/leaderboard":
                 self._send_json(HTTPStatus.OK, self.server.store.get_leaderboard())
@@ -8397,6 +9444,22 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 if self._authenticate("admin") is None:
                     return
                 self._send_json(HTTPStatus.OK, {"keys": self.server.store.list_contributor_keys()})
+            elif path == "/api/artifacts/worker-scripts":
+                self._send_json(HTTPStatus.OK, {"scripts": self.server.store.list_worker_scripts()})
+            elif path.startswith("/api/artifacts/worker-scripts/"):
+                raw_name = path[len("/api/artifacts/worker-scripts/"):]
+                if not raw_name or "/" in raw_name:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    self._send_worker_script(urlparse.unquote(raw_name))
+            elif path == "/api/artifacts/runtime":
+                self._send_json(HTTPStatus.OK, {"runtimes": self.server.store.list_runtime_artifacts()})
+            elif path.startswith("/api/artifacts/runtime/"):
+                raw_name = path[len("/api/artifacts/runtime/"):]
+                if not raw_name or "/" in raw_name:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    self._send_runtime_artifact(urlparse.unquote(raw_name))
             elif path == "/api/artifacts/weights":
                 if self._authenticate("worker") is None:
                     return
@@ -8409,6 +9472,31 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 else:
                     self._send_weight_artifact(urlparse.unquote(raw_sha))
+            elif path == "/api/artifacts/engines":
+                if self._authenticate("worker") is None:
+                    return
+                qs = urlparse.parse_qs(parsed.query)
+                pf = (qs.get("platform") or [None])[0]
+                af = (qs.get("arch") or [None])[0]
+                cf = (qs.get("commit") or [None])[0]
+                try:
+                    engs = self.server.store.list_engine_artifacts(
+                        platform_filter=pf,
+                        arch_filter=af,
+                        commit_filter=cf,
+                    )
+                except ValueError as ve:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(ve)})
+                    return
+                self._send_json(HTTPStatus.OK, {"engines": engs})
+            elif path.startswith("/api/artifacts/engines/"):
+                if self._authenticate("worker") is None:
+                    return
+                raw_sha = path[len("/api/artifacts/engines/"):]
+                if not raw_sha or "/" in raw_sha:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                else:
+                    self._send_engine_artifact(urlparse.unquote(raw_sha))
             elif path.startswith("/api/jobs/"):
                 jid = urlparse.unquote(path[len("/api/jobs/"):]).strip("/")
                 self._send_json(HTTPStatus.OK, self.server.store.get_job_detail(jid))
@@ -8462,6 +9550,52 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 fname = urlparse.unquote(str(raw_fname))
                 expected_sha = self.headers.get("X-Content-SHA256")
                 out = self.server.store.register_weight_artifact(
+                    filename=fname,
+                    data=raw_bytes,
+                    expected_sha256=expected_sha,
+                )
+                status = HTTPStatus.OK if out.get("already_present") else HTTPStatus.CREATED
+                self._send_json(status, out)
+                return
+
+            if path == "/api/artifacts/engines":
+                raw_len = self.headers.get("Content-Length", "")
+                try:
+                    length = int(raw_len)
+                except ValueError as exc:
+                    raise ValueError(f"invalid Content-Length: {raw_len!r}") from exc
+                if length <= 0:
+                    raise ValueError("engine artifact upload requires positive Content-Length")
+                if length > MAX_ENGINE_ARTIFACT_BYTES:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": f"engine artifact exceeds max size ({MAX_ENGINE_ARTIFACT_BYTES} bytes)"},
+                    )
+                    return
+                chunks = []
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw_bytes = b"".join(chunks)
+                if len(raw_bytes) != length:
+                    raise ValueError(f"truncated engine upload: expected {length} bytes, got {len(raw_bytes)}")
+                qs = urlparse.parse_qs(parsed.query)
+                commit = self.headers.get("X-Engine-Commit") or (qs.get("commit", [""])[0])
+                plat = self.headers.get("X-Engine-Platform") or (qs.get("platform", [""])[0])
+                arch = self.headers.get("X-Engine-Arch") or (qs.get("arch", [""])[0])
+                isa = self.headers.get("X-Engine-ISA") or (qs.get("isa", [""])[0])
+                raw_fname = self.headers.get("X-Engine-Filename") or (qs.get("filename", [""])[0])
+                fname = urlparse.unquote(str(raw_fname))
+                expected_sha = self.headers.get("X-Content-SHA256")
+                out = self.server.store.register_engine_artifact(
+                    commit=str(commit),
+                    platform_name=str(plat),
+                    arch=str(arch),
+                    isa=str(isa),
                     filename=fname,
                     data=raw_bytes,
                     expected_sha256=expected_sha,
@@ -8536,6 +9670,8 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                 worker_caps = [str(c) for c in raw_caps] if isinstance(raw_caps, list) else []
                 raw_shas = payload.get("nnue_sha256s")
                 worker_shas = [str(s) for s in raw_shas] if isinstance(raw_shas, list) else None
+                raw_prebuilt = payload.get("prebuilt_commits")
+                worker_prebuilt = [str(c) for c in raw_prebuilt] if isinstance(raw_prebuilt, list) else None
                 out = self.server.store.claim_tasks(
                     worker_id=str(payload["worker_id"]),
                     max_tasks=int(payload.get("max_tasks", 2)),
@@ -8553,6 +9689,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
                     auth_trust_level=auth.get("trust_level"),
                     auth_key_scope=auth.get("key_scope"),
                     wasm_commit=payload.get("wasm_commit"),
+                    prebuilt_commits=worker_prebuilt,
                 )
                 self._send_json(HTTPStatus.OK, out)
             elif path == "/api/tasks/submit":
@@ -8583,7 +9720,7 @@ class ClusterRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": str(e)})
         except (JobNotFoundError, WorkerNotFoundError, KeyNotFoundError) as e:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(e)})
-        except (ValueError, KeyError, TypeError, FileNotFoundError, WeightUploadDisabledError) as e:
+        except (ValueError, KeyError, TypeError, FileNotFoundError, WeightUploadDisabledError, EngineUploadDisabledError) as e:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
         except (sqlite3.IntegrityError, WorkerActiveError, JobActiveError) as e:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(e)})
@@ -8703,6 +9840,61 @@ def http_upload_weight(
     return out
 
 
+def http_upload_engine(
+    server_url: str,
+    engine_path: Path,
+    *,
+    commit: str,
+    platform_name: str,
+    arch: str,
+    isa: str,
+    token: str | None = None,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Upload a verified prebuilt native engine binary to Coordinator POST /api/artifacts/engines."""
+    p = engine_path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"engine binary not found: {p}")
+    norm_commit = str(commit or "").strip().lower()
+    if not FULL_COMMIT_RE.fullmatch(norm_commit):
+        raise ValueError(f"commit must be a 40-char hex SHA, got {commit!r}")
+    norm_plat = normalize_artifact_platform(platform_name)
+    norm_arch = normalize_artifact_arch(arch)
+    norm_isa = normalize_artifact_isa(isa, arch=norm_arch)
+    size = int(p.stat().st_size)
+    if size <= 0:
+        raise ValueError(f"engine binary is empty: {p}")
+    if size > MAX_ENGINE_ARTIFACT_BYTES:
+        raise ValueError(f"engine binary exceeds max size ({MAX_ENGINE_ARTIFACT_BYTES} bytes): {p}")
+    data = p.read_bytes()
+    sha = hashlib.sha256(data).hexdigest().lower()
+    url = server_url.rstrip("/") + "/api/artifacts/engines"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(data)),
+        "X-Engine-Commit": norm_commit,
+        "X-Engine-Platform": norm_plat,
+        "X-Engine-Arch": norm_arch,
+        "X-Engine-ISA": norm_isa,
+        "X-Engine-Filename": urlparse.quote(p.name, safe=""),
+        "X-Content-SHA256": sha,
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urlrequest.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+    except urlerror.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise HTTPClientError(e.code, f"POST /api/artifacts/engines failed ({e.code}): {body}", body) from e
+    got_sha = str(out.get("sha256") or "").strip().lower()
+    if got_sha != sha:
+        raise RuntimeError(f"Coordinator returned unexpected sha256 {got_sha!r} for uploaded engine {p.name} ({sha})")
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Cross-Platform Worker Engine Builder & Runner
 # ---------------------------------------------------------------------------
@@ -8718,18 +9910,327 @@ class WorkerEngineManager:
         local_bins: dict[str, Path],
         build_jobs: int,
         keep_builds: bool = False,
+        *,
+        sync_engines: bool = False,
+        prebuilt_only: bool = False,
+        server_url: str | None = None,
+        token: str | None = None,
+        host_platform: str | None = None,
+        host_arch: str | None = None,
+        host_isa_order: list[str] | None = None,
     ):
         self.repo_dir = repo_dir.resolve()
         self.work_dir = work_dir.resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.bin_cache_dir = self.work_dir / "bins"
         self.bin_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.preset = default_worker_preset() if preset == "auto" else preset
+        self.sync_engines = bool(sync_engines or prebuilt_only)
+        self.prebuilt_only = bool(prebuilt_only)
+        self.server_url = (server_url or "").rstrip("/")
+        self.token = token or ""
+        try:
+            self.host_platform = normalize_artifact_platform(host_platform or platform.system())
+        except ValueError:
+            self.host_platform = str(host_platform or platform.system()).strip().lower()
+        try:
+            self.host_arch = normalize_artifact_arch(host_arch or platform.machine())
+        except ValueError:
+            self.host_arch = str(host_arch or platform.machine()).strip().lower()
+        self.host_isa_order = (
+            list(host_isa_order)
+            if host_isa_order is not None
+            else (
+                detect_host_isa_order(self.host_platform, self.host_arch)
+                if self.host_platform in ("windows", "linux", "darwin") and self.host_arch in ("amd64", "arm64")
+                else ["scalar"]
+            )
+        )
+        self.preset = "prebuilt" if self.prebuilt_only else (default_worker_preset() if preset == "auto" else preset)
         self.local_bins = local_bins
         self.build_jobs = max(1, build_jobs)
         self.keep_builds = keep_builds
         self._build_lock = threading.Lock()
         self._commit_cache: dict[str, tuple[Path, str]] = {}
+        self._commit_nnue_probed: set[tuple[str, str]] = set()
+        self._hosted_engines_by_commit: dict[str, list[dict[str, Any]]] = {}
+        self._unsupported_isas: set[str] = set()
+        self.last_resolved_isa: str = ""
+        self._last_engine_manifest_count: int | None = None
+
+    def sync_engines_from_coordinator(self) -> int:
+        """Query Coordinator /api/artifacts/engines for binaries matching this host platform & arch."""
+        if not self.sync_engines or not self.server_url:
+            return 0
+        if self.host_platform not in ("windows", "linux", "darwin") or self.host_arch not in ("amd64", "arm64"):
+            return 0
+        qs = urlparse.urlencode({"platform": self.host_platform, "arch": self.host_arch})
+        manifest = http_json(self.server_url, f"/api/artifacts/engines?{qs}", "GET", None, self.token, timeout=15.0)
+        raw_engines = manifest.get("engines") or []
+        if not isinstance(raw_engines, list):
+            return 0
+        isa_rank = {isa: idx for idx, isa in enumerate(self.host_isa_order)}
+        by_commit: dict[str, list[dict[str, Any]]] = {}
+        for item in raw_engines:
+            if not isinstance(item, dict):
+                continue
+            commit = str(item.get("commit") or "").strip().lower()
+            sha = str(item.get("sha256") or "").strip().lower()
+            isa = str(item.get("isa") or "").strip().lower()
+            if not FULL_COMMIT_RE.fullmatch(commit) or not SHA256_RE.fullmatch(sha):
+                continue
+            if isa not in isa_rank:
+                continue
+            by_commit.setdefault(commit, []).append(
+                {
+                    "commit": commit,
+                    "sha256": sha,
+                    "isa": isa,
+                    "filename": str(item.get("filename") or ""),
+                    "size_bytes": int(item.get("size_bytes") or 0),
+                }
+            )
+        for commit, cands in by_commit.items():
+            cands.sort(key=lambda x: (isa_rank.get(x["isa"], 999), x["sha256"]))
+        with self._build_lock:
+            self._hosted_engines_by_commit = by_commit
+            self._last_engine_manifest_count = len(raw_engines)
+        return len(by_commit)
+
+    def available_prebuilt_commits(self) -> set[str]:
+        """Return 40-char git commits runnable via prebuilt binaries on this host."""
+        commits: set[str] = set()
+        with self._build_lock:
+            for commit, cands in self._hosted_engines_by_commit.items():
+                if any(c["isa"] not in self._unsupported_isas for c in cands):
+                    commits.add(commit)
+            # Also include already verified cached prebuilt binaries on disk.
+            for meta_p in self.bin_cache_dir.glob("momoku_*_prebuilt_*.meta.json"):
+                try:
+                    m = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(m, dict)
+                        and m.get("schema") == "momoku-prebuilt-bin-v1"
+                        and m.get("platform") == self.host_platform
+                        and m.get("arch") == self.host_arch
+                        and m.get("isa") not in self._unsupported_isas
+                        and FULL_COMMIT_RE.fullmatch(str(m.get("commit") or ""))
+                        and SHA256_RE.fullmatch(str(m.get("sha256") or ""))
+                    ):
+                        commits.add(str(m["commit"]).lower())
+                except Exception:
+                    continue
+        return commits
+
+    def _resolve_prebuilt_locked(
+        self,
+        sha: str,
+        *,
+        probe_nnue_path: Path | None = None,
+        probe_nnue_black_path: Path | None = None,
+        probe_nnue_white_path: Path | None = None,
+        probe_rule: str | None = None,
+    ) -> tuple[Path, str, str] | None:
+        """Resolve a 40-char git commit from local verified prebuilt cache or Coordinator /api/artifacts/engines."""
+        ext = ".exe" if self.host_platform == "windows" else ""
+        isa_rank = {isa: idx for idx, isa in enumerate(self.host_isa_order)}
+        need_nnue_probe = bool(
+            probe_nnue_path is not None
+            or (probe_nnue_black_path is not None and probe_nnue_white_path is not None)
+        )
+
+        def _quarantine(bin_file: Path, sidecar: Path) -> None:
+            q_dir = self.bin_cache_dir / "quarantine"
+            try:
+                q_dir.mkdir(parents=True, exist_ok=True)
+                if bin_file.is_file():
+                    os.replace(bin_file, q_dir / f"{bin_file.name}.{time.time_ns()}.bad")
+            except OSError:
+                try:
+                    bin_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        # 1. Check in-memory cache first (re-probing if NNUE weights are now available for the first time).
+        if sha in self._commit_cache:
+            p_cached, h_cached = self._commit_cache[sha]
+            if p_cached.is_file() and mt.sha256_file(p_cached).lower() == h_cached.lower():
+                if not need_nnue_probe or (sha, h_cached) in self._commit_nnue_probed:
+                    return p_cached, h_cached, f"git:{sha}"
+                ok_nnue, probed_isa = probe_engine_binary(
+                    p_cached,
+                    nnue_path=probe_nnue_path,
+                    nnue_black_path=probe_nnue_black_path,
+                    nnue_white_path=probe_nnue_white_path,
+                    rule=probe_rule,
+                )
+                if ok_nnue:
+                    self._commit_nnue_probed.add((sha, h_cached))
+                    if probed_isa and probed_isa != "ok":
+                        self.last_resolved_isa = probed_isa
+                    return p_cached, h_cached, f"git:{sha}"
+                # Cached binary failed NNUE SIMD probe (e.g. VNNI SIGILL): blacklist its ISA and fall back.
+                stem = p_cached.stem
+                marker = f"momoku_{sha}_prebuilt_"
+                if stem.startswith(marker):
+                    self._unsupported_isas.add(stem[len(marker):])
+                self._commit_cache.pop(sha, None)
+            else:
+                self._commit_cache.pop(sha, None)
+
+        # 2. Check cold verified prebuilt cache on disk (preferring fastest working ISA).
+        cached_candidates: list[tuple[int, str, Path, Path, str, str]] = []
+        for meta_p in sorted(self.bin_cache_dir.glob(f"momoku_{sha}_prebuilt_*.meta.json")):
+            try:
+                m = json.loads(meta_p.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(m, dict)
+                    or m.get("schema") != "momoku-prebuilt-bin-v1"
+                    or str(m.get("commit") or "").lower() != sha
+                    or m.get("platform") != self.host_platform
+                    or m.get("arch") != self.host_arch
+                    or not SHA256_RE.fullmatch(str(m.get("sha256") or ""))
+                ):
+                    continue
+                c_isa = str(m.get("isa") or "")
+                if c_isa in self._unsupported_isas or c_isa not in isa_rank:
+                    continue
+                bin_p = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}{ext}"
+                if not bin_p.is_file():
+                    continue
+                cached_candidates.append(
+                    (isa_rank[c_isa], c_isa, bin_p, meta_p, str(m["sha256"]).lower(), str(m.get("isa_label") or c_isa))
+                )
+            except Exception:
+                continue
+        cached_candidates.sort(key=lambda t: t[0])
+        for _, c_isa, bin_p, meta_p, exp_sha, isa_lbl in cached_candidates:
+            actual_sha = mt.sha256_file(bin_p).lower()
+            if actual_sha != exp_sha:
+                _quarantine(bin_p, meta_p)
+                continue
+            ok, probed_isa = probe_engine_binary(
+                bin_p,
+                nnue_path=probe_nnue_path,
+                nnue_black_path=probe_nnue_black_path,
+                nnue_white_path=probe_nnue_white_path,
+                rule=probe_rule,
+            )
+            if not ok:
+                self._unsupported_isas.add(c_isa)
+                continue
+            self.last_resolved_isa = probed_isa if probed_isa and probed_isa != "ok" else isa_lbl
+            self._commit_cache[sha] = (bin_p, actual_sha)
+            if need_nnue_probe:
+                self._commit_nnue_probed.add((sha, actual_sha))
+            return bin_p, actual_sha, f"git:{sha}"
+
+        # 3. Download from Coordinator /api/artifacts/engines, trying fastest compatible ISA with runtime fallback.
+        if not self.server_url:
+            return None
+        cands = list(self._hosted_engines_by_commit.get(sha) or [])
+        if not cands:
+            # Refresh once in case an admin uploaded a binary after worker startup.
+            self._build_lock.release()
+            try:
+                self.sync_engines_from_coordinator()
+            except Exception:
+                pass
+            finally:
+                self._build_lock.acquire()
+            cands = list(self._hosted_engines_by_commit.get(sha) or [])
+
+        for cand in cands:
+            c_isa = cand["isa"]
+            exp_sha = cand["sha256"]
+            if c_isa in self._unsupported_isas:
+                continue
+            dst = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}{ext}"
+            meta_p = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}.meta.json"
+            tmp_dl = self.bin_cache_dir / f"momoku_{sha}_prebuilt_{c_isa}.{os.getpid()}.{threading.get_ident()}.dl.tmp{ext}"
+            url = self.server_url + f"/api/artifacts/engines/{urlparse.quote(exp_sha)}"
+            headers = {"Accept": "application/octet-stream"}
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+            req = urlrequest.Request(url, headers=headers, method="GET")
+            try:
+                h = hashlib.sha256()
+                with urlrequest.urlopen(req, timeout=120.0) as resp, tmp_dl.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        fh.write(chunk)
+                got_sha = h.hexdigest().lower()
+                if got_sha != exp_sha:
+                    tmp_dl.unlink(missing_ok=True)
+                    print(
+                        f"[worker] prebuilt engine SHA-256 mismatch for {sha[:8]} ({c_isa}): "
+                        f"expected {exp_sha}, got {got_sha}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                if self.host_platform != "windows":
+                    try:
+                        os.chmod(tmp_dl, 0o755)
+                    except OSError:
+                        pass
+                ok, probed_isa = probe_engine_binary(
+                    tmp_dl,
+                    nnue_path=probe_nnue_path,
+                    nnue_black_path=probe_nnue_black_path,
+                    nnue_white_path=probe_nnue_white_path,
+                    rule=probe_rule,
+                )
+                if not ok:
+                    tmp_dl.unlink(missing_ok=True)
+                    self._unsupported_isas.add(c_isa)
+                    print(
+                        f"[worker] prebuilt engine {sha[:8]} ({c_isa}) unsupported on this CPU ({probed_isa}); "
+                        "trying next ISA tier...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                os.replace(tmp_dl, dst)
+                isa_lbl = probed_isa if probed_isa and probed_isa != "ok" else c_isa
+                meta_payload = {
+                    "schema": "momoku-prebuilt-bin-v1",
+                    "commit": sha,
+                    "platform": self.host_platform,
+                    "arch": self.host_arch,
+                    "isa": c_isa,
+                    "isa_label": isa_lbl,
+                    "sha256": got_sha,
+                    "size": int(dst.stat().st_size),
+                    "nnue_probed": need_nnue_probe,
+                }
+                tmp_meta = meta_p.with_suffix(".json.tmp")
+                tmp_meta.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_meta, meta_p)
+                self.last_resolved_isa = isa_lbl
+                self._commit_cache[sha] = (dst, got_sha)
+                if need_nnue_probe:
+                    self._commit_nnue_probed.add((sha, got_sha))
+                print(
+                    f"[worker] synced verified prebuilt engine {sha[:8]} ({c_isa} -> {isa_lbl}, {got_sha[:12]}...)",
+                    flush=True,
+                )
+                return dst, got_sha, f"git:{sha}"
+            except Exception as exc:
+                tmp_dl.unlink(missing_ok=True)
+                print(
+                    f"[worker] failed to fetch prebuilt engine {sha[:8]} ({c_isa}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+        return None
 
     def _build_worktree(self, wt: Path) -> Path:
         subprocess.run(["cmake", "--preset", self.preset], cwd=str(wt), check=True)
@@ -8747,6 +10248,10 @@ class WorkerEngineManager:
         *,
         engine_kind: str = "git",
         allowed_sha256: dict[str, list[str]] | None = None,
+        probe_nnue_path: Path | None = None,
+        probe_nnue_black_path: Path | None = None,
+        probe_nnue_white_path: Path | None = None,
+        probe_rule: str | None = None,
     ) -> tuple[Path, str, str]:
         """Return (binary_path, sha256, source_descriptor).
 
@@ -8784,6 +10289,25 @@ class WorkerEngineManager:
 
             # Git-pinned engine: NEVER allow generic `--local-bin` overrides to hijack a commit!
             target_ref = (commit or ref).strip()
+            if self.sync_engines and FULL_COMMIT_RE.fullmatch(target_ref):
+                prebuilt_res = self._resolve_prebuilt_locked(
+                    target_ref.lower(),
+                    probe_nnue_path=probe_nnue_path,
+                    probe_nnue_black_path=probe_nnue_black_path,
+                    probe_nnue_white_path=probe_nnue_white_path,
+                    probe_rule=probe_rule,
+                )
+                if prebuilt_res is not None:
+                    return prebuilt_res
+                if self.prebuilt_only:
+                    raise PrebuiltEngineUnavailableError(
+                        f"no compatible prebuilt engine hosted for commit {target_ref.lower()} "
+                        f"({self.host_platform}/{self.host_arch})"
+                    )
+            if self.prebuilt_only:
+                raise PrebuiltEngineUnavailableError(
+                    f"--prebuilt-only worker requires a 40-char pinned git commit (got {target_ref!r})"
+                )
             sha = resolve_git_commit(target_ref, self.repo_dir, require_local_object=True)
             if not sha:
                 subprocess.run(
@@ -8946,9 +10470,21 @@ class ClusterWorker:
             bool(getattr(args, "sync_weights", False))
             or str(os.environ.get("MOMOKU_SYNC_WEIGHTS", "")).strip().lower() in ("1", "true", "yes", "on")
         )
+        self.prebuilt_only = (
+            bool(getattr(args, "prebuilt_only", False))
+            or str(os.environ.get("MOMOKU_PREBUILT_ONLY", "")).strip().lower() in ("1", "true", "yes", "on")
+        )
+        self.sync_engines = (
+            self.prebuilt_only
+            or bool(getattr(args, "sync_engines", False))
+            or str(os.environ.get("MOMOKU_SYNC_ENGINES", "")).strip().lower() in ("1", "true", "yes", "on")
+        )
         self._last_known_weight_count: int | None = None
         self._weights_need_sync = False
         self._last_weight_sync_mono = 0.0
+        self._last_known_engine_count: int | None = None
+        self._engines_need_sync = False
+        self._last_engine_sync_mono = 0.0
         self.worker_id = args.worker_id or f"{self.name}-{hashlib.sha256(f'{self.name}-{os.getpid()}'.encode()).hexdigest()[:6]}"
         self.cpu_count = mt.available_cpus()
         self.max_threads = max(1, int(args.max_threads)) if args.max_threads else max(1, self.cpu_count // 2)
@@ -9051,6 +10587,10 @@ class ClusterWorker:
             local_bins=self.local_bins,
             build_jobs=build_jobs,
             keep_builds=args.keep_builds,
+            sync_engines=self.sync_engines,
+            prebuilt_only=self.prebuilt_only,
+            server_url=self.server_url,
+            token=self.token,
         )
         self.isa = ""
         self.last_nps = 0
@@ -9483,6 +11023,19 @@ class ClusterWorker:
                 self._weights_need_sync = False
         return synced
 
+    def _sync_engines_from_coordinator(self) -> int:
+        if not self.sync_engines:
+            return 0
+        self._last_engine_sync_mono = time.monotonic()
+        try:
+            cnt = self.engine_mgr.sync_engines_from_coordinator()
+            with self._state_lock:
+                self._engines_need_sync = False
+            return cnt
+        except Exception as e:
+            print(f"[worker:{self.name}] engine manifest check skipped: {e}", file=sys.stderr, flush=True)
+            return 0
+
     def _send_heartbeat(self) -> None:
         with self._state_lock:
             nnue_sha_list = (
@@ -9496,7 +11049,7 @@ class ClusterWorker:
                 "contributor": self.contributor,
                 "platform": platform.system(),
                 "arch": platform.machine(),
-                "isa": self.isa or self.engine_mgr.preset,
+                "isa": self.isa or self.engine_mgr.last_resolved_isa or self.engine_mgr.preset,
                 "cpu_count": self.cpu_count,
                 "max_threads": self.max_threads,
                 "slots": self.slots,
@@ -9526,6 +11079,11 @@ class ClusterWorker:
                     if self._last_known_weight_count is not None and w_cnt != self._last_known_weight_count:
                         self._weights_need_sync = True
                     self._last_known_weight_count = w_cnt
+                e_cnt = resp.get("engine_artifacts_count")
+                if self.sync_engines and isinstance(e_cnt, int) and not isinstance(e_cnt, bool):
+                    if self._last_known_engine_count is not None and e_cnt != self._last_known_engine_count:
+                        self._engines_need_sync = True
+                    self._last_known_engine_count = e_cnt
         except Exception as e:
             print(f"[worker:{self.name}] heartbeat failed: {e}", file=sys.stderr, flush=True)
 
@@ -9834,6 +11392,8 @@ class ClusterWorker:
                 watchdog = max(watchdog, 300.0)
 
             self._verify_binary_digest(bin_a, sha_a, "pre-play spsa")
+            include_spsa_games = bool(spsa_payload.get("browser_spsa"))
+            spsa_games: list[dict[str, Any]] = []
             total_wins = 0
             total_draws = 0
             total_losses = 0
@@ -9884,6 +11444,30 @@ class ClusterWorker:
                 if f_pair:
                     forfeit = f_pair
                     break
+                if include_spsa_games:
+                    def _compact_game(g: dict[str, Any]) -> dict[str, Any]:
+                        return {
+                            "winner": g.get("winner"),
+                            "end": g.get("end"),
+                            "moves": list(g.get("moves") or []),
+                            "search": [
+                                {
+                                    "depth": s.get("depth"),
+                                    "seldepth": s.get("seldepth"),
+                                    "score": s.get("score"),
+                                    "bound": s.get("bound"),
+                                    "nodes": s.get("nodes"),
+                                }
+                                for s in (g.get("search") or [])
+                            ],
+                        }
+                    spsa_games.append(
+                        {
+                            "opening_id": str(op["id"]),
+                            "game_plus_black": _compact_game(g1),
+                            "game_plus_white": _compact_game(g2),
+                        }
+                    )
 
             self._verify_binary_digest(bin_a, sha_a, "post-play spsa")
             if staged_nnue_path is not None and nnue_sha_a:
@@ -9962,6 +11546,7 @@ class ClusterWorker:
                     else {}
                 ),
                 "worker_platform": f"{platform.system()}/{platform.machine()}",
+                **({"spsa_games": spsa_games} if include_spsa_games else {}),
             }
         except Exception as e:
             if self._should_drop_shutdown_abort(jid, e):
@@ -10303,6 +11888,39 @@ class ClusterWorker:
             probe_sha = ""
             is_spsa = job["kind"] == "spsa"
             spsa_engine_bundle: tuple[Path, str, str, str, str | None, dict[str, str | int]] | None = None
+            prev_resolved_isa = self.engine_mgr.last_resolved_isa
+
+            def resolve_engine(
+                ref: str,
+                commit: str | None,
+                label: str,
+                *,
+                engine_kind: str,
+                allowed_sha256: dict[str, list[str]] | None,
+                nnue_p: Path | None = None,
+                black_p: Path | None = None,
+                white_p: Path | None = None,
+            ) -> tuple[Path, str, str]:
+                if self.engine_mgr.sync_engines:
+                    return self.engine_mgr.resolve(
+                        ref,
+                        commit,
+                        label,
+                        engine_kind=engine_kind,
+                        allowed_sha256=allowed_sha256,
+                        probe_nnue_path=nnue_p,
+                        probe_nnue_black_path=black_p,
+                        probe_nnue_white_path=white_p,
+                        probe_rule=job_rule,
+                    )
+                return self.engine_mgr.resolve(
+                    ref,
+                    commit,
+                    label,
+                    engine_kind=engine_kind,
+                    allowed_sha256=allowed_sha256,
+                )
+
             if job["kind"] == "sprt":
                 job_threads = max(1, int(cfg.get("threads", 1)))
                 base_opts = build_common_opts(
@@ -10321,19 +11939,25 @@ class ClusterWorker:
                     nnue_black_path=run_cand_nnue_black_path,
                     nnue_white_path=run_cand_nnue_white_path,
                 )
-                base_bin, base_sha, base_src = self.engine_mgr.resolve(
+                base_bin, base_sha, base_src = resolve_engine(
                     cfg["base_ref"],
                     cfg.get("base_commit"),
                     "base",
                     engine_kind=str(cfg.get("base_kind") or "git"),
                     allowed_sha256=cfg.get("base_allowed_sha256"),
+                    nnue_p=run_nnue_path if use_nnue else None,
+                    black_p=run_nnue_black_path if use_nnue else None,
+                    white_p=run_nnue_white_path if use_nnue else None,
                 )
-                cand_bin, cand_sha, cand_src = self.engine_mgr.resolve(
+                cand_bin, cand_sha, cand_src = resolve_engine(
                     cfg["cand_ref"],
                     cfg.get("cand_commit"),
                     "cand",
                     engine_kind=str(cfg.get("cand_kind") or "git"),
                     allowed_sha256=cfg.get("cand_allowed_sha256"),
+                    nnue_p=run_cand_nnue_path if use_nnue else None,
+                    black_p=run_cand_nnue_black_path if use_nnue else None,
+                    white_p=run_cand_nnue_white_path if use_nnue else None,
                 )
                 resolved_matchups[0] = (
                     base_bin, base_sha, base_src, eff_nnue_mode, eff_nnue_sha,
@@ -10344,12 +11968,15 @@ class ClusterWorker:
             elif is_spsa:
                 job_threads = max(1, int(cfg.get("threads", 1)))
                 engine_opts = build_common_opts(job_threads, cfg.get("base_opts"), "base_opts")
-                eng_bin, eng_sha, eng_src = self.engine_mgr.resolve(
+                eng_bin, eng_sha, eng_src = resolve_engine(
                     cfg["engine_ref"],
                     cfg.get("engine_commit"),
                     "engine",
                     engine_kind=str(cfg.get("engine_kind") or "git"),
                     allowed_sha256=cfg.get("engine_allowed_sha256"),
+                    nnue_p=run_nnue_path if use_nnue else None,
+                    black_p=run_nnue_black_path if use_nnue else None,
+                    white_p=run_nnue_white_path if use_nnue else None,
                 )
                 spsa_engine_bundle = (eng_bin, eng_sha, eng_src, eff_nnue_mode, eff_nnue_sha, engine_opts)
                 probe_bin, probe_sha = eng_bin, eng_sha
@@ -10361,12 +11988,15 @@ class ClusterWorker:
                     for p in ps
                 ]
                 p_bins = [
-                    self.engine_mgr.resolve(
+                    resolve_engine(
                         p["ref"],
                         p.get("commit"),
                         p["label"],
                         engine_kind=str(p.get("kind") or "git"),
                         allowed_sha256=p.get("allowed_sha256"),
+                        nnue_p=run_nnue_path if use_nnue else None,
+                        black_p=run_nnue_black_path if use_nnue else None,
+                        white_p=run_nnue_white_path if use_nnue else None,
                     )
                     for p in ps
                 ]
@@ -10379,6 +12009,8 @@ class ClusterWorker:
                         p_bins[i][0], p_bins[i][1], p_bins[i][2], eff_nnue_mode, eff_nnue_sha,
                         p_opts[j], p_opts[i],
                     )
+            if self.engine_mgr.last_resolved_isa and self.engine_mgr.last_resolved_isa != prev_resolved_isa:
+                self._send_heartbeat()
 
             active_slots = max(1, min(self.slots, self.max_threads // job_threads))
             probe_concurrency = max(1, active_slots * job_threads)
@@ -10470,23 +12102,26 @@ class ClusterWorker:
                 # reflects the Coordinator's freshest theta vector; for SPRT/tournament, prefetch up to 2x.
                 need = min(free_slots if is_spsa else free_slots * 2, 64)
                 try:
+                    more_payload: dict[str, Any] = {
+                        "worker_id": self.worker_id,
+                        "max_tasks": max(1, need),
+                        "max_threads": self.max_threads,
+                        "slots": free_slots,
+                        "worker_platform": f"{platform.system()}/{platform.machine()}",
+                        "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
+                        "nnue_sha256": self.nnue_sha256,
+                        "nnue_sha256s": nnue_sha_list,
+                        "local_bin_digests": self.local_bin_digests,
+                        "capabilities": list(self.capabilities),
+                        "only_job_id": jid,
+                    }
+                    if self.prebuilt_only:
+                        more_payload["prebuilt_commits"] = sorted(self.engine_mgr.available_prebuilt_commits())
                     more = http_json(
                         self.server_url,
                         "/api/tasks/claim",
                         "POST",
-                        {
-                            "worker_id": self.worker_id,
-                            "max_tasks": max(1, need),
-                            "max_threads": self.max_threads,
-                            "slots": free_slots,
-                            "worker_platform": f"{platform.system()}/{platform.machine()}",
-                            "has_nnue": bool(self.nnue_by_sha) or bool(self.nnue_path and self.nnue_path.is_file()),
-                            "nnue_sha256": self.nnue_sha256,
-                            "nnue_sha256s": nnue_sha_list,
-                            "local_bin_digests": self.local_bin_digests,
-                            "capabilities": list(self.capabilities),
-                            "only_job_id": jid,
-                        },
+                        more_payload,
                         self.token,
                         timeout=15.0,
                     )
@@ -10752,6 +12387,8 @@ class ClusterWorker:
         self._refresh_coordinator_caps()
         if self.sync_weights:
             self._sync_weights_from_coordinator()
+        if self.sync_engines:
+            self._sync_engines_from_coordinator()
         self._send_heartbeat()
         hb = threading.Thread(target=self._heartbeat_loop, daemon=True)
         hb.start()
@@ -10778,9 +12415,12 @@ class ClusterWorker:
                     self._job_skip_until = {j: u for j, u in self._job_skip_until.items() if u > now_mono}
                     skip_ids = sorted(self._job_skip_until.keys())
                     need_w_sync = self.sync_weights and self._weights_need_sync
+                    need_e_sync = self.sync_engines and self._engines_need_sync
                 if need_w_sync:
                     if self._sync_weights_from_coordinator() > 0:
                         self._send_heartbeat()
+                if need_e_sync:
+                    self._sync_engines_from_coordinator()
 
                 with self._state_lock:
                     claim_nnue_shas = (
@@ -10792,23 +12432,26 @@ class ClusterWorker:
                     claim_nnue_sha = self.nnue_sha256
 
                 try:
+                    claim_payload: dict[str, Any] = {
+                        "worker_id": self.worker_id,
+                        "max_tasks": max(1, min(self.slots * 2, 64)),
+                        "max_threads": self.max_threads,
+                        "slots": self.slots,
+                        "worker_platform": f"{platform.system()}/{platform.machine()}",
+                        "has_nnue": claim_has_nnue,
+                        "nnue_sha256": claim_nnue_sha,
+                        "nnue_sha256s": claim_nnue_shas,
+                        "local_bin_digests": self.local_bin_digests,
+                        "skip_job_ids": skip_ids,
+                        "capabilities": list(self.capabilities),
+                    }
+                    if self.prebuilt_only:
+                        claim_payload["prebuilt_commits"] = sorted(self.engine_mgr.available_prebuilt_commits())
                     claim = http_json(
                         self.server_url,
                         "/api/tasks/claim",
                         "POST",
-                        {
-                            "worker_id": self.worker_id,
-                            "max_tasks": max(1, min(self.slots * 2, 64)),
-                            "max_threads": self.max_threads,
-                            "slots": self.slots,
-                            "worker_platform": f"{platform.system()}/{platform.machine()}",
-                            "has_nnue": claim_has_nnue,
-                            "nnue_sha256": claim_nnue_sha,
-                            "nnue_sha256s": claim_nnue_shas,
-                            "local_bin_digests": self.local_bin_digests,
-                            "skip_job_ids": skip_ids,
-                            "capabilities": list(self.capabilities),
-                        },
+                        claim_payload,
                         self.token,
                         timeout=20.0,
                     )
@@ -10820,10 +12463,18 @@ class ClusterWorker:
                 job = claim.get("job")
                 tasks = claim.get("tasks") or []
                 if not job or not tasks:
+                    synced_any = False
                     if self.sync_weights and (time.monotonic() - self._last_weight_sync_mono >= 30.0):
                         if self._sync_weights_from_coordinator() > 0:
                             self._send_heartbeat()
-                            continue
+                            synced_any = True
+                    if self.sync_engines and (time.monotonic() - self._last_engine_sync_mono >= 30.0):
+                        prev_commits = self.engine_mgr.available_prebuilt_commits()
+                        self._sync_engines_from_coordinator()
+                        if self.engine_mgr.available_prebuilt_commits() != prev_commits:
+                            synced_any = True
+                    if synced_any:
+                        continue
                     if self.idle_exit_s > 0.0:
                         if self._idle_since is None:
                             self._idle_since = time.monotonic()
@@ -10910,6 +12561,9 @@ def cmd_server(args: argparse.Namespace) -> int:
     hb_reclaim_s = float(getattr(args, "heartbeat_reclaim_s", DEFAULT_HEARTBEAT_RECLAIM_S))
     draining_policy = normalize_draining_policy(getattr(args, "draining_policy", DEFAULT_DRAINING_POLICY))
     weights_dirs = [Path(d) for d in (getattr(args, "weights_dir", None) or [])]
+    engines_dirs = [Path(d) for d in (getattr(args, "engines_dir", None) or [])]
+    runtime_dir_arg = getattr(args, "runtime_dir", None)
+    runtime_dir = Path(runtime_dir_arg) if runtime_dir_arg else None
     store = ClusterStore(
         Path(args.db),
         repo_dir=Path(args.repo),
@@ -10917,6 +12571,8 @@ def cmd_server(args: argparse.Namespace) -> int:
         heartbeat_reclaim_s=hb_reclaim_s,
         draining_policy=draining_policy,
         weights_dirs=weights_dirs,
+        engines_dirs=engines_dirs,
+        runtime_dir=runtime_dir,
     )
     contribute_dir_arg = getattr(args, "contribute_dir", None)
     contribute_dir = Path(contribute_dir_arg) if contribute_dir_arg else None
@@ -10938,6 +12594,7 @@ def cmd_server(args: argparse.Namespace) -> int:
         f"[cluster] Coordinator listening on http://{args.host}:{args.port} "
         f"(db={args.db}, auth={auth_desc}, draining={draining_policy}, "
         f"hb_reclaim={hb_reclaim_s:.0f}s, weights={len(store.list_weight_artifacts())}, "
+        f"engines={len(store.list_engine_artifacts())}, "
         f"contribute={'on' if srv.contribute_dir else 'off'}, "
         f"cors={len(srv.cors_origins)}, "
         f"webhook={'on:' + webhook_fmt if notifier else 'off'})",
@@ -11612,6 +13269,31 @@ def cmd_upload_weight(args: argparse.Namespace) -> int:
         raise ValueError("upload-weight requires at least one --nnue PATH")
     uploaded = _upload_cli_weight_files(args.server, paths, token)
     print(json.dumps({"uploaded": uploaded}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_upload_engine(args: argparse.Namespace) -> int:
+    token = args.token or os.environ.get("MOMOKU_CLUSTER_TOKEN", "")
+    raw_commit = str(args.commit or "").strip()
+    if FULL_COMMIT_RE.fullmatch(raw_commit):
+        commit = raw_commit.lower()
+    else:
+        resolved = resolve_git_commit(raw_commit, Path(args.repo), require_local_object=True)
+        if not resolved:
+            raise ValueError(f"cannot resolve --commit {raw_commit!r} in repo {args.repo}")
+        commit = resolved.lower()
+    plat = args.platform or platform.system()
+    arch = args.arch or platform.machine()
+    out = http_upload_engine(
+        args.server,
+        Path(args.file),
+        commit=commit,
+        platform_name=plat,
+        arch=arch,
+        isa=args.isa,
+        token=token,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -12447,6 +14129,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional directory of verified .bin/.bin.lz4 NNUE weights to serve to authenticated workers (repeatable)",
     )
     p_srv.add_argument(
+        "--engines-dir",
+        action="append",
+        default=[],
+        help="Optional directory of admin-uploaded prebuilt native engine binaries to serve to authenticated workers (repeatable)",
+    )
+    p_srv.add_argument(
+        "--runtime-dir",
+        default=None,
+        help="Optional directory hosting official python-3.12.9-embed-amd64.zip mirror for Windows /join.ps1",
+    )
+    p_srv.add_argument(
         "--contribute-dir",
         default=None,
         help="Optional static directory (contribute.html/js + wasm/) served same-origin at /contribute/",
@@ -12600,6 +14293,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_uw.add_argument("--nnue", action="append", required=True, help="Path to local .bin/.bin.lz4 weight file (repeatable)")
     p_uw.set_defaults(func=cmd_upload_weight)
 
+    p_ue = sub.add_parser("upload-engine", help="Upload a prebuilt native Momoku binary to Coordinator --engines-dir")
+    p_ue.add_argument("--server", required=True, help="Coordinator URL")
+    p_ue.add_argument("--token", default=None, help="Admin Bearer token (or MOMOKU_CLUSTER_TOKEN)")
+    p_ue.add_argument("--repo", default=str(REPO_ROOT), help="Local git repository for resolving non-SHA --commit refs")
+    p_ue.add_argument("--commit", required=True, help="40-char git commit SHA or ref built into this binary")
+    p_ue.add_argument("--platform", default=None, help="Target OS: windows, linux, or darwin (default: current OS)")
+    p_ue.add_argument("--arch", default=None, help="Target arch: amd64 or arm64 (default: current arch)")
+    p_ue.add_argument("--isa", required=True, help="Target ISA tier: avx512vnni, avx512, avx2vnni, avx2, sse41, neon_dotprod, neon, scalar")
+    p_ue.add_argument("--file", required=True, help="Path to prebuilt native engine binary")
+    p_ue.set_defaults(func=cmd_upload_engine)
+
     p_tour = sub.add_parser("submit-tournament", help="Submit a distributed multi-version tournament")
     add_common_match_args(p_tour)
     p_tour.add_argument("--format", choices=("round-robin", "gauntlet"), default="round-robin")
@@ -12629,6 +14333,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--sync-weights",
         action="store_true",
         help="Opt-in: download missing SHA-256-verified NNUE weights hosted by this Coordinator (--weights-dir)",
+    )
+    p_w.add_argument(
+        "--sync-engines",
+        action="store_true",
+        help="Opt-in: download SHA-256-verified prebuilt native binaries hosted by this Coordinator (--engines-dir) before falling back to local git/CMake build",
+    )
+    p_w.add_argument(
+        "--prebuilt-only",
+        action="store_true",
+        help="Run strictly from Coordinator-hosted prebuilt binaries (implies --sync-engines; requires no local git/CMake/compiler)",
     )
     p_w.add_argument(
         "--low-priority",

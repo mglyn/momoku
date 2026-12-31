@@ -244,6 +244,58 @@ function shouldSendProgressHeartbeat(nowMs, lastSentMs, intervalMs, inFlight) {
   return !Number.isFinite(lastSentMs) || nowMs - lastSentMs >= intervalMs;
 }
 
+function escapePowerShellSingleQuoted(raw) {
+  return String(raw ?? "").replace(/[\r\n\0]+/g, "").replace(/'/g, "''");
+}
+
+function escapePosixSingleQuoted(raw) {
+  return String(raw ?? "").replace(/[\r\n\0]+/g, "").replace(/'/g, "'\\''");
+}
+
+function buildNativeJoinCommand({
+  os = "windows",
+  serverUrl = "",
+  token = "",
+  name = "",
+  slots = 4,
+  maskToken = false,
+} = {}) {
+  const normOs = String(os || "windows").trim().toLowerCase() === "unix" ? "unix" : "windows";
+  const cleanServer =
+    String(serverUrl || "")
+      .trim()
+      .replace(/[\r\n\0]+/g, "")
+      .replace(/\/+$/, "") || "http://127.0.0.1:8765";
+  const rawToken = String(token || "").trim().replace(/[\r\n\0]+/g, "");
+  const displayToken = !rawToken ? "<YOUR_INVITE_KEY>" : maskToken ? "********" : rawToken;
+  const cleanName = String(name || "").trim().replace(/[\r\n\0]+/g, "").slice(0, 48);
+  const parsedSlots = Number.isFinite(Number(slots)) ? Math.round(Number(slots)) : 4;
+  const safeSlots = Math.max(1, Math.min(128, parsedSlots));
+
+  if (normOs === "windows") {
+    const parts = [
+      `$env:MOMOKU_SERVER='${escapePowerShellSingleQuoted(cleanServer)}'`,
+      `$env:MOMOKU_KEY='${escapePowerShellSingleQuoted(displayToken)}'`,
+    ];
+    if (cleanName) {
+      parts.push(`$env:MOMOKU_NAME='${escapePowerShellSingleQuoted(cleanName)}'`);
+    }
+    parts.push(`$env:MOMOKU_SLOTS='${safeSlots}'`);
+    parts.push(`irm "$env:MOMOKU_SERVER/join.ps1" | iex`);
+    return parts.join("; ");
+  }
+
+  const envParts = [
+    `MOMOKU_SERVER='${escapePosixSingleQuoted(cleanServer)}'`,
+    `MOMOKU_KEY='${escapePosixSingleQuoted(displayToken)}'`,
+  ];
+  if (cleanName) {
+    envParts.push(`MOMOKU_NAME='${escapePosixSingleQuoted(cleanName)}'`);
+  }
+  envParts.push(`MOMOKU_SLOTS='${safeSlots}'`);
+  return `${envParts.join(" ")} sh -c 'curl -fsSL "$MOMOKU_SERVER/join.sh" | sh'`;
+}
+
 // ---------------------------------------------------------------------------
 // Browser UI Controller (guarded so Node.js can require() pure helpers)
 // ---------------------------------------------------------------------------
@@ -619,6 +671,23 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   // Parse #key=...&server=...&name=... from URL hash and scrub immediately from address bar
+  function updateNativeJoinUI() {
+    const pre = $("native-cmd-pre");
+    if (!pre) return;
+    const osEl = $("native-os");
+    const maskEl = $("native-mask-key");
+    const osVal = osEl ? osEl.value : "windows";
+    const maskVal = Boolean(maskEl && maskEl.checked);
+    pre.textContent = buildNativeJoinCommand({
+      os: osVal,
+      serverUrl: getServerUrl(),
+      token: getToken(),
+      name: getNickname(),
+      slots: getTargetSlots(),
+      maskToken: maskVal,
+    });
+  }
+
   function initConfigFromHashAndStorage() {
     const rawHash = window.location.hash ? window.location.hash.slice(1) : "";
     let hashServer = "";
@@ -657,8 +726,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     $("worker-id-badge").textContent = workerId;
 
-    $("input-name").onchange = () => localStorage.setItem("momoku_contrib_name", getNickname());
-    $("input-key").onchange = () => saveStoredKeyForServer(getServerUrl(), getToken());
+    $("input-name").onchange = () => {
+      localStorage.setItem("momoku_contrib_name", getNickname());
+      updateNativeJoinUI();
+    };
+    $("input-name").oninput = () => updateNativeJoinUI();
+    $("input-key").onchange = () => {
+      saveStoredKeyForServer(getServerUrl(), getToken());
+      updateNativeJoinUI();
+    };
+    $("input-key").oninput = () => updateNativeJoinUI();
     $("input-server").onchange = () => {
       const nextServer = getServerUrl();
       localStorage.setItem("momoku_contrib_server", nextServer);
@@ -668,14 +745,50 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       pendingSubmits.clear();
       lastHealthCheckedAt = 0;
       updateSessionStatsUI();
+      updateNativeJoinUI();
       refreshLeaderboard();
     };
+    $("input-server").oninput = () => updateNativeJoinUI();
     $("input-slots").oninput = () => {
       const v = getTargetSlots();
       $("slots-val").textContent = `${v} 槽 (当前设备 ${hwCores} 线程)`;
       localStorage.setItem("momoku_contrib_slots", String(v));
       updateSessionStatsUI();
+      updateNativeJoinUI();
     };
+    const osSel = $("native-os");
+    if (osSel) {
+      const ua = String(navigator.userAgent || navigator.platform || "").toLowerCase();
+      osSel.value = ua.includes("win") ? "windows" : "unix";
+      osSel.onchange = () => updateNativeJoinUI();
+    }
+    const maskChk = $("native-mask-key");
+    if (maskChk) {
+      maskChk.onchange = () => updateNativeJoinUI();
+    }
+    const copyBtn = $("btn-copy-native");
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        const cmd = buildNativeJoinCommand({
+          os: osSel ? osSel.value : "windows",
+          serverUrl: getServerUrl(),
+          token: getToken(),
+          name: getNickname(),
+          slots: getTargetSlots(),
+          maskToken: false,
+        });
+        try {
+          await navigator.clipboard.writeText(cmd);
+          copyBtn.textContent = "已复制 ✓";
+          setTimeout(() => {
+            copyBtn.textContent = "复制一键命令";
+          }, 1600);
+        } catch {
+          window.prompt("请手动复制以下一键原生启动命令：", cmd);
+        }
+      };
+    }
+    updateNativeJoinUI();
 
     if (!window.isSecureContext) {
       const hint = $("http-hint");
@@ -1692,6 +1805,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
 
     $("cluster-summary").textContent = `全网在线 ${safeInt(data && data.online_workers)} 节点（浏览器 ${safeInt(data && data.online_browser_workers)} 人 / ${safeInt(data && data.online_browser_slots)} 槽）· 实时 ${safeFixed(data && data.pairs_per_min, 2)} 对/分`;
+    const engBadge = $("native-engine-badge");
+    if (engBadge) {
+      const engCnt = safeInt(data && data.engine_artifacts_count);
+      if (engCnt > 0) {
+        engBadge.textContent = `已托管 ${engCnt} 个预编译引擎`;
+        engBadge.className = "tag tag-ok";
+      } else {
+        engBadge.textContent = "暂未托管预编译引擎";
+        engBadge.className = "tag tag-warn";
+      }
+    }
 
     const tbody = $("lb-tbody");
     const rows = Array.isArray(data && data.leaderboard) ? data.leaderboard : [];
@@ -1783,5 +1907,8 @@ if (typeof module !== "undefined" && module.exports) {
     isValidSubmitAck,
     extractRevokedTaskKeys,
     shouldSendProgressHeartbeat,
+    escapePowerShellSingleQuoted,
+    escapePosixSingleQuoted,
+    buildNativeJoinCommand,
   };
 }

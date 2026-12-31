@@ -448,6 +448,12 @@ code, .mono {
     </h2>
     <div id="join-helper" class="join-box hidden">
       <div class="join-row">
+        <label>接入方式
+          <select id="join-mode">
+            <option value="quick">一键免编译（推荐，自动拉 AVX 二进制）</option>
+            <option value="source">本地源码编译（Git + CMake）</option>
+          </select>
+        </label>
         <label>系统
           <select id="join-os">
             <option value="win">Windows (PowerShell)</option>
@@ -456,12 +462,12 @@ code, .mono {
         </label>
         <label>贡献者名称 <input id="join-contrib" type="text" value="my-pc" size="14"></label>
         <label>线程数 <input id="join-threads" type="number" min="1" max="128" value="4" style="width:64px"></label>
-        <label><input id="join-lowprio" type="checkbox" checked> 低优先级不卡日常</label>
-        <label><input id="join-syncw" type="checkbox" checked> 自动同步权重</label>
+        <label id="join-lowprio-wrap"><input id="join-lowprio" type="checkbox" checked> 低优先级不卡日常</label>
+        <label id="join-syncw-wrap"><input id="join-syncw" type="checkbox" checked> 自动同步权重</label>
         <button id="btn-copy-join" class="sm" type="button">复制启动命令</button>
       </div>
       <pre id="join-cmd-pre" class="code-pre"></pre>
-      <small class="hint">将 <code>&lt;WORKER_TOKEN&gt;</code> 替换为 Worker Token 或贡献者 Key（也可设为环境变量 <code>MOMOKU_CLUSTER_WORKER_TOKEN</code>）。支持随时 Ctrl+C 优雅退出：当前对局完成后自动归还剩余任务。</small>
+      <small id="join-hint" class="hint">一键免编译模式会自动下载官方校验的便携 Python（如未安装）及与 CPU 匹配的 AVX2 / AVX-512 二进制与权重，默认低优先级不卡日常；支持社区 SPSA Key 或完整 Worker Token，Ctrl+C 优雅退出。</small>
     </div>
     <div class="scroll-x" style="margin-top:6px">
       <table id="contributors-table">
@@ -534,20 +540,45 @@ $('btn-token').onclick = () => {
   if (next !== null) localStorage.setItem('momoku-cluster-token', next.trim());
 };
 function updateJoinCmd() {
+  const mode = ($('join-mode') && $('join-mode').value) || 'quick';
   const osKind = $('join-os').value;
-  const contrib = ($('join-contrib').value || 'my-pc').trim().replace(/["'`\r\n]/g, '') || 'my-pc';
+  const contrib = ($('join-contrib').value || 'my-pc').trim().replace(/[\r\n\0]+/g, '') || 'my-pc';
+  const safeSrcContrib = contrib.replace(/["'`]/g, '') || 'my-pc';
   const threads = Math.max(1, parseInt($('join-threads').value, 10) || 4);
   const lowPrio = $('join-lowprio').checked ? ' --low-priority' : '';
   const syncW = $('join-syncw').checked ? ' --sync-weights' : '';
   const srv = window.location.origin;
-  if (osKind === 'win') {
-    $('join-cmd-pre').textContent =
-      `$env:MOMOKU_CLUSTER_WORKER_TOKEN = "<WORKER_TOKEN>"\n` +
-      `python scripts\\momoku_cluster.py worker --server "${srv}" --name "${contrib}-win" --contributor "${contrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+  const isQuick = mode === 'quick';
+  if ($('join-lowprio-wrap')) $('join-lowprio-wrap').classList.toggle('hidden', isQuick);
+  if ($('join-syncw-wrap')) $('join-syncw-wrap').classList.toggle('hidden', isQuick);
+  if (isQuick) {
+    if ($('join-hint')) {
+      $('join-hint').innerHTML =
+        '将 <code>&lt;WORKER_TOKEN&gt;</code> 替换为社区邀请 Key 或 Worker Token。Windows 无需安装 Git/Python/编译器，自动拉取 SHA-256 校验的便携 Python + AVX2/AVX-512 原生二进制与权重，默认低优先级不卡日常，Ctrl+C 优雅退出。';
+    }
+    if (osKind === 'win') {
+      const psEsc = s => String(s).replace(/'/g, "''");
+      $('join-cmd-pre').textContent =
+        `$env:MOMOKU_SERVER='${psEsc(srv)}'; $env:MOMOKU_KEY='<WORKER_TOKEN>'; $env:MOMOKU_NAME='${psEsc(contrib)}'; $env:MOMOKU_SLOTS='${threads}'; irm "$env:MOMOKU_SERVER/join.ps1" | iex`;
+    } else {
+      const shEsc = s => String(s).replace(/'/g, "'\\''");
+      $('join-cmd-pre').textContent =
+        `MOMOKU_SERVER='${shEsc(srv)}' MOMOKU_KEY='<WORKER_TOKEN>' MOMOKU_NAME='${shEsc(contrib)}' MOMOKU_SLOTS='${threads}' sh -c 'curl -fsSL "$MOMOKU_SERVER/join.sh" | sh'`;
+    }
   } else {
-    $('join-cmd-pre').textContent =
-      `export MOMOKU_CLUSTER_WORKER_TOKEN="<WORKER_TOKEN>"\n` +
-      `python3 scripts/momoku_cluster.py worker --server "${srv}" --name "${contrib}-node" --contributor "${contrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+    if ($('join-hint')) {
+      $('join-hint').innerHTML =
+        '将 <code>&lt;WORKER_TOKEN&gt;</code> 替换为 Worker Token 或贡献者 Key（也可设为环境变量 <code>MOMOKU_CLUSTER_WORKER_TOKEN</code>）。支持随时 Ctrl+C 优雅退出：当前对局完成后自动归还剩余任务。';
+    }
+    if (osKind === 'win') {
+      $('join-cmd-pre').textContent =
+        `$env:MOMOKU_CLUSTER_WORKER_TOKEN = "<WORKER_TOKEN>"\n` +
+        `python scripts\\momoku_cluster.py worker --server "${srv}" --name "${safeSrcContrib}-win" --contributor "${safeSrcContrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+    } else {
+      $('join-cmd-pre').textContent =
+        `export MOMOKU_CLUSTER_WORKER_TOKEN="<WORKER_TOKEN>"\n` +
+        `python3 scripts/momoku_cluster.py worker --server "${srv}" --name "${safeSrcContrib}-node" --contributor "${safeSrcContrib}" --max-threads ${threads} --slots ${threads}${lowPrio}${syncW}`;
+    }
   }
 }
 $('btn-join-help').onclick = () => {
@@ -555,7 +586,7 @@ $('btn-join-help').onclick = () => {
   box.classList.toggle('hidden');
   if (!box.classList.contains('hidden')) updateJoinCmd();
 };
-['join-os','join-contrib','join-threads','join-lowprio','join-syncw'].forEach(id => {
+['join-mode','join-os','join-contrib','join-threads','join-lowprio','join-syncw'].forEach(id => {
   const el = $(id);
   if (el) { el.oninput = updateJoinCmd; el.onchange = updateJoinCmd; }
 });
