@@ -339,12 +339,16 @@ void testMulhi16MinMinBoundary() {
 	auto wRef = std::make_unique<nnue::Weight>();
 	std::memset(wRef.get(), 0, sizeof(nnue::Weight));
 
-	// Exercise the saturating (INT16_MIN, INT16_MIN) depthwise-conv corner case:
-	// 8192 << 2 wraps to INT16_MIN (-32768), which differs from q15mulr_sat by 1 if unguarded.
+	// Exercise the saturating (INT16_MIN, INT16_MIN) and f=8191/8192/16384 depthwise-conv boundaries:
+	// f=8191 is the maximum feature handled by the fast 4-op q15mulr(w, 2f) + ((w * 4f) >> 15) path,
+	// while f=8192 (8192 << 2 == INT16_MIN) and f=16384 (16384 << 2 == 0) must fall back to mulhi16Ext.
 	for (int k = 0; k < 9; ++k) {
 		wRef->feature_dwconv_weight[k][0] = INT16_MIN;
 		wRef->feature_dwconv_weight[k][1] = INT16_MIN;
 		wRef->feature_dwconv_weight[k][2] = 32767;
+		wRef->feature_dwconv_weight[k][3] = INT16_MIN;
+		wRef->feature_dwconv_weight[k][4] = 32767;
+		wRef->feature_dwconv_weight[k][5] = -16385;
 	}
 	for (int s = 0; s < nnue::ShapeNum; ++s)
 		wRef->mapping_index[0][s] = static_cast<uint16_t>(s & 1);
@@ -353,6 +357,12 @@ void testMulhi16MinMinBoundary() {
 	wRef->codebook[0][0][1] = 0;
 	wRef->codebook[0][1][1] = 8192; // toggles between 0 and INT16_MIN on move
 	wRef->codebook[0][1][2] = 8192; // INT16_MIN * 32767
+	wRef->codebook[0][0][3] = 4095;
+	wRef->codebook[0][1][3] = 4096; // 8191: max fast-path feature (w = INT16_MIN)
+	wRef->codebook[0][0][4] = 4095;
+	wRef->codebook[0][1][4] = 4096; // 8191: max fast-path feature (w = 32767)
+	wRef->codebook[0][0][5] = 8192;
+	wRef->codebook[0][1][5] = 8192; // 16384: wraps to 0 under << 2, must take fallback
 
 	auto wAct = std::make_unique<nnue::Weight>(*wRef);
 	ref::preprocessWeights(*wRef);
